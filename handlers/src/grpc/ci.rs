@@ -5,6 +5,14 @@ const WATCH_BUFFER: usize = 32;
 const JOB_LOG_PAGES_MAX: u32 = 65_537;
 const UPLOAD_NAR_CHANNEL_BUFFER: usize = 4;
 const UPLOAD_NAR_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const UPLOAD_ARTIFACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const UPLOAD_ARTIFACT_CHUNKS_MAX: usize = 4_096;
+
+const _: () = assert!(!UPLOAD_ARTIFACT_TIMEOUT.is_zero());
+const _: () = assert!(
+    UPLOAD_ARTIFACT_CHUNKS_MAX * features::runs::ARTIFACT_CHUNK_BYTES_MAX
+        >= features::runs::ARTIFACT_PAYLOAD_BYTES_MAX
+);
 
 async fn abort_nar_writer_task(
     chunk_tx: tokio::sync::mpsc::Sender<features::nix_cache::NarUploadChunk>,
@@ -1474,6 +1482,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 .summary_json
                 .as_deref()
                 .map(|raw| {
+                    if raw.len() > database::types::ci::JOB_SPEC_JSON_BYTES_MAX {
+                        return Err(tonic::Status::invalid_argument(
+                            "summary_json exceeds size limit",
+                        ));
+                    }
                     let parsed: serde_json::Value = serde_json::from_str(raw).map_err(|error| {
                         tonic::Status::invalid_argument(format!("summary_json: {error}"))
                     })?;
@@ -1913,11 +1926,15 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         >,
     ) -> Result<tonic::Response<crate::proto::UploadJobArtifactResponse>, tonic::Status> {
         let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let deadline = tokio::time::Instant::now() + UPLOAD_ARTIFACT_TIMEOUT;
         let mut stream = request.into_inner();
+        let first_message = tokio::time::timeout_at(deadline, stream.message())
+            .await
+            .map_err(|_| tonic::Status::deadline_exceeded("artifact upload timed out"))??;
         let Some(crate::grpc::whole::public::UploadJobArtifactRequest {
             payload:
                 crate::grpc::whole::public::upload_job_artifact_request::Payload::Metadata(meta),
-        }) = stream.message().await?
+        }) = first_message
         else {
             return Err(tonic::Status::invalid_argument(
                 "upload_job_artifact stream must start with metadata",
@@ -1970,7 +1987,20 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 .unwrap_or_else(|_| unreachable!("bounded size_bytes fits in usize"));
             let mut buffer =
                 Vec::with_capacity(expected_len.min(features::runs::ARTIFACT_CHUNK_BYTES_MAX));
-            while let Some(message) = stream.message().await? {
+            let mut finished = false;
+            for chunks_received in 0..=UPLOAD_ARTIFACT_CHUNKS_MAX {
+                let next_message = tokio::time::timeout_at(deadline, stream.message())
+                    .await
+                    .map_err(|_| tonic::Status::deadline_exceeded("artifact upload timed out"))??;
+                let Some(message) = next_message else {
+                    finished = true;
+                    break;
+                };
+                if chunks_received >= UPLOAD_ARTIFACT_CHUNKS_MAX {
+                    return Err(tonic::Status::resource_exhausted(
+                        "upload_job_artifact exceeded maximum chunk count",
+                    ));
+                }
                 let crate::grpc::whole::public::upload_job_artifact_request::Payload::Chunk(chunk) =
                     message.payload
                 else {
@@ -1978,19 +2008,23 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         "upload_job_artifact metadata must only appear once",
                     ));
                 };
-                if chunk.is_empty() {
-                    return Err(tonic::Status::invalid_argument(
-                        "upload_job_artifact chunk must not be empty",
-                    ));
-                }
-                if buffer.len().saturating_add(chunk.len())
-                    > features::runs::ARTIFACT_PAYLOAD_BYTES_MAX
-                {
-                    return Err(tonic::Status::resource_exhausted(format!(
-                        "artifact payload exceeds maximum of {max_bytes} bytes"
+                if chunk.is_empty() || chunk.len() > features::runs::ARTIFACT_CHUNK_BYTES_MAX {
+                    return Err(tonic::Status::invalid_argument(format!(
+                        "upload_job_artifact chunk size must be in 1..={}",
+                        features::runs::ARTIFACT_CHUNK_BYTES_MAX,
                     )));
                 }
+                if buffer.len().saturating_add(chunk.len()) > expected_len {
+                    return Err(tonic::Status::invalid_argument(
+                        "uploaded artifact bytes exceed declared size_bytes",
+                    ));
+                }
                 buffer.extend_from_slice(&chunk);
+            }
+            if !finished {
+                return Err(tonic::Status::resource_exhausted(
+                    "upload_job_artifact exceeded maximum chunk count",
+                ));
             }
             if buffer.len() != expected_len {
                 return Err(tonic::Status::invalid_argument(format!(
@@ -2001,7 +2035,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             }
             Some(buffer)
         } else {
-            if stream.message().await?.is_some() {
+            let trailing = tokio::time::timeout_at(deadline, stream.message())
+                .await
+                .map_err(|_| tonic::Status::deadline_exceeded("artifact upload timed out"))??;
+            if trailing.is_some() {
                 return Err(tonic::Status::invalid_argument(
                     "upload_job_artifact with has_payload=false must not send chunks",
                 ));
@@ -2047,6 +2084,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             features::runs::UploadJobArtifactOutcome::Conflict => Err(
                 tonic::Status::already_exists("artifact path already recorded with different data"),
             ),
+            features::runs::UploadJobArtifactOutcome::TooManyArtifacts => {
+                Err(tonic::Status::resource_exhausted("job artifact count exceeds limit"))
+            },
             features::runs::UploadJobArtifactOutcome::PayloadTooLarge => {
                 Err(tonic::Status::resource_exhausted("artifact payload exceeds size limit"))
             },

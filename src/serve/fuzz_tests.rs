@@ -443,13 +443,18 @@ async fn fuzz_target_planted_crash_reads_back_and_second_run_reuses_corpus() {
         .stream_job_logs(crate::proto::StreamJobLogsRequest {
             job_id: control_first_run.jobs[0].id,
             after_seq: None,
-            follow: false,
+            follow: true,
         })
         .await
         .unwrap()
         .into_inner();
     let mut streamed_logs = Vec::new();
-    while let Some(event) = log_stream.message().await.unwrap() {
+    while let Some(event) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), log_stream.message())
+            .await
+            .expect("follow=true log stream must terminate on crashed fuzz job")
+            .unwrap()
+    {
         if let Some(chunk) = event.chunk {
             streamed_logs.extend_from_slice(&chunk.data);
         }
@@ -966,4 +971,196 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
 
     live_shutdown.cancel();
     live_task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_bounds() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel.clone());
+    let mut projects = ProjectsClient::new(channel.clone());
+    let mut runs = RunsClient::new(channel);
+
+    let (project, target) = setup_fuzz_project(&mut projects).await;
+    let (_run, triggered_job) = trigger_fuzz_run(
+        &mut runs,
+        &project.public_id,
+        &target.public_id,
+        TEST_HEAD_SHA,
+        serde_json::json!({
+            "image": null,
+            "binary": null,
+            "duration_seconds": null,
+            "seed_corpus_dir": null,
+        }),
+    )
+    .await;
+    let enriched_nulls: serde_json::Value = serde_json::from_str(&triggered_job.spec_json).unwrap();
+    assert_eq!(enriched_nulls["image"], "ghcr.io/lorenzolfm/fuzzdemo:latest");
+    assert_eq!(enriched_nulls["binary"], "/usr/local/bin/fuzz_cbor_reader");
+    assert_eq!(enriched_nulls["duration_seconds"], 30);
+    assert_eq!(enriched_nulls["seed_corpus_dir"], "/seeds/cbor_reader");
+
+    let token = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: Some("bounds-probe".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: token.token,
+            name: "bounds-probe".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 10_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: false,
+                nix_eval_jobs: false,
+                podman: false,
+                docker: false,
+                attic: false,
+                fuzz: true,
+            }),
+            labels: Vec::new(),
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let leased = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let job_id = leased.job.as_ref().unwrap().id;
+    let lease_id = leased.lease_id;
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let payload = b"crash-bytes".to_vec();
+    let digest: [u8; 32] = sha2::Sha256::digest(&payload).into();
+    let metadata = crate::proto::UploadJobArtifactMetadata {
+        job_id,
+        lease_id,
+        kind: Some(crate::proto::ArtifactKindInput {
+            kind: Some(crate::proto::artifact_kind_input::Kind::Crash(())),
+        }),
+        relative_path: "projects/fuzzdemo/crashes/r1/sample".to_owned(),
+        size_bytes: u64::try_from(payload.len()).unwrap(),
+        sha256: digest.to_vec(),
+        metadata_json: "{}".to_owned(),
+        has_payload: false,
+    };
+
+    let created = worker_client
+        .upload_job_artifact(bearer_request(
+            tokio_stream::iter(vec![crate::proto::UploadJobArtifactRequest {
+                payload: Some(crate::proto::upload_job_artifact_request::Payload::Metadata(
+                    metadata.clone(),
+                )),
+            }]),
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(matches!(
+        created.outcome,
+        Some(crate::proto::upload_job_artifact_response::Outcome::Created(()))
+    ));
+
+    let mut with_payload_meta = metadata.clone();
+    with_payload_meta.has_payload = true;
+    let mismatch_err = worker_client
+        .upload_job_artifact(bearer_request(
+            tokio_stream::iter(vec![
+                crate::proto::UploadJobArtifactRequest {
+                    payload: Some(crate::proto::upload_job_artifact_request::Payload::Metadata(
+                        with_payload_meta,
+                    )),
+                },
+                crate::proto::UploadJobArtifactRequest {
+                    payload: Some(crate::proto::upload_job_artifact_request::Payload::Chunk(
+                        payload.clone(),
+                    )),
+                },
+            ]),
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(mismatch_err.code(), tonic::Code::AlreadyExists);
+
+    let oversized_chunk_meta = crate::proto::UploadJobArtifactMetadata {
+        relative_path: "projects/fuzzdemo/crashes/r1/oversized-chunk".to_owned(),
+        size_bytes: 1,
+        has_payload: true,
+        ..metadata
+    };
+    let overflow_err = worker_client
+        .upload_job_artifact(bearer_request(
+            tokio_stream::iter(vec![
+                crate::proto::UploadJobArtifactRequest {
+                    payload: Some(crate::proto::upload_job_artifact_request::Payload::Metadata(
+                        oversized_chunk_meta,
+                    )),
+                },
+                crate::proto::UploadJobArtifactRequest {
+                    payload: Some(crate::proto::upload_job_artifact_request::Payload::Chunk(
+                        b"too-many-bytes".to_vec(),
+                    )),
+                },
+            ]),
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(overflow_err.code(), tonic::Code::InvalidArgument);
+
+    let huge_summary = format!("{{\"pad\":\"{}\"}}", "x".repeat(70_000));
+    let summary_err = worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: Some(huge_summary),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(summary_err.code(), tonic::Code::InvalidArgument);
 }

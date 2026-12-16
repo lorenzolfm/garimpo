@@ -7,8 +7,13 @@ use diesel::query_dsl::QueryDsl as _;
 pub const LIST_RUNS_LIMIT_MAX: u16 = 100;
 pub const JOBS_PER_RUN_MAX: u16 = 256;
 pub const ARTIFACTS_PER_QUERY_MAX: u16 = 500;
+pub const ARTIFACTS_PER_JOB_MAX: i64 = 64;
+pub const ARTIFACT_PAYLOAD_BYTES_MAX: usize = 16_777_216;
 pub const BATCH_TICK_LIMIT: u16 = 64;
 pub const RETENTION_BATCH_MAX: u16 = 500;
+
+const _: () = assert!(ARTIFACTS_PER_JOB_MAX > 0);
+const _: () = assert!(ARTIFACT_PAYLOAD_BYTES_MAX > 0);
 
 const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -424,6 +429,7 @@ pub enum RecordJobArtifactOutcome {
     AlreadyPresent(Box<JobArtifactRow>),
     StaleLease,
     Conflict,
+    TooManyArtifacts,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -463,6 +469,15 @@ pub async fn record_job_artifact_for_lease(
     input: &NewJobArtifact,
     payload: Option<&[u8]>,
 ) -> Result<RecordJobArtifactOutcome, crate::Error> {
+    assert!(input.metadata_json.is_object(), "artifact metadata_json must be a JSON object");
+    if let Some(bytes) = payload {
+        assert!(bytes.len() <= ARTIFACT_PAYLOAD_BYTES_MAX, "artifact payload exceeds max bytes");
+        assert_eq!(
+            i64::try_from(bytes.len()).ok(),
+            Some(*input.size_bytes),
+            "artifact payload length must match declared size_bytes",
+        );
+    }
     let now = connection.now();
     let active_states = [
         crate::types::JobState::Leased,
@@ -490,13 +505,30 @@ pub async fn record_job_artifact_for_lease(
         .load_at_most_one(connection)
         .await?;
     if let Some(existing) = existing {
+        let existing_payload_id: Option<crate::types::JobArtifactId> =
+            crate::schema::job_artifact_payloads::table
+                .filter(crate::schema::job_artifact_payloads::artifact_id.eq(existing.id))
+                .select(crate::schema::job_artifact_payloads::artifact_id)
+                .load_at_most_one(connection)
+                .await?;
+        let existing_has_payload = existing_payload_id.is_some();
         if existing.kind == input.kind
             && existing.size_bytes == input.size_bytes
             && existing.sha256 == input.sha256
+            && existing_has_payload == payload.is_some()
         {
             return Ok(RecordJobArtifactOutcome::AlreadyPresent(Box::new(existing)));
         }
         return Ok(RecordJobArtifactOutcome::Conflict);
+    }
+
+    let existing_count: i64 = crate::schema::job_artifacts::table
+        .filter(crate::schema::job_artifacts::job_id.eq(input.job_id))
+        .count()
+        .load_one(connection)
+        .await?;
+    if existing_count >= ARTIFACTS_PER_JOB_MAX {
+        return Ok(RecordJobArtifactOutcome::TooManyArtifacts);
     }
 
     let created = insert_job_artifact(connection, input).await?;
@@ -530,6 +562,20 @@ pub async fn get_artifact_with_payload(
         .select(crate::schema::job_artifact_payloads::content)
         .load_at_most_one(connection)
         .await?;
+    if let Some(bytes) = payload.as_ref() {
+        let len_i64 = i64::try_from(bytes.len()).ok();
+        if bytes.len() > ARTIFACT_PAYLOAD_BYTES_MAX || len_i64 != Some(*artifact.size_bytes) {
+            return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!(
+                    "artifact {} payload length {} disagrees with size_bytes {}",
+                    *artifact.id,
+                    bytes.len(),
+                    *artifact.size_bytes,
+                )
+                .into(),
+            )));
+        }
+    }
     Ok(Some(ArtifactWithPayload { job_public_id, artifact, payload }))
 }
 

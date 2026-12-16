@@ -4,6 +4,7 @@ use tracing::Instrument as _;
 
 const ARTIFACT_UPLOAD_CHUNK_BYTES: usize = 65_536;
 const ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const FUZZ_SUMMARY_JSON_BYTES_MAX: usize = 65_536;
 const DEFAULT_FUZZ_CPU_MILLICORES: u32 = 1_000;
 const DEFAULT_FUZZ_MEMORY_MIB: u32 = 1_024;
 const DEFAULT_FUZZ_DURATION_SECONDS: u32 = 1_800;
@@ -1481,16 +1482,29 @@ struct RawFuzzJobSpec {
 }
 
 fn fuzz_run_id(job: &crate::proto::Job, lease_id: i64) -> uuid::Uuid {
-    let base = job
-        .public_id
-        .as_deref()
-        .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
-        .unwrap_or_else(|| uuid::Uuid::from_u128(u128::try_from(job.id).unwrap_or(1)));
-    if lease_id <= 1 {
-        return base;
+    assert!(lease_id >= 1, "fuzz_run_id requires positive lease_id");
+    let parsed_public = job.public_id.as_deref().and_then(|raw| uuid::Uuid::parse_str(raw).ok());
+    if lease_id == 1
+        && let Some(public_id) = parsed_public
+    {
+        return public_id;
     }
-    let salt = u128::try_from(lease_id).unwrap_or(0);
-    uuid::Uuid::from_u128(base.as_u128() ^ salt)
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"garimpo-fuzz-run-id-v1");
+    if let Some(public_id) = parsed_public {
+        hasher.update(public_id.as_bytes());
+    } else {
+        hasher.update(job.id.to_be_bytes());
+    }
+    hasher.update(lease_id.to_be_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let derived = uuid::Uuid::from_bytes(bytes);
+    assert!(!derived.is_nil());
+    derived
 }
 
 fn build_fuzz_run_spec(
@@ -1510,9 +1524,15 @@ fn build_fuzz_run_spec(
     } else if let Some(binary) = raw.binary.filter(|bin| !bin.is_empty()) {
         let mut args = Vec::new();
         if let Some(max_len) = raw.max_len {
+            if max_len == 0 {
+                return Err("fuzz job max_len must be positive".to_owned());
+            }
             args.push(format!("-max_len={max_len}"));
         }
         if let Some(timeout_seconds) = raw.timeout_seconds {
+            if timeout_seconds == 0 {
+                return Err("fuzz job timeout_seconds must be positive".to_owned());
+            }
             args.push(format!("-timeout={timeout_seconds}"));
         }
         args.extend(raw.args);
@@ -1548,11 +1568,25 @@ fn build_fuzz_run_spec(
     })
 }
 
+fn upload_artifact_retry_action(status: &tonic::Status, attempt: u32) -> CompleteRetryAction {
+    if matches!(status.code(), tonic::Code::AlreadyExists | tonic::Code::ResourceExhausted) {
+        return CompleteRetryAction::Stop;
+    }
+    complete_retry_action(status, false, attempt)
+}
+
 async fn upload_job_artifact(
     client: &crate::agent::Client,
     metadata: crate::proto::UploadJobArtifactMetadata,
     payload: Option<&[u8]>,
 ) -> Result<String, tonic::Status> {
+    assert!(metadata.job_id > 0, "upload_job_artifact requires positive job_id");
+    assert!(metadata.lease_id > 0, "upload_job_artifact requires positive lease_id");
+    assert_eq!(
+        metadata.has_payload,
+        payload.is_some(),
+        "upload_job_artifact has_payload must match payload presence",
+    );
     for attempt in 1..=COMPLETE_ATTEMPTS {
         let mut messages = Vec::new();
         messages.push(crate::proto::UploadJobArtifactRequest {
@@ -1573,7 +1607,7 @@ async fn upload_job_artifact(
         request.set_timeout(ARTIFACT_UPLOAD_TIMEOUT);
         match client.clone().upload_job_artifact(request).await {
             Ok(response) => return Ok(response.into_inner().artifact_public_id),
-            Err(status) => match complete_retry_action(&status, false, attempt) {
+            Err(status) => match upload_artifact_retry_action(&status, attempt) {
                 CompleteRetryAction::RetryAfterBackoff(delay) => {
                     tracing::warn!(attempt, %status, "uploading job artifact failed; retrying");
                     tokio::time::sleep(delay).await;
@@ -1651,33 +1685,54 @@ fn build_fuzz_summary_json(
     target_name: &str,
     report: &crate::batch::StreamedBatchReport,
 ) -> String {
-    let crashes: Vec<serde_json::Value> = report
-        .crashes
-        .iter()
-        .map(|crash| {
-            serde_json::json!({
-                "relative_path": crash.relative_path,
-                "filename": crash.filename,
-                "size_bytes": crash.size_bytes,
-                "sha256_hex": crash.sha256_hex,
-                "kind": crash.kind.as_str(),
-            })
-        })
-        .collect();
     let mut summary = serde_json::Map::new();
     summary.insert("target".to_owned(), serde_json::json!(target_name));
     summary.insert("corpus_dir".to_owned(), serde_json::json!(report.corpus_dir));
     summary.insert("corpus_files".to_owned(), serde_json::json!(report.corpus_files));
     summary.insert("corpus_total_bytes".to_owned(), serde_json::json!(report.corpus_total_bytes));
     summary.insert("crash_count".to_owned(), serde_json::json!(report.crashes.len()));
-    summary.insert("crashes".to_owned(), serde_json::Value::Array(crashes));
+    summary.insert("crashes".to_owned(), serde_json::Value::Array(Vec::new()));
     if let Some(stats) = report.libfuzzer_report.as_ref().and_then(|parsed| parsed.stats) {
         summary.insert("executions".to_owned(), serde_json::json!(stats.executions));
         summary.insert("execs_per_sec".to_owned(), serde_json::json!(stats.execs_per_sec));
         summary.insert("coverage_edges".to_owned(), serde_json::json!(stats.coverage_edges));
         summary.insert("peak_rss_mb".to_owned(), serde_json::json!(stats.rss_mb));
     }
-    serde_json::Value::Object(summary).to_string()
+    let mut used_bytes = serde_json::Value::Object(summary.clone()).to_string().len();
+    let mut crashes = Vec::new();
+    for crash in &report.crashes {
+        let entry = serde_json::json!({
+            "relative_path": crash.relative_path,
+            "filename": crash.filename,
+            "size_bytes": crash.size_bytes,
+            "sha256_hex": crash.sha256_hex,
+            "kind": crash.kind.as_str(),
+        });
+        let extra = entry.to_string().len().saturating_add(1);
+        if used_bytes.saturating_add(extra) > FUZZ_SUMMARY_JSON_BYTES_MAX {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(extra);
+        crashes.push(entry);
+    }
+    summary.insert("crashes".to_owned(), serde_json::Value::Array(crashes));
+    let serialized = serde_json::Value::Object(summary).to_string();
+    assert!(
+        serialized.len() <= FUZZ_SUMMARY_JSON_BYTES_MAX,
+        "fuzz summary_json exceeded {} bytes: {}",
+        FUZZ_SUMMARY_JSON_BYTES_MAX,
+        serialized.len(),
+    );
+    serialized
+}
+
+fn is_permanent_batch_spec_error(error: &crate::batch::BatchError) -> bool {
+    matches!(
+        error,
+        crate::batch::BatchError::InvalidSpec(_)
+            | crate::batch::BatchError::Layout(_)
+            | crate::batch::BatchError::Runner(runner::RunnerError::InvalidSpec { .. })
+    )
 }
 
 async fn execute_fuzz(
@@ -1720,6 +1775,12 @@ async fn execute_fuzz(
                     ExecutionStats::default(),
                 );
             }
+            if is_permanent_batch_spec_error(&error) {
+                return (
+                    failed(None, format!("invalid fuzz job spec: {error}")),
+                    ExecutionStats::default(),
+                );
+            }
             return (
                 infra_failed(format!("fuzz job runner failed: {error}")),
                 ExecutionStats::default(),
@@ -1740,6 +1801,25 @@ async fn execute_fuzz(
                 upload_fuzz_artifacts(&context.client, job.id, lease_id, &report).await
             {
                 tracing::warn!(%error, "failed to upload fuzz artifacts after timeout");
+            }
+            if !report.crashes.is_empty() {
+                let summary = format!(
+                    "Fuzz target `{}` found {} crash(es) before timing out after {elapsed} \
+                     (corpus: {} files, {} bytes).",
+                    spec.target_name,
+                    report.crashes.len(),
+                    report.corpus_files,
+                    report.corpus_total_bytes,
+                );
+                return (
+                    Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(
+                        crate::proto::JobCrashedInput {
+                            exit_code: None,
+                            summary_markdown: Some(summary),
+                        },
+                    )),
+                    stats,
+                );
             }
             return (stopped(cause, context.options.job_timeout), stats);
         }
@@ -6771,5 +6851,67 @@ mod tests {
         assert!(env.iter().any(|entry| {
             entry["name"] == "GARIMPO_SEED_CORPUS_DIR" && entry["value"] == "/seeds/cbor_reader"
         }));
+    }
+
+    #[test]
+    fn fuzz_spec_rejects_zero_limits_and_derives_distinct_run_ids_and_retry_codes() {
+        let project =
+            crate::proto::Project { id: 7, slug: "fuzzdemo".to_owned(), ..Default::default() };
+        let run = crate::proto::Run {
+            id: 11,
+            project_id: 7,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..Default::default()
+        };
+        let mut job = crate::proto::Job {
+            id: 2,
+            public_id: None,
+            run_id: 11,
+            name: "fuzz:cbor_reader".to_owned(),
+            kind: i32::from(crate::proto::JobKind::Fuzz),
+            spec_json: serde_json::json!({
+                "binary": "/usr/local/bin/fuzz_cbor_reader",
+                "max_len": 0,
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert!(crate::job::build_fuzz_run_spec(&job, &run, &project, 1).is_err());
+
+        job.spec_json = serde_json::json!({
+            "binary": "/usr/local/bin/fuzz_cbor_reader",
+            "timeout_seconds": 0,
+        })
+        .to_string();
+        assert!(crate::job::build_fuzz_run_spec(&job, &run, &project, 1).is_err());
+
+        let fallback_lease_1 = crate::job::fuzz_run_id(&job, 1);
+        let fallback_lease_2 = crate::job::fuzz_run_id(&job, 2);
+        assert!(!fallback_lease_1.is_nil());
+        assert!(!fallback_lease_2.is_nil());
+        assert_ne!(fallback_lease_1, fallback_lease_2);
+
+        let public_id = uuid::Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0253);
+        job.public_id = Some(public_id.to_string());
+        assert_eq!(crate::job::fuzz_run_id(&job, 1), public_id);
+        let retry_id = crate::job::fuzz_run_id(&job, 2);
+        assert_ne!(retry_id, public_id);
+        assert!(!retry_id.is_nil());
+
+        assert_eq!(
+            crate::job::upload_artifact_retry_action(&tonic::Status::already_exists("dup"), 1),
+            crate::job::CompleteRetryAction::Stop,
+        );
+        assert_eq!(
+            crate::job::upload_artifact_retry_action(
+                &tonic::Status::resource_exhausted("too big"),
+                1,
+            ),
+            crate::job::CompleteRetryAction::Stop,
+        );
+        assert!(matches!(
+            crate::job::upload_artifact_retry_action(&tonic::Status::unavailable("down"), 1),
+            crate::job::CompleteRetryAction::RetryAfterBackoff(_),
+        ));
     }
 }

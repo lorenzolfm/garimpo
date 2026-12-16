@@ -4,6 +4,8 @@ pub const ARTIFACT_PAYLOAD_BYTES_MAX: usize = artifacts::report::CRASH_PAYLOAD_B
 pub const ARTIFACT_CHUNK_BYTES_MAX: usize = 65_536;
 
 const _: () = assert!(ARTIFACT_PAYLOAD_BYTES_MAX > 0);
+const _: () =
+    assert!(ARTIFACT_PAYLOAD_BYTES_MAX == database::queries::runs::ARTIFACT_PAYLOAD_BYTES_MAX);
 const _: () = assert!(ARTIFACT_CHUNK_BYTES_MAX > 0);
 
 #[must_use]
@@ -13,6 +15,7 @@ pub enum UploadJobArtifactOutcome {
     AlreadyPresent(Box<database::queries::runs::JobArtifactRow>),
     StaleLease,
     Conflict,
+    TooManyArtifacts,
     PayloadTooLarge,
     SizeMismatch,
     DigestMismatch,
@@ -120,32 +123,40 @@ pub enum GetArtifactPayloadOutcome {
     NotFound,
 }
 
+fn missing_or_null(object: &serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
+    object.get(key).is_none_or(serde_json::Value::is_null)
+}
+
 fn enrich_fuzz_spec(
     base_spec: &serde_json::Value,
     target: &database::queries::projects::TargetRow,
     fuzz_config: Option<&project_config::FuzzTarget>,
 ) -> serde_json::Value {
-    let mut object = base_spec.as_object().cloned().unwrap_or_default();
+    let Some(base_object) = base_spec.as_object() else {
+        unreachable!("trigger_run validates spec_json as a JSON object");
+    };
+    let mut object = base_object.clone();
     object.insert("target".to_owned(), serde_json::Value::String((*target.name).to_owned()));
     object.insert("cpu_millicores".to_owned(), serde_json::json!(*target.cpu_millicores));
     object.insert("memory_mib".to_owned(), serde_json::json!(*target.memory_mib));
-    if !object.contains_key("image")
+    if missing_or_null(&object, "image")
         && let Some(image) = target.image.as_ref()
     {
         object.insert("image".to_owned(), serde_json::Value::String((**image).to_owned()));
     }
-    if !object.contains_key("duration_seconds") && !object.contains_key("deadline_seconds") {
+    if missing_or_null(&object, "duration_seconds") && missing_or_null(&object, "deadline_seconds")
+    {
         object.insert(
             "duration_seconds".to_owned(),
             serde_json::json!(*target.default_duration_seconds),
         );
     }
     if let Some(config) = fuzz_config {
-        if !object.contains_key("binary") && !object.contains_key("command") {
+        if missing_or_null(&object, "binary") && missing_or_null(&object, "command") {
             object
                 .insert("binary".to_owned(), serde_json::Value::String(config.binary().to_owned()));
         }
-        if !object.contains_key("seed_corpus_dir")
+        if missing_or_null(&object, "seed_corpus_dir")
             && let Some(seed_dir) = config.seed_corpus_dir()
         {
             object.insert(
@@ -153,17 +164,17 @@ fn enrich_fuzz_spec(
                 serde_json::Value::String(seed_dir.to_owned()),
             );
         }
-        if !object.contains_key("max_len")
+        if missing_or_null(&object, "max_len")
             && let Some(max_len) = config.max_len()
         {
             object.insert("max_len".to_owned(), serde_json::json!(max_len));
         }
-        if !object.contains_key("timeout_seconds")
+        if missing_or_null(&object, "timeout_seconds")
             && let Some(timeout_seconds) = config.timeout_seconds()
         {
             object.insert("timeout_seconds".to_owned(), serde_json::json!(timeout_seconds));
         }
-        if !object.contains_key("stop_on_crash") {
+        if missing_or_null(&object, "stop_on_crash") {
             object.insert("stop_on_crash".to_owned(), serde_json::json!(config.stop_on_crash()));
         }
     }
@@ -202,7 +213,17 @@ pub async fn trigger_run(
                 .config_override_toml
                 .as_ref()
                 .or(project.synced_config_toml.as_ref())
-                .and_then(|toml| project_config::parse(toml).ok());
+                .and_then(|toml| match project_config::parse(toml) {
+                    Ok(config) => Some(config),
+                    Err(error) => {
+                        tracing::warn!(
+                            project = %*project.slug,
+                            %error,
+                            "stored project config failed to parse during trigger_run",
+                        );
+                        None
+                    },
+                });
 
             let mut resolved_targets = Vec::with_capacity(request.jobs.len());
             for job in &request.jobs {
@@ -580,6 +601,9 @@ pub async fn record_job_artifact_for_lease(
         },
         database::queries::runs::RecordJobArtifactOutcome::Conflict => {
             UploadJobArtifactOutcome::Conflict
+        },
+        database::queries::runs::RecordJobArtifactOutcome::TooManyArtifacts => {
+            UploadJobArtifactOutcome::TooManyArtifacts
         },
     })
 }

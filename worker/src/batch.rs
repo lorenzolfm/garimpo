@@ -14,6 +14,9 @@ const LOG_CHUNK_BYTES: usize = 65_536;
 const PARSED_LOG_BYTES_MAX: usize = 2 * 1024 * 1024;
 const SPEC_FILE_BYTES_MAX: usize = 1024 * 1024;
 const CRASH_ARTIFACT_BYTES_MAX: usize = artifacts::report::CRASH_PAYLOAD_BYTES_MAX;
+const CRASH_ARTIFACTS_PER_JOB_MAX: usize = 60;
+const CRASH_TOTAL_PAYLOAD_BYTES_MAX: usize = 64 * 1024 * 1024;
+const ABANDON_LOG_DRAIN_CHUNKS_MAX: usize = 16;
 
 const _: () = assert!(POLL_ITERATIONS_MAX > 0);
 const _: () = assert!(!DEFAULT_POLL_INTERVAL.is_zero());
@@ -22,6 +25,9 @@ const _: () = assert!(LOG_READ_CHUNKS_MAX > 0);
 const _: () = assert!(PARSED_LOG_BYTES_MAX > 0);
 const _: () = assert!(SPEC_FILE_BYTES_MAX > 0);
 const _: () = assert!(CRASH_ARTIFACT_BYTES_MAX > 0);
+const _: () = assert!(CRASH_ARTIFACTS_PER_JOB_MAX > 0);
+const _: () = assert!(CRASH_TOTAL_PAYLOAD_BYTES_MAX >= CRASH_ARTIFACT_BYTES_MAX);
+const _: () = assert!(ABANDON_LOG_DRAIN_CHUNKS_MAX > 0);
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecordedCrash {
@@ -330,20 +336,23 @@ async fn pump_available_logs<R: runner::Runner>(
     logs: &crate::upload::Sender,
     max_chunks: usize,
 ) -> Result<(), BatchError> {
+    assert!(max_chunks > 0, "pump_available_logs requires a positive chunk budget");
     for _ in 0..max_chunks {
-        let chunk = match backend.read_logs(handle, *offset, LOG_CHUNK_BYTES).await {
+        let previous_offset = *offset;
+        let chunk = match backend.read_logs(handle, previous_offset, LOG_CHUNK_BYTES).await {
             Ok(chunk) => chunk,
             Err(runner::RunnerError::NotFound { .. }) => break,
             Err(error) => return Err(BatchError::Runner(error)),
         };
         assert!(chunk.bytes.len() <= LOG_CHUNK_BYTES);
-        if !chunk.bytes.is_empty() {
-            assert!(chunk.next_offset >= *offset);
+        assert!(chunk.next_offset >= previous_offset);
+        let chunk_empty = chunk.bytes.is_empty();
+        if !chunk_empty {
             append_bounded_log(captured, &chunk.bytes);
             logs.send(crate::upload::Stream::Stdout, chunk.bytes).await;
             *offset = chunk.next_offset;
         }
-        if chunk.complete || chunk.next_offset == *offset {
+        if chunk.complete || chunk_empty || chunk.next_offset == previous_offset {
             break;
         }
     }
@@ -426,25 +435,37 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         return Err(BatchError::PollLimitExceeded);
     };
 
-    if let Err(error) = pump_available_logs(
-        backend,
-        &handle,
-        &mut log_offset,
-        &mut log_bytes,
-        logs,
-        LOG_READ_CHUNKS_MAX,
-    )
-    .await
+    let abandoned = matches!(
+        stopped_by,
+        Some(
+            crate::process::StopCause::Cancelled
+                | crate::process::StopCause::Shutdown
+                | crate::process::StopCause::LeaseLost
+        )
+    );
+    let drain_chunks = if abandoned { ABANDON_LOG_DRAIN_CHUNKS_MAX } else { LOG_READ_CHUNKS_MAX };
+    if let Err(error) =
+        pump_available_logs(backend, &handle, &mut log_offset, &mut log_bytes, logs, drain_chunks)
+            .await
     {
         tracing::warn!(%error, handle = %handle, "final batch log drain failed");
     }
 
     let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
-    verify_no_symlink_components(data_root, corpus_rel.as_str())?;
-    verify_no_symlink_components(data_root, crashes_rel.as_str())?;
+    if abandoned {
+        return Ok(StreamedBatchReport {
+            handle: handle.as_str().to_owned(),
+            state,
+            stopped_by,
+            logs: logs_text,
+            corpus_dir: corpus_rel.as_str().to_owned(),
+            corpus_files: 0,
+            corpus_total_bytes: 0,
+            crashes: Vec::new(),
+            libfuzzer_report: None,
+        });
+    }
 
-    let corpus_path = data_root.join(corpus_rel.as_str());
-    let (corpus_files, corpus_total_bytes) = scan_corpus_dir(&corpus_path)?;
     let libfuzzer_report = if spec.kind == runner::RunKind::Fuzz {
         Some(artifacts::libfuzzer::parse_log(&logs_text))
     } else {
@@ -454,7 +475,23 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         .as_ref()
         .and_then(|report| report.crash_kind)
         .unwrap_or(artifacts::libfuzzer::CrashKind::Crash);
-    let crashes = collect_crashes(data_root, &data_root.join(crashes_rel.as_str()), fallback_kind)?;
+    let scan_root = data_root.to_path_buf();
+    let scan_corpus_rel = corpus_rel.as_str().to_owned();
+    let scan_crashes_rel = crashes_rel.as_str().to_owned();
+    let (corpus_files, corpus_total_bytes, crashes) = tokio::task::spawn_blocking(move || {
+        verify_no_symlink_components(&scan_root, &scan_corpus_rel)?;
+        verify_no_symlink_components(&scan_root, &scan_crashes_rel)?;
+        let corpus_path = scan_root.join(&scan_corpus_rel);
+        let (corpus_files, corpus_total_bytes) = scan_corpus_dir(&corpus_path)?;
+        let crashes =
+            collect_crashes(&scan_root, &scan_root.join(&scan_crashes_rel), fallback_kind)?;
+        Ok::<_, BatchError>((corpus_files, corpus_total_bytes, crashes))
+    })
+    .await
+    .map_err(|error| BatchError::Io {
+        context: "join batch artifact scan",
+        source: std::io::Error::other(error),
+    })??;
 
     Ok(StreamedBatchReport {
         handle: handle.as_str().to_owned(),
@@ -712,6 +749,17 @@ fn infer_crash_kind(
     fallback
 }
 
+fn format_sha256_hex(digest: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &byte in digest {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    assert_eq!(out.len(), 64);
+    out
+}
+
 fn collect_crashes(
     data_root: &std::path::Path,
     crashes_dir: &std::path::Path,
@@ -731,7 +779,99 @@ fn collect_crashes(
             return Err(BatchError::Io { context: "stat crashes directory", source });
         },
     }
+    let mut paths: Vec<(String, String, std::path::PathBuf)> = Vec::new();
+    let mut entries = std::fs::read_dir(crashes_dir)
+        .map_err(|source| BatchError::Io { context: "read crashes directory", source })?;
+    for _ in 0..DIR_ENTRIES_MAX {
+        let Some(entry) = entries.next() else {
+            break;
+        };
+        let entry =
+            entry.map_err(|source| BatchError::Io { context: "read crash entry", source })?;
+        let file_type = entry
+            .file_type()
+            .map_err(|source| BatchError::Io { context: "stat crash entry", source })?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let rel_path = path.strip_prefix(data_root).map_err(|error| {
+            BatchError::UnsafePath(format!("crash path escaped data root: {error}"))
+        })?;
+        let Some(rel) = rel_path.to_str() else {
+            return Err(BatchError::UnsafePath("crash path is not valid UTF-8".to_owned()));
+        };
+        let Some(filename) = entry.file_name().to_str().map(str::to_owned) else {
+            return Err(BatchError::UnsafePath("crash filename is not valid UTF-8".to_owned()));
+        };
+        let relative_path =
+            artifacts::layout::RelativePath::parse(rel).map_err(BatchError::Layout)?;
+        paths.push((relative_path.as_str().to_owned(), filename, path));
+    }
+    if entries.next().is_some() {
+        return Err(BatchError::LimitExceeded("crashes directory entry count exceeds maximum"));
+    }
+    paths.sort_by(|left, right| left.0.cmp(&right.0));
+
     let mut crashes: Vec<CollectedCrash> = Vec::new();
+    let mut total_payload_bytes = 0_usize;
+    for (relative_path, filename, path) in paths {
+        if crashes.len() >= CRASH_ARTIFACTS_PER_JOB_MAX {
+            tracing::warn!(
+                limit = CRASH_ARTIFACTS_PER_JOB_MAX,
+                "crash artifact count reached per-job collection cap; skipping remaining files",
+            );
+            break;
+        }
+        let payload =
+            read_bounded_regular_file(&path, CRASH_ARTIFACT_BYTES_MAX, "read crash artifact")?;
+        if total_payload_bytes.saturating_add(payload.len()) > CRASH_TOTAL_PAYLOAD_BYTES_MAX {
+            tracing::warn!(
+                limit = CRASH_TOTAL_PAYLOAD_BYTES_MAX,
+                relative_path,
+                "crash payload total reached per-job memory cap; skipping remaining files",
+            );
+            break;
+        }
+        total_payload_bytes = total_payload_bytes.saturating_add(payload.len());
+        let sha256: [u8; 32] = sha2::Sha256::digest(&payload).into();
+        let sha256_hex = format_sha256_hex(&sha256);
+        let size_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        let kind = infer_crash_kind(&filename, fallback_kind);
+        crashes.push(CollectedCrash {
+            relative_path,
+            filename,
+            size_bytes,
+            sha256,
+            sha256_hex,
+            kind,
+            payload,
+        });
+    }
+    assert!(crashes.len() <= CRASH_ARTIFACTS_PER_JOB_MAX);
+    assert!(total_payload_bytes <= CRASH_TOTAL_PAYLOAD_BYTES_MAX);
+    Ok(crashes)
+}
+
+fn scan_crashes(
+    data_root: &std::path::Path,
+    crashes_dir: &std::path::Path,
+) -> Result<Vec<RecordedCrash>, BatchError> {
+    match std::fs::symlink_metadata(crashes_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(BatchError::UnsafePath(format!(
+                    "crashes path is not a regular directory: {}",
+                    crashes_dir.display()
+                )));
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(BatchError::Io { context: "stat crashes directory", source });
+        },
+    }
+    let mut crashes: Vec<RecordedCrash> = Vec::new();
     let mut entries = std::fs::read_dir(crashes_dir)
         .map_err(|source| BatchError::Io { context: "read crashes directory", source })?;
     for _ in 0..DIR_ENTRIES_MAX {
@@ -754,25 +894,17 @@ fn collect_crashes(
         let Some(rel) = rel_path.to_str() else {
             return Err(BatchError::UnsafePath("crash path is not valid UTF-8".to_owned()));
         };
-        let Some(filename) = entry.file_name().to_str().map(str::to_owned) else {
-            return Err(BatchError::UnsafePath("crash filename is not valid UTF-8".to_owned()));
-        };
         let relative_path =
             artifacts::layout::RelativePath::parse(rel).map_err(BatchError::Layout)?;
-        let payload =
+        let bytes =
             read_bounded_regular_file(&path, CRASH_ARTIFACT_BYTES_MAX, "read crash artifact")?;
-        let sha256: [u8; 32] = sha2::Sha256::digest(&payload).into();
-        let sha256_hex = artifacts::layout::Sha256Hex::digest(&payload).as_str().to_owned();
-        let size_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-        let kind = infer_crash_kind(&filename, fallback_kind);
-        crashes.push(CollectedCrash {
+        let sha256: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+        let sha256_hex = format_sha256_hex(&sha256);
+        let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        crashes.push(RecordedCrash {
             relative_path: relative_path.as_str().to_owned(),
-            filename,
             size_bytes,
-            sha256,
             sha256_hex,
-            kind,
-            payload,
         });
     }
     if entries.next().is_some() {
@@ -780,22 +912,6 @@ fn collect_crashes(
     }
     crashes.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(crashes)
-}
-
-fn scan_crashes(
-    data_root: &std::path::Path,
-    crashes_dir: &std::path::Path,
-) -> Result<Vec<RecordedCrash>, BatchError> {
-    let collected =
-        collect_crashes(data_root, crashes_dir, artifacts::libfuzzer::CrashKind::Crash)?;
-    Ok(collected
-        .into_iter()
-        .map(|crash| RecordedCrash {
-            relative_path: crash.relative_path,
-            size_bytes: crash.size_bytes,
-            sha256_hex: crash.sha256_hex,
-        })
-        .collect())
 }
 
 #[cfg(test)]
@@ -1027,5 +1143,139 @@ mod tests {
             assert!(!runner.was_cancelled(), "{backend:?}");
             assert_eq!(tokio::time::Instant::now(), runner.started_at + budget, "{backend:?}");
         }
+    }
+
+    struct MultiChunkLogRunner {
+        payload: Vec<u8>,
+    }
+
+    impl runner::Runner for MultiChunkLogRunner {
+        fn submit<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            spec: &'life1 runner::RunSpec,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<runner::JobHandle, runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let handle = runner::JobHandle::for_run(spec.run_id);
+            Box::pin(async move { Ok(handle) })
+        }
+
+        fn poll<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _handle: &'life1 runner::JobHandle,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<runner::JobState, runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(runner::JobState::Succeeded) })
+        }
+
+        fn cancel<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _handle: &'life1 runner::JobHandle,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn read_logs<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _handle: &'life1 runner::JobHandle,
+            offset: u64,
+            max_bytes: usize,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<runner::LogChunk, runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                let start =
+                    usize::try_from(offset).unwrap_or(self.payload.len()).min(self.payload.len());
+                let end = start.saturating_add(max_bytes).min(self.payload.len());
+                let bytes = self.payload[start..end].to_vec();
+                let next_offset = u64::try_from(end).unwrap_or(u64::MAX);
+                Ok(runner::LogChunk { bytes, next_offset, complete: end >= self.payload.len() })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn pump_available_logs_drains_multiple_chunks_and_collect_crashes_respects_cap() {
+        let mut big_log = vec![b'a'; crate::batch::LOG_CHUNK_BYTES * 2 + 128];
+        big_log.extend_from_slice(
+            b"\n#4096\tDONE   cov: 128 ft: 256 corp: 2/16b exec/s: 2048 rss: 64Mb\n",
+        );
+        let backend = MultiChunkLogRunner { payload: big_log.clone() };
+        let handle = runner::JobHandle::for_run(uuid::Uuid::new_v4());
+        let (tx, mut rx) = crate::upload::channel();
+        let drain_rx = tokio::spawn(async move {
+            let mut received = Vec::new();
+            while let Some((_stream, chunk)) = rx.recv().await {
+                received.extend_from_slice(&chunk);
+            }
+            received
+        });
+        let mut offset = 0_u64;
+        let mut captured = Vec::new();
+        crate::batch::pump_available_logs(&backend, &handle, &mut offset, &mut captured, &tx, 16)
+            .await
+            .unwrap();
+        drop(tx);
+        let received = drain_rx.await.unwrap();
+        assert_eq!(received, big_log);
+        assert_eq!(captured, big_log);
+        assert_eq!(offset, u64::try_from(big_log.len()).unwrap());
+        let parsed = artifacts::libfuzzer::parse_log(&String::from_utf8_lossy(&captured));
+        assert_eq!(parsed.stats.unwrap().executions, 4096);
+
+        let dir = crate::nix::TempDirGuard::create("garimpo-worker-crash-cap").unwrap();
+        let crashes_dir = dir.path().join("projects/demo/crashes/run1");
+        std::fs::create_dir_all(&crashes_dir).unwrap();
+        for index in 0..(crate::batch::CRASH_ARTIFACTS_PER_JOB_MAX + 5) {
+            std::fs::write(crashes_dir.join(format!("crash-{index:04}")), b"boom").unwrap();
+        }
+        let collected = crate::batch::collect_crashes(
+            dir.path(),
+            &crashes_dir,
+            artifacts::libfuzzer::CrashKind::Crash,
+        )
+        .unwrap();
+        assert_eq!(collected.len(), crate::batch::CRASH_ARTIFACTS_PER_JOB_MAX);
+        assert_eq!(collected[0].filename, "crash-0000");
+        assert_eq!(collected[crate::batch::CRASH_ARTIFACTS_PER_JOB_MAX - 1].filename, "crash-0059");
     }
 }

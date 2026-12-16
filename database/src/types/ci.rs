@@ -231,6 +231,23 @@ sql_enum! {
     }
 }
 
+impl JobState {
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::Queued | Self::Leased | Self::Running | Self::Stopping => false,
+            Self::Succeeded
+            | Self::Failed
+            | Self::Cancelled
+            | Self::TimedOut
+            | Self::WorkerLost
+            | Self::Crashed
+            | Self::Incomplete
+            | Self::Preempted => true,
+        }
+    }
+}
+
 sql_enum! {
     pub JobLogStream as crate::schema::sql_types::JobLogStream, "job_log_stream" {
         Stdout => "stdout",

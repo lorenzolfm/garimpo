@@ -13,6 +13,7 @@ pub const ENV_VARS_MAX: usize = 256;
 pub const METADATA_VALUE_BYTES_MAX: usize = 256;
 pub const IMAGE_BYTES_MAX: usize = 512;
 pub const DATA_MOUNT_PATH_BYTES_MAX: usize = 256;
+pub const SEED_CORPUS_DIR_BYTES_MAX: usize = 512;
 pub const ENV_KEY_BYTES_MAX: usize = 128;
 pub const ENV_VALUE_BYTES_MAX: usize = 16 * 1024;
 
@@ -94,6 +95,7 @@ const _: () = assert!(DNS_LABEL_MAX_LEN == 63);
 const _: () = assert!(DNS_SUBDOMAIN_MAX_LEN == 253);
 const _: () = assert!(JOB_HANDLE_PREFIX.len() + UUID_SIMPLE_HEX_LEN <= DNS_LABEL_MAX_LEN);
 const _: () = assert!(COMMAND_PARTS_MAX > 0);
+const _: () = assert!(SEED_CORPUS_DIR_BYTES_MAX >= DATA_MOUNT_PATH_BYTES_MAX);
 const _: () = assert!(ARGS_MAX > 0);
 const _: () = assert!(ENV_VARS_MAX > 0);
 const _: () = assert!(all_non_empty_and_distinct(&RESERVED_ENV_KEYS));
@@ -375,10 +377,10 @@ fn validate_seed_corpus_dir(path: &str) -> Result<(), crate::error::RunnerError>
             reason: "must be an absolute path starting with '/'".to_owned(),
         });
     }
-    if path.len() > DATA_MOUNT_PATH_BYTES_MAX {
+    if path.len() > SEED_CORPUS_DIR_BYTES_MAX {
         return Err(crate::error::RunnerError::InvalidSpec {
             field: "seed_corpus_dir",
-            reason: format!("must be at most {DATA_MOUNT_PATH_BYTES_MAX} bytes"),
+            reason: format!("must be at most {SEED_CORPUS_DIR_BYTES_MAX} bytes"),
         });
     }
     if path.chars().any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\') {

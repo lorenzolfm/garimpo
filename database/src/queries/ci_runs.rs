@@ -483,6 +483,7 @@ impl JobRecord {
                 if worker_id.is_some()
                     || lease_expires_at.is_some()
                     || started_at.is_some()
+                    || stopping_at.is_some()
                     || finished_at.is_some()
                     || exit_code.is_some()
                     || summary_markdown.is_some()
@@ -501,11 +502,13 @@ impl JobRecord {
                     None,
                     None,
                     None,
+                    None,
                 ) = (
                     worker_id,
                     positive_lease,
                     lease_expires_at,
                     started_at,
+                    stopping_at,
                     finished_at,
                     exit_code,
                     summary_markdown,
@@ -1854,7 +1857,8 @@ pub async fn lease_next_job(
         .await?;
     let active_ci_leases = active_kinds.iter().filter(|row| !row.kind.is_batch()).count();
     let active_batch_leases = active_kinds.iter().filter(|row| row.kind.is_batch()).count();
-    let ci_limit = usize::try_from(worker.max_concurrency.get()).unwrap_or(0);
+    let ci_limit = usize::try_from(worker.max_concurrency.get())
+        .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
     let has_ci_capacity = active_ci_leases < ci_limit;
     let has_batch_capacity =
         worker.cap_fuzz.unwrap_or(false) && active_batch_leases < BATCH_CONCURRENCY_MAX;
@@ -3265,6 +3269,7 @@ pub async fn rerun_job(
     let Ok(next_max_attempts) = crate::types::ci::MaxAttempts::try_new(needed) else {
         return Ok(RerunJobOutcome::MaxAttemptsReached);
     };
+    let empty_summary = serde_json::json!({});
     let requeued: JobRow = diesel::update(
         crate::schema::jobs::table
             .filter(crate::schema::jobs::id.eq(job_id))
@@ -3280,6 +3285,7 @@ pub async fn rerun_job(
         crate::schema::jobs::finished_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::exit_code.eq(None::<i32>),
         crate::schema::jobs::summary_markdown.eq(None::<crate::types::ci::SummaryMarkdown>),
+        crate::schema::jobs::summary_json.eq(&empty_summary),
         crate::schema::jobs::updated_at.eq(now),
     ))
     .returning(JobRow::as_select())

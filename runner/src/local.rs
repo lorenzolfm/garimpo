@@ -553,10 +553,12 @@ impl Drop for SpawningGuard {
     }
 }
 
-fn signal_child_group(child: &tokio::process::Child, signal: rustix::process::Signal) {
-    let Some(pid) =
-        child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw)
-    else {
+fn child_process_group(child: &tokio::process::Child) -> Option<rustix::process::Pid> {
+    child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw)
+}
+
+fn signal_process_group(group: Option<rustix::process::Pid>, signal: rustix::process::Signal) {
+    let Some(pid) = group else {
         return;
     };
     match rustix::process::kill_process_group(pid, signal) {
@@ -568,14 +570,15 @@ fn signal_child_group(child: &tokio::process::Child, signal: rustix::process::Si
 }
 
 async fn terminate_child(child: &mut tokio::process::Child) {
-    signal_child_group(child, rustix::process::Signal::TERM);
+    let group = child_process_group(child);
+    signal_process_group(group, rustix::process::Signal::TERM);
     match tokio::time::timeout(LOCAL_TERM_GRACE, child.wait()).await {
         Ok(Ok(_)) => {},
         Ok(Err(error)) => {
             tracing::warn!(%error, "failed to wait for terminated local runner child process");
         },
         Err(_) => {
-            signal_child_group(child, rustix::process::Signal::KILL);
+            signal_process_group(group, rustix::process::Signal::KILL);
             if let Err(error) = child.kill().await {
                 tracing::warn!(%error, "failed to kill local runner child process");
             }
@@ -584,7 +587,7 @@ async fn terminate_child(child: &mut tokio::process::Child) {
             }
         },
     }
-    signal_child_group(child, rustix::process::Signal::KILL);
+    signal_process_group(group, rustix::process::Signal::KILL);
 }
 
 fn map_exit_status(
