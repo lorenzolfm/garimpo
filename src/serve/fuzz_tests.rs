@@ -855,29 +855,37 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
         .into_inner();
     let probe_bearer = paired_probe.bearer_token;
 
-    let first_lease = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &probe_bearer))
-        .await
-        .unwrap()
-        .into_inner()
-        .assignment
-        .expect("CI job must lease ahead of older fuzz job");
+    let mut probe = async || {
+        let request =
+            bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &probe_bearer);
+        tokio::time::timeout(std::time::Duration::from_secs(5), worker_client.lease_job(request))
+            .await
+            .expect("lease poll must skip busy rows")
+            .unwrap()
+            .into_inner()
+            .assignment
+    };
+    let run_id = priority_ci_run.run.as_ref().unwrap().id;
+    let mut db = served.look().await.unwrap();
+    let lock = db.transaction().await.unwrap();
+    lock.query_one("SELECT id FROM runs WHERE id = $1 FOR UPDATE", &[&run_id]).await.unwrap();
+    assert!(probe().await.is_none(), "a busy CI run still takes priority over fuzz");
+    lock.rollback().await.unwrap();
+
+    let first_lease = probe().await.expect("CI job must lease ahead of older fuzz job");
     assert_eq!(first_lease.job.as_ref().unwrap().name, "ci-priority-1");
 
-    let blocked_while_ci_queued = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &probe_bearer))
+    let lock = db.transaction().await.unwrap();
+    lock.query_one("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", &[&priority_ci_run.jobs[1].id])
         .await
-        .unwrap()
-        .into_inner()
-        .assignment;
-    assert!(
-        blocked_while_ci_queued.is_none(),
-        "must not lease fuzz job while a CI job is still queued"
-    );
+        .unwrap();
+    assert!(probe().await.is_none(), "a busy CI job still takes priority at capacity");
+    lock.rollback().await.unwrap();
+    assert!(probe().await.is_none(), "must not lease fuzz while a CI job is still queued");
 
     control
         .cancel_run(crate::proto::CancelRunRequest {
-            run_id: priority_ci_run.run.as_ref().unwrap().id,
+            run_id,
             reason: Some(crate::proto::cancel_run_request::Reason::UserRequested(())),
         })
         .await

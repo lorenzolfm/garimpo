@@ -222,7 +222,8 @@ fn secret_feature_status(error: &features::ci_projects::SecretError) -> tonic::S
             tracing::error!(%error, "secret seal error");
             tonic::Status::internal("internal error")
         },
-        features::ci_projects::SecretError::Open(error) => {
+        features::ci_projects::SecretError::Open(_)
+        | features::ci_projects::SecretError::OpenCancelled(_) => {
             tracing::error!(%error, "secret open error");
             tonic::Status::internal("internal error")
         },

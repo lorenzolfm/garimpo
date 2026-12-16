@@ -270,10 +270,7 @@ pub async fn lease_job(
 ) -> Result<LeaseAssignmentOutcome, crate::ci_projects::SecretError> {
     let secret_limit = std::num::NonZeroU16::new(crate::ci_projects::SECRETS_PER_PROJECT_MAX)
         .unwrap_or_else(|| unreachable!());
-    let open_error: std::sync::Arc<std::sync::Mutex<Option<seal::OpenError>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
-    let open_error_write = std::sync::Arc::clone(&open_error);
-    let written = pool
+    let assignment = pool
         .write(async move |connection| {
             let leased =
                 database::queries::ci_runs::lease_next_job(connection, worker_id, lease_ttl)
@@ -306,72 +303,68 @@ pub async fn lease_job(
                             &leased.run.ref_name,
                         )
                     {
-                        let stored =
-                            database::queries::ci_projects::list_project_secrets_for_deploy_ref(
-                                connection,
-                                leased.run.project_id,
-                                &deploy_ref,
-                                secret_limit,
-                            )
-                            .await?;
-                        match crate::ci_projects::decrypt_secrets(&cipher, stored) {
-                            Ok(decrypted) => decrypted,
-                            Err(error) => {
-                                *open_error_write
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                                    Some(error);
-                                return Err(
-                                    database::queries::ci_projects::sealed_secret_open_error(
-                                        format!("failed to decrypt project secret: {error}"),
-                                    ),
-                                );
-                            },
-                        }
+                        database::queries::ci_projects::list_project_secrets_for_deploy_ref(
+                            connection,
+                            leased.run.project_id,
+                            &deploy_ref,
+                            secret_limit,
+                        )
+                        .await?
                     } else {
                         Vec::new()
                     };
-                    LeaseAssignmentOutcome::Assigned { leased, project, secrets }
+                    std::ops::ControlFlow::Continue((leased, project, secrets))
                 },
                 database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob => {
-                    LeaseAssignmentOutcome::NoEligibleJob
+                    std::ops::ControlFlow::Break(LeaseAssignmentOutcome::NoEligibleJob)
                 },
                 database::queries::ci_runs::LeaseJobOutcome::WorkerNotEligible => {
-                    LeaseAssignmentOutcome::WorkerNotEligible
+                    std::ops::ControlFlow::Break(LeaseAssignmentOutcome::WorkerNotEligible)
                 },
                 database::queries::ci_runs::LeaseJobOutcome::AtCapacity => {
-                    LeaseAssignmentOutcome::AtCapacity
+                    std::ops::ControlFlow::Break(LeaseAssignmentOutcome::AtCapacity)
                 },
             };
             Ok(outcome)
         })
-        .await;
-    match written {
-        Ok(outcome) => {
-            if let LeaseAssignmentOutcome::Assigned { ref leased, ref project, .. } = outcome {
-                let span = tracing::Span::current();
-                span.record("run_id", *leased.run.id);
-                span.record("job_id", *leased.job.id);
-                span.record("project", project.slug.as_str());
-                crate::metrics::record_job_queue_wait(crate::metrics::JobQueueWait {
-                    project_slug: &project.slug,
-                    check_name: &leased.job.name,
-                    worker_name: &leased.worker_name,
-                    queued_at: leased.queued_at,
-                    leased_at: leased.job.updated_at,
-                });
-            }
-            Ok(outcome)
-        },
-        Err(error) => {
-            if let Some(open_err) =
-                open_error.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()
-            {
-                return Err(crate::ci_projects::SecretError::Open(open_err));
-            }
-            Err(crate::ci_projects::SecretError::Database(error))
-        },
-    }
+        .await?;
+    let (leased, project, stored) = match assignment {
+        std::ops::ControlFlow::Break(outcome) => return Ok(outcome),
+        std::ops::ControlFlow::Continue(assignment) => assignment,
+    };
+    let span = tracing::Span::current();
+    span.record("run_id", *leased.run.id);
+    span.record("job_id", *leased.job.id);
+    span.record("project", project.slug.as_str());
+    let secrets = if stored.is_empty() {
+        Vec::new()
+    } else {
+        let opened = crate::admins::off_the_workers(move || {
+            crate::ci_projects::decrypt_secrets(&cipher, stored)
+        })
+        .await
+        .map_err(|cancelled| crate::ci_projects::SecretError::OpenCancelled(cancelled.0))
+        .and_then(|result| result.map_err(crate::ci_projects::SecretError::Open));
+        match opened {
+            Ok(secrets) => secrets,
+            Err(error) => {
+                if let Err(release_error) =
+                    release_unstarted_lease(pool, worker_id, leased.job.id, leased.lease_id).await
+                {
+                    tracing::error!(%release_error, "failed to release lease after secret error");
+                }
+                return Err(error);
+            },
+        }
+    };
+    crate::metrics::record_job_queue_wait(crate::metrics::JobQueueWait {
+        project_slug: &project.slug,
+        check_name: &leased.job.name,
+        worker_name: &leased.worker_name,
+        queued_at: leased.queued_at,
+        leased_at: leased.job.updated_at,
+    });
+    Ok(LeaseAssignmentOutcome::Assigned { leased, project, secrets })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

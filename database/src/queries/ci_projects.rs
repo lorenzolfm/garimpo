@@ -13,11 +13,6 @@ const REPO_FULL_NAME_SEPARATOR: &str = "/";
 const _: () = assert!(DISABLE_BATCH_MAX >= DECLARED_PROJECTS_MAX);
 const _: () = assert!(DECLARED_PROJECTS_MAX.checked_mul(PROJECT_MATCH_KEYS_PER_ENTRY).is_some());
 
-#[must_use]
-pub fn sealed_secret_open_error(message: String) -> crate::Error {
-    crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Project {
     pub id: crate::types::ProjectId,
