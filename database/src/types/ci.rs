@@ -129,6 +129,7 @@ sql_enum! {
         PullRequest => "pull_request",
         Manual => "manual",
         Schedule => "schedule",
+        Idle => "idle",
     }
 }
 
@@ -147,6 +148,7 @@ impl RunTriggerEvent {
                 | (Self::PullRequest, Self::PullRequest)
                 | (Self::Manual, Self::Manual)
                 | (Self::Schedule, Self::Schedule)
+                | (Self::Idle, Self::Idle)
         )
     }
 }
@@ -183,6 +185,16 @@ sql_enum! {
     }
 }
 
+impl RunState {
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::Pending | Self::Running => false,
+            Self::Succeeded | Self::Failed | Self::Cancelled => true,
+        }
+    }
+}
+
 sql_enum! {
     pub RunCancelReason as crate::schema::sql_types::RunCancelReason, "run_cancel_reason" {
         UserRequested => "user_requested",
@@ -197,6 +209,18 @@ sql_enum! {
         NixEval => "nix_eval",
         NixBuild => "nix_build",
         Step => "step",
+        Fuzz => "fuzz",
+        Mutation => "mutation",
+    }
+}
+
+impl JobKind {
+    pub const CI: [Self; 3] = [Self::NixEval, Self::NixBuild, Self::Step];
+    pub const BATCH: [Self; 2] = [Self::Fuzz, Self::Mutation];
+
+    #[must_use]
+    pub const fn is_batch(self) -> bool {
+        matches!(self, Self::Fuzz | Self::Mutation)
     }
 }
 
@@ -205,11 +229,32 @@ sql_enum! {
         Queued => "queued",
         Leased => "leased",
         Running => "running",
+        Stopping => "stopping",
         Succeeded => "succeeded",
         Failed => "failed",
         Cancelled => "cancelled",
         TimedOut => "timed_out",
         WorkerLost => "worker_lost",
+        Crashed => "crashed",
+        Incomplete => "incomplete",
+        Preempted => "preempted",
+    }
+}
+
+impl JobState {
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::Queued | Self::Leased | Self::Running | Self::Stopping => false,
+            Self::Succeeded
+            | Self::Failed
+            | Self::Cancelled
+            | Self::TimedOut
+            | Self::WorkerLost
+            | Self::Crashed
+            | Self::Incomplete
+            | Self::Preempted => true,
+        }
     }
 }
 
@@ -283,12 +328,17 @@ pub enum NixCapability {
     Available { eval_jobs: bool },
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "worker capabilities represent independent runtime features"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerCapabilities {
     nix: NixCapability,
     podman: bool,
     docker: bool,
     attic: bool,
+    fuzz: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,7 +364,13 @@ impl NixCapability {
 impl WorkerCapabilities {
     #[must_use]
     pub const fn new(nix: NixCapability, podman: bool, docker: bool, attic: bool) -> Self {
-        Self { nix, podman, docker, attic }
+        Self { nix, podman, docker, attic, fuzz: false }
+    }
+
+    #[must_use]
+    pub const fn with_fuzz(mut self, fuzz: bool) -> Self {
+        self.fuzz = fuzz;
+        self
     }
 
     #[must_use]
@@ -340,6 +396,11 @@ impl WorkerCapabilities {
     #[must_use]
     pub const fn attic(self) -> bool {
         self.attic
+    }
+
+    #[must_use]
+    pub const fn fuzz(self) -> bool {
+        self.fuzz
     }
 }
 
@@ -1028,7 +1089,7 @@ impl Labels {
 text_array_sql!(Labels, "labels", Labels::parse);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TrustedAuthors(Vec<GithubLogin>);
+pub struct TrustedAuthors(Vec<GithubActor>);
 
 impl TrustedAuthors {
     pub fn parse(items: Vec<String>) -> Result<Self, InvalidValue> {
@@ -1040,13 +1101,13 @@ impl TrustedAuthors {
             TRUSTED_AUTHORS_COUNT_MAX,
             "at most 64 trusted authors are allowed",
             "duplicate trusted author",
-            GithubLogin::parse,
+            GithubActor::parse,
         )
         .map(Self)
     }
 
     #[must_use]
-    pub fn as_slice(&self) -> &[GithubLogin] {
+    pub fn as_slice(&self) -> &[GithubActor] {
         &self.0
     }
 

@@ -123,6 +123,7 @@ message WorkerCapabilities {
   bool podman = 3;
   bool docker = 4;
   bool attic = 5;
+  bool fuzz = 6;
 }
 
 message WorkerHardware {
@@ -268,6 +269,7 @@ message Job {
   optional google.protobuf.Timestamp started_at = 19;
   optional google.protobuf.Timestamp finished_at = 20;
   google.protobuf.Timestamp updated_at = 21;
+  optional string public_id = 22;
 }
 
 message JobLogChunk {

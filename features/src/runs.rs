@@ -1,3 +1,26 @@
+use sha2::Digest as _;
+
+pub const ARTIFACT_PAYLOAD_BYTES_MAX: usize = artifacts::report::CRASH_PAYLOAD_BYTES_MAX;
+pub const ARTIFACT_CHUNK_BYTES_MAX: usize = 65_536;
+
+const _: () = assert!(ARTIFACT_PAYLOAD_BYTES_MAX > 0);
+const _: () =
+    assert!(ARTIFACT_PAYLOAD_BYTES_MAX == database::queries::runs::ARTIFACT_PAYLOAD_BYTES_MAX);
+const _: () = assert!(ARTIFACT_CHUNK_BYTES_MAX > 0);
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UploadJobArtifactOutcome {
+    Created(Box<database::queries::runs::JobArtifactRow>),
+    AlreadyPresent(Box<database::queries::runs::JobArtifactRow>),
+    StaleLease,
+    Conflict,
+    TooManyArtifacts,
+    PayloadTooLarge,
+    SizeMismatch,
+    DigestMismatch,
+}
+
 #[derive(Debug, Clone)]
 pub struct TriggerJobSpec {
     pub name: database::types::JobName,
@@ -89,6 +112,75 @@ pub enum AcknowledgeCrashOutcome {
     NotFound,
 }
 
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetArtifactPayloadOutcome {
+    Found {
+        job_public_id: database::types::Uuidv7,
+        artifact: Box<database::queries::runs::JobArtifactRow>,
+        payload: Option<Vec<u8>>,
+    },
+    NotFound,
+}
+
+fn missing_or_null(object: &serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
+    object.get(key).is_none_or(serde_json::Value::is_null)
+}
+
+pub(crate) fn enrich_fuzz_spec(
+    base_spec: &serde_json::Value,
+    target: &database::queries::projects::TargetRow,
+    fuzz_config: Option<&project_config::FuzzTarget>,
+) -> serde_json::Value {
+    let Some(base_object) = base_spec.as_object() else {
+        unreachable!("trigger_run validates spec_json as a JSON object");
+    };
+    let mut object = base_object.clone();
+    object.insert("target".to_owned(), serde_json::Value::String((*target.name).to_owned()));
+    object.insert("cpu_millicores".to_owned(), serde_json::json!(*target.cpu_millicores));
+    object.insert("memory_mib".to_owned(), serde_json::json!(*target.memory_mib));
+    if missing_or_null(&object, "image")
+        && let Some(image) = target.image.as_ref()
+    {
+        object.insert("image".to_owned(), serde_json::Value::String((**image).to_owned()));
+    }
+    if missing_or_null(&object, "duration_seconds") && missing_or_null(&object, "deadline_seconds")
+    {
+        object.insert(
+            "duration_seconds".to_owned(),
+            serde_json::json!(*target.default_duration_seconds),
+        );
+    }
+    if let Some(config) = fuzz_config {
+        if missing_or_null(&object, "binary") && missing_or_null(&object, "command") {
+            object
+                .insert("binary".to_owned(), serde_json::Value::String(config.binary().to_owned()));
+        }
+        if missing_or_null(&object, "seed_corpus_dir")
+            && let Some(seed_dir) = config.seed_corpus_dir()
+        {
+            object.insert(
+                "seed_corpus_dir".to_owned(),
+                serde_json::Value::String(seed_dir.to_owned()),
+            );
+        }
+        if missing_or_null(&object, "max_len")
+            && let Some(max_len) = config.max_len()
+        {
+            object.insert("max_len".to_owned(), serde_json::json!(max_len));
+        }
+        if missing_or_null(&object, "timeout_seconds")
+            && let Some(timeout_seconds) = config.timeout_seconds()
+        {
+            object.insert("timeout_seconds".to_owned(), serde_json::json!(timeout_seconds));
+        }
+        if missing_or_null(&object, "stop_on_crash") {
+            object.insert("stop_on_crash".to_owned(), serde_json::json!(config.stop_on_crash()));
+        }
+    }
+    serde_json::Value::Object(object)
+}
+
 pub async fn trigger_run(
     pool: &database::Pool,
     request: TriggerRunRequest,
@@ -117,11 +209,26 @@ pub async fn trigger_run(
             let targets =
                 database::queries::projects::list_targets_for_project(connection, project.id)
                     .await?;
+            let parsed_config = project
+                .config_override_toml
+                .as_ref()
+                .or(project.synced_config_toml.as_ref())
+                .and_then(|toml| match project_config::parse(toml) {
+                    Ok(config) => Some(config),
+                    Err(error) => {
+                        tracing::warn!(
+                            project = %*project.slug,
+                            %error,
+                            "stored project config failed to parse during trigger_run",
+                        );
+                        None
+                    },
+                });
 
             let mut resolved_targets = Vec::with_capacity(request.jobs.len());
             for job in &request.jobs {
-                let target_id = match job.target_public_id {
-                    None => None,
+                let resolved = match job.target_public_id {
+                    None => (None, job.spec_json.clone()),
                     Some(target_public_id) => {
                         let Some(found) =
                             targets.iter().find(|item| item.public_id == target_public_id)
@@ -143,10 +250,18 @@ pub async fn trigger_run(
                                 project_slug,
                             ));
                         }
-                        Some(found.id)
+                        let spec_json = if job.kind == database::types::JobKind::Fuzz {
+                            let fuzz_config = parsed_config.as_ref().and_then(|cfg| {
+                                cfg.fuzz_targets().iter().find(|item| item.name() == &*found.name)
+                            });
+                            enrich_fuzz_spec(&job.spec_json, found, fuzz_config)
+                        } else {
+                            job.spec_json.clone()
+                        };
+                        (Some(found.id), spec_json)
                     },
                 };
-                resolved_targets.push(target_id);
+                resolved_targets.push(resolved);
             }
 
             let new_run = database::queries::runs::NewRun {
@@ -162,8 +277,8 @@ pub async fn trigger_run(
             let new_jobs: Vec<database::queries::runs::NewJob> = request
                 .jobs
                 .iter()
-                .zip(resolved_targets.iter().copied())
-                .map(|(job, target_id)| database::queries::runs::NewJob {
+                .zip(resolved_targets)
+                .map(|(job, (target_id, spec_json))| database::queries::runs::NewJob {
                     run_id: run.id,
                     target_id,
                     name: job.name.clone(),
@@ -171,7 +286,7 @@ pub async fn trigger_run(
                     depends_on: job.depends_on.clone(),
                     required_arch: job.required_arch,
                     required_labels: job.required_labels.clone(),
-                    spec_json: job.spec_json.clone(),
+                    spec_json,
                     max_attempts: job.max_attempts,
                 })
                 .collect();
@@ -414,8 +529,71 @@ pub async fn acknowledge_crash(
     pool: &database::Pool,
     artifact_public_id: database::types::Uuidv7,
 ) -> Result<AcknowledgeCrashOutcome, database::Error> {
+    acknowledge_crash_with_group(pool, artifact_public_id, false).await
+}
+
+pub async fn acknowledge_crash_with_group(
+    pool: &database::Pool,
+    artifact_public_id: database::types::Uuidv7,
+    acknowledge_matching_signature: bool,
+) -> Result<AcknowledgeCrashOutcome, database::Error> {
     let outcome = pool
         .write(async move |connection| {
+            if acknowledge_matching_signature {
+                let Some((target_artifact, target_job, project_id)) =
+                    database::queries::fuzz::get_artifact_project_and_job(
+                        connection,
+                        artifact_public_id,
+                    )
+                    .await?
+                else {
+                    return Ok(AcknowledgeCrashOutcome::NotFound);
+                };
+                let targets =
+                    database::queries::projects::list_targets_for_project(connection, project_id)
+                        .await?;
+                let targets_by_id: std::collections::BTreeMap<database::types::TargetId, String> =
+                    targets
+                        .iter()
+                        .map(|target| (target.id, target.name.clone().into_string()))
+                        .collect();
+                let target_signature = crate::fuzz::resolve_crash_signature(
+                    &target_artifact,
+                    &target_job,
+                    &targets_by_id,
+                );
+                let unacked = database::queries::fuzz::list_unacknowledged_project_crash_artifacts(
+                    connection, project_id,
+                )
+                .await?;
+                let mut job_ids: Vec<database::types::JobId> =
+                    unacked.iter().map(|item| item.job_id).collect();
+                job_ids.sort_unstable();
+                job_ids.dedup();
+                let jobs: std::collections::BTreeMap<
+                    database::types::JobId,
+                    database::queries::runs::JobRow,
+                > = database::queries::fuzz::list_jobs_by_ids(connection, &job_ids)
+                    .await?
+                    .into_iter()
+                    .map(|row| (row.id, row))
+                    .collect();
+                let matching_ids: Vec<database::types::JobArtifactId> = unacked
+                    .iter()
+                    .filter(|item| {
+                        item.id == target_artifact.id
+                            || jobs.get(&item.job_id).is_some_and(|job| {
+                                crate::fuzz::resolve_crash_signature(item, job, &targets_by_id)
+                                    == target_signature
+                            })
+                    })
+                    .map(|item| item.id)
+                    .collect();
+                let updated =
+                    database::queries::fuzz::acknowledge_crashes_by_ids(connection, &matching_ids)
+                        .await?;
+                assert!(updated <= matching_ids.len());
+            }
             let Some(artifact) =
                 database::queries::runs::acknowledge_crash(connection, artifact_public_id).await?
             else {
@@ -438,6 +616,77 @@ pub async fn record_artifact(
 ) -> Result<database::queries::runs::JobArtifactRow, database::Error> {
     pool.write(async move |connection| {
         database::queries::runs::insert_job_artifact(connection, &input).await
+    })
+    .await
+}
+
+pub async fn record_job_artifact_for_lease(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    lease_id: database::types::LeaseId,
+    input: database::queries::runs::NewJobArtifact,
+    payload: Option<Vec<u8>>,
+) -> Result<UploadJobArtifactOutcome, database::Error> {
+    if let Some(bytes) = payload.as_ref() {
+        if bytes.len() > ARTIFACT_PAYLOAD_BYTES_MAX {
+            return Ok(UploadJobArtifactOutcome::PayloadTooLarge);
+        }
+        let expected_size = usize::try_from(*input.size_bytes).ok();
+        if expected_size != Some(bytes.len()) {
+            return Ok(UploadJobArtifactOutcome::SizeMismatch);
+        }
+        let actual_digest: [u8; 32] = sha2::Sha256::digest(bytes).into();
+        if actual_digest.as_slice() != input.sha256.as_bytes() {
+            return Ok(UploadJobArtifactOutcome::DigestMismatch);
+        }
+    }
+    let outcome = pool
+        .write(async move |connection| {
+            database::queries::runs::record_job_artifact_for_lease(
+                connection,
+                worker_id,
+                lease_id,
+                &input,
+                payload.as_deref(),
+            )
+            .await
+        })
+        .await?;
+    Ok(match outcome {
+        database::queries::runs::RecordJobArtifactOutcome::Created(row) => {
+            UploadJobArtifactOutcome::Created(row)
+        },
+        database::queries::runs::RecordJobArtifactOutcome::AlreadyPresent(row) => {
+            UploadJobArtifactOutcome::AlreadyPresent(row)
+        },
+        database::queries::runs::RecordJobArtifactOutcome::StaleLease => {
+            UploadJobArtifactOutcome::StaleLease
+        },
+        database::queries::runs::RecordJobArtifactOutcome::Conflict => {
+            UploadJobArtifactOutcome::Conflict
+        },
+        database::queries::runs::RecordJobArtifactOutcome::TooManyArtifacts => {
+            UploadJobArtifactOutcome::TooManyArtifacts
+        },
+    })
+}
+
+pub async fn get_artifact_payload(
+    pool: &database::Pool,
+    artifact_public_id: database::types::Uuidv7,
+) -> Result<GetArtifactPayloadOutcome, database::Error> {
+    pool.read(async move |connection| {
+        let Some(found) =
+            database::queries::runs::get_artifact_with_payload(connection, artifact_public_id)
+                .await?
+        else {
+            return Ok(GetArtifactPayloadOutcome::NotFound);
+        };
+        Ok(GetArtifactPayloadOutcome::Found {
+            job_public_id: found.job_public_id,
+            artifact: Box::new(found.artifact),
+            payload: found.payload,
+        })
     })
     .await
 }

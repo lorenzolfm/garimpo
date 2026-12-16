@@ -75,6 +75,16 @@ pub struct ProjectPublicIdRow {
     pub public_id: crate::types::Uuidv7,
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+pub struct ProjectSummaryRow {
+    pub id: crate::types::ProjectId,
+    pub public_id: crate::types::Uuidv7,
+    pub slug: crate::types::ProjectSlug,
+}
+
 #[derive(Debug, Clone)]
 pub struct UpsertProject {
     pub slug: crate::types::ProjectSlug,
@@ -84,9 +94,7 @@ pub struct UpsertProject {
     pub installation_id: crate::types::PositiveBigint,
     pub default_branch: crate::types::NonEmptyText,
     pub visibility: crate::types::ProjectVisibility,
-    pub trusted_authors_only: bool,
-    pub trusted_authors: Vec<String>,
-    pub allow_forks: bool,
+    pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: Vec<String>,
     pub config_override_toml: Option<crate::types::ConfigToml>,
     pub enabled: bool,
@@ -125,8 +133,9 @@ pub async fn upsert_project(
     }
     let now = connection.now();
     let public_id = crate::types::Uuidv7::new(now);
-    let trusted_authors: Vec<Option<&str>> =
-        input.trusted_authors.iter().map(String::as_str).map(Some).collect();
+    let trusted_authors_only = input.trust_policy.trusted_authors_only();
+    let trusted_authors = input.trust_policy.stored_authors();
+    let allow_forks = input.trust_policy.allow_forks();
     let default_labels: Vec<Option<&str>> =
         input.default_labels.iter().map(String::as_str).map(Some).collect();
     let upsert = diesel::insert_into(crate::schema::projects::table)
@@ -139,9 +148,9 @@ pub async fn upsert_project(
             crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::default_branch.eq(&input.default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
-            crate::schema::projects::trusted_authors_only.eq(input.trusted_authors_only),
+            crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
             crate::schema::projects::trusted_authors.eq(&trusted_authors),
-            crate::schema::projects::allow_forks.eq(input.allow_forks),
+            crate::schema::projects::allow_forks.eq(allow_forks),
             crate::schema::projects::default_labels.eq(&default_labels),
             crate::schema::projects::synced_config_toml
                 .eq(Option::<crate::types::ConfigToml>::None),
@@ -161,9 +170,9 @@ pub async fn upsert_project(
             crate::schema::projects::installation_id.eq(Some(input.installation_id)),
             crate::schema::projects::default_branch.eq(&input.default_branch),
             crate::schema::projects::visibility.eq(input.visibility),
-            crate::schema::projects::trusted_authors_only.eq(input.trusted_authors_only),
+            crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
             crate::schema::projects::trusted_authors.eq(&trusted_authors),
-            crate::schema::projects::allow_forks.eq(input.allow_forks),
+            crate::schema::projects::allow_forks.eq(allow_forks),
             crate::schema::projects::default_labels.eq(&default_labels),
             crate::schema::projects::config_override_toml.eq(&input.config_override_toml),
             crate::schema::projects::enabled.eq(input.enabled),
@@ -206,6 +215,34 @@ pub async fn get_public_ids_by_ids(
     crate::schema::projects::table
         .filter(crate::schema::projects::id.eq_any(project_ids))
         .select(ProjectPublicIdRow::as_select())
+        .load_at_most(connection, count)
+        .await
+}
+
+pub async fn get_by_id(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Option<ProjectRow>, crate::Error> {
+    crate::schema::projects::table
+        .find(project_id)
+        .select(ProjectRow::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn get_summaries_by_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+) -> Result<Vec<ProjectSummaryRow>, crate::Error> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(project_ids.len() <= usize::from(crate::queries::schedules::SLOTS_LIST_LIMIT_MAX));
+    let count = u16::try_from(project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by SLOTS_LIST_LIMIT_MAX"));
+    crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq_any(project_ids))
+        .select(ProjectSummaryRow::as_select())
         .load_at_most(connection, count)
         .await
 }

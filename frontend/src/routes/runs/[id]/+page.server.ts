@@ -1,3 +1,4 @@
+import type { FuzzJobSummaryView } from "$lib/fuzz";
 import {
   grpcCode,
   grpcProblem,
@@ -7,6 +8,7 @@ import {
   parseId,
   runView,
 } from "$lib/server/ci";
+import { getRunFuzzSummary } from "$lib/server/fuzz";
 import { control, invariant, unary } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
@@ -19,12 +21,16 @@ export const load: PageServerLoad = async ({ params }) => {
   }
   try {
     const client = control();
-    const [response, projects, workers] = await Promise.all([
+    const [response, projects, workers, fuzzSummaryList] = await Promise.all([
       unary(client, client.getRun, { runId }),
       listProjects(),
       listWorkers().catch((caught) => {
         console.error("ListWorkers failed:", caught);
         return [];
+      }),
+      getRunFuzzSummary(runId).catch((caught) => {
+        console.error("GetRunFuzzSummary failed:", caught);
+        return [] as FuzzJobSummaryView[];
       }),
     ]);
     if (response.run === undefined) {
@@ -35,11 +41,16 @@ export const load: PageServerLoad = async ({ params }) => {
     for (const worker of workers) {
       workerNames[worker.id.toString()] = worker.name;
     }
+    const fuzzSummaries: Record<string, FuzzJobSummaryView> = {};
+    for (const summary of fuzzSummaryList) {
+      fuzzSummaries[summary.jobId] = summary;
+    }
     return {
       pageTitle: `Run #${response.run.id}`,
       run: runView(response.run),
       jobs: response.jobs.map(jobView),
       workerNames,
+      fuzzSummaries,
       project:
         project === undefined
           ? null
