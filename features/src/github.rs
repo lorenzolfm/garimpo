@@ -463,10 +463,42 @@ impl crate::outbox::Message for SyncProjectConfig {
     const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::Serial;
 }
 
-pub(crate) async fn enqueue_project_config_sync(
+#[derive(Clone, Copy)]
+enum ConfigSyncDedup {
+    Unclaimed,
+    AnyLive,
+}
+
+async fn enqueue_project_config_sync(
     connection: &mut database::WriteConnection<'_>,
     project_id: database::types::ProjectId,
-) -> Result<(), database::Error> {
+    dedup: ConfigSyncDedup,
+) -> Result<bool, database::Error> {
+    let id_text = (*project_id).to_string();
+    let address = <SyncProjectConfig as crate::outbox::Message>::ADDRESS;
+    let already_queued = match dedup {
+        ConfigSyncDedup::Unclaimed => {
+            database::queries::outbox::has_waiting_with_field(
+                connection,
+                address,
+                "project_id",
+                &id_text,
+            )
+            .await?
+        },
+        ConfigSyncDedup::AnyLive => {
+            database::queries::outbox::has_live_with_field(
+                connection,
+                address,
+                "project_id",
+                &id_text,
+            )
+            .await?
+        },
+    };
+    if already_queued {
+        return Ok(false);
+    }
     let message = SyncProjectConfig::new(project_id);
     let outgoing = crate::outbox::Outgoing::new(&message)
         .unwrap_or_else(|error| unreachable!("SyncProjectConfig is a tiny JSON payload: {error}"));
@@ -476,7 +508,21 @@ pub(crate) async fn enqueue_project_config_sync(
         outbox_id = *message_id,
         "enqueued project config sync"
     );
-    Ok(())
+    Ok(true)
+}
+
+pub(crate) async fn enqueue_project_config_sync_if_unclaimed(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+) -> Result<bool, database::Error> {
+    enqueue_project_config_sync(connection, project_id, ConfigSyncDedup::Unclaimed).await
+}
+
+pub(crate) async fn enqueue_project_config_sync_if_absent(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+) -> Result<bool, database::Error> {
+    enqueue_project_config_sync(connection, project_id, ConfigSyncDedup::AnyLive).await
 }
 
 fn is_default_branch_push(event: &project_config::WebhookEvent, default_branch: &str) -> bool {
@@ -1735,7 +1781,7 @@ async fn ingest_github_webhook_inner(
                 );
                 requeue_superseded_run(connection, existing_run_id).await?;
                 if is_default_branch_push(event, &project.default_branch) {
-                    enqueue_project_config_sync(connection, project.id).await?;
+                    enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
                 }
                 let superseded_events =
                     observe_webhook_ref(connection, existing_run_id, event, &create_input.ref_name)
@@ -1778,7 +1824,7 @@ async fn ingest_github_webhook_inner(
                 .await?;
             enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
             if is_default_branch_push(event, &project.default_branch) {
-                enqueue_project_config_sync(connection, project.id).await?;
+                enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
             }
             let superseded_events = observe_webhook_ref(
                 connection,

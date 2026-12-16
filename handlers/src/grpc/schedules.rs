@@ -55,8 +55,8 @@ fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Sch
         time_zone: view.schedule.time_zone.clone().into_string(),
         duration_seconds,
         enabled: view.schedule.enabled,
-        created_at: Some(crate::grpc::domain::proto_timestamp(view.schedule.created_at)),
-        updated_at: Some(crate::grpc::domain::proto_timestamp(view.schedule.updated_at)),
+        created_at: Some(crate::grpc::timestamp(view.schedule.created_at)),
+        updated_at: Some(crate::grpc::timestamp(view.schedule.updated_at)),
     }
 }
 
@@ -70,14 +70,14 @@ fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
         schedule_time_zone: view.schedule_time_zone.as_ref().map(|tz| tz.as_str().to_owned()),
         kind: proto_batch_kind(view.slot.kind),
         capacity_unit: view.slot.capacity_unit.clone().into_string(),
-        starts_at: Some(crate::grpc::domain::proto_timestamp(view.slot.starts_at)),
-        ends_at: Some(crate::grpc::domain::proto_timestamp(view.slot.ends_at)),
+        starts_at: Some(crate::grpc::timestamp(view.slot.starts_at)),
+        ends_at: Some(crate::grpc::timestamp(view.slot.ends_at)),
         status: proto_slot_status(view.slot.status),
         run_public_id: view.run_public_id.map(|id| id.to_string()),
         run_state: view.run_state.map(crate::grpc::domain::proto_run_state),
         has_crashed_job: view.has_crashed_job,
-        created_at: Some(crate::grpc::domain::proto_timestamp(view.slot.created_at)),
-        updated_at: Some(crate::grpc::domain::proto_timestamp(view.slot.updated_at)),
+        created_at: Some(crate::grpc::timestamp(view.slot.created_at)),
+        updated_at: Some(crate::grpc::timestamp(view.slot.updated_at)),
         run_id: view.slot.run_id.map(|id| *id),
     }
 }

@@ -34,6 +34,7 @@ import {
   stripJobKindPrefix,
   type BatchKindName,
   type DaysOfWeekValue,
+  type ProjectConfigState,
   type ProjectScheduleOption,
   type ScheduleView,
   type SlotDetailView,
@@ -150,11 +151,18 @@ function projectScheduleOption(item: ProjectWithTargets): ProjectScheduleOption 
   if (!item.project) {
     return null;
   }
+  const targets = item.targets.map(targetView);
+  const hasSyncedConfig =
+    item.project.syncedConfigToml !== undefined && item.project.syncedConfigToml.trim().length > 0;
+  const config: ProjectConfigState =
+    hasSyncedConfig || targets.length > 0
+      ? { status: "synced", targets }
+      : { status: "not_synced" };
   return {
     publicId: item.project.publicId,
     slug: item.project.slug,
     enabled: item.project.enabled,
-    targets: item.targets.map(targetView),
+    config,
   };
 }
 

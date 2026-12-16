@@ -27,12 +27,16 @@ let http;
 let origin;
 /** @type {typeof import("../src/lib/schedule")} */
 let scheduleLib;
+/** @type {typeof import("../src/lib/server/schedule")} */
+let serverScheduleLib;
 /** @type {typeof import("svelte/server").render} */
 let render;
 /** @type {import("svelte").Component<any>} */
 let schedulePage;
 /** @type {import("svelte").Component<any>} */
 let bookingFormComponent;
+/** @type {import("svelte").Component<any>} */
+let slotDetailPanelComponent;
 
 /** @type {Array<any>} */
 let mockSchedules = [];
@@ -114,12 +118,18 @@ before(async () => {
   scheduleLib = /** @type {typeof scheduleLib} */ (
     await vite.ssrLoadModule("/src/lib/schedule.ts")
   );
+  serverScheduleLib = /** @type {typeof serverScheduleLib} */ (
+    await vite.ssrLoadModule("/src/lib/server/schedule.ts")
+  );
   ({ render } = /** @type {{ render: typeof render }} */ (
     await vite.ssrLoadModule("svelte/server")
   ));
   schedulePage = (await vite.ssrLoadModule("/src/routes/schedule/+page.svelte")).default;
   bookingFormComponent = (
     await vite.ssrLoadModule("/src/lib/components/schedule/SlotBookingForm.svelte")
+  ).default;
+  slotDetailPanelComponent = (
+    await vite.ssrLoadModule("/src/lib/components/schedule/SlotDetailPanel.svelte")
   ).default;
 
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
@@ -186,6 +196,7 @@ before(async () => {
             trustedAuthors: ["lorenzolfm"],
             allowForks: false,
             defaultLabels: [],
+            syncedConfigToml: '[project]\nslug = "elo"\n',
             enabled: true,
             createdAt: nowTs,
             updatedAt: nowTs,
@@ -847,26 +858,29 @@ describe("schedule SSR and accessibility", () => {
             publicId: ELO_PROJECT_ID,
             slug: "elo",
             enabled: true,
-            targets: [
-              {
-                publicId: TARGET_A_ID,
-                name: "parser",
-                kind: "fuzz",
-                cpuMillicores: 2000,
-                memoryMib: 2048,
-                defaultDurationSeconds: 3600,
-                enabled: true,
-              },
-              {
-                publicId: TARGET_B_ID,
-                name: "evaluator",
-                kind: "fuzz",
-                cpuMillicores: 2000,
-                memoryMib: 2048,
-                defaultDurationSeconds: 3600,
-                enabled: true,
-              },
-            ],
+            config: {
+              status: "synced",
+              targets: [
+                {
+                  publicId: TARGET_A_ID,
+                  name: "parser",
+                  kind: "fuzz",
+                  cpuMillicores: 2000,
+                  memoryMib: 2048,
+                  defaultDurationSeconds: 3600,
+                  enabled: true,
+                },
+                {
+                  publicId: TARGET_B_ID,
+                  name: "evaluator",
+                  kind: "fuzz",
+                  cpuMillicores: 2000,
+                  memoryMib: 2048,
+                  defaultDurationSeconds: 3600,
+                  enabled: true,
+                },
+              ],
+            },
           },
         ],
         workers: [
@@ -904,6 +918,129 @@ describe("schedule SSR and accessibility", () => {
     assert.match(body, />2h</);
     assert.match(body, /role="alert"[^>]*>[\s\S]*Conflicts with elo fuzz on homelab-1/);
     assert.match(body, /<button[^>]*type="submit"[^>]*disabled/);
+  });
+
+  it("distinguishes never-synced config from synced projects without enabled targets", () => {
+    const unsyncedProject = {
+      publicId: OTHER_PROJECT_ID,
+      slug: "garimpo",
+      enabled: true,
+      config: { status: "not_synced" },
+    };
+    const syncedFuzzOnlyProject = {
+      publicId: ELO_PROJECT_ID,
+      slug: "elo",
+      enabled: true,
+      config: {
+        status: "synced",
+        targets: [
+          {
+            publicId: TARGET_A_ID,
+            name: "parser",
+            kind: "fuzz",
+            cpuMillicores: 2000,
+            memoryMib: 2048,
+            defaultDurationSeconds: 3600,
+            enabled: true,
+          },
+        ],
+      },
+    };
+    const baseProps = {
+      mode: { kind: "new" },
+      projects: [unsyncedProject, syncedFuzzOnlyProject],
+      workers: [
+        {
+          name: "homelab-1",
+          status: "online",
+          arch: "x86_64",
+          fuzzCapable: true,
+          paused: false,
+        },
+      ],
+      existingSlots: [],
+      browserTimeZone: "UTC",
+      now: new Date("2026-12-16T12:00:00.000Z"),
+      serverProblem: null,
+      onClose: () => {},
+      onSuccess: () => {},
+    };
+
+    const unsyncedForm = render(bookingFormComponent, {
+      props: {
+        ...baseProps,
+        initialValues: {
+          projectPublicId: OTHER_PROJECT_ID,
+          kind: "fuzz",
+          capacityUnit: "homelab-1",
+          repeat: "every_night",
+          startDate: "2026-12-17",
+          startTime: "01:00",
+          durationMinutes: "240",
+          timeZone: "UTC",
+          daysOfWeek: scheduleLib.everyNightDays(),
+        },
+      },
+    });
+    assert.match(unsyncedForm.body, /garimpo.*garimpo\.toml has never been synced/);
+    assert.doesNotMatch(unsyncedForm.body, /has no enabled fuzz targets/);
+
+    const syncedNoMutationForm = render(bookingFormComponent, {
+      props: {
+        ...baseProps,
+        initialValues: {
+          projectPublicId: ELO_PROJECT_ID,
+          kind: "mutation",
+          capacityUnit: "homelab-1",
+          repeat: "every_night",
+          startDate: "2026-12-17",
+          startTime: "01:00",
+          durationMinutes: "240",
+          timeZone: "UTC",
+          daysOfWeek: scheduleLib.everyNightDays(),
+        },
+      },
+    });
+    assert.match(syncedNoMutationForm.body, /elo has no enabled mutation targets/);
+    assert.doesNotMatch(syncedNoMutationForm.body, /has never been synced/);
+
+    const unsyncedSlotPanel = render(slotDetailPanelComponent, {
+      props: {
+        detail: {
+          slot: {
+            publicId: SLOT_ID,
+            projectPublicId: OTHER_PROJECT_ID,
+            projectSlug: "garimpo",
+            schedulePublicId: null,
+            scheduleDate: null,
+            scheduleTimeZone: null,
+            kind: "fuzz",
+            capacityUnit: "homelab-1",
+            startsAt: "2026-12-17T01:00:00.000Z",
+            endsAt: "2026-12-17T05:00:00.000Z",
+            status: "scheduled",
+            runId: null,
+            runPublicId: null,
+            runState: null,
+            hasCrashedJob: false,
+            createdAt: null,
+            updatedAt: null,
+          },
+          schedule: null,
+          run: null,
+          jobs: [],
+        },
+        projects: [unsyncedProject, syncedFuzzOnlyProject],
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-16T12:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+    assert.match(unsyncedSlotPanel.body, /garimpo.*garimpo\.toml has never been synced/);
+    assert.doesNotMatch(unsyncedSlotPanel.body, /No enabled fuzz targets are configured/);
   });
 
   it("renders desktop grid, mobile day list, schedule TZ difference, and slot jobs", () => {
@@ -1008,6 +1145,12 @@ describe("schedule SSR and accessibility", () => {
 
 describe("schedule end-to-end HTTP flow", () => {
   it("books elo nightly fuzzing, rejects conflicts, starts, watches, and cancels", async () => {
+    const projectOptions = await serverScheduleLib.listProjectOptions(TOKEN);
+    const eloOption = projectOptions.find((project) => project.slug === "elo");
+    const garimpoOption = projectOptions.find((project) => project.slug === "garimpo");
+    assert.equal(eloOption?.config.status, "synced");
+    assert.equal(garimpoOption?.config.status, "not_synced");
+
     const initial = await fetch(`${origin}/schedule`, { headers: { cookie: COOKIE } });
     const initialHtml = await initial.text();
     assert.equal(initial.status, 200);
