@@ -108,6 +108,17 @@ describe("parseRunsShow and runsPaging", () => {
   });
 });
 
+describe("runView", () => {
+  it("keeps known priorities and omits unspecified or unfamiliar values", async () => {
+    const { runView } = await vite.ssrLoadModule("/src/lib/server/ci.ts");
+    const priorities = [1, 2, 3, 0, 99];
+    assert.deepEqual(
+      priorities.map((priority) => runView({ ...protoRun(1n), priority }).priority),
+      ["high", "normal", "low", null, null],
+    );
+  });
+});
+
 describe("collectRunsPages", () => {
   it("fetches pages until show is satisfied and preserves strict descending order", async () => {
     const show = RUNS_FETCH_MAX + 50;

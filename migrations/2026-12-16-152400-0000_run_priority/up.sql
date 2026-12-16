@@ -25,6 +25,13 @@ ALTER TABLE runs ALTER COLUMN priority SET NOT NULL;
 
 CREATE FUNCTION assign_run_priority() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    IF NEW.priority IS DISTINCT FROM OLD.priority THEN
+      RAISE EXCEPTION 'run priority is immutable'
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'assign_run_priority';
+    END IF;
+    RETURN NEW;
+  END IF;
   NEW.priority := classify_run_priority(
     NEW.trigger_event, NEW.ref_name, NEW.actor,
     (SELECT default_branch FROM projects WHERE id = NEW.project_id)
@@ -33,5 +40,23 @@ BEGIN
 END
 $$;
 
-CREATE TRIGGER assign_run_priority BEFORE INSERT ON runs
+CREATE TRIGGER assign_run_priority BEFORE INSERT OR UPDATE OF priority ON runs
   FOR EACH ROW EXECUTE FUNCTION assign_run_priority();
+
+CREATE FUNCTION job_queued_at(
+  parent_run BIGINT, dependencies TEXT[], attempts non_negative_smallint,
+  check_id positive_bigint, created TIMESTAMPTZ, updated TIMESTAMPTZ
+) RETURNS TIMESTAMPTZ LANGUAGE sql STABLE AS $$
+  SELECT CASE
+    WHEN cardinality(dependencies) = 0 THEN base
+    ELSE (
+      SELECT greatest(base, max(j.finished_at))
+      FROM jobs AS j
+      WHERE j.run_id = parent_run AND j.name = ANY(dependencies) AND j.state = 'succeeded'
+      HAVING count(*) = cardinality(dependencies)
+    )
+  END
+  FROM (
+    SELECT CASE WHEN attempts = 0 AND check_id IS NOT NULL THEN created ELSE updated END AS base
+  ) AS queued
+$$;

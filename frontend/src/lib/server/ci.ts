@@ -63,6 +63,19 @@ function enumName(names: object, value: number): string {
   return typeof name === "string" ? name.toLowerCase() : `unknown(${value})`;
 }
 
+function runPriority(priority: RunPriority): RunView["priority"] {
+  switch (priority) {
+    case RunPriority.HIGH:
+      return "high";
+    case RunPriority.NORMAL:
+      return "normal";
+    case RunPriority.LOW:
+      return "low";
+    default:
+      return null;
+  }
+}
+
 export function runView(run: Run): RunView {
   return {
     id: run.id.toString(),
@@ -71,7 +84,7 @@ export function runView(run: Run): RunView {
     refName: run.refName,
     headSha: run.headSha,
     actor: run.actor,
-    priority: enumName(RunPriority, run.priority),
+    priority: runPriority(run.priority),
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),
