@@ -812,10 +812,7 @@ struct RepoCacheKey {
 }
 
 impl RepoCacheKey {
-    fn new(
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
-    ) -> Self {
+    fn new(owner: &database::types::GithubLogin, repo: &database::types::GithubRepoName) -> Self {
         Self {
             owner_lower: owner.as_str().to_ascii_lowercase(),
             repo_lower: repo.as_str().to_ascii_lowercase(),
@@ -892,7 +889,7 @@ struct RepoTokenKey {
 impl RepoTokenKey {
     fn new(
         installation_id: database::types::PositiveBigint,
-        repository: &database::types::ci::GithubRepoName,
+        repository: &database::types::GithubRepoName,
     ) -> Self {
         Self { installation_id, repository_lower: repository.as_str().to_ascii_lowercase() }
     }
@@ -1117,8 +1114,8 @@ impl Client {
 
     pub async fn resolve_repo_installation(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
     ) -> Result<RepoInstallation, GithubError> {
         let key = RepoCacheKey::new(owner, repo);
         let cached = self.installation_ids.lock().await.get(&key);
@@ -1130,8 +1127,8 @@ impl Client {
 
     pub async fn refresh_repo_installation(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
     ) -> Result<RepoInstallation, GithubError> {
         let key = RepoCacheKey::new(owner, repo);
         let evicted = self.installation_ids.lock().await.remove(&key);
@@ -1143,8 +1140,8 @@ impl Client {
 
     async fn lookup_repo_installation(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
     ) -> Result<RepoInstallation, GithubError> {
         let key = RepoCacheKey::new(owner, repo);
         let jwt = self.get_or_sign_jwt().await?;
@@ -1170,8 +1167,8 @@ impl Client {
 
     pub async fn evict_cached_installation(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
     ) {
         let key = RepoCacheKey::new(owner, repo);
         self.installation_ids.lock().await.remove(&key);
@@ -1179,8 +1176,8 @@ impl Client {
 
     pub async fn resolve_repo_id(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         installation_id: database::types::PositiveBigint,
     ) -> Result<RepoIdLookup, GithubError> {
         let key = RepoCacheKey::new(owner, repo);
@@ -1193,8 +1190,8 @@ impl Client {
 
     pub async fn refresh_repo_id(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         installation_id: database::types::PositiveBigint,
     ) -> Result<RepoIdLookup, GithubError> {
         let key = RepoCacheKey::new(owner, repo);
@@ -1233,8 +1230,8 @@ impl Client {
 
     pub async fn evict_cached_repo_id(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
     ) {
         let key = RepoCacheKey::new(owner, repo);
         self.repo_ids.lock().await.remove(&key);
@@ -1356,8 +1353,8 @@ impl Client {
 
     async fn initial_installation_id(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint: Option<database::types::PositiveBigint>,
     ) -> Result<InitialInstallation, GithubError> {
         if let Some(hint_id) = hint {
@@ -1379,8 +1376,8 @@ impl Client {
 
     async fn with_installation_refresh<T, Op, Fut>(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         invalidation: TokenInvalidation,
         mut operation: Op,
@@ -1437,7 +1434,7 @@ impl Client {
     async fn mint_repo_scoped_token(
         &self,
         installation_id: database::types::PositiveBigint,
-        repository: &database::types::ci::GithubRepoName,
+        repository: &database::types::GithubRepoName,
         scope: RepoTokenScope,
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
         let jwt = self.get_or_sign_jwt().await?;
@@ -1459,15 +1456,15 @@ impl Client {
     pub async fn mint_clone_token(
         &self,
         installation_id: database::types::PositiveBigint,
-        repository: &database::types::ci::GithubRepoName,
+        repository: &database::types::GithubRepoName,
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
         self.mint_repo_scoped_token(installation_id, repository, RepoTokenScope::ContentsRead).await
     }
 
     pub async fn mint_clone_token_for_repo(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repository: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repository: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
     ) -> Result<features::github::MintedCloneToken, GithubError> {
         tokio::time::timeout(
@@ -1480,8 +1477,8 @@ impl Client {
 
     async fn mint_clone_token_for_repo_inner(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repository: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repository: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
     ) -> Result<features::github::MintedCloneToken, GithubError> {
         let (token, refreshed_installation_id) = self
@@ -1498,8 +1495,8 @@ impl Client {
 
     pub async fn fetch_issue_state(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
     ) -> Result<features::insights::IssueState, GithubError> {
@@ -1513,8 +1510,8 @@ impl Client {
 
     async fn fetch_issue_state_inner(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
     ) -> Result<features::insights::IssueState, GithubError> {
@@ -1541,7 +1538,7 @@ impl Client {
     async fn get_or_mint_repo_scoped_token(
         &self,
         installation_id: database::types::PositiveBigint,
-        repository: &database::types::ci::GithubRepoName,
+        repository: &database::types::GithubRepoName,
         scope: RepoTokenScope,
     ) -> Result<(RepoToken, TokenOrigin), GithubError> {
         let key = RepoTokenKey::new(installation_id, repository);
@@ -1565,7 +1562,7 @@ impl Client {
     async fn get_issue_with_token(
         &self,
         installation_id: database::types::PositiveBigint,
-        repository: &database::types::ci::GithubRepoName,
+        repository: &database::types::GithubRepoName,
         path: &str,
     ) -> Result<IssueStatusResponse, GithubError> {
         let (mut token, origin) = self
@@ -1593,8 +1590,8 @@ impl Client {
 
     pub async fn fetch_repo_file(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         file_path: &str,
         git_ref: &str,
@@ -1619,8 +1616,8 @@ impl Client {
 
     async fn fetch_repo_file_inner(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         file_path: &str,
         git_ref: &str,
@@ -1644,7 +1641,7 @@ impl Client {
     async fn get_repo_file_with_token(
         &self,
         installation_id: database::types::PositiveBigint,
-        repository: &database::types::ci::GithubRepoName,
+        repository: &database::types::GithubRepoName,
         path: &str,
         max_bytes: usize,
     ) -> Result<RepoFileLookup, GithubError> {
@@ -1693,8 +1690,8 @@ impl Client {
     pub async fn create_check_run(
         &self,
         installation_id: Option<database::types::PositiveBigint>,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         payload: &CreateCheckRunRequest,
     ) -> Result<CreatedCheckRun, GithubError> {
         let path = format!("/repos/{}/{}/check-runs", owner.as_str(), repo.as_str());
@@ -1724,8 +1721,8 @@ impl Client {
     pub async fn update_check_run(
         &self,
         installation_id: Option<database::types::PositiveBigint>,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         check_run_id: database::types::PositiveBigint,
         payload: &UpdateCheckRunRequest,
     ) -> Result<Option<database::types::PositiveBigint>, GithubError> {
@@ -1755,8 +1752,8 @@ impl Client {
 
     async fn send_with_installation_token<Req, Resp>(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         method: http::Method,
         path: &str,
@@ -1783,8 +1780,8 @@ impl Client {
 
     async fn send_with_installation_token_inner<Req, Resp>(
         &self,
-        owner: &database::types::ci::GithubLogin,
-        repo: &database::types::ci::GithubRepoName,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
         method: http::Method,
         path: &str,
@@ -2053,8 +2050,8 @@ fn encode_uri_component(raw: &str) -> String {
 }
 
 fn build_repo_file_path(
-    owner: &database::types::ci::GithubLogin,
-    repo: &database::types::ci::GithubRepoName,
+    owner: &database::types::GithubLogin,
+    repo: &database::types::GithubRepoName,
     file_path: &str,
     git_ref: &str,
 ) -> Result<String, GithubError> {
@@ -2102,16 +2099,15 @@ fn parse_accessible_repo(
     let github_repo_id = database::types::PositiveBigint::try_from(item.id).map_err(|_| {
         GithubError::InvalidResponse(format!("repository id {} is not positive", item.id))
     })?;
-    let github_owner =
-        database::types::ci::GithubLogin::parse(item.owner.login).map_err(|err| {
-            GithubError::InvalidResponse(format!("repository owner login invalid: {err}"))
-        })?;
-    let github_repo = database::types::ci::GithubRepoName::parse(item.name)
+    let github_owner = database::types::GithubLogin::try_from(item.owner.login).map_err(|err| {
+        GithubError::InvalidResponse(format!("repository owner login invalid: {err}"))
+    })?;
+    let github_repo = database::types::GithubRepoName::try_from(item.name)
         .map_err(|err| GithubError::InvalidResponse(format!("repository name invalid: {err}")))?;
     let visibility = if item.private {
-        database::types::ci::ProjectVisibility::Private
+        database::types::ProjectVisibility::Private
     } else {
-        database::types::ci::ProjectVisibility::Public
+        database::types::ProjectVisibility::Public
     };
     let branch_text = item
         .default_branch
@@ -2154,8 +2150,8 @@ fn parse_access_token(raw: String) -> Result<zeroize::Zeroizing<String>, GithubE
 impl features::github::CloneTokenMinter for Client {
     fn mint_clone_token<'a>(
         &'a self,
-        owner: &'a database::types::ci::GithubLogin,
-        repository: &'a database::types::ci::GithubRepoName,
+        owner: &'a database::types::GithubLogin,
+        repository: &'a database::types::GithubRepoName,
         installation_id: Option<database::types::PositiveBigint>,
     ) -> std::pin::Pin<
         Box<
@@ -2184,8 +2180,8 @@ impl features::github::CloneTokenMinter for Client {
 impl features::insights::IssueStatusFetcher for Client {
     fn fetch_issue_state<'a>(
         &'a self,
-        owner: &'a database::types::ci::GithubLogin,
-        repo: &'a database::types::ci::GithubRepoName,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
         installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
     ) -> std::pin::Pin<
@@ -2594,11 +2590,10 @@ mod tests {
             token: zeroize::Zeroizing::new("cached-app-jwt".to_owned()),
             expires_at: tokio::time::Instant::now() + super::JWT_CACHE_TTL,
         });
-        let owner = database::types::ci::GithubLogin::parse("lorenzolfm".to_owned()).unwrap();
-        let repo_lower = database::types::ci::GithubRepoName::parse("garimpo".to_owned()).unwrap();
-        let repo_mixed = database::types::ci::GithubRepoName::parse("Garimpo".to_owned()).unwrap();
-        let other_repo =
-            database::types::ci::GithubRepoName::parse("other-repo".to_owned()).unwrap();
+        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+        let repo_lower = database::types::GithubRepoName::try_from("garimpo").unwrap();
+        let repo_mixed = database::types::GithubRepoName::try_from("Garimpo").unwrap();
+        let other_repo = database::types::GithubRepoName::try_from("other-repo").unwrap();
         let inst_id = database::types::PositiveBigint::try_from(7_001).unwrap();
 
         let state_1 = client
@@ -2681,8 +2676,8 @@ mod tests {
     async fn fetch_issue_state_retries_once_on_401_for_cached_issue_token() {
         let state = MockIssueGithubState::new();
         let (client, server) = spawn_mock_issue_github(std::sync::Arc::clone(&state)).await;
-        let owner = database::types::ci::GithubLogin::parse("lorenzolfm".to_owned()).unwrap();
-        let repo = database::types::ci::GithubRepoName::parse("garimpo".to_owned()).unwrap();
+        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+        let repo = database::types::GithubRepoName::try_from("garimpo").unwrap();
         let inst_id = database::types::PositiveBigint::try_from(7_001).unwrap();
 
         let first = client
@@ -2741,9 +2736,9 @@ mod tests {
     async fn missing_issue_keeps_other_repository_tokens_and_stale_mint_refreshes_installation() {
         let state = MockIssueGithubState::new();
         let (client, server) = spawn_mock_issue_github(std::sync::Arc::clone(&state)).await;
-        let owner = database::types::ci::GithubLogin::parse("owner".to_owned()).unwrap();
-        let repo = database::types::ci::GithubRepoName::parse("repo".to_owned()).unwrap();
-        let sibling = database::types::ci::GithubRepoName::parse("sibling".to_owned()).unwrap();
+        let owner = database::types::GithubLogin::try_from("owner").unwrap();
+        let repo = database::types::GithubRepoName::try_from("repo").unwrap();
+        let sibling = database::types::GithubRepoName::try_from("sibling").unwrap();
         let previous_installation = database::types::PositiveBigint::try_from(9999).unwrap();
         let current = database::types::PositiveBigint::try_from(7001).unwrap();
         let issue = database::types::PositiveInteger::try_from(1).unwrap();
@@ -2772,7 +2767,7 @@ mod tests {
     fn issue_token_slots_expire_at_ttl_and_late_rejections_preserve_the_replacement() {
         let mut cache = super::RepoTokenCache::new();
         let now = tokio::time::Instant::now();
-        let repo = database::types::ci::GithubRepoName::parse("repo".to_owned()).unwrap();
+        let repo = database::types::GithubRepoName::try_from("repo").unwrap();
         let key =
             super::RepoTokenKey::new(database::types::PositiveBigint::try_from(1).unwrap(), &repo);
         let old = cache.slot(key.clone(), now);
@@ -2795,9 +2790,9 @@ mod tests {
     async fn evict_cached_token_clears_all_issue_tokens_for_installation() {
         let state = MockIssueGithubState::new();
         let (client, server) = spawn_mock_issue_github(std::sync::Arc::clone(&state)).await;
-        let owner = database::types::ci::GithubLogin::parse("lorenzolfm".to_owned()).unwrap();
-        let repo_a = database::types::ci::GithubRepoName::parse("repo-a".to_owned()).unwrap();
-        let repo_b = database::types::ci::GithubRepoName::parse("repo-b".to_owned()).unwrap();
+        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+        let repo_a = database::types::GithubRepoName::try_from("repo-a").unwrap();
+        let repo_b = database::types::GithubRepoName::try_from("repo-b").unwrap();
         let inst_100 = database::types::PositiveBigint::try_from(100).unwrap();
         let inst_200 = database::types::PositiveBigint::try_from(200).unwrap();
         let issue = database::types::PositiveInteger::try_from(1).unwrap();
@@ -2830,12 +2825,12 @@ mod tests {
         let t2 = t0 + std::time::Duration::from_secs(2);
         let t3 = t0 + std::time::Duration::from_secs(3);
 
-        let owner_lower = database::types::ci::GithubLogin::parse("acme".to_owned()).unwrap();
-        let owner_mixed = database::types::ci::GithubLogin::parse("Acme".to_owned()).unwrap();
-        let alpha = database::types::ci::GithubRepoName::parse("alpha".to_owned()).unwrap();
-        let alpha_upper = database::types::ci::GithubRepoName::parse("Alpha".to_owned()).unwrap();
-        let beta = database::types::ci::GithubRepoName::parse("beta".to_owned()).unwrap();
-        let gamma = database::types::ci::GithubRepoName::parse("gamma".to_owned()).unwrap();
+        let owner_lower = database::types::GithubLogin::try_from("acme").unwrap();
+        let owner_mixed = database::types::GithubLogin::try_from("Acme").unwrap();
+        let alpha = database::types::GithubRepoName::try_from("alpha").unwrap();
+        let alpha_upper = database::types::GithubRepoName::try_from("Alpha").unwrap();
+        let beta = database::types::GithubRepoName::try_from("beta").unwrap();
+        let gamma = database::types::GithubRepoName::try_from("gamma").unwrap();
 
         let key_a = crate::github::client::RepoCacheKey::new(&owner_lower, &alpha);
         let key_a_mixed = crate::github::client::RepoCacheKey::new(&owner_mixed, &alpha_upper);
@@ -2955,7 +2950,7 @@ mod tests {
         )
         .unwrap();
         let installation_id = database::types::PositiveBigint::try_from(777).unwrap();
-        let repo = database::types::ci::GithubRepoName::parse("garimpo".to_owned()).unwrap();
+        let repo = database::types::GithubRepoName::try_from("garimpo").unwrap();
 
         let clone_token = client.mint_clone_token(installation_id, &repo).await.unwrap();
         let issues_token = client
@@ -3148,8 +3143,8 @@ fkNCo6xzgu++DC8bJw==
             None,
         )
         .unwrap();
-        let owner = database::types::ci::GithubLogin::parse("lorenzolfm".to_owned()).unwrap();
-        let repo = database::types::ci::GithubRepoName::parse("elo".to_owned()).unwrap();
+        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+        let repo = database::types::GithubRepoName::try_from("elo").unwrap();
         let inst = database::types::PositiveBigint::try_from(777).unwrap();
 
         let found = client

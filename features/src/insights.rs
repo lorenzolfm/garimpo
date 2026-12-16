@@ -65,8 +65,8 @@ impl std::error::Error for IssueFetchError {}
 pub trait IssueStatusFetcher: Send + Sync + 'static {
     fn fetch_issue_state<'a>(
         &'a self,
-        owner: &'a database::types::ci::GithubLogin,
-        repo: &'a database::types::ci::GithubRepoName,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
         installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<IssueState, IssueFetchError>> + Send + 'a>>;
@@ -74,7 +74,7 @@ pub trait IssueStatusFetcher: Send + Sync + 'static {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateInsightInput {
-    pub project_slug: database::types::ci::CiSlug,
+    pub project_slug: database::types::ProjectSlug,
     pub target: database::types::insights::InsightTarget,
     pub title: database::types::insights::InsightTitle,
     pub action: database::types::insights::InsightAction,
@@ -312,7 +312,7 @@ pub async fn list_insights(
 
 pub async fn list_insights_for_project_slug(
     pool: &database::Pool,
-    slug: &database::types::ci::CiSlug,
+    slug: &database::types::ProjectSlug,
     limit: std::num::NonZeroU16,
 ) -> Result<ListProjectInsightsOutcome, database::Error> {
     let slug = slug.clone();

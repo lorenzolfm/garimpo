@@ -31,7 +31,7 @@ const _: () = assert!(WINDOW_WORKERS_MAX > 0);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerformanceRun {
     pub id: crate::types::RunId,
-    pub head_sha: crate::types::ci::GitCommit,
+    pub head_sha: crate::types::Commit,
     pub state: crate::types::RunState,
     pub created_at: time::OffsetDateTime,
     pub started_at: Option<time::OffsetDateTime>,
@@ -42,13 +42,13 @@ pub struct PerformanceRun {
 pub struct PerformanceJob {
     pub id: crate::types::JobId,
     pub run_id: crate::types::RunId,
-    pub head_sha: crate::types::ci::GitCommit,
-    pub name: crate::types::ci::JobName,
+    pub head_sha: crate::types::Commit,
+    pub name: crate::types::JobName,
     pub depends_on: crate::types::ci::JobDependencies,
     pub state: crate::types::JobState,
     pub attempt: crate::types::NonNegativeSmallint,
     pub worker_id: Option<crate::types::WorkerId>,
-    pub summary_markdown: Option<crate::types::ci::SummaryMarkdown>,
+    pub summary_markdown: Option<crate::types::SummaryMarkdown>,
     pub created_at: time::OffsetDateTime,
     pub started_at: Option<time::OffsetDateTime>,
     pub finished_at: Option<time::OffsetDateTime>,
@@ -81,8 +81,8 @@ pub struct WorkerRunSlice {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerformanceWorker {
     pub id: crate::types::WorkerId,
-    pub name: crate::types::ci::WorkerName,
-    pub status: crate::types::ci::WorkerStatus,
+    pub name: crate::types::WorkerName,
+    pub status: crate::types::WorkerStatus,
     pub max_concurrency: crate::types::ci::MaxConcurrency,
     pub created_at: time::OffsetDateTime,
     pub revoked_at: Option<time::OffsetDateTime>,
@@ -92,7 +92,7 @@ pub struct PerformanceWorker {
 #[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
 struct PerformanceRunRow {
     id: crate::types::RunId,
-    head_sha: crate::types::ci::GitCommit,
+    head_sha: crate::types::Commit,
     state: crate::types::RunState,
     created_at: time::OffsetDateTime,
     started_at: Option<time::OffsetDateTime>,
@@ -106,13 +106,13 @@ struct PerformanceJobRow {
     run_id: crate::types::RunId,
     #[diesel(select_expression = crate::schema::runs::head_sha)]
     #[diesel(select_expression_type = crate::schema::runs::head_sha)]
-    head_sha: crate::types::ci::GitCommit,
-    name: crate::types::ci::JobName,
+    head_sha: crate::types::Commit,
+    name: crate::types::JobName,
     depends_on: crate::types::ci::JobDependencies,
     state: crate::types::JobState,
     attempt: crate::types::NonNegativeSmallint,
     worker_id: Option<crate::types::WorkerId>,
-    summary_markdown: Option<crate::types::ci::SummaryMarkdown>,
+    summary_markdown: Option<crate::types::SummaryMarkdown>,
     created_at: time::OffsetDateTime,
     started_at: Option<time::OffsetDateTime>,
     finished_at: Option<time::OffsetDateTime>,
@@ -130,8 +130,8 @@ struct WorkerRunSliceRow {
 #[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
 struct PerformanceWorkerRow {
     id: crate::types::WorkerId,
-    name: crate::types::ci::WorkerName,
-    status: crate::types::ci::WorkerStatus,
+    name: crate::types::WorkerName,
+    status: crate::types::WorkerStatus,
     max_concurrency: crate::types::ci::MaxConcurrency,
     created_at: time::OffsetDateTime,
     revoked_at: Option<time::OffsetDateTime>,
@@ -299,11 +299,11 @@ pub async fn count_completed_project_runs_in_window(
 pub struct SeedCompletedRun {
     pub project_id: crate::types::ProjectId,
     pub worker_id: crate::types::WorkerId,
-    pub head_sha: crate::types::ci::GitCommit,
-    pub check_name: crate::types::ci::JobName,
+    pub head_sha: crate::types::Commit,
+    pub check_name: crate::types::JobName,
     pub job_state: crate::types::JobState,
     pub exit_code: Option<i32>,
-    pub summary_markdown: Option<crate::types::ci::SummaryMarkdown>,
+    pub summary_markdown: Option<crate::types::SummaryMarkdown>,
     pub created_at: time::OffsetDateTime,
     pub started_at: time::OffsetDateTime,
     pub finished_at: time::OffsetDateTime,
@@ -323,27 +323,27 @@ pub async fn seed_completed_run(
     let one_max = crate::types::PositiveSmallint::try_from(3).unwrap_or_else(|_| unreachable!());
     let one_lease = crate::types::NonNegativeBigint::try_from(1).unwrap_or_else(|_| unreachable!());
     let run_state = if input.job_state == crate::types::JobState::Succeeded {
-        crate::types::ci::RunState::Succeeded
+        crate::types::RunState::Succeeded
     } else {
-        crate::types::ci::RunState::Failed
+        crate::types::RunState::Failed
     };
-    let ref_name = crate::types::ci::GitRefName::parse("refs/heads/main".to_owned())
-        .unwrap_or_else(|_| unreachable!());
-    let actor = crate::types::ci::GithubActor::parse("lorenzolfm".to_owned())
-        .unwrap_or_else(|_| unreachable!());
+    let ref_name =
+        crate::types::GitRefName::try_from("refs/heads/main").unwrap_or_else(|_| unreachable!());
+    let actor =
+        crate::types::GithubActor::try_from("lorenzolfm").unwrap_or_else(|_| unreachable!());
     let run_public_id = crate::types::Uuidv7::new(now);
     let run_id: crate::types::RunId = diesel::insert_into(crate::schema::runs::table)
         .values((
             crate::schema::runs::public_id.eq(run_public_id),
             crate::schema::runs::project_id.eq(input.project_id),
-            crate::schema::runs::trigger_event.eq(crate::types::ci::RunTriggerEvent::Push),
+            crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::Push),
             crate::schema::runs::ref_name.eq(&ref_name),
             crate::schema::runs::head_sha.eq(&input.head_sha),
-            crate::schema::runs::base_sha.eq(None::<crate::types::ci::GitCommit>),
+            crate::schema::runs::base_sha.eq(None::<crate::types::Commit>),
             crate::schema::runs::pr_number.eq(None::<crate::types::PositiveInteger>),
             crate::schema::runs::actor.eq(&actor),
             crate::schema::runs::state.eq(run_state),
-            crate::schema::runs::cancel_reason.eq(None::<crate::types::ci::RunCancelReason>),
+            crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),
             crate::schema::runs::version.eq(one_big),
             crate::schema::runs::created_at.eq(input.created_at),
             crate::schema::runs::started_at.eq(Some(input.started_at)),
@@ -363,9 +363,9 @@ pub async fn seed_completed_run(
             crate::schema::jobs::run_id.eq(run_id),
             crate::schema::jobs::target_id.eq(None::<crate::types::TargetId>),
             crate::schema::jobs::name.eq(&input.check_name),
-            crate::schema::jobs::kind.eq(crate::types::ci::JobKind::Step),
+            crate::schema::jobs::kind.eq(crate::types::JobKind::Step),
             crate::schema::jobs::depends_on.eq(&empty_deps),
-            crate::schema::jobs::required_arch.eq(crate::types::ci::WorkerArch::X86_64),
+            crate::schema::jobs::required_arch.eq(crate::types::WorkerArch::X86_64),
             crate::schema::jobs::required_labels.eq(&empty_labels),
             crate::schema::jobs::spec_json.eq(&empty_obj),
             crate::schema::jobs::state.eq(input.job_state),

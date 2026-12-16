@@ -48,12 +48,12 @@ pub enum WorkerLifecycle {
 
 impl WorkerLifecycle {
     #[must_use]
-    pub const fn status(self) -> crate::types::ci::WorkerStatus {
+    pub const fn status(self) -> crate::types::WorkerStatus {
         match self {
-            Self::Online { .. } => crate::types::ci::WorkerStatus::Online,
-            Self::Offline { .. } => crate::types::ci::WorkerStatus::Offline,
-            Self::Draining { .. } => crate::types::ci::WorkerStatus::Draining,
-            Self::Revoked { .. } => crate::types::ci::WorkerStatus::Revoked,
+            Self::Online { .. } => crate::types::WorkerStatus::Online,
+            Self::Offline { .. } => crate::types::WorkerStatus::Offline,
+            Self::Draining { .. } => crate::types::WorkerStatus::Draining,
+            Self::Revoked { .. } => crate::types::WorkerStatus::Revoked,
         }
     }
 
@@ -84,7 +84,7 @@ impl WorkerLifecycle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worker {
     pub id: crate::types::WorkerId,
-    pub name: crate::types::ci::WorkerName,
+    pub name: crate::types::WorkerName,
     pub lifecycle: WorkerLifecycle,
     pub target: crate::types::ci::WorkerTarget,
     pub hardware: WorkerHardware,
@@ -103,10 +103,10 @@ pub struct Worker {
 #[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
 struct WorkerRow {
     id: crate::types::WorkerId,
-    name: crate::types::ci::WorkerName,
-    status: crate::types::ci::WorkerStatus,
-    os: crate::types::ci::WorkerOs,
-    arch: crate::types::ci::WorkerArch,
+    name: crate::types::WorkerName,
+    status: crate::types::WorkerStatus,
+    os: crate::types::WorkerOs,
+    arch: crate::types::WorkerArch,
     cpu_cores: crate::types::PositiveInteger,
     memory_mib: crate::types::PositiveInteger,
     disk_free_mib: crate::types::NonNegativeBigint,
@@ -161,16 +161,16 @@ impl Worker {
             crate::types::ci::WorkerCapabilities::new(nix, cap_podman, cap_docker, cap_attic)
                 .with_fuzz(cap_fuzz.unwrap_or(false));
         let lifecycle = match (status, accepting_work, revoked_at) {
-            (crate::types::ci::WorkerStatus::Online, accepting_work, None) => {
+            (crate::types::WorkerStatus::Online, accepting_work, None) => {
                 WorkerLifecycle::Online { paused, accepting_work }
             },
-            (crate::types::ci::WorkerStatus::Offline, false, None) => {
+            (crate::types::WorkerStatus::Offline, false, None) => {
                 WorkerLifecycle::Offline { paused }
             },
-            (crate::types::ci::WorkerStatus::Draining, false, None) => {
+            (crate::types::WorkerStatus::Draining, false, None) => {
                 WorkerLifecycle::Draining { paused }
             },
-            (crate::types::ci::WorkerStatus::Revoked, false, Some(revoked_at)) => {
+            (crate::types::WorkerStatus::Revoked, false, Some(revoked_at)) => {
                 WorkerLifecycle::Revoked { paused, revoked_at }
             },
             _ => {
@@ -206,7 +206,7 @@ pub async fn create_pairing_token(
     connection: &mut crate::WriteConnection<'_>,
     token_digest: &crate::types::ci::CiTokenDigest,
     labels: &crate::types::ci::Labels,
-    machine_name: Option<&crate::types::ci::WorkerName>,
+    machine_name: Option<&crate::types::WorkerName>,
     ttl: PairingTokenTtl,
 ) -> Result<CreatedPairingToken, crate::Error> {
     let now = connection.now();
@@ -231,7 +231,7 @@ pub async fn create_pairing_token(
 pub struct PairWorkerInput {
     pub pairing_token_digest: crate::types::ci::CiTokenDigest,
     pub worker_token_digest: crate::types::ci::CiTokenDigest,
-    pub name: crate::types::ci::WorkerName,
+    pub name: crate::types::WorkerName,
     pub target: crate::types::ci::WorkerTarget,
     pub hardware: WorkerHardware,
     pub capabilities: crate::types::ci::WorkerCapabilities,
@@ -259,7 +259,7 @@ struct PairingTokenRow {
     labels: crate::types::ci::Labels,
     expires_at: time::OffsetDateTime,
     consumed_at: Option<time::OffsetDateTime>,
-    machine_name: Option<crate::types::ci::WorkerName>,
+    machine_name: Option<crate::types::WorkerName>,
 }
 
 fn map_worker_name_conflict(error: crate::Error) -> crate::Error {
@@ -306,7 +306,7 @@ pub async fn pair_worker(
 
     let active_named: Option<crate::types::WorkerId> = crate::schema::workers::table
         .filter(crate::schema::workers::name.eq(&input.name))
-        .filter(crate::schema::workers::status.ne(crate::types::ci::WorkerStatus::Revoked))
+        .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
         .select(crate::schema::workers::id)
         .load_at_most_one(connection)
         .await?;
@@ -332,7 +332,7 @@ pub async fn pair_worker(
             crate::schema::workers::name.eq(&input.name),
             crate::schema::workers::paired_from_token_id.eq(token.id),
             crate::schema::workers::token_sha256.eq(Some(&input.worker_token_digest)),
-            crate::schema::workers::status.eq(crate::types::ci::WorkerStatus::Online),
+            crate::schema::workers::status.eq(crate::types::WorkerStatus::Online),
             crate::schema::workers::os.eq(input.target.os()),
             crate::schema::workers::arch.eq(input.target.arch()),
             crate::schema::workers::cpu_cores.eq(input.hardware.cpu_cores),
@@ -365,7 +365,7 @@ pub async fn authenticate_worker(
 ) -> Result<Option<Worker>, crate::Error> {
     let row: Option<WorkerRow> = crate::schema::workers::table
         .filter(crate::schema::workers::token_sha256.eq(Some(token_digest)))
-        .filter(crate::schema::workers::status.ne(crate::types::ci::WorkerStatus::Revoked))
+        .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
         .select(WorkerRow::as_select())
         .load_at_most_one(connection)
         .await?;
@@ -388,7 +388,7 @@ pub async fn heartbeat(
     accepting_work: bool,
 ) -> Result<HeartbeatOutcome, crate::Error> {
     let now = connection.now();
-    let current: Option<crate::types::ci::WorkerStatus> = crate::schema::workers::table
+    let current: Option<crate::types::WorkerStatus> = crate::schema::workers::table
         .filter(crate::schema::workers::id.eq(worker_id))
         .select(crate::schema::workers::status)
         .for_update()
@@ -398,18 +398,16 @@ pub async fn heartbeat(
         return Ok(HeartbeatOutcome::NotFound);
     };
     let (next_status, next_accepting) = match status {
-        crate::types::ci::WorkerStatus::Online | crate::types::ci::WorkerStatus::Offline => {
-            (crate::types::ci::WorkerStatus::Online, accepting_work)
+        crate::types::WorkerStatus::Online | crate::types::WorkerStatus::Offline => {
+            (crate::types::WorkerStatus::Online, accepting_work)
         },
-        crate::types::ci::WorkerStatus::Draining => {
-            (crate::types::ci::WorkerStatus::Draining, false)
-        },
-        crate::types::ci::WorkerStatus::Revoked => return Ok(HeartbeatOutcome::Revoked),
+        crate::types::WorkerStatus::Draining => (crate::types::WorkerStatus::Draining, false),
+        crate::types::WorkerStatus::Revoked => return Ok(HeartbeatOutcome::Revoked),
     };
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
-            .filter(crate::schema::workers::status.ne(crate::types::ci::WorkerStatus::Revoked)),
+            .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked)),
     )
     .set((
         crate::schema::workers::status.eq(next_status),
@@ -482,13 +480,13 @@ pub async fn update_worker(
     let next_labels = patch.labels.as_ref().unwrap_or(&current.labels);
     let now = connection.now();
     let (next_status, next_accepting) = match (current.lifecycle, patch.drain) {
-        (_, Some(true)) => (crate::types::ci::WorkerStatus::Draining, false),
+        (_, Some(true)) => (crate::types::WorkerStatus::Draining, false),
         (WorkerLifecycle::Draining { .. }, Some(false)) => {
             let stale_cutoff = now.get() - WORKER_OFFLINE_AFTER_DEFAULT;
             let status = if current.last_heartbeat_at < stale_cutoff {
-                crate::types::ci::WorkerStatus::Offline
+                crate::types::WorkerStatus::Offline
             } else {
-                crate::types::ci::WorkerStatus::Online
+                crate::types::WorkerStatus::Online
             };
             (status, false)
         },
@@ -497,7 +495,7 @@ pub async fn update_worker(
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
-            .filter(crate::schema::workers::status.ne(crate::types::ci::WorkerStatus::Revoked)),
+            .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked)),
     )
     .set((
         crate::schema::workers::status.eq(next_status),
@@ -514,12 +512,12 @@ pub async fn update_worker(
 
 pub async fn update_worker_by_name(
     connection: &mut crate::WriteConnection<'_>,
-    name: &crate::types::ci::WorkerName,
+    name: &crate::types::WorkerName,
     patch: &WorkerUpdate,
 ) -> Result<UpdateWorkerOutcome, crate::Error> {
     let active_id: Option<crate::types::WorkerId> = crate::schema::workers::table
         .filter(crate::schema::workers::name.eq(name))
-        .filter(crate::schema::workers::status.ne(crate::types::ci::WorkerStatus::Revoked))
+        .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
         .select(crate::schema::workers::id)
         .load_at_most_one(connection)
         .await?;
@@ -575,7 +573,7 @@ pub async fn revoke_worker_detailed(
     worker_id: crate::types::WorkerId,
 ) -> Result<RevokeWorkerDetailedOutcome, crate::Error> {
     let now = connection.now();
-    let current: Option<crate::types::ci::WorkerStatus> = crate::schema::workers::table
+    let current: Option<crate::types::WorkerStatus> = crate::schema::workers::table
         .filter(crate::schema::workers::id.eq(worker_id))
         .select(crate::schema::workers::status)
         .for_update()
@@ -583,22 +581,22 @@ pub async fn revoke_worker_detailed(
         .await?;
     match current {
         None => return Ok(RevokeWorkerDetailedOutcome::NotFound),
-        Some(crate::types::ci::WorkerStatus::Revoked) => {
+        Some(crate::types::WorkerStatus::Revoked) => {
             return Ok(RevokeWorkerDetailedOutcome::AlreadyRevoked);
         },
         Some(
-            crate::types::ci::WorkerStatus::Online
-            | crate::types::ci::WorkerStatus::Offline
-            | crate::types::ci::WorkerStatus::Draining,
+            crate::types::WorkerStatus::Online
+            | crate::types::WorkerStatus::Offline
+            | crate::types::WorkerStatus::Draining,
         ) => {},
     }
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
-            .filter(crate::schema::workers::status.ne(crate::types::ci::WorkerStatus::Revoked)),
+            .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked)),
     )
     .set((
-        crate::schema::workers::status.eq(crate::types::ci::WorkerStatus::Revoked),
+        crate::schema::workers::status.eq(crate::types::WorkerStatus::Revoked),
         crate::schema::workers::token_sha256.eq(None::<crate::types::ci::CiTokenDigest>),
         crate::schema::workers::accepting_work.eq(false),
         crate::schema::workers::revoked_at.eq(Some(now.get())),
@@ -617,11 +615,11 @@ pub async fn revoke_worker_detailed(
 
 pub async fn revoke_worker_by_name_detailed(
     connection: &mut crate::WriteConnection<'_>,
-    name: &crate::types::ci::WorkerName,
+    name: &crate::types::WorkerName,
 ) -> Result<RevokeWorkerDetailedOutcome, crate::Error> {
     let active_id: Option<crate::types::WorkerId> = crate::schema::workers::table
         .filter(crate::schema::workers::name.eq(name))
-        .filter(crate::schema::workers::status.ne(crate::types::ci::WorkerStatus::Revoked))
+        .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
         .select(crate::schema::workers::id)
         .load_at_most_one(connection)
         .await?;
@@ -648,7 +646,7 @@ pub async fn mark_stale_workers_offline(
     let cutoff = connection.now().get() - offline_after;
     let ids: Vec<crate::types::WorkerId> = crate::schema::workers::table
         .select(crate::schema::workers::id)
-        .filter(crate::schema::workers::status.eq(crate::types::ci::WorkerStatus::Online))
+        .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online))
         .filter(crate::schema::workers::last_heartbeat_at.lt(cutoff))
         .order(crate::schema::workers::last_heartbeat_at.asc())
         .for_update()
@@ -662,10 +660,10 @@ pub async fn mark_stale_workers_offline(
     diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq_any(&ids))
-            .filter(crate::schema::workers::status.eq(crate::types::ci::WorkerStatus::Online)),
+            .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online)),
     )
     .set((
-        crate::schema::workers::status.eq(crate::types::ci::WorkerStatus::Offline),
+        crate::schema::workers::status.eq(crate::types::WorkerStatus::Offline),
         crate::schema::workers::accepting_work.eq(false),
     ))
     .execute_exact(connection, ids.len())

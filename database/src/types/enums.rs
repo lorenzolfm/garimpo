@@ -99,6 +99,8 @@ impl_pg_enum!(WorkerStatus as "worker_status" over WorkerStatus);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -129,6 +131,8 @@ impl_pg_enum!(WorkerOs as "worker_os" over WorkerOs);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -161,6 +165,8 @@ impl_pg_enum!(WorkerArch as "worker_arch" over WorkerArch);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -236,6 +242,8 @@ impl_pg_enum!(ProjectMode as "project_mode" over ProjectMode);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -252,6 +260,8 @@ pub enum RunTriggerEvent {
 impl RunTriggerEvent {
     const ALL: &[Self] = &[Self::Push, Self::PullRequest, Self::Manual, Self::Schedule, Self::Idle];
 
+    pub const GITHUB_WEBHOOK: [Self; 2] = [Self::Push, Self::PullRequest];
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -262,7 +272,45 @@ impl RunTriggerEvent {
             Self::Idle => "idle",
         }
     }
+
+    #[must_use]
+    pub const fn is_github_webhook(self) -> bool {
+        matches!(self, Self::Push | Self::PullRequest)
+    }
+
+    const fn same_variant(self, other: Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Push, Self::Push)
+                | (Self::PullRequest, Self::PullRequest)
+                | (Self::Manual, Self::Manual)
+                | (Self::Schedule, Self::Schedule)
+                | (Self::Idle, Self::Idle)
+        )
+    }
 }
+
+const _: () = {
+    let mut webhook_count: usize = 0;
+    let mut index: usize = 0;
+    while index < RunTriggerEvent::ALL.len() {
+        let variant = RunTriggerEvent::ALL[index];
+        let mut in_list = false;
+        let mut list_index: usize = 0;
+        while list_index < RunTriggerEvent::GITHUB_WEBHOOK.len() {
+            if RunTriggerEvent::GITHUB_WEBHOOK[list_index].same_variant(variant) {
+                in_list = true;
+            }
+            list_index += 1;
+        }
+        assert!(in_list == variant.is_github_webhook());
+        if variant.is_github_webhook() {
+            webhook_count += 1;
+        }
+        index += 1;
+    }
+    assert!(webhook_count == RunTriggerEvent::GITHUB_WEBHOOK.len());
+};
 
 impl_pg_enum!(RunTriggerEvent as "run_trigger_event" over RunTriggerEvent);
 
@@ -272,6 +320,8 @@ impl_pg_enum!(RunTriggerEvent as "run_trigger_event" over RunTriggerEvent);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -299,6 +349,14 @@ impl RunState {
             Self::Cancelled => "cancelled",
         }
     }
+
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        match self {
+            Self::Pending | Self::Running => false,
+            Self::Succeeded | Self::Failed | Self::Cancelled => true,
+        }
+    }
 }
 
 impl_pg_enum!(RunState as "run_state" over RunState);
@@ -309,6 +367,8 @@ impl_pg_enum!(RunState as "run_state" over RunState);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -343,6 +403,8 @@ impl_pg_enum!(RunCancelReason as "run_cancel_reason" over RunCancelReason);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -357,7 +419,10 @@ pub enum JobKind {
 }
 
 impl JobKind {
-    const ALL: &[Self] = &[Self::NixEval, Self::NixBuild, Self::Step, Self::Fuzz, Self::Mutation];
+    pub const ALL: &[Self] =
+        &[Self::NixEval, Self::NixBuild, Self::Step, Self::Fuzz, Self::Mutation];
+    pub const CI: [Self; 3] = [Self::NixEval, Self::NixBuild, Self::Step];
+    pub const BATCH: [Self; 2] = [Self::Fuzz, Self::Mutation];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -446,6 +511,11 @@ impl JobState {
     }
 
     #[must_use]
+    pub(crate) const fn ended_without_success(self) -> bool {
+        self.is_terminal() && !matches!(self, Self::Succeeded)
+    }
+
+    #[must_use]
     pub const fn as_terminal(self) -> Option<TerminalJobState> {
         match self {
             Self::Queued | Self::Leased | Self::Running | Self::Stopping => None,
@@ -508,6 +578,8 @@ impl_pg_enum!(JobState as "job_state" over JobState);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -540,6 +612,8 @@ impl_pg_enum!(JobLogStream as "job_log_stream" over JobLogStream);
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
@@ -626,5 +700,19 @@ mod tests {
         assert!(crate::types::enums::JobState::Crashed.is_terminal());
         assert!(crate::types::enums::JobState::Incomplete.is_terminal());
         assert!(crate::types::enums::JobState::Preempted.is_terminal());
+    }
+
+    #[test]
+    fn terminal_states_distinguish_active_runs_and_unsuccessful_jobs() {
+        assert!(!crate::types::RunState::Pending.is_terminal());
+        assert!(!crate::types::RunState::Running.is_terminal());
+        assert!(crate::types::RunState::Succeeded.is_terminal());
+        assert!(crate::types::RunState::Failed.is_terminal());
+        assert!(crate::types::RunState::Cancelled.is_terminal());
+
+        assert!(!crate::types::JobState::Stopping.ended_without_success());
+        assert!(!crate::types::JobState::Succeeded.ended_without_success());
+        assert!(crate::types::JobState::Cancelled.ended_without_success());
+        assert!(crate::types::JobState::Preempted.ended_without_success());
     }
 }
