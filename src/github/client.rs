@@ -663,6 +663,7 @@ pub struct CreateCheckRunRequest {
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct UpdateCheckRunRequest {
+    pub name: String,
     pub details_url: String,
     #[serde(flatten)]
     pub state: CheckRunState,

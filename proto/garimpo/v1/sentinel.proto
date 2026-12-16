@@ -7,6 +7,7 @@ import "google/protobuf/timestamp.proto";
 service SentinelService {
   rpc ListFindings(ListFindingsRequest) returns (ListFindingsResponse);
   rpc GetFinding(GetFindingRequest) returns (GetFindingResponse);
+  rpc GetFilingStatus(GetFilingStatusRequest) returns (GetFilingStatusResponse);
   rpc SweepNow(SweepNowRequest) returns (SweepNowResponse);
   rpc FileIssue(FileIssueRequest) returns (FileIssueResponse);
   rpc Mute(MuteRequest) returns (MuteResponse);
@@ -79,10 +80,12 @@ message ListFindingsRequest {
   optional SentinelFindingStateChoice state = 1;
   optional SentinelSeverityChoice min_severity = 2;
   optional uint32 limit = 3;
+  optional string page_token = 4;
 }
 
 message ListFindingsResponse {
   repeated SentinelFinding findings = 1;
+  optional string next_page_token = 2;
 }
 
 message GetFindingRequest {
@@ -93,6 +96,21 @@ message GetFindingResponse {
   SentinelFinding finding = 1;
   repeated SentinelSighting sightings = 2;
   repeated SentinelAction actions = 3;
+}
+
+message GetFilingStatusRequest {
+  string fingerprint = 1;
+  optional int64 action_id = 2;
+}
+
+message GetFilingStatusResponse {
+  SentinelFinding finding = 1;
+  oneof filing {
+    google.protobuf.Empty idle = 2;
+    int64 queued_action_id = 3;
+    SentinelLink filed_issue = 4;
+    google.protobuf.Empty failed = 5;
+  }
 }
 
 message SweepNowRequest {}

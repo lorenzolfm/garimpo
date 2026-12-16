@@ -32,6 +32,20 @@ pub trait Outside: features::outbox::Message {
     ) -> impl Future<Output = Result<(), Error>> + Send;
 }
 
+pub trait Prepared: features::outbox::Message {
+    const TRANSACTIONS: database::Budget;
+    type Plan: Send + Sync;
+
+    fn prepare(
+        context: Context,
+        message: Self,
+    ) -> impl Future<Output = Result<Self::Plan, Error>> + Send;
+    fn commit(
+        connection: &mut database::WriteConnection<'_>,
+        plan: &Self::Plan,
+    ) -> impl Future<Output = Result<(), database::Error>> + Send;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InDatabaseMode {
     PerPod,
@@ -109,6 +123,15 @@ impl Handler {
     }
 
     #[must_use]
+    pub const fn prepared<M: Prepared>() -> Self {
+        Self {
+            address: M::ADDRESS,
+            mode: Mode::Outside(M::CONCURRENCY),
+            deliver: deliver_prepared::<M>,
+        }
+    }
+
+    #[must_use]
     pub const fn outside<M: Outside>() -> Self {
         Self {
             address: M::ADDRESS,
@@ -152,6 +175,39 @@ fn deliver_in_database<M: InDatabase>(
             Ok(Ok(true)) => Delivered::Handled,
             Ok(Ok(false)) => Delivered::Lost,
             Ok(Err(error)) => Delivered::Failed(error.to_string()),
+        }
+    })
+}
+
+fn deliver_prepared<M: Prepared>(
+    context: Context,
+    writes: Writes,
+    claimed: database::queries::outbox::Claimed,
+    deadline: tokio::time::Instant,
+) -> Delivery {
+    Box::pin(async move {
+        let message = match decoded::<M>(&claimed) {
+            Ok(message) => message,
+            Err(failed) => return failed,
+        };
+        let handled = async {
+            let plan = database::within(M::TRANSACTIONS, M::prepare(context, message)).await?;
+            let hold = claimed.hold();
+            writes
+                .write(async move |connection| {
+                    if !database::queries::outbox::finish(connection, hold).await? {
+                        return Ok(Delivered::Lost);
+                    }
+                    M::commit(connection, &plan).await?;
+                    Ok(Delivered::Handled)
+                })
+                .await
+                .map_err(Error::from)
+        };
+        match tokio::time::timeout_at(deadline, handled).await {
+            Err(_elapsed) => timed_out(),
+            Ok(Err(error)) => Delivered::Failed(error.to_string()),
+            Ok(Ok(delivered)) => delivered,
         }
     })
 }
@@ -1319,24 +1375,24 @@ mod tests {
         assert_eq!(same.to_string(), "two handlers have the address first");
     }
 
-    static FIVE_AT_ONCE: [crate::outbox::Handler; 1] =
-        [crate::outbox::Handler::outside::<Wide<5>>()];
+    static SIX_AT_ONCE: [crate::outbox::Handler; 1] =
+        [crate::outbox::Handler::outside::<Wide<6>>()];
     static ONE_IN_DATABASE: [crate::outbox::Handler; 1] =
         [crate::outbox::Handler::in_database::<Third>()];
     static SERIAL_IN_DATABASE: [crate::outbox::Handler; 1] =
         [crate::outbox::Handler::in_database::<Alone>()];
 
     #[test]
-    fn slots_are_one_to_five_and_in_database_runs_one_at_most() {
-        for count in [1, 2, 5] {
+    fn slots_are_one_to_six_and_in_database_runs_one_at_most() {
+        for count in [1, 2, 6] {
             assert_eq!(crate::outbox::Slots::new(count).map(|s| s.get().get()), Ok(count));
         }
-        for count in [0, 6, u16::MAX] {
+        for count in [0, 7, u16::MAX] {
             let error = crate::outbox::Slots::new(count).unwrap_err();
             assert_eq!(error, crate::outbox::SlotsError(count));
-            assert_eq!(error.to_string(), format!("{count} slots, where a handler runs 1 to 5"));
+            assert_eq!(error.to_string(), format!("{count} slots, where a handler runs 1 to 6"));
         }
-        for handlers in [&FIVE_AT_ONCE, &ONE_IN_DATABASE, &SERIAL_IN_DATABASE] {
+        for handlers in [&SIX_AT_ONCE, &ONE_IN_DATABASE, &SERIAL_IN_DATABASE] {
             assert!(crate::outbox::Outbox::new(handlers).is_ok());
         }
     }
@@ -1347,17 +1403,17 @@ mod tests {
         crate::outbox::Handler::in_database::<Third>(),
         crate::outbox::Handler::in_database::<Alone>(),
     ];
-    static SIX_IN_ALL: [crate::outbox::Handler; 2] = [
-        crate::outbox::Handler::outside::<Wide<5>>(),
+    static SEVEN_IN_ALL: [crate::outbox::Handler; 2] = [
+        crate::outbox::Handler::outside::<Wide<6>>(),
         crate::outbox::Handler::in_database::<Alone>(),
     ];
 
     #[test]
-    fn a_pod_runs_five_at_once_at_most_of_all_its_addresses() {
+    fn a_pod_runs_six_at_once_at_most_of_all_its_addresses() {
         assert!(crate::outbox::Outbox::new(&FIVE_IN_ALL).is_ok());
-        let error = crate::outbox::Outbox::new(&SIX_IN_ALL).err().unwrap();
-        assert_eq!(error, crate::outbox::HandlersError::Slots(6));
-        assert_eq!(error.to_string(), "the handlers run 6 at once, where a pod runs 5 at most");
+        let error = crate::outbox::Outbox::new(&SEVEN_IN_ALL).err().unwrap();
+        assert_eq!(error, crate::outbox::HandlersError::Slots(7));
+        assert_eq!(error.to_string(), "the handlers run 7 at once, where a pod runs 6 at most");
     }
 
     fn room(

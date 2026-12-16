@@ -400,6 +400,7 @@ async fn the_gauges_come_from_the_leader_alone() {
         ("unhandled", "a-removed-message", 1),
         ("waiting", "github-check-run", 0),
         ("waiting", "sentinel-github-write", 0),
+        ("waiting", "sentinel-webhook-triage", 0),
     ]
     .map(|(state, address, count)| (vec![state.to_owned(), address.to_owned()], count));
     assert_eq!(outbox, each);
@@ -479,8 +480,12 @@ fn spawn_worker(
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        batch: None,
     };
-    let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
+    let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv {
+        nix_remote: Some("local".to_owned()),
+        ..garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal()
+    };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_shutdown = shutdown.clone();
     let handle = tokio::spawn(garimpo_worker::agent::serve_with_runtime(

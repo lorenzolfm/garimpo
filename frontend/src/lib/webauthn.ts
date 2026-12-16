@@ -172,3 +172,15 @@ export async function getPasskeyAssertion(
         : undefined,
   };
 }
+
+export async function getStepUpAssertion(): Promise<PasskeyAssertionPayload> {
+  const response = await fetch("/admin/passkeys/step-up", {
+    method: "POST",
+    headers: { accept: "application/json" },
+  });
+  const options = await readJsonResponse<PasskeyAssertOptions>(
+    response,
+    "Could not start passkey verification.",
+  );
+  return getPasskeyAssertion(options);
+}

@@ -293,11 +293,14 @@ pub async fn lease_job(
                         )
                         .await?,
                     );
-                    let secrets = if let Some(deploy_ref) =
+                    let secrets = if leased.job.kind.is_batch() {
+                        Vec::new()
+                    } else if let Some(deploy_ref) =
                         database::types::ci::DeployRef::for_trigger_and_ref(
                             leased.run.trigger.event(),
                             &leased.run.ref_name,
-                        ) {
+                        )
+                    {
                         let stored =
                             database::queries::ci_projects::list_project_secrets_for_deploy_ref(
                                 connection,
@@ -561,15 +564,44 @@ pub async fn complete_job(
     worker_stats: Option<&crate::metrics::WorkerJobStats>,
     root_flake_has_x86_64_linux_checks: Option<bool>,
 ) -> Result<database::queries::ci_runs::CompleteJobOutcome, database::Error> {
+    complete_job_with_summary(
+        pool,
+        worker_id,
+        job_id,
+        lease_id,
+        completion,
+        None,
+        worker_stats,
+        root_flake_has_x86_64_linux_checks,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors complete_job with an optional structured summary_json payload"
+)]
+pub async fn complete_job_with_summary(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
+    completion: &database::queries::ci_runs::JobCompletion,
+    summary_json: Option<&serde_json::Value>,
+    worker_stats: Option<&crate::metrics::WorkerJobStats>,
+    root_flake_has_x86_64_linux_checks: Option<bool>,
+) -> Result<database::queries::ci_runs::CompleteJobOutcome, database::Error> {
     let completion = completion.clone();
+    let summary_json = summary_json.cloned();
     let (outcome, completed_metrics) = pool
         .write(async move |connection| {
-            let outcome = database::queries::ci_runs::complete_job(
+            let outcome = database::queries::ci_runs::complete_job_with_summary(
                 connection,
                 worker_id,
                 job_id,
                 lease_id,
                 &completion,
+                summary_json.as_ref(),
                 root_flake_has_x86_64_linux_checks,
             )
             .await?;
@@ -671,9 +703,49 @@ pub async fn complete_job(
                         }),
                         finished_at,
                     ),
+                    database::queries::ci_runs::JobLifecycle::Crashed {
+                        worker_id,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::TerminalJobState::Crashed,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at: Some(started_at),
+                        }),
+                        finished_at,
+                    ),
+                    database::queries::ci_runs::JobLifecycle::Incomplete {
+                        worker_id,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::TerminalJobState::Incomplete,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at: Some(started_at),
+                        }),
+                        finished_at,
+                    ),
+                    database::queries::ci_runs::JobLifecycle::Preempted {
+                        worker_id,
+                        started_at,
+                        finished_at,
+                        ..
+                    } => (
+                        database::types::TerminalJobState::Preempted,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at,
+                        }),
+                        finished_at,
+                    ),
                     database::queries::ci_runs::JobLifecycle::Queued { .. }
                     | database::queries::ci_runs::JobLifecycle::Leased { .. }
-                    | database::queries::ci_runs::JobLifecycle::Running { .. } => {
+                    | database::queries::ci_runs::JobLifecycle::Running { .. }
+                    | database::queries::ci_runs::JobLifecycle::Stopping { .. } => {
                         unreachable!("complete_job returns a terminal lifecycle")
                     },
                 };
@@ -721,6 +793,26 @@ pub async fn complete_job(
         }
     }
     Ok(outcome)
+}
+
+pub async fn report_run_flake_checks(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
+    root_flake_has_x86_64_linux_checks: bool,
+) -> Result<database::queries::ci_runs::ReportRunFlakeChecksOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::ci_runs::report_run_flake_checks(
+            connection,
+            worker_id,
+            job_id,
+            lease_id,
+            root_flake_has_x86_64_linux_checks,
+        )
+        .await
+    })
+    .await
 }
 
 pub async fn release_lease(

@@ -109,6 +109,7 @@ fn sample_spec(run_id: uuid::Uuid) -> runner::RunSpec {
         memory_mib: nz(1_024),
         deadline_seconds: nz(60),
         data_mount_path: "/data".to_owned(),
+        seed_corpus_dir: None,
     }
 }
 

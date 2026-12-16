@@ -38,12 +38,7 @@
 </script>
 
 <script lang="ts">
-  import {
-    getPasskeyAssertion,
-    isWebAuthnSupported,
-    readJsonResponse,
-    type PasskeyAssertOptions,
-  } from "$lib/webauthn";
+  import { getStepUpAssertion, isWebAuthnSupported } from "$lib/webauthn";
   import { onMount } from "svelte";
 
   interface Props {
@@ -184,15 +179,7 @@
     try {
       let stepUp: StepUpPayload;
       if (method === "passkey") {
-        const stepRes = await fetch("/admin/passkeys/step-up", {
-          method: "POST",
-          headers: { accept: "application/json" },
-        });
-        const stepData = await readJsonResponse<PasskeyAssertOptions>(
-          stepRes,
-          "Could not start passkey verification.",
-        );
-        const assertion = await getPasskeyAssertion(stepData);
+        const assertion = await getStepUpAssertion();
         stepUp = { kind: "passkey", assertion };
       } else if (secondFactorKind === "none") {
         stepUp = {

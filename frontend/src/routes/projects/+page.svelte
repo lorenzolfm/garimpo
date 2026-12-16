@@ -106,7 +106,13 @@
           <div class="flex flex-wrap items-center justify-between gap-4">
             <div class="min-w-0 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="font-mono text-sm font-semibold text-zinc-100">{project.slug}</span>
+                <a
+                  href={`/projects/${project.slug}`}
+                  class="font-mono text-sm font-semibold text-zinc-100 underline-offset-2
+                         hover:text-amber-300 hover:underline"
+                >
+                  {project.slug}
+                </a>
                 <span
                   class={`inline-flex items-center rounded border px-2 py-0.5 font-mono text-[11px]
                           font-medium ${status.tone}`}
@@ -122,6 +128,14 @@
                     Shadow
                   </span>
                 {/if}
+                <a
+                  href={`/projects/${project.slug}/fuzzing`}
+                  class="inline-flex items-center rounded border border-zinc-700 bg-zinc-900 px-2
+                         py-0.5 font-mono text-[11px] font-medium text-fg-secondary transition-colors
+                         hover:border-amber-400/50 hover:text-amber-300"
+                >
+                  Fuzzing
+                </a>
               </div>
               <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
                 <a

@@ -1,0 +1,325 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import { after, before, beforeEach, describe, it } from "node:test";
+import { Server, ServerCredentials, status } from "@grpc/grpc-js";
+import { UnknownFieldHandler, WireType } from "@protobuf-ts/runtime";
+import { createServer } from "vite";
+
+const fingerprint = "1234567890abcdef";
+const findingPath = `/sentinel/${fingerprint}`;
+const token = "test-admin-token";
+const password = "test-admin-password";
+const issueUrl = "https://github.com/acme/ops/issues/42";
+const grafanaUrl = "https://grafana.example/explore";
+const rpc = new Server();
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {import("node:http").Server} */
+let http;
+/** @type {string} */
+let origin;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelFinding} */
+let finding;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelAction} */
+let action;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").ListFindingsRequest | undefined} */
+let listed;
+const pageToken = "1700000000000000:1234567890abcdef";
+let moreFindings = false;
+let verified = 0;
+let filed = 0;
+
+/** @typedef {import("@grpc/grpc-js").ServerUnaryCall<any, any>} UnaryCall */
+
+/**
+ * @param {import("@protobuf-ts/runtime-rpc").ServiceType} service
+ * @param {Record<string, (call: UnaryCall) => object>} handlers
+ */
+function register(service, handlers) {
+  /** @type {import("@grpc/grpc-js").ServiceDefinition} */
+  const definition = {};
+  /** @type {import("@grpc/grpc-js").UntypedServiceImplementation} */
+  const implementation = {};
+  for (const method of service.methods) {
+    const handle = handlers[method.name];
+    if (!handle) continue;
+    Object.assign(definition, {
+      [method.name]: {
+        path: `/${service.typeName}/${method.name}`,
+        requestStream: false,
+        responseStream: false,
+        requestDeserialize: (/** @type {Buffer} */ data) => method.I.fromBinary(data),
+        responseSerialize: (/** @type {object} */ data) => Buffer.from(method.O.toBinary(data)),
+      },
+    });
+    Object.assign(implementation, {
+      [method.name]: (
+        /** @type {import("@grpc/grpc-js").ServerUnaryCall<any, any>} */ call,
+        /** @type {import("@grpc/grpc-js").sendUnaryData<any>} */ reply,
+      ) => {
+        try {
+          reply(null, handle(call));
+        } catch (error) {
+          reply(/** @type {Error} */ (error));
+        }
+      },
+    });
+  }
+  rpc.addService(definition, implementation);
+}
+
+before(async () => {
+  const port = await new Promise((resolve, reject) => {
+    rpc.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) => {
+      if (error) reject(error);
+      else resolve(port);
+    });
+  });
+  process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+  });
+  const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
+  const { SentinelService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/sentinel.ts");
+  register(AdminService, {
+    WhoAmI: ({ metadata }) => {
+      assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
+      return { publicId: "admin" };
+    },
+    VerifyStepUp: ({ request, metadata }) => {
+      verified++;
+      assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
+      if (request.proof.by.password?.password !== password) {
+        throw Object.assign(new Error("Verify your credentials."), {
+          code: status.PERMISSION_DENIED,
+        });
+      }
+      return {};
+    },
+  });
+  register(SentinelService, {
+    ListFindings: ({ request }) => {
+      listed = request;
+      if (request.pageToken) {
+        assert.equal(request.pageToken, pageToken);
+        return { findings: [{ ...finding, title: "Older incident" }] };
+      }
+      return { findings: [finding], nextPageToken: moreFindings ? pageToken : undefined };
+    },
+    GetFilingStatus: ({ request }) => {
+      assert.equal(request.fingerprint, fingerprint);
+      if (request.actionId !== undefined) assert.equal(request.actionId, action.id);
+      if (!filed) return { finding, filing: { oneofKind: "idle", idle: {} } };
+      if (action.status === 2) {
+        return { finding, filing: { oneofKind: "queuedActionId", queuedActionId: action.id } };
+      }
+      if (action.status === 4) return { finding, filing: { oneofKind: "failed", failed: {} } };
+      const filedIssue = { label: "acme/ops#42", url: action.issueUrl };
+      return { finding, filing: { oneofKind: "filedIssue", filedIssue } };
+    },
+    FileIssue: ({ request, metadata }) => {
+      assert.equal(request.fingerprint, fingerprint);
+      assert.deepEqual(metadata.get("authorization"), []);
+      filed++;
+      return { action, finding };
+    },
+    Mute: ({ request }) => {
+      assert.equal(request.fingerprint, fingerprint);
+      finding = { ...finding, state: 6, muteReason: request.reason };
+      return { finding };
+    },
+    SweepNow: () => {
+      const tally = { held: 1, kept: 1, opened: 0, commented: 0, reopened: 0, quieted: 0 };
+      UnknownFieldHandler.onRead(
+        "garimpo.v1.SentinelTally",
+        tally,
+        7,
+        WireType.Varint,
+        Uint8Array.of(1),
+      );
+      return {
+        findingsObserved: 2,
+        probeFailures: 1,
+        tally,
+        actions: [{ ...action, kind: 6, status: 1, reason: "Daily budget reached" }],
+      };
+    },
+  });
+  http = createHttpServer(vite.middlewares);
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const address = /** @type {import("node:net").AddressInfo} */ (http.address());
+  origin = `http://127.0.0.1:${address.port}`;
+});
+
+beforeEach(() => {
+  moreFindings = false;
+  verified = filed = 0;
+  finding = {
+    fingerprint,
+    subject: "scheduler",
+    title: "Missed jobs",
+    severity: 3,
+    state: 1,
+    kind: 1,
+    probe: "jobs",
+    evidenceJson: '{"count":7,"message":"<script>bad()</script>"}',
+    links: [
+      { label: "Grafana Explore", url: grafanaUrl },
+      { label: "Bad link", url: "data:,bad" },
+    ],
+    lastSeen: { seconds: 1_700_000_000n, nanos: 0 },
+    absentSweeps: 0,
+  };
+  action = { id: 99n, fingerprint, kind: 7, status: 2 };
+});
+
+after(async () => {
+  http?.closeAllConnections();
+  http?.close();
+  await vite?.close();
+  rpc.forceShutdown();
+});
+
+/** @param {string} path @param {Record<string, string>} [form] */
+function visit(path, form) {
+  return fetch(origin + path, {
+    method: form ? "POST" : "GET",
+    body: form && new URLSearchParams(form),
+    redirect: "manual",
+    headers: { origin, accept: "text/html", cookie: `garimpo_session=${token}` },
+  });
+}
+
+describe("Sentinel inbox", () => {
+  it("renders filtered findings, escaped evidence and Grafana links on the server", async () => {
+    const response = await visit("/sentinel?state=held&severity=warning");
+    const html = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(html, /Missed jobs/);
+    assert.match(html, /scheduler/);
+    assert.match(html, /2023-11-14 22:13:20 UTC/);
+    assert.ok(html.includes(`href="${grafanaUrl}"`));
+    assert.ok(html.includes(`href="${findingPath}#file-issue"`));
+    assert.ok(!html.includes(token));
+    assert.doesNotMatch(html, /<script>bad\(\)<\/script>|href="data:/);
+    assert.deepEqual(listed?.state?.state, { oneofKind: "held", held: {} });
+    assert.deepEqual(listed?.minSeverity?.severity, { oneofKind: "warning", warning: {} });
+  });
+
+  it("keeps raw log examples out of inbox and detail page data", async () => {
+    const evidence = {
+      kind: "logs",
+      templates: [
+        { template: "masked request failed", count: 7, example: "request 123456 failed" },
+      ],
+    };
+    finding = { ...finding, kind: 2, evidenceJson: JSON.stringify(evidence) };
+    for (const path of ["/sentinel", findingPath]) {
+      const response = await visit(path);
+      assert.equal(response.status, 200);
+      const html = await response.text();
+      assert.match(html, /masked request failed/);
+      assert.doesNotMatch(html, /123456 failed/);
+    }
+  });
+
+  it("paginates matching findings while preserving filters in links and actions", async () => {
+    moreFindings = true;
+    const filters = "state=held&severity=warning";
+    const first = await (await visit(`/sentinel?${filters}`)).text();
+    const older = first.match(/href="([^"]+)">Older findings/);
+    assert.ok(older);
+    const next = older[1].replaceAll("&amp;", "&");
+    assert.equal(next, `/sentinel?${filters}&after=${encodeURIComponent(pageToken)}`);
+    const second = await (await visit(next)).text();
+    assert.match(second, /Older incident/);
+    assert.doesNotMatch(second, />Older findings<|Missed jobs/);
+    assert.ok(
+      second.includes(`action="?/mute&amp;${next.split("?")[1].replaceAll("&", "&amp;")}"`),
+    );
+    assert.deepEqual(listed?.state?.state, { oneofKind: "held", held: {} });
+    assert.deepEqual(listed?.minSeverity?.severity, { oneofKind: "warning", warning: {} });
+  });
+
+  it("requires a signed-in admin and fresh proof before dispatching FileIssue", async () => {
+    const anonymous = await fetch(origin + findingPath, {
+      method: "POST",
+      headers: { origin, accept: "text/html" },
+      body: new URLSearchParams({ password }),
+      redirect: "manual",
+    });
+    assert.equal(anonymous.status, 303);
+    assert.match(anonymous.headers.get("location") ?? "", /^\/login/);
+    assert.equal((await visit(findingPath, {})).status, 400);
+    assert.equal(verified, 0);
+    const refused = await visit(findingPath, { password: "incorrect" });
+    assert.equal(refused.status, 403);
+    assert.equal(verified, 1);
+    assert.equal(filed, 0);
+
+    const filedResponse = await visit(findingPath, { password });
+    assert.equal(filedResponse.status, 303);
+    assert.equal(verified, 2);
+    assert.equal(filed, 1);
+    const location = filedResponse.headers.get("location");
+    assert.equal(location, `${findingPath}?action=99`);
+    const pending = await (await visit(location)).text();
+    assert.match(pending, /Queued for GitHub/);
+    assert.ok(!pending.includes(password));
+
+    action = { ...action, status: 3, issueUrl };
+    finding = { ...finding, state: 2, issueRepo: "acme/ops", issueNumber: 42n, issueUrl };
+    const done = await (await visit(location)).text();
+    assert.ok(done.includes(`href="${issueUrl}"`));
+    assert.doesNotMatch(done, /Queued for GitHub/);
+    const inbox = await (await visit("/sentinel")).text();
+    assert.ok(inbox.includes("acme/ops#42"));
+    assert.doesNotMatch(inbox, /#file-issue/);
+  });
+
+  it("shows a queued sweep filing and offers a verified retry after failure", async () => {
+    filed = 1;
+    action = { ...action, kind: 1 };
+    const queued = await (await visit(findingPath)).text();
+    assert.match(queued, /Queued for GitHub/);
+    assert.doesNotMatch(queued, /name="password"/);
+    action = { ...action, status: 4 };
+    const failed = await (await visit(findingPath)).text();
+    assert.match(failed, /GitHub issue filing failed/);
+    assert.match(failed, /name="password"/);
+    assert.doesNotMatch(failed, /Queued for GitHub/);
+  });
+
+  it("requires a mute reason and shows the updated finding", async () => {
+    assert.equal((await visit("/sentinel?/mute", { fingerprint, reason: "  " })).status, 400);
+    const muted = await visit("/sentinel?/mute", { fingerprint, reason: "  Planned maintenance " });
+    assert.equal(muted.status, 200);
+    assert.equal(finding.muteReason, "Planned maintenance");
+    assert.match(await muted.text(), /Planned maintenance/);
+  });
+
+  it("accepts 256 Unicode characters in a mute reason", async () => {
+    const reason = "🛠".repeat(256);
+    const inbox = await (await visit("/sentinel")).text();
+    assert.match(inbox, /name="reason"[^>]*maxlength="512"/);
+    assert.equal(
+      (await visit("/sentinel?/mute", { fingerprint, reason: reason + "x" })).status,
+      400,
+    );
+    assert.equal((await visit("/sentinel?/mute", { fingerprint, reason })).status, 200);
+    assert.equal(finding.muteReason, reason);
+  });
+
+  it("shows the sweep tally, probe failures and individual plan actions", async () => {
+    const result = await visit("/sentinel?/sweep", {});
+    assert.equal(result.status, 200);
+    const html = await result.text();
+    assert.match(html, /Sweep plan/);
+    const summary = html.match(/<p>([^<]*findings observed[^<]*)<\/p>/)?.[1];
+    assert.equal(summary?.replace(/\s+/g, " "), "2 findings observed · 1 probe failure");
+    assert.match(html, /Daily budget reached/);
+  });
+});

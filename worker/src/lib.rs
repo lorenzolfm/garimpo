@@ -70,6 +70,13 @@ options (run):
   --nix-binary <bin>          path or name of nix binary (default: nix)
   --nix-eval-jobs <bin>       path or name of nix-eval-jobs binary (default: nix-eval-jobs)
   --memory-ceiling-mib <mib>  Nix daemon memory ceiling in MiB for eval (default: 8192)
+  --batch-backend <backend>   batch runner backend: k8s, podman, or local (enables fuzz jobs)
+  --batch-data-dir <dir>      persistent corpus/crash data directory
+                              (default: <state-dir>/batch-data)
+  --batch-namespace <ns>      Kubernetes namespace (--batch-backend k8s)
+  --batch-node-name <node>    Kubernetes node name (--batch-backend k8s, default: --name)
+  --batch-pvc-name <pvc>      Kubernetes PVC name (--batch-backend k8s)
+  --podman-bin <path>         path to podman binary (--batch-backend podman)
 
 options (eval-nix / run-local):
   --flake-ref <ref>           override flake reference (default: .)

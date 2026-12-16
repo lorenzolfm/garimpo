@@ -1,0 +1,696 @@
+import type {
+  ListDomainProjectsResponse,
+  ProjectWithTargets,
+  Target,
+} from "$lib/proto/garimpo/v1/projects";
+import type { DomainJob, DomainRun } from "$lib/proto/garimpo/v1/runs";
+import {
+  BatchKind,
+  SlotStatus,
+  type BatchKindChoice,
+  type DaysOfWeek,
+  type Schedule,
+  type Slot,
+} from "$lib/proto/garimpo/v1/schedules";
+import {
+  JobKind,
+  JobState,
+  RunCancelReason,
+  RunState,
+  WorkerArch,
+  WorkerStatus,
+  type Worker,
+} from "$lib/proto/garimpo/v1/types";
+import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
+import {
+  MATERIALIZE_HORIZON_DAYS,
+  SCHEDULE_DURATION_SECONDS_MAX,
+  addDaysToDateKey,
+  hasAnyDaySelected,
+  isValidCapacityUnit,
+  isValidIanaTimeZone,
+  isValidUuid,
+  parseJobBudgetSeconds,
+  stripJobKindPrefix,
+  type BatchKindName,
+  type DaysOfWeekValue,
+  type ProjectScheduleOption,
+  type ScheduleView,
+  type SlotDetailView,
+  type SlotJobView,
+  type SlotRunView,
+  type SlotStatusName,
+  type SlotView,
+  type TargetView,
+  type WorkerOption,
+} from "$lib/schedule";
+import {
+  InvalidResponseError,
+  authMetadata,
+  control,
+  describeGrpcError,
+  grpcStatusToHttp,
+  invariant,
+  projects,
+  schedules,
+  unary,
+} from "$lib/server/grpc";
+
+const PROJECTS_PAGE_LIMIT = 100;
+const PROJECTS_MAX_PAGES = 20;
+const WORKERS_LIMIT = 200;
+const SCHEDULES_LIMIT = 256;
+const SLOTS_LIMIT = 500;
+const MAX_SINGLE_RANGE_MS = 88 * 24 * 60 * 60 * 1000;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const MINUTES_PER_DAY = 1440;
+
+invariant(PROJECTS_PAGE_LIMIT >= 1 && PROJECTS_PAGE_LIMIT <= 100, "PROJECTS_PAGE_LIMIT <= 100");
+invariant(PROJECTS_MAX_PAGES >= 1, "PROJECTS_MAX_PAGES must be positive");
+invariant(WORKERS_LIMIT >= 1 && WORKERS_LIMIT <= 500, "WORKERS_LIMIT <= 500");
+invariant(SCHEDULES_LIMIT >= 1 && SCHEDULES_LIMIT <= 256, "SCHEDULES_LIMIT <= 256");
+invariant(SLOTS_LIMIT >= 1 && SLOTS_LIMIT <= 500, "SLOTS_LIMIT <= 500");
+
+function iso(timestamp: Timestamp | undefined): string | null {
+  return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
+}
+
+function requireIso(timestamp: Timestamp | undefined, field: string): string {
+  const value = iso(timestamp);
+  if (value === null) {
+    throw new InvalidResponseError(`Schedule response missing required timestamp '${field}'`);
+  }
+  return value;
+}
+
+function enumName(names: object, value: number): string {
+  const name: unknown = (names as Record<number, unknown>)[value];
+  return typeof name === "string" ? name.toLowerCase() : `unknown(${value})`;
+}
+
+function batchKindName(kind: BatchKind): BatchKindName {
+  switch (kind) {
+    case BatchKind.FUZZ:
+      return "fuzz";
+    case BatchKind.MUTATION:
+      return "mutation";
+    default:
+      throw new InvalidResponseError(`Unexpected BatchKind enum value: ${String(kind)}`);
+  }
+}
+
+function slotStatusName(status: SlotStatus): SlotStatusName {
+  switch (status) {
+    case SlotStatus.SCHEDULED:
+      return "scheduled";
+    case SlotStatus.ACTIVE:
+      return "active";
+    case SlotStatus.COMPLETED:
+      return "completed";
+    case SlotStatus.CANCELLED:
+      return "cancelled";
+    case SlotStatus.MISSED:
+      return "missed";
+    default:
+      throw new InvalidResponseError(`Unexpected SlotStatus enum value: ${String(status)}`);
+  }
+}
+
+function toBatchKindChoice(kind: BatchKindName): BatchKindChoice {
+  return kind === "fuzz"
+    ? { kind: { oneofKind: "fuzz", fuzz: {} } }
+    : { kind: { oneofKind: "mutation", mutation: {} } };
+}
+
+function daysOfWeekView(days: DaysOfWeek | undefined): DaysOfWeekValue {
+  return {
+    monday: days?.monday ?? false,
+    tuesday: days?.tuesday ?? false,
+    wednesday: days?.wednesday ?? false,
+    thursday: days?.thursday ?? false,
+    friday: days?.friday ?? false,
+    saturday: days?.saturday ?? false,
+    sunday: days?.sunday ?? false,
+  };
+}
+
+function targetView(target: Target): TargetView {
+  return {
+    publicId: target.publicId,
+    name: target.name,
+    kind: enumName(JobKind, target.kind),
+    cpuMillicores: target.cpuMillicores,
+    memoryMib: target.memoryMib,
+    defaultDurationSeconds: target.defaultDurationSeconds,
+    enabled: target.enabled,
+  };
+}
+
+function projectScheduleOption(item: ProjectWithTargets): ProjectScheduleOption | null {
+  if (!item.project) {
+    return null;
+  }
+  return {
+    publicId: item.project.publicId,
+    slug: item.project.slug,
+    enabled: item.project.enabled,
+    targets: item.targets.map(targetView),
+  };
+}
+
+function workerOption(worker: Worker): WorkerOption {
+  return {
+    name: worker.name,
+    status: enumName(WorkerStatus, worker.status),
+    arch: enumName(WorkerArch, worker.arch),
+    fuzzCapable: worker.capabilities?.fuzz ?? false,
+    paused: worker.paused,
+  };
+}
+
+function requirePositiveId(id: bigint, entity: string): string {
+  if (id <= 0n) {
+    throw new InvalidResponseError(`${entity} response has non-positive id: ${id.toString()}`);
+  }
+  return id.toString();
+}
+
+export function scheduleView(schedule: Schedule): ScheduleView {
+  const daysOfWeek = daysOfWeekView(schedule.daysOfWeek);
+  if (!hasAnyDaySelected(daysOfWeek)) {
+    throw new InvalidResponseError(`Schedule ${schedule.publicId} has no days of week selected`);
+  }
+  if (
+    !Number.isInteger(schedule.startMinuteOfDay) ||
+    schedule.startMinuteOfDay < 0 ||
+    schedule.startMinuteOfDay >= MINUTES_PER_DAY
+  ) {
+    throw new InvalidResponseError(
+      `Schedule ${schedule.publicId} has out-of-range start_minute_of_day`,
+    );
+  }
+  if (
+    !Number.isInteger(schedule.durationSeconds) ||
+    schedule.durationSeconds < 1 ||
+    schedule.durationSeconds > SCHEDULE_DURATION_SECONDS_MAX
+  ) {
+    throw new InvalidResponseError(
+      `Schedule ${schedule.publicId} has out-of-range duration_seconds`,
+    );
+  }
+  return {
+    publicId: schedule.publicId,
+    projectPublicId: schedule.projectPublicId,
+    projectSlug: schedule.projectSlug,
+    kind: batchKindName(schedule.kind),
+    capacityUnit: schedule.capacityUnit,
+    daysOfWeek,
+    startMinuteOfDay: schedule.startMinuteOfDay,
+    timeZone: schedule.timeZone,
+    durationSeconds: schedule.durationSeconds,
+    enabled: schedule.enabled,
+    createdAt: iso(schedule.createdAt),
+    updatedAt: iso(schedule.updatedAt),
+  };
+}
+
+export function slotView(slot: Slot): SlotView {
+  const startsAt = requireIso(slot.startsAt, "starts_at");
+  const endsAt = requireIso(slot.endsAt, "ends_at");
+  if (Date.parse(endsAt) <= Date.parse(startsAt)) {
+    throw new InvalidResponseError(`Slot ${slot.publicId} ends_at is not after starts_at`);
+  }
+  const status = slotStatusName(slot.status);
+  const schedulePublicId = slot.schedulePublicId ?? null;
+  const scheduleDate = slot.scheduleDate ?? null;
+  if ((schedulePublicId === null) !== (scheduleDate === null)) {
+    throw new InvalidResponseError(
+      `Slot ${slot.publicId} schedule_public_id and schedule_date disagree`,
+    );
+  }
+  const runId = slot.runId === undefined ? null : requirePositiveId(slot.runId, "Slot.run_id");
+  if ((status === "active" || status === "completed") && runId === null) {
+    throw new InvalidResponseError(`Slot ${slot.publicId} in status ${status} is missing run_id`);
+  }
+  if ((status === "scheduled" || status === "missed") && runId !== null) {
+    throw new InvalidResponseError(`Slot ${slot.publicId} in status ${status} cannot have run_id`);
+  }
+  return {
+    publicId: slot.publicId,
+    projectPublicId: slot.projectPublicId,
+    projectSlug: slot.projectSlug,
+    schedulePublicId,
+    scheduleDate,
+    scheduleTimeZone: slot.scheduleTimeZone ?? null,
+    kind: batchKindName(slot.kind),
+    capacityUnit: slot.capacityUnit,
+    startsAt,
+    endsAt,
+    status,
+    runId,
+    runPublicId: slot.runPublicId ?? null,
+    runState: slot.runState === undefined ? null : enumName(RunState, slot.runState),
+    hasCrashedJob: slot.hasCrashedJob,
+    createdAt: iso(slot.createdAt),
+    updatedAt: iso(slot.updatedAt),
+  };
+}
+
+function slotRunView(run: DomainRun): SlotRunView {
+  return {
+    id: requirePositiveId(run.id, "DomainRun"),
+    publicId: run.publicId,
+    state: enumName(RunState, run.state),
+    cancelReason:
+      run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),
+    refName: run.refName,
+    headSha: run.headSha,
+    actor: run.actor,
+    createdAt: iso(run.createdAt),
+    startedAt: iso(run.startedAt),
+    finishedAt: iso(run.finishedAt),
+  };
+}
+
+function slotJobView(job: DomainJob): SlotJobView {
+  return {
+    id: requirePositiveId(job.id, "DomainJob"),
+    publicId: job.publicId,
+    name: job.name,
+    targetName: stripJobKindPrefix(job.name),
+    kind: enumName(JobKind, job.kind),
+    state: enumName(JobState, job.state),
+    attempt: job.attempt,
+    maxAttempts: job.maxAttempts,
+    exitCode: job.exitCode ?? null,
+    budgetSeconds: parseJobBudgetSeconds(job.specJson),
+    startedAt: iso(job.startedAt),
+    stoppingAt: iso(job.stoppingAt),
+    finishedAt: iso(job.finishedAt),
+  };
+}
+
+export async function listProjectOptions(): Promise<ProjectScheduleOption[]> {
+  const client = projects();
+  const collected: ProjectScheduleOption[] = [];
+  let after: bigint | undefined = undefined;
+
+  for (let page = 0; page < PROJECTS_MAX_PAGES; page += 1) {
+    const response: ListDomainProjectsResponse = await unary(client, client.listDomainProjects, {
+      includeDisabled: false,
+      after,
+      limit: PROJECTS_PAGE_LIMIT,
+    });
+    if (response.projects.length > PROJECTS_PAGE_LIMIT) {
+      throw new InvalidResponseError(
+        `ListDomainProjects returned ${response.projects.length} projects for limit ` +
+          `${PROJECTS_PAGE_LIMIT}`,
+      );
+    }
+    let lastId: bigint | undefined = after;
+    for (const item of response.projects) {
+      const option = projectScheduleOption(item);
+      if (option === null || !item.project) {
+        throw new InvalidResponseError("ListDomainProjects returned an item without a project");
+      }
+      if (item.project.id <= 0n) {
+        throw new InvalidResponseError("ListDomainProjects returned a non-positive project id");
+      }
+      if (lastId !== undefined && item.project.id <= lastId) {
+        throw new InvalidResponseError("ListDomainProjects ids must be strictly ascending");
+      }
+      lastId = item.project.id;
+      collected.push(option);
+    }
+    if (response.nextAfter === undefined) {
+      break;
+    }
+    if (after !== undefined && response.nextAfter <= after) {
+      throw new InvalidResponseError("ListDomainProjects next_after did not advance");
+    }
+    if (lastId !== undefined && response.nextAfter !== lastId) {
+      throw new InvalidResponseError(
+        "ListDomainProjects next_after must match the last project id",
+      );
+    }
+    after = response.nextAfter;
+  }
+
+  return collected.sort((a, b) => a.slug.localeCompare(b.slug));
+}
+
+export async function listWorkerOptions(): Promise<WorkerOption[]> {
+  const client = control();
+  const response = await unary(client, client.listWorkers, { limit: WORKERS_LIMIT });
+  if (response.workers.length > WORKERS_LIMIT) {
+    throw new InvalidResponseError(
+      `ListWorkers returned ${response.workers.length} workers for limit ${WORKERS_LIMIT}`,
+    );
+  }
+  return response.workers
+    .filter((worker) => worker.status !== WorkerStatus.REVOKED)
+    .map(workerOption)
+    .sort((a, b) => {
+      const aScore = (a.status === "online" ? 2 : 0) + (a.fuzzCapable ? 1 : 0);
+      const bScore = (b.status === "online" ? 2 : 0) + (b.fuzzCapable ? 1 : 0);
+      return bScore - aScore || a.name.localeCompare(b.name);
+    });
+}
+
+export async function listSchedules(): Promise<ScheduleView[]> {
+  const client = schedules();
+  const response = await unary(client, client.listSchedules, {
+    includeDisabled: true,
+    limit: SCHEDULES_LIMIT,
+  });
+  if (response.schedules.length > SCHEDULES_LIMIT) {
+    throw new InvalidResponseError(
+      `ListSchedules returned ${response.schedules.length} schedules for limit ${SCHEDULES_LIMIT}`,
+    );
+  }
+  return response.schedules.map(scheduleView);
+}
+
+async function listSlotsRange(startDate: Date, endDate: Date): Promise<SlotView[]> {
+  const startMs = startDate.getTime();
+  const endMs = endDate.getTime();
+  invariant(
+    Number.isFinite(startMs) && Number.isFinite(endMs) && endMs > startMs,
+    "listSlotsRange requires valid ordered dates",
+  );
+  invariant(
+    endMs - startMs <= MAX_SINGLE_RANGE_MS,
+    "listSlotsRange span must not exceed MAX_SINGLE_RANGE_MS",
+  );
+  const client = schedules();
+  const response = await unary(client, client.listSlots, {
+    rangeStart: Timestamp.fromDate(startDate),
+    rangeEnd: Timestamp.fromDate(endDate),
+    excludeCancelled: false,
+    limit: SLOTS_LIMIT,
+  });
+  if (response.slots.length > SLOTS_LIMIT) {
+    throw new InvalidResponseError(
+      `ListSlots returned ${response.slots.length} slots for limit ${SLOTS_LIMIT}`,
+    );
+  }
+  return response.slots.map(slotView);
+}
+
+export async function listSlotsForWeekAndHorizon(
+  weekStartDateKey: string,
+  now: Date,
+): Promise<SlotView[]> {
+  const weekRangeStart = new Date(`${addDaysToDateKey(weekStartDateKey, -1)}T00:00:00.000Z`);
+  const weekRangeEnd = new Date(`${addDaysToDateKey(weekStartDateKey, 8)}T00:00:00.000Z`);
+  const horizonStart = new Date(now.getTime() - MS_PER_DAY);
+  const horizonEnd = new Date(now.getTime() + (MATERIALIZE_HORIZON_DAYS + 2) * MS_PER_DAY);
+
+  const weekInsideHorizon =
+    weekRangeStart.getTime() >= horizonStart.getTime() &&
+    weekRangeEnd.getTime() <= horizonEnd.getTime();
+  if (weekInsideHorizon) {
+    return listSlotsRange(horizonStart, horizonEnd);
+  }
+
+  const [weekSlots, horizonSlots] = await Promise.all([
+    listSlotsRange(weekRangeStart, weekRangeEnd),
+    listSlotsRange(horizonStart, horizonEnd),
+  ]);
+  const byId = new Map<string, SlotView>();
+  for (const slot of [...weekSlots, ...horizonSlots]) {
+    byId.set(slot.publicId, slot);
+  }
+  return [...byId.values()].sort((a, b) => Date.parse(a.startsAt) - Date.parse(b.startsAt));
+}
+
+export async function getSlotDetail(publicId: string): Promise<SlotDetailView | null> {
+  const client = schedules();
+  try {
+    const response = await unary(client, client.getSlot, { publicId });
+    if (!response.slot) {
+      throw new InvalidResponseError("GetSlot returned no slot");
+    }
+    return {
+      slot: slotView(response.slot),
+      schedule: response.schedule ? scheduleView(response.schedule) : null,
+      run: response.run ? slotRunView(response.run) : null,
+      jobs: response.jobs.map(slotJobView),
+    };
+  } catch (caught) {
+    const info = describeGrpcError(caught);
+    if (info.isNotFound) {
+      return null;
+    }
+    throw caught;
+  }
+}
+
+export interface CreateScheduleInput {
+  projectPublicId: string;
+  kind: BatchKindName;
+  capacityUnit: string;
+  daysOfWeek: DaysOfWeekValue;
+  startMinuteOfDay: number;
+  timeZone: string;
+  durationSeconds: number;
+  enabled: boolean;
+}
+
+export async function createSchedule(
+  token: string,
+  input: CreateScheduleInput,
+): Promise<{ schedule: ScheduleView; materializedSlots: SlotView[] }> {
+  invariant(isValidUuid(input.projectPublicId), "createSchedule requires a valid project UUID");
+  invariant(isValidCapacityUnit(input.capacityUnit), "createSchedule requires a valid unit");
+  invariant(hasAnyDaySelected(input.daysOfWeek), "createSchedule requires at least one day");
+  invariant(
+    Number.isInteger(input.startMinuteOfDay) &&
+      input.startMinuteOfDay >= 0 &&
+      input.startMinuteOfDay < MINUTES_PER_DAY,
+    "createSchedule requires startMinuteOfDay in 0..1439",
+  );
+  invariant(isValidIanaTimeZone(input.timeZone), "createSchedule requires a valid IANA time zone");
+  invariant(
+    Number.isInteger(input.durationSeconds) &&
+      input.durationSeconds >= 1 &&
+      input.durationSeconds <= SCHEDULE_DURATION_SECONDS_MAX,
+    "createSchedule requires durationSeconds in 1..86400",
+  );
+  const client = schedules();
+  const response = await unary(
+    client,
+    client.createSchedule,
+    {
+      projectPublicId: input.projectPublicId,
+      kind: toBatchKindChoice(input.kind),
+      capacityUnit: input.capacityUnit,
+      daysOfWeek: input.daysOfWeek,
+      startMinuteOfDay: input.startMinuteOfDay,
+      timeZone: input.timeZone,
+      durationSeconds: input.durationSeconds,
+      enabled: input.enabled,
+    },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.schedule) {
+    throw new InvalidResponseError("CreateSchedule returned no schedule");
+  }
+  return {
+    schedule: scheduleView(response.schedule),
+    materializedSlots: response.materializedSlots.map(slotView),
+  };
+}
+
+export interface UpdateScheduleInput {
+  publicId: string;
+  kind: BatchKindName;
+  capacityUnit: string;
+  daysOfWeek: DaysOfWeekValue;
+  startMinuteOfDay: number;
+  timeZone: string;
+  durationSeconds: number;
+  enabled: boolean;
+}
+
+export async function updateSchedule(
+  token: string,
+  input: UpdateScheduleInput,
+): Promise<{ schedule: ScheduleView; materializedSlots: SlotView[] }> {
+  invariant(isValidUuid(input.publicId), "updateSchedule requires a valid schedule UUID");
+  invariant(isValidCapacityUnit(input.capacityUnit), "updateSchedule requires a valid unit");
+  invariant(hasAnyDaySelected(input.daysOfWeek), "updateSchedule requires at least one day");
+  invariant(
+    Number.isInteger(input.startMinuteOfDay) &&
+      input.startMinuteOfDay >= 0 &&
+      input.startMinuteOfDay < MINUTES_PER_DAY,
+    "updateSchedule requires startMinuteOfDay in 0..1439",
+  );
+  invariant(isValidIanaTimeZone(input.timeZone), "updateSchedule requires a valid IANA time zone");
+  invariant(
+    Number.isInteger(input.durationSeconds) &&
+      input.durationSeconds >= 1 &&
+      input.durationSeconds <= SCHEDULE_DURATION_SECONDS_MAX,
+    "updateSchedule requires durationSeconds in 1..86400",
+  );
+  const client = schedules();
+  const response = await unary(
+    client,
+    client.updateSchedule,
+    {
+      publicId: input.publicId,
+      kind: toBatchKindChoice(input.kind),
+      capacityUnit: input.capacityUnit,
+      daysOfWeek: input.daysOfWeek,
+      startMinuteOfDay: input.startMinuteOfDay,
+      timeZone: input.timeZone,
+      durationSeconds: input.durationSeconds,
+      enabled: input.enabled,
+    },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.schedule) {
+    throw new InvalidResponseError("UpdateSchedule returned no schedule");
+  }
+  return {
+    schedule: scheduleView(response.schedule),
+    materializedSlots: response.materializedSlots.map(slotView),
+  };
+}
+
+export async function setScheduleEnabled(
+  token: string,
+  publicId: string,
+  enabled: boolean,
+): Promise<ScheduleView> {
+  invariant(isValidUuid(publicId), "setScheduleEnabled requires a valid schedule UUID");
+  const client = schedules();
+  const response = await unary(
+    client,
+    client.setScheduleEnabled,
+    {
+      publicId,
+      switch: enabled ? { oneofKind: "on", on: {} } : { oneofKind: "off", off: {} },
+    },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.schedule) {
+    throw new InvalidResponseError("SetScheduleEnabled returned no schedule");
+  }
+  return scheduleView(response.schedule);
+}
+
+export interface BookSlotInput {
+  projectPublicId: string;
+  kind: BatchKindName;
+  capacityUnit: string;
+  startsAt: Date;
+  endsAt: Date;
+}
+
+export async function bookSlot(token: string, input: BookSlotInput): Promise<SlotView> {
+  invariant(isValidUuid(input.projectPublicId), "bookSlot requires a valid project UUID");
+  invariant(isValidCapacityUnit(input.capacityUnit), "bookSlot requires a valid capacity unit");
+  invariant(
+    input.endsAt.getTime() > input.startsAt.getTime(),
+    "bookSlot requires endsAt strictly after startsAt",
+  );
+  const client = schedules();
+  const response = await unary(
+    client,
+    client.bookSlot,
+    {
+      projectPublicId: input.projectPublicId,
+      kind: toBatchKindChoice(input.kind),
+      capacityUnit: input.capacityUnit,
+      startsAt: Timestamp.fromDate(input.startsAt),
+      endsAt: Timestamp.fromDate(input.endsAt),
+    },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.slot) {
+    throw new InvalidResponseError("BookSlot returned no slot");
+  }
+  return slotView(response.slot);
+}
+
+export interface UpdateSlotInput {
+  publicId: string;
+  kind: BatchKindName;
+  capacityUnit: string;
+  startsAt: Date;
+  endsAt: Date;
+}
+
+export async function updateSlot(token: string, input: UpdateSlotInput): Promise<SlotView> {
+  invariant(isValidUuid(input.publicId), "updateSlot requires a valid slot UUID");
+  invariant(isValidCapacityUnit(input.capacityUnit), "updateSlot requires a valid capacity unit");
+  invariant(
+    input.endsAt.getTime() > input.startsAt.getTime(),
+    "updateSlot requires endsAt strictly after startsAt",
+  );
+  const client = schedules();
+  const response = await unary(
+    client,
+    client.updateSlot,
+    {
+      publicId: input.publicId,
+      kind: toBatchKindChoice(input.kind),
+      capacityUnit: input.capacityUnit,
+      startsAt: Timestamp.fromDate(input.startsAt),
+      endsAt: Timestamp.fromDate(input.endsAt),
+    },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.slot) {
+    throw new InvalidResponseError("UpdateSlot returned no slot");
+  }
+  return slotView(response.slot);
+}
+
+export async function cancelSlot(token: string, publicId: string): Promise<SlotView> {
+  invariant(isValidUuid(publicId), "cancelSlot requires a valid slot UUID");
+  const client = schedules();
+  const response = await unary(
+    client,
+    client.cancelSlot,
+    { publicId },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.slot) {
+    throw new InvalidResponseError("CancelSlot returned no slot");
+  }
+  return slotView(response.slot);
+}
+
+export async function startSlotNow(
+  token: string,
+  publicId: string,
+): Promise<{ slot: SlotView; run: SlotRunView; jobs: SlotJobView[] }> {
+  invariant(isValidUuid(publicId), "startSlotNow requires a valid slot UUID");
+  const client = schedules();
+  const response = await unary(
+    client,
+    client.startSlotNow,
+    { publicId },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.slot || !response.run) {
+    throw new InvalidResponseError("StartSlotNow returned an incomplete response");
+  }
+  return {
+    slot: slotView(response.slot),
+    run: slotRunView(response.run),
+    jobs: response.jobs.map(slotJobView),
+  };
+}
+
+export function scheduleProblem(caught: unknown): { status: number; message: string } {
+  const info = describeGrpcError(caught);
+  return {
+    status: grpcStatusToHttp(info.code),
+    message: info.isUnavailable
+      ? "Schedule service is temporarily unavailable. Please try again."
+      : info.message,
+  };
+}

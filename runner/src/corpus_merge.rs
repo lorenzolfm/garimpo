@@ -144,6 +144,7 @@ pub fn build_merge_run_spec(
         memory_mib: request.memory_mib,
         deadline_seconds: request.deadline_seconds,
         data_mount_path: request.data_mount_path.clone(),
+        seed_corpus_dir: None,
     };
 
     spec.validate_for_k8s(&request.budget)?;

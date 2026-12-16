@@ -98,7 +98,7 @@ let
 in
 {
   name = "lint";
-  usage = "[--against <commit>]";
+  usage = "[--against <commit> | --without-base]";
   help = "the rules clippy can't check; --against is the commit they compare with";
   tools = [
     pkgs.actionlint
@@ -114,31 +114,26 @@ in
     pkgs.statix
   ];
   text = ''
-    case "$#" in
-      0)
+    if [ "$#" -eq 1 ] && [ "$1" = --without-base ]; then
+      against=""
+    else
+      if [ "$#" -eq 0 ]; then
         if ! against="$(git merge-base HEAD origin/main)"; then
           echo "dev lint: HEAD has no merge base with origin/main: name one with --against" >&2
           exit 2
         fi
-        ;;
-      2)
-        if [ "$1" != --against ]; then
-          echo "usage: dev lint [--against <commit>]" >&2
-          exit 2
-        fi
+      elif [ "$#" -eq 2 ] && [ "$1" = --against ]; then
         against="$2"
-        ;;
-      *)
-        echo "usage: dev lint [--against <commit>]" >&2
+      else
+        echo "usage: dev lint [--against <commit> | --without-base]" >&2
         exit 2
-        ;;
-    esac
-
-    if ! commit="$(git rev-parse --verify --quiet "$against^{commit}")"; then
-      echo "dev lint: \"$against\" names no commit" >&2
-      exit 2
+      fi
+      if ! commit="$(git rev-parse --verify --quiet "$against^{commit}")"; then
+        echo "dev lint: \"$against\" names no commit" >&2
+        exit 2
+      fi
+      against="$commit"
     fi
-    against="$commit"
 
     files() {
       local -n into="$1"
@@ -657,7 +652,6 @@ in
     rule shellcheck shellcheck_scripts
     rule actionlint actionlint_workflows
     rule proto proto
-    rule breaking breaking
     rule modules modules
     rule layers layers
     rule clippy-configs clippy_configs
@@ -665,8 +659,13 @@ in
     rule comments comments
     rule doctests doctests
     rule migrations migrations
-    rule one-migration one_migration
-    rule migrations-only-grow migrations_only_grow
+    if [ -n "$against" ]; then
+      rule breaking breaking
+      rule one-migration one_migration
+      rule migrations-only-grow migrations_only_grow
+    else
+      echo "dev lint: skipped protocol and migration history comparisons (--without-base)"
+    fi
 
     if [ "''${#failed[@]}" -ne 0 ]; then
       echo "dev lint: these rules failed: ''${failed[*]}" >&2
