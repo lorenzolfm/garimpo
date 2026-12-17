@@ -313,7 +313,12 @@ async fn a_log_and_its_answer_are_never_changed_or_deleted() {
 async fn the_logs_are_truncated_only_while_they_hold_none() {
     let (_test_database, client) = setup(&[]).await.unwrap();
 
-    client.batch_execute("TRUNCATE admin_logs, admin_log_answers, mcp_run_actions").await.unwrap();
+    client
+        .batch_execute(
+            "TRUNCATE admin_logs, admin_log_answers, mcp_run_actions, mcp_schedule_actions",
+        )
+        .await
+        .unwrap();
     client.batch_execute("TRUNCATE admin_log_answers").await.unwrap();
     client.batch_execute(&log()).await.unwrap();
     let ran = client.batch_execute("TRUNCATE admin_log_answers").await;

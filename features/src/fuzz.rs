@@ -302,7 +302,7 @@ pub(crate) fn resolve_crash_signature(
     resolve_crash_meta(artifact, job, targets_by_id, None).signature
 }
 
-fn extract_fuzz_metrics(
+pub(crate) fn extract_fuzz_metrics(
     job: &database::queries::runs::JobRow,
     job_artifacts: &[&database::queries::runs::JobArtifactRow],
 ) -> FuzzMetrics {

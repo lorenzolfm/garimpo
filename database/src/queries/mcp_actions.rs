@@ -43,14 +43,43 @@ pub async fn budget_available(
     limit: std::num::NonZeroU16,
 ) -> Result<bool, crate::Error> {
     let cutoff = connection.now().get() - time::Duration::HOUR;
-    let count: i64 = crate::schema::mcp_run_actions::table
+    let run_count: i64 = crate::schema::mcp_run_actions::table
         .filter(crate::schema::mcp_run_actions::token_id.eq(token))
         .filter(crate::schema::mcp_run_actions::at.gt(cutoff))
         .filter(crate::schema::mcp_run_actions::tool.eq_any(["trigger_run", "rerun_job"]))
         .count()
         .load_one(connection)
         .await?;
-    Ok(count < i64::from(limit.get()))
+    assert!(run_count >= 0);
+    let limit_i64 = i64::from(limit.get());
+    if run_count >= limit_i64 {
+        return Ok(false);
+    }
+    let schedule_count: i64 = crate::schema::mcp_schedule_actions::table
+        .filter(crate::schema::mcp_schedule_actions::token_id.eq(token))
+        .filter(crate::schema::mcp_schedule_actions::at.gt(cutoff))
+        .count()
+        .load_one(connection)
+        .await?;
+    assert!(schedule_count >= 0);
+    Ok(run_count.saturating_add(schedule_count) < limit_i64)
+}
+
+pub async fn record_schedule(
+    connection: &mut crate::WriteConnection<'_>,
+    log: crate::types::AdminLogId,
+    token: crate::types::McpTokenId,
+    tool: crate::types::mcp::McpScheduleTool,
+) -> Result<(), crate::Error> {
+    diesel::insert_into(crate::schema::mcp_schedule_actions::table)
+        .values((
+            crate::schema::mcp_schedule_actions::admin_log_id.eq(log),
+            crate::schema::mcp_schedule_actions::token_id.eq(token),
+            crate::schema::mcp_schedule_actions::tool.eq(tool),
+            crate::schema::mcp_schedule_actions::at.eq(connection.now()),
+        ))
+        .execute_one(connection)
+        .await
 }
 
 pub async fn record(
