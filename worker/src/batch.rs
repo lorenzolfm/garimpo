@@ -3,7 +3,9 @@ use sha2::Digest as _;
 use std::io::Read as _;
 
 const POLL_ITERATIONS_MAX: usize = 1_000_000;
-const POLL_GRACE_SECONDS: u64 = 60;
+const POLL_GRACE_EXTRA_SECONDS: u32 = 60;
+const POLL_GRACE_SECONDS: u32 =
+    runner::k8s_manifest::ACTIVE_DEADLINE_GRACE_SECONDS + POLL_GRACE_EXTRA_SECONDS;
 pub const DEFAULT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const ADAPTIVE_POLL_SCHEDULE: PollSchedule =
     PollSchedule::exponential(DEFAULT_POLL_INTERVAL, std::time::Duration::from_secs(2), 2);
@@ -19,6 +21,11 @@ const CRASH_TOTAL_PAYLOAD_BYTES_MAX: usize = 64 * 1024 * 1024;
 const ABANDON_LOG_DRAIN_CHUNKS_MAX: usize = 16;
 
 const _: () = assert!(POLL_ITERATIONS_MAX > 0);
+const _: () = assert!(
+    POLL_GRACE_SECONDS
+        >= runner::k8s_manifest::ACTIVE_DEADLINE_GRACE_SECONDS
+            + runner::k8s_manifest::DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS
+);
 const _: () = assert!(!DEFAULT_POLL_INTERVAL.is_zero());
 const _: () = assert!(DIR_ENTRIES_MAX > 0);
 const _: () = assert!(LOG_READ_CHUNKS_MAX > 0);
@@ -28,6 +35,22 @@ const _: () = assert!(CRASH_ARTIFACT_BYTES_MAX > 0);
 const _: () = assert!(CRASH_ARTIFACTS_PER_JOB_MAX > 0);
 const _: () = assert!(CRASH_TOTAL_PAYLOAD_BYTES_MAX >= CRASH_ARTIFACT_BYTES_MAX);
 const _: () = assert!(ABANDON_LOG_DRAIN_CHUNKS_MAX > 0);
+
+#[must_use]
+fn poll_budget(deadline_seconds: std::num::NonZeroU32) -> std::time::Duration {
+    let deadline = u64::from(deadline_seconds.get());
+    let total_seconds = deadline.saturating_add(u64::from(POLL_GRACE_SECONDS));
+    assert!(total_seconds > deadline);
+    assert!(
+        total_seconds
+            >= deadline
+                .saturating_add(u64::from(runner::k8s_manifest::ACTIVE_DEADLINE_GRACE_SECONDS))
+                .saturating_add(u64::from(
+                    runner::k8s_manifest::DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS
+                ))
+    );
+    std::time::Duration::from_secs(total_seconds)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecordedCrash {
@@ -379,9 +402,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     }
 
     let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
-    let budget = std::time::Duration::from_secs(
-        u64::from(spec.deadline_seconds.get()).saturating_add(POLL_GRACE_SECONDS),
-    );
+    let budget = poll_budget(spec.deadline_seconds);
     let poll_deadline = tokio::time::Instant::now() + budget;
     let mut current_interval = schedule.initial;
     let mut final_state = None;
@@ -519,9 +540,7 @@ async fn collect_after_submit<R: runner::Runner>(
     assert!(!schedule.initial.is_zero());
     assert!(schedule.max >= schedule.initial);
     assert!(schedule.multiplier >= 1);
-    let budget = std::time::Duration::from_secs(
-        u64::from(spec.deadline_seconds.get()).saturating_add(POLL_GRACE_SECONDS),
-    );
+    let budget = poll_budget(spec.deadline_seconds);
     let poll_deadline = tokio::time::Instant::now() + budget;
     let mut current_interval = schedule.initial;
     let mut final_state = None;
@@ -1258,7 +1277,7 @@ mod tests {
         let dir = crate::nix::TempDirGuard::create("garimpo-worker-backoff-deadline").unwrap();
         let spec = sample_spec(10);
         let budget = std::time::Duration::from_secs(
-            u64::from(spec.deadline_seconds.get()) + crate::batch::POLL_GRACE_SECONDS,
+            u64::from(spec.deadline_seconds.get()) + u64::from(crate::batch::POLL_GRACE_SECONDS),
         );
 
         for backend in adaptive_backends() {

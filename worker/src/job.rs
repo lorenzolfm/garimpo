@@ -7515,6 +7515,14 @@ mod tests {
         assert_eq!(spec.target_name, "cbor_reader");
         assert_eq!(spec.command, ["garimpo-job-run", "/usr/local/bin/fuzz_cbor_reader"]);
         assert_eq!(spec.args, ["-max_len=4096", "-timeout=10"]);
+        assert!(
+            !spec
+                .args
+                .iter()
+                .any(|arg| arg == "-max_total_time" || arg.starts_with("-max_total_time=")),
+            "garimpo-job-run injects -max_total_time from GARIMPO_TIME_BUDGET_SECONDS and \
+             rejects caller overrides",
+        );
         assert_eq!(spec.cpu_millicores.get(), 1500);
         assert_eq!(spec.memory_mib.get(), 2048);
         assert_eq!(spec.deadline_seconds.get(), 900);
@@ -7536,6 +7544,10 @@ mod tests {
 
         let k8s_manifest =
             runner::build_job_manifest(&spec, &runner::K8sRunnerConfig::default()).unwrap();
+        assert_eq!(
+            k8s_manifest["spec"]["activeDeadlineSeconds"],
+            900 + runner::k8s_manifest::ACTIVE_DEADLINE_GRACE_SECONDS,
+        );
         let container = &k8s_manifest["spec"]["template"]["spec"]["containers"][0];
         assert_eq!(container["securityContext"]["readOnlyRootFilesystem"], true);
         assert_eq!(container["securityContext"]["allowPrivilegeEscalation"], false);
@@ -7548,6 +7560,9 @@ mod tests {
         let env = container["env"].as_array().unwrap();
         assert!(env.iter().any(|entry| {
             entry["name"] == "GARIMPO_SEED_CORPUS_DIR" && entry["value"] == "/seeds/cbor_reader"
+        }));
+        assert!(env.iter().any(|entry| {
+            entry["name"] == "GARIMPO_TIME_BUDGET_SECONDS" && entry["value"] == "900"
         }));
     }
 
