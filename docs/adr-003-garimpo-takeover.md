@@ -76,7 +76,7 @@ One maintainer and one homelab node cannot keep two control planes, two UIs and 
 
 | Thing | This repo before #32 | Old `garimpo` | After |
 | --- | --- | --- | --- |
-| GitHub repo | `lorenzolfm/ci` (private) | `lorenzolfm/garimpo` (public) | `lorenzolfm/garimpo` = this repo. The old repo is moved aside (§3.2). |
+| GitHub repo | `ci` (private) | `garimpo` (public) | `lorenzolfm/garimpo` (see §3.2) |
 | Server crate / binary | `ci-server` | `garimpo` | `garimpo` |
 | Worker | `ci-worker` | none | `garimpo-worker` |
 | Web | `ci-web` | `garimpo-web` | `garimpo-web` |
@@ -97,8 +97,10 @@ Because the old product was already called `garimpo`, the rename removes transla
 
 1. Freeze the old repo: no merges (from today).
 2. **Done** (lorenzolfm/homelab#572). Rename `lorenzolfm/garimpo` to the holding name `lorenzolfm/garimpo-old`. GitHub adds a redirect from the old name.
-3. **Done** (lorenzolfm/homelab#573). Rename `lorenzolfm/ci` to `lorenzolfm/garimpo`. The real repo replaces the redirect from step 2, and GitHub adds a redirect from `lorenzolfm/ci`.
-4. **Done** (#86). Update `repository` in `Cargo.toml` and `worker/Cargo.toml`, the flake `meta.homepage` values, and `lorenzolfm/ci` links in docs.
+3. **Done** (lorenzolfm/homelab#573). Rename the private repository to `lorenzolfm/garimpo`. It
+   replaces the redirect from step 2, and GitHub redirects the former name to it.
+4. **Done** (#86). Update `repository` in `Cargo.toml` and `worker/Cargo.toml`, the flake
+   `meta.homepage` values, and repository links in docs.
 5. GHCR: packages `garimpo` and `garimpo-web` already exist. They are private, have 13 versions each, and are linked to the old repo's ID. Pushes from the renamed repo would land in packages it does not own. Once homelab-2 no longer pulls them (§9), delete both packages so #24 recreates them linked to this repo. The other option is to grant this repo write access in each package's settings. Deleting is simpler, and the old versions have no value.
 6. After #31: point the old README at this repo and archive it.
 

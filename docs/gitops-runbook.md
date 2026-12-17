@@ -42,9 +42,8 @@ data:
     default_labels = ["nix"]
 
     [[projects]]
-    slug = "ci"
-    repo = "lorenzolfm/ci"
-    visibility = "public"
+    slug = "garimpo"
+    repo = "lorenzolfm/garimpo"
     default_labels = ["nix"]
 
     [[projects]]

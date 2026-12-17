@@ -759,8 +759,8 @@ trusted_authors = [\"lorenzolfm\"]
 default_labels = [\"nix\"]
 
 [[projects]]
-slug = \"garimpo\"
-repo = \"lorenzolfm/ci\"
+slug = \"control-plane\"
+repo = \"lorenzolfm/garimpo\"
 github_repo_id = 101
 visibility = \"public\"
 default_labels = [\"nix\", \"homelab-2\"]
@@ -773,9 +773,9 @@ enabled = false
         let declared = crate::ci_projects::parse_projects_toml(raw).unwrap();
         let declared = declared.as_slice();
         assert_eq!(declared.len(), 2);
-        assert_eq!(declared[0].slug.as_str(), "garimpo");
+        assert_eq!(declared[0].slug.as_str(), "control-plane");
         assert_eq!(declared[0].github_owner.as_str(), "lorenzolfm");
-        assert_eq!(declared[0].github_repo.as_str(), "ci");
+        assert_eq!(declared[0].github_repo.as_str(), "garimpo");
         assert_eq!(declared[0].github_repo_id.repo_id().map(|id| *id), Some(101));
         assert_eq!(declared[0].installation.installation_id().map(|id| *id), Some(700));
         assert_eq!(declared[0].visibility, database::types::ProjectVisibility::Public);
@@ -929,23 +929,23 @@ github_repo_id = 202
             (
                 "missing trusted authors",
                 "[defaults]\ninstallation_id = 1\n[[projects]]\n\
-                 repo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n",
+                 repo = \"lorenzolfm/garimpo\"\ngithub_repo_id = 1\n",
             ),
             (
                 "empty trusted authors",
                 "[defaults]\ninstallation_id = 1\ntrusted_authors = []\n\
-                 [[projects]]\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n",
+                 [[projects]]\nrepo = \"lorenzolfm/garimpo\"\ngithub_repo_id = 1\n",
             ),
             (
                 "non-positive project installation id",
                 "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n\
-                 [[projects]]\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n\
+                 [[projects]]\nrepo = \"lorenzolfm/garimpo\"\ngithub_repo_id = 1\n\
                  installation_id = 0\n",
             ),
             (
                 "non-positive default installation id",
                 "[defaults]\ninstallation_id = -5\ntrusted_authors = [\"lorenzolfm\"]\n\
-                 [[projects]]\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 1\n",
+                 [[projects]]\nrepo = \"lorenzolfm/garimpo\"\ngithub_repo_id = 1\n",
             ),
             ("unknown field", "bogus = true\n"),
             (
@@ -963,8 +963,8 @@ github_repo_id = 202
             (
                 "duplicate repo case insensitive",
                 "[defaults]\ninstallation_id = 1\ntrusted_authors = [\"lorenzolfm\"]\n\
-                 [[projects]]\nslug = \"a\"\nrepo = \"lorenzolfm/CI\"\ngithub_repo_id = 1\n\
-                 [[projects]]\nslug = \"b\"\nrepo = \"lorenzolfm/ci\"\ngithub_repo_id = 2\n",
+                 [[projects]]\nslug = \"a\"\nrepo = \"lorenzolfm/GARIMPO\"\ngithub_repo_id = 1\n\
+                 [[projects]]\nslug = \"b\"\nrepo = \"lorenzolfm/garimpo\"\ngithub_repo_id = 2\n",
             ),
             (
                 "malformed repo pair",

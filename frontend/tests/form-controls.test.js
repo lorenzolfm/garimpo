@@ -178,8 +178,8 @@ describe("accessible form controls", () => {
           projects: [
             {
               id: "1",
-              slug: "ci",
-              repository: "lorenzolfm/ci",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
               githubRepoId: "1001",
               visibility: "public",
               labels: ["nix"],
