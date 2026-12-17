@@ -210,6 +210,42 @@ pub async fn cancel_run(
     Ok(outcome)
 }
 
+pub(crate) async fn rerun_run_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+    mode: database::queries::ci_runs::RerunRunMode,
+) -> Result<
+    (database::queries::ci_runs::RerunRunOutcome, Option<database::types::ProjectSlug>),
+    database::Error,
+> {
+    let outcome = database::queries::ci_runs::rerun_run(connection, run_id, mode).await?;
+    if let database::queries::ci_runs::RerunRunOutcome::Requeued(ref requeued) = outcome {
+        assert_eq!(requeued.run.id, run_id);
+        let queued = requeued.jobs.iter().filter(|job| {
+            matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Queued { .. })
+        });
+        crate::github::enqueue_rerun_reports(connection, &requeued.run, queued).await?;
+        let slug =
+            database::queries::metrics::get_project_slug(connection, requeued.run.project_id)
+                .await?;
+        return Ok((outcome, Some(slug)));
+    }
+    Ok((outcome, None))
+}
+
+pub async fn rerun_run(
+    pool: &database::Pool,
+    run_id: database::types::RunId,
+    mode: database::queries::ci_runs::RerunRunMode,
+) -> Result<database::queries::ci_runs::RerunRunOutcome, database::Error> {
+    let (outcome, project_slug) =
+        pool.write(async move |connection| rerun_run_in_tx(connection, run_id, mode).await).await?;
+    if let Some(slug) = project_slug {
+        tracing::Span::current().record("project", &*slug);
+    }
+    Ok(outcome)
+}
+
 pub(crate) async fn rerun_job_in_tx(
     connection: &mut database::WriteConnection<'_>,
     job_id: database::types::JobId,
@@ -218,16 +254,16 @@ pub(crate) async fn rerun_job_in_tx(
     database::Error,
 > {
     let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
-    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome {
-        crate::github::enqueue_reopened_run_check_run_report(connection, run).await?;
+    if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, requeued_dependents, run } =
+        &outcome
+    {
+        assert_eq!(job.id, job_id);
+        let queued = std::iter::once(job.as_ref()).chain(requeued_dependents);
+        crate::github::enqueue_rerun_reports(connection, run, queued).await?;
+        let slug = database::queries::metrics::get_project_slug(connection, run.project_id).await?;
+        return Ok((outcome, Some(slug)));
     }
-    let project_slug =
-        if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome {
-            Some(database::queries::metrics::get_project_slug(connection, run.project_id).await?)
-        } else {
-            None
-        };
-    Ok((outcome, project_slug))
+    Ok((outcome, None))
 }
 
 pub async fn rerun_job(
@@ -236,7 +272,8 @@ pub async fn rerun_job(
 ) -> Result<database::queries::ci_runs::RerunJobOutcome, database::Error> {
     let (outcome, project_slug) =
         pool.write(async move |connection| rerun_job_in_tx(connection, job_id).await).await?;
-    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref job, ref run } = outcome {
+    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref job, ref run, .. } = outcome
+    {
         let span = tracing::Span::current();
         span.record("run_id", *run.id);
         span.record("job_id", *job.id);

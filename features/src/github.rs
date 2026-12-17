@@ -630,11 +630,23 @@ pub(crate) async fn enqueue_run_check_run_report(
     Ok(())
 }
 
-pub(crate) async fn enqueue_reopened_run_check_run_report(
+pub(crate) async fn enqueue_rerun_reports<'a>(
     connection: &mut database::WriteConnection<'_>,
     run: &database::queries::ci_runs::RunRecord,
+    queued: impl Iterator<Item = &'a database::queries::ci_runs::JobRecord>,
 ) -> Result<(), database::Error> {
-    if !is_github_triggered(run.trigger.event()) && run.github_check_run_id.is_none() {
+    let github_triggered = is_github_triggered(run.trigger.event());
+    let reports: Vec<_> = queued
+        .inspect(|job| {
+            assert_eq!(job.run_id, run.id);
+            assert_eq!(job.lifecycle.state(), database::types::JobState::Queued);
+        })
+        .filter(|job| github_triggered || job.github_check_run_id.is_some())
+        .map(|job| (job.id, CheckRunStage::Queued))
+        .collect();
+    assert!(reports.len() <= usize::from(database::queries::ci_runs::RUN_JOBS_MAX));
+    enqueue_check_run_reports(connection, &reports).await?;
+    if !github_triggered && run.github_check_run_id.is_none() {
         return Ok(());
     }
     let stage = match run.lifecycle {
@@ -2059,21 +2071,12 @@ async fn requeue_superseded_run(
     ) {
         return Ok(());
     }
-    let mut requeued_any = false;
-    for job in &existing.jobs {
-        let outcome = database::queries::ci_runs::rerun_job(connection, job.id).await?;
-        if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, .. } = outcome {
-            tracing::info!(
-                run_id = *run_id,
-                job_id = *job.id,
-                "requeued superseded run because a ref points at its commit again"
-            );
-            enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
-            requeued_any = true;
-        }
-    }
-    if requeued_any {
-        enqueue_run_check_run_report(connection, run_id, CheckRunStage::Queued).await?;
+    if let Some(job_id) = requeue_eligible_jobs(connection, run_id).await? {
+        tracing::info!(
+            run_id = *run_id,
+            job_id = *job_id,
+            "requeued superseded run because a ref points at its commit again"
+        );
     }
     Ok(())
 }
@@ -2126,14 +2129,12 @@ async fn handle_check_rerun_in_tx(
             )
             .await?
             {
-                let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
+                let (outcome, _) = crate::ci_runs::rerun_job_in_tx(connection, job_id).await?;
                 return match outcome {
-                    database::queries::ci_runs::RerunJobOutcome::Requeued { job, run } => {
+                    database::queries::ci_runs::RerunJobOutcome::Requeued { job, run, .. } => {
                         assert_eq!(job.id, job_id);
                         assert_eq!(run.project_id, project.id);
                         assert_eq!(job.github_check_run_id, Some(check_run_id));
-                        enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
-                        enqueue_reopened_run_check_run_report(connection, &run).await?;
                         tracing::info!(
                             delivery_id,
                             event = event_name,
@@ -2151,6 +2152,7 @@ async fn handle_check_rerun_in_tx(
                         }))
                     },
                     database::queries::ci_runs::RerunJobOutcome::NotFound
+                    | database::queries::ci_runs::RerunJobOutcome::Disabled
                     | database::queries::ci_runs::RerunJobOutcome::NotRerunnable
                     | database::queries::ci_runs::RerunJobOutcome::BlockedByDependency
                     | database::queries::ci_runs::RerunJobOutcome::MaxAttemptsReached => {
@@ -2221,6 +2223,21 @@ async fn handle_check_rerun_in_tx(
     }
 }
 
+async fn requeue_eligible_jobs(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+) -> Result<Option<database::types::JobId>, database::Error> {
+    let Some((run, jobs)) =
+        database::queries::ci_runs::rerun_eligible_jobs(connection, run_id).await?
+    else {
+        return Ok(None);
+    };
+    assert_eq!(run.id, run_id);
+    let first = jobs.first().unwrap_or_else(|| unreachable!("rerun requeued at least one job"));
+    enqueue_rerun_reports(connection, &run, jobs.iter()).await?;
+    Ok(Some(first.id))
+}
+
 async fn requeue_run_for_check_rerun(
     connection: &mut database::WriteConnection<'_>,
     delivery_id: &str,
@@ -2256,69 +2273,7 @@ async fn requeue_run_for_check_rerun(
         });
     }
 
-    let mut remaining: Vec<database::types::JobId> = existing
-        .jobs
-        .iter()
-        .filter(|job| job.lifecycle.state().ended_without_success())
-        .map(|job| job.id)
-        .collect();
-    if remaining.is_empty() {
-        tracing::info!(
-            delivery_id,
-            event = event_name,
-            project = project.slug.as_str(),
-            project_id = *project.id,
-            run_id = *run_id,
-            "ignored GitHub check rerun webhook: no eligible jobs to rerun"
-        );
-        return Ok(IngestWebhookOutcome::Ignored {
-            delivery_id: delivery_id.to_owned(),
-            reason: "no eligible jobs to rerun".to_owned(),
-        });
-    }
-
-    let max_passes = remaining.len();
-    assert!(max_passes <= usize::from(database::queries::ci_runs::RUN_JOBS_MAX));
-    let mut requeued_reports: Vec<(database::types::JobId, CheckRunStage)> =
-        Vec::with_capacity(max_passes);
-    let mut first_requeued_job_id: Option<database::types::JobId> = None;
-    let mut reopened_run: Option<Box<database::queries::ci_runs::RunRecord>> = None;
-    for _ in 0..max_passes {
-        let previous_len = remaining.len();
-        let mut next_remaining = Vec::new();
-        let mut made_progress = false;
-        for job_id in remaining {
-            let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
-            match outcome {
-                database::queries::ci_runs::RerunJobOutcome::Requeued { job, run } => {
-                    assert_eq!(job.id, job_id);
-                    assert_eq!(run.id, run_id);
-                    if is_github_triggered(run.trigger.event()) || job.github_check_run_id.is_some()
-                    {
-                        requeued_reports.push((job.id, CheckRunStage::Queued));
-                    }
-                    if first_requeued_job_id.is_none() {
-                        first_requeued_job_id = Some(job.id);
-                    }
-                    reopened_run = Some(run);
-                    made_progress = true;
-                },
-                database::queries::ci_runs::RerunJobOutcome::BlockedByDependency => {
-                    next_remaining.push(job_id);
-                },
-                database::queries::ci_runs::RerunJobOutcome::NotFound
-                | database::queries::ci_runs::RerunJobOutcome::NotRerunnable
-                | database::queries::ci_runs::RerunJobOutcome::MaxAttemptsReached => {},
-            }
-        }
-        if !made_progress || next_remaining.is_empty() {
-            break;
-        }
-        assert!(next_remaining.len() < previous_len);
-        remaining = next_remaining;
-    }
-
-    let (Some(job_id), Some(run)) = (first_requeued_job_id, reopened_run) else {
+    let Some(job_id) = requeue_eligible_jobs(connection, run_id).await? else {
         tracing::info!(
             delivery_id,
             event = event_name,
@@ -2333,9 +2288,6 @@ async fn requeue_run_for_check_rerun(
         });
     };
 
-    assert!(!run.lifecycle.is_terminal());
-    enqueue_check_run_reports(connection, &requeued_reports).await?;
-    enqueue_reopened_run_check_run_report(connection, &run).await?;
     tracing::info!(
         delivery_id,
         event = event_name,

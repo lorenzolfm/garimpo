@@ -1892,7 +1892,11 @@ async fn upload_fuzz_artifacts(
     }
     let corpus_meta_json = serde_json::Value::Object(corpus_meta).to_string();
     let corpus_digest: [u8; 32] = sha2::Sha256::digest(corpus_meta_json.as_bytes()).into();
-    let corpus_summary_path = format!("{}/summary.json", report.corpus_dir);
+    let corpus_summary_path = if lease_id == 1 {
+        format!("{}/summary.json", report.corpus_dir)
+    } else {
+        format!("{}/lease-{lease_id}/summary.json", report.corpus_dir)
+    };
     let corpus_metadata = crate::proto::UploadJobArtifactMetadata {
         job_id,
         lease_id,
