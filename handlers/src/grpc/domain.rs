@@ -691,6 +691,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
     const LIST_ARTIFACTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const ACKNOWLEDGE_CRASH_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_ARTIFACT_PAYLOAD_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_MUTATION_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_MUTATION_REPORT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_FUZZ_SUMMARY_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_PROJECT_FUZZING_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_CRASH_REPORT_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -1159,6 +1161,92 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 Err(tonic::Status::not_found("artifact not found"))
             },
         }
+    }
+
+    async fn list_mutation_jobs(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListMutationJobsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListMutationJobsResponse>, tonic::Status> {
+        let scope = match request.into_inner().scope {
+            crate::grpc::whole::public::list_mutation_jobs_request::Scope::ProjectId(id) => {
+                features::mutants::Scope::Project(
+                    database::types::ProjectId::try_from(id)
+                        .map_err(|_| tonic::Status::invalid_argument("invalid project id"))?,
+                )
+            },
+            crate::grpc::whole::public::list_mutation_jobs_request::Scope::RunId(id) => {
+                features::mutants::Scope::Run(
+                    database::types::RunId::try_from(id)
+                        .map_err(|_| tonic::Status::invalid_argument("invalid run id"))?,
+                )
+            },
+        };
+        let jobs = features::mutants::list_jobs(&self.state.database, scope)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::ListMutationJobsResponse {
+            jobs: jobs
+                .iter()
+                .map(|job| crate::proto::MutationJob {
+                    job_id: *job.id,
+                    run_id: *job.run_id,
+                    target: job.spec_json["target"].as_str().unwrap_or(&job.name).to_owned(),
+                    state: proto_job_state(job.state),
+                })
+                .collect(),
+        }))
+    }
+
+    async fn get_mutation_report(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetMutationReportRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetMutationReportResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let job_id = database::types::JobId::try_from(req.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("invalid job id"))?;
+        let features::mutants::GetReportOutcome::Found(report) =
+            features::mutants::get_report(&self.state.database, job_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+        else {
+            return Err(tonic::Status::not_found("mutation report unavailable"));
+        };
+        let mut survivors = Vec::new();
+        let mut bytes = 0;
+        let mut next_offset = None;
+        let start = usize::try_from(req.offset)
+            .map_err(|_| tonic::Status::invalid_argument("invalid offset"))?;
+        for mutant in report.current.missed_mutants.iter().skip(start) {
+            let entry = crate::proto::SurvivingMutant {
+                file: mutant.file.to_string(),
+                line: mutant.line(),
+                column: mutant.column(),
+                function_name: mutant.function_name.clone(),
+                replacement: mutant.replacement.clone(),
+                diff: mutant.diff.clone(),
+                newly_missed: report.newly_missed.contains(&mutant.key()),
+            };
+            bytes += prost::Message::encoded_len(&entry);
+            if bytes > 2 * 1024 * 1024 || survivors.len() >= 100 {
+                if survivors.is_empty() {
+                    return Err(tonic::Status::resource_exhausted("mutation diff too large"));
+                }
+                next_offset = u32::try_from(start + survivors.len()).ok();
+                break;
+            }
+            survivors.push(entry);
+        }
+        Ok(tonic::Response::new(crate::proto::GetMutationReportResponse {
+            caught: report.current.caught,
+            missed: report.current.missed(),
+            timeout: report.current.timeout,
+            unviable: report.current.unviable,
+            total: report.total,
+            previous_run_id: report.previous_run_id.map(|id| *id),
+            newly_missed: u64::try_from(report.newly_missed.len()).unwrap_or(u64::MAX),
+            survivors,
+            next_offset,
+        }))
     }
 
     async fn get_run_fuzz_summary(

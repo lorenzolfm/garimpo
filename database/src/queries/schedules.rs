@@ -1096,8 +1096,12 @@ async fn reconcile_terminal_run(
                 return Ok(());
             }
             let final_state = if !job_states.is_empty()
-                && job_states.iter().all(|state| *state == crate::types::JobState::Succeeded)
-            {
+                && job_states.iter().all(|state| {
+                    matches!(
+                        state,
+                        crate::types::JobState::Succeeded | crate::types::JobState::Incomplete
+                    )
+                }) {
                 crate::types::RunState::Succeeded
             } else {
                 crate::types::RunState::Failed

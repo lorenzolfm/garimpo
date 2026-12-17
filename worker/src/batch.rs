@@ -452,7 +452,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     }
 
     let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
-    if abandoned {
+    if abandoned || spec.kind == runner::RunKind::Mutation {
         return Ok(StreamedBatchReport {
             handle: handle.as_str().to_owned(),
             state,
@@ -652,7 +652,7 @@ fn read_bounded_regular_file(
     }
     let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
     if lstat.len() > max_u64 {
-        return Err(BatchError::LimitExceeded("crash artifact exceeds maximum byte size"));
+        return Err(BatchError::LimitExceeded("artifact exceeds maximum byte size"));
     }
     let file = std::fs::File::open(path).map_err(|source| BatchError::Io { context, source })?;
     let fstat = file.metadata().map_err(|source| BatchError::Io { context, source })?;
@@ -676,9 +676,76 @@ fn read_bounded_regular_file(
     let mut bytes = Vec::new();
     file.take(cap).read_to_end(&mut bytes).map_err(|source| BatchError::Io { context, source })?;
     if bytes.len() > max_bytes {
-        return Err(BatchError::LimitExceeded("crash artifact exceeds maximum byte size"));
+        return Err(BatchError::LimitExceeded("artifact exceeds maximum byte size"));
     }
     Ok(bytes)
+}
+
+pub(crate) struct MutationArtifacts {
+    pub directory: String,
+    pub outcomes: Option<Vec<u8>>,
+    pub report: artifacts::mutants::MutationReport,
+    pub total: Option<u64>,
+}
+
+pub(crate) fn collect_mutation(
+    root: &std::path::Path,
+    spec: &runner::RunSpec,
+    interrupted: bool,
+) -> Result<MutationArtifacts, BatchError> {
+    let (_, _, directory) = validate_spec_layout(spec)?;
+    let read = |name: &str, limit: usize| {
+        let relative = format!("{directory}/{name}");
+        verify_no_symlink_components(root, &relative)?;
+        match read_bounded_regular_file(&root.join(relative), limit, "read mutation artifact") {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(BatchError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None)
+            },
+            Err(error) => Err(error),
+        }
+    };
+    let outcomes = read("outcomes.json", CRASH_ARTIFACT_BYTES_MAX)?;
+    let json = match outcomes.as_deref() {
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map_err(|error| BatchError::InvalidSpec(error.to_string()))?,
+        None if interrupted => r#"{"outcomes":[]}"#,
+        None => return Err(BatchError::InvalidSpec("missing outcomes.json".to_owned())),
+    };
+    let mut report = artifacts::mutants::parse_outcomes_json(json)
+        .map_err(|error| BatchError::InvalidSpec(error.to_string()))?;
+    let total = if let Some(bytes) =
+        read("mutants.json", artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)?
+    {
+        let inventory: Vec<serde::de::IgnoredAny> = serde_json::from_slice(&bytes)
+            .map_err(|error| BatchError::InvalidSpec(format!("invalid mutants.json: {error}")))?;
+        Some(u64::try_from(inventory.len()).unwrap_or(u64::MAX).max(report.total()))
+    } else if interrupted {
+        None
+    } else {
+        Some(report.total())
+    };
+    let mut remaining = CRASH_ARTIFACT_BYTES_MAX;
+    for mutant in &mut report.missed_mutants {
+        if mutant.diff.is_none()
+            && let Some(path) = &mutant.diff_path
+        {
+            if !std::path::Path::new(path.as_str())
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("diff"))
+            {
+                return Err(BatchError::UnsafePath(path.to_string()));
+            }
+            let bytes = read(path.as_str(), remaining.max(1))?;
+            if let Some(bytes) = bytes {
+                remaining = remaining
+                    .checked_sub(bytes.len())
+                    .ok_or(BatchError::LimitExceeded("mutation diffs exceed size limit"))?;
+                mutant.diff = Some(String::from_utf8_lossy(&bytes).into_owned());
+            }
+        }
+    }
+    Ok(MutationArtifacts { directory: directory.to_string(), outcomes, report, total })
 }
 
 fn scan_corpus_dir(dir: &std::path::Path) -> Result<(usize, u64), BatchError> {
@@ -1050,6 +1117,30 @@ mod tests {
             data_mount_path: "/data".to_owned(),
             seed_corpus_dir: None,
         }
+    }
+
+    #[test]
+    fn mutation_before_baseline_keeps_inventory_and_rejects_unsafe_files() {
+        let mut spec = sample_spec(30);
+        spec.kind = runner::RunKind::Mutation;
+        let root = std::env::temp_dir().join(spec.run_id.to_string());
+        let (_, _, directory) = crate::batch::validate_spec_layout(&spec).unwrap();
+        let dir = root.join(directory.as_str());
+        std::fs::create_dir_all(&dir).unwrap();
+        let inventory = dir.join("mutants.json");
+        std::fs::write(&inventory, "[{},{}]").unwrap();
+        let partial = crate::batch::collect_mutation(&root, &spec, true).unwrap();
+        assert_eq!(partial.total, Some(2));
+        assert_eq!(partial.report.total(), 0);
+        assert!(partial.outcomes.is_none());
+        assert!(crate::batch::collect_mutation(&root, &spec, false).is_err());
+        let outcomes = dir.join("outcomes.json");
+        std::os::unix::fs::symlink(&inventory, &outcomes).unwrap();
+        assert!(matches!(
+            crate::batch::collect_mutation(&root, &spec, true),
+            Err(crate::batch::BatchError::UnsafePath(_))
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn adaptive_backends() -> [crate::batch::BatchBackend; 2] {

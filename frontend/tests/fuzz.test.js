@@ -171,12 +171,12 @@ before(async () => {
     ListWorkers: () => ({ workers: [] }),
     ListRuns: () => ({ runs: [] }),
     GetRun: ({ request }) => {
-      if (request.runId !== 42n) {
+      if (request.runId !== 42n && request.runId !== 43n) {
         throw Object.assign(new Error("run not found"), { code: status.NOT_FOUND });
       }
       return {
         run: {
-          id: 42n,
+          id: request.runId,
           projectId: 7n,
           triggerEvent: 4,
           priority: 2,
@@ -192,15 +192,15 @@ before(async () => {
         },
         jobs: [
           {
-            id: 102n,
-            runId: 42n,
-            name: "fuzz:cbor_reader",
-            kind: 4,
+            id: request.runId === 43n ? 103n : 102n,
+            runId: request.runId,
+            name: request.runId === 43n ? "mutation:elo-mutants" : "fuzz:cbor_reader",
+            kind: request.runId === 43n ? 5 : 4,
             dependsOn: [],
             requiredArch: 1,
             requiredLabels: ["homelab"],
             specJson: "{}",
-            state: 10,
+            state: request.runId === 43n ? 11 : 10,
             attempt: 1,
             maxAttempts: 1,
             leaseId: 1n,
@@ -217,6 +217,34 @@ before(async () => {
   });
 
   register(RunsService, {
+    ListMutationJobs: ({ request }) => {
+      assert.ok(request.scope.projectId === 7n || request.scope.runId === 43n);
+      return { jobs: [{ jobId: 103n, runId: 43n, target: "elo-mutants", state: 11 }] };
+    },
+    GetMutationReport: ({ request }) => {
+      assert.equal(request.jobId, 103n);
+      return {
+        caught: 12n,
+        missed: 2n,
+        timeout: 1n,
+        unviable: 3n,
+        total: 29n,
+        previousRunId: 41n,
+        newlyMissed: 1n,
+        nextOffset: request.offset === 0 ? 1 : undefined,
+        survivors: [
+          {
+            file: "src/lib.rs",
+            line: request.offset === 0 ? 17 : 22,
+            column: 3,
+            functionName: "add",
+            replacement: "-",
+            diff: "-a+b\n+a-b <script>alert(1)</script>",
+            newlyMissed: request.offset === 0,
+          },
+        ],
+      };
+    },
     GetRunFuzzSummary: ({ request }) => {
       if (request.runId !== 42n) {
         return { jobs: [] };
@@ -535,6 +563,27 @@ describe("fuzzing pure helpers", () => {
     assert.equal(fuzzLib.sanitizeDownloadFilename(crashFilename), crashFilename);
     assert.equal(fuzzLib.sanitizeDownloadFilename('../bad";name\r\n.bin'), "bad__name__.bin");
     assert.equal(fuzzLib.sanitizeDownloadFilename(".."), "crash-input.bin");
+  });
+});
+
+describe("mutation results UI", () => {
+  it("renders partial progress, comparisons and escaped diffs on both pages", async () => {
+    for (const path of ["/runs/43", `/projects/${slug}/mutants`]) {
+      const response = await visit(path);
+      const html = await response.text();
+      assert.equal(response.status, 200);
+      assert.match(html, /Incomplete/);
+      assert.match(html, /18 \/ 29 tested/);
+      assert.match(html, /1 new since run #41/);
+      assert.match(html, /src\/lib.rs:17:3/);
+      assert.match(html, /a-b &lt;script/);
+      assert.doesNotMatch(html, /<script>alert/);
+      assert.match(html, /Next survivors/);
+      const next = await visit(`${path}?mutants=103&offset=1`);
+      const second = await next.text();
+      assert.match(second, /src\/lib.rs:22:3/);
+      assert.doesNotMatch(second, /Next survivors/);
+    }
   });
 });
 

@@ -8,13 +8,14 @@ import {
   parseId,
   runView,
 } from "$lib/server/ci";
+import { mutationReports } from "$lib/server/mutants";
 import { getRunFuzzSummary } from "$lib/server/fuzz";
 import { control, invariant, unary } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ params }) => {
+export const load: PageServerLoad = async ({ params, url }) => {
   const runId = parseId(params.id);
   if (runId === null) {
     error(404, "No such run.");
@@ -50,10 +51,18 @@ export const load: PageServerLoad = async ({ params }) => {
     for (const summary of fuzzSummaryList) {
       fuzzSummaries[summary.jobId] = summary;
     }
+    const jobs = response.jobs.map(jobView);
+    const mutations = jobs.some((job) => job.kind === "mutation")
+      ? await mutationReports({ oneofKind: "runId", runId }, url).catch((caught) => {
+          console.error("ListMutationJobs failed", caught);
+          return [];
+        })
+      : [];
     return {
+      mutations,
       pageTitle: `Run #${response.run.id}`,
       run: runView(response.run),
-      jobs: response.jobs.map(jobView),
+      jobs,
       workerNames,
       fuzzSummaries,
       project:

@@ -927,6 +927,49 @@ pub async fn delete_artifacts_by_ids(
     .await
 }
 
+pub async fn latest_mutation_jobs(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Vec<JobRow>, crate::Error> {
+    crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
+        .filter(
+            crate::schema::jobs::state
+                .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete]),
+        )
+        .distinct_on(crate::schema::jobs::name)
+        .order((crate::schema::jobs::name.asc(), crate::schema::jobs::id.desc()))
+        .select(JobRow::as_select())
+        .load_up_to(connection, nonzero_u16(JOBS_PER_RUN_MAX))
+        .await
+}
+
+pub async fn previous_mutation_job(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    job: &JobRow,
+) -> Result<Option<JobRow>, crate::Error> {
+    let query = crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::jobs::run_id.lt(job.run_id))
+        .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
+        .filter(
+            crate::schema::jobs::state
+                .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete]),
+        )
+        .order(crate::schema::jobs::id.desc())
+        .select(JobRow::as_select())
+        .into_boxed();
+    let query = match job.target_id {
+        Some(target) => query.filter(crate::schema::jobs::target_id.eq(Some(target))),
+        None => query.filter(crate::schema::jobs::name.eq(&job.name)),
+    };
+    Ok(query.load_up_to(connection, nonzero_u16(1)).await?.pop())
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

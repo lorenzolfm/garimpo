@@ -1311,30 +1311,6 @@ pub async fn cancel_slot(
     Ok(outcome)
 }
 
-fn enrich_mutation_spec(
-    target: &database::queries::projects::TargetRow,
-    duration_seconds: u32,
-    mutation_config: Option<&project_config::MutationTarget>,
-) -> serde_json::Value {
-    let mut object = serde_json::Map::new();
-    object.insert("target".to_owned(), serde_json::Value::String((*target.name).to_owned()));
-    object.insert("cpu_millicores".to_owned(), serde_json::json!(*target.cpu_millicores));
-    object.insert("memory_mib".to_owned(), serde_json::json!(*target.memory_mib));
-    object.insert("duration_seconds".to_owned(), serde_json::json!(duration_seconds));
-    if let Some(image) = target.image.as_ref() {
-        object.insert("image".to_owned(), serde_json::Value::String((**image).to_owned()));
-    }
-    if let Some(config) = mutation_config {
-        if let Some(package) = config.package() {
-            object.insert("package".to_owned(), serde_json::Value::String(package.to_owned()));
-        }
-        if !config.scope().is_empty() {
-            object.insert("scope".to_owned(), serde_json::json!(config.scope()));
-        }
-    }
-    serde_json::Value::Object(object)
-}
-
 fn resolve_ref_name(
     project: &database::queries::projects::ProjectRow,
 ) -> database::types::GitRefName {
@@ -1469,21 +1445,8 @@ async fn start_slot_run_in_tx(
         let name = raw_name
             .parse::<database::types::JobName>()
             .unwrap_or_else(|_| unreachable!("kind:target_name is always a valid job_name"));
-        let spec_json = match slot.kind {
-            database::types::BatchKind::Fuzz => {
-                let base = serde_json::json!({ "duration_seconds": duration_seconds });
-                let fuzz_config = parsed_config.as_ref().and_then(|cfg| {
-                    cfg.fuzz_targets().iter().find(|item| item.name() == &*target.name)
-                });
-                crate::runs::enrich_fuzz_spec(&base, target, fuzz_config)
-            },
-            database::types::BatchKind::Mutation => {
-                let mutation_config = parsed_config.as_ref().and_then(|cfg| {
-                    cfg.mutation_targets().iter().find(|item| item.name() == &*target.name)
-                });
-                enrich_mutation_spec(target, duration_seconds, mutation_config)
-            },
-        };
+        let base = serde_json::json!({ "duration_seconds": duration_seconds });
+        let spec_json = crate::runs::enrich_batch_spec(&base, target, parsed_config.as_ref());
         new_jobs.push(database::queries::runs::NewJob {
             run_id: run.id,
             target_id: Some(target.id),

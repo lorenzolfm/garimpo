@@ -1663,7 +1663,7 @@ const BATCH_CONCURRENCY_MAX: usize = 1;
 
 enum LeaseQueue {
     Ci,
-    Fuzz,
+    Batch,
 }
 
 async fn find_eligible_job(
@@ -1724,11 +1724,11 @@ async fn find_eligible_job(
                 .load_up_to(connection, std::num::NonZeroU16::MIN)
                 .await?
         },
-        LeaseQueue::Fuzz => {
+        LeaseQueue::Batch => {
             assert_eq!(worker.cap_fuzz, Some(true));
             let ready_ci = ci.select(crate::schema::jobs::id).into_boxed::<diesel::pg::Pg>();
             eligible()
-                .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Fuzz))
+                .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::BATCH))
                 .filter(diesel::dsl::not(diesel::dsl::exists(ready_ci)))
                 .order(order)
                 .select(EligibleJob::as_select())
@@ -1787,7 +1787,7 @@ pub async fn lease_next_job(
         None
     };
     if chosen.is_none() && has_batch_capacity {
-        chosen = find_eligible_job(connection, &worker, LeaseQueue::Fuzz).await?;
+        chosen = find_eligible_job(connection, &worker, LeaseQueue::Batch).await?;
     }
 
     let Some(candidate) = chosen else {
@@ -2169,6 +2169,9 @@ pub enum JobCompletion {
     InfraFailed {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
+    Incomplete {
+        summary_markdown: Option<crate::types::SummaryMarkdown>,
+    },
     Crashed {
         exit_code: Option<i32>,
         summary_markdown: Option<crate::types::SummaryMarkdown>,
@@ -2402,6 +2405,13 @@ pub async fn complete_job_with_summary(
                 crate::types::JobState::Stopping,
             ],
             None,
+        ),
+        JobCompletion::Incomplete { summary_markdown } => (
+            crate::types::JobState::Incomplete,
+            None,
+            summary_markdown.as_ref(),
+            &[crate::types::JobState::Running, crate::types::JobState::Stopping],
+            Some(crate::types::JobKind::Mutation),
         ),
         JobCompletion::Crashed { exit_code, summary_markdown } => (
             crate::types::JobState::Crashed,
@@ -3307,7 +3317,9 @@ async fn reconcile_run_state_locked(
         notify_run_changed(connection, run_id).await?;
         return Ok((RunRecord::from_row(updated)?, cascade_cancelled));
     }
-    let final_state = if jobs.iter().all(|job| job.state == crate::types::JobState::Succeeded) {
+    let final_state = if jobs.iter().all(|job| {
+        matches!(job.state, crate::types::JobState::Succeeded | crate::types::JobState::Incomplete)
+    }) {
         crate::types::RunState::Succeeded
     } else {
         crate::types::RunState::Failed

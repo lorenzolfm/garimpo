@@ -6,6 +6,7 @@
   import CargoTimings from "$lib/components/CargoTimings.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
+  import MutationReport from "$lib/components/MutationReport.svelte";
   import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
@@ -55,6 +56,10 @@
   let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
+  const incomplete = $derived(
+    run.state === "succeeded" && jobs.some((job) => job.state === "incomplete"),
+  );
+  const runTone = $derived(stateTone(incomplete ? "incomplete" : run.state));
   let timings = $state<Record<string, JobTestTimings>>({});
   type LiveLog = JobLog & { cargo: CargoLog; commands: CargoTiming[] };
   let logs = $state<Record<string, LiveLog>>({});
@@ -249,7 +254,7 @@
       statusAnnouncement = "Stream ended.";
       source.close();
       clearInterval(timer);
-      if (jobs.some((job) => job.kind === "fuzz")) {
+      if (jobs.some((job) => job.kind === "fuzz" || job.kind === "mutation")) {
         void invalidateAll();
       }
     });
@@ -412,8 +417,8 @@
       </a>
       <h1 class="flex items-center gap-3 text-2xl font-semibold tracking-tight">
         Run #{run.id}
-        <span class={`rounded border px-2 py-0.5 font-mono text-sm ${stateTone(run.state)}`}>
-          {runStateLabel(run.state)}
+        <span class={`rounded border px-2 py-0.5 font-mono text-sm ${runTone}`}>
+          {incomplete ? jobStateLabel("incomplete") : runStateLabel(run.state)}
         </span>
       </h1>
       <p class="font-mono text-xs text-fg-secondary">
@@ -561,6 +566,7 @@
   {#each jobs as job (job.id)}
     {@const log = logs[job.id]}
     {@const report = timings[job.id]}
+    {@const mutation = data.mutations?.find((item) => item.jobId === job.id)}
     {@const fuzzSummary = data.fuzzSummaries?.[job.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
@@ -663,6 +669,9 @@
       </header>
       {#if job.summary}
         <MarkdownSummary content={job.summary} />
+      {/if}
+      {#if mutation}
+        <MutationReport report={mutation} />
       {/if}
       {#if fuzzSummary}
         <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />

@@ -115,6 +115,10 @@ pub enum RunKind {
     Mutation,
 }
 
+pub(crate) const fn mutation_tmp_limit() -> std::num::NonZeroU32 {
+    nonzero_u32(2048)
+}
+
 impl RunKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
