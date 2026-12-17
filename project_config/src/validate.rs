@@ -23,6 +23,9 @@ pub const MAX_LEN_MIN: u32 = 1;
 pub const MAX_LEN_MAX: u32 = 16_777_216;
 pub const TIMEOUT_SECONDS_MIN: u32 = 1;
 pub const TIMEOUT_SECONDS_MAX: u32 = 3_600;
+pub const MUTATION_DIFF_TIMEOUT_SECONDS_MIN: u32 = 10;
+pub const MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT: u32 = 300;
+pub const MUTATION_DIFF_TIMEOUT_SECONDS_MAX: u32 = 900;
 
 const DNS_LABEL_MAX_LEN: usize = 63;
 const OCI_TAG_MAX_LEN: usize = 128;
@@ -54,6 +57,9 @@ const _: () = assert!(MAX_LEN_MIN > 0);
 const _: () = assert!(MAX_LEN_MIN <= MAX_LEN_MAX);
 const _: () = assert!(TIMEOUT_SECONDS_MIN > 0);
 const _: () = assert!(TIMEOUT_SECONDS_MIN <= TIMEOUT_SECONDS_MAX);
+const _: () = assert!(MUTATION_DIFF_TIMEOUT_SECONDS_MIN > 0);
+const _: () = assert!(MUTATION_DIFF_TIMEOUT_SECONDS_MIN <= MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT);
+const _: () = assert!(MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT <= MUTATION_DIFF_TIMEOUT_SECONDS_MAX);
 const _: () = assert!(OCI_DIGEST_HEX_MIN_LEN <= SHA256_HEX_LEN);
 const _: () = assert!(SHA256_HEX_LEN < SHA512_HEX_LEN);
 
@@ -76,13 +82,18 @@ pub(crate) fn validate(
     }
 
     let mut seen_names = std::collections::BTreeSet::new();
+    let mut mutation_names = std::collections::BTreeSet::new();
 
     for (index, target) in raw.fuzz_targets.iter().enumerate().take(TARGETS_MAX) {
         validate_fuzz_target(index, target, &mut seen_names, &mut errors);
     }
 
     for (index, target) in raw.mutation_targets.iter().enumerate().take(TARGETS_MAX) {
-        validate_mutation_target(index, target, &mut seen_names, &mut errors);
+        validate_mutation_target(index, target, &mut seen_names, &mut mutation_names, &mut errors);
+    }
+
+    if let Some(diff) = &raw.mutation_diff {
+        validate_mutation_diff(diff, &mutation_names, &mut errors);
     }
 
     if !errors.is_empty() {
@@ -94,6 +105,11 @@ pub(crate) fn validate(
     assert!(total_targets <= TARGETS_MAX);
     assert_eq!(seen_names.len(), total_targets);
     assert!(raw.triggers.branches.len() <= TRIGGER_BRANCHES_MAX);
+    if let Some(diff) = &raw.mutation_diff {
+        assert!(mutation_names.contains(diff.target.as_str()));
+        assert!(diff.timeout_seconds >= MUTATION_DIFF_TIMEOUT_SECONDS_MIN);
+        assert!(diff.timeout_seconds <= MUTATION_DIFF_TIMEOUT_SECONDS_MAX);
+    }
 
     Ok(crate::schema::ProjectConfig {
         project: crate::schema::ProjectMetadata {
@@ -141,6 +157,12 @@ pub(crate) fn validate(
                 memory_mib: target.memory_mib,
             })
             .collect(),
+        mutation_diff: raw.mutation_diff.map(|diff| crate::schema::MutationDiffConfig {
+            enabled: diff.enabled,
+            target: diff.target,
+            timeout_seconds: diff.timeout_seconds,
+            fail_on_survivor: diff.fail_on_survivor,
+        }),
     })
 }
 
@@ -258,11 +280,14 @@ fn validate_mutation_target(
     index: usize,
     target: &crate::schema::RawMutationTarget,
     seen_names: &mut std::collections::BTreeSet<String>,
+    mutation_names: &mut std::collections::BTreeSet<String>,
     errors: &mut Vec<crate::error::ValidationError>,
 ) {
     assert!(index < TARGETS_MAX);
     let prefix = format!("mutation_targets[{index}]");
-    validate_target_name(&prefix, &target.name, seen_names, errors);
+    if validate_target_name(&prefix, &target.name, seen_names, errors) {
+        mutation_names.insert(target.name.clone());
+    }
     validate_image(&prefix, &target.image, errors);
     if let Some(attr) = &target.nix_flake_attr
         && !is_valid_nix_flake_attr(attr)
@@ -309,12 +334,32 @@ fn validate_mutation_target(
     );
 }
 
+fn validate_mutation_diff(
+    diff: &crate::schema::RawMutationDiffConfig,
+    mutation_names: &std::collections::BTreeSet<String>,
+    errors: &mut Vec<crate::error::ValidationError>,
+) {
+    if !mutation_names.contains(diff.target.as_str()) {
+        errors.push(crate::error::ValidationError::UnknownMutationDiffTarget {
+            path: String::from("mutation_diff.target"),
+            value: diff.target.clone(),
+        });
+    }
+    check_bounds(
+        "mutation_diff.timeout_seconds",
+        diff.timeout_seconds,
+        MUTATION_DIFF_TIMEOUT_SECONDS_MIN,
+        MUTATION_DIFF_TIMEOUT_SECONDS_MAX,
+        errors,
+    );
+}
+
 fn validate_target_name(
     prefix: &str,
     name: &str,
     seen_names: &mut std::collections::BTreeSet<String>,
     errors: &mut Vec<crate::error::ValidationError>,
-) {
+) -> bool {
     assert_ne!(prefix, "");
     let path = format!("{prefix}.name");
     if !is_valid_target_name(name) {
@@ -322,14 +367,16 @@ fn validate_target_name(
             path,
             value: name.to_owned(),
         });
-        return;
+        return false;
     }
     if !seen_names.insert(name.to_owned()) {
         errors.push(crate::error::ValidationError::DuplicateTargetName {
             path,
             name: name.to_owned(),
         });
+        return false;
     }
+    true
 }
 
 fn validate_image(prefix: &str, image: &str, errors: &mut Vec<crate::error::ValidationError>) {
@@ -661,9 +708,12 @@ fn is_forbidden_mutation_scope_arg(arg: &str) -> bool {
             | "--no-config"
             | "--test-tool"
             | "--baseline"
+            | "-D"
+            | "--in-diff"
     ) || arg.starts_with("-o")
         || arg.starts_with("-C")
         || arg.starts_with("-t")
+        || arg.starts_with("-D")
 }
 
 fn is_valid_container_path(value: &str) -> bool {

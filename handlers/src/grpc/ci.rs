@@ -314,6 +314,9 @@ fn parse_job_kind(kind: &crate::grpc::whole::public::JobKindInput) -> database::
         crate::grpc::whole::public::job_kind_input::Kind::Step(()) => {
             database::types::JobKind::Step
         },
+        crate::grpc::whole::public::job_kind_input::Kind::Mutation(()) => {
+            database::types::JobKind::Mutation
+        },
     }
 }
 
@@ -1018,7 +1021,16 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     mut project,
                     secrets,
                 } => {
-                    let clone_token = if leased.job.kind.is_batch() {
+                    let needs_clone_token = !leased.job.kind.is_batch()
+                        || (leased.job.kind == database::types::JobKind::Mutation
+                            && leased
+                                .job
+                                .spec_json
+                                .as_value()
+                                .get("mode")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("diff"));
+                    let clone_token = if !needs_clone_token {
                         None
                     } else if let Some(minter) = self.state.clone_token_minter.as_ref() {
                         match minter

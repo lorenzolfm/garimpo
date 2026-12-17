@@ -675,6 +675,39 @@ pub const fn conclusion_for(
 }
 
 #[must_use]
+pub fn conclusion_for_job(
+    mode: database::types::ProjectMode,
+    job: &database::queries::ci_runs::JobRecord,
+    summary_json: &serde_json::Value,
+) -> Option<CheckRunConclusion> {
+    let base = conclusion_for(mode, &job.lifecycle)?;
+    if mode.is_shadow() {
+        return Some(CheckRunConclusion::Neutral);
+    }
+    let is_mutation_diff = job.kind == database::types::JobKind::Mutation
+        && job.spec_json.as_value().get("mode").and_then(serde_json::Value::as_str) == Some("diff");
+    if is_mutation_diff {
+        if matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Incomplete { .. }) {
+            return Some(CheckRunConclusion::Neutral);
+        }
+        let fail_on_survivor = job
+            .spec_json
+            .as_value()
+            .get("fail_on_survivor")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let missed = summary_json.get("missed").and_then(serde_json::Value::as_u64).unwrap_or(0);
+        if matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Succeeded { .. })
+            && !fail_on_survivor
+            && missed > 0
+        {
+            return Some(CheckRunConclusion::Neutral);
+        }
+    }
+    Some(base)
+}
+
+#[must_use]
 pub const fn run_conclusion_for(
     lifecycle: &database::queries::ci_runs::RunLifecycle,
 ) -> Option<CheckRunConclusion> {
@@ -722,16 +755,17 @@ pub fn run_check_run_output(
 ) -> (String, String, Option<String>) {
     let total = context.jobs.len();
     let mut succeeded = 0_usize;
+    let mut incomplete = 0_usize;
     let mut failed = 0_usize;
     let mut cancelled = 0_usize;
     let mut timed_out = 0_usize;
     for job in &context.jobs {
         match job.lifecycle {
             database::queries::ci_runs::JobLifecycle::Succeeded { .. } => succeeded += 1,
+            database::queries::ci_runs::JobLifecycle::Incomplete { .. } => incomplete += 1,
             database::queries::ci_runs::JobLifecycle::Failed { .. }
             | database::queries::ci_runs::JobLifecycle::WorkerLost { .. }
-            | database::queries::ci_runs::JobLifecycle::Crashed { .. }
-            | database::queries::ci_runs::JobLifecycle::Incomplete { .. } => failed += 1,
+            | database::queries::ci_runs::JobLifecycle::Crashed { .. } => failed += 1,
             database::queries::ci_runs::JobLifecycle::Cancelled { .. }
             | database::queries::ci_runs::JobLifecycle::Preempted { .. } => cancelled += 1,
             database::queries::ci_runs::JobLifecycle::TimedOut { .. } => timed_out += 1,
@@ -741,7 +775,7 @@ pub fn run_check_run_output(
             | database::queries::ci_runs::JobLifecycle::Stopping { .. } => {},
         }
     }
-    let finished = succeeded + failed + cancelled + timed_out;
+    let finished = succeeded + incomplete + failed + cancelled + timed_out;
     assert!(finished <= total, "finished job count {finished} exceeds total {total}");
 
     let name = check_run_name(context.run.trigger.event(), &AGGREGATE_JOB_NAME);
@@ -771,20 +805,41 @@ pub fn run_check_run_output(
                 false,
             ),
         },
-        database::queries::ci_runs::RunLifecycle::Succeeded { .. } => match mode {
-            database::types::ProjectMode::Gate => (
-                format!("{name}: passed ({succeeded}/{total})"),
-                format!("Run #{run_id} passed on `{ref_name}`: all {succeeded} job(s) succeeded."),
-                true,
-            ),
-            database::types::ProjectMode::Shadow => (
-                format!("{name}: shadow passed ({succeeded}/{total})"),
-                format!(
-                    "Shadow run #{run_id} passed on `{ref_name}` (not gating): all {succeeded} \
-                     job(s) succeeded."
+        database::queries::ci_runs::RunLifecycle::Succeeded { .. } => {
+            let suffix =
+                if incomplete > 0 { format!(", {incomplete} incomplete") } else { String::new() };
+            match mode {
+                database::types::ProjectMode::Gate => (
+                    format!("{name}: passed ({succeeded}/{total}{suffix})"),
+                    if incomplete > 0 {
+                        format!(
+                            "Run #{run_id} passed on `{ref_name}`: {succeeded} job(s) succeeded, \
+                             {incomplete} incomplete."
+                        )
+                    } else {
+                        format!(
+                            "Run #{run_id} passed on `{ref_name}`: all {succeeded} job(s) \
+                             succeeded."
+                        )
+                    },
+                    true,
                 ),
-                true,
-            ),
+                database::types::ProjectMode::Shadow => (
+                    format!("{name}: shadow passed ({succeeded}/{total}{suffix})"),
+                    if incomplete > 0 {
+                        format!(
+                            "Shadow run #{run_id} passed on `{ref_name}` (not gating): \
+                             {succeeded} job(s) succeeded, {incomplete} incomplete."
+                        )
+                    } else {
+                        format!(
+                            "Shadow run #{run_id} passed on `{ref_name}` (not gating): all \
+                             {succeeded} job(s) succeeded."
+                        )
+                    },
+                    true,
+                ),
+            }
         },
         database::queries::ci_runs::RunLifecycle::Failed { .. } => {
             let reason_label = if failed > 0 {
@@ -2315,7 +2370,12 @@ mod tests {
                     created_at: now,
                     updated_at: now,
                 };
-                database::queries::ci_runs::JobCheckContext { project, run, job }
+                database::queries::ci_runs::JobCheckContext {
+                    project,
+                    run,
+                    job,
+                    summary_json: serde_json::json!({}),
+                }
             };
 
         let cases = [
@@ -2581,5 +2641,95 @@ mod tests {
                 "expected invalid payload to fail: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn conclusion_for_job_handles_mutation_diff_advisory_blocking_and_incomplete() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let worker_id = database::types::WorkerId::try_from(1).unwrap();
+        let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let make_job = |spec: serde_json::Value, lifecycle| database::queries::ci_runs::JobRecord {
+            id: database::types::JobId::try_from(10).unwrap(),
+            public_id: "01950000-0000-7000-8000-000000000010".parse().unwrap(),
+            run_id: database::types::RunId::try_from(1).unwrap(),
+            name: database::types::JobName::try_from("mutation-diff").unwrap(),
+            kind: database::types::JobKind::Mutation,
+            depends_on: database::types::ci::JobDependencies::empty(),
+            required_arch: database::types::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::parse_str(&spec.to_string()).unwrap(),
+            lifecycle,
+            attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let succeeded = database::queries::ci_runs::JobLifecycle::Succeeded {
+            worker_id,
+            lease_id,
+            started_at: now,
+            finished_at: now,
+            summary_markdown: None,
+        };
+        let incomplete = database::queries::ci_runs::JobLifecycle::Incomplete {
+            worker_id,
+            lease_id,
+            started_at: now,
+            finished_at: now,
+            summary_markdown: None,
+        };
+        let failed = database::queries::ci_runs::JobLifecycle::Failed {
+            worker_id,
+            lease_id,
+            started_at: Some(now),
+            finished_at: now,
+            exit_code: std::num::NonZeroI32::new(2),
+            summary_markdown: None,
+        };
+
+        let advisory_spec = serde_json::json!({ "mode": "diff", "fail_on_survivor": false });
+        let blocking_spec = serde_json::json!({ "mode": "diff", "fail_on_survivor": true });
+
+        assert_eq!(
+            crate::github::conclusion_for_job(
+                database::types::ProjectMode::Gate,
+                &make_job(advisory_spec.clone(), succeeded.clone()),
+                &serde_json::json!({ "missed": 0 }),
+            ),
+            Some(crate::github::CheckRunConclusion::Success),
+        );
+        assert_eq!(
+            crate::github::conclusion_for_job(
+                database::types::ProjectMode::Gate,
+                &make_job(advisory_spec.clone(), succeeded.clone()),
+                &serde_json::json!({ "missed": 2 }),
+            ),
+            Some(crate::github::CheckRunConclusion::Neutral),
+        );
+        assert_eq!(
+            crate::github::conclusion_for_job(
+                database::types::ProjectMode::Gate,
+                &make_job(advisory_spec, incomplete),
+                &serde_json::json!({ "missed": 1 }),
+            ),
+            Some(crate::github::CheckRunConclusion::Neutral),
+        );
+        assert_eq!(
+            crate::github::conclusion_for_job(
+                database::types::ProjectMode::Gate,
+                &make_job(blocking_spec.clone(), failed),
+                &serde_json::json!({ "missed": 2 }),
+            ),
+            Some(crate::github::CheckRunConclusion::Failure),
+        );
+        assert_eq!(
+            crate::github::conclusion_for_job(
+                database::types::ProjectMode::Shadow,
+                &make_job(blocking_spec, succeeded),
+                &serde_json::json!({ "missed": 0 }),
+            ),
+            Some(crate::github::CheckRunConclusion::Neutral),
+        );
     }
 }

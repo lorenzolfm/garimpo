@@ -43,6 +43,7 @@ fn defaults_apply_when_optional_sections_and_fields_are_omitted() {
     assert_eq!(config.triggers().branches(), Vec::<String>::new());
     assert_eq!(config.fuzz_targets().len(), 1);
     assert_eq!(config.mutation_targets(), []);
+    assert_eq!(config.mutation_diff(), None);
 
     let target = &config.fuzz_targets()[0];
     assert_eq!(target.nix_flake_attr(), None);
@@ -152,6 +153,10 @@ memory_mib = 256
         format!("{}\n[triggers]\nunknown_flag = true\n", minimal_fuzz_config()),
         format!("{}\nunknown_fuzz = 1\n", minimal_fuzz_config()),
         format!("{}\nextra = 1\n", minimal_mutation_config()),
+        format!(
+            "{}\n[mutation_diff]\ntarget = \"mut\"\nunknown = true\n",
+            minimal_mutation_config()
+        ),
     ];
 
     for input in cases {
@@ -1016,4 +1021,96 @@ memory_mib = 256
             },
         ],
     );
+}
+
+#[test]
+fn validates_mutation_diff_defaults_bounds_and_target_references() {
+    let defaults_input =
+        format!("{}\n[mutation_diff]\ntarget = \"mut\"\n", minimal_mutation_config());
+    let defaults_cfg = project_config::parse(&defaults_input).unwrap();
+    let diff = defaults_cfg.mutation_diff().expect("mutation_diff should be present");
+    assert!(!diff.enabled());
+    assert_eq!(diff.target(), "mut");
+    assert_eq!(diff.timeout_seconds(), project_config::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT);
+    assert_eq!(diff.timeout_seconds(), 300);
+    assert!(!diff.fail_on_survivor());
+
+    for timeout in [
+        project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MIN,
+        project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX,
+    ] {
+        let input = format!(
+            "{}\n[mutation_diff]\nenabled = true\ntarget = \"mut\"\n\
+             timeout_seconds = {timeout}\nfail_on_survivor = true\n",
+            minimal_mutation_config(),
+        );
+        let cfg = project_config::parse(&input).unwrap();
+        let diff = cfg.mutation_diff().unwrap();
+        assert!(diff.enabled());
+        assert_eq!(diff.target(), "mut");
+        assert_eq!(diff.timeout_seconds(), timeout);
+        assert!(diff.fail_on_survivor());
+    }
+
+    let unknown_target = format!(
+        "{}\n[mutation_diff]\nenabled = true\ntarget = \"missing\"\n",
+        minimal_mutation_config(),
+    );
+    let error = project_config::parse(&unknown_target).unwrap_err();
+    assert_eq!(
+        error.into_vec(),
+        vec![project_config::ValidationError::UnknownMutationDiffTarget {
+            path: String::from("mutation_diff.target"),
+            value: String::from("missing"),
+        }],
+    );
+
+    let fuzz_only = format!(
+        "{}\n[mutation_diff]\nenabled = true\ntarget = \"parser\"\n",
+        minimal_fuzz_config(),
+    );
+    let error = project_config::parse(&fuzz_only).unwrap_err();
+    assert_eq!(
+        error.into_vec(),
+        vec![project_config::ValidationError::UnknownMutationDiffTarget {
+            path: String::from("mutation_diff.target"),
+            value: String::from("parser"),
+        }],
+    );
+
+    for bad_timeout in [
+        0,
+        project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MIN - 1,
+        project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX + 1,
+    ] {
+        let input = format!(
+            "{}\n[mutation_diff]\nenabled = true\ntarget = \"mut\"\n\
+             timeout_seconds = {bad_timeout}\n",
+            minimal_mutation_config(),
+        );
+        let error = project_config::parse(&input).unwrap_err();
+        assert_eq!(
+            error.into_vec(),
+            vec![project_config::ValidationError::OutOfBounds {
+                path: String::from("mutation_diff.timeout_seconds"),
+                value: bad_timeout,
+                min: project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MIN,
+                max: project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX,
+            }],
+            "timeout {bad_timeout}",
+        );
+    }
+
+    for forbidden in ["--in-diff", "--in-diff=/tmp/a.diff", "-D", "-D/tmp/a.diff"] {
+        let input = format!("{}\nscope = [\"{forbidden}\"]\n", minimal_mutation_config());
+        let error = project_config::parse(&input).unwrap_err();
+        assert_eq!(
+            error.into_vec(),
+            vec![project_config::ValidationError::InvalidScopeArg {
+                path: String::from("mutation_targets[0].scope[0]"),
+                value: forbidden.to_owned(),
+            }],
+            "forbidden scope arg {forbidden}",
+        );
+    }
 }

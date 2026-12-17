@@ -179,6 +179,7 @@ message JobKindInput {
     google.protobuf.Empty nix_eval = 1;
     google.protobuf.Empty nix_build = 2;
     google.protobuf.Empty step = 3;
+    google.protobuf.Empty mutation = 4;
   }
 }
 

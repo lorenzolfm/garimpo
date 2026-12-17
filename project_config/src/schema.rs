@@ -4,6 +4,7 @@ pub struct ProjectConfig {
     pub(crate) triggers: TriggerPolicy,
     pub(crate) fuzz_targets: Vec<FuzzTarget>,
     pub(crate) mutation_targets: Vec<MutationTarget>,
+    pub(crate) mutation_diff: Option<MutationDiffConfig>,
 }
 
 impl ProjectConfig {
@@ -25,6 +26,11 @@ impl ProjectConfig {
     #[must_use]
     pub fn mutation_targets(&self) -> &[MutationTarget] {
         &self.mutation_targets
+    }
+
+    #[must_use]
+    pub const fn mutation_diff(&self) -> Option<&MutationDiffConfig> {
+        self.mutation_diff.as_ref()
     }
 }
 
@@ -226,6 +232,36 @@ impl MutationTarget {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct MutationDiffConfig {
+    pub(crate) enabled: bool,
+    pub(crate) target: String,
+    pub(crate) timeout_seconds: u32,
+    pub(crate) fail_on_survivor: bool,
+}
+
+impl MutationDiffConfig {
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        self.enabled
+    }
+
+    #[must_use]
+    pub fn target(&self) -> &str {
+        &self.target
+    }
+
+    #[must_use]
+    pub const fn timeout_seconds(&self) -> u32 {
+        self.timeout_seconds
+    }
+
+    #[must_use]
+    pub const fn fail_on_survivor(&self) -> bool {
+        self.fail_on_survivor
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MutationTool {
@@ -250,6 +286,8 @@ pub(crate) struct RawProjectConfig {
     pub(crate) fuzz_targets: Vec<RawFuzzTarget>,
     #[serde(default)]
     pub(crate) mutation_targets: Vec<RawMutationTarget>,
+    #[serde(default)]
+    pub(crate) mutation_diff: Option<RawMutationDiffConfig>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -307,6 +345,22 @@ pub(crate) struct RawMutationTarget {
     pub(crate) memory_mib: u32,
 }
 
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawMutationDiffConfig {
+    #[serde(default)]
+    pub(crate) enabled: bool,
+    pub(crate) target: String,
+    #[serde(default = "default_mutation_diff_timeout_seconds")]
+    pub(crate) timeout_seconds: u32,
+    #[serde(default)]
+    pub(crate) fail_on_survivor: bool,
+}
+
 const fn default_stop_on_crash() -> bool {
     true
+}
+
+const fn default_mutation_diff_timeout_seconds() -> u32 {
+    crate::validate::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT
 }

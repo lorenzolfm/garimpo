@@ -1455,6 +1455,8 @@ struct ExecutionStats {
 #[derive(Debug, Default, serde::Deserialize)]
 struct RawBatchJobSpec {
     #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
     target: Option<String>,
     #[serde(default)]
     image: Option<String>,
@@ -1483,6 +1485,61 @@ struct RawBatchJobSpec {
     max_len: Option<u32>,
     #[serde(default)]
     timeout_seconds: Option<u32>,
+    #[serde(default)]
+    fail_on_survivor: Option<bool>,
+    #[serde(default)]
+    base_sha: Option<String>,
+}
+
+struct MutationDiffRequest {
+    base_sha: String,
+    policy: crate::mutation_diff::MutationDiffPolicy,
+    target_packages: Vec<String>,
+}
+
+fn parse_mutation_diff_request(
+    job: &crate::proto::Job,
+    run: &crate::proto::Run,
+) -> Result<Option<MutationDiffRequest>, String> {
+    if crate::proto::JobKind::try_from(job.kind) != Ok(crate::proto::JobKind::Mutation) {
+        return Ok(None);
+    }
+    let raw: RawBatchJobSpec = serde_json::from_str(&job.spec_json)
+        .map_err(|error| format!("invalid batch job spec_json: {error}"))?;
+    match raw.mode.as_deref() {
+        None => return Ok(None),
+        Some("diff") => {},
+        Some(other) => return Err(format!("unsupported mutation job mode `{other}`")),
+    }
+    if !is_commit(&run.head_sha) {
+        return Err(format!("`{}` is not a full commit SHA.", run.head_sha));
+    }
+    let base_sha = raw
+        .base_sha
+        .or_else(|| run.base_sha.clone())
+        .ok_or_else(|| "mutation-diff job is missing base_sha".to_owned())?;
+    if !is_commit(&base_sha) {
+        return Err(format!("mutation-diff base_sha `{base_sha}` is not a full commit SHA."));
+    }
+    let timeout = raw
+        .deadline_seconds
+        .or(raw.duration_seconds)
+        .unwrap_or(project_config::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT);
+    if timeout == 0 || timeout > project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX {
+        return Err(format!(
+            "mutation-diff timeout {timeout}s exceeds allowed bound 1..={}s",
+            project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX,
+        ));
+    }
+    let target_packages =
+        crate::mutation_diff::extract_target_packages(raw.package.as_deref(), &raw.scope);
+    Ok(Some(MutationDiffRequest {
+        base_sha,
+        policy: crate::mutation_diff::MutationDiffPolicy {
+            fail_on_survivor: raw.fail_on_survivor.unwrap_or(false),
+        },
+        target_packages,
+    }))
 }
 
 fn batch_run_id(job: &crate::proto::Job, lease_id: i64) -> uuid::Uuid {
@@ -1830,6 +1887,91 @@ fn is_permanent_batch_spec_error(error: &crate::batch::BatchError) -> bool {
     )
 }
 
+async fn finish_skipped_mutation_diff(
+    context: &crate::agent::Context,
+    job_id: i64,
+    lease_id: i64,
+    spec: &runner::RunSpec,
+    policy: crate::mutation_diff::MutationDiffPolicy,
+    reason: &str,
+    checkout_duration: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> (Ending, ExecutionStats) {
+    let layout = match artifacts::layout::Layout::for_project(&spec.project_slug) {
+        Ok(layout) => layout,
+        Err(error) => {
+            return (failed(None, format!("Mutation layout: {error}")), ExecutionStats::default());
+        },
+    };
+    let directory = match layout.report_dir(&spec.run_id.to_string()) {
+        Ok(dir) => dir.to_string(),
+        Err(error) => {
+            return (failed(None, format!("Mutation layout: {error}")), ExecutionStats::default());
+        },
+    };
+    let report = artifacts::mutants::MutationReport {
+        caught: 0,
+        unviable: 0,
+        timeout: 0,
+        baseline_failed: false,
+        missed_mutants: Vec::new(),
+    };
+    let summary = crate::mutation_diff::format_mutation_summary(
+        &spec.target_name,
+        &report,
+        Some(0),
+        Some(policy),
+        Some(reason),
+    );
+    let metadata = serde_json::json!({
+        "target": spec.target_name,
+        "tested": 0_u64,
+        "total": 0_u64,
+        "report_path": format!("{directory}/report.json"),
+        "caught": 0_u64,
+        "missed": 0_u64,
+        "timeout": 0_u64,
+        "unviable": 0_u64,
+        "mode": "diff",
+        "fail_on_survivor": policy.fail_on_survivor,
+        "skipped": true,
+    })
+    .to_string();
+    let serialized = match serde_json::to_vec(&report) {
+        Ok(bytes) => bytes,
+        Err(error) => return (failed(None, error.to_string()), ExecutionStats::default()),
+    };
+    let upload = crate::proto::UploadJobArtifactMetadata {
+        job_id,
+        lease_id,
+        kind: Some(crate::proto::ArtifactKindInput {
+            kind: Some(crate::proto::artifact_kind_input::Kind::MutationReport(())),
+        }),
+        relative_path: format!("{directory}/report.json"),
+        size_bytes: u64::try_from(serialized.len()).unwrap_or(u64::MAX),
+        sha256: sha2::Sha256::digest(&serialized).to_vec(),
+        metadata_json: metadata.clone(),
+        has_payload: true,
+    };
+    if let Err(error) = upload_job_artifact(&context.client, upload, Some(&serialized)).await {
+        return (
+            infra_failed(format!("Mutation artifact report.json: {error}")),
+            ExecutionStats::default(),
+        );
+    }
+    (
+        Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
+            crate::proto::JobSucceededInput { summary_markdown: Some(summary) },
+        )),
+        ExecutionStats {
+            checkout_duration: Some(checkout_duration),
+            build_duration: Some(elapsed),
+            summary_json: Some(metadata),
+            ..ExecutionStats::default()
+        },
+    )
+}
+
 async fn finish_mutation(
     context: &crate::agent::Context,
     job_id: i64,
@@ -1837,6 +1979,8 @@ async fn finish_mutation(
     spec: &runner::RunSpec,
     batch: &crate::batch::StreamedBatchReport,
     elapsed: std::time::Duration,
+    diff_policy: Option<crate::mutation_diff::MutationDiffPolicy>,
+    checkout_duration: Option<std::time::Duration>,
 ) -> (Ending, ExecutionStats) {
     if let Some(
         cause @ (crate::process::StopCause::Shutdown | crate::process::StopCause::LeaseLost),
@@ -1851,6 +1995,8 @@ async fn finish_mutation(
                 | runner::JobState::Cancelled
                 | runner::JobState::Failed { exit_code: Some(130 | 143), .. }
         );
+    let allow_missing_outcomes =
+        diff_policy.is_some() && !interrupted && matches!(batch.state, runner::JobState::Succeeded);
     let runtime = context.batch.as_ref().unwrap_or_else(|| unreachable!("batch runtime started"));
     let root = runtime.data_dir.clone();
     let owned = spec.clone();
@@ -1867,7 +2013,7 @@ async fn finish_mutation(
         }
     }
     let artifacts = match tokio::task::spawn_blocking(move || {
-        crate::batch::collect_mutation(&root, &owned, interrupted)
+        crate::batch::collect_mutation(&root, &owned, interrupted, allow_missing_outcomes)
     })
     .await
     {
@@ -1879,23 +2025,30 @@ async fn finish_mutation(
     };
     let report = &artifacts.report;
     let tested = report.total();
-    let total = artifacts.total.map_or_else(|| "?".to_owned(), |value| value.to_string());
-    let summary = format!(
-        "Mutation target `{}`: {tested} / {total} tested, {} caught, {} missed, \
-         {} timeout, {} unviable.",
-        spec.target_name,
-        report.caught,
-        report.missed(),
-        report.timeout,
-        report.unviable
+    let summary = crate::mutation_diff::format_mutation_summary(
+        &spec.target_name,
+        report,
+        artifacts.total,
+        diff_policy,
+        None,
     );
-    let metadata = serde_json::json!({
-        "target": spec.target_name, "tested": tested, "total": artifacts.total,
-        "report_path": format!("{}/report.json", artifacts.directory),
-        "caught": report.caught, "missed": report.missed(), "timeout": report.timeout,
-        "unviable": report.unviable,
-    })
-    .to_string();
+    let mut meta = serde_json::Map::new();
+    meta.insert("target".to_owned(), serde_json::json!(spec.target_name));
+    meta.insert("tested".to_owned(), serde_json::json!(tested));
+    meta.insert("total".to_owned(), serde_json::json!(artifacts.total));
+    meta.insert(
+        "report_path".to_owned(),
+        serde_json::json!(format!("{}/report.json", artifacts.directory)),
+    );
+    meta.insert("caught".to_owned(), serde_json::json!(report.caught));
+    meta.insert("missed".to_owned(), serde_json::json!(report.missed()));
+    meta.insert("timeout".to_owned(), serde_json::json!(report.timeout));
+    meta.insert("unviable".to_owned(), serde_json::json!(report.unviable));
+    if let Some(policy) = diff_policy {
+        meta.insert("mode".to_owned(), serde_json::json!("diff"));
+        meta.insert("fail_on_survivor".to_owned(), serde_json::json!(policy.fail_on_survivor));
+    }
+    let metadata = serde_json::Value::Object(meta).to_string();
     let serialized = match serde_json::to_vec(report) {
         Ok(bytes) => bytes,
         Err(error) => return (failed(None, error.to_string()), ExecutionStats::default()),
@@ -1926,27 +2079,18 @@ async fn finish_mutation(
             );
         }
     }
-    let normal_exit = matches!(
-        batch.state,
-        runner::JobState::Succeeded | runner::JobState::Failed { exit_code: Some(2 | 3), .. }
+    let ending = crate::mutation_diff::classify_mutation_outcome(
+        report,
+        artifacts.total,
+        &batch.state,
+        interrupted,
+        diff_policy,
+        summary,
     );
-    let partial = artifacts.total.is_some_and(|planned| tested < planned);
-    let ending = if interrupted || (normal_exit && partial && !report.baseline_failed) {
-        Ending::Complete(crate::proto::complete_job_request::Outcome::Incomplete(
-            crate::proto::JobIncompleteInput { summary_markdown: Some(summary) },
-        ))
-    } else if report.baseline_failed {
-        failed(None, format!("Unmutated baseline failed. {summary}"))
-    } else if normal_exit {
-        Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
-            crate::proto::JobSucceededInput { summary_markdown: Some(summary) },
-        ))
-    } else {
-        failed(None, format!("cargo-mutants failed: {:?}. {summary}", batch.state))
-    };
     (
         ending,
         ExecutionStats {
+            checkout_duration,
             build_duration: Some(elapsed),
             summary_json: Some(metadata),
             ..ExecutionStats::default()
@@ -1954,12 +2098,18 @@ async fn finish_mutation(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors execute_nix_eval/execute_step with checkout and batch context"
+)]
 async fn execute_batch(
     context: &crate::agent::Context,
     lease_id: i64,
+    clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
     run: &crate::proto::Run,
     project: &crate::proto::Project,
+    scratch: &std::path::Path,
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
@@ -1971,10 +2121,172 @@ async fn execute_batch(
             ExecutionStats::default(),
         );
     };
-    let spec = match build_batch_run_spec(job, run, project, lease_id) {
+    let mut spec = match build_batch_run_spec(job, run, project, lease_id) {
         Ok(spec) => spec,
         Err(reason) => return (failed(None, reason), ExecutionStats::default()),
     };
+    let diff_request = match parse_mutation_diff_request(job, run) {
+        Ok(request) => request,
+        Err(reason) => return (failed(None, reason), ExecutionStats::default()),
+    };
+
+    let mut checkout_duration = None;
+    let mut staged_src_to_clean: Option<std::path::PathBuf> = None;
+    let diff_policy = diff_request.as_ref().map(|request| request.policy);
+
+    if let Some(diff_req) = diff_request {
+        if let Err(ending) = prepare_scratch(scratch) {
+            return (ending, ExecutionStats::default());
+        }
+        let env = job_env(&context.runtime_env, &context.options.state_dir, scratch);
+        let source = scratch.join("src");
+        let (fetched, elapsed_checkout) = checkout_repo(
+            context,
+            clone_token,
+            run,
+            project,
+            Some(&diff_req.base_sha),
+            &source,
+            &env,
+            logs,
+            stopper,
+        )
+        .await;
+        checkout_duration = Some(elapsed_checkout);
+        if let Some(ending) = fetched {
+            return (
+                ending,
+                ExecutionStats {
+                    checkout_duration: Some(elapsed_checkout),
+                    ..ExecutionStats::default()
+                },
+            );
+        }
+        let diff_started = tokio::time::Instant::now();
+        let changed_files = match crate::mutation_diff::list_changed_files(
+            &source,
+            &diff_req.base_sha,
+            &run.head_sha,
+            &env,
+            stopper,
+        )
+        .await
+        {
+            Ok(files) => files,
+            Err(crate::mutation_diff::DiffCommandError::Stopped(cause)) => {
+                return (stopped(cause, context.options.job_timeout), ExecutionStats::default());
+            },
+            Err(crate::mutation_diff::DiffCommandError::Failed(reason)) => {
+                return (failed(None, reason), ExecutionStats::default());
+            },
+        };
+        let rust_diff = crate::mutation_diff::diff_touches_target_rust_sources(
+            &source,
+            &changed_files,
+            &diff_req.target_packages,
+        );
+        if let Some(reason) = rust_diff.skip_reason() {
+            logs.system(&format!(
+                "mutation-diff target `{}` skipped cleanly (0 mutants): {reason}",
+                spec.target_name
+            ))
+            .await;
+            return finish_skipped_mutation_diff(
+                context,
+                job.id,
+                lease_id,
+                &spec,
+                diff_req.policy,
+                reason,
+                elapsed_checkout,
+                diff_started.elapsed(),
+            )
+            .await;
+        }
+        let diff_bytes = match crate::mutation_diff::generate_unified_diff(
+            &source,
+            &diff_req.base_sha,
+            &run.head_sha,
+            &env,
+            stopper,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(crate::mutation_diff::DiffCommandError::Stopped(cause)) => {
+                return (stopped(cause, context.options.job_timeout), ExecutionStats::default());
+            },
+            Err(crate::mutation_diff::DiffCommandError::Failed(reason)) => {
+                return (failed(None, reason), ExecutionStats::default());
+            },
+        };
+        if diff_bytes.is_empty() {
+            let reason = "unified diff is empty";
+            logs.system(&format!(
+                "mutation-diff target `{}` skipped cleanly (0 mutants): {reason}",
+                spec.target_name
+            ))
+            .await;
+            return finish_skipped_mutation_diff(
+                context,
+                job.id,
+                lease_id,
+                &spec,
+                diff_req.policy,
+                reason,
+                elapsed_checkout,
+                diff_started.elapsed(),
+            )
+            .await;
+        }
+        let layout = match artifacts::layout::Layout::for_project(&spec.project_slug) {
+            Ok(layout) => layout,
+            Err(error) => {
+                return (
+                    failed(None, format!("invalid mutation layout: {error}")),
+                    ExecutionStats::default(),
+                );
+            },
+        };
+        let reports_rel = match layout.report_dir(&spec.run_id.to_string()) {
+            Ok(rel) => rel,
+            Err(error) => {
+                return (
+                    failed(None, format!("invalid mutation layout: {error}")),
+                    ExecutionStats::default(),
+                );
+            },
+        };
+        let host_report_dir = batch.data_dir.join(reports_rel.as_str());
+        let stage_source = source.clone();
+        let stage_dir = host_report_dir.clone();
+        let staged = match tokio::task::spawn_blocking(move || {
+            crate::mutation_diff::stage_diff_inputs(&stage_source, &stage_dir, &diff_bytes)
+        })
+        .await
+        {
+            Ok(Ok(path)) => path,
+            Ok(Err(reason)) => return (infra_failed(reason), ExecutionStats::default()),
+            Err(error) => return (infra_failed(error.to_string()), ExecutionStats::default()),
+        };
+        staged_src_to_clean = Some(staged);
+        let in_diff_path = match batch.runner {
+            crate::batch::BatchRunner::Local(_) => host_report_dir
+                .join(crate::mutation_diff::DIFF_FILE_NAME)
+                .to_string_lossy()
+                .into_owned(),
+            crate::batch::BatchRunner::Podman(_) | crate::batch::BatchRunner::Kubernetes(_) => {
+                format!(
+                    "{}/{}/{}",
+                    spec.data_mount_path,
+                    reports_rel.as_str(),
+                    crate::mutation_diff::DIFF_FILE_NAME,
+                )
+            },
+        };
+        crate::mutation_diff::insert_in_diff_arg(&mut spec.args, in_diff_path);
+    }
+
     logs.system(&format!(
         "running {} target `{}` (cpu={}m, memory={}Mi, budget={}s)",
         spec.kind, spec.target_name, spec.cpu_millicores, spec.memory_mib, spec.deadline_seconds
@@ -1985,11 +2297,15 @@ async fn execute_batch(
         let budget = std::time::Duration::from_secs(u64::from(spec.deadline_seconds.get()));
         stopper.tighten_deadline(started + budget);
     }
-    let report = match batch
-        .runner
-        .execute_leased(&spec, &batch.data_dir, batch.schedule, logs, stopper)
-        .await
+    let report =
+        batch.runner.execute_leased(&spec, &batch.data_dir, batch.schedule, logs, stopper).await;
+    if let Some(staged_src) = staged_src_to_clean
+        && let Err(error) = tokio::fs::remove_dir_all(&staged_src).await
+        && error.kind() != std::io::ErrorKind::NotFound
     {
+        tracing::warn!(%error, path = %staged_src.display(), "failed to clean staged mutation src");
+    }
+    let report = match report {
         Ok(report) => report,
         Err(error) => {
             if stopper.is_shutdown() {
@@ -2012,7 +2328,17 @@ async fn execute_batch(
     };
     let elapsed = elapsed_text(started.elapsed());
     if spec.kind == runner::RunKind::Mutation {
-        return finish_mutation(context, job.id, lease_id, &spec, &report, started.elapsed()).await;
+        return finish_mutation(
+            context,
+            job.id,
+            lease_id,
+            &spec,
+            &report,
+            started.elapsed(),
+            diff_policy,
+            checkout_duration,
+        )
+        .await;
     }
     let summary_json = Some(build_fuzz_summary_json(&spec.target_name, &report));
     let mut stats = ExecutionStats {
@@ -2774,10 +3100,52 @@ async fn execute_nix_eval(
         Ok(context) => context,
         Err(reason) => return (failed(None, reason), stats),
     };
-    let planned = match plan_eval_jobs(job, &discovered, &config, &run_context) {
+    let mut planned = match plan_eval_jobs(job, &discovered, &config, &run_context) {
         Ok(planned) => planned,
         Err(reason) => return (failed(None, reason), stats),
     };
+    let project_cfg = match crate::mutation_diff::load_project_config(&source) {
+        Ok(cfg) => cfg,
+        Err(reason) => return (failed(None, reason), stats),
+    };
+    let mut mutation_diff_planned = false;
+    if let Some(project_cfg) = project_cfg {
+        match crate::mutation_diff::plan_mutation_diff_job(job, run, project, &project_cfg) {
+            Ok(Some(mutation_job)) => {
+                if planned.jobs.iter().any(|existing| existing.name == mutation_job.name)
+                    || mutation_job.name == job.name
+                {
+                    return (
+                        failed(
+                            None,
+                            format!(
+                                "mutation-diff job `{}` collides with an existing job name",
+                                mutation_job.name
+                            ),
+                        ),
+                        stats,
+                    );
+                }
+                if planned.jobs.len() + 1 >= RUN_JOBS_MAX {
+                    return (
+                        failed(
+                            None,
+                            format!(
+                                "evaluation produced {} jobs, exceeding the per-run limit of \
+                                 {RUN_JOBS_MAX}",
+                                planned.jobs.len() + 2,
+                            ),
+                        ),
+                        stats,
+                    );
+                }
+                planned.jobs.push(mutation_job);
+                mutation_diff_planned = true;
+            },
+            Ok(None) => {},
+            Err(reason) => return (failed(None, reason), stats),
+        }
+    }
     for skipped in &planned.skipped_steps {
         logs.system(&format!("skipping ci.toml step `{skipped}` (when condition did not match)"))
             .await;
@@ -2793,8 +3161,10 @@ async fn execute_nix_eval(
                 Ok(count) => count,
                 Err(ending) => return (ending, stats),
             };
+        let mutation_suffix = if mutation_diff_planned { " and 1 mutation-diff job" } else { "" };
         logs.system(&format!(
-            "queued {reported_count} job(s): {} flake check(s) and {} ci.toml step(s)",
+            "queued {reported_count} job(s): {} flake check(s), \
+             {} ci.toml step(s){mutation_suffix}",
             planned.nix_count, planned.step_count
         ))
         .await;
@@ -3437,7 +3807,18 @@ async fn execute(
             execute_step(context, clone_token, job, run, project, scratch, logs, stopper).await
         },
         Ok(crate::proto::JobKind::Fuzz | crate::proto::JobKind::Mutation) => {
-            execute_batch(context, assignment.lease_id, job, run, project, logs, stopper).await
+            execute_batch(
+                context,
+                assignment.lease_id,
+                clone_token,
+                job,
+                run,
+                project,
+                scratch,
+                logs,
+                stopper,
+            )
+            .await
         },
         Ok(crate::proto::JobKind::Unspecified) | Err(_) => {
             (failed(None, format!("Unknown job kind {}.", job.kind)), ExecutionStats::default())
