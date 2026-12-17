@@ -1,43 +1,41 @@
+import { isEditableTarget, type EventTargetLike } from "$lib/keyboard-shortcuts";
+import { serializeStreamCursor } from "$lib/stream-cursor";
+
+export { serializeStreamCursor };
+
 export const SCROLL_SLACK_PX = 48;
 export const COPY_FEEDBACK_DURATION_MS = 2_000;
 
 export type StreamConnection =
   "connecting" | "live" | "retrying" | "paused" | "ended" | "disconnected";
 
-const MAX_STREAM_RETRIES = 3;
-
-export type StreamRetryBudget = ((closed: boolean) => "retrying" | "disconnected") & {
-  reset(): void;
-};
-
-export function createStreamRetryBudget(): StreamRetryBudget {
-  let remaining = MAX_STREAM_RETRIES;
-  const onError = ((closed: boolean): "retrying" | "disconnected" => {
-    if (closed || remaining === 0) {
-      remaining = 0;
-      return "disconnected";
-    }
-    remaining -= 1;
-    return "retrying";
-  }) as StreamRetryBudget;
-  onError.reset = () => {
-    remaining = MAX_STREAM_RETRIES;
-  };
-  return onError;
+export function canFollowStream(connection: StreamConnection): boolean {
+  return connection === "live" || connection === "retrying" || connection === "connecting";
 }
 
-export function serializeStreamCursor(lastSeq: ReadonlyMap<string, bigint>): string {
-  if (lastSeq.size === 0) {
-    return "";
-  }
-  const keys = Array.from(lastSeq.keys()).sort((a, b) => {
-    if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
-      const diff = BigInt(a) - BigInt(b);
-      return diff < 0n ? -1 : diff > 0n ? 1 : 0;
-    }
-    return a.localeCompare(b);
-  });
-  return keys.map((key) => `${key}:${lastSeq.get(key)!.toString()}`).join(",");
+const MAX_STREAM_RETRIES = 3;
+const STABLE_STREAM_MS = 15_000;
+
+export function createStreamRetryBudget() {
+  let remaining = MAX_STREAM_RETRIES;
+  let openedAt: number | null = null;
+  return {
+    open(now: number) {
+      openedAt = now;
+    },
+    error(closed: boolean, now: number): "retrying" | "disconnected" {
+      if (openedAt !== null && now - openedAt >= STABLE_STREAM_MS) {
+        remaining = MAX_STREAM_RETRIES;
+      }
+      openedAt = null;
+      if (closed || remaining === 0) {
+        remaining = 0;
+        return "disconnected";
+      }
+      remaining -= 1;
+      return "retrying";
+    },
+  };
 }
 
 export function buildRunEventsUrl(runId: string, lastSeq: ReadonlyMap<string, bigint>): string {
@@ -52,54 +50,20 @@ export function buildRunEventsUrl(runId: string, lastSeq: ReadonlyMap<string, bi
 export type RunDetailShortcut =
   "focus_search" | "next_match" | "prev_match" | "next_job" | "prev_job";
 
-export interface ShortcutTargetLike {
-  readonly tagName?: string;
-  readonly isContentEditable?: boolean;
-  getAttribute?(name: string): string | null;
-  closest?(selector: string): unknown;
-}
-
 export interface ShortcutKeyEventLike {
   readonly key: string;
   readonly ctrlKey?: boolean;
   readonly metaKey?: boolean;
   readonly altKey?: boolean;
-  readonly target: EventTarget | ShortcutTargetLike | null;
-}
-
-const EDITABLE_TAGS = new Set(["input", "textarea", "select"]);
-const EDITABLE_SELECTOR =
-  'input, textarea, select, [contenteditable=""], [contenteditable="true"], ' +
-  '[contenteditable="plaintext-only"]';
-
-export function isEditableEventTarget(target: EventTarget | ShortcutTargetLike | null): boolean {
-  if (target === null || typeof target !== "object") {
-    return false;
-  }
-  const element = target as ShortcutTargetLike;
-  if (typeof element.tagName === "string" && EDITABLE_TAGS.has(element.tagName.toLowerCase())) {
-    return true;
-  }
-  if (element.isContentEditable === true) {
-    return true;
-  }
-  if (typeof element.getAttribute === "function") {
-    const editable = element.getAttribute("contenteditable");
-    if (editable === "" || editable === "true" || editable === "plaintext-only") {
-      return true;
-    }
-  }
-  if (typeof element.closest === "function" && element.closest(EDITABLE_SELECTOR) !== null) {
-    return true;
-  }
-  return false;
+  readonly isComposing?: boolean;
+  readonly target: EventTarget | EventTargetLike | null;
 }
 
 export function matchRunDetailShortcut(event: ShortcutKeyEventLike): RunDetailShortcut | null {
-  if (event.ctrlKey || event.metaKey || event.altKey) {
+  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) {
     return null;
   }
-  if (isEditableEventTarget(event.target)) {
+  if (isEditableTarget(event.target)) {
     return null;
   }
   switch (event.key) {
@@ -116,19 +80,6 @@ export function matchRunDetailShortcut(event: ShortcutKeyEventLike): RunDetailSh
     default:
       return null;
   }
-}
-
-export function stepJobIndex(currentIndex: number, count: number, step: 1 | -1): number {
-  if (!Number.isInteger(count) || count < 0) {
-    throw new Error(`Invariant violation: count must be a non-negative integer, got ${count}`);
-  }
-  if (count === 0) {
-    return -1;
-  }
-  if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= count) {
-    return step === 1 ? 0 : count - 1;
-  }
-  return (currentIndex + step + count) % count;
 }
 
 export type CancelFlowState = "idle" | "confirming" | "submitting";

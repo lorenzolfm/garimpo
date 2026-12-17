@@ -1,3 +1,4 @@
+import { parseLineFragment, type LogLineFragment } from "$lib/run-log";
 import type { JobView } from "$lib/runs";
 
 export type JobListFilter = "all" | "failed";
@@ -8,6 +9,7 @@ export interface SelectedJob {
 }
 
 export type PopStateJobResolution =
+  | ({ readonly kind: "line" } & LogLineFragment)
   | { readonly kind: "keep" }
   | { readonly kind: "none" }
   | { readonly kind: "select"; readonly jobId: string };
@@ -159,9 +161,18 @@ export function resolvePopStateJobId(
   jobs: readonly JobView[],
   search: string,
   hash: string,
+  hashOnly = false,
 ): PopStateJobResolution {
   if (jobs.length === 0) {
     return { kind: "none" };
+  }
+  const target = parseLineFragment(hash);
+  if (target !== null && jobs.some((job) => job.id === target.jobId)) {
+    return { kind: "line", ...target };
+  }
+  if (hashOnly) {
+    const jobId = resolveHashChangeJobId(jobs, hash);
+    return jobId === null ? { kind: "keep" } : { kind: "select", jobId };
   }
   const queryId = parseJobQueryParam(search);
   const hashId = parseJobHash(hash);
@@ -173,6 +184,26 @@ export function resolvePopStateJobId(
     return { kind: "none" };
   }
   return { kind: "select", jobId: nextId };
+}
+
+export function stepVisibleJob(
+  visible: readonly JobView[],
+  selectedId: string | null,
+  direction: "next_job" | "prev_job",
+): JobView | null {
+  if (visible.length === 0) {
+    return null;
+  }
+  const selected = resolveSelectedJob(visible, selectedId);
+  const forward = direction === "next_job";
+  if (selected === null) {
+    return visible[forward ? 0 : visible.length - 1];
+  }
+  const index = nextJobListIndex(selected.index, visible.length, forward ? "ArrowDown" : "ArrowUp");
+  if (index === null) {
+    throw new Error("Invariant violation: arrow keys must select a job");
+  }
+  return visible[index];
 }
 
 export function nextJobListIndex(

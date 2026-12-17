@@ -963,6 +963,20 @@ describe("Run stream recovery", () => {
     await malformed.waitFor((events) => events.some((event) => event.event === "reset"));
     assert.equal(malformed.events[0]?.event, "reset");
 
-    await Promise.all([first.close(), resumed.close(), headerWins.close(), malformed.close()]);
+    const invalidHeader = new SseCollector(
+      registry.openEventStream(
+        1n,
+        new Request("http://localhost/runs/1/events?lastEventId=7%3A1", {
+          headers: { "last-event-id": "invalid" },
+        }),
+        client,
+      ),
+    );
+    await invalidHeader.waitFor((events) => events.some((event) => event.event === "reset"));
+    assert.equal(invalidHeader.events[0]?.event, "reset");
+
+    await Promise.all(
+      [first, resumed, headerWins, malformed, invalidHeader].map((collector) => collector.close()),
+    );
   });
 });

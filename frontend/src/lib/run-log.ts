@@ -4,12 +4,12 @@ export type LogSegment = { stream: LogStreamName; text: string };
 export type LogLine = {
   readonly number: number;
   readonly stream: LogStreamName;
-  text: string;
-  terminated: boolean;
-  isError: boolean;
+  readonly text: string;
+  readonly terminated: boolean;
+  readonly isError: boolean;
 };
 export type LogLineFragment = { readonly jobId: string; readonly line: number };
-export type JobLog = { segments: LogSegment[]; lines?: LogLine[]; bytes: number };
+export type JobLog = { segments: LogSegment[]; bytes: number };
 export type DecodedChunk = { jobId: string; stream: LogStreamName; text: string; bytes: number };
 
 export const SEGMENT_TEXT_MAX = 16_384;
@@ -21,7 +21,7 @@ const ERROR_LINE_PATTERNS = [
   /\bFAILED\b/,
   /\bpanicked at\b/,
   /(?:^|\s)fatal:/i,
-  /\bbuilder for ['"].+['"] failed\b/,
+  /\bbuilder for ['"][^'"\r\n]+['"] failed\b/,
 ];
 
 type Base64Decoder = (data: string) => Uint8Array;
@@ -149,7 +149,12 @@ function stripTrailingCarriageReturn(text: string): string {
   return text.endsWith("\r") ? text.slice(0, -1) : text;
 }
 
-export function appendLogLines(lines: LogLine[], stream: LogStreamName, text: string): void {
+export function appendLogLines(
+  lines: LogLine[],
+  stream: LogStreamName,
+  text: string,
+  lineOffset = 0,
+): void {
   if (text === "") {
     return;
   }
@@ -159,22 +164,17 @@ export function appendLogLines(lines: LogLine[], stream: LogStreamName, text: st
     const hasNewline = newlineIndex !== -1;
     const rawPart = hasNewline ? text.slice(cursor, newlineIndex) : text.slice(cursor);
     const last = lines.at(-1);
-
-    if (last !== undefined && !last.terminated && last.stream === stream) {
-      const combined = last.text + rawPart;
-      last.text = hasNewline ? stripTrailingCarriageReturn(combined) : combined;
-      last.terminated = hasNewline;
-      last.isError = isErrorLogLine(last.stream, last.text);
-    } else {
-      const lineText = hasNewline ? stripTrailingCarriageReturn(rawPart) : rawPart;
-      lines.push({
-        number: lines.length + 1,
-        stream,
-        text: lineText,
-        terminated: hasNewline,
-        isError: isErrorLogLine(stream, lineText),
-      });
-    }
+    const continues = last !== undefined && !last.terminated && last.stream === stream;
+    const index = continues ? lines.length - 1 : lines.length;
+    const combined = continues ? last.text + rawPart : rawPart;
+    const lineText = hasNewline ? stripTrailingCarriageReturn(combined) : combined;
+    lines[index] = {
+      number: lineOffset + index + 1,
+      stream,
+      text: lineText,
+      terminated: hasNewline,
+      isError: isErrorLogLine(stream, lineText),
+    };
 
     if (!hasNewline) {
       break;
@@ -183,10 +183,10 @@ export function appendLogLines(lines: LogLine[], stream: LogStreamName, text: st
   }
 }
 
-export function indexLogLines(segments: readonly LogSegment[]): LogLine[] {
+export function indexLogLines(segments: readonly LogSegment[], lineOffset = 0): LogLine[] {
   const lines: LogLine[] = [];
   for (const segment of segments) {
-    appendLogLines(lines, segment.stream, segment.text);
+    appendLogLines(lines, segment.stream, segment.text, lineOffset);
   }
   return lines;
 }
@@ -200,28 +200,11 @@ export function findFirstErrorLine(lines: readonly LogLine[]): LogLine | null {
   return null;
 }
 
-export function lineStreamBadge(lines: readonly LogLine[], index: number): LogStreamBadge | null {
-  if (!Number.isInteger(index) || index < 0 || index >= lines.length) {
-    throw new Error(
-      `Invariant violation: line index ${index} out of bounds for length ${lines.length}`,
-    );
-  }
-  const current = lines[index];
-  const badge = streamBadge(current.stream);
-  if (badge === null) {
-    return null;
-  }
-  if (index > 0 && lines[index - 1].stream === current.stream) {
-    return null;
-  }
-  return badge;
-}
-
 export function formatLineFragment(jobId: string, line: number): string {
   if (jobId.trim().length === 0) {
     throw new Error("Invariant violation: jobId must be non-empty");
   }
-  if (!Number.isInteger(line) || line < 1) {
+  if (!Number.isSafeInteger(line) || line < 1) {
     throw new Error(`Invariant violation: line must be a positive integer, got ${line}`);
   }
   return `#job-${jobId}-L${line}`;

@@ -6,6 +6,8 @@ import { createServer } from "vite";
 let vite;
 /** @type {typeof import("../src/lib/run-log")} */
 let runLog;
+/** @type {typeof import("../src/lib/log-pages")} */
+let logPages;
 
 before(async () => {
   vite = await createServer({
@@ -13,6 +15,9 @@ before(async () => {
     server: { middlewareMode: true, hmr: false },
     appType: "custom",
   });
+  logPages = /** @type {typeof import("../src/lib/log-pages")} */ (
+    await vite.ssrLoadModule("/src/lib/log-pages.ts")
+  );
   runLog = /** @type {typeof import("../src/lib/run-log")} */ (
     await vite.ssrLoadModule("/src/lib/run-log.ts")
   );
@@ -177,9 +182,9 @@ describe("line indexing and error detection", () => {
       },
     ]);
 
-    assert.equal(runLog.lineStreamBadge(lines, 0), null);
-    assert.deepEqual(runLog.lineStreamBadge(lines, 3), { stream: "stderr", label: "[stderr]" });
-    assert.deepEqual(runLog.lineStreamBadge(lines, 5), { stream: "system", label: "[system]" });
+    assert.equal(runLog.segmentStreamBadge(lines, 0), null);
+    assert.deepEqual(runLog.segmentStreamBadge(lines, 3), { stream: "stderr", label: "[stderr]" });
+    assert.deepEqual(runLog.segmentStreamBadge(lines, 5), { stream: "system", label: "[system]" });
   });
 
   it("derives indexed lines from segments and detects first error line", () => {
@@ -225,5 +230,59 @@ describe("line indexing and error detection", () => {
     assert.equal(runLog.parseLineFragment("#job-101-L-5"), null);
     assert.throws(() => runLog.formatLineFragment(" ", 1), /jobId must be non-empty/);
     assert.throws(() => runLog.formatLineFragment("101", 0), /positive integer/);
+    assert.throws(() => runLog.formatLineFragment("101", 2 ** 53), /positive integer/);
+    assert.equal(runLog.parseLineFragment("#job-101-L9007199254740992"), null);
+  });
+});
+
+describe("paged live logs", () => {
+  it("keeps stable line numbers across CRLF, segment, stream and page boundaries", () => {
+    const { LogPages, LOG_PAGE_LINES: size, pageForLine } = logPages;
+    /** @type {import("../src/lib/run-log").LogSegment[]} */
+    const segments = [];
+    const pages = new LogPages(segments);
+    assert.deepEqual(pages.update(), { lastPage: 0, lineCount: 0, firstError: null });
+    assert.deepEqual(pages.read(0), []);
+    assert.equal(pageForLine(size), 0);
+    assert.equal(pageForLine(size + 1), 1);
+    assert.throws(() => pageForLine(0), /positive/);
+    assert.throws(() => pages.read(1), /missing log page/);
+
+    runLog.appendSegment(segments, "stdout", "\n".repeat(size - 1) + "err");
+    assert.deepEqual(pages.update(), { lastPage: 0, lineCount: size, firstError: null });
+    assert.equal(pages.search("error").totalMatches, 0);
+    runLog.appendSegment(segments, "stdout", "or: one\r", 1);
+    assert.equal(pages.update().firstError, size);
+    assert.equal(pages.search("error").totalMatches, 1);
+    runLog.appendSegment(segments, "stdout", "\n" + "tail\n".repeat(size - 1) + "partial");
+    assert.equal(pages.update().lastPage, 1);
+    runLog.appendSegment(segments, "stderr", "error: two\n");
+    const expected = { lastPage: 2, lineCount: size * 2 + 1, firstError: size };
+    assert.deepEqual(pages.update(), expected);
+    assert.deepEqual(pages.update(), expected);
+    assert.equal(pages.read(0).at(-1)?.text, "error: one");
+    assert.deepEqual(
+      [0, 1, 2].flatMap((page) => pages.read(page)),
+      runLog.indexLogLines(segments),
+    );
+    assert.deepEqual(pages.search("error"), {
+      totalMatches: 2,
+      offsets: [0, 1, 1],
+      matchPages: [0, 2],
+      capped: false,
+    });
+    assert.equal(pages.search("tail").totalMatches, size - 1);
+    assert.equal(pages.search("error").totalMatches, 2);
+  });
+
+  it("counts all matches while bounding highlighted results across pages", () => {
+    const count = logPages.LOG_PAGE_LINES * 3;
+    const pages = new logPages.LogPages([{ stream: "stdout", text: "ok\n".repeat(count) }]);
+    assert.equal(pages.update().lineCount, count);
+    const search = pages.search("ok");
+    assert.equal(search.capped, true);
+    assert.equal(search.matchPages.length, 1_000);
+    assert.equal(search.totalMatches, count);
+    assert.equal(pages.read(2).at(-1)?.number, count);
   });
 });

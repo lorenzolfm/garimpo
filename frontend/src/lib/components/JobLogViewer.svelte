@@ -1,19 +1,19 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { Button } from "$lib/components/ui";
-  import { logDownloadFilename, searchLogSegments } from "$lib/log-search";
+  import { LogPages, pageForLine } from "$lib/log-pages";
+  import { logDownloadFilename, MAX_HIGHLIGHT_MATCHES, searchLogSegments } from "$lib/log-search";
   import {
     SCROLL_SLACK_PX,
+    canFollowStream,
     isAutoScrollPaused,
     type StreamConnection,
   } from "$lib/run-detail-controls";
   import {
-    findFirstErrorLine,
     formatLineFragment,
     hasJobLogOutput,
-    indexLogLines,
     joinJobLogText,
-    lineStreamBadge,
+    segmentStreamBadge,
     type JobLog,
     type LogLine,
   } from "$lib/run-log";
@@ -23,12 +23,11 @@
     runId: string;
     job: JobView;
     log: JobLog | undefined;
-    flushed: number;
     connection: StreamConnection;
-    unfollowed: boolean;
+    pinnedPage: number | null;
     activeLine?: number | null;
     pendingScrollLine?: number | null;
-    onUnfollowedChange: (unfollowed: boolean) => void;
+    onPinnedPageChange: (page: number | null) => void;
     onSelectLine?: (line: number) => void;
     onLineRevealed?: (line: number) => void;
   }
@@ -37,12 +36,11 @@
     runId,
     job,
     log,
-    flushed,
     connection,
-    unfollowed,
+    pinnedPage,
     activeLine = null,
     pendingScrollLine = null,
-    onUnfollowedChange,
+    onPinnedPageChange,
     onSelectLine,
     onLineRevealed,
   }: Props = $props();
@@ -61,10 +59,34 @@
   let requestedMatch = $state(0);
   let revealNonce = $state(0);
 
-  const lines = $derived(log === undefined ? [] : (log.lines ?? indexLogLines(log.segments)));
-  const firstErrorLine = $derived(findFirstErrorLine(lines));
-  const search = $derived(query === "" ? null : searchLogSegments(lines, query));
-  const navigableCount = $derived(search?.highlightedMatches ?? 0);
+  const pages = $derived(new LogPages(log?.segments ?? []));
+  const summary = $derived.by(() => {
+    const index = pages;
+    void log?.bytes;
+    return untrack(() => index.update());
+  });
+  const pageIndex = $derived(Math.min(pinnedPage ?? summary.lastPage, summary.lastPage));
+  const lines = $derived.by(() => {
+    void summary;
+    return pages.read(pageIndex);
+  });
+  const tabLine = $derived(
+    activeLine !== null && activeLine <= summary.lineCount && pageForLine(activeLine) === pageIndex
+      ? activeLine
+      : lines[0]?.number,
+  );
+  const firstErrorLine = $derived(summary.firstError);
+  const search = $derived.by(() => {
+    void summary;
+    return query === "" ? null : pages.search(query);
+  });
+  const matchOffset = $derived(search?.offsets[pageIndex] ?? 0);
+  const highlights = $derived(
+    search === null
+      ? null
+      : searchLogSegments(lines, query, Math.max(0, MAX_HIGHLIGHT_MATCHES - matchOffset)),
+  );
+  const navigableCount = $derived(search?.matchPages.length ?? 0);
   const activeMatch = $derived<number | null>(
     navigableCount === 0 ? null : Math.max(0, Math.min(requestedMatch, navigableCount - 1)),
   );
@@ -84,13 +106,11 @@
     return () => clearTimeout(timer);
   });
 
-  const canFollow = $derived(
-    connection !== "paused" && connection !== "ended" && connection !== "disconnected",
-  );
+  const canFollow = $derived(canFollowStream(connection));
 
   $effect(() => {
-    void flushed;
-    if (canFollow && pane !== undefined && !unfollowed && pendingScrollLine == null) {
+    void summary;
+    if (canFollow && pane !== undefined && pinnedPage === null) {
       pane.scrollTop = pane.scrollHeight;
     }
   });
@@ -99,22 +119,28 @@
     if (query === "") {
       return;
     }
-    void requestedMatch;
     void revealNonce;
-    untrack(revealActiveMatch);
+    void activeMatch;
+    untrack(() => {
+      if (activeMatch !== null && search !== null) {
+        onPinnedPageChange(search.matchPages[activeMatch]);
+        void tick().then(revealActiveMatch);
+      }
+    });
   });
 
   $effect(() => {
     const target = pendingScrollLine;
-    void flushed;
-    const count = lines.length;
-    if (target === null || target === undefined || target > count) {
+    if (target === null || target > summary.lineCount) {
       return;
     }
     untrack(() => {
-      if (revealLine(target, false)) {
-        onLineRevealed?.(target);
-      }
+      onPinnedPageChange(pageForLine(target));
+      void tick().then(() => {
+        if (target === pendingScrollLine && revealLine(target, false)) {
+          onLineRevealed?.(target);
+        }
+      });
     });
   });
 
@@ -135,8 +161,10 @@
     if (firstErrorLine === null) {
       return;
     }
-    onSelectLine?.(firstErrorLine.number);
-    revealLine(firstErrorLine.number, true);
+    onSelectLine?.(firstErrorLine);
+    const target = firstErrorLine;
+    onPinnedPageChange(pageForLine(target));
+    void tick().then(() => revealLine(target, true));
   }
 
   function revealActiveMatch() {
@@ -150,7 +178,7 @@
     const paneRect = pane.getBoundingClientRect();
     const targetRect = target.getBoundingClientRect();
     pane.scrollTop += targetRect.top - paneRect.top - (pane.clientHeight - targetRect.height) / 2;
-    syncFollowing(pane);
+    pinnedScrollTop = pane.scrollTop;
   }
 
   function revealLine(lineNumber: number, focusAnchor: boolean): boolean {
@@ -161,11 +189,11 @@
     if (row === null) {
       return false;
     }
-    pane.closest("article")?.scrollIntoView({ block: "nearest" });
+    pane.scrollIntoView({ block: "nearest" });
     const paneRect = pane.getBoundingClientRect();
     const rowRect = row.getBoundingClientRect();
     pane.scrollTop += rowRect.top - paneRect.top - (pane.clientHeight - rowRect.height) / 2;
-    syncFollowing(pane);
+    pinnedScrollTop = pane.scrollTop;
     if (focusAnchor) {
       row.querySelector<HTMLAnchorElement>("a")?.focus({ preventScroll: true });
     }
@@ -173,15 +201,51 @@
   }
 
   function onLineAnchorClick(event: MouseEvent, lineNumber: number) {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) {
+      return;
+    }
     event.preventDefault();
+    onPinnedPageChange(pageIndex);
     onSelectLine?.(lineNumber);
     revealLine(lineNumber, true);
   }
 
+  function onLineKeydown(event: KeyboardEvent) {
+    if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
+      return;
+    }
+    const row = (event.currentTarget as HTMLAnchorElement).parentElement;
+    if (!row || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) {
+      return;
+    }
+    const next = event.key === "ArrowUp" ? row.previousElementSibling : row.nextElementSibling;
+    const anchor = next?.querySelector("a");
+    if (anchor) {
+      event.preventDefault();
+      anchor.focus();
+    }
+  }
+
+  let pinnedScrollTop: number | null = null;
+
+  function changePage(index: number) {
+    onPinnedPageChange(index);
+    if (pane !== undefined) {
+      pane.scrollTop = 0;
+      pinnedScrollTop = pane.scrollTop;
+    }
+  }
+
   function syncFollowing(element: HTMLElement) {
-    const scrollPaused = isAutoScrollPaused(connection, element, SCROLL_SLACK_PX);
-    if (scrollPaused !== unfollowed) {
-      onUnfollowedChange(scrollPaused);
+    if (element.scrollTop === pinnedScrollTop || !canFollow) {
+      return;
+    }
+    pinnedScrollTop = null;
+    const scrollPaused =
+      pageIndex < summary.lastPage || isAutoScrollPaused(connection, element, SCROLL_SLACK_PX);
+    const next = scrollPaused ? pageIndex : null;
+    if (next !== pinnedPage) {
+      onPinnedPageChange(next);
     }
   }
 
@@ -189,7 +253,8 @@
     if (!canFollow) {
       return;
     }
-    onUnfollowedChange(false);
+    pinnedScrollTop = null;
+    onPinnedPageChange(null);
     if (pane !== undefined) {
       pane.scrollTop = pane.scrollHeight;
       pane.focus();
@@ -215,8 +280,8 @@
         stepMatch(event.shiftKey ? -1 : 1);
       }
     } else if (event.key === "Escape") {
-      event.stopPropagation();
       if (searchInput !== "") {
+        event.stopPropagation();
         searchInput = "";
       } else {
         searchElement?.blur();
@@ -340,7 +405,7 @@
         size="sm"
         class="min-h-9"
         onclick={jumpToFirstError}
-        aria-label={`Jump to first error in ${job.name} (line ${firstErrorLine.number})`}
+        aria-label={`Jump to first error in ${job.name} (line ${firstErrorLine})`}
       >
         Jump to first error
       </Button>
@@ -360,16 +425,40 @@
 </div>
 
 {#snippet lineText(text: string, index: number)}
-  {#if search === null}{text}{:else}
-    {#each search.segments[index].parts as part, i (i)}
+  {#if highlights === null}{text}{:else}
+    {#each highlights.segments[index].parts as part, i (i)}
       {#if part.matchIndex === null}{part.text}{:else}
-        <mark data-match-index={part.matchIndex} class={matchClass(part.matchIndex === activeMatch)}
-          >{part.text}</mark
+        <mark
+          data-match-index={part.matchIndex + matchOffset}
+          class={matchClass(part.matchIndex + matchOffset === activeMatch)}>{part.text}</mark
         >
       {/if}
     {/each}
   {/if}
 {/snippet}
+
+{#if summary.lastPage > 0}
+  <nav
+    aria-label="Log pages"
+    class="flex flex-wrap items-center justify-center gap-2 px-2 py-2 text-xs"
+  >
+    <Button
+      variant="secondary"
+      size="sm"
+      disabled={pageIndex === 0}
+      onclick={() => changePage(pageIndex - 1)}>Previous lines</Button
+    >
+    <span class="font-mono text-fg-secondary" role="status">
+      {lines[0].number}–{lines[lines.length - 1].number} of {summary.lineCount}
+    </span>
+    <Button
+      variant="secondary"
+      size="sm"
+      disabled={pageIndex === summary.lastPage}
+      onclick={() => changePage(pageIndex + 1)}>Next lines</Button
+    >
+  </nav>
+{/if}
 
 <div class="relative">
   <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
@@ -380,16 +469,19 @@
     role="region"
     aria-label={`log of ${job.name}`}
     tabindex="0">{#if lines.length > 0}{#each lines as line, i (line.number)}{@const badge =
-          lineStreamBadge(lines, i)}{@const isActive = activeLine === line.number}<div
+          segmentStreamBadge(lines, i)}{@const isActive = activeLine === line.number}<span
           id={`job-${job.id}-L${line.number}`}
           data-line-number={line.number}
           data-error-line={line.isError ? "true" : undefined}
           data-active-line={isActive ? "true" : undefined}
-          class={lineRowClass(line, isActive)}><a
+          class={lineRowClass(line, isActive)}
+          ><a
             href={formatLineFragment(job.id, line.number)}
             onclick={(event) => onLineAnchorClick(event, line.number)}
             aria-label={`Line ${line.number} of ${job.name}`}
             aria-current={isActive ? "location" : undefined}
+            tabindex={tabLine === line.number ? 0 : -1}
+            onkeydown={onLineKeydown}
             class={gutterClass(isActive)}>{line.number}</a
           ><span class={streamClass(line.stream)}
             >{#if badge}<span class={streamBadgeClass(badge.stream)}>{badge.label}</span
@@ -397,10 +489,10 @@
                 line.text,
                 i,
               )}{/if}</span
-          ></div>{/each}{:else}<span class="block px-4 py-1 text-fg-muted"
-        >{placeholder(job.state)}</span
+          ></span
+        >{/each}{:else}<span class="block px-4 py-1 text-fg-muted">{placeholder(job.state)}</span
       >{/if}</pre>
-  {#if unfollowed}
+  {#if canFollow && pinnedPage !== null}
     <button
       type="button"
       aria-label={`Follow live logs for ${job.name}`}
