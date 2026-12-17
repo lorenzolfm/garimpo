@@ -866,41 +866,6 @@ impl<T> Drop for AbortOnDrop<T> {
     }
 }
 
-#[cfg(unix)]
-struct ProcessGroupGuard {
-    group: Option<rustix::process::Pid>,
-}
-
-#[cfg(unix)]
-impl ProcessGroupGuard {
-    fn from_child(child: &tokio::process::Child) -> Self {
-        let group = child
-            .id()
-            .and_then(|id| i32::try_from(id).ok())
-            .and_then(rustix::process::Pid::from_raw);
-        Self { group }
-    }
-
-    fn kill_now(&mut self) {
-        if let Some(group) = self.group.take() {
-            match rustix::process::kill_process_group(group, rustix::process::Signal::KILL) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => {},
-                Err(error) => {
-                    let pid = group.as_raw_nonzero().get();
-                    tracing::warn!(pid, %error, "failed to kill nix-eval-jobs process group");
-                },
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
 struct EvalTargetTask {
     index: usize,
     repo_dir: std::path::PathBuf,
@@ -950,7 +915,7 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
         )
         .map_err(NixError::Io)?;
     #[cfg(unix)]
-    let mut group_guard = ProcessGroupGuard::from_child(&child);
+    let mut group_guard = crate::process::ProcessGroupGuard::from_child(&child);
 
     let mut stderr_task = AbortOnDrop::new(tokio::spawn(async move {
         let mut reader = stderr;

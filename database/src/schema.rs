@@ -871,6 +871,7 @@ diesel::table! {
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::PositiveBigint;
     use super::sql_types::CiSummaryMarkdown;
+    use super::sql_types::Tautology;
 
     jobs (id) {
         id -> Int8,
@@ -899,6 +900,7 @@ diesel::table! {
         finished_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
         first_log_seq -> Nullable<NonNegativeBigint>,
+        condition_skipped -> Nullable<Tautology>,
     }
 }
 

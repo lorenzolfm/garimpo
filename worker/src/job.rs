@@ -16,7 +16,7 @@ const COMPLETE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 const REPORT_EVAL_ATTEMPTS: u32 = 5;
 const REPORT_EVAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 const INITIAL_RENEW_ATTEMPTS: u32 = 3;
-const INITIAL_RENEW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+const RENEW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 const RUN_JOBS_MAX: usize = 512;
 const JOB_DEPENDENCIES_MAX: usize = 64;
 const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
@@ -243,7 +243,7 @@ async fn start_lease(
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => return Err(crate::process::StopCause::Shutdown),
-                    () = tokio::time::sleep(INITIAL_RENEW_BACKOFF * attempt) => {},
+                    () = tokio::time::sleep(RENEW_BACKOFF * attempt) => {},
                 }
             },
             Err(status) => {
@@ -259,7 +259,12 @@ async fn start_lease(
 }
 
 async fn keep_lease(
-    mut client: crate::agent::Client,
+    mut renew: impl AsyncFnMut(
+        tonic::Request<crate::proto::RenewLeaseRequest>,
+    ) -> Result<
+        tonic::Response<crate::proto::RenewLeaseResponse>,
+        tonic::Status,
+    >,
     job_id: i64,
     lease_id: i64,
     ttl: std::time::Duration,
@@ -268,10 +273,14 @@ async fn keep_lease(
     assert!(lease_id > 0);
     let every = ttl / RENEWS_PER_TTL;
     assert!(!every.is_zero());
+    let mut delay = every;
     let mut valid_until = tokio::time::Instant::now() + ttl;
     loop {
-        tokio::time::sleep(every).await;
+        tokio::time::sleep_until(valid_until.min(tokio::time::Instant::now() + delay)).await;
         let asked = tokio::time::Instant::now();
+        if asked >= valid_until {
+            return crate::process::StopCause::LeaseLost;
+        }
         let mut request = tonic::Request::new(crate::proto::RenewLeaseRequest {
             job_id,
             lease_id,
@@ -281,24 +290,32 @@ async fn keep_lease(
             }),
             mark_running: false,
         });
-        request.set_timeout(every.min(crate::agent::RPC_TIMEOUT));
-        match client.renew_lease(request).await {
+        request.set_timeout(every.min(crate::agent::RPC_TIMEOUT).min(valid_until - asked));
+        let Ok(outcome) = tokio::time::timeout_at(valid_until, renew(request)).await else {
+            return crate::process::StopCause::LeaseLost;
+        };
+        delay = match outcome {
             Ok(response) if response.get_ref().cancel_requested => {
                 tracing::info!("the run was cancelled");
                 return crate::process::StopCause::Cancelled;
             },
-            Ok(_) => valid_until = asked + ttl,
+            Ok(_) => {
+                valid_until = asked + ttl;
+                every
+            },
             Err(status) if status.code() == tonic::Code::FailedPrecondition => {
                 tracing::warn!(%status, "garimpo no longer holds this lease");
                 return crate::process::StopCause::LeaseLost;
             },
+            Err(status) if status.code() == tonic::Code::Aborted => {
+                tracing::warn!(%status, "lease renewal conflicted; retrying");
+                RENEW_BACKOFF.min(every / 2)
+            },
             Err(status) => {
                 tracing::warn!(%status, "renewing the lease failed");
-                if tokio::time::Instant::now() >= valid_until {
-                    return crate::process::StopCause::LeaseLost;
-                }
+                every
             },
-        }
+        };
     }
 }
 
@@ -2833,7 +2850,7 @@ fn plan_eval_jobs(
     for index in order {
         let step = &config.steps[index];
         let step_name = step.name.as_str();
-        if !step.when.matches(run_context) {
+        if !step.matches_context(run_context) {
             skipped_steps.insert(step_name.to_owned());
             skipped_list.push(step_name.to_owned());
             continue;
@@ -2876,7 +2893,18 @@ fn plan_eval_jobs(
 
         let required_arch = proto_worker_arch_from_step_arch(step.arch, eval_job.required_arch)?;
         let required_labels = merge_labels(&eval_job.required_labels, &step.labels)?;
-        let spec_json = serde_json::json!({ "ci_toml_step": step_name }).to_string();
+        let mut spec = serde_json::Map::new();
+        spec.insert("ci_toml_step".to_owned(), serde_json::Value::String(step_name.to_owned()));
+        if step.allow_failure {
+            spec.insert("allow_failure".to_owned(), serde_json::Value::Bool(true));
+        }
+        if step.when.status != crate::config::StepWhenStatus::OnSuccess {
+            spec.insert(
+                "when_status".to_owned(),
+                serde_json::Value::String(step.when.status.as_str().to_owned()),
+            );
+        }
+        let spec_json = serde_json::Value::Object(spec).to_string();
         planned.push(crate::proto::NewJobInput {
             name: step_name.to_owned(),
             kind: Some(crate::proto::JobKindInput {
@@ -2886,7 +2914,7 @@ fn plan_eval_jobs(
             required_arch: Some(required_arch),
             required_labels,
             spec_json,
-            max_attempts: Some(1),
+            max_attempts: Some(step.max_attempts.get()),
         });
         included_steps.insert(step_name.to_owned());
         step_count += 1;
@@ -4053,8 +4081,15 @@ impl JobBackend for crate::agent::Client {
         lease_id: i64,
         ttl: std::time::Duration,
     ) -> tokio::task::JoinHandle<crate::process::StopCause> {
+        let mut client = self.clone();
         tokio::spawn(
-            keep_lease(self.clone(), job_id, lease_id, ttl).instrument(tracing::Span::current()),
+            keep_lease(
+                async move |request| client.renew_lease(request).await,
+                job_id,
+                lease_id,
+                ttl,
+            )
+            .instrument(tracing::Span::current()),
         )
     }
 
@@ -4616,6 +4651,55 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_renewal_stops_at_expiry_even_with_a_pending_request() {
+        let ttl = crate::options::LEASE_TTL_MIN;
+        let start = tokio::time::Instant::now();
+        let cause = crate::job::keep_lease(
+            async |_| {
+                tokio::time::sleep(ttl).await;
+                Err(tonic::Status::aborted("transaction conflict"))
+            },
+            1,
+            1,
+            ttl,
+        )
+        .await;
+        assert_eq!(cause, crate::process::StopCause::LeaseLost);
+        assert_eq!(start.elapsed(), ttl);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_renewal_recovers_from_two_conflicts_before_expiry() {
+        let ttl = crate::options::LEASE_TTL_DEFAULT;
+        let every = ttl / crate::job::RENEWS_PER_TTL;
+        let start = tokio::time::Instant::now();
+        let mut attempts = Vec::new();
+        let cause = crate::job::keep_lease(
+            async |request| {
+                assert!(!request.get_ref().mark_running);
+                attempts.push(start.elapsed());
+                match attempts.len() {
+                    1 | 2 => Err(tonic::Status::aborted("transaction conflict")),
+                    3 if start.elapsed() >= ttl => Err(tonic::Status::failed_precondition("stale")),
+                    3 | 4 => Ok(tonic::Response::new(crate::proto::RenewLeaseResponse {
+                        lease_expires_at: None,
+                        cancel_requested: attempts.len() == 4,
+                    })),
+                    _ => panic!("unexpected renewal after cancellation"),
+                }
+            },
+            1,
+            1,
+            ttl,
+        )
+        .await;
+        assert_eq!(cause, crate::process::StopCause::Cancelled);
+        assert_eq!(attempts[0], every);
+        assert!(attempts[2] < ttl);
+        assert_eq!(attempts[3], attempts[2] + every);
     }
 
     #[tokio::test]
@@ -6095,6 +6179,51 @@ mod tests {
         assert_eq!(lint.spec_json, r#"{"ci_toml_step":"lint"}"#);
         let post_gate = planned.jobs.iter().find(|job| job.name == "post-gate").unwrap();
         assert_eq!(post_gate.depends_on, vec!["clippy".to_owned(), "lint".to_owned()]);
+        assert_eq!(post_gate.max_attempts, Some(1));
+
+        let recovery_cfg = crate::config::CiConfig::parse_toml(concat!(
+            "[nix]\n",
+            "enabled = false\n",
+            "[[steps]]\n",
+            "name = \"no-deps\"\n",
+            "when = { status = \"on_failure\" }\n",
+            "command = \"echo unreachable\"\n",
+            "[[steps]]\n",
+            "name = \"flaky\"\n",
+            "max_attempts = 3\n",
+            "allow_failure = true\n",
+            "command = \"echo flaky\"\n",
+            "[[steps]]\n",
+            "name = \"on-fail\"\n",
+            "needs = [\"flaky\"]\n",
+            "when = { status = \"on_failure\" }\n",
+            "command = \"echo fail\"\n",
+            "[[steps]]\n",
+            "name = \"cleanup\"\n",
+            "needs = [\"flaky\"]\n",
+            "when = { status = \"always\" }\n",
+            "command = \"echo cleanup\"\n",
+        ))
+        .unwrap();
+        let recovery_planned =
+            crate::job::plan_eval_jobs(&eval_job, &[], &recovery_cfg, &pr_ctx).unwrap();
+        assert_eq!(recovery_planned.skipped_steps, ["no-deps"]);
+        let flaky = recovery_planned.jobs.iter().find(|job| job.name == "flaky").unwrap();
+        assert_eq!(flaky.max_attempts, Some(3));
+        let flaky_spec: serde_json::Value = serde_json::from_str(&flaky.spec_json).unwrap();
+        assert_eq!(flaky_spec["ci_toml_step"], "flaky");
+        assert_eq!(flaky_spec["allow_failure"], true);
+        assert!(flaky_spec.get("when_status").is_none());
+
+        let on_fail = recovery_planned.jobs.iter().find(|job| job.name == "on-fail").unwrap();
+        assert_eq!(on_fail.max_attempts, Some(1));
+        let on_fail_spec: serde_json::Value = serde_json::from_str(&on_fail.spec_json).unwrap();
+        assert_eq!(on_fail_spec["when_status"], "on_failure");
+        assert!(on_fail_spec.get("allow_failure").is_none());
+
+        let cleanup = recovery_planned.jobs.iter().find(|job| job.name == "cleanup").unwrap();
+        let cleanup_spec: serde_json::Value = serde_json::from_str(&cleanup.spec_json).unwrap();
+        assert_eq!(cleanup_spec["when_status"], "always");
     }
 
     #[tokio::test(flavor = "multi_thread")]

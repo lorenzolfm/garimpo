@@ -772,11 +772,12 @@ pub async fn complete_job_with_summary(
                         }),
                         finished_at,
                     ),
-                    database::queries::ci_runs::JobLifecycle::Queued { .. }
+                    database::queries::ci_runs::JobLifecycle::Skipped { .. }
+                    | database::queries::ci_runs::JobLifecycle::Queued { .. }
                     | database::queries::ci_runs::JobLifecycle::Leased { .. }
                     | database::queries::ci_runs::JobLifecycle::Running { .. }
                     | database::queries::ci_runs::JobLifecycle::Stopping { .. } => {
-                        unreachable!("complete_job returns a terminal lifecycle")
+                        unreachable!("complete_job returns a job finished by a worker")
                     },
                 };
                 let mut lookups = Vec::with_capacity(1 + cascaded.len());

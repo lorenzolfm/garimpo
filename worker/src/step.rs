@@ -83,6 +83,8 @@ impl StepStatus {
 pub struct StepOutcome {
     pub name: String,
     pub status: StepStatus,
+    pub attempts: u32,
+    pub allow_failure: bool,
     pub duration: std::time::Duration,
     pub log_summary: crate::logs::LogSummary,
     pub summary_markdown: String,
@@ -257,7 +259,7 @@ pub fn check_step_eligibility(
     context: &crate::config::RunContext,
     config: &StepExecutorConfig,
 ) -> Option<StepSkipReason> {
-    if !step.when.matches(context) {
+    if !step.matches_context(context) {
         return Some(StepSkipReason::ConditionNotMet);
     }
     if let Some(required) = step.arch
@@ -298,7 +300,7 @@ pub(crate) async fn execute_step_with_masker(
     log_sink: &dyn crate::logs::LogSink,
 ) -> Result<StepOutcome, StepError> {
     if let Some(reason) = check_step_eligibility(step, context, config) {
-        return Ok(skipped_outcome(step.name.as_str(), reason));
+        return Ok(skipped_step(step, reason));
     }
 
     if context.event == crate::config::TriggerEvent::PullRequest
@@ -328,11 +330,6 @@ pub(crate) async fn execute_step_with_masker(
         }
     }
 
-    let home_dir = crate::nix::TempDirGuard::create("garimpo-step-home")
-        .map_err(|error| StepError::Io(error.to_string()))?;
-    let tmp_dir = crate::nix::TempDirGuard::create("garimpo-step-tmp")
-        .map_err(|error| StepError::Io(error.to_string()))?;
-
     let forwarded_env_keys: Vec<String> = step
         .env
         .keys()
@@ -341,71 +338,112 @@ pub(crate) async fn execute_step_with_masker(
         .collect();
 
     let invocation = build_step_invocation(step, repo_dir, config, &forwarded_env_keys);
-    let mut scrubbed = crate::secrets::ScrubbedEnv::build(
-        &config.runtime_env,
-        home_dir.path(),
-        tmp_dir.path(),
-        &step.env,
-        &resolved_secrets,
-        invocation.include_nix_vars,
-    );
-    if matches!(step.sandbox, crate::config::SandboxMode::ReadOnly) {
-        scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
-    }
-
     let recorder = crate::logs::BoundedLogRecorder::new(log_sink, config.log_budget);
-    recorder.push_system_line(masker, &format!("running step {}", step.name));
+    let max_attempts = step.max_attempts.get();
+    assert!(max_attempts >= 1, "StepMaxAttempts must be at least 1");
 
     let started = std::time::Instant::now();
-    let crate::process::PipedChild { mut child, stdout, stderr } =
-        crate::process::spawn_scrubbed_piped(
-            &invocation.program,
-            &invocation.args,
-            Some(repo_dir),
-            &scrubbed,
-            crate::process::ProcessGroup::Inherit,
-        )
-        .map_err(StepError::Io)?;
-
-    let exit = crate::logs::record_child_output(
-        &mut child,
-        stdout,
-        stderr,
-        masker,
-        &recorder,
-        step.timeout.as_duration(),
-    )
-    .await
-    .map_err(|error| StepError::Io(error.to_string()))?;
-    let status = match exit {
-        crate::logs::ChildExit::Exited(exit_status) => {
-            if exit_status.success() {
-                StepStatus::Succeeded
-            } else {
-                StepStatus::Failed { exit_code: exit_status.code() }
-            }
-        },
-        crate::logs::ChildExit::TimedOut => {
+    let mut attempt = 0;
+    let status = loop {
+        assert!(attempt < max_attempts);
+        attempt += 1;
+        if attempt == 1 {
+            recorder.push_system_line(masker, &format!("running step {}", step.name));
+        } else {
             recorder.push_system_line(
                 masker,
-                &format!("step timed out after {}s", step.timeout.as_duration().as_secs()),
+                &format!("retrying step {} (attempt {attempt}/{max_attempts})", step.name),
             );
-            StepStatus::TimedOut
-        },
+        }
+
+        let home_dir = crate::nix::TempDirGuard::create("garimpo-step-home")
+            .map_err(|error| StepError::Io(error.to_string()))?;
+        let tmp_dir = crate::nix::TempDirGuard::create("garimpo-step-tmp")
+            .map_err(|error| StepError::Io(error.to_string()))?;
+
+        let mut scrubbed = crate::secrets::ScrubbedEnv::build(
+            &config.runtime_env,
+            home_dir.path(),
+            tmp_dir.path(),
+            &step.env,
+            &resolved_secrets,
+            invocation.include_nix_vars,
+        );
+        if matches!(step.sandbox, crate::config::SandboxMode::ReadOnly) {
+            scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
+        }
+
+        let crate::process::PipedChild { mut child, stdout, stderr } =
+            crate::process::spawn_scrubbed_piped(
+                &invocation.program,
+                &invocation.args,
+                Some(repo_dir),
+                &scrubbed,
+                crate::process::ProcessGroup::New,
+            )
+            .map_err(StepError::Io)?;
+
+        let group = crate::process::ProcessGroupGuard::from_child(&child);
+        let exit = crate::logs::record_child_output(
+            &mut child,
+            stdout,
+            stderr,
+            masker,
+            &recorder,
+            step.timeout.as_duration(),
+        )
+        .await
+        .map_err(|error| StepError::Io(error.to_string()))?;
+        drop(group);
+        let status = match exit {
+            crate::logs::ChildExit::Exited(exit_status) => {
+                if exit_status.success() {
+                    StepStatus::Succeeded
+                } else {
+                    StepStatus::Failed { exit_code: exit_status.code() }
+                }
+            },
+            crate::logs::ChildExit::TimedOut => {
+                recorder.push_system_line(
+                    masker,
+                    &format!("step timed out after {}s", step.timeout.as_duration().as_secs()),
+                );
+                StepStatus::TimedOut
+            },
+        };
+        if status.is_success() || attempt == max_attempts {
+            break status;
+        }
     };
+    assert!((1..=max_attempts).contains(&attempt));
 
     let duration = started.elapsed();
     let log_summary = recorder.finish();
-    let summary_markdown =
-        format_step_check_run_summary(step.name.as_str(), &status, duration, &log_summary, masker);
+    let summary_markdown = format_step_check_run_summary(
+        step.name.as_str(),
+        &status,
+        attempt,
+        duration,
+        &log_summary,
+        masker,
+    );
 
     Ok(StepOutcome {
         name: step.name.as_str().to_owned(),
         status,
+        attempts: attempt,
+        allow_failure: step.allow_failure,
         duration,
         log_summary,
         summary_markdown,
     })
+}
+
+pub(crate) fn skipped_step(
+    step: &crate::config::StepConfig,
+    reason: StepSkipReason,
+) -> StepOutcome {
+    StepOutcome { allow_failure: step.allow_failure, ..skipped_outcome(step.name.as_str(), reason) }
 }
 
 #[must_use]
@@ -421,6 +459,7 @@ pub fn skipped_outcome(step_name: &str, reason: StepSkipReason) -> StepOutcome {
     let summary_markdown = format_step_check_run_summary(
         step_name,
         &status,
+        0,
         std::time::Duration::ZERO,
         &empty_logs,
         &crate::secrets::SecretMasker::empty(),
@@ -428,6 +467,8 @@ pub fn skipped_outcome(step_name: &str, reason: StepSkipReason) -> StepOutcome {
     StepOutcome {
         name: step_name.to_owned(),
         status,
+        attempts: 0,
+        allow_failure: false,
         duration: std::time::Duration::ZERO,
         log_summary: empty_logs,
         summary_markdown,
@@ -437,6 +478,7 @@ pub fn skipped_outcome(step_name: &str, reason: StepSkipReason) -> StepOutcome {
 fn format_step_check_run_summary(
     step_name: &str,
     status: &StepStatus,
+    attempts: u32,
     duration: std::time::Duration,
     logs: &crate::logs::LogSummary,
     masker: &crate::secrets::SecretMasker,
@@ -448,8 +490,10 @@ fn format_step_check_run_summary(
         StepStatus::TimedOut => "timed out".to_owned(),
         StepStatus::Skipped(reason) => format!("skipped ({reason})"),
     };
+    let attempts_line =
+        if attempts > 1 { format!("- **Attempts:** {attempts}\n") } else { String::new() };
     let raw = format!(
-        "### `{step_name}`\n\n- **Status:** {status_text}\n- **Duration:** {:.2}s\n",
+        "### `{step_name}`\n\n- **Status:** {status_text}\n{attempts_line}- **Duration:** {:.2}s\n",
         duration.as_secs_f64(),
     );
     let failure_logs =
@@ -863,5 +907,70 @@ command = "jq --version"
                 "nixpkgs#jq",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn retries_flaky_and_timed_out_steps_up_to_max_attempts() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-step-retry").unwrap();
+        let counter_path = temp.path().join("attempts.txt");
+        let toml = format!(
+            r#"
+[[steps]]
+name = "flaky"
+max_attempts = 3
+command = "echo x >> '{path}'; test $(wc -l < '{path}') -ge 2"
+
+[[steps]]
+name = "always-times-out"
+timeout_secs = 1
+max_attempts = 2
+command = """
+if test ! -f started; then
+  touch started
+  (sleep 1.5; touch leaked) &
+  wait
+else
+  sleep 5
+fi
+"""
+"#,
+            path = counter_path.display(),
+        );
+        let config = crate::config::CiConfig::parse_toml(&toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let exec_cfg =
+            crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env);
+        let ctx = crate::config::RunContext::push("refs/heads/main");
+        let secrets = crate::secrets::SecretStore::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let flaky = crate::step::execute_step(
+            temp.path(),
+            &config.steps[0],
+            &ctx,
+            &exec_cfg,
+            &secrets,
+            &sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(flaky.status, crate::step::StepStatus::Succeeded);
+        assert_eq!(flaky.attempts, 2);
+        assert!(flaky.summary_markdown.contains("- **Attempts:** 2"));
+
+        let timed_out = crate::step::execute_step(
+            temp.path(),
+            &config.steps[1],
+            &ctx,
+            &exec_cfg,
+            &secrets,
+            &sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(timed_out.status, crate::step::StepStatus::TimedOut);
+        assert_eq!(timed_out.attempts, 2);
+        assert!(temp.path().join("started").exists());
+        assert!(!temp.path().join("leaked").exists());
     }
 }

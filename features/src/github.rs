@@ -722,6 +722,7 @@ pub const fn conclusion_for(
         | database::queries::ci_runs::JobLifecycle::Incomplete { .. } => {
             CheckRunConclusion::Failure
         },
+        database::queries::ci_runs::JobLifecycle::Skipped { .. } => CheckRunConclusion::Neutral,
         database::queries::ci_runs::JobLifecycle::Cancelled { .. }
         | database::queries::ci_runs::JobLifecycle::Preempted { .. } => {
             CheckRunConclusion::Cancelled
@@ -743,6 +744,9 @@ pub fn conclusion_for_job(
     let base = conclusion_for(mode, &job.lifecycle)?;
     if mode.is_shadow() {
         assert_eq!(base, CheckRunConclusion::Neutral);
+        return Some(CheckRunConclusion::Neutral);
+    }
+    if job.is_allowed_failure() {
         return Some(CheckRunConclusion::Neutral);
     }
     if let Some(diff_spec) = job.mutation_diff_spec() {
@@ -812,8 +816,17 @@ pub fn run_check_run_output(
     let mut failed = 0_usize;
     let mut cancelled = 0_usize;
     let mut timed_out = 0_usize;
+    let mut allowed = 0_usize;
+    let mut skipped = 0_usize;
     for job in &context.jobs {
+        if job.is_allowed_failure() {
+            allowed += 1;
+            continue;
+        }
         match job.lifecycle {
+            database::queries::ci_runs::JobLifecycle::Skipped { .. } => {
+                skipped += 1;
+            },
             database::queries::ci_runs::JobLifecycle::Succeeded { .. } => succeeded += 1,
             database::queries::ci_runs::JobLifecycle::Incomplete { .. } => incomplete += 1,
             database::queries::ci_runs::JobLifecycle::Failed { .. }
@@ -828,9 +841,17 @@ pub fn run_check_run_output(
             | database::queries::ci_runs::JobLifecycle::Stopping { .. } => {},
         }
     }
-    let finished = succeeded + incomplete + failed + cancelled + timed_out;
+    let finished = succeeded + incomplete + failed + cancelled + timed_out + allowed + skipped;
     assert!(finished <= total, "finished job count {finished} exceeds total {total}");
 
+    let mut exceptions = match allowed {
+        0 => String::new(),
+        1 => ", 1 allowed failure".to_owned(),
+        _ => format!(", {allowed} allowed failures"),
+    };
+    if skipped > 0 {
+        exceptions = format!("{exceptions}, {skipped} skipped");
+    }
     let name = check_run_name(context.run.trigger.event(), &AGGREGATE_JOB_NAME);
     let mode = context.project.mode;
     let run_id = *context.run.id;
@@ -859,37 +880,23 @@ pub fn run_check_run_output(
             ),
         },
         database::queries::ci_runs::RunLifecycle::Succeeded { .. } => {
-            let suffix =
+            let incomplete_label =
                 if incomplete > 0 { format!(", {incomplete} incomplete") } else { String::new() };
+            let suffix = format!("{incomplete_label}{exceptions}");
+            let counts = if suffix.is_empty() {
+                format!("all {succeeded} job(s) succeeded")
+            } else {
+                format!("{succeeded} job(s) succeeded{suffix}")
+            };
             match mode {
                 database::types::ProjectMode::Gate => (
                     format!("{name}: passed ({succeeded}/{total}{suffix})"),
-                    if incomplete > 0 {
-                        format!(
-                            "Run #{run_id} passed on `{ref_name}`: {succeeded} job(s) succeeded, \
-                             {incomplete} incomplete."
-                        )
-                    } else {
-                        format!(
-                            "Run #{run_id} passed on `{ref_name}`: all {succeeded} job(s) \
-                             succeeded."
-                        )
-                    },
+                    format!("Run #{run_id} passed on `{ref_name}`: {counts}."),
                     true,
                 ),
                 database::types::ProjectMode::Shadow => (
                     format!("{name}: shadow passed ({succeeded}/{total}{suffix})"),
-                    if incomplete > 0 {
-                        format!(
-                            "Shadow run #{run_id} passed on `{ref_name}` (not gating): \
-                             {succeeded} job(s) succeeded, {incomplete} incomplete."
-                        )
-                    } else {
-                        format!(
-                            "Shadow run #{run_id} passed on `{ref_name}` (not gating): all \
-                             {succeeded} job(s) succeeded."
-                        )
-                    },
+                    format!("Shadow run #{run_id} passed on `{ref_name}` (not gating): {counts}."),
                     true,
                 ),
             }
@@ -910,7 +917,7 @@ pub fn run_check_run_output(
                     ),
                     format!(
                         "Run #{run_id} failed on `{ref_name}`: {succeeded} passed, {failed} \
-                         failed, {timed_out} timed out, {cancelled} cancelled."
+                         failed, {timed_out} timed out, {cancelled} cancelled{exceptions}."
                     ),
                     true,
                 ),
@@ -921,7 +928,8 @@ pub fn run_check_run_output(
                     ),
                     format!(
                         "Shadow run #{run_id} failed on `{ref_name}` (not gating): {succeeded} \
-                         passed, {failed} failed, {timed_out} timed out, {cancelled} cancelled."
+                         passed, {failed} failed, {timed_out} timed out, {cancelled} \
+                         cancelled{exceptions}."
                     ),
                     true,
                 ),
@@ -935,7 +943,7 @@ pub fn run_check_run_output(
                 format!("{name}: timed out"),
                 format!(
                     "Run #{run_id} timed out on `{ref_name}`: {succeeded} passed, {failed} \
-                     failed, {timed_out} timed out, {cancelled} cancelled."
+                     failed, {timed_out} timed out, {cancelled} cancelled{exceptions}."
                 ),
                 true,
             ),
@@ -943,7 +951,8 @@ pub fn run_check_run_output(
                 format!("{name}: shadow timed out"),
                 format!(
                     "Shadow run #{run_id} timed out on `{ref_name}` (not gating): {succeeded} \
-                     passed, {failed} failed, {timed_out} timed out, {cancelled} cancelled."
+                     passed, {failed} failed, {timed_out} timed out, {cancelled} \
+                     cancelled{exceptions}."
                 ),
                 true,
             ),
@@ -953,7 +962,7 @@ pub fn run_check_run_output(
                 format!("{name}: cancelled"),
                 format!(
                     "Run #{run_id} was cancelled on `{ref_name}`: {succeeded} passed, {failed} \
-                     failed, {timed_out} timed out, {cancelled} cancelled."
+                     failed, {timed_out} timed out, {cancelled} cancelled{exceptions}."
                 ),
                 true,
             ),
@@ -962,7 +971,7 @@ pub fn run_check_run_output(
                 format!(
                     "Shadow run #{run_id} was cancelled on `{ref_name}` (not gating): \
                      {succeeded} passed, {failed} failed, {timed_out} timed out, {cancelled} \
-                     cancelled."
+                     cancelled{exceptions}."
                 ),
                 true,
             ),
@@ -985,13 +994,18 @@ pub fn run_check_run_output(
                     summary_markdown, ..
                 } => ("succeeded", summary_markdown.as_ref().map_or("", |text| text.as_str())),
                 database::queries::ci_runs::JobLifecycle::Failed { summary_markdown, .. } => {
-                    ("failed", summary_markdown.as_ref().map_or("", |text| text.as_str()))
+                    let label =
+                        if job.is_allowed_failure() { "failed (allowed)" } else { "failed" };
+                    (label, summary_markdown.as_ref().map_or("", |text| text.as_str()))
                 },
+                database::queries::ci_runs::JobLifecycle::Skipped { .. } => ("skipped", ""),
                 database::queries::ci_runs::JobLifecycle::Cancelled {
                     summary_markdown, ..
                 } => ("cancelled", summary_markdown.as_ref().map_or("", |text| text.as_str())),
                 database::queries::ci_runs::JobLifecycle::TimedOut { summary_markdown, .. } => {
-                    ("timed_out", summary_markdown.as_ref().map_or("", |text| text.as_str()))
+                    let label =
+                        if job.is_allowed_failure() { "timed_out (allowed)" } else { "timed_out" };
+                    (label, summary_markdown.as_ref().map_or("", |text| text.as_str()))
                 },
                 database::queries::ci_runs::JobLifecycle::WorkerLost {
                     summary_markdown, ..
@@ -1144,6 +1158,10 @@ pub fn check_run_output_header(
             );
             (title, summary)
         },
+        database::queries::ci_runs::JobLifecycle::Skipped { .. } => (
+            format!("{name}: skipped"),
+            format!("The step condition did not match in run #{run_id}."),
+        ),
         database::queries::ci_runs::JobLifecycle::Cancelled { summary_markdown, .. } => {
             let title = match mode {
                 database::types::ProjectMode::Gate => format!("{name}: cancelled"),
@@ -1251,6 +1269,7 @@ pub fn check_run_output_header(
             (title, summary)
         },
     };
+    let title = if context.job.is_allowed_failure() { format!("{title} (allowed)") } else { title };
     let bounded_summary = sanitize_check_run_summary(&fallback_summary);
     assert_ne!(title, "");
     assert_ne!(bounded_summary, "");
@@ -2917,6 +2936,37 @@ mod tests {
         assert!(table.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
         assert!(table.contains("`slow-step`"));
         assert!(table.contains("`fast-step`"));
+
+        let mut context = context;
+        context.run.lifecycle = database::queries::ci_runs::RunLifecycle::Succeeded {
+            started_at: now,
+            finished_at: now,
+        };
+        context.jobs[0].spec_json = database::types::ci::JobSpecJson::parse_str(
+            r#"{"ci_toml_step":"slow-step","allow_failure":true}"#,
+        )
+        .unwrap();
+        context.jobs.push(make_job(
+            3,
+            "report",
+            database::queries::ci_runs::JobLifecycle::Skipped { finished_at: now },
+        ));
+        let (_, summary, text) = crate::github::run_check_run_output(&context);
+        assert!(summary.contains("1 allowed failure, 1 skipped"));
+        assert!(!summary.contains("all 1"));
+        let table = text.unwrap();
+        assert!(table.contains("timed_out (allowed)"));
+        assert!(table.contains("skipped"));
+        for index in [0, 2] {
+            assert_eq!(
+                crate::github::conclusion_for_job(
+                    context.project.mode,
+                    &context.jobs[index],
+                    &serde_json::json!({}),
+                ),
+                Some(crate::github::CheckRunConclusion::Neutral)
+            );
+        }
     }
 
     #[test]

@@ -511,6 +511,11 @@ impl JobState {
     }
 
     #[must_use]
+    pub const fn is_step_failure(self) -> bool {
+        matches!(self, Self::Failed | Self::TimedOut)
+    }
+
+    #[must_use]
     pub const fn ended_without_success(self) -> bool {
         self.is_terminal() && !matches!(self, Self::Succeeded)
     }
