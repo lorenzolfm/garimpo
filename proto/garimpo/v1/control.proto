@@ -26,6 +26,9 @@ service ControlService {
   rpc GetProjectPerformance(GetProjectPerformanceRequest) returns (GetProjectPerformanceResponse);
   rpc ListInsights(ListInsightsRequest) returns (ListInsightsResponse);
   rpc CreateInsight(CreateInsightRequest) returns (CreateInsightResponse);
+  rpc SweepInsights(SweepInsightsRequest) returns (SweepInsightsResponse);
+  rpc HandoffInsight(HandoffInsightRequest) returns (HandoffInsightResponse);
+  rpc DismissInsight(DismissInsightRequest) returns (DismissInsightResponse);
 }
 
 message CreatePairingTokenRequest {
@@ -310,6 +313,8 @@ message GetProjectPerformanceResponse {
 message ListInsightsRequest {
   optional int64 project_id = 1;
   optional uint32 limit = 2;
+  optional InsightSignalKind signal_kind = 3;
+  optional bool include_dismissed = 4;
 }
 
 message ListInsightsResponse {
@@ -330,5 +335,37 @@ message CreateInsightRequest {
 }
 
 message CreateInsightResponse {
+  Insight insight = 1;
+}
+
+message SweepInsightsRequest {
+  optional int64 project_id = 1;
+  optional uint32 window_days = 2;
+}
+
+message SweepInsightsResponse {
+  uint32 projects_scanned = 1;
+  uint32 suggestions_generated = 2;
+  uint32 created = 3;
+  uint32 updated = 4;
+  uint32 skipped = 5;
+}
+
+message HandoffInsightRequest {
+  int64 insight_id = 1;
+  optional uint32 option_index = 2;
+}
+
+message HandoffInsightResponse {
+  Insight insight = 1;
+  uint32 github_issue_number = 2;
+  string issue_url = 3;
+}
+
+message DismissInsightRequest {
+  int64 insight_id = 1;
+}
+
+message DismissInsightResponse {
   Insight insight = 1;
 }

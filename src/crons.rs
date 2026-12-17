@@ -80,7 +80,7 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     "reflect-insights",
     std::time::Duration::from_mins(5),
     std::time::Duration::from_secs(60),
-    database::Budget::of(3),
+    database::Budget::of(4),
     |context, _stop| {
         Box::pin(async move {
             let fetcher: Option<&dyn features::insights::IssueStatusFetcher> =
@@ -90,10 +90,17 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
                 };
             let summary =
                 features::insights::reflect_once(&context.database.pool(), fetcher).await?;
+            let swept = features::insights::suggest::sweep_all_projects(
+                &context.database.pool(),
+                features::insights::BaselineDays::DEFAULT,
+            )
+            .await?;
             if summary.started_tracking > 0
                 || summary.evaluated > 0
                 || summary.rechecked > 0
                 || summary.fetch_errors > 0
+                || swept.created > 0
+                || swept.updated > 0
             {
                 tracing::info!(
                     started_tracking = summary.started_tracking,
@@ -101,7 +108,9 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
                     rechecked = summary.rechecked,
                     regressed = summary.regressed,
                     fetch_errors = summary.fetch_errors,
-                    "reflected tracked insights"
+                    suggestions_created = swept.created,
+                    suggestions_updated = swept.updated,
+                    "reflected and swept insights"
                 );
             }
             Ok(crate::cron::JobEnd::Finished)

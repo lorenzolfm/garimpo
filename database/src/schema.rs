@@ -150,6 +150,14 @@ pub mod sql_types {
     pub struct InsightAction;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_expected_impact"))]
+    pub struct InsightExpectedImpact;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_fingerprint"))]
+    pub struct InsightFingerprint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_metric"))]
     pub struct InsightMetric;
 
@@ -158,8 +166,16 @@ pub mod sql_types {
     pub struct InsightScopeKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_signal_kind"))]
+    pub struct InsightSignalKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_state"))]
     pub struct InsightState;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_summary"))]
+    pub struct InsightSummary;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_title"))]
@@ -702,6 +718,10 @@ diesel::table! {
     use super::sql_types::PositiveSmallint;
     use super::sql_types::PositiveInteger;
     use super::sql_types::InsightState;
+    use super::sql_types::InsightSignalKind;
+    use super::sql_types::InsightFingerprint;
+    use super::sql_types::InsightSummary;
+    use super::sql_types::InsightExpectedImpact;
 
     insights (id) {
         id -> Int8,
@@ -729,6 +749,15 @@ diesel::table! {
         evaluated_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        signal_kind -> InsightSignalKind,
+        fingerprint -> Nullable<InsightFingerprint>,
+        summary -> Nullable<InsightSummary>,
+        evidence_json -> Jsonb,
+        options_json -> Jsonb,
+        expected_impact -> Nullable<InsightExpectedImpact>,
+        confidence -> Float8,
+        rank_score -> Float8,
+        chosen_option -> Nullable<InsightTitle>,
     }
 }
 

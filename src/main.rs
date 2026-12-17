@@ -208,6 +208,12 @@ async fn serve(
             let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned;
             lister
         });
+    let issue_opener: Option<std::sync::Arc<dyn features::insights::IssueOpener>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let opener: std::sync::Arc<dyn features::insights::IssueOpener> = cloned;
+            opener
+        });
     let mcp_state = handlers::mcp::McpState::new(databases.public.pool(), cipher.clone())
         .with_writes(features::mcp::WriteSettings {
             runs_per_hour: mcp_runs_per_hour,
@@ -248,6 +254,7 @@ async fn serve(
         job_logs_watch,
         clone_token_minter,
         accessible_repo_lister,
+        issue_opener,
         nar_writer,
         cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
         grafana_webhook_secret: grafana_webhook_secret

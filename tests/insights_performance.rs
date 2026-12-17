@@ -693,69 +693,101 @@ async fn postgres_rejects_illegal_insight_states_and_transitions() {
 
     let bad_inserts = [
         format!(
-            "INSERT INTO insights (public_id, project_id, metric, scope_kind, scope_value, title, \
-             action, baseline_value, baseline_window_start, baseline_window_end, \
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000001', {}, 'ci', 'job_duration_p95', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
+             '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, 'tracking', \
+             '2026-12-11T00:00:00Z', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000002', {}, 'ci', 'job_duration_p95', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
+             '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, 42, 'tracking', \
+             NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, result_value, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000003', {}, 'ci', 'job_duration_p95', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
+             '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, 42, 'improved', \
+             '2026-12-11T00:00:00Z', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000004', {}, 'ci', 'worker_utilisation', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 0.5, \
+             '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, 'open', NULL, \
+             '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000005', {}, 'ci', 'job_duration_p95', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
+             '2026-12-01T00:00:00Z', '2026-12-11T00:00:00Z', 5, 0.1, 7, 50, NULL, 'open', NULL, \
+             '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, result_value, result_window_start, result_window_end, \
+             result_sample_count, evaluated_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000006', {}, 'ci', 'job_duration_p95', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
+             '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, 42, 'improved', \
+             '2026-12-11T00:00:00Z', 5.0, '2026-12-11T00:00:00Z', '2026-12-18T00:00:00Z', 10, \
+             '2026-12-17T00:00:00Z', '2026-12-10T00:00:00Z', '2026-12-17T00:00:00Z')",
+            *project_id
+        ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000008', {}, 'ci', 'job_duration_p95', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, -1.0, 10.0, \
+             '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, 'open', NULL, \
+             '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             chosen_option, baseline_value, baseline_window_start, baseline_window_end, \
              baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
              github_issue_number, state, tracking_started_at, created_at, updated_at) \
-             VALUES ('01945000-0000-7000-8000-000000000001', {}, 'job_duration_p95', 'check', \
-             'clippy', 't', 'a', 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, \
-             50, NULL, 'tracking', '2026-12-11T00:00:00Z', '2026-12-10T00:00:00Z', \
-             '2026-12-10T00:00:00Z')",
-            *project_id
-        ),
-        format!(
-            "INSERT INTO insights (public_id, project_id, metric, scope_kind, scope_value, title, \
-             action, baseline_value, baseline_window_start, baseline_window_end, \
-             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
-             github_issue_number, state, tracking_started_at, created_at, updated_at) \
-             VALUES ('01945000-0000-7000-8000-000000000002', {}, 'job_duration_p95', 'check', \
-             'clippy', 't', 'a', 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, \
-             50, 42, 'tracking', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
-            *project_id
-        ),
-        format!(
-            "INSERT INTO insights (public_id, project_id, metric, scope_kind, scope_value, title, \
-             action, baseline_value, baseline_window_start, baseline_window_end, \
-             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
-             github_issue_number, state, tracking_started_at, result_value, created_at, \
-             updated_at) \
-             VALUES ('01945000-0000-7000-8000-000000000003', {}, 'job_duration_p95', 'check', \
-             'clippy', 't', 'a', 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, \
-             50, 42, 'improved', '2026-12-11T00:00:00Z', NULL, '2026-12-10T00:00:00Z', \
-             '2026-12-10T00:00:00Z')",
-            *project_id
-        ),
-        format!(
-            "INSERT INTO insights (public_id, project_id, metric, scope_kind, scope_value, title, \
-             action, baseline_value, baseline_window_start, baseline_window_end, \
-             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
-             github_issue_number, state, tracking_started_at, created_at, updated_at) \
-             VALUES ('01945000-0000-7000-8000-000000000004', {}, 'worker_utilisation', 'check', \
-             'clippy', 't', 'a', 0.5, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, \
-             50, NULL, 'open', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
-            *project_id
-        ),
-        format!(
-            "INSERT INTO insights (public_id, project_id, metric, scope_kind, scope_value, title, \
-             action, baseline_value, baseline_window_start, baseline_window_end, \
-             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
-             github_issue_number, state, tracking_started_at, created_at, updated_at) \
-             VALUES ('01945000-0000-7000-8000-000000000005', {}, 'job_duration_p95', 'check', \
-             'clippy', 't', 'a', 10.0, '2026-12-01T00:00:00Z', '2026-12-11T00:00:00Z', 5, 0.1, 7, \
-             50, NULL, 'open', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
-            *project_id
-        ),
-        format!(
-            "INSERT INTO insights (public_id, project_id, metric, scope_kind, scope_value, title, \
-             action, baseline_value, baseline_window_start, baseline_window_end, \
-             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
-             github_issue_number, state, tracking_started_at, result_value, result_window_start, \
-             result_window_end, result_sample_count, evaluated_at, created_at, updated_at) \
-             VALUES ('01945000-0000-7000-8000-000000000006', {}, 'job_duration_p95', 'check', \
-             'clippy', 't', 'a', 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, \
-             50, 42, 'improved', '2026-12-11T00:00:00Z', 5.0, '2026-12-11T00:00:00Z', \
-             '2026-12-18T00:00:00Z', 10, '2026-12-17T00:00:00Z', '2026-12-10T00:00:00Z', \
-             '2026-12-17T00:00:00Z')",
+             VALUES ('01945000-0000-7000-8000-000000000009', {}, 'ci', 'job_duration_p95', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 'opt', 10.0, \
+             '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, 'open', NULL, \
+             '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
             *project_id
         ),
     ];
@@ -768,16 +800,17 @@ async fn postgres_rejects_illegal_insight_states_and_transitions() {
 
     client
         .batch_execute(&format!(
-            "INSERT INTO insights (public_id, project_id, metric, scope_kind, scope_value, title, \
-             action, baseline_value, baseline_window_start, baseline_window_end, \
-             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
-             github_issue_number, state, tracking_started_at, result_value, result_window_start, \
-             result_window_end, result_sample_count, evaluated_at, created_at, updated_at) \
-             VALUES ('01945000-0000-7000-8000-000000000007', {}, 'job_duration_p95', 'check', \
-             'clippy', 't', 'a', 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, \
-             50, 42, 'improved', '2026-12-11T00:00:00Z', 5.0, '2026-12-11T00:00:00Z', \
-             '2026-12-18T00:00:00Z', 10, '2026-12-18T00:00:00Z', '2026-12-10T00:00:00Z', \
-             '2026-12-18T00:00:00Z')",
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, result_value, result_window_start, result_window_end, \
+             result_sample_count, evaluated_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000007', {}, 'ci', 'job_duration_p95', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
+             '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, 42, 'improved', \
+             '2026-12-11T00:00:00Z', 5.0, '2026-12-11T00:00:00Z', '2026-12-18T00:00:00Z', 10, \
+             '2026-12-18T00:00:00Z', '2026-12-10T00:00:00Z', '2026-12-18T00:00:00Z')",
             *project_id
         ))
         .await
@@ -791,6 +824,52 @@ async fn postgres_rejects_illegal_insight_states_and_transitions() {
         .unwrap_err();
     assert_eq!(
         bad_transition.as_db_error().unwrap().code(),
+        &tokio_postgres::error::SqlState::CHECK_VIOLATION
+    );
+
+    client
+        .batch_execute(&format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             github_issue_number, state, tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000010', {}, 'ci', 'fp:active-check', \
+             'job_duration_p95', 'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, \
+             10.0, 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, \
+             'dismissed', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ))
+        .await
+        .unwrap();
+    let duplicate_active = client
+        .batch_execute(&format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             github_issue_number, state, tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000011', {}, 'ci', 'fp:active-check', \
+             'job_duration_p95', 'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, \
+             10.0, 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, \
+             'open', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        duplicate_active.as_db_error().unwrap().code(),
+        &tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+    );
+    let update_dismissed = client
+        .batch_execute(
+            "UPDATE insights SET updated_at = '2026-12-19T00:00:00Z' \
+             WHERE public_id = '01945000-0000-7000-8000-000000000010'",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        update_dismissed.as_db_error().unwrap().code(),
         &tokio_postgres::error::SqlState::CHECK_VIOLATION
     );
 
@@ -1295,5 +1374,496 @@ async fn worker_jobs_window_cap_keeps_the_most_recent_starts() {
     for (slice, second) in slices.iter().zip((1..=LIMIT).rev()) {
         assert_eq!(slice.started_at, start + time::Duration::seconds(i64::from(second)));
     }
+    close.close();
+}
+
+#[derive(Default)]
+struct RecordingIssueOpener {
+    opened: std::sync::Mutex<Vec<(String, String, Vec<String>)>>,
+    next_number: std::sync::atomic::AtomicI32,
+}
+
+impl features::insights::IssueOpener for RecordingIssueOpener {
+    fn open_issue<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
+        _installation_id: Option<database::types::PositiveBigint>,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        features::insights::OpenedIssue,
+                        features::insights::IssueOpenError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        let num = self.next_number.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.opened.lock().unwrap().push((title.to_owned(), body.to_owned(), labels.to_vec()));
+        let url = format!("https://github.com/{}/{}/issues/{num}", owner.as_str(), repo.as_str());
+        let number = database::types::PositiveInteger::try_from(num).unwrap();
+        Box::pin(async move { Ok(features::insights::OpenedIssue { number, url }) })
+    }
+}
+
+#[tokio::test]
+async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
+    let test_db = database::testing::test_database().await;
+    let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now - time::Duration::days(10)));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    *clock.lock().unwrap() = base_now;
+
+    let check_slow = database::types::JobName::try_from("nix-flake-check").unwrap();
+    let check_clippy = database::types::JobName::try_from("clippy").unwrap();
+    let mut seeds = Vec::new();
+    for i in 0_u32..4 {
+        let at = base_now - time::Duration::days(i64::from(i) + 1);
+        seeds.push(database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: fixed_sha(7000 + i),
+            check_name: check_slow.clone(),
+            job_state: database::types::JobState::Succeeded,
+            exit_code: Some(0),
+            summary_markdown: None,
+            created_at: at,
+            started_at: at + time::Duration::seconds(90),
+            finished_at: at + time::Duration::seconds(510),
+        });
+    }
+    let flaky_sha = fixed_sha(7100);
+    for (offset, state) in
+        [(0_i64, database::types::JobState::Failed), (10, database::types::JobState::Succeeded)]
+    {
+        let at = base_now - time::Duration::days(2) + time::Duration::minutes(offset);
+        seeds.push(database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: flaky_sha,
+            check_name: check_clippy.clone(),
+            job_state: state,
+            exit_code: Some(if state == database::types::JobState::Succeeded { 0 } else { 101 }),
+            summary_markdown: None,
+            created_at: at,
+            started_at: at + time::Duration::seconds(5),
+            finished_at: at + time::Duration::seconds(55),
+        });
+    }
+    for i in 0_u32..3 {
+        let at = base_now - time::Duration::days(3) + time::Duration::hours(i64::from(i));
+        seeds.push(database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: fixed_sha(7200 + i),
+            check_name: check_clippy.clone(),
+            job_state: database::types::JobState::Succeeded,
+            exit_code: Some(0),
+            summary_markdown: None,
+            created_at: at,
+            started_at: at + time::Duration::seconds(5),
+            finished_at: at + time::Duration::seconds(50),
+        });
+    }
+
+    let clippy_job_id: Option<database::types::JobId> = database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            let mut found = None;
+            for seed in &seeds {
+                let (_, job_id) =
+                    database::queries::performance::seed_completed_run(connection, seed).await?;
+                if seed.check_name == check_clippy
+                    && seed.job_state == database::types::JobState::Succeeded
+                {
+                    found = Some(job_id);
+                }
+            }
+            Ok(found)
+        }),
+    )
+    .await
+    .unwrap();
+
+    let (client, pg_conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(pg_conn);
+
+    let base_now_secs = f64::from(u32::try_from(base_now.unix_timestamp()).unwrap());
+    let cargo_miss_log = concat!(
+        "garimpo-clippy> copying cargo artifacts from /nix/store/abc-deps\n",
+        "garimpo-clippy> + cargo clippy --workspace\n",
+        "garimpo-clippy>    Compiling serde v1.0.230\n",
+        "garimpo-clippy>    Compiling tokio v1.54.1\n",
+        "garimpo-clippy>    Compiling hyper v1.6.0\n",
+        "garimpo-clippy>    Compiling tonic v0.13.0\n",
+        "garimpo-clippy>    Compiling diesel v2.3.14\n",
+        "garimpo-clippy>     Finished `dev` profile [unoptimized] target(s) in 1m 35.0s\n",
+    );
+    client
+        .execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at) \
+             VALUES ($1, 0, 'stderr', $2::bytea, 0, to_timestamp($3))",
+            &[&*clippy_job_id.unwrap(), &cargo_miss_log.as_bytes(), &base_now_secs],
+        )
+        .await
+        .unwrap();
+
+    let fuzz_run_id: i64 = client
+        .query_one(
+            "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, actor, \
+             state, version, priority, created_at, started_at, finished_at, updated_at) \
+             VALUES (uuidv7(), $1, 'schedule', 'refs/heads/main', $2::text, 'lorenzolfm', \
+             'failed', 1, 'low', to_timestamp($3), to_timestamp($3), to_timestamp($3), \
+             to_timestamp($3)) RETURNING id",
+            &[&*project_id, &fixed_sha(8001).as_str(), &base_now_secs],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let fuzz_job_id: i64 = client
+        .query_one(
+            "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch, \
+             required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id, \
+             summary_json, created_at, started_at, finished_at, updated_at) \
+             VALUES (uuidv7(), $1, 'fuzz:cbor_reader', 'fuzz', ARRAY[]::text[], 'x86_64', \
+             ARRAY[]::text[], '{\"target\":\"cbor_reader\"}'::jsonb, 'crashed', 1, 1, $2, 1, \
+             '{\"target\":\"cbor_reader\",\"crash_count\":1}'::jsonb, to_timestamp($3), \
+             to_timestamp($3), to_timestamp($3), to_timestamp($3)) RETURNING id",
+            &[&fuzz_run_id, &*worker_id, &base_now_secs],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    client
+        .execute(
+            "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, size_bytes, \
+             sha256, metadata_json, created_at) \
+             VALUES (uuidv7(), $1, 'crash', 'crashes/crash-cbor-01', 16, decode(repeat('ab', 32), \
+             'hex'), '{\"target\":\"cbor_reader\",\"kind\":\"crash\",\"signature\":\"cbor:oob\",\
+             \"error_summary\":\"slice index out of bounds\"}'::jsonb, to_timestamp($2))",
+            &[&fuzz_job_id, &base_now_secs],
+        )
+        .await
+        .unwrap();
+
+    let mutation_report = serde_json::json!({
+        "caught": 4,
+        "unviable": 0,
+        "timeout": 0,
+        "baseline_failed": false,
+        "missed_mutants": [
+            {
+                "package": "database",
+                "file": "database/src/queries/insights.rs",
+                "span": {"start": {"line": 42, "column": 5}, "end": {"line": 42, "column": 6}},
+                "function_name": "check_bounds",
+                "replacement": "replace > with >=",
+                "genre": null,
+                "diff_path": null,
+                "diff": null
+            },
+            {
+                "package": "database",
+                "file": "database/src/queries/insights.rs",
+                "span": {"start": {"line": 68, "column": 9}, "end": {"line": 68, "column": 11}},
+                "function_name": "validate_row",
+                "replacement": "replace && with ||",
+                "genre": null,
+                "diff_path": null,
+                "diff": null
+            },
+            {
+                "package": "database",
+                "file": "database/src/queries/insights.rs",
+                "span": {"start": {"line": 91, "column": 12}, "end": {"line": 91, "column": 13}},
+                "function_name": "is_open",
+                "replacement": "delete !",
+                "genre": null,
+                "diff_path": null,
+                "diff": null
+            }
+        ]
+    });
+    let mutation_bytes = serde_json::to_vec(&mutation_report).unwrap();
+    let mut_run_id: i64 = client
+        .query_one(
+            "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, actor, \
+             state, version, priority, created_at, started_at, finished_at, updated_at) \
+             VALUES (uuidv7(), $1, 'schedule', 'refs/heads/main', $2::text, 'lorenzolfm', \
+             'succeeded', 1, 'low', to_timestamp($3), to_timestamp($3), to_timestamp($3), \
+             to_timestamp($3)) RETURNING id",
+            &[&*project_id, &fixed_sha(8002).as_str(), &base_now_secs],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let mut_job_id: i64 = client
+        .query_one(
+            "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch, \
+             required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id, \
+             summary_json, created_at, started_at, finished_at, updated_at) \
+             VALUES (uuidv7(), $1, 'mutation:database', 'mutation', ARRAY[]::text[], 'x86_64', \
+             ARRAY[]::text[], '{}'::jsonb, 'succeeded', 1, 1, $2, 1, \
+             '{\"report_path\":\"mutants/report.json\",\"tested\":7,\"total\":7}'::jsonb, \
+             to_timestamp($3), to_timestamp($3), to_timestamp($3), to_timestamp($3)) RETURNING id",
+            &[&mut_run_id, &*worker_id, &base_now_secs],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let mut_art_id: i64 = client
+        .query_one(
+            "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, size_bytes, \
+             sha256, metadata_json, created_at) \
+             VALUES (uuidv7(), $1, 'mutation_report', 'mutants/report.json', $2::bigint, \
+             decode(repeat('cd', 32), 'hex'), '{}'::jsonb, to_timestamp($3)) RETURNING id",
+            &[&mut_job_id, &i64::try_from(mutation_bytes.len()).unwrap(), &base_now_secs],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    client
+        .execute(
+            "INSERT INTO job_artifact_payloads (artifact_id, content) VALUES ($1, $2)",
+            &[&mut_art_id, &mutation_bytes],
+        )
+        .await
+        .unwrap();
+
+    client
+        .execute(
+            "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title, \
+             state, issue_repo, issue_number, issue_url, issue_created_at, issue_updated_at, \
+             hold_reason, evidence_json, first_seen, last_seen, absent_sweeps, updated_at) \
+             VALUES \
+             ('a1b2c3d4e5f60708', 'loki-errors', 'logs', 'garimpo', 'warning', \
+              'Repeated DB timeout logs', 'open', 'lorenzolfm/garimpo', 301, \
+              'https://github.com/lorenzolfm/garimpo/issues/301', to_timestamp($1), \
+              to_timestamp($1), NULL, \
+              '{\"kind\":\"logs\",\"lines_query\":\"{service=\\\"garimpo\\\"} |= \\\"ERROR\\\"\",\
+              \"current\":80.0,\"baseline\":2.0,\"sampled\":40,\
+              \"templates\":[{\"template\":\"db timeout\",\"count\":30}]}'::jsonb, \
+              to_timestamp($1), to_timestamp($1), 0, to_timestamp($1)), \
+             ('1122334455667788', 'tempo-spans', 'metric', 'garimpo', 'warning', \
+              'Slow GetRun trace span', 'held', NULL, NULL, NULL, NULL, NULL, \
+              'awaiting operator triage', \
+              '{\"kind\":\"metric\",\"datasource_uid\":\"tempo\",\
+              \"query\":\"traces_spanmetrics_duration_p95\",\"value\":1250.0,\
+              \"threshold\":500.0,\"span_name\":\"ControlService/GetRun\",\
+              \"p95_ms\":1250.0}'::jsonb, \
+              to_timestamp($1), to_timestamp($1), 0, to_timestamp($1))",
+            &[&base_now_secs],
+        )
+        .await
+        .unwrap();
+
+    let first_sweep = match database::within(
+        database::Budget::of(1),
+        features::insights::suggest::sweep_project_suggestions(
+            &pool,
+            project_id,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+    .unwrap()
+    {
+        features::insights::suggest::SweepProjectOutcome::Swept(summary) => summary,
+        features::insights::suggest::SweepProjectOutcome::ProjectNotFound => {
+            panic!("project exists")
+        },
+    };
+    assert!(first_sweep.created >= 6, "expected suggestions from all 5 signals: {first_sweep:?}");
+    assert_eq!(first_sweep.updated, 0);
+
+    let second_sweep = match database::within(
+        database::Budget::of(1),
+        features::insights::suggest::sweep_project_suggestions(
+            &pool,
+            project_id,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+    .unwrap()
+    {
+        features::insights::suggest::SweepProjectOutcome::Swept(summary) => summary,
+        features::insights::suggest::SweepProjectOutcome::ProjectNotFound => {
+            panic!("project exists")
+        },
+    };
+    assert_eq!(second_sweep.created, 0);
+    assert_eq!(second_sweep.updated, first_sweep.created);
+
+    let all_insights = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(
+            &pool,
+            Some(project_id),
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    let kinds: std::collections::BTreeSet<_> =
+        all_insights.iter().map(|insight| insight.signal_kind).collect();
+    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Fuzz));
+    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Mutation));
+    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Metrics));
+    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Logs));
+    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Traces));
+    for insight in &all_insights {
+        assert!((2..=3).contains(&insight.options.as_slice().len()));
+        assert_ne!(insight.evidence.summary(), "");
+    }
+    let top_one = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(
+            &pool,
+            Some(project_id),
+            std::num::NonZeroU16::new(1).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(top_one.len(), 1);
+    assert_eq!(top_one[0].id, all_insights[0].id);
+
+    let slowest_insight = all_insights
+        .iter()
+        .find(|i| {
+            i.fingerprint
+                .as_ref()
+                .is_some_and(|fp| fp.as_str() == "metrics:slowest-check:nix-flake-check")
+        })
+        .expect("slowest check suggestion present");
+
+    let opener = RecordingIssueOpener {
+        opened: std::sync::Mutex::new(Vec::new()),
+        next_number: std::sync::atomic::AtomicI32::new(456),
+    };
+    let handoff = database::within(
+        database::Budget::of(2),
+        features::insights::handoff_insight_to_github(
+            &pool,
+            Some(&opener),
+            slowest_insight.id,
+            Some(0),
+        ),
+    )
+    .await
+    .unwrap();
+    let features::insights::HandoffInsightOutcome::Filed {
+        insight: filed,
+        issue_number,
+        issue_url,
+    } = handoff
+    else {
+        panic!("expected Filed outcome, got {handoff:?}");
+    };
+    assert_eq!(*issue_number, 456);
+    assert_eq!(issue_url, "https://github.com/lorenzolfm/garimpo/issues/456");
+    assert_eq!(filed.lifecycle.github_issue_number(), Some(issue_number));
+    assert_eq!(
+        filed.chosen_option.as_ref().map(database::types::insights::InsightTitle::as_str),
+        Some(slowest_insight.options.as_slice()[0].title())
+    );
+    {
+        let recorded = opener.opened.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].1.contains("## Why"));
+        assert!(recorded[0].1.contains("## Scope"));
+        assert!(recorded[0].1.contains("## Evidence"));
+        assert!(recorded[0].1.contains("## Chosen Option"));
+        assert!(recorded[0].1.contains("## Acceptance"));
+        assert!(!recorded[0].1.contains("](/performance"));
+        assert!(recorded[0].1.contains("`/performance?project=garimpo&check=nix-flake-check`"));
+        assert!(recorded[0].2.contains(&"garimpo-insight".to_owned()));
+        assert!(recorded[0].2.contains(&"signal:metrics".to_owned()));
+    }
+
+    let closed_at = base_now + time::Duration::hours(2);
+    let mut states = std::collections::BTreeMap::new();
+    states.insert(456, features::insights::IssueState::Closed { closed_at });
+    let fetcher = FakeIssueFetcher { states };
+    *clock.lock().unwrap() = closed_at + time::Duration::days(1);
+    let reflect_track = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&fetcher)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reflect_track.started_tracking, 1);
+
+    let to_dismiss = all_insights
+        .iter()
+        .find(|i| i.signal_kind == database::types::insights::InsightSignalKind::Logs)
+        .expect("logs suggestion present");
+    let dismissed = database::within(
+        database::Budget::of(1),
+        features::insights::dismiss_insight(&pool, to_dismiss.id),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(dismissed, features::insights::DismissInsightOutcome::Dismissed(_)));
+
+    let visible_after_dismiss = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(
+            &pool,
+            Some(project_id),
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(visible_after_dismiss.iter().all(|i| i.id != to_dismiss.id));
+
+    let with_dismissed = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights_filtered(
+            &pool,
+            Some(project_id),
+            Some(database::types::insights::InsightSignalKind::Logs),
+            true,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(with_dismissed.len(), 1);
+    assert_eq!(
+        with_dismissed[0].lifecycle.state(),
+        database::types::insights::InsightState::Dismissed
+    );
+
+    let third_sweep = match database::within(
+        database::Budget::of(1),
+        features::insights::suggest::sweep_project_suggestions(
+            &pool,
+            project_id,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+    .unwrap()
+    {
+        features::insights::suggest::SweepProjectOutcome::Swept(summary) => summary,
+        features::insights::suggest::SweepProjectOutcome::ProjectNotFound => {
+            panic!("project exists")
+        },
+    };
+    assert_eq!(third_sweep.created, 0);
+    assert!(third_sweep.skipped >= 2);
+
     close.close();
 }

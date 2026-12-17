@@ -567,6 +567,8 @@ impl WalkingHarness {
         let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
         let cloned_lister = std::sync::Arc::clone(&github_client);
         let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned_lister;
+        let cloned_opener = std::sync::Arc::clone(&github_client);
+        let opener: std::sync::Arc<dyn features::insights::IssueOpener> = cloned_opener;
         let app_state = handlers::state::AppState {
             database: public_db.pool(),
             cipher,
@@ -575,6 +577,7 @@ impl WalkingHarness {
             job_logs_watch,
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
+            issue_opener: Some(opener),
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             grafana_webhook_secret: None,
