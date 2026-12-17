@@ -140,6 +140,10 @@ message JobInfraFailedInput {
   optional string summary_markdown = 1;
 }
 
+message JobIncompleteInput {
+  optional string summary_markdown = 1;
+}
+
 message JobCrashedInput {
   optional int32 exit_code = 1;
   optional string summary_markdown = 2;
@@ -178,6 +182,7 @@ message CompleteJobRequest {
     JobTimedOutInput timed_out = 6;
     JobInfraFailedInput infra_failed = 8;
     JobCrashedInput crashed = 9;
+    JobIncompleteInput incomplete = 11;
   }
   optional JobExecutionStats stats = 7;
   optional string summary_json = 10;

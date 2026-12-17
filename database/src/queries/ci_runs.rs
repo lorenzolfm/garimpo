@@ -1663,7 +1663,7 @@ const BATCH_CONCURRENCY_MAX: usize = 1;
 
 enum LeaseQueue {
     Ci,
-    Fuzz,
+    Batch,
 }
 
 async fn find_eligible_job(
@@ -1724,11 +1724,11 @@ async fn find_eligible_job(
                 .load_up_to(connection, std::num::NonZeroU16::MIN)
                 .await?
         },
-        LeaseQueue::Fuzz => {
+        LeaseQueue::Batch => {
             assert_eq!(worker.cap_fuzz, Some(true));
             let ready_ci = ci.select(crate::schema::jobs::id).into_boxed::<diesel::pg::Pg>();
             eligible()
-                .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Fuzz))
+                .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::BATCH))
                 .filter(diesel::dsl::not(diesel::dsl::exists(ready_ci)))
                 .order(order)
                 .select(EligibleJob::as_select())
@@ -1787,7 +1787,7 @@ pub async fn lease_next_job(
         None
     };
     if chosen.is_none() && has_batch_capacity {
-        chosen = find_eligible_job(connection, &worker, LeaseQueue::Fuzz).await?;
+        chosen = find_eligible_job(connection, &worker, LeaseQueue::Batch).await?;
     }
 
     let Some(candidate) = chosen else {
@@ -2038,7 +2038,8 @@ fn match_idempotent_eval_jobs(
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
-struct JobReconcileRow {
+pub(super) struct JobReconcileRow {
+    kind: crate::types::JobKind,
     id: crate::types::JobId,
     name: crate::types::JobName,
     depends_on: crate::types::ci::JobDependencies,
@@ -2167,6 +2168,9 @@ pub enum JobCompletion {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
     InfraFailed {
+        summary_markdown: Option<crate::types::SummaryMarkdown>,
+    },
+    Incomplete {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
     Crashed {
@@ -2402,6 +2406,13 @@ pub async fn complete_job_with_summary(
                 crate::types::JobState::Stopping,
             ],
             None,
+        ),
+        JobCompletion::Incomplete { summary_markdown } => (
+            crate::types::JobState::Incomplete,
+            None,
+            summary_markdown.as_ref(),
+            &[crate::types::JobState::Running, crate::types::JobState::Stopping],
+            Some(crate::types::JobKind::Mutation),
         ),
         JobCompletion::Crashed { exit_code, summary_markdown } => (
             crate::types::JobState::Crashed,
@@ -3106,14 +3117,9 @@ pub async fn rerun_job(
     let Some(row) = row else {
         return Ok(RerunJobOutcome::NotFound);
     };
-    if !row.state.ended_without_success() {
+    if run_row.state == crate::types::RunState::Succeeded || !row.state.ended_without_success() {
         return Ok(RerunJobOutcome::NotRerunnable);
     }
-    assert_ne!(
-        run_row.state,
-        crate::types::RunState::Succeeded,
-        "a succeeded run cannot hold a non-succeeded job"
-    );
     if !row.depends_on.as_slice().is_empty() {
         let dep_states: Vec<crate::types::JobState> = crate::schema::jobs::table
             .filter(crate::schema::jobs::run_id.eq(run_id))
@@ -3192,6 +3198,32 @@ async fn bump_run_version_locked(
     let updated = update_run_version_locked(connection, run_row).await?;
     notify_run_changed(connection, run_row.id).await?;
     RunRecord::from_row(updated)
+}
+
+pub(super) fn terminal_run_state(
+    trigger_event: crate::types::RunTriggerEvent,
+    jobs: &[JobReconcileRow],
+) -> Option<crate::types::RunState> {
+    assert!(jobs.len() <= usize::from(RUN_JOBS_MAX));
+    if jobs.iter().any(|job| !job.state.is_terminal()) {
+        return None;
+    }
+    let partial_slot = trigger_event == crate::types::RunTriggerEvent::Schedule
+        && jobs.iter().any(|job| job.state == crate::types::JobState::Incomplete)
+        && jobs.iter().all(|job| {
+            job.kind == crate::types::JobKind::Mutation && job.depends_on.as_slice().is_empty()
+        });
+    let successful = !jobs.is_empty()
+        && jobs.iter().all(|job| match job.state {
+            crate::types::JobState::Succeeded | crate::types::JobState::Incomplete => true,
+            crate::types::JobState::Cancelled => partial_slot,
+            _ => false,
+        });
+    Some(if successful {
+        crate::types::RunState::Succeeded
+    } else {
+        crate::types::RunState::Failed
+    })
 }
 
 async fn reconcile_run_state_locked(
@@ -3286,8 +3318,7 @@ async fn reconcile_run_state_locked(
         .execute_exact(connection, blocked_ids.len())
         .await?;
     }
-    let any_active = jobs.iter().any(|job| !job.state.is_terminal());
-    if any_active {
+    let Some(final_state) = terminal_run_state(trigger_event, &jobs) else {
         let updated: RunRow = diesel::update(
             crate::schema::runs::table
                 .filter(crate::schema::runs::id.eq(run_id))
@@ -3306,11 +3337,6 @@ async fn reconcile_run_state_locked(
         assert_eq!(updated.version, next_version);
         notify_run_changed(connection, run_id).await?;
         return Ok((RunRecord::from_row(updated)?, cascade_cancelled));
-    }
-    let final_state = if jobs.iter().all(|job| job.state == crate::types::JobState::Succeeded) {
-        crate::types::RunState::Succeeded
-    } else {
-        crate::types::RunState::Failed
     };
     let updated: RunRow = diesel::update(
         crate::schema::runs::table

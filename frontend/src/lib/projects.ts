@@ -1,20 +1,7 @@
+import type { ButtonVariant, StatusTone } from "$lib/components/ui";
+
 export type ProjectStatusKind =
   "disabled" | "app_access_needed" | "no_linux_checks" | "ready" | "unchecked";
-
-export type ProjectStatus =
-  | { readonly kind: "disabled"; readonly label: "Disabled"; readonly tone: string }
-  | {
-      readonly kind: "app_access_needed";
-      readonly label: "App access needed";
-      readonly tone: string;
-    }
-  | {
-      readonly kind: "no_linux_checks";
-      readonly label: "No Linux checks";
-      readonly tone: string;
-    }
-  | { readonly kind: "ready"; readonly label: "Ready"; readonly tone: string }
-  | { readonly kind: "unchecked"; readonly label: "Unchecked"; readonly tone: string };
 
 export type ProjectStatusInput = {
   readonly enabled: boolean;
@@ -26,29 +13,33 @@ const PROJECT_STATUSES = {
   disabled: {
     kind: "disabled",
     label: "Disabled",
-    tone: "border-zinc-700 bg-zinc-900/60 text-zinc-400",
+    tone: "neutral",
   },
   app_access_needed: {
     kind: "app_access_needed",
     label: "App access needed",
-    tone: "border-rose-500/50 bg-rose-500/15 text-rose-200",
+    tone: "error",
   },
   no_linux_checks: {
     kind: "no_linux_checks",
     label: "No Linux checks",
-    tone: "border-amber-500/40 bg-amber-500/10 text-amber-300",
+    tone: "warning",
   },
   ready: {
     kind: "ready",
     label: "Ready",
-    tone: "border-emerald-500/40 bg-emerald-500/10 text-emerald-300",
+    tone: "ok",
   },
   unchecked: {
     kind: "unchecked",
     label: "Unchecked",
-    tone: "border-zinc-700 bg-zinc-900/60 text-zinc-400",
+    tone: "neutral",
   },
-} as const satisfies Record<ProjectStatusKind, ProjectStatus>;
+} as const satisfies {
+  [Kind in ProjectStatusKind]: { kind: Kind; label: string; tone: StatusTone };
+};
+
+export type ProjectStatus = (typeof PROJECT_STATUSES)[ProjectStatusKind];
 
 function assertNever(value: never): never {
   throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
@@ -324,22 +315,17 @@ export function copyButtonAriaLabel(state: CopyFeedback, repository: string): st
   }
 }
 
-const IDLE_COPY_BUTTON_TONE =
-  "border-zinc-700 bg-zinc-900 text-zinc-300 hover:border-zinc-600 hover:bg-zinc-800";
-const COPIED_COPY_BUTTON_TONE = "border-emerald-500/40 bg-emerald-500/10 text-emerald-300";
-const FAILED_COPY_BUTTON_TONE = "border-rose-500/50 bg-rose-500/15 text-rose-200";
-
-export function copyButtonTone(state: CopyFeedback, repository: string): string {
+export function copyButtonVariant(state: CopyFeedback, repository: string): ButtonVariant {
   assertNonEmptyString(repository, "repository");
   switch (state.kind) {
     case "idle":
-      return IDLE_COPY_BUTTON_TONE;
+      return "secondary";
     case "copied":
       assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? COPIED_COPY_BUTTON_TONE : IDLE_COPY_BUTTON_TONE;
+      return state.repository === repository ? "success" : "secondary";
     case "failed":
       assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? FAILED_COPY_BUTTON_TONE : IDLE_COPY_BUTTON_TONE;
+      return state.repository === repository ? "destructive" : "secondary";
     default:
       return assertNever(state);
   }

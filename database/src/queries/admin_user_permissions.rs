@@ -73,10 +73,12 @@ pub enum PermissionMethod {
     RunsGetRunFuzzSummary,
     RunsGetProjectFuzzing,
     RunsGetCrashReport,
+    RunsListMutationJobs,
+    RunsGetMutationReport,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 40] = [
+    pub const ALL: [Self; 42] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -117,6 +119,8 @@ impl PermissionMethod {
         Self::RunsGetRunFuzzSummary,
         Self::RunsGetProjectFuzzing,
         Self::RunsGetCrashReport,
+        Self::RunsListMutationJobs,
+        Self::RunsGetMutationReport,
     ];
 
     #[must_use]
@@ -162,6 +166,8 @@ impl PermissionMethod {
             Self::RunsGetRunFuzzSummary => "RunsService/GetRunFuzzSummary",
             Self::RunsGetProjectFuzzing => "RunsService/GetProjectFuzzing",
             Self::RunsGetCrashReport => "RunsService/GetCrashReport",
+            Self::RunsListMutationJobs => "RunsService/ListMutationJobs",
+            Self::RunsGetMutationReport => "RunsService/GetMutationReport",
         }
     }
 
@@ -210,6 +216,8 @@ impl PermissionMethod {
             Self::RunsGetRunFuzzSummary => "/garimpo.v1.RunsService/GetRunFuzzSummary",
             Self::RunsGetProjectFuzzing => "/garimpo.v1.RunsService/GetProjectFuzzing",
             Self::RunsGetCrashReport => "/garimpo.v1.RunsService/GetCrashReport",
+            Self::RunsListMutationJobs => "/garimpo.v1.RunsService/ListMutationJobs",
+            Self::RunsGetMutationReport => "/garimpo.v1.RunsService/GetMutationReport",
         }
     }
 

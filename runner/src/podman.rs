@@ -20,6 +20,8 @@ pub struct PodmanRunnerConfig {
     pub run_as_user: std::num::NonZeroU32,
     pub run_as_group: std::num::NonZeroU32,
     pub tmp_size_limit_mib: std::num::NonZeroU32,
+    #[serde(default = "crate::spec::mutation_tmp_limit")]
+    pub mutation_tmp_size_limit_mib: std::num::NonZeroU32,
     pub pids_limit: std::num::NonZeroU32,
     pub budget: crate::spec::ResourceBudget,
 }
@@ -32,6 +34,7 @@ impl PodmanRunnerConfig {
             data_dir,
             run_as_user: crate::k8s_manifest::DEFAULT_RUN_AS_USER,
             run_as_group: crate::k8s_manifest::DEFAULT_RUN_AS_GROUP,
+            mutation_tmp_size_limit_mib: crate::spec::mutation_tmp_limit(),
             tmp_size_limit_mib: crate::k8s_manifest::DEFAULT_TMP_SIZE_LIMIT_MIB,
             pids_limit: DEFAULT_PIDS_LIMIT,
             budget: crate::spec::ResourceBudget::default(),
@@ -88,7 +91,10 @@ pub fn build_podman_run_args(
     let handle = crate::spec::JobHandle::for_run(spec.run_id);
     let uid = config.run_as_user.get();
     let gid = config.run_as_group.get();
-    let tmp_limit = config.tmp_size_limit_mib.get();
+    let tmp_limit = match spec.kind {
+        crate::spec::RunKind::Fuzz => config.tmp_size_limit_mib.get(),
+        crate::spec::RunKind::Mutation => config.mutation_tmp_size_limit_mib.get(),
+    };
     let pids_limit = config.pids_limit.get();
     let cpus = format_cpu_cores(spec.cpu_millicores);
     let memory = format!("{}m", spec.memory_mib.get());
@@ -108,8 +114,15 @@ pub fn build_podman_run_args(
         crate::spec::RunKind::Fuzz => {
             format!("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={tmp_limit}m")
         },
-        crate::spec::RunKind::Mutation => format!("--tmpfs=/tmp:rw,nosuid,nodev,size={tmp_limit}m"),
+        crate::spec::RunKind::Mutation => {
+            format!("--tmpfs=/tmp:rw,exec,nosuid,nodev,size={tmp_limit}m")
+        },
     };
+    let timeout = u64::from(spec.deadline_seconds.get())
+        + match spec.kind {
+            crate::spec::RunKind::Fuzz => 0,
+            crate::spec::RunKind::Mutation => PODMAN_COMMAND_TIMEOUT.as_secs(),
+        };
     let mut args = vec![
         "run".to_owned(),
         "--detach".to_owned(),
@@ -120,7 +133,7 @@ pub fn build_podman_run_args(
         "--cap-drop=ALL".to_owned(),
         "--security-opt=no-new-privileges:true".to_owned(),
         "--init".to_owned(),
-        format!("--timeout={}", spec.deadline_seconds.get()),
+        format!("--timeout={timeout}"),
         format!("--pids-limit={pids_limit}"),
         format!("--user={uid}:{gid}"),
         format!("--cpus={cpus}"),

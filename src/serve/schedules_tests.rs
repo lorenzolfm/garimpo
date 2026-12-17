@@ -61,7 +61,7 @@ fn every_day() -> crate::proto::DaysOfWeek {
     }
 }
 
-async fn create_admin_session(served: &crate::testing::Served) -> (String, String) {
+pub(super) async fn create_admin_session(served: &crate::testing::Served) -> (String, String) {
     let (database, _close) = database_runtime::Database::build_with_budgeting(
         served.test_database.database_url(),
         crate::databases::COMMAND,

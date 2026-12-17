@@ -106,9 +106,9 @@ garimpo-job-run [--] <target-command> [target-args...]
    name (when invoked as `cargo-mutants ...`), so any `-- <cargo-test-args>` remain intact.
 4. After the child exits (normally, with surviving mutants, or after `SIGTERM`), rejects any
    symlinked output files/directories, locates `outcomes.json` under `<mutants-out>/mutants.out/`
-   (standard `cargo-mutants` layout) or `<mutants-out>/`, and atomically copies missed diffs
-   (`diff/*` and non-hidden top-level `*.diff`), `missed.txt` (if present), and finally
-   `outcomes.json` last into `/data/projects/<project>/reports/<run_id>/`.
+   (standard `cargo-mutants` layout) or `<mutants-out>/`, and atomically copies the candidate
+   inventory (`mutants.json`), missed diffs (`diff/*` and non-hidden top-level `*.diff`),
+   and `missed.txt` if present. It copies `outcomes.json` last into the report directory.
 
 ## 4. Graceful Stop Protocol
 
@@ -170,35 +170,44 @@ Project repositories such as `lorenzolfm/elo` add `garimpo` as a flake input and
           User = "65532:65532";
         };
       };
-
-      packages.${system}.elo-mutants-image = pkgs.dockerTools.buildLayeredImage {
-        name = "ghcr.io/lorenzolfm/elo-mutants";
-        tag = "main";
-        contents = [
-          entrypoint
-          pkgs.cargo-mutants
-          toolchainPkg
-        ];
-        config = {
-          Entrypoint = [ "${entrypoint}/bin/garimpo-job-run" ];
-          WorkingDir = "/workspace";
-          User = "65532:65532";
-        };
-      };
     };
 }
 ```
 
-When `garimpo` dispatches a Job against these images, it leaves the image `Entrypoint` intact and
-passes per-target container `args` plus the `GARIMPO_*` environment variables:
+The worker starts each fuzz binary through `garimpo-job-run` with the target's command-line
+flags, seed corpus directory, and time budget.
 
-- **Fuzz target (`machines`):**
-  `args = ["/targets/machines", "-max_len=4096", "-timeout=30"]`, with
-  `GARIMPO_KIND=fuzz`, `GARIMPO_TARGET=machines`, `GARIMPO_SEED_CORPUS_DIR=/corpus/machines`, and
-  `GARIMPO_TIME_BUDGET_SECONDS=<slice>`.
-- **Mutation target (`elo-mutants`):**
-  `args = ["cargo-mutants", "--package", "elo", "--jobs", "2"]`, with
-  `GARIMPO_KIND=mutation` and `GARIMPO_TARGET=elo-mutants`.
+### Running Elo mutation slots
+
+Build the image from Garimpo on Linux, substituting the desired Elo commit for `REV`.
+
+```sh
+REV=db0e8ab9722a41e8207a36b318e62966b11ce22f
+nix build --impure --expr "
+  (builtins.getFlake (toString ./.)).lib.eloMutantsImage.x86_64-linux
+    (builtins.getFlake \"github:lorenzolfm/elo/$REV\")"
+```
+
+The archive in `result` contains the workspace, vendored Cargo dependencies, compiler, linker,
+cargo-mutants, nextest, test fixtures, and Elo's pinned Bitcoin Core tools. The build checks
+offline dependency resolution and mutant discovery. Publish the archive under its revision tag
+and set the image in Elo's `[[mutation_targets]]` entry to
+`ghcr.io/lorenzolfm/elo-mutants:<revision>`.
+Use the [Elo example](../../examples/elo-garimpo.toml) for the package, scope and limits.
+The worker runs the source in the image. Rebuild and update the tag when changing revisions.
+
+After syncing the config, book a **Mutation** slot on **Schedule**. The worker runs
+`garimpo-job-run cargo mutants --package elo --jobs 2` with Cargo offline. Podman uses
+`--network=none`. Kubernetes requires the batch namespace's deny-egress policy described in
+[runner isolation](005-runner-and-isolation.md). Both use a read-only root and a writable
+memory-backed scratch volume sized at 2 GiB by default for mutation builds.
+
+Open the linked run or the project's **Mutants** tab for counts, surviving diffs and the
+comparison with the previous result for the target. A stopped job reports `incomplete`.
+The numerator counts finished mutant scenarios, excluding the baseline. The denominator
+comes from `mutants.json` and displays as `?` if discovery was interrupted. An untested
+mutant is never counted as caught. The worker uploads the original `outcomes.json` when
+available and a separate `report.json` containing the surviving diffs.
 
 ## 7. Automated Verification
 

@@ -42,18 +42,20 @@
 
   const densityStyles: Record<DataTableDensity, DataTableDensityStyle> = {
     default: {
-      wrapper: "overflow-x-auto rounded-lg border border-zinc-800 bg-zinc-900/40",
+      wrapper: "overflow-x-auto rounded-card border border-border-subtle bg-surface",
       thead:
-        "border-b border-zinc-800 bg-zinc-900/80 " +
-        "font-mono text-xs uppercase tracking-wider text-zinc-400",
+        "border-b border-border-subtle bg-surface-elevated/60 " +
+        "font-mono text-xs uppercase tracking-wider text-fg-muted",
       headerCell: "px-4 py-3",
-      tbody: "divide-y divide-zinc-800/80",
+      tbody: "divide-y divide-border-subtle",
     },
     compact: {
-      wrapper: "overflow-x-auto rounded-lg border border-zinc-800",
-      thead: "bg-zinc-900/80 font-mono text-[11px] uppercase tracking-wider text-fg-muted",
+      wrapper: "overflow-x-auto rounded-card border border-border-subtle bg-surface",
+      thead:
+        "border-b border-border-subtle bg-surface-elevated/60 " +
+        "font-mono text-[11px] uppercase tracking-wider text-fg-muted",
       headerCell: "px-4 py-2.5",
-      tbody: "divide-y divide-zinc-800 bg-zinc-900/40",
+      tbody: "divide-y divide-border-subtle",
     },
   };
 
@@ -112,8 +114,8 @@
   <table class="w-full text-left text-sm">
     <caption
       class={captionVisible
-        ? "border-b border-zinc-800 bg-zinc-900/60 px-4 py-2.5 text-left text-xs font-medium " +
-          "text-zinc-400"
+        ? "border-b border-border-subtle bg-surface-elevated/60 px-4 py-2.5 text-left text-xs " +
+          "font-medium text-fg-secondary"
         : "sr-only"}
     >
       {caption}

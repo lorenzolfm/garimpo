@@ -283,9 +283,9 @@ describe("display-label and permission-label catalog", () => {
   it("keeps machine-readable enum keys working for stateTone and isTerminalRun", () => {
     assert.equal(runsLib.isTerminalRun("succeeded"), true);
     assert.equal(runsLib.isTerminalRun("running"), false);
-    assert.match(runsLib.stateTone("timed_out"), /rose/);
-    assert.match(runsLib.stateTone("worker_lost"), /rose/);
-    assert.match(runsLib.stateTone("succeeded"), /emerald/);
+    assert.equal(runsLib.stateTone("timed_out"), "error");
+    assert.equal(runsLib.stateTone("worker_lost"), "error");
+    assert.equal(runsLib.stateTone("succeeded"), "ok");
   });
 });
 

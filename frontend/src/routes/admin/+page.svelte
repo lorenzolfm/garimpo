@@ -1,9 +1,14 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import {
+    AdminSubNav,
     AlertBanner,
+    Button,
     DataTable,
+    PageHeader,
+    SectionHeading,
     StatusBadge,
+    SurfaceCard,
     type DataTableColumns,
     type StatusTone,
   } from "$lib/components/ui";
@@ -49,186 +54,137 @@
   }
 </script>
 
-<section class="space-y-8">
-  <div class="flex flex-wrap items-start justify-between gap-4">
-    <div>
-      <h1 class="text-2xl font-semibold tracking-tight">Admin &amp; Crons</h1>
-      <p class="mt-1 text-sm text-zinc-400">
-        Manage account security settings, inspect permissions, and control background crons.
-      </p>
-    </div>
+<div class="space-y-8">
+  <PageHeader title="Admin & Crons">
+    Manage account security settings, inspect permissions, and control background crons.
+    {#snippet status()}
+      <AdminSubNav current="/admin" />
+    {/snippet}
+  </PageHeader>
 
-    <nav class="flex flex-wrap items-center gap-2 text-xs" aria-label="Admin sections">
-      <a
-        href="/admin"
-        aria-current="page"
-        class="rounded border border-amber-400/50 bg-amber-400/10 px-3 py-1.5 font-medium
-               text-amber-300"
-      >
-        Overview
-      </a>
-      <a
-        href="/admin/password"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        Password
-      </a>
-      <a
-        href="/admin/totp"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        TOTP 2FA
-      </a>
-      <a
-        href="/admin/passkeys"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        Passkeys
-      </a>
-      <a
-        href="/admin/permissions"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        Permissions
-      </a>
-    </nav>
-  </div>
-
-  <div class="grid gap-4 md:grid-cols-3">
-    <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5">
-      <h2 class="font-mono text-xs uppercase tracking-wider text-zinc-400">Account</h2>
-      <p class="mt-2 break-all font-mono text-xs text-zinc-200">{data.publicId}</p>
-      <div class="mt-3">
+  <div class="grid gap-5 md:grid-cols-3">
+    <SurfaceCard class="flex flex-col justify-between">
+      <div>
+        <SectionHeading title="Account" />
+        <p class="mt-3 break-all font-mono text-xs text-fg-primary">{data.publicId}</p>
+      </div>
+      <div class="mt-4">
         <a
           href="/admin/password"
-          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
-                 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
+                 hover:text-accent-hover"
         >
           Change password &rarr;
         </a>
       </div>
-    </div>
+    </SurfaceCard>
 
-    <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5">
-      <h2 class="font-mono text-xs uppercase tracking-wider text-zinc-400">
-        Two-Factor Auth (TOTP)
-      </h2>
-      <p class="mt-2 text-sm text-zinc-300">
-        Enroll an authenticator app, generate recovery codes, or remove TOTP.
-      </p>
-      <div class="mt-3">
+    <SurfaceCard class="flex flex-col justify-between">
+      <div>
+        <SectionHeading title="Two-Factor Auth (TOTP)" />
+        <p class="mt-3 text-sm leading-relaxed text-fg-secondary">
+          Enroll an authenticator app, generate recovery codes, or remove TOTP.
+        </p>
+      </div>
+      <div class="mt-4">
         <a
           href="/admin/totp"
-          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
-                 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
+                 hover:text-accent-hover"
         >
           Manage TOTP &rarr;
         </a>
       </div>
-    </div>
+    </SurfaceCard>
 
-    <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5">
-      <h2 class="font-mono text-xs uppercase tracking-wider text-zinc-400">Passkeys</h2>
-      {#if data.passkeys.status === "ok"}
-        <p class="mt-2 text-sm text-zinc-200">
-          {data.passkeys.items.length}
-          {data.passkeys.items.length === 1 ? "passkey" : "passkeys"} registered
-        </p>
-      {:else}
-        <p class="mt-2 text-xs text-rose-300">{data.passkeys.message}</p>
-      {/if}
-      <div class="mt-3">
+    <SurfaceCard class="flex flex-col justify-between">
+      <div>
+        <SectionHeading title="Passkeys" />
+        {#if data.passkeys.status === "ok"}
+          <p class="mt-3 text-sm text-fg-primary">
+            {data.passkeys.items.length}
+            {data.passkeys.items.length === 1 ? "passkey" : "passkeys"} registered
+          </p>
+        {:else}
+          <p class="mt-3 text-xs text-status-error-text">{data.passkeys.message}</p>
+        {/if}
+      </div>
+      <div class="mt-4">
         <a
           href="/admin/passkeys"
-          class="inline-flex min-h-9 items-center text-xs font-medium text-amber-400
-                 transition-colors hover:text-amber-300"
+          class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
+                 hover:text-accent-hover"
         >
           Manage passkeys &rarr;
         </a>
       </div>
-    </div>
+    </SurfaceCard>
   </div>
 
-  <div class="space-y-4">
-    <div class="flex items-center justify-between gap-4">
-      <div>
-        <h2 class="text-lg font-semibold tracking-tight">Background Crons</h2>
-        <p class="text-xs text-zinc-400">
-          Crons default to disabled until explicitly switched on by a permitted admin.
-        </p>
-      </div>
+  <section class="space-y-4">
+    <div>
+      <SectionHeading title="Background Crons" />
+      <p class="mt-1 text-xs text-fg-secondary">
+        Crons default to disabled until explicitly switched on by a permitted admin.
+      </p>
     </div>
 
     {#if form?.cronError}
-      <AlertBanner tone="error">
-        {#if form.cronPermissionDenied}
-          <p class="font-medium text-rose-100">Permission denied</p>
-          <p class="mt-0.5">
-            {form.cronError}
-            {#if form.requiredPermission}
-              Missing permission:
-              <span class="font-medium text-rose-100"
-                >{permissionLabel(form.requiredPermission)}</span
-              >.
-            {/if}
-          </p>
-        {:else}
-          {form.cronError}
+      <AlertBanner tone="error" title={form.cronPermissionDenied ? "Permission denied" : undefined}>
+        {form.cronError}
+        {#if form.cronPermissionDenied && form.requiredPermission}
+          Missing permission:
+          <span class="font-medium text-fg-primary">
+            {permissionLabel(form.requiredPermission)}
+          </span>.
         {/if}
       </AlertBanner>
     {/if}
 
     {#if form?.cronSuccess}
-      <div
-        role="status"
-        class="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-4 py-3 text-sm
-               text-emerald-200"
-      >
+      <AlertBanner tone="ok">
         Cron
-        <code class="rounded bg-emerald-900/50 px-1.5 py-0.5 font-mono text-xs">
+        <code
+          class="rounded-control border border-status-ok-border bg-canvas/40 px-1.5 py-0.5 font-mono
+                 text-xs"
+        >
           {form.cronKey}
         </code>
         is now {form.cronEnabled ? "enabled" : "disabled"}.
-      </div>
+      </AlertBanner>
     {/if}
 
     {#if data.crons.status === "forbidden"}
-      <AlertBanner tone="warning">
-        <p class="font-medium text-amber-100">Permission required to view crons</p>
-        <p class="mt-0.5">
-          {data.crons.message}
-          {#if data.crons.requiredPermission}
-            Requires <span class="font-medium text-amber-100"
-              >{permissionLabel(data.crons.requiredPermission)}</span
-            >.
-          {/if}
-        </p>
+      <AlertBanner tone="warning" title="Permission required to view crons">
+        {data.crons.message}
+        {#if data.crons.requiredPermission}
+          Requires
+          <span class="font-medium text-fg-primary">
+            {permissionLabel(data.crons.requiredPermission)}
+          </span>.
+        {/if}
       </AlertBanner>
     {:else if data.crons.status === "error"}
       <AlertBanner tone="error">{data.crons.message}</AlertBanner>
     {:else if data.crons.items.length === 0}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
-        No background crons are registered.
-      </div>
+      <SurfaceCard padding="sm">
+        <p class="text-sm text-fg-secondary">No background crons are registered.</p>
+      </SurfaceCard>
     {:else}
       <DataTable caption="Background Crons" columns={cronColumns}>
         {#each data.crons.items as cron (cron.key)}
           {@const isEnabled = cron.state.kind === "changed" && cron.state.enabled}
           {@const badge = cronStatusBadge(cron.state)}
           {@const isToggling = togglingKey === cron.key}
-          <tr class="hover:bg-zinc-900/50">
-            <td class="px-4 py-3.5 font-mono text-xs text-zinc-100">{cron.key}</td>
+          <tr class="transition-colors hover:bg-surface-subtle">
+            <td class="px-4 py-3.5 font-mono text-xs text-fg-primary">{cron.key}</td>
             <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
               every {formatDuration(cron.intervalSeconds)}
               <span class="text-fg-muted">/</span>
               timeout {formatDuration(cron.timeoutSeconds)}
             </td>
             <td class="px-4 py-3.5">
-              <StatusBadge tone={badge.tone} label={badge.label} live={false} size="sm" />
+              <StatusBadge tone={badge.tone} label={badge.label} size="sm" live={false} />
             </td>
             <td class="px-4 py-3.5 text-xs text-fg-secondary">
               {#if cron.state.kind === "never_changed"}
@@ -254,110 +210,89 @@
               >
                 <input type="hidden" name="key" value={cron.key} />
                 <input type="hidden" name="enabled" value={isEnabled ? "false" : "true"} />
-                <button
+                <Button
                   type="submit"
+                  variant={isEnabled ? "destructive" : "success"}
+                  size="sm"
                   disabled={isToggling}
                   aria-label={isToggling
                     ? `Saving... cron ${cron.key}`
                     : isEnabled
                       ? `Turn Off cron ${cron.key}`
                       : `Turn On cron ${cron.key}`}
-                  class={isEnabled
-                    ? "rounded border border-rose-500/40 bg-rose-500/10 px-3 py-1 text-xs " +
-                      "font-medium text-rose-300 transition-colors hover:bg-rose-500/20 " +
-                      "disabled:opacity-50"
-                    : "rounded border border-emerald-500/40 bg-emerald-500/10 px-3 py-1 " +
-                      "text-xs font-medium text-emerald-300 transition-colors " +
-                      "hover:bg-emerald-500/20 disabled:opacity-50"}
                 >
                   {#if isToggling}
                     Saving...
                   {:else}
                     {isEnabled ? "Turn Off" : "Turn On"}
                   {/if}
-                </button>
+                </Button>
               </form>
             </td>
           </tr>
         {/each}
       </DataTable>
     {/if}
-  </div>
+  </section>
 
-  <div class="space-y-4">
+  <section class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-4">
       <div>
-        <h2 class="text-lg font-semibold tracking-tight">Granted Permissions</h2>
-        <p class="text-xs text-zinc-400">Capabilities currently granted to your admin identity.</p>
+        <SectionHeading title="Granted Permissions" />
+        <p class="mt-1 text-xs text-fg-secondary">
+          Capabilities currently granted to your admin identity.
+        </p>
       </div>
       <a
         href="/admin/permissions"
-        class="text-xs font-medium text-amber-400 transition-colors hover:text-amber-300"
+        class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
+               hover:text-accent-hover"
       >
         Manage permissions &rarr;
       </a>
     </div>
 
     {#if data.permissions.status === "forbidden"}
-      <AlertBanner tone="warning">
-        <p class="font-medium text-amber-100">Permission required to list grants</p>
-        <p class="mt-0.5">
-          {data.permissions.message}
-          {#if data.permissions.requiredPermission}
-            Requires <span class="font-medium text-amber-100"
-              >{permissionLabel(data.permissions.requiredPermission)}</span
-            >.
-          {/if}
-        </p>
+      <AlertBanner tone="warning" title="Permission required to list grants">
+        {data.permissions.message}
+        {#if data.permissions.requiredPermission}
+          Requires
+          <span class="font-medium text-fg-primary">
+            {permissionLabel(data.permissions.requiredPermission)}
+          </span>.
+        {/if}
       </AlertBanner>
     {:else if data.permissions.status === "error"}
       <AlertBanner tone="error">{data.permissions.message}</AlertBanner>
     {:else if data.permissions.items.length === 0}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
-        No explicit permissions granted.
-      </div>
+      <SurfaceCard padding="sm">
+        <p class="text-sm text-fg-secondary">No explicit permissions granted.</p>
+      </SurfaceCard>
     {:else}
       {#if data.permissions.truncated}
-        <div
-          role="status"
-          class="rounded-lg border border-amber-500/40 bg-amber-950/40 px-4 py-2.5 text-xs
-                 text-amber-200"
-        >
+        <AlertBanner tone="warning" class="py-2.5 text-xs">
           Showing the first {data.permissions.items.length} grants; more records exist.
-        </div>
+        </AlertBanner>
       {/if}
       <DataTable caption="Granted Permissions" columns={permissionColumns}>
         {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
-          <tr class="hover:bg-zinc-900/50">
-            <td class="px-4 py-3 text-xs font-medium text-zinc-100">
+          <tr class="transition-colors hover:bg-surface-subtle">
+            <td class="px-4 py-3 text-xs font-medium text-fg-primary">
               {permissionLabel(perm.method)}
             </td>
             <td class="px-4 py-3">
               {#if perm.status.kind === "active"}
-                <span
-                  class="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5
-                         py-0.5 font-mono text-xs text-emerald-300"
-                >
-                  Active
-                </span>
+                <StatusBadge tone="ok" label="Active" size="sm" live={false} />
               {:else if perm.status.kind === "revoked"}
-                <span
-                  class="rounded-full border border-rose-500/30 bg-rose-500/10 px-2.5 py-0.5
-                         font-mono text-xs text-rose-300"
-                >
-                  Revoked
-                </span>
+                <StatusBadge tone="error" label="Revoked" size="sm" live={false} />
               {:else}
-                <span
-                  class="rounded-full border border-zinc-700 bg-zinc-800 px-2.5 py-0.5
-                         font-mono text-xs text-zinc-400"
-                >
-                  Expired
-                </span>
+                <StatusBadge tone="neutral" label="Expired" size="sm" live={false} />
               {/if}
             </td>
-            <td class="px-4 py-3 text-xs text-zinc-400">{formatTimestamp(perm.grantedAt)}</td>
-            <td class="px-4 py-3 text-xs text-zinc-400">
+            <td class="px-4 py-3 text-xs text-fg-secondary">
+              {formatTimestamp(perm.grantedAt)}
+            </td>
+            <td class="px-4 py-3 text-xs text-fg-secondary">
               {#if perm.granter.kind === "at_creation"}
                 Granted at creation (no expiry)
               {:else}
@@ -373,5 +308,5 @@
         {/each}
       </DataTable>
     {/if}
-  </div>
-</section>
+  </section>
+</div>

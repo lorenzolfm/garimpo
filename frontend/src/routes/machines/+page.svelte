@@ -4,8 +4,14 @@
   import { invalidate } from "$app/navigation";
   import {
     AlertBanner,
+    Button,
     DataTable,
     LiveRefreshControl,
+    PageHeader,
+    SelectInput,
+    StatusBadge,
+    SurfaceCard,
+    TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
   import { workerArchLabel, workerOsLabel } from "$lib/labels";
@@ -16,7 +22,6 @@
     formatExpiryCountdown,
     formatMib,
     formatRelativeTime,
-    workerStatusDot,
     workerStatusTone,
     type PairingTokenView,
     type WorkerView,
@@ -254,10 +259,6 @@
     );
   }
 
-  const inputClass =
-    "w-full rounded-control border border-border-default bg-canvas px-3 py-2 font-mono text-xs " +
-    "text-fg-primary placeholder:text-fg-muted focus:border-accent";
-
   const rowButtonClass =
     "rounded border border-border-default px-2 py-1 font-mono text-[11px] text-fg-secondary " +
     "transition-colors hover:border-border-strong hover:bg-surface-elevated " +
@@ -270,43 +271,40 @@
   const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
 </script>
 
-<section class="space-y-6">
+<div class="space-y-6">
   <form id="machine-controls" method="GET" onsubmit={selectControl} hidden></form>
-  <div class="flex flex-wrap items-end justify-between gap-4">
-    <div>
-      <h1 class="text-2xl font-semibold tracking-tight text-fg-primary">Machines</h1>
-      <p class="mt-1 text-sm text-fg-secondary">
-        Manage enrolled build workers and mint one-time pairing tokens.
-      </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-3">
-      <LiveRefreshControl
-        paused={paused || controlsActive}
-        disabled={controlsActive}
-        onToggle={togglePause}
-        onRefresh={controlsActive ? undefined : () => void refresh()}
-      />
-      <button
-        type="submit"
-        form="machine-controls"
-        name={pairingPanelOpen ? "hide" : "pair"}
-        disabled={pending !== null}
-        id="toggle-pairing-btn"
-        aria-expanded={pairingPanelOpen}
-        aria-controls="pairing-panel"
-        class="inline-flex min-h-9 items-center rounded-control bg-accent px-4 py-2 font-mono
-               text-xs font-semibold text-canvas transition-colors hover:bg-accent-hover"
-      >
-        {pairingPanelOpen ? "Hide pairing panel" : "Pair machine"}
-      </button>
-    </div>
-  </div>
+  <PageHeader title="Machines">
+    Manage enrolled build workers and mint one-time pairing tokens.
+    {#snippet status()}
+      <div class="flex flex-wrap items-center gap-3">
+        <LiveRefreshControl
+          paused={paused || controlsActive}
+          disabled={controlsActive}
+          onToggle={togglePause}
+          onRefresh={controlsActive ? undefined : () => void refresh()}
+        />
+        <Button
+          type="submit"
+          form="machine-controls"
+          name={pairingPanelOpen ? "hide" : "pair"}
+          disabled={pending !== null}
+          id="toggle-pairing-btn"
+          aria-expanded={pairingPanelOpen}
+          aria-controls="pairing-panel"
+          size="sm"
+          class="min-h-9 font-mono"
+        >
+          {pairingPanelOpen ? "Hide pairing panel" : "Pair machine"}
+        </Button>
+      </div>
+    {/snippet}
+  </PageHeader>
 
   {#if pairingPanelOpen}
     <section
       id="pairing-panel"
       aria-label="Create pairing token"
-      class="space-y-4 rounded-xl border border-border-default bg-surface p-4"
+      class="surface-card space-y-4 rounded-card border border-border-subtle p-5"
     >
       <div class="flex items-center justify-between">
         <h2 class="text-sm font-semibold text-fg-primary">Create pairing token</h2>
@@ -318,86 +316,61 @@
         class="grid grid-cols-1 items-end gap-3 md:grid-cols-12"
         use:enhance={submit({ action: "pair" })}
       >
-        <div class="space-y-1.5 md:col-span-4">
-          <label
-            for="machine-name"
-            class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-          >
-            Machine name
-          </label>
-          <input
-            id="machine-name"
-            name="machineName"
-            type="text"
-            required
-            placeholder="homelab-3"
-            maxlength={WORKER_NAME_SIZE_MAX}
-            disabled={pending?.action === "pair"}
-            bind:value={pairMachineName}
-            class={inputClass}
-          />
-        </div>
+        <TextInput
+          id="machine-name"
+          name="machineName"
+          type="text"
+          label="Machine name"
+          size="sm"
+          mono
+          required
+          placeholder="homelab-3"
+          maxlength={WORKER_NAME_SIZE_MAX}
+          disabled={pending?.action === "pair"}
+          bind:value={pairMachineName}
+          wrapperClass="md:col-span-4"
+        />
 
-        <div class="space-y-1.5 md:col-span-4">
-          <label
-            for="machine-labels"
-            class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-          >
-            Labels
-          </label>
-          <input
-            id="machine-labels"
-            name="labels"
-            type="text"
-            placeholder="homelab, nix"
-            maxlength={LABELS_INPUT_MAX}
-            disabled={pending?.action === "pair"}
-            bind:value={pairLabels}
-            class={inputClass}
-          />
-        </div>
+        <TextInput
+          id="machine-labels"
+          name="labels"
+          type="text"
+          label="Labels"
+          size="sm"
+          mono
+          placeholder="homelab, nix"
+          maxlength={LABELS_INPUT_MAX}
+          disabled={pending?.action === "pair"}
+          bind:value={pairLabels}
+          wrapperClass="md:col-span-4"
+        />
 
-        <div class="space-y-1.5 md:col-span-2">
-          <label
-            for="token-ttl"
-            class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-          >
-            TTL
-          </label>
-          <select
-            id="token-ttl"
-            name="ttl"
-            disabled={pending?.action === "pair"}
-            bind:value={pairTtl}
-            class={inputClass}
-          >
-            <option value="15m">15m</option>
-            <option value="1h">1h</option>
-            <option value="24h">24h</option>
-          </select>
-        </div>
+        <SelectInput
+          id="token-ttl"
+          name="ttl"
+          label="TTL"
+          size="sm"
+          class="font-mono"
+          disabled={pending?.action === "pair"}
+          bind:value={pairTtl}
+          wrapperClass="md:col-span-2"
+        >
+          <option value="15m">15m</option>
+          <option value="1h">1h</option>
+          <option value="24h">24h</option>
+        </SelectInput>
 
         <div class="md:col-span-2">
-          <button
-            type="submit"
-            disabled={pending !== null}
-            class="w-full rounded-control bg-accent px-4 py-2 font-mono text-xs font-semibold
-                   text-canvas transition-colors hover:bg-accent-hover disabled:cursor-not-allowed
-                   disabled:opacity-50"
-          >
+          <Button type="submit" size="sm" fullWidth disabled={pending !== null} class="font-mono">
             {pending?.action === "pair" ? "Creating…" : "Create token"}
-          </button>
+          </Button>
         </div>
       </form>
 
       {#if failure?.action === "pair"}
-        <p
-          role="alert"
-          class="rounded-control border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs
-                 text-rose-300"
-        >
+        <AlertBanner tone="error" class="px-3 py-2 text-xs">
           {failure.problem}
-        </p>
+        </AlertBanner>
       {/if}
 
       {#if pairingToken}
@@ -405,12 +378,15 @@
         <div
           role="group"
           aria-label="Issued pairing token"
-          class="flex flex-col justify-between gap-3 rounded-lg border border-emerald-500/30
-                 bg-emerald-500/10 px-4 py-3 md:flex-row md:items-center"
+          class="flex flex-col justify-between gap-3 rounded-lg border border-status-ok-border
+                 bg-status-ok-bg px-4 py-3 md:flex-row md:items-center"
         >
           <div class="flex flex-wrap items-center gap-3">
-            <span class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-400"></span>
-            <code class="break-all font-mono text-xs font-medium text-emerald-300">
+            <span
+              aria-hidden="true"
+              class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-status-ok-dot"
+            ></span>
+            <code class="break-all font-mono text-xs font-medium text-status-ok-text">
               {pairingToken.token}
             </code>
             <span
@@ -427,25 +403,26 @@
             >
               {workerCommand(pairingToken.machineName)}
             </code>
-            <button
+            <Button
               type="button"
               id="copy-token-btn"
+              variant="secondary"
+              size="sm"
+              class="font-mono"
               onclick={() => void copy.copy(issued.tokenId, issued.token)}
-              class="rounded-control border border-border-default bg-surface-elevated px-3 py-1.5
-                     font-mono text-xs text-fg-primary transition-colors hover:border-border-strong"
             >
               {copyLabel}
-            </button>
-            <button
+            </Button>
+            <Button
               type="submit"
               form="machine-controls"
               name="dismiss"
-              class="rounded-control border border-border-default px-2.5 py-1.5 font-mono text-xs
-                     text-fg-secondary transition-colors hover:border-border-strong
-                     hover:text-fg-primary"
+              variant="secondary"
+              size="sm"
+              class="font-mono"
             >
               Dismiss
-            </button>
+            </Button>
           </div>
         </div>
       {/if}
@@ -453,35 +430,35 @@
   {/if}
 
   {#if rowError}
-    <div
-      role="alert"
-      class="flex items-center justify-between gap-3 rounded-lg border border-rose-500/40
-             bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-300"
-    >
-      <span>{rowError}</span>
-      <button
-        type="button"
-        onclick={() => {
-          failure = null;
-        }}
-        class="font-mono text-xs text-rose-200 underline-offset-2 hover:underline"
-      >
-        Dismiss
-      </button>
-    </div>
+    <AlertBanner tone="error">
+      {rowError}
+      {#snippet action()}
+        <button
+          type="button"
+          onclick={() => {
+            failure = null;
+          }}
+          class="font-mono text-xs text-status-error-text underline-offset-2 hover:underline"
+        >
+          Dismiss
+        </button>
+      {/snippet}
+    </AlertBanner>
   {/if}
 
   {#if data.problem}
     <AlertBanner tone="error">Could not list machines: {data.problem}</AlertBanner>
   {:else if data.workers.length === 0}
-    <p class="text-sm text-fg-secondary">
-      No machines enrolled yet. Use <strong class="font-medium text-fg-primary">Pair machine</strong
-      >
-      above or create a pairing token with
-      <code class="font-mono text-fg-primary">garimpo admin pairing-token create</code>
-      and pass it to <code class="font-mono text-fg-primary">garimpo-worker</code> via
-      <code class="font-mono text-fg-primary">--token-file</code>.
-    </p>
+    <SurfaceCard>
+      <p class="text-sm leading-relaxed text-fg-secondary">
+        No machines enrolled yet. Use
+        <strong class="font-medium text-fg-primary">Pair machine</strong>
+        above or create a pairing token with
+        <code class="font-mono text-fg-primary">garimpo admin pairing-token create</code>
+        and pass it to <code class="font-mono text-fg-primary">garimpo-worker</code> via
+        <code class="font-mono text-fg-primary">--token-file</code>.
+      </p>
+    </SurfaceCard>
   {:else}
     <DataTable caption="Machines" columns={machineColumns} density="compact">
       {#each data.workers as worker (worker.id)}
@@ -511,25 +488,14 @@
 
           <td class="whitespace-nowrap px-3 py-3">
             <div class="inline-flex flex-nowrap items-center gap-1.5">
-              <span
-                class={`inline-flex items-center gap-1.5 rounded-control border px-2 py-0.5
-                        font-mono text-[11px] ${workerStatusTone(worker.status)}`}
-              >
-                <span
-                  aria-hidden="true"
-                  class={`h-1.5 w-1.5 rounded-full ${workerStatusDot(worker.status)}`}
-                ></span>
-                {worker.status}
-              </span>
+              <StatusBadge
+                tone={workerStatusTone(worker.status)}
+                label={worker.status}
+                size="sm"
+                live={false}
+              />
               {#if worker.paused}
-                <span
-                  class="inline-flex items-center gap-1.5 rounded-control border
-                         border-border-default bg-surface-elevated px-2 py-0.5 font-mono
-                         text-[11px] text-fg-secondary"
-                >
-                  <span aria-hidden="true" class="h-1.5 w-1.5 rounded-full bg-fg-muted"></span>
-                  paused
-                </span>
+                <StatusBadge tone="neutral" label="paused" size="sm" live={false} />
               {/if}
             </div>
           </td>
@@ -572,7 +538,7 @@
               >
             {:else if isConfirmingRevoke}
               <div class="inline-flex items-center gap-1.5">
-                <span class="font-mono text-[11px] text-rose-300">
+                <span class="font-mono text-[11px] text-status-error-text">
                   Revoke {worker.name}?
                 </span>
                 <form
@@ -585,10 +551,10 @@
                   <button
                     type="submit"
                     disabled={busy}
-                    class="rounded border border-rose-500/50 bg-rose-500/20 px-2 py-1
-                           font-mono text-[11px] font-medium text-rose-200 transition-colors
-                           hover:bg-rose-500/30 disabled:cursor-not-allowed
-                           disabled:opacity-50"
+                    class="rounded border border-status-error-border bg-status-error-bg px-2 py-1
+                           font-mono text-[11px] font-medium text-status-error-text
+                           transition-colors hover:border-status-error-dot/60
+                           disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {pending?.action === "revoke" && pending.id === worker.id
                       ? "Revoking…"
@@ -658,8 +624,8 @@
                   name="revoke"
                   value={worker.id}
                   disabled={busy}
-                  class="rounded border border-rose-500/30 px-2 py-1 font-mono text-[11px]
-                         text-rose-300 transition-colors hover:bg-rose-500/10
+                  class="rounded border border-status-error-border px-2 py-1 font-mono text-[11px]
+                         text-status-error-text transition-colors hover:bg-status-error-bg
                          disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   Revoke
@@ -698,7 +664,7 @@
                           : undefined}
                         class="w-20 rounded-control border border-border-default bg-canvas
                                px-2.5 py-1 font-mono text-xs text-fg-primary
-                               focus:border-accent"
+                               transition-colors focus:border-accent/60"
                       />
                     </div>
                     <div class="flex items-center gap-2">
@@ -716,42 +682,35 @@
                         aria-invalid={activeEditErrors?.fieldErrors.labels ? "true" : undefined}
                         class="w-64 rounded-control border border-border-default bg-canvas
                                px-2.5 py-1 font-mono text-xs text-fg-primary
-                               placeholder:text-fg-muted focus:border-accent"
+                               placeholder:text-fg-muted transition-colors focus:border-accent/60"
                       />
                     </div>
                   </div>
 
                   <div class="flex items-center gap-2">
-                    <button
-                      type="submit"
-                      disabled={busy}
-                      class="rounded-control bg-accent px-3 py-1 font-mono text-xs
-                             font-semibold text-canvas transition-colors hover:bg-accent-hover
-                             disabled:cursor-not-allowed disabled:opacity-50"
-                    >
+                    <Button type="submit" size="sm" disabled={busy} class="py-1 font-mono">
                       {pending?.action === "update" && pending.id === worker.id
                         ? "Saving…"
                         : "Save"}
-                    </button>
-                    <button
+                    </Button>
+                    <Button
                       type="submit"
                       form="machine-controls"
                       name="cancel"
                       formnovalidate
+                      variant="secondary"
+                      size="sm"
                       disabled={busy}
-                      class="rounded-control border border-border-default bg-surface px-3 py-1
-                             font-mono text-xs text-fg-secondary transition-colors
-                             hover:border-border-strong hover:text-fg-primary
-                             disabled:cursor-not-allowed disabled:opacity-50"
+                      class="py-1 font-mono"
                     >
                       Cancel
-                    </button>
+                    </Button>
                   </div>
                 </div>
 
                 {#if activeEditErrors}
                   {@const { labels, maxConcurrency } = activeEditErrors.fieldErrors}
-                  <div role="alert" class="space-y-1 text-xs text-rose-300">
+                  <div role="alert" class="space-y-1 text-xs text-status-error-text">
                     {#if maxConcurrency}
                       <p>{maxConcurrency}</p>
                     {/if}
@@ -770,4 +729,4 @@
       {/each}
     </DataTable>
   {/if}
-</section>
+</div>
