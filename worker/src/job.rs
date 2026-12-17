@@ -16,7 +16,7 @@ const COMPLETE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 const REPORT_EVAL_ATTEMPTS: u32 = 5;
 const REPORT_EVAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 const INITIAL_RENEW_ATTEMPTS: u32 = 3;
-const INITIAL_RENEW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+const RENEW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 const RUN_JOBS_MAX: usize = 512;
 const JOB_DEPENDENCIES_MAX: usize = 64;
 const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
@@ -243,7 +243,7 @@ async fn start_lease(
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => return Err(crate::process::StopCause::Shutdown),
-                    () = tokio::time::sleep(INITIAL_RENEW_BACKOFF * attempt) => {},
+                    () = tokio::time::sleep(RENEW_BACKOFF * attempt) => {},
                 }
             },
             Err(status) => {
@@ -259,7 +259,12 @@ async fn start_lease(
 }
 
 async fn keep_lease(
-    mut client: crate::agent::Client,
+    mut renew: impl AsyncFnMut(
+        tonic::Request<crate::proto::RenewLeaseRequest>,
+    ) -> Result<
+        tonic::Response<crate::proto::RenewLeaseResponse>,
+        tonic::Status,
+    >,
     job_id: i64,
     lease_id: i64,
     ttl: std::time::Duration,
@@ -268,10 +273,14 @@ async fn keep_lease(
     assert!(lease_id > 0);
     let every = ttl / RENEWS_PER_TTL;
     assert!(!every.is_zero());
+    let mut delay = every;
     let mut valid_until = tokio::time::Instant::now() + ttl;
     loop {
-        tokio::time::sleep(every).await;
+        tokio::time::sleep_until(valid_until.min(tokio::time::Instant::now() + delay)).await;
         let asked = tokio::time::Instant::now();
+        if asked >= valid_until {
+            return crate::process::StopCause::LeaseLost;
+        }
         let mut request = tonic::Request::new(crate::proto::RenewLeaseRequest {
             job_id,
             lease_id,
@@ -281,24 +290,32 @@ async fn keep_lease(
             }),
             mark_running: false,
         });
-        request.set_timeout(every.min(crate::agent::RPC_TIMEOUT));
-        match client.renew_lease(request).await {
+        request.set_timeout(every.min(crate::agent::RPC_TIMEOUT).min(valid_until - asked));
+        let Ok(outcome) = tokio::time::timeout_at(valid_until, renew(request)).await else {
+            return crate::process::StopCause::LeaseLost;
+        };
+        delay = match outcome {
             Ok(response) if response.get_ref().cancel_requested => {
                 tracing::info!("the run was cancelled");
                 return crate::process::StopCause::Cancelled;
             },
-            Ok(_) => valid_until = asked + ttl,
+            Ok(_) => {
+                valid_until = asked + ttl;
+                every
+            },
             Err(status) if status.code() == tonic::Code::FailedPrecondition => {
                 tracing::warn!(%status, "garimpo no longer holds this lease");
                 return crate::process::StopCause::LeaseLost;
             },
+            Err(status) if status.code() == tonic::Code::Aborted => {
+                tracing::warn!(%status, "lease renewal conflicted; retrying");
+                RENEW_BACKOFF.min(every / 2)
+            },
             Err(status) => {
                 tracing::warn!(%status, "renewing the lease failed");
-                if tokio::time::Instant::now() >= valid_until {
-                    return crate::process::StopCause::LeaseLost;
-                }
+                every
             },
-        }
+        };
     }
 }
 
@@ -4064,8 +4081,15 @@ impl JobBackend for crate::agent::Client {
         lease_id: i64,
         ttl: std::time::Duration,
     ) -> tokio::task::JoinHandle<crate::process::StopCause> {
+        let mut client = self.clone();
         tokio::spawn(
-            keep_lease(self.clone(), job_id, lease_id, ttl).instrument(tracing::Span::current()),
+            keep_lease(
+                async move |request| client.renew_lease(request).await,
+                job_id,
+                lease_id,
+                ttl,
+            )
+            .instrument(tracing::Span::current()),
         )
     }
 
@@ -4627,6 +4651,55 @@ mod tests {
                 }
             ))
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_renewal_stops_at_expiry_even_with_a_pending_request() {
+        let ttl = crate::options::LEASE_TTL_MIN;
+        let start = tokio::time::Instant::now();
+        let cause = crate::job::keep_lease(
+            async |_| {
+                tokio::time::sleep(ttl).await;
+                Err(tonic::Status::aborted("transaction conflict"))
+            },
+            1,
+            1,
+            ttl,
+        )
+        .await;
+        assert_eq!(cause, crate::process::StopCause::LeaseLost);
+        assert_eq!(start.elapsed(), ttl);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lease_renewal_recovers_from_two_conflicts_before_expiry() {
+        let ttl = crate::options::LEASE_TTL_DEFAULT;
+        let every = ttl / crate::job::RENEWS_PER_TTL;
+        let start = tokio::time::Instant::now();
+        let mut attempts = Vec::new();
+        let cause = crate::job::keep_lease(
+            async |request| {
+                assert!(!request.get_ref().mark_running);
+                attempts.push(start.elapsed());
+                match attempts.len() {
+                    1 | 2 => Err(tonic::Status::aborted("transaction conflict")),
+                    3 if start.elapsed() >= ttl => Err(tonic::Status::failed_precondition("stale")),
+                    3 | 4 => Ok(tonic::Response::new(crate::proto::RenewLeaseResponse {
+                        lease_expires_at: None,
+                        cancel_requested: attempts.len() == 4,
+                    })),
+                    _ => panic!("unexpected renewal after cancellation"),
+                }
+            },
+            1,
+            1,
+            ttl,
+        )
+        .await;
+        assert_eq!(cause, crate::process::StopCause::Cancelled);
+        assert_eq!(attempts[0], every);
+        assert!(attempts[2] < ttl);
+        assert_eq!(attempts[3], attempts[2] + every);
     }
 
     #[tokio::test]
