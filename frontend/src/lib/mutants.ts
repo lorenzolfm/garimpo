@@ -58,6 +58,35 @@ export type ResolvedMutationClusters = {
   cosmeticCount: number;
 };
 
+export const PRIORITY_TIER_FILTERS = ["all", "configured", "security", "core", "standard"] as const;
+
+export type PriorityTierFilter = (typeof PRIORITY_TIER_FILTERS)[number];
+
+export type MutantClusterFilterState = {
+  priorityTier: PriorityTierFilter;
+  newlyMissedOnly: boolean;
+};
+
+export const DEFAULT_MUTANT_CLUSTER_FILTER: MutantClusterFilterState = Object.freeze({
+  priorityTier: "all",
+  newlyMissedOnly: false,
+});
+
+export type FilteredMutationClusters = {
+  actionable: MutantClusterView[];
+  cosmetic: MutantClusterView[];
+  visibleClusterCount: number;
+  totalClusterCount: number;
+  hasActiveFilter: boolean;
+};
+
+export type MutationClusterInsightDraft = {
+  metric: "mutation_cluster_survivors";
+  scope: "project";
+  title: string;
+  action: string;
+};
+
 function escapeRegexLiteral(raw: string): string {
   return raw.replace(/[\\.+*?()|[\]{}^$]/g, "\\$&");
 }
@@ -325,5 +354,110 @@ export function resolveMutationClusters(
     cosmetic,
     actionableCount: actionable.reduce((sum, item) => sum + item.survivorCount, 0),
     cosmeticCount: cosmetic.reduce((sum, item) => sum + item.survivorCount, 0),
+  };
+}
+
+export function priorityTierFilterLabel(tier: PriorityTierFilter): string {
+  return tier === "all" ? "All priorities" : priorityTierLabel(tier);
+}
+
+export function matchesMutantClusterFilter(
+  cluster: MutantClusterView,
+  filter: MutantClusterFilterState,
+): boolean {
+  if (filter.priorityTier !== "all" && cluster.priorityTier !== filter.priorityTier) {
+    return false;
+  }
+  if (filter.newlyMissedOnly && cluster.newlyMissedCount <= 0) {
+    return false;
+  }
+  return true;
+}
+
+export function filterMutationClusters(
+  clustered: ResolvedMutationClusters,
+  filter: MutantClusterFilterState,
+): FilteredMutationClusters {
+  const actionable = clustered.actionable.filter((cluster) =>
+    matchesMutantClusterFilter(cluster, filter),
+  );
+  const cosmetic = clustered.cosmetic.filter((cluster) =>
+    matchesMutantClusterFilter(cluster, filter),
+  );
+  const visibleClusterCount = actionable.length + cosmetic.length;
+  const totalClusterCount = clustered.actionable.length + clustered.cosmetic.length;
+  const hasActiveFilter = filter.priorityTier !== "all" || filter.newlyMissedOnly;
+  return {
+    actionable,
+    cosmetic,
+    visibleClusterCount,
+    totalClusterCount,
+    hasActiveFilter,
+  };
+}
+
+const UTF8_ENCODER = new TextEncoder();
+const INSIGHT_TITLE_MAX_BYTES = 200;
+const INSIGHT_ACTION_MAX_BYTES = 1024;
+const ELLIPSIS = "…";
+const ELLIPSIS_BYTES = UTF8_ENCODER.encode(ELLIPSIS).length;
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (UTF8_ENCODER.encode(text).length <= maxBytes) {
+    return text;
+  }
+  if (maxBytes <= ELLIPSIS_BYTES) {
+    return "";
+  }
+  const budget = maxBytes - ELLIPSIS_BYTES;
+  let used = 0;
+  let out = "";
+  for (const ch of text) {
+    const size = UTF8_ENCODER.encode(ch).length;
+    if (used + size > budget) {
+      break;
+    }
+    out += ch;
+    used += size;
+  }
+  return `${out.trimEnd()}${ELLIPSIS}`;
+}
+
+export function buildClusterInsightDraft(
+  cluster: MutantClusterView,
+  target?: string,
+): MutationClusterInsightDraft {
+  const heading = formatClusterHeading(cluster.file, cluster.functionName);
+  const survivorWord = cluster.survivorCount === 1 ? "survivor" : "survivors";
+  const rawTitle = `Kill ${cluster.survivorCount} ${survivorWord} in ${heading}`;
+
+  const summaryParts = [
+    `Package: ${cluster.packageName}`,
+    target && target.trim().length > 0 ? `Target: ${target.trim()}` : null,
+    `Priority: ${priorityTierLabel(cluster.priorityTier)}`,
+    `${cluster.survivorCount} ${survivorWord}`,
+    cluster.newlyMissedCount > 0 ? `${cluster.newlyMissedCount} newly missed` : null,
+  ].filter((part): part is string => part !== null);
+
+  const lines = [
+    `Add targeted behavioural tests covering surviving mutants in ${heading}.`,
+    summaryParts.join(" · "),
+  ];
+  if (cluster.mutantKinds.length > 0) {
+    const kindsSummary = cluster.mutantKinds
+      .map((entry) => `${entry.kind} x${entry.count}`)
+      .join(", ");
+    lines.push(`Mutant kinds: ${kindsSummary}`);
+  }
+  const firstDiff = cluster.sampleDiffs.find((diff) => diff.trim().length > 0);
+  if (firstDiff) {
+    lines.push(`Sample diff:\n${firstDiff.trim()}`);
+  }
+
+  return {
+    metric: "mutation_cluster_survivors",
+    scope: "project",
+    title: truncateUtf8(rawTitle, INSIGHT_TITLE_MAX_BYTES),
+    action: truncateUtf8(lines.join("\n"), INSIGHT_ACTION_MAX_BYTES),
   };
 }

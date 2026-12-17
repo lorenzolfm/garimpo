@@ -1,6 +1,7 @@
+import { handleCreateInsightAction } from "$lib/server/insights";
 import { mutationReports } from "$lib/server/mutants";
 import { listProjectMutationSchedules } from "$lib/server/schedule";
-import type { PageServerLoad } from "./$types";
+import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ parent, url }) => {
   const { project } = await parent();
@@ -12,4 +13,9 @@ export const load: PageServerLoad = async ({ parent, url }) => {
     }),
   ]);
   return { pageTitle: `${project.slug} · Mutants`, reports, schedules };
+};
+
+export const actions: Actions = {
+  createInsight: async ({ request, params }) =>
+    handleCreateInsightAction(request, { defaultProjectSlug: params.slug }),
 };

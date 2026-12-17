@@ -4,10 +4,10 @@
     ALL_INSIGHT_METRICS,
     buildScopeOptions,
     metricLabel,
+    type CreateInsightFailure,
     type InsightMetricName,
   } from "$lib/performance";
   import { flushSync, onMount, tick, untrack } from "svelte";
-  import type { CreateInsightFailure } from "../../../routes/performance/+page.server";
 
   type Props = {
     projectSlug: string;
@@ -15,17 +15,31 @@
     machineNames: readonly string[];
     initialMetric: InsightMetricName;
     initialScope: string;
+    initialTitle?: string;
+    initialAction?: string;
+    formAction?: string;
     onclose: () => void;
   };
 
-  let { projectSlug, checkNames, machineNames, initialMetric, initialScope, onclose }: Props =
-    $props();
+  let {
+    projectSlug,
+    checkNames,
+    machineNames,
+    initialMetric,
+    initialScope,
+    initialTitle = "",
+    initialAction = "",
+    formAction = "?/createInsight",
+    onclose,
+  }: Props = $props();
 
   let dialog: HTMLDialogElement;
   let metricSelectEl: HTMLSelectElement;
   let problemEl: HTMLParagraphElement | undefined = $state();
   let metric = $state(untrack(() => initialMetric));
   let scope = $state(untrack(() => initialScope));
+  let title = $state(untrack(() => initialTitle));
+  let action = $state(untrack(() => initialAction));
   let baselineDays = $state<number | undefined>(30);
   let thresholdPercent = $state<number | undefined>(10);
   let reflectWindowDays = $state<number | undefined>(7);
@@ -137,7 +151,7 @@
   <form
     id="create-insight-form"
     method="POST"
-    action="?/createInsight"
+    action={formAction}
     use:enhance={submit}
     oninvalidcapture={(event) => {
       if (event.target instanceof HTMLInputElement && event.target.type === "number") {
@@ -224,6 +238,7 @@
         <input
           id="insight-title"
           {...fieldAttributes("title")}
+          bind:value={title}
           type="text"
           required
           maxlength={200}
@@ -244,6 +259,7 @@
         <textarea
           id="insight-action"
           {...fieldAttributes("action")}
+          bind:value={action}
           rows={3}
           required
           maxlength={1024}
