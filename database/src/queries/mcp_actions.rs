@@ -5,10 +5,20 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pair_not_equal!(crate::schema::mcp_run_actions::table, crate::schema::mcp_tokens::table);
+pair_not_equal!(crate::schema::admin_logs::table, crate::schema::admin_log_answers::table);
 
 pair_not_equal!(crate::schema::jobs::table, crate::schema::targets::table);
 pair_not_equal!(crate::schema::runs::table, crate::schema::targets::table);
 pair_not_equal!(crate::schema::projects::table, crate::schema::targets::table);
+
+pub const SCHEDULE_AUDIT_PAGE_SIZE: std::num::NonZeroU16 = std::num::NonZeroU16::new(256).unwrap();
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::admin_logs, check_for_backend(diesel::pg::Pg))]
+pub struct ScheduleAuditBodyRow {
+    pub id: crate::types::AdminLogId,
+    pub body: Option<crate::types::SealedBytea<seal::AdminLog>>,
+}
 
 pub async fn rerun_enabled(
     connection: &mut crate::ReadConnection<'_>,
@@ -37,20 +47,47 @@ pub async fn active_writer(
     diesel::select(diesel::dsl::exists(active)).load_one(connection).await
 }
 
-pub async fn budget_available(
+pub async fn run_action_budget_used(
     connection: &mut crate::ReadConnection<'_>,
     token: crate::types::McpTokenId,
-    limit: std::num::NonZeroU16,
-) -> Result<bool, crate::Error> {
+) -> Result<i64, crate::Error> {
     let cutoff = connection.now().get() - time::Duration::HOUR;
-    let count: i64 = crate::schema::mcp_run_actions::table
+    crate::schema::mcp_run_actions::table
         .filter(crate::schema::mcp_run_actions::token_id.eq(token))
         .filter(crate::schema::mcp_run_actions::at.gt(cutoff))
         .filter(crate::schema::mcp_run_actions::tool.eq_any(["trigger_run", "rerun_job"]))
         .count()
         .load_one(connection)
-        .await?;
-    Ok(count < i64::from(limit.get()))
+        .await
+}
+
+pub async fn list_recent_schedule_audit_bodies(
+    connection: &mut crate::ReadConnection<'_>,
+    methods: &[crate::queries::admin_logs::Method],
+    after_id: Option<crate::types::AdminLogId>,
+    exclude_id: Option<crate::types::AdminLogId>,
+) -> Result<crate::Page<ScheduleAuditBodyRow>, crate::Error> {
+    assert_ne!(methods, []);
+    let cutoff = connection.now().get() - time::Duration::HOUR;
+    let mut query =
+        crate::schema::admin_logs::table
+            .left_join(crate::schema::admin_log_answers::table)
+            .filter(crate::schema::admin_logs::admin_session_id.is_null())
+            .filter(crate::schema::admin_logs::method.eq_any(methods.to_vec()))
+            .filter(crate::schema::admin_logs::at.gt(cutoff))
+            .filter(crate::schema::admin_log_answers::code.is_null().or(
+                crate::schema::admin_log_answers::code.eq(crate::queries::admin_logs::Code::Ok),
+            ))
+            .select(ScheduleAuditBodyRow::as_select())
+            .order(crate::schema::admin_logs::id.asc())
+            .into_boxed();
+    if let Some(cursor) = after_id {
+        query = query.filter(crate::schema::admin_logs::id.gt(cursor));
+    }
+    if let Some(excluded) = exclude_id {
+        query = query.filter(crate::schema::admin_logs::id.ne(excluded));
+    }
+    query.load_page(connection, SCHEDULE_AUDIT_PAGE_SIZE).await
 }
 
 pub async fn record(

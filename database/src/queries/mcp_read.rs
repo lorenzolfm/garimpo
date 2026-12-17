@@ -55,6 +55,7 @@ pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::projects::ta
 pair_not_equal!(crate::schema::jobs::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::jobs::table, crate::schema::projects::table);
 pair_not_equal!(crate::schema::runs::table, crate::schema::projects::table);
+pair_not_equal!(crate::schema::insights::table, crate::schema::projects::table);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
@@ -220,9 +221,9 @@ pub async fn get_project_refs_by_ids(
     if project_ids.is_empty() {
         return Ok(Vec::new());
     }
-    assert!(project_ids.len() <= usize::from(PAGE_LIMIT_MAX));
+    assert!(project_ids.len() <= usize::from(PAGE_LIMIT_MAX) * 2);
     let count = u16::try_from(project_ids.len())
-        .unwrap_or_else(|_| unreachable!("bounded by PAGE_LIMIT_MAX"));
+        .unwrap_or_else(|_| unreachable!("bounded by 2 * PAGE_LIMIT_MAX"));
     crate::schema::projects::table
         .filter(crate::schema::projects::id.eq_any(project_ids))
         .select(ProjectRefRow::as_select())
@@ -570,4 +571,355 @@ pub async fn list_unacknowledged_crashes(
         })
         .collect();
     Ok((crashes, next_before_id))
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::targets, check_for_backend(diesel::pg::Pg))]
+pub struct TargetNameRow {
+    pub id: crate::types::TargetId,
+    pub name: crate::types::TargetName,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::targets, check_for_backend(diesel::pg::Pg))]
+struct JoinedTargetRow {
+    #[diesel(embed)]
+    target: crate::queries::projects::TargetRow,
+    #[diesel(embed)]
+    project: ProjectRefRow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetWithProjectRow {
+    pub target: crate::queries::projects::TargetRow,
+    pub project_public_id: crate::types::Uuidv7,
+    pub project_slug: crate::types::ProjectSlug,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+struct BatchJobRunRefRow {
+    pub public_id: crate::types::Uuidv7,
+    pub head_sha: crate::types::Commit,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct JoinedBatchJobRow {
+    #[diesel(embed)]
+    job: crate::queries::runs::JobRow,
+    #[diesel(embed)]
+    run: BatchJobRunRefRow,
+    #[diesel(embed)]
+    project: ProjectRefRow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchJobWithRunRow {
+    pub job: crate::queries::runs::JobRow,
+    pub run_public_id: crate::types::Uuidv7,
+    pub head_sha: crate::types::Commit,
+    pub project_public_id: crate::types::Uuidv7,
+    pub project_slug: crate::types::ProjectSlug,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+struct InsightProjectRefRow {
+    pub public_id: crate::types::Uuidv7,
+    pub slug: crate::types::ProjectSlug,
+    pub github_owner: crate::types::GithubLogin,
+    pub github_repo: crate::types::GithubRepoName,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
+struct InsightFieldsRow {
+    pub id: crate::types::InsightId,
+    pub public_id: crate::types::Uuidv7,
+    pub metric: crate::types::insights::InsightMetric,
+    pub scope_kind: crate::types::insights::InsightScopeKind,
+    pub scope_value: Option<crate::types::NonEmptyText>,
+    pub title: crate::types::insights::InsightTitle,
+    pub action: crate::types::insights::InsightAction,
+    pub state: crate::types::insights::InsightState,
+    pub baseline_value: f64,
+    pub baseline_window_start: time::OffsetDateTime,
+    pub baseline_window_end: time::OffsetDateTime,
+    pub baseline_sample_count: crate::types::NonNegativeInteger,
+    pub result_value: Option<f64>,
+    pub result_window_start: Option<time::OffsetDateTime>,
+    pub result_window_end: Option<time::OffsetDateTime>,
+    pub result_sample_count: Option<crate::types::NonNegativeInteger>,
+    pub threshold_ratio: f64,
+    pub reflect_window_days: crate::types::PositiveSmallint,
+    pub reflect_min_runs: crate::types::PositiveInteger,
+    pub github_issue_number: Option<crate::types::PositiveInteger>,
+    pub tracking_started_at: Option<time::OffsetDateTime>,
+    pub evaluated_at: Option<time::OffsetDateTime>,
+    pub created_at: time::OffsetDateTime,
+    pub updated_at: time::OffsetDateTime,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
+struct JoinedInsightRow {
+    #[diesel(embed)]
+    insight: InsightFieldsRow,
+    #[diesel(embed)]
+    project: InsightProjectRefRow,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct McpInsightRow {
+    pub id: crate::types::InsightId,
+    pub public_id: crate::types::Uuidv7,
+    pub project_public_id: crate::types::Uuidv7,
+    pub project_slug: crate::types::ProjectSlug,
+    pub github_owner: crate::types::GithubLogin,
+    pub github_repo: crate::types::GithubRepoName,
+    pub metric: crate::types::insights::InsightMetric,
+    pub scope_kind: crate::types::insights::InsightScopeKind,
+    pub scope_value: Option<crate::types::NonEmptyText>,
+    pub title: crate::types::insights::InsightTitle,
+    pub action: crate::types::insights::InsightAction,
+    pub state: crate::types::insights::InsightState,
+    pub baseline_value: f64,
+    pub baseline_window_start: time::OffsetDateTime,
+    pub baseline_window_end: time::OffsetDateTime,
+    pub baseline_sample_count: crate::types::NonNegativeInteger,
+    pub result_value: Option<f64>,
+    pub result_window_start: Option<time::OffsetDateTime>,
+    pub result_window_end: Option<time::OffsetDateTime>,
+    pub result_sample_count: Option<crate::types::NonNegativeInteger>,
+    pub threshold_ratio: f64,
+    pub reflect_window_days: crate::types::PositiveSmallint,
+    pub reflect_min_runs: crate::types::PositiveInteger,
+    pub github_issue_number: Option<crate::types::PositiveInteger>,
+    pub tracking_started_at: Option<time::OffsetDateTime>,
+    pub evaluated_at: Option<time::OffsetDateTime>,
+    pub created_at: time::OffsetDateTime,
+    pub updated_at: time::OffsetDateTime,
+}
+
+pub async fn list_schedules_filtered(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: Option<crate::types::ProjectId>,
+    capacity_unit: Option<&crate::types::CapacityUnitId>,
+    include_disabled: bool,
+    limit: PageLimit,
+) -> Result<crate::Page<crate::queries::schedules::ScheduleRow>, crate::Error> {
+    let mut query = crate::schema::schedules::table
+        .select(crate::queries::schedules::ScheduleRow::as_select())
+        .order(crate::schema::schedules::id.asc())
+        .into_boxed();
+    if let Some(pid) = project_id {
+        query = query.filter(crate::schema::schedules::project_id.eq(pid));
+    }
+    if let Some(unit) = capacity_unit {
+        query = query.filter(crate::schema::schedules::capacity_unit.eq(unit));
+    }
+    if !include_disabled {
+        query = query.filter(crate::schema::schedules::enabled.eq(true));
+    }
+    query.load_page(connection, limit.get()).await
+}
+
+pub async fn list_upcoming_slots_filtered(
+    connection: &mut crate::ReadConnection<'_>,
+    range_start: time::OffsetDateTime,
+    range_end: time::OffsetDateTime,
+    project_id: Option<crate::types::ProjectId>,
+    capacity_unit: Option<&crate::types::CapacityUnitId>,
+    include_cancelled: bool,
+    limit: PageLimit,
+) -> Result<crate::Page<crate::queries::schedules::SlotRow>, crate::Error> {
+    assert!(range_end > range_start);
+    let mut query = crate::schema::slots::table
+        .filter(
+            crate::schema::slots::starts_at
+                .lt(range_end)
+                .and(crate::schema::slots::ends_at.gt(range_start)),
+        )
+        .order((
+            crate::schema::slots::starts_at.asc(),
+            crate::schema::slots::ends_at.asc(),
+            crate::schema::slots::capacity_unit.asc(),
+            crate::schema::slots::id.asc(),
+        ))
+        .select(crate::queries::schedules::SlotRow::as_select())
+        .into_boxed();
+    if let Some(pid) = project_id {
+        query = query.filter(crate::schema::slots::project_id.eq(pid));
+    }
+    if let Some(unit) = capacity_unit {
+        query = query.filter(crate::schema::slots::capacity_unit.eq(unit));
+    }
+    if !include_cancelled {
+        query = query.filter(crate::schema::slots::status.ne(crate::types::SlotStatus::Cancelled));
+    }
+    query.load_page(connection, limit.get()).await
+}
+
+pub async fn list_fuzz_targets_filtered(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: Option<crate::types::ProjectId>,
+    include_disabled: bool,
+    limit: PageLimit,
+) -> Result<Vec<TargetWithProjectRow>, crate::Error> {
+    let mut query = crate::schema::targets::table
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::targets::project_id.eq(crate::schema::projects::id)),
+        )
+        .filter(crate::schema::targets::kind.eq(crate::types::JobKind::Fuzz))
+        .select(JoinedTargetRow::as_select())
+        .order((
+            crate::schema::projects::slug.asc(),
+            crate::schema::targets::name.asc(),
+            crate::schema::targets::id.asc(),
+        ))
+        .into_boxed();
+    if let Some(pid) = project_id {
+        query = query.filter(crate::schema::targets::project_id.eq(pid));
+    }
+    if !include_disabled {
+        query = query.filter(crate::schema::targets::enabled.eq(true));
+    }
+    let rows = query.load_up_to(connection, limit.get()).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| TargetWithProjectRow {
+            target: row.target,
+            project_public_id: row.project.public_id,
+            project_slug: row.project.slug,
+        })
+        .collect())
+}
+
+pub async fn list_target_names_by_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    target_ids: &[crate::types::TargetId],
+) -> Result<Vec<TargetNameRow>, crate::Error> {
+    if target_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(target_ids.len() <= usize::from(PAGE_LIMIT_MAX));
+    let count = u16::try_from(target_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by PAGE_LIMIT_MAX"));
+    crate::schema::targets::table
+        .filter(crate::schema::targets::id.eq_any(target_ids))
+        .select(TargetNameRow::as_select())
+        .load_at_most(connection, count)
+        .await
+}
+
+pub async fn list_jobs_by_kind_filtered(
+    connection: &mut crate::ReadConnection<'_>,
+    kind: crate::types::JobKind,
+    project_id: Option<crate::types::ProjectId>,
+    before_job_id: Option<crate::types::JobId>,
+    limit: PageLimit,
+) -> Result<(Vec<BatchJobWithRunRow>, Option<crate::types::JobId>), crate::Error> {
+    let mut query = crate::schema::jobs::table
+        .inner_join(
+            crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::runs::project_id.eq(crate::schema::projects::id)),
+        )
+        .filter(crate::schema::jobs::kind.eq(kind))
+        .select(JoinedBatchJobRow::as_select())
+        .order(crate::schema::jobs::id.desc())
+        .into_boxed();
+    if let Some(pid) = project_id {
+        query = query.filter(crate::schema::projects::id.eq(pid));
+    }
+    if let Some(cursor) = before_job_id {
+        query = query.filter(crate::schema::jobs::id.lt(cursor));
+    }
+    let page = query.load_page(connection, limit.get()).await?;
+    let next_before_job_id = page.more_after().map(|row| row.job.id);
+    let jobs = page
+        .into_rows()
+        .into_iter()
+        .map(|row| BatchJobWithRunRow {
+            job: row.job,
+            run_public_id: row.run.public_id,
+            head_sha: row.run.head_sha,
+            project_public_id: row.project.public_id,
+            project_slug: row.project.slug,
+        })
+        .collect();
+    Ok((jobs, next_before_job_id))
+}
+
+pub async fn list_insights_filtered(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: Option<crate::types::ProjectId>,
+    state: Option<crate::types::insights::InsightState>,
+    before_id: Option<crate::types::InsightId>,
+    limit: PageLimit,
+) -> Result<(Vec<McpInsightRow>, Option<crate::types::InsightId>), crate::Error> {
+    let mut query = crate::schema::insights::table
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::insights::project_id.eq(crate::schema::projects::id)),
+        )
+        .select(JoinedInsightRow::as_select())
+        .order(crate::schema::insights::id.desc())
+        .into_boxed();
+    if let Some(pid) = project_id {
+        query = query.filter(crate::schema::insights::project_id.eq(pid));
+    }
+    if let Some(filter_state) = state {
+        query = query.filter(crate::schema::insights::state.eq(filter_state));
+    }
+    if let Some(cursor) = before_id {
+        query = query.filter(crate::schema::insights::id.lt(cursor));
+    }
+    let page = query.load_page(connection, limit.get()).await?;
+    let next_before_id = page.more_after().map(|row| row.insight.id);
+    let insights = page
+        .into_rows()
+        .into_iter()
+        .map(|row| McpInsightRow {
+            id: row.insight.id,
+            public_id: row.insight.public_id,
+            project_public_id: row.project.public_id,
+            project_slug: row.project.slug,
+            github_owner: row.project.github_owner,
+            github_repo: row.project.github_repo,
+            metric: row.insight.metric,
+            scope_kind: row.insight.scope_kind,
+            scope_value: row.insight.scope_value,
+            title: row.insight.title,
+            action: row.insight.action,
+            state: row.insight.state,
+            baseline_value: row.insight.baseline_value,
+            baseline_window_start: row.insight.baseline_window_start,
+            baseline_window_end: row.insight.baseline_window_end,
+            baseline_sample_count: row.insight.baseline_sample_count,
+            result_value: row.insight.result_value,
+            result_window_start: row.insight.result_window_start,
+            result_window_end: row.insight.result_window_end,
+            result_sample_count: row.insight.result_sample_count,
+            threshold_ratio: row.insight.threshold_ratio,
+            reflect_window_days: row.insight.reflect_window_days,
+            reflect_min_runs: row.insight.reflect_min_runs,
+            github_issue_number: row.insight.github_issue_number,
+            tracking_started_at: row.insight.tracking_started_at,
+            evaluated_at: row.insight.evaluated_at,
+            created_at: row.insight.created_at,
+            updated_at: row.insight.updated_at,
+        })
+        .collect();
+    Ok((insights, next_before_id))
 }

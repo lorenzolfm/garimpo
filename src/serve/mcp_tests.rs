@@ -167,7 +167,15 @@ async fn missing_wrong_expired_and_revoked_tokens_get_401_and_read_token_cannot_
     let (status, _, _) = post_mcp(&router, Some(&expiring_token), &ping).await;
     assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
 
-    for write_tool in ["trigger_run", "rerun_job", "cancel_run", "acknowledge_crash"] {
+    for write_tool in [
+        "trigger_run",
+        "rerun_job",
+        "cancel_run",
+        "acknowledge_crash",
+        "create_schedule",
+        "book_slot",
+        "cancel_slot",
+    ] {
         let response = call_tool(&router, &active_token, write_tool, serde_json::json!({})).await;
         assert_eq!(
             response["error"]["code"],
@@ -188,7 +196,7 @@ async fn missing_wrong_expired_and_revoked_tokens_get_401_and_read_token_cannot_
         .query_one("SELECT count(*) FROM admin_log_answers WHERE code = 7", &[])
         .await
         .unwrap();
-    assert_eq!(refused.get::<_, i64>(0), 5);
+    assert_eq!(refused.get::<_, i64>(0), 8);
 
     let (status, _, bytes) = post_mcp(
         &router,
@@ -264,7 +272,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     let listed_tools: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(listed_tools["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(listed_tools["result"]["tools"].as_array().unwrap().len(), 10);
 
     let cipher = seal::testing::cipher();
     let features::projects::UpsertProjectOutcome::Upserted(project_enabled) = database::within(
@@ -755,7 +763,16 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         assert!(!all_outputs.contains(forbidden), "leaked sensitive value {forbidden:?}");
     }
 
-    for tool in ["list_projects", "list_runs", "list_workers", "list_crashes"] {
+    for tool in [
+        "list_projects",
+        "list_runs",
+        "list_workers",
+        "list_crashes",
+        "list_schedules",
+        "list_fuzz_targets_and_runs",
+        "list_mutation_runs",
+        "list_insights",
+    ] {
         let over_limit = call_tool(&router, &token, tool, serde_json::json!({ "limit": 51 })).await;
         assert_eq!(
             over_limit["result"]["isError"],
@@ -962,6 +979,966 @@ async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradict
     assert_eq!(tail["has_more_before"], serde_json::json!(true));
     assert_eq!(tail["start_byte"], serde_json::json!((1200 - 1024) * 10));
     assert!(tail["content"].as_str().unwrap().ends_with("FINAL-LINE"), "{tail}");
+
+    closer.close();
+}
+
+async fn upsert_test_project(
+    pool: &database::Pool,
+    slug: &str,
+    repo_id: i64,
+    enabled: bool,
+) -> database::queries::projects::ProjectRow {
+    let features::projects::UpsertProjectOutcome::Upserted(project) = database::within(
+        database::Budget::of(1),
+        features::projects::upsert(
+            pool,
+            database::queries::projects::UpsertProject {
+                slug: slug.parse().unwrap(),
+                github_owner: "lorenzolfm".parse().unwrap(),
+                github_repo: slug.parse().unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(repo_id).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(202).unwrap(),
+                default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+                visibility: database::types::ProjectVisibility::Private,
+                trust_policy: database::types::ci::TrustPolicy::trusted_only(
+                    database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()])
+                        .unwrap(),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled,
+            },
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected project {slug} to upsert");
+    };
+    *project
+}
+
+async fn db_now(client: &tokio_postgres::Client) -> time::OffsetDateTime {
+    let us: i64 = client
+        .query_one("SELECT (extract(epoch FROM now()) * 1000000)::bigint", &[])
+        .await
+        .unwrap()
+        .get(0);
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(us) * 1000).unwrap()
+}
+
+fn rfc3339(at: time::OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339).unwrap()
+}
+
+#[tokio::test]
+async fn schedule_create_slot_booking_conflict_cancellation_and_audit_attribution() {
+    use seal::Open as _;
+
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&test_database).await;
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(pool.clone(), cipher.clone()));
+
+    let reader = mint_read_token(&pool, "observer", "1d").await;
+    let writer = mint_writer(&pool, "planner").await;
+
+    let (status, _, bytes) = post_mcp(
+        &router,
+        Some(&writer),
+        &serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+    )
+    .await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let writer_tools: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(writer_tools["result"]["tools"].as_array().unwrap().len(), 17);
+
+    let project = upsert_test_project(&pool, "garimpo", 301, true).await;
+    let disabled = upsert_test_project(&pool, "archived", 302, false).await;
+    assert!(!disabled.enabled);
+
+    let denied_create = call_tool(
+        &router,
+        &reader,
+        "create_schedule",
+        serde_json::json!({
+            "project": "garimpo",
+            "kind": "fuzz",
+            "capacity_unit": "desktop-0",
+            "days_of_week": 127,
+            "start_minute_of_day": 120,
+            "time_zone": "UTC",
+            "duration_seconds": 3600,
+        }),
+    )
+    .await;
+    assert_eq!(denied_create["error"]["code"], serde_json::json!(-32_003));
+
+    let bad_tz = call_tool(
+        &router,
+        &writer,
+        "create_schedule",
+        serde_json::json!({
+            "project": "garimpo",
+            "kind": "fuzz",
+            "capacity_unit": "desktop-0",
+            "days_of_week": 127,
+            "start_minute_of_day": 120,
+            "time_zone": "Mars/Olympus",
+            "duration_seconds": 3600,
+        }),
+    )
+    .await;
+    assert_eq!(bad_tz["result"]["isError"], serde_json::json!(true));
+    assert!(bad_tz.to_string().contains("unknown IANA time zone"), "{bad_tz}");
+
+    let disabled_sched = call_tool(
+        &router,
+        &writer,
+        "create_schedule",
+        serde_json::json!({
+            "project": "archived",
+            "kind": "fuzz",
+            "capacity_unit": "desktop-0",
+            "days_of_week": 127,
+            "start_minute_of_day": 120,
+            "time_zone": "UTC",
+            "duration_seconds": 3600,
+        }),
+    )
+    .await;
+    assert_eq!(disabled_sched["result"]["isError"], serde_json::json!(true));
+    assert!(disabled_sched.to_string().contains("project disabled"), "{disabled_sched}");
+
+    let created = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "create_schedule",
+            serde_json::json!({
+                "project": "garimpo",
+                "kind": "fuzz",
+                "capacity_unit": "desktop-0",
+                "days_of_week": 127,
+                "start_minute_of_day": 120,
+                "time_zone": "UTC",
+                "duration_seconds": 3600,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(created["actor"], serde_json::json!("mcp:planner"));
+    assert_eq!(created["schedule"]["project_slug"], serde_json::json!("garimpo"));
+    assert_eq!(created["schedule"]["kind"], serde_json::json!("fuzz"));
+    assert_eq!(created["schedule"]["start_time"], serde_json::json!("02:00"));
+    assert!(created["materialized_slots_count"].as_u64().unwrap() >= 30);
+
+    let listed = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "list_schedules",
+            serde_json::json!({
+                "project": "garimpo",
+                "capacity_unit": "desktop-0",
+                "horizon_days": 7,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(listed["schedules"].as_array().unwrap().len(), 1);
+    assert_ne!(listed["upcoming_slots"], serde_json::json!([]));
+
+    let now = db_now(&client).await;
+    let slot_start = now + time::Duration::hours(24);
+    let slot_end = slot_start + time::Duration::hours(2);
+
+    let booked = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "book_slot",
+            serde_json::json!({
+                "project": project.public_id.to_string(),
+                "kind": "mutation",
+                "capacity_unit": "desktop-1",
+                "starts_at": rfc3339(slot_start),
+                "ends_at": rfc3339(slot_end),
+            }),
+        )
+        .await,
+    );
+    assert_eq!(booked["actor"], serde_json::json!("mcp:planner"));
+    assert_eq!(booked["slot"]["status"], serde_json::json!("scheduled"));
+    assert_eq!(booked["slot"]["kind"], serde_json::json!("mutation"));
+    let booked_slot_id = booked["slot"]["public_id"].as_str().unwrap().to_owned();
+
+    let overlap_start = slot_start + time::Duration::hours(1);
+    let overlap_end = slot_end + time::Duration::hours(1);
+    let conflict_rpc = call_tool(
+        &router,
+        &writer,
+        "book_slot",
+        serde_json::json!({
+            "project": "garimpo",
+            "kind": "fuzz",
+            "capacity_unit": "desktop-1",
+            "starts_at": rfc3339(overlap_start),
+            "ends_at": rfc3339(overlap_end),
+        }),
+    )
+    .await;
+    assert_eq!(conflict_rpc["result"]["isError"], serde_json::json!(true), "{conflict_rpc}");
+    let conflict_payload: serde_json::Value =
+        serde_json::from_str(conflict_rpc["result"]["content"][0]["text"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(conflict_payload["error"], serde_json::json!("slot_conflict"));
+    assert_eq!(conflict_payload["conflict"]["capacity_unit"], serde_json::json!("desktop-1"));
+    assert_eq!(
+        conflict_payload["conflict"]["conflicting_slot_public_id"],
+        serde_json::json!(booked_slot_id)
+    );
+    assert!(conflict_payload["conflict"]["conflicting_starts_at"].is_string());
+    assert!(conflict_payload["conflict"]["conflicting_ends_at"].is_string());
+
+    let cancelled = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "cancel_slot",
+            serde_json::json!({ "slot_id": booked_slot_id }),
+        )
+        .await,
+    );
+    assert_eq!(cancelled["actor"], serde_json::json!("mcp:planner"));
+    assert_eq!(cancelled["slot"]["status"], serde_json::json!("cancelled"));
+
+    let rebooked = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "book_slot",
+            serde_json::json!({
+                "project": "garimpo",
+                "kind": "fuzz",
+                "capacity_unit": "desktop-1",
+                "starts_at": rfc3339(overlap_start),
+                "ends_at": rfc3339(overlap_end),
+            }),
+        )
+        .await,
+    );
+    let active_slot_id = rebooked["slot"]["public_id"].as_str().unwrap().to_owned();
+
+    let run_outcome = database::within(
+        database::Budget::of(1),
+        features::runs::trigger_run(
+            &pool,
+            features::runs::TriggerRunRequest {
+                project_public_id: project.public_id,
+                trigger_event: database::types::RunTriggerEvent::Schedule,
+                ref_name: "refs/heads/main".parse().unwrap(),
+                head_sha: "dddddddddddddddddddddddddddddddddddddddd".parse().unwrap(),
+                base_sha: None,
+                pr_number: None,
+                actor: "garimpo[bot]".parse().unwrap(),
+                jobs: vec![features::runs::TriggerJobSpec {
+                    name: "fuzz:parser".parse().unwrap(),
+                    kind: database::types::JobKind::Fuzz,
+                    target_public_id: None,
+                    depends_on: Vec::new(),
+                    required_arch: database::types::WorkerArch::X86_64,
+                    required_labels: Vec::new(),
+                    spec_json: serde_json::json!({}),
+                    max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                }],
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let features::runs::TriggerRunOutcome::Created { run: active_run, .. } = run_outcome else {
+        panic!("expected run");
+    };
+    client
+        .execute(
+            "UPDATE slots SET status = 'active', run_id = $1 WHERE public_id = $2::text::uuid",
+            &[&*active_run.id, &active_slot_id],
+        )
+        .await
+        .unwrap();
+
+    let cancelled_active = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "cancel_slot",
+            serde_json::json!({ "slot_id": active_slot_id }),
+        )
+        .await,
+    );
+    assert_eq!(cancelled_active["slot"]["status"], serde_json::json!("cancelled"));
+    assert_eq!(cancelled_active["slot"]["run_id"], serde_json::json!(*active_run.id));
+    let run_state: String = client
+        .query_one("SELECT state::text FROM runs WHERE id = $1", &[&*active_run.id])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(run_state, "cancelled");
+
+    let audit_rows = client
+        .query(
+            "SELECT l.method::text, a.code, l.body
+             FROM admin_logs l
+             JOIN admin_log_answers a ON a.admin_log_id = l.id
+             WHERE l.method IN (
+               '/garimpo.admin.v1.AdminService/McpCreateSchedule',
+               '/garimpo.admin.v1.AdminService/McpBookSlot',
+               '/garimpo.admin.v1.AdminService/McpCancelSlot'
+             )
+             ORDER BY l.id ASC",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(audit_rows.len(), 9);
+    let mut saw_cancel_audit = false;
+    for row in audit_rows {
+        let method: String = row.get(0);
+        let code: i16 = row.get(1);
+        let sealed: Vec<u8> = row.get(2);
+        let bytes = cipher.open::<seal::AdminLog, Vec<u8>, _>(sealed.as_slice()).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if method.ends_with("/McpCancelSlot") && code == 0 {
+            assert_eq!(body["actor"], serde_json::json!("mcp:planner"));
+            assert_eq!(body["token_name"], serde_json::json!("planner"));
+            assert_eq!(body["tool"], serde_json::json!("cancel_slot"));
+            saw_cancel_audit = true;
+        }
+    }
+    assert!(saw_cancel_audit);
+
+    closer.close();
+}
+
+#[tokio::test]
+async fn shared_hourly_budget_enforced_across_schedule_writes_and_recovers_after_hour() {
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&test_database).await;
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+    let limit = std::num::NonZeroU16::new(3).unwrap();
+    let state = handlers::mcp::McpState::new(pool.clone(), cipher.clone())
+        .with_writes(features::mcp::WriteSettings { runs_per_hour: limit, trigger: None });
+    let router = handlers::mcp::router(state);
+
+    let project = upsert_test_project(&pool, "garimpo", 303, true).await;
+    assert!(project.enabled);
+    let writer = mint_writer(&pool, "budget-agent").await;
+    let second = mint_writer(&pool, "second-agent").await;
+
+    let now = db_now(&client).await;
+    let s1 = now + time::Duration::hours(24);
+    let e1 = s1 + time::Duration::hours(2);
+
+    let sched = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "create_schedule",
+            serde_json::json!({
+                "project": "garimpo",
+                "kind": "fuzz",
+                "capacity_unit": "desktop-0",
+                "days_of_week": 1,
+                "start_minute_of_day": 60,
+                "time_zone": "UTC",
+                "duration_seconds": 1800,
+                "enabled": false,
+            }),
+        )
+        .await,
+    );
+    assert_eq!(sched["schedule"]["enabled"], serde_json::json!(false));
+
+    let booked = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "book_slot",
+            serde_json::json!({
+                "project": "garimpo",
+                "kind": "mutation",
+                "capacity_unit": "desktop-2",
+                "starts_at": rfc3339(s1),
+                "ends_at": rfc3339(e1),
+            }),
+        )
+        .await,
+    );
+    let slot_id = booked["slot"]["public_id"].as_str().unwrap().to_owned();
+
+    let conflicted = call_tool(
+        &router,
+        &writer,
+        "book_slot",
+        serde_json::json!({
+            "project": "garimpo",
+            "kind": "mutation",
+            "capacity_unit": "desktop-2",
+            "starts_at": rfc3339(s1),
+            "ends_at": rfc3339(e1),
+        }),
+    )
+    .await;
+    assert_eq!(conflicted["result"]["isError"], serde_json::json!(true));
+
+    let cancelled = tool_json(
+        &call_tool(&router, &writer, "cancel_slot", serde_json::json!({ "slot_id": slot_id }))
+            .await,
+    );
+    assert_eq!(cancelled["slot"]["status"], serde_json::json!("cancelled"));
+
+    let exhausted = call_tool(
+        &router,
+        &writer,
+        "book_slot",
+        serde_json::json!({
+            "project": "garimpo",
+            "kind": "fuzz",
+            "capacity_unit": "desktop-2",
+            "starts_at": rfc3339(s1 + time::Duration::hours(4)),
+            "ends_at": rfc3339(s1 + time::Duration::hours(6)),
+        }),
+    )
+    .await;
+    assert_eq!(exhausted["result"]["isError"], serde_json::json!(true), "{exhausted}");
+    assert!(exhausted.to_string().contains("hourly budget exhausted"), "{exhausted}");
+
+    let exhausted_logs: i64 = client
+        .query_one("SELECT count(*) FROM admin_log_answers WHERE code = 8", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(exhausted_logs, 1);
+
+    let other_router = handlers::mcp::router(
+        handlers::mcp::McpState::new(pool.clone(), cipher.clone())
+            .with_writes(features::mcp::WriteSettings { runs_per_hour: limit, trigger: None }),
+    );
+    let independent = tool_json(
+        &call_tool(
+            &other_router,
+            &second,
+            "book_slot",
+            serde_json::json!({
+                "project": "garimpo",
+                "kind": "fuzz",
+                "capacity_unit": "desktop-3",
+                "starts_at": rfc3339(s1),
+                "ends_at": rfc3339(e1),
+            }),
+        )
+        .await,
+    );
+    assert_eq!(independent["actor"], serde_json::json!("mcp:second-agent"));
+
+    let second_used_2 = tool_json(
+        &call_tool(
+            &router,
+            &second,
+            "book_slot",
+            serde_json::json!({
+                "project": "garimpo",
+                "kind": "fuzz",
+                "capacity_unit": "desktop-5",
+                "starts_at": rfc3339(s1),
+                "ends_at": rfc3339(e1),
+            }),
+        )
+        .await,
+    );
+    assert_eq!(second_used_2["slot"]["capacity_unit"], serde_json::json!("desktop-5"));
+
+    let (race_a, race_b) = tokio::join!(
+        call_tool(
+            &router,
+            &second,
+            "book_slot",
+            serde_json::json!({
+                "project": "garimpo",
+                "kind": "fuzz",
+                "capacity_unit": "desktop-6",
+                "starts_at": rfc3339(s1),
+                "ends_at": rfc3339(e1),
+            }),
+        ),
+        call_tool(
+            &other_router,
+            &second,
+            "book_slot",
+            serde_json::json!({
+                "project": "garimpo",
+                "kind": "fuzz",
+                "capacity_unit": "desktop-7",
+                "starts_at": rfc3339(s1),
+                "ends_at": rfc3339(e1),
+            }),
+        ),
+    );
+    let race = [race_a, race_b];
+    assert_eq!(
+        race.iter().filter(|response| response["result"]["isError"] == false).count(),
+        1,
+        "{race:?}"
+    );
+    assert!(
+        race.iter().any(|response| response.to_string().contains("hourly budget exhausted")),
+        "{race:?}"
+    );
+
+    let first_us: i64 = client
+        .query_one(
+            "SELECT (extract(epoch FROM min(at)) * 1000000)::bigint
+             FROM admin_logs
+             WHERE method = '/garimpo.admin.v1.AdminService/McpCreateSchedule'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let first =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(first_us) * 1000).unwrap();
+    let later_pool = database::testing::pool_with_clock(
+        test_database.url(),
+        std::num::NonZeroU16::new(4).unwrap(),
+        database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+        std::sync::Arc::new(move || first + time::Duration::HOUR),
+    )
+    .unwrap();
+    let later_router = handlers::mcp::router(
+        handlers::mcp::McpState::new(later_pool, cipher)
+            .with_writes(features::mcp::WriteSettings { runs_per_hour: limit, trigger: None }),
+    );
+    let recovered = tool_json(
+        &call_tool(
+            &later_router,
+            &writer,
+            "book_slot",
+            serde_json::json!({
+                "project": "garimpo",
+                "kind": "fuzz",
+                "capacity_unit": "desktop-4",
+                "starts_at": rfc3339(s1 + time::Duration::hours(24)),
+                "ends_at": rfc3339(s1 + time::Duration::hours(26)),
+            }),
+        )
+        .await,
+    );
+    assert_eq!(recovered["slot"]["capacity_unit"], serde_json::json!("desktop-4"));
+
+    closer.close();
+}
+
+#[tokio::test]
+async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summaries() {
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&test_database).await;
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(
+        pool.clone(),
+        std::sync::Arc::new(seal::testing::cipher()),
+    ));
+    let reader = mint_read_token(&pool, "analyst", "1d").await;
+
+    let project = upsert_test_project(&pool, "garimpo", 304, true).await;
+
+    let fuzz_target_enabled = "01900000-0000-7000-8000-000000000101";
+    let fuzz_target_disabled = "01900000-0000-7000-8000-000000000102";
+    let mutation_target = "01900000-0000-7000-8000-000000000103";
+    for (id, name, kind, enabled) in [
+        (fuzz_target_enabled, "parser", "fuzz", true),
+        (fuzz_target_disabled, "legacy", "fuzz", false),
+        (mutation_target, "workspace", "mutation", true),
+    ] {
+        client
+            .execute(
+                "INSERT INTO targets
+                 (public_id, project_id, name, kind, cpu_millicores, memory_mib,
+                  default_duration_seconds, enabled, created_at, updated_at)
+                 VALUES ($1::text::uuid, $2, $3::text::target_name, $4::text::job_kind, 2000, \
+                  1024, 300, $5, now(), now())",
+                &[&id, &*project.id, &name, &kind, &enabled],
+            )
+            .await
+            .unwrap();
+    }
+
+    let created = database::within(
+        database::Budget::of(1),
+        features::runs::trigger_run(
+            &pool,
+            features::runs::TriggerRunRequest {
+                project_public_id: project.public_id,
+                trigger_event: database::types::RunTriggerEvent::Schedule,
+                ref_name: "refs/heads/main".parse().unwrap(),
+                head_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".parse().unwrap(),
+                base_sha: None,
+                pr_number: None,
+                actor: "garimpo[bot]".parse().unwrap(),
+                jobs: vec![
+                    features::runs::TriggerJobSpec {
+                        name: "fuzz:parser".parse().unwrap(),
+                        kind: database::types::JobKind::Fuzz,
+                        target_public_id: Some(fuzz_target_enabled.parse().unwrap()),
+                        depends_on: Vec::new(),
+                        required_arch: database::types::WorkerArch::X86_64,
+                        required_labels: Vec::new(),
+                        spec_json: serde_json::json!({"target": "parser"}),
+                        max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                    },
+                    features::runs::TriggerJobSpec {
+                        name: "mutation:workspace".parse().unwrap(),
+                        kind: database::types::JobKind::Mutation,
+                        target_public_id: Some(mutation_target.parse().unwrap()),
+                        depends_on: Vec::new(),
+                        required_arch: database::types::WorkerArch::X86_64,
+                        required_labels: Vec::new(),
+                        spec_json: serde_json::json!({"target": "workspace"}),
+                        max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                    },
+                ],
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let features::runs::TriggerRunOutcome::Created { run, jobs, .. } = created else {
+        panic!("expected created run");
+    };
+    let fuzz_job = &jobs[0];
+    let mutation_job = &jobs[1];
+
+    let pairing = database::within(
+        database::Budget::of(1),
+        features::ci_workers::create_pairing_token(
+            &pool,
+            &database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            None,
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                std::time::Duration::from_mins(10),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } = database::within(
+        database::Budget::of(1),
+        features::ci_workers::pair_worker(
+            &pool,
+            pairing.token.as_str(),
+            database::types::WorkerName::try_from("batch-worker").unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(8).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(16_384).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(100_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                true,
+                false,
+                false,
+            ),
+            database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+            true,
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected paired worker");
+    };
+
+    client
+        .execute(
+            "UPDATE runs SET state = 'running', started_at = now(), version = version + 1,
+               updated_at = now()
+             WHERE id = $1",
+            &[&*run.id],
+        )
+        .await
+        .unwrap();
+    for job_id in [*fuzz_job.id, *mutation_job.id] {
+        client
+            .execute(
+                "UPDATE jobs SET state = 'leased', worker_id = $2, lease_id = 1, attempt = 1,
+                   lease_expires_at = now() + INTERVAL '5 minutes', updated_at = now()
+                 WHERE id = $1",
+                &[&job_id, &*worker.id],
+            )
+            .await
+            .unwrap();
+        client
+            .execute(
+                "UPDATE jobs SET state = 'running', started_at = now(), updated_at = now()
+                 WHERE id = $1",
+                &[&job_id],
+            )
+            .await
+            .unwrap();
+    }
+
+    let fuzz_summary = serde_json::json!({
+        "target": "parser",
+        "executions": 1_500_000,
+        "execs_per_sec": 5_000,
+        "coverage_edges": 420,
+        "features": 910,
+        "corpus_files": 85,
+        "corpus_total_bytes": 16_384,
+        "peak_rss_mb": 128,
+        "crash_count": 1,
+    });
+    client
+        .execute(
+            "UPDATE jobs
+             SET state = 'crashed',
+                 lease_expires_at = NULL,
+                 exit_code = 77,
+                 summary_json = $2::text::jsonb,
+                 finished_at = now(),
+                 updated_at = now()
+             WHERE id = $1",
+            &[&*fuzz_job.id, &fuzz_summary.to_string()],
+        )
+        .await
+        .unwrap();
+
+    let crash = database::within(
+        database::Budget::of(1),
+        features::runs::record_artifact(
+            &pool,
+            database::queries::runs::NewJobArtifact {
+                job_id: fuzz_job.id,
+                kind: database::types::ArtifactKind::Crash,
+                relative_path: "crashes/crash-parser-1".parse().unwrap(),
+                size_bytes: database::types::NonNegativeBigint::try_from(64).unwrap(),
+                sha256: database::types::Sha256Digest::from([0x44; 32]),
+                metadata_json: serde_json::json!({ "target": "parser", "signal": "SIGABRT" }),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(crash.kind, database::types::ArtifactKind::Crash);
+
+    let make_mutant = |line: u32, replacement: &str| artifacts::mutants::SurvivingMutant {
+        package: Some("garimpo".to_owned()),
+        file: artifacts::layout::RelativePath::parse("src/parser.rs").unwrap(),
+        span: artifacts::mutants::Span::new(
+            artifacts::mutants::Location { line, column: 4 },
+            artifacts::mutants::Location { line, column: 20 },
+        )
+        .unwrap(),
+        function_name: Some("parse_header".to_owned()),
+        replacement: replacement.to_owned(),
+        genre: Some("FnValue".to_owned()),
+        diff_path: None,
+        diff: Some("--- a/src/parser.rs\n+++ b/src/parser.rs\n".to_owned()),
+    };
+    let report = artifacts::mutants::MutationReport {
+        caught: 40,
+        unviable: 2,
+        timeout: 1,
+        baseline_failed: false,
+        missed_mutants: vec![
+            make_mutant(10, "Ok(true)"),
+            make_mutant(20, "Ok(false)"),
+            make_mutant(30, "Default::default()"),
+        ],
+    };
+    let report_bytes = serde_json::to_vec(&report).unwrap();
+    let report_sha = sha2::Sha256::digest(&report_bytes);
+    let mut sha_array = [0_u8; 32];
+    sha_array.copy_from_slice(&report_sha);
+    let report_path = "mutants/workspace/report.json";
+    let report_artifact = database::within(
+        database::Budget::of(1),
+        features::runs::record_artifact(
+            &pool,
+            database::queries::runs::NewJobArtifact {
+                job_id: mutation_job.id,
+                kind: database::types::ArtifactKind::MutationReport,
+                relative_path: report_path.parse().unwrap(),
+                size_bytes: database::types::NonNegativeBigint::try_from(
+                    i64::try_from(report_bytes.len()).unwrap(),
+                )
+                .unwrap(),
+                sha256: database::types::Sha256Digest::from(sha_array),
+                metadata_json: serde_json::json!({}),
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    client
+        .execute(
+            "INSERT INTO job_artifact_payloads (artifact_id, content) VALUES ($1, $2)",
+            &[&*report_artifact.id, &report_bytes],
+        )
+        .await
+        .unwrap();
+    let mutation_summary = serde_json::json!({
+        "target": "workspace",
+        "report_path": report_path,
+        "tested": report.total(),
+        "total": report.total(),
+        "caught": report.caught,
+        "missed": report.missed(),
+        "timeout": report.timeout,
+        "unviable": report.unviable,
+    });
+    client
+        .execute(
+            "UPDATE jobs
+             SET state = 'succeeded',
+                 lease_expires_at = NULL,
+                 exit_code = 0,
+                 summary_json = $2::text::jsonb,
+                 finished_at = now(),
+                 updated_at = now()
+             WHERE id = $1",
+            &[&*mutation_job.id, &mutation_summary.to_string()],
+        )
+        .await
+        .unwrap();
+
+    client
+        .execute(
+            "INSERT INTO insights (
+               public_id, project_id, metric, scope_kind, scope_value, title, action,
+               baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count,
+               threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number,
+               state, created_at, updated_at
+             ) VALUES (
+               '01900000-0000-7000-8000-000000000201'::uuidv7, $1,
+               'run_duration_p95'::insight_metric, 'project'::insight_scope_kind, NULL,
+               'Cut PR check duration', 'Warm Attic binary cache',
+               240.0, now() - interval '30 days', now() - interval '1 day', 60,
+               0.1, 7, 50, 42, 'open'::insight_state, now(), now()
+             )",
+            &[&*project.id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO insights (
+               public_id, project_id, metric, scope_kind, scope_value, title, action,
+               baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count,
+               threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number,
+               state, tracking_started_at, result_value, result_window_start, result_window_end,
+               result_sample_count, evaluated_at, created_at, updated_at
+             ) VALUES (
+               '01900000-0000-7000-8000-000000000202'::uuidv7, $1,
+               'failure_rate'::insight_metric, 'check'::insight_scope_kind, 'clippy',
+               'Stabilize clippy check', 'Pin nightly toolchain',
+               0.25, now() - interval '30 days', now() - interval '10 days', 80,
+               0.1, 7, 50, 99, 'improved'::insight_state,
+               now() - interval '9 days', 0.05, now() - interval '8 days', now() - interval '1 day',
+               70, now() - interval '1 hour', now() - interval '10 days', now()
+             )",
+            &[&*project.id],
+        )
+        .await
+        .unwrap();
+
+    let fuzz_default = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "list_fuzz_targets_and_runs",
+            serde_json::json!({ "project": "garimpo" }),
+        )
+        .await,
+    );
+    assert_eq!(fuzz_default["targets"].as_array().unwrap().len(), 1);
+    assert_eq!(fuzz_default["targets"][0]["name"], serde_json::json!("parser"));
+    assert_eq!(fuzz_default["recent_runs"].as_array().unwrap().len(), 1);
+    assert_eq!(fuzz_default["recent_runs"][0]["executions"], serde_json::json!(1_500_000));
+    assert_eq!(fuzz_default["recent_runs"][0]["execs_per_sec"], serde_json::json!(5_000));
+    assert_eq!(fuzz_default["recent_runs"][0]["crashes_found"], serde_json::json!(1));
+    assert_eq!(fuzz_default["recent_runs"][0]["unacknowledged_crashes"], serde_json::json!(1));
+    assert_eq!(fuzz_default["crashes"].as_array().unwrap().len(), 1);
+
+    let fuzz_with_disabled = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "list_fuzz_targets_and_runs",
+            serde_json::json!({ "project": "garimpo", "include_disabled_targets": true }),
+        )
+        .await,
+    );
+    assert_eq!(fuzz_with_disabled["targets"].as_array().unwrap().len(), 2);
+
+    let mutations = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "list_mutation_runs",
+            serde_json::json!({ "project": "garimpo", "survivors_per_run": 2 }),
+        )
+        .await,
+    );
+    assert_eq!(mutations["runs"].as_array().unwrap().len(), 1);
+    let mrun = &mutations["runs"][0];
+    assert_eq!(mrun["target_name"], serde_json::json!("workspace"));
+    assert_eq!(mrun["killed"], serde_json::json!(40));
+    assert_eq!(mrun["surviving"], serde_json::json!(3));
+    assert_eq!(mrun["timeout"], serde_json::json!(1));
+    assert_eq!(mrun["unviable"], serde_json::json!(2));
+    assert_eq!(mrun["tested"], serde_json::json!(46));
+    assert_eq!(mrun["total"], serde_json::json!(46));
+    assert_eq!(mrun["baseline_failed"], serde_json::json!(false));
+    assert_eq!(mrun["top_surviving_mutants"].as_array().unwrap().len(), 2);
+    assert_eq!(mrun["surviving_mutants_truncated"], serde_json::json!(true));
+    assert_eq!(mrun["top_surviving_mutants"][0]["file"], serde_json::json!("src/parser.rs"));
+    assert_eq!(mrun["top_surviving_mutants"][0]["line"], serde_json::json!(10));
+
+    let all_insights = tool_json(
+        &call_tool(&router, &reader, "list_insights", serde_json::json!({ "project": "garimpo" }))
+            .await,
+    );
+    assert_eq!(all_insights["insights"].as_array().unwrap().len(), 2);
+
+    let improved = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "list_insights",
+            serde_json::json!({ "project": "garimpo", "state": "improved" }),
+        )
+        .await,
+    );
+    assert_eq!(improved["insights"].as_array().unwrap().len(), 1);
+    assert_eq!(improved["insights"][0]["status"], serde_json::json!("improved"));
+    assert_eq!(improved["insights"][0]["baseline_value"], serde_json::json!(0.25));
+    assert_eq!(improved["insights"][0]["current_value"], serde_json::json!(0.05));
+    assert_eq!(improved["insights"][0]["github_issue_number"], serde_json::json!(99));
+    assert_eq!(
+        improved["insights"][0]["github_issue_url"],
+        serde_json::json!("https://github.com/lorenzolfm/garimpo/issues/99")
+    );
+
+    let missing_proj = call_tool(
+        &router,
+        &reader,
+        "list_insights",
+        serde_json::json!({ "project": "nonexistent" }),
+    )
+    .await;
+    assert_eq!(missing_proj["result"]["isError"], serde_json::json!(true));
 
     closer.close();
 }

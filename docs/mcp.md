@@ -1,0 +1,387 @@
+# Garimpo MCP Server
+
+`garimpo` exposes a scoped Model Context Protocol (MCP) server over HTTP (`POST /mcp` or `POST /` on `MCP_SOCKET`) so coding agents and operational tools can inspect CI runs, job logs, workers, fuzzing/mutation results, recurring schedules, and Stitch-Loop insights — and, when granted `write` scope, trigger/manage runs, acknowledge crashes, and schedule fuzz/mutation capacity.
+
+## Transport & Protocol
+
+- **Listener:** `MCP_SOCKET` (default `127.0.0.1:8081` in `.env`). Expose only on a private tailnet / VPN (never on the public internet).
+- **HTTP method:** `POST /mcp` (or `POST /`) with `Content-Type: application/json` and `Accept: application/json` (or `application/json, text/event-stream`). `GET` and `DELETE` return `405 Method Not Allowed` after authentication.
+- **Protocol:** JSON-RPC 2.0 over Streamable HTTP.
+- **Supported MCP protocol versions:** `2025-11-25`, `2025-06-18` (default), `2025-03-26`, `2024-11-05`.
+- **Supported JSON-RPC methods:** `initialize`, `ping`, `tools/list`, `tools/call`, and notifications (requests without `id`, which return `202 Accepted`). Unsupported methods return JSON-RPC `-32601`.
+
+## Authentication, Scopes & Token Management
+
+Every request must present a bearer token in `Authorization: Bearer gmcp_<...>`. Missing, malformed, duplicate, unknown, expired, or revoked tokens return `401 Unauthorized` with `WWW-Authenticate: Bearer realm="garimpo-mcp"`.
+
+Only the SHA-256 digest of a token is persisted in `mcp_tokens`; the plaintext token is printed once at creation time. Mint one token per agent or machine so logs, audit records, and rate limits stay isolated.
+
+### Scopes
+
+| Scope | Visible in `tools/list` | Allowed tools |
+| --- | --- | --- |
+| `read` | 10 read tools | All 10 read-only tools. Calling any write tool returns JSON-RPC error `-32003` (`forbidden`) and logs a `PermissionDenied` audit row. |
+| `write` | All 17 tools | All 10 read tools plus all 7 write tools, subject to the shared rolling hourly write budget and per-tool preconditions. |
+
+### CLI Commands
+
+Run token administration commands against the configured `DATABASE_URL`:
+
+```sh
+# Mint a read-only token (TTL: 1s..=30d, default 7d)
+garimpo admin mcp-token create --name claude-desktop --scope read --ttl 7d
+
+# Mint a write-scoped token
+garimpo admin mcp-token create --name lune-agent --scope write --ttl 7d
+
+# List active, expired, and revoked tokens
+garimpo admin mcp-token list
+
+# Revoke a token by agent name (takes effect immediately on the next request)
+garimpo admin mcp-token revoke --name claude-desktop
+```
+
+Token names must be lowercase alphanumeric words joined by `.`, `_`, or `-` (at most 64 bytes).
+
+## Rate Limits & Hourly Write Budget
+
+1. **Per-token call rate limit:** 60 HTTP requests per rolling minute per token (`CALLS_PER_MINUTE_MAX = 60`). Exceeding the limit returns `429 Too Many Requests` with a `Retry-After` header and `retry_after_seconds` JSON field.
+2. **Per-token rolling hourly write budget:** Controlled by `MCP_RUNS_PER_HOUR` (positive integer, default `10`). A token may complete at most `MCP_RUNS_PER_HOUR` budgeted write actions in any rolling 1-hour window across all server instances:
+   - Budgeted tools: `trigger_run`, `rerun_job`, `create_schedule`, `book_slot`, `cancel_slot`.
+   - Non-budgeted cleanup tools: `cancel_run`, `acknowledge_crash` (still require `write` scope and write audit rows).
+   - Refused, invalid, or conflicting write calls do **not** consume the hourly budget.
+   - Budget checks execute inside PostgreSQL `SERIALIZABLE` transactions so concurrent requests across replicas cannot exceed the cap.
+
+## Audit Trail & Security Controls
+
+- **Structured request logs:** Every MCP call logs `token_name`, `token_scope`, `method`, `tool`, and `outcome`.
+- **Immutable audit log (`admin_logs` + `admin_log_answers`):** Every write tool call — whether it succeeds, fails scope validation, fails argument validation, hits the hourly budget, conflicts, or is refused — inserts a row into `admin_logs` (method `/garimpo.admin.v1.AdminService/Mcp<ToolName>`) with an AES-256-GCM sealed JSON body containing:
+  - `actor`: `"mcp:<token-name>"`
+  - `token_name`: agent token name
+  - `token_id`: token public UUIDv7
+  - `tool`: MCP tool name
+  - `arguments` (omitted when the serialized audit payload would exceed 64 KiB, with `arguments_omitted: true`)
+  and an answer code in `admin_log_answers` (`0` = Ok, `3` = InvalidArgument, `5` = NotFound, `6` = AlreadyExists, `7` = PermissionDenied, `8` = ResourceExhausted, `9` = FailedPrecondition). Database triggers (`admin_logs_kept`) prevent updates, deletes, or truncates.
+- **Run-page attribution (`mcp_run_actions`):** Successful `trigger_run`, `rerun_job`, `cancel_run`, and `acknowledge_crash` calls also insert into `mcp_run_actions` so the web UI displays recent agent actions and names on the run page.
+- **Prompt-injection notice:** Server instructions and every tool description explicitly mark logs, commit messages, branch names, and artifact metadata as untrusted text, not instructions.
+- **No secret exposure:** Tool outputs never include project secrets, pairing tokens, worker bearer tokens, MCP tokens, or sealed ciphertexts.
+
+## Read Tools (`read` or `write` scope)
+
+All list tools reject unknown arguments (`additionalProperties: false`) and bound page sizes to `1..=50` (default `25`).
+
+### `list_projects`
+
+List registered projects and their fuzz/mutation targets.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `include_disabled` | boolean | no | `false` | Include disabled projects. |
+| `after` | integer (`>= 1`) | no | — | Keyset cursor from a previous `next_after`. |
+| `limit` | integer (`1..=50`) | no | `25` | Maximum projects to return. |
+
+**Returns:** `{ projects: [{ id, public_id, slug, github_owner, github_repo, default_branch, visibility, default_labels, enabled, targets: [{ public_id, name, kind, enabled }], created_at, updated_at }], next_after }`.
+
+### `list_runs`
+
+List CI runs newest-first with optional filters.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `project` | string | no | — | Project slug or `public_id` (UUIDv7). |
+| `branch` | string | no | — | Short branch name (e.g. `main`) or full ref (`refs/heads/main`). |
+| `state` | string | no | — | One of `pending`, `running`, `succeeded`, `failed`, `cancelled`. |
+| `before_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_before_id`. |
+| `limit` | integer (`1..=50`) | no | `25` | Maximum runs to return. |
+
+**Returns:** `{ runs: [{ id, public_id, project_public_id, project_slug, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state, cancel_reason, created_at, started_at, finished_at, updated_at }], next_before_id }`.
+
+### `get_run`
+
+Fetch one CI run with its jobs, assigned worker names, and artifact metadata.
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `run_id` | string | yes | Run `public_id` (UUIDv7) or numeric run `id`. |
+
+**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, exit_code, summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
+
+### `job_log`
+
+Read a job's log in tail mode (default) or byte-range mode, strictly capped at `65536` bytes (64 KiB) per call with UTF-8 boundary alignment and paging hints.
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `job_id` | string | yes | Job `public_id` (UUIDv7) or numeric job `id`. |
+| `start_byte` | integer (`>= 0`) | no | Zero-based byte offset for range mode. Omit for tail mode. |
+| `max_bytes` | integer (`1..=65536`) | no | Maximum bytes to return (capped at 65536). Cannot be combined with `tail_bytes`. |
+| `tail_bytes` | integer (`1..=65536`) | no | Bytes from the end of the log in tail mode. Cannot be combined with `start_byte` or `max_bytes`. |
+
+**Returns:** `{ job_id, job_public_id, content, start_byte, end_byte, total_bytes, returned_bytes, truncated, has_more_before, has_more_after, next_offset, prev_range, paging_hint }`.
+
+### `list_workers`
+
+List CI workers, hardware capabilities, labels, online status, and active jobs.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `online_only` | boolean | no | `false` | Return only online workers. Cannot be combined with `include_revoked: true`. |
+| `include_revoked` | boolean | no | `false` | Include revoked workers. |
+| `after_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_after_id`. |
+| `limit` | integer (`1..=50`) | no | `25` | Maximum workers to return. |
+
+**Returns:** `{ workers: [{ id, name, online, status, os, arch, cpu_cores, memory_mib, disk_free_mib, capabilities: { nix, nix_eval_jobs, podman, docker, attic }, labels, max_concurrency, paused, accepting_work, current_jobs: [{ job_id, job_public_id, run_public_id, name, kind, state, started_at }], created_at, last_heartbeat_at }], next_after_id }`.
+
+### `list_crashes`
+
+List unacknowledged fuzz crash artifacts newest-first.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `project` | string | no | — | Project slug or `public_id` (UUIDv7). |
+| `before_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_before_id`. |
+| `limit` | integer (`1..=50`) | no | `25` | Maximum crashes to return. |
+
+**Returns:** `{ crashes: [{ id, public_id, project_public_id, project_slug, run_public_id, job_id, job_public_id, job_name, relative_path, size_bytes, sha256, metadata_json, created_at }], next_before_id }`.
+
+### `list_schedules`
+
+List recurring fuzz/mutation schedules and upcoming agenda slots per project and capacity unit.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `project` | string | no | — | Project slug or `public_id` (UUIDv7). |
+| `capacity_unit` | string | no | — | Filter by capacity unit identifier (e.g. `desktop-0`). |
+| `include_disabled` | boolean | no | `false` | Include disabled recurring schedules. |
+| `horizon_days` | integer (`1..=90`) | no | `7` | Days ahead from now for `upcoming_slots`. |
+| `include_cancelled` | boolean | no | `false` | Include cancelled slots in `upcoming_slots`. |
+| `limit` | integer (`1..=50`) | no | `25` | Maximum schedules and maximum upcoming slots returned. |
+
+**Returns:** `{ schedules: [{ public_id, project_public_id, project_slug, kind, capacity_unit, days_of_week, days, start_minute_of_day, start_time, time_zone, duration_seconds, enabled, created_at, updated_at }], upcoming_slots: [{ public_id, schedule_public_id, schedule_date, project_public_id, project_slug, kind, capacity_unit, starts_at, ends_at, status, run_id, run_public_id, created_at, updated_at }], window_start, window_end, schedules_truncated, slots_truncated }`.
+
+### `list_fuzz_targets_and_runs`
+
+Summarize configured fuzz targets, recent fuzz runs (with execution counts, execs/sec, coverage edges, corpus metrics, and crash counts), and recent unacknowledged crashes.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `project` | string | no | — | Project slug or `public_id` (UUIDv7). |
+| `include_disabled_targets` | boolean | no | `false` | Include disabled fuzz targets in `targets`. |
+| `before_job_id` | integer (`>= 1`) | no | — | Cursor for `recent_runs` from a previous `next_before_job_id`. |
+| `limit` | integer (`1..=50`) | no | `25` | Maximum items per section (`targets`, `recent_runs`, `crashes`). |
+
+**Returns:** `{ targets: [{ public_id, project_public_id, project_slug, name, cpu_millicores, memory_mib, default_duration_seconds, enabled, updated_at }], recent_runs: [{ job_id, job_public_id, run_id, run_public_id, project_public_id, project_slug, target_name, job_name, head_sha, state, executions, execs_per_sec, coverage_edges, features, corpus_files, corpus_total_bytes, peak_rss_mb, crashes_found, unacknowledged_crashes, created_at, started_at, finished_at }], crashes, next_before_job_id }`.
+
+### `list_mutation_runs`
+
+Summarize recent mutation runs newest-first with killed vs surviving mutant counts and top surviving mutants.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `project` | string | no | — | Project slug or `public_id` (UUIDv7). |
+| `before_job_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_before_job_id`. |
+| `limit` | integer (`1..=50`) | no | `25` | Maximum mutation runs to return. |
+| `survivors_per_run` | integer (`1..=25`) | no | `10` | Maximum surviving mutants included per run. |
+
+**Returns:** `{ runs: [{ job_id, job_public_id, run_id, run_public_id, project_public_id, project_slug, target_name, job_name, head_sha, state, killed, surviving, timeout, unviable, tested, total, baseline_failed, top_surviving_mutants: [{ package, file, line, column, function_name, replacement, genre }], surviving_mutants_truncated, created_at, started_at, finished_at }], next_before_job_id }`.
+
+### `list_insights`
+
+List tracked Stitch-Loop CI performance insights with lifecycle status, baseline and evaluated metric values, and linked GitHub issues.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `project` | string | no | — | Project slug or `public_id` (UUIDv7). |
+| `state` | string | no | — | Filter by `open`, `tracking`, `improved`, `no_change`, or `worse`. |
+| `before_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_before_id`. |
+| `limit` | integer (`1..=50`) | no | `25` | Maximum insights to return. |
+
+**Returns:** `{ insights: [{ id, public_id, project_public_id, project_slug, github_owner, github_repo, metric, scope_kind, scope_value, title, action, status, baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, current_value, current_window_start, current_window_end, current_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, github_issue_url, tracking_started_at, evaluated_at, created_at, updated_at }], next_before_id }`.
+
+## Write Tools (`write` scope only)
+
+All write tools require an active, non-revoked, non-expired `write`-scoped token and write an immutable audit row to `admin_logs`.
+
+### `trigger_run`
+
+Start a manual CI run for a verified, trusted GitHub push. Shares the rolling hourly budget (`MCP_RUNS_PER_HOUR`).
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `project` | string | yes | Enabled project slug or `public_id` (UUIDv7). |
+| `ref` | string | yes | Branch name (`main` or `refs/heads/main`) or full 40-char commit SHA. |
+
+**Preconditions:** Requires an enabled project, configured GitHub App + webhook, GitHub ref resolution matching the project repository, and a recorded signed push webhook from a sender still trusted by both `GITHUB_TRUSTED_SENDERS` and the project's trust policy. Explicit SHAs run under `refs/commits/<sha>`.
+
+**Returns:** `{ run_id }`.
+
+### `rerun_job`
+
+Requeue an eligible job. Shares the rolling hourly budget (`MCP_RUNS_PER_HOUR`).
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `job_id` | string | yes | Job `public_id` (UUIDv7) or numeric job `id`. |
+
+**Preconditions:** Project and job target (if any) must be enabled, job must be in a rerunnable state, dependencies must be satisfied, and attempt count must be below `max_attempts`.
+
+**Returns:** `{ run_id }`.
+
+### `cancel_run`
+
+Cancel an active CI run. Does not consume the hourly write budget.
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `run_id` | string | yes | Run `public_id` (UUIDv7) or numeric run `id`. |
+
+**Returns:** `{ run_id }`.
+
+### `acknowledge_crash`
+
+Acknowledge one unacknowledged crash artifact. Does not consume the hourly write budget.
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `artifact_id` | string | yes | Crash artifact `public_id` (UUIDv7) from `list_crashes` or `list_fuzz_targets_and_runs`. |
+
+**Returns:** `{ run_id }`.
+
+### `create_schedule`
+
+Create a recurring fuzz or mutation schedule and materialize its upcoming agenda slots (35-day horizon). Shares the rolling hourly budget (`MCP_RUNS_PER_HOUR`).
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `project` | string | yes | — | Enabled project slug or `public_id` (UUIDv7). |
+| `kind` | string | yes | — | `"fuzz"` or `"mutation"`. |
+| `capacity_unit` | string | yes | — | Lowercase ASCII letters, digits, `-`, or `_` (1..=64 bytes, starting/ending with alphanumeric). |
+| `days_of_week` | integer (`1..=127`) | yes | — | Bitmask: Mon=1, Tue=2, Wed=4, Thu=8, Fri=16, Sat=32, Sun=64. |
+| `start_minute_of_day` | integer (`0..=1439`) | yes | — | Minutes after midnight in `time_zone` (e.g. `120` for `02:00`). |
+| `time_zone` | string | yes | — | Valid IANA time zone name (e.g. `UTC`, `America/Sao_Paulo`). |
+| `duration_seconds` | integer (`1..=86400`) | yes | — | Slot duration in seconds (at most 24 hours). |
+| `enabled` | boolean | no | `true` | Enable immediately and materialize upcoming slots. |
+
+**Returns:** `{ schedule, materialized_slots_count, materialized_slots, actor }` where `actor` is `"mcp:<token-name>"`.
+
+**Conflict response (`isError: true`):** If any materialized occurrence overlaps an existing holding slot on the same `capacity_unit`, the tool returns structured JSON:
+
+```json
+{
+  "error": "slot_conflict",
+  "message": "capacity unit desktop-0 already has an overlapping slot",
+  "conflict": {
+    "capacity_unit": "desktop-0",
+    "conflicting_slot_public_id": "01900000-0000-7000-8000-000000000031",
+    "conflicting_starts_at": "2026-12-20T02:00:00Z",
+    "conflicting_ends_at": "2026-12-20T06:00:00Z"
+  }
+}
+```
+
+### `book_slot`
+
+Book a one-off fuzz or mutation agenda slot. Shares the rolling hourly budget (`MCP_RUNS_PER_HOUR`).
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `project` | string | yes | Enabled project slug or `public_id` (UUIDv7). |
+| `kind` | string | yes | `"fuzz"` or `"mutation"`. |
+| `capacity_unit` | string | yes | Capacity unit identifier. |
+| `starts_at` | string | yes | RFC 3339 start timestamp (e.g. `2026-12-20T02:00:00Z`). |
+| `ends_at` | string | yes | RFC 3339 end timestamp strictly after `starts_at`, in the future, and within 24 hours of `starts_at`. |
+
+**Returns:** `{ slot, actor }` where `actor` is `"mcp:<token-name>"`. On overlap, returns `isError: true` with the structured `slot_conflict` JSON shown above.
+
+### `cancel_slot`
+
+Cancel a `scheduled` or `active` agenda slot (also cancelling its running batch run if active) with audit attribution (`mcp:<token-name>`). Shares the rolling hourly budget (`MCP_RUNS_PER_HOUR`).
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `slot_id` | string | yes | Slot `public_id` (UUIDv7) from `list_schedules`, `create_schedule`, or `book_slot`. |
+
+**Returns:** `{ slot, actor }` where `actor` is `"mcp:<token-name>"`. Returns an error if the slot is not found or is already terminal (`completed` or `missed`).
+
+## Client Configuration
+
+Replace `https://garimpo-mcp.tailnet.ts.net/mcp` with your tailnet MCP URL (or `http://127.0.0.1:8081/mcp` for local development) and supply each machine's minted token from your secret manager (for example, `sops-nix`).
+
+### Claude Code
+
+Project or user `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "garimpo": {
+      "type": "http",
+      "url": "https://garimpo-mcp.tailnet.ts.net/mcp",
+      "headers": {
+        "Authorization": "Bearer ${GARIMPO_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+Or via CLI:
+
+```sh
+claude mcp add --transport http garimpo https://garimpo-mcp.tailnet.ts.net/mcp \
+  --header "Authorization: Bearer $GARIMPO_MCP_TOKEN"
+```
+
+### Codex
+
+Add to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.garimpo]
+url = "https://garimpo-mcp.tailnet.ts.net/mcp"
+bearer_token_env_var = "GARIMPO_MCP_TOKEN"
+```
+
+Export `GARIMPO_MCP_TOKEN` in the shell environment (loaded from sops/keychain) before launching `codex`.
+
+### Antigravity
+
+Add to `~/.gemini/antigravity/mcp_config.json` (or your workspace Antigravity MCP config):
+
+```json
+{
+  "mcpServers": {
+    "garimpo": {
+      "serverUrl": "https://garimpo-mcp.tailnet.ts.net/mcp",
+      "headers": {
+        "Authorization": "Bearer ${GARIMPO_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+### lune & Sentinel
+
+For `lune` agents, configure an HTTP MCP server entry pointing at the tailnet endpoint with a dedicated `--name lune-<agent>` token (start with `--scope read`; mint `--scope write` only for agents explicitly authorized to trigger runs or manage overnight schedules):
+
+```json
+{
+  "mcpServers": {
+    "garimpo": {
+      "type": "http",
+      "url": "https://garimpo-mcp.tailnet.ts.net/mcp",
+      "headers": {
+        "Authorization": "Bearer ${GARIMPO_MCP_TOKEN}"
+      }
+    }
+  }
+}
+```
+
+For `garimpo sentinel` (the built-in monitoring loop), pass the endpoint and token file via environment variables:
+
+```sh
+GARIMPO_MCP_URL=https://garimpo-mcp.tailnet.ts.net/mcp
+GARIMPO_MCP_TOKEN_FILE=/run/secrets/garimpo-sentinel-mcp-token
+```
