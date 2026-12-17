@@ -1304,9 +1304,19 @@ pub async fn read_runs_for_watch(
     Ok(results)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunListFilters {
+    pub project_id: Option<crate::types::ProjectId>,
+    pub state: Option<crate::types::RunState>,
+    pub ref_name: Option<crate::types::GitRefName>,
+    pub trigger_event: Option<crate::types::RunTriggerEvent>,
+    pub actor: Option<crate::types::GithubActor>,
+    pub head_sha: Option<crate::types::CommitPrefix>,
+}
+
 pub async fn list_runs(
     connection: &mut crate::ReadConnection<'_>,
-    project_id: Option<crate::types::ProjectId>,
+    filters: &RunListFilters,
     before_id: Option<crate::types::RunId>,
     limit: std::num::NonZeroU16,
 ) -> Result<crate::Page<RunRecord>, crate::Error> {
@@ -1320,8 +1330,30 @@ pub async fn list_runs(
         .select(RunRow::as_select())
         .order(crate::schema::runs::id.desc())
         .into_boxed();
-    if let Some(project_id) = project_id {
+    if let Some(project_id) = filters.project_id {
         query = query.filter(crate::schema::runs::project_id.eq(project_id));
+    }
+    if let Some(state) = filters.state {
+        query = query.filter(crate::schema::runs::state.eq(state));
+    }
+    if let Some(ref_name) = &filters.ref_name {
+        query = query.filter(crate::schema::runs::ref_name.eq(ref_name));
+    }
+    if let Some(trigger_event) = filters.trigger_event {
+        query = query.filter(crate::schema::runs::trigger_event.eq(trigger_event));
+    }
+    if let Some(actor) = &filters.actor {
+        query = query.filter(crate::schema::runs::actor.eq(actor));
+    }
+    if let Some(head_sha) = &filters.head_sha {
+        if let Some(exact) = head_sha.exact() {
+            query = query.filter(crate::schema::runs::head_sha.eq(exact));
+        } else {
+            let (lower, upper) = head_sha.range();
+            query = query
+                .filter(crate::schema::runs::head_sha.ge(lower))
+                .filter(crate::schema::runs::head_sha.le(upper));
+        }
     }
     if let Some(cursor) = before_id {
         query = query.filter(crate::schema::runs::id.lt(cursor));

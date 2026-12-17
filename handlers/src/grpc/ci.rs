@@ -134,6 +134,88 @@ impl<T> tonic::codegen::tokio_stream::Stream for ChannelStream<T> {
     }
 }
 
+fn parse_list_runs_filters(
+    request: crate::grpc::whole::public::ListRunsRequest,
+) -> Result<database::queries::ci_runs::RunListFilters, tonic::Status> {
+    let project_id = request
+        .project_id
+        .map(|id| {
+            database::types::ProjectId::try_from(id)
+                .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))
+        })
+        .transpose()?;
+    let state = request
+        .state
+        .map(|raw| match raw {
+            crate::proto::RunState::Pending => Ok(database::types::RunState::Pending),
+            crate::proto::RunState::Running => Ok(database::types::RunState::Running),
+            crate::proto::RunState::Succeeded => Ok(database::types::RunState::Succeeded),
+            crate::proto::RunState::Failed => Ok(database::types::RunState::Failed),
+            crate::proto::RunState::Cancelled => Ok(database::types::RunState::Cancelled),
+            crate::proto::RunState::Unspecified => {
+                Err(tonic::Status::invalid_argument("state must be specified"))
+            },
+        })
+        .transpose()?;
+    let ref_name = request
+        .ref_name
+        .map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(tonic::Status::invalid_argument("ref_name must not be empty"));
+            }
+            let normalized = if trimmed.starts_with("refs/") {
+                trimmed.to_owned()
+            } else {
+                format!("refs/heads/{trimmed}")
+            };
+            database::types::GitRefName::try_from(normalized)
+                .map_err(|error| tonic::Status::invalid_argument(format!("ref_name: {error}")))
+        })
+        .transpose()?;
+    let trigger_event = request
+        .trigger_event
+        .map(|raw| match raw {
+            crate::proto::RunTriggerEvent::Push => Ok(database::types::RunTriggerEvent::Push),
+            crate::proto::RunTriggerEvent::PullRequest => {
+                Ok(database::types::RunTriggerEvent::PullRequest)
+            },
+            crate::proto::RunTriggerEvent::Manual => Ok(database::types::RunTriggerEvent::Manual),
+            crate::proto::RunTriggerEvent::Schedule => {
+                Ok(database::types::RunTriggerEvent::Schedule)
+            },
+            crate::proto::RunTriggerEvent::Idle => Ok(database::types::RunTriggerEvent::Idle),
+            crate::proto::RunTriggerEvent::Unspecified => {
+                Err(tonic::Status::invalid_argument("trigger_event must be specified"))
+            },
+        })
+        .transpose()?;
+    let actor = request
+        .actor
+        .map(|raw| {
+            let trimmed = raw.trim();
+            database::types::GithubActor::try_from(trimmed)
+                .map_err(|error| tonic::Status::invalid_argument(format!("actor: {error}")))
+        })
+        .transpose()?;
+    let head_sha = request
+        .head_sha
+        .map(|mut raw| {
+            raw.make_ascii_lowercase();
+            database::types::CommitPrefix::new(raw.trim())
+                .map_err(|error| tonic::Status::invalid_argument(format!("head_sha: {error}")))
+        })
+        .transpose()?;
+    Ok(database::queries::ci_runs::RunListFilters {
+        project_id,
+        state,
+        ref_name,
+        trigger_event,
+        actor,
+        head_sha,
+    })
+}
+
 fn parse_duration(
     duration: prost_types::Duration,
     field: &str,
@@ -2630,13 +2712,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         request: tonic::Request<crate::grpc::whole::public::ListRunsRequest>,
     ) -> Result<tonic::Response<crate::proto::ListRunsResponse>, tonic::Status> {
         let request = request.into_inner();
-        let project_id = request
-            .project_id
-            .map(|id| {
-                database::types::ProjectId::try_from(id)
-                    .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))
-            })
-            .transpose()?;
         let before_id = request
             .before_id
             .map(|id| {
@@ -2649,7 +2724,8 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             features::ci_runs::LIST_LIMIT_DEFAULT,
             features::ci_runs::LIST_LIMIT_MAX,
         )?;
-        let page = features::ci_runs::list_runs(&self.state.database, project_id, before_id, limit)
+        let filters = parse_list_runs_filters(request)?;
+        let page = features::ci_runs::list_runs(&self.state.database, filters, before_id, limit)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         let next_before_id = page.more_after().map(|run| *run.id);
@@ -4063,6 +4139,103 @@ mod tests {
             assert_eq!(hub.available_permits(), 0, "active state {state:?} must hold permit");
             drop(watcher);
             assert_eq!(hub.available_permits(), 1, "dropping watcher must release permit");
+        }
+    }
+
+    fn parse_list_runs_filters(
+        request: crate::proto::ListRunsRequest,
+    ) -> Result<database::queries::ci_runs::RunListFilters, tonic::Status> {
+        let request = crate::grpc::whole::request(tonic::Request::new(request))?;
+        super::parse_list_runs_filters(request.into_inner())
+    }
+
+    #[test]
+    fn parse_list_runs_filters_accepts_valid_inputs_and_normalizes_refs_and_shas() {
+        let parsed = parse_list_runs_filters(crate::proto::ListRunsRequest {
+            project_id: Some(42),
+            state: Some(crate::proto::RunState::Failed.into()),
+            ref_name: Some(" main ".to_owned()),
+            trigger_event: Some(crate::proto::RunTriggerEvent::PullRequest.into()),
+            actor: Some(" dependabot[bot] ".to_owned()),
+            head_sha: Some(" A1B2C3D ".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(parsed.project_id, Some(database::types::ProjectId::try_from(42).unwrap()));
+        assert_eq!(parsed.state, Some(database::types::RunState::Failed));
+        assert_eq!(
+            parsed.ref_name,
+            Some(database::types::GitRefName::try_from("refs/heads/main").unwrap()),
+        );
+        assert_eq!(parsed.trigger_event, Some(database::types::RunTriggerEvent::PullRequest));
+        assert_eq!(
+            parsed.actor,
+            Some(database::types::GithubActor::try_from("dependabot[bot]").unwrap()),
+        );
+        assert_eq!(parsed.head_sha, Some(database::types::CommitPrefix::new("a1b2c3d").unwrap()),);
+
+        let full_ref = parse_list_runs_filters(crate::proto::ListRunsRequest {
+            ref_name: Some("refs/tags/v1.0.0".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            full_ref.ref_name,
+            Some(database::types::GitRefName::try_from("refs/tags/v1.0.0").unwrap()),
+        );
+    }
+
+    #[test]
+    fn parse_list_runs_filters_rejects_invalid_enums_refs_actors_and_shas() {
+        let reject = |request, field: &str| {
+            let error = parse_list_runs_filters(request).unwrap_err();
+            assert_eq!(error.code(), tonic::Code::InvalidArgument);
+            assert!(error.message().contains(field), "{error}");
+        };
+        reject(
+            crate::proto::ListRunsRequest { project_id: Some(0), ..Default::default() },
+            "project_id",
+        );
+
+        for value in [0, -1, i32::MAX] {
+            reject(
+                crate::proto::ListRunsRequest { state: Some(value), ..Default::default() },
+                "state",
+            );
+            reject(
+                crate::proto::ListRunsRequest { trigger_event: Some(value), ..Default::default() },
+                "trigger_event",
+            );
+        }
+
+        for invalid_ref in ["", "   ", "main..other", "bad ref"] {
+            reject(
+                crate::proto::ListRunsRequest {
+                    ref_name: Some(invalid_ref.to_owned()),
+                    ..Default::default()
+                },
+                "ref_name",
+            );
+        }
+
+        for invalid_actor in ["", "-leading", "two--hyphens", "bad actor"] {
+            reject(
+                crate::proto::ListRunsRequest {
+                    actor: Some(invalid_actor.to_owned()),
+                    ..Default::default()
+                },
+                "actor",
+            );
+        }
+
+        for invalid_sha in ["", "abc", "zzzz", &"a".repeat(41)] {
+            reject(
+                crate::proto::ListRunsRequest {
+                    head_sha: Some(invalid_sha.to_owned()),
+                    ..Default::default()
+                },
+                "head_sha",
+            );
         }
     }
 }

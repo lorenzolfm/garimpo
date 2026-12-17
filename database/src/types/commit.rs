@@ -1,6 +1,11 @@
 pub const COMMIT_DIGITS: usize = 40;
+pub const COMMIT_PREFIX_MIN_DIGITS: usize = 4;
 
 const _: () = assert!(COMMIT_DIGITS == 40);
+const _: () = assert!(COMMIT_PREFIX_MIN_DIGITS >= 1);
+const _: () = assert!(COMMIT_PREFIX_MIN_DIGITS <= COMMIT_DIGITS);
+
+impl diesel::sql_types::SqlOrd for crate::schema::sql_types::GitCommit {}
 
 #[derive(
     Debug,
@@ -17,8 +22,14 @@ const _: () = assert!(COMMIT_DIGITS == 40);
 #[diesel(sql_type = crate::schema::sql_types::GitCommit)]
 pub struct Commit([u8; COMMIT_DIGITS]);
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CommitPrefix(String);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NotACommit;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotACommitPrefix;
 
 impl std::fmt::Display for NotACommit {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -27,6 +38,83 @@ impl std::fmt::Display for NotACommit {
 }
 
 impl std::error::Error for NotACommit {}
+
+impl std::fmt::Display for NotACommitPrefix {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "a commit prefix is {COMMIT_PREFIX_MIN_DIGITS}..={COMMIT_DIGITS} lowercase hex digits",
+        )
+    }
+}
+
+impl std::error::Error for NotACommitPrefix {}
+
+impl CommitPrefix {
+    pub fn new(text: &str) -> Result<Self, NotACommitPrefix> {
+        let len = text.len();
+        if !(COMMIT_PREFIX_MIN_DIGITS..=COMMIT_DIGITS).contains(&len) {
+            return Err(NotACommitPrefix);
+        }
+        if !text.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(NotACommitPrefix);
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn exact(&self) -> Option<Commit> {
+        self.0.as_bytes().first_chunk::<COMMIT_DIGITS>().copied().map(Commit)
+    }
+
+    #[must_use]
+    pub fn range(&self) -> (Commit, Commit) {
+        let bytes = self.0.as_bytes();
+        assert!(bytes.len() >= COMMIT_PREFIX_MIN_DIGITS);
+        assert!(bytes.len() <= COMMIT_DIGITS);
+        let mut lower = [b'0'; COMMIT_DIGITS];
+        let mut upper = [b'f'; COMMIT_DIGITS];
+        lower[..bytes.len()].copy_from_slice(bytes);
+        upper[..bytes.len()].copy_from_slice(bytes);
+        assert!(lower <= upper);
+        (Commit(lower), Commit(upper))
+    }
+}
+
+impl std::fmt::Display for CommitPrefix {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for CommitPrefix {
+    type Err = NotACommitPrefix;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<&str> for CommitPrefix {
+    type Error = NotACommitPrefix;
+
+    fn try_from(text: &str) -> Result<Self, Self::Error> {
+        Self::new(text)
+    }
+}
+
+impl TryFrom<String> for CommitPrefix {
+    type Error = NotACommitPrefix;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::new(&text)
+    }
+}
 
 impl Commit {
     pub const fn new(text: &str) -> Result<Self, NotACommit> {
@@ -135,6 +223,38 @@ mod tests {
             assert_eq!(
                 invalid.parse::<crate::types::commit::Commit>(),
                 Err(crate::types::commit::NotACommit),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn commit_prefix_accepts_4_to_40_hex_digits_and_computes_exact_or_range() {
+        let short: crate::types::commit::CommitPrefix = "a1b2c3d".parse().unwrap();
+        assert_eq!(short.as_str(), "a1b2c3d");
+        assert_eq!(short.exact(), None);
+        let (lower, upper) = short.range();
+        assert_eq!(lower.as_str(), "a1b2c3d000000000000000000000000000000000");
+        assert_eq!(upper.as_str(), "a1b2c3dfffffffffffffffffffffffffffffffff");
+
+        let minimum = super::CommitPrefix::new("ffff").unwrap();
+        let (lower, upper) = minimum.range();
+        assert_eq!(lower.as_str(), "ffff000000000000000000000000000000000000");
+        assert_eq!(upper.as_str(), "ffffffffffffffffffffffffffffffffffffffff");
+        assert_eq!(minimum.exact(), None);
+
+        let full_text = "0123456789abcdef0123456789abcdef01234567";
+        let full: crate::types::commit::CommitPrefix = full_text.parse().unwrap();
+        let exact = full_text.parse().unwrap();
+        assert_eq!(full.exact(), Some(exact));
+        assert_eq!(full.range(), (exact, exact));
+
+        for invalid in
+            ["", "a", "a1b", "a1b2g", "A1B2C3D", "0123456789abcdef0123456789abcdef012345678"]
+        {
+            assert_eq!(
+                invalid.parse::<crate::types::commit::CommitPrefix>(),
+                Err(crate::types::commit::NotACommitPrefix),
                 "{invalid:?}"
             );
         }

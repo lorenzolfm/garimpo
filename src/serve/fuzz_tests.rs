@@ -429,6 +429,7 @@ async fn fuzz_target_planted_crash_reads_back_and_second_run_reuses_corpus() {
             project_id: Some(project.id),
             before_id: None,
             limit: Some(10),
+            ..Default::default()
         })
         .await
         .unwrap()

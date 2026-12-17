@@ -92,6 +92,23 @@ const RERUNNABLE_JOB_STATES = new Set(["failed", "cancelled", "timed_out", "work
 export const RUN_STATES = ["pending", "running", "succeeded", "failed", "cancelled"] as const;
 export type RunStateFilter = (typeof RUN_STATES)[number];
 
+export const RUN_TRIGGERS = ["push", "pull_request", "manual", "schedule", "idle"] as const;
+export type RunTriggerFilter = (typeof RUN_TRIGGERS)[number];
+
+export type RunsFilters = {
+  projectId: string | null;
+  state: RunStateFilter | null;
+  branch: string | null;
+  trigger: RunTriggerFilter | null;
+  actor: string | null;
+  sha: string | null;
+};
+
+const GIT_REF_REST_PATTERN = /^[A-Za-z0-9._/-]+$/;
+const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
+const COMMIT_PREFIX_PATTERN = /^[0-9a-f]{4,40}$/;
+const GIT_REF_MAX_LEN = 255;
+
 export type RunsPaging =
   { state: "more"; nextShow: number } | { state: "capped" } | { state: "complete" };
 
@@ -140,6 +157,97 @@ export function parseRunStateFilter(raw: string | null | undefined): RunStateFil
   }
   const normalized = raw.trim().toLowerCase();
   return RUN_STATES.find((state) => state === normalized) ?? null;
+}
+
+export function parseRunTriggerFilter(raw: string | null | undefined): RunTriggerFilter | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const normalized = raw.trim().toLowerCase().replace(/-/g, "_");
+  return RUN_TRIGGERS.find((trigger) => trigger === normalized) ?? null;
+}
+
+export function triggerFilterParam(trigger: RunTriggerFilter): string {
+  return trigger.replace(/_/g, "-");
+}
+
+export function normalizeBranchFilter(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length === 0 ? null : trimmed;
+}
+
+export function runFilterRef(value: string): string {
+  return value.startsWith("refs/") ? value : `refs/heads/${value}`;
+}
+
+export function isValidBranchFilter(value: string): boolean {
+  const normalized = runFilterRef(value);
+  const rest = normalized.slice("refs/".length);
+  if (
+    rest.length === 0 ||
+    normalized.length > GIT_REF_MAX_LEN ||
+    normalized.includes("..") ||
+    normalized.includes("//") ||
+    normalized.endsWith("/")
+  ) {
+    return false;
+  }
+  return GIT_REF_REST_PATTERN.test(rest);
+}
+
+export function normalizeActorFilter(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  return trimmed.length === 0 ? null : trimmed;
+}
+
+export function isValidActorFilter(value: string): boolean {
+  const base = value.endsWith("[bot]") ? value.slice(0, -"[bot]".length) : value;
+  return GITHUB_LOGIN_PATTERN.test(base) && !base.includes("--");
+}
+
+export function normalizeShaFilter(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const trimmed = raw.trim().toLowerCase();
+  return trimmed.length === 0 ? null : trimmed;
+}
+
+export function isValidShaFilter(value: string): boolean {
+  return COMMIT_PREFIX_PATTERN.test(value);
+}
+
+export function buildRunsUrl(filters: Partial<RunsFilters>, show?: number): string {
+  const params = new URLSearchParams();
+  if (filters.projectId !== undefined && filters.projectId !== null) {
+    params.set("project", filters.projectId);
+  }
+  if (filters.state !== undefined && filters.state !== null) {
+    params.set("state", filters.state);
+  }
+  if (filters.branch !== undefined && filters.branch !== null) {
+    params.set("branch", filters.branch);
+  }
+  if (filters.trigger !== undefined && filters.trigger !== null) {
+    params.set("trigger", triggerFilterParam(filters.trigger));
+  }
+  if (filters.actor !== undefined && filters.actor !== null) {
+    params.set("actor", filters.actor);
+  }
+  if (filters.sha !== undefined && filters.sha !== null) {
+    params.set("sha", filters.sha);
+  }
+  if (show !== undefined) {
+    params.set("show", String(show));
+  }
+  const query = params.toString();
+  return query === "" ? "/runs" : `/runs?${query}`;
 }
 
 export function formatWorkerLabel(

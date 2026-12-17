@@ -49,6 +49,44 @@ describe("runs helpers", () => {
     assert.equal(runsLib.parseRunStateFilter(null), null);
   });
 
+  it("parses and validates trigger, branch, actor, and commit SHA filters and URLs", () => {
+    assert.equal(runsLib.parseRunTriggerFilter("pull_request"), "pull_request");
+    assert.equal(runsLib.parseRunTriggerFilter("pull-request"), "pull_request");
+    assert.equal(runsLib.parseRunTriggerFilter("PUSH"), "push");
+    assert.equal(runsLib.parseRunTriggerFilter("bogus"), null);
+
+    assert.equal(runsLib.isValidBranchFilter("main"), true);
+    assert.equal(runsLib.isValidBranchFilter("refs/heads/main"), true);
+    assert.equal(runsLib.isValidBranchFilter("refs/tags/v1.0.0"), true);
+    assert.equal(runsLib.isValidBranchFilter("main..other"), false);
+    assert.equal(runsLib.isValidBranchFilter("bad ref"), false);
+
+    assert.equal(runsLib.isValidActorFilter("lorenzolfm"), true);
+    assert.equal(runsLib.isValidActorFilter("dependabot[bot]"), true);
+    assert.equal(runsLib.isValidActorFilter("-bad"), false);
+    assert.equal(runsLib.isValidActorFilter("bad--login"), false);
+
+    assert.equal(runsLib.normalizeShaFilter(" A1B2C3D "), "a1b2c3d");
+    assert.equal(runsLib.isValidShaFilter("a1b2c3d"), true);
+    assert.equal(runsLib.isValidShaFilter("a".repeat(40)), true);
+    assert.equal(runsLib.isValidShaFilter("abc"), false);
+    assert.equal(runsLib.isValidShaFilter("zzzz"), false);
+    assert.equal(runsLib.isValidShaFilter("a".repeat(41)), false);
+
+    assert.equal(
+      runsLib.buildRunsUrl({
+        projectId: "42",
+        state: "failed",
+        branch: "main",
+        trigger: "pull_request",
+        actor: "alice",
+        sha: "deadbeef",
+      }),
+      "/runs?project=42&state=failed&branch=main&trigger=pull-request&actor=alice&sha=deadbeef",
+    );
+    assert.equal(runsLib.buildRunsUrl({}), "/runs");
+  });
+
   it("identifies rerunnable job states", () => {
     for (const state of ["failed", "cancelled", "timed_out", "worker_lost"]) {
       assert.equal(runsLib.isRerunnableJob(state), true, `${state} should be rerunnable`);
@@ -217,12 +255,12 @@ describe("runs list page", () => {
     },
   ];
 
-  it("renders the filter bar, filters rows by state, and says how many runs it looked at", () => {
+  it("renders all server-side filter controls and server-returned rows without hiding", () => {
     const { body } = render(runsPage, {
       props: {
         data: {
           pageTitle: "Runs",
-          runs: sampleRuns,
+          runs: [sampleRuns[0]],
           projectSummaries: {
             1: { slug: "garimpo", mode: "gate" },
             2: { slug: "elo", mode: "gate" },
@@ -231,20 +269,60 @@ describe("runs list page", () => {
             { id: "2", slug: "elo" },
             { id: "1", slug: "garimpo" },
           ],
-          filters: { projectId: null, state: "failed" },
+          filters: {
+            projectId: null,
+            state: "failed",
+            branch: "main",
+            trigger: "push",
+            actor: "lorenzolfm",
+            sha: "a1b2c3d",
+          },
           show: 100,
           paging: { state: "more", nextShow: 200 },
           problem: null,
         },
       },
     });
+    assert.match(body, /<form[^>]*method="get"[^>]*action="\/runs"/);
+    for (const name of ["project", "state", "trigger", "branch", "actor", "sha"]) {
+      assert.ok(body.includes(`name="${name}"`), name);
+    }
     assert.match(body, /Filter by project/);
     assert.match(body, /Filter by state/);
+    assert.match(body, /Filter by trigger/);
+    assert.match(body, /Filter by branch or ref/);
+    assert.match(body, /Filter by actor/);
+    assert.match(body, /Filter by commit SHA/);
     assert.match(body, /Clear filters/);
-    assert.match(body, /1 of the 2 runs loaded/);
+    assert.doesNotMatch(body, /runs loaded/);
     assert.match(body, /Load older runs/);
     assert.match(body, /#142/);
     assert.doesNotMatch(body, /#141/);
+  });
+
+  it("renders a clear empty state when active metadata filters match zero runs", () => {
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [],
+          projectSummaries: { 1: { slug: "garimpo", mode: "gate" } },
+          projects: [{ id: "1", slug: "garimpo" }],
+          filters: {
+            projectId: "1",
+            state: "failed",
+            branch: "main",
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+    assert.match(body, /No runs match the current filters\./);
   });
 
   it("renders a fallback project option when filtering by an unlisted project id", () => {
