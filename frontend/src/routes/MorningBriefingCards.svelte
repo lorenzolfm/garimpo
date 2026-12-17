@@ -1,0 +1,538 @@
+<script lang="ts">
+  import { SectionHeading, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import { formatTimestamp } from "$lib/format";
+  import { signalKindLabel, signalKindTone } from "$lib/insights";
+  import { runStateLabel } from "$lib/labels";
+  import { findingSeverityTone, slotStatusTone, type MorningBriefing } from "$lib/morning-briefing";
+  import { shortSha, stateTone } from "$lib/runs";
+
+  interface Props {
+    mode: "checking" | "connected" | "error";
+    briefing?: MorningBriefing;
+    onRetry?: () => void;
+  }
+
+  let { mode, briefing, onRetry }: Props = $props();
+
+  const cardClass = $derived(
+    mode === "error"
+      ? "flex min-h-[196px] flex-col justify-between opacity-75"
+      : "flex min-h-[196px] flex-col justify-between",
+  );
+  const placeholderTone = $derived(mode === "connected" ? "text-fg-secondary" : "text-fg-muted");
+  const linkClass =
+    "inline-flex items-center gap-1 rounded-control text-xs font-medium text-accent " +
+    "transition-colors hover:text-accent-hover";
+  const rowLinkClass =
+    "group flex items-start justify-between gap-3 rounded-control border border-border-subtle " +
+    "bg-surface-subtle px-3 py-2.5 transition-colors hover:border-border-strong " +
+    "hover:bg-surface-elevated";
+  const rowTitleClass = "truncate text-sm font-medium text-fg-primary group-hover:text-accent";
+
+  function failureBadgeLabel(count: number): string {
+    return `${count} recent ${count === 1 ? "failure" : "failures"}`;
+  }
+</script>
+
+{#snippet inlineError(problem: string, retryLabel: string)}
+  <div
+    role="status"
+    class="mt-4 flex flex-col gap-2.5 rounded-control border border-status-error-border
+           bg-status-error-bg px-3.5 py-3 text-xs"
+  >
+    <p class="leading-relaxed text-status-error-text">{problem}</p>
+    {#if onRetry}
+      <div>
+        <button
+          type="button"
+          onclick={onRetry}
+          aria-label={retryLabel}
+          class="inline-flex min-h-9 items-center rounded-control border border-border-default
+                 bg-surface-elevated px-3 py-1.5 text-xs font-medium text-fg-primary
+                 transition-colors hover:border-border-strong hover:bg-surface"
+        >
+          Retry
+        </button>
+      </div>
+    {/if}
+  </div>
+{/snippet}
+
+{#snippet fallbackCopy()}
+  <p class={["mt-5 text-sm leading-relaxed", placeholderTone]}>
+    {#if mode === "error"}
+      Status unavailable while disconnected.
+    {:else}
+      Checking control plane status…
+    {/if}
+  </p>
+{/snippet}
+
+<section
+  aria-label="Morning Briefing"
+  class="mt-6 grid grid-cols-1 gap-5 md:grid-cols-2 lg:grid-cols-6"
+>
+  <SurfaceCard class={[cardClass, "lg:col-span-2"].join(" ")}>
+    <div>
+      <div class="flex items-center justify-between gap-3">
+        <SectionHeading title="Machines & Capacity">
+          {#snippet icon()}
+            <svg
+              class="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <rect width="20" height="8" x="2" y="3" rx="2" />
+              <rect width="20" height="8" x="2" y="13" rx="2" />
+              <line x1="6" x2="6.01" y1="7" y2="7" />
+              <line x1="6" x2="6.01" y1="17" y2="17" />
+            </svg>
+          {/snippet}
+        </SectionHeading>
+        <a href="/machines" class={linkClass}>Machines</a>
+      </div>
+
+      {#if mode === "connected" && briefing}
+        {#if briefing.capacity.status === "error"}
+          {@render inlineError(briefing.capacity.problem, "Retry loading machines and capacity")}
+        {:else if briefing.capacity.data.totalWorkers === 0}
+          <div class="mt-5 space-y-3">
+            <p class="text-sm leading-relaxed text-fg-secondary">
+              No machines paired yet. Pair a worker to start dispatching builds.
+            </p>
+            <a href="/machines" class={linkClass}>Pair a machine</a>
+          </div>
+        {:else}
+          {@const cap = briefing.capacity.data}
+          <div class="mt-5 space-y-4">
+            <div class="flex items-baseline justify-between gap-2">
+              <div>
+                <p class="font-mono text-2xl font-semibold tracking-tight text-fg-primary">
+                  {cap.totalSlots}
+                </p>
+                <p class="text-xs text-fg-muted">
+                  Total concurrency slots ({cap.onlineSlots} ready)
+                </p>
+              </div>
+              <StatusBadge
+                size="sm"
+                tone={cap.online > 0 ? "ok" : "warning"}
+                label={`${cap.online}/${cap.totalWorkers} online`}
+              />
+            </div>
+
+            <dl class="grid grid-cols-3 gap-2">
+              <div
+                class="rounded-control border border-border-subtle bg-surface-subtle px-2.5 py-2"
+              >
+                <dt class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Online</dt>
+                <dd class="mt-0.5 font-mono text-base font-semibold text-status-ok-text">
+                  {cap.online}
+                </dd>
+              </div>
+              <div
+                class="rounded-control border border-border-subtle bg-surface-subtle px-2.5 py-2"
+              >
+                <dt class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">
+                  Draining
+                </dt>
+                <dd class="mt-0.5 font-mono text-base font-semibold text-status-warning-text">
+                  {cap.draining}
+                </dd>
+              </div>
+              <div
+                class="rounded-control border border-border-subtle bg-surface-subtle px-2.5 py-2"
+              >
+                <dt class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">
+                  Offline
+                </dt>
+                <dd class="mt-0.5 font-mono text-base font-semibold text-fg-secondary">
+                  {cap.offline}
+                </dd>
+              </div>
+            </dl>
+          </div>
+        {/if}
+      {:else}
+        {@render fallbackCopy()}
+      {/if}
+    </div>
+  </SurfaceCard>
+
+  <SurfaceCard class={[cardClass, "lg:col-span-2"].join(" ")}>
+    <div>
+      <div class="flex items-center justify-between gap-3">
+        <SectionHeading title="Active & Queued Runs">
+          {#snippet icon()}
+            <svg
+              class="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+            </svg>
+          {/snippet}
+        </SectionHeading>
+        <a href="/runs" class={linkClass}>All runs</a>
+      </div>
+
+      {#if mode === "connected" && briefing}
+        {#if briefing.activeRuns.status === "error"}
+          {@render inlineError(briefing.activeRuns.problem, "Retry loading active runs")}
+        {:else}
+          {@const active = briefing.activeRuns.data}
+          <div class="mt-4 flex flex-wrap items-center gap-2">
+            <StatusBadge
+              size="sm"
+              tone={active.runningCount > 0 ? "info" : "neutral"}
+              label={`${active.runningCount} running`}
+            />
+            <StatusBadge
+              size="sm"
+              tone={active.pendingCount > 0 ? "warning" : "neutral"}
+              label={`${active.pendingCount} queued`}
+            />
+          </div>
+
+          {#if active.items.length === 0}
+            <div class="mt-4 space-y-2.5">
+              <p class="text-sm leading-relaxed text-fg-secondary">
+                Queue is idle. No runs are currently running or waiting for a worker.
+              </p>
+              <a href="/runs" class={linkClass}>Inspect recent runs</a>
+            </div>
+          {:else}
+            <ul class="mt-4 space-y-2">
+              {#each active.items as run (run.id)}
+                <li>
+                  <a href={run.href} class={rowLinkClass}>
+                    <div class="min-w-0 space-y-0.5">
+                      <p
+                        class="truncate text-sm font-medium text-fg-primary group-hover:text-accent"
+                      >
+                        {run.projectSlug}
+                        <span class="font-mono text-xs text-fg-muted">#{run.id}</span>
+                      </p>
+                      <p class="truncate font-mono text-xs text-fg-secondary">
+                        {run.shortRef} · {shortSha(run.headSha)}
+                      </p>
+                    </div>
+                    <StatusBadge
+                      size="sm"
+                      tone={stateTone(run.state)}
+                      label={runStateLabel(run.state)}
+                    />
+                  </a>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
+      {:else}
+        {@render fallbackCopy()}
+      {/if}
+    </div>
+  </SurfaceCard>
+
+  <SurfaceCard class={[cardClass, "lg:col-span-2"].join(" ")}>
+    <div>
+      <div class="flex items-center justify-between gap-3">
+        <SectionHeading title="Default-Branch Failures">
+          {#snippet icon()}
+            <svg
+              class="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <circle cx="12" cy="12" r="10" />
+              <line x1="12" x2="12" y1="8" y2="12" />
+              <line x1="12" x2="12.01" y1="16" y2="16" />
+            </svg>
+          {/snippet}
+        </SectionHeading>
+        <a href="/projects" class={linkClass}>Projects</a>
+      </div>
+
+      {#if mode === "connected" && briefing}
+        {#if briefing.defaultBranchFailures.status === "error"}
+          {@render inlineError(
+            briefing.defaultBranchFailures.problem,
+            "Retry loading default-branch failures",
+          )}
+        {:else}
+          {@const failures = briefing.defaultBranchFailures.data}
+          {#if failures.totalProjects === 0}
+            <div class="mt-5 space-y-3">
+              <p class="text-sm leading-relaxed text-fg-secondary">
+                No projects registered yet. Add a repository to track default-branch health.
+              </p>
+              <a href="/projects" class={linkClass}>Register a project</a>
+            </div>
+          {:else if failures.failureCount === 0}
+            <div class="mt-4 space-y-3">
+              <StatusBadge size="sm" tone="ok" label="All default branches green" />
+              <p class="text-sm leading-relaxed text-fg-secondary">
+                No recent failures on default branches across {failures.totalProjects}
+                {failures.totalProjects === 1 ? "project" : "projects"}.
+              </p>
+            </div>
+          {:else}
+            <div class="mt-4">
+              <StatusBadge
+                size="sm"
+                tone="error"
+                label={failureBadgeLabel(failures.failureCount)}
+              />
+            </div>
+            <ul class="mt-4 space-y-2">
+              {#each failures.items as item (item.id)}
+                <li>
+                  <a href={item.href} class={rowLinkClass}>
+                    <div class="min-w-0 space-y-0.5">
+                      <p
+                        class="truncate text-sm font-medium text-fg-primary group-hover:text-accent"
+                      >
+                        {item.projectSlug}
+                        <span class="font-mono text-xs text-fg-muted">#{item.id}</span>
+                      </p>
+                      <p class="truncate font-mono text-xs text-fg-secondary">
+                        {item.branch} · {shortSha(item.headSha)}
+                      </p>
+                    </div>
+                    <span class="shrink-0 font-mono text-[11px] text-fg-muted">
+                      {formatTimestamp(item.finishedAt ?? item.createdAt)}
+                    </span>
+                  </a>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
+      {:else}
+        {@render fallbackCopy()}
+      {/if}
+    </div>
+  </SurfaceCard>
+
+  <SurfaceCard class={[cardClass, "md:col-span-2 lg:col-span-3"].join(" ")}>
+    <div>
+      <SectionHeading title="Insights & Sentinel Alerts">
+        {#snippet icon()}
+          <svg
+            class="h-4 w-4"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+          </svg>
+        {/snippet}
+      </SectionHeading>
+
+      {#if mode === "connected" && briefing}
+        <div class="mt-5 grid grid-cols-1 gap-5 sm:grid-cols-2">
+          <div class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <h3
+                class="font-mono text-xs font-semibold tracking-wider text-fg-secondary uppercase"
+              >
+                Stitch-Loop Insights
+              </h3>
+              <a href="/insights" class={linkClass}>Insights</a>
+            </div>
+
+            {#if briefing.alerts.insights.status === "error"}
+              {@render inlineError(
+                briefing.alerts.insights.problem,
+                "Retry loading Stitch-Loop insights",
+              )}
+            {:else}
+              {@const insights = briefing.alerts.insights.data}
+              <StatusBadge
+                size="sm"
+                tone={insights.openCount > 0 ? "info" : "neutral"}
+                label={`${insights.openCount} open`}
+              />
+              {#if insights.items.length === 0}
+                <p class="text-sm leading-relaxed text-fg-secondary">
+                  No open Stitch-Loop insights waiting for triage.
+                </p>
+              {:else}
+                <ul class="space-y-2">
+                  {#each insights.items as insight (insight.id)}
+                    <li>
+                      <a href={insight.href} class={rowLinkClass}>
+                        <div class="min-w-0 space-y-0.5">
+                          <p class={rowTitleClass}>
+                            {insight.title}
+                          </p>
+                          <p class="truncate font-mono text-xs text-fg-muted">
+                            {insight.projectSlug}
+                          </p>
+                        </div>
+                        <StatusBadge
+                          size="sm"
+                          tone={signalKindTone(insight.signalKind)}
+                          label={signalKindLabel(insight.signalKind)}
+                        />
+                      </a>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            {/if}
+          </div>
+
+          <div class="space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <h3
+                class="font-mono text-xs font-semibold tracking-wider text-fg-secondary uppercase"
+              >
+                Sentinel Findings
+              </h3>
+              <a href="/sentinel" class={linkClass}>Sentinel</a>
+            </div>
+
+            {#if briefing.alerts.findings.status === "error"}
+              {@render inlineError(
+                briefing.alerts.findings.problem,
+                "Retry loading Sentinel findings",
+              )}
+            {:else}
+              {@const findings = briefing.alerts.findings.data}
+              <StatusBadge
+                size="sm"
+                tone={findings.openCount > 0 ? "warning" : "ok"}
+                label={`${findings.openCount}${findings.hasMore ? "+" : ""} open`}
+              />
+              {#if findings.items.length === 0}
+                <p class="text-sm leading-relaxed text-fg-secondary">
+                  No open Sentinel alerts across monitored services.
+                </p>
+              {:else}
+                <ul class="space-y-2">
+                  {#each findings.items as finding (finding.fingerprint)}
+                    <li>
+                      <a href={finding.href} class={rowLinkClass}>
+                        <div class="min-w-0 space-y-0.5">
+                          <p class={rowTitleClass}>
+                            {finding.title}
+                          </p>
+                          <p class="truncate font-mono text-xs text-fg-muted">
+                            {finding.subject}
+                          </p>
+                        </div>
+                        <StatusBadge
+                          size="sm"
+                          tone={findingSeverityTone(finding.severity)}
+                          label={finding.severity}
+                        />
+                      </a>
+                    </li>
+                  {/each}
+                </ul>
+              {/if}
+            {/if}
+          </div>
+        </div>
+      {:else}
+        {@render fallbackCopy()}
+      {/if}
+    </div>
+  </SurfaceCard>
+
+  <SurfaceCard class={[cardClass, "md:col-span-2 lg:col-span-3"].join(" ")}>
+    <div>
+      <div class="flex items-center justify-between gap-3">
+        <SectionHeading title="Upcoming Scheduled Windows">
+          {#snippet icon()}
+            <svg
+              class="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <rect width="18" height="18" x="3" y="4" rx="2" ry="2" />
+              <line x1="16" x2="16" y1="2" y2="6" />
+              <line x1="8" x2="8" y1="2" y2="6" />
+              <line x1="3" x2="21" y1="10" y2="10" />
+            </svg>
+          {/snippet}
+        </SectionHeading>
+        <a href="/schedule" class={linkClass}>Schedule</a>
+      </div>
+
+      {#if mode === "connected" && briefing}
+        {#if briefing.schedule.status === "error"}
+          {@render inlineError(briefing.schedule.problem, "Retry loading scheduled windows")}
+        {:else}
+          {@const schedule = briefing.schedule.data}
+          <div class="mt-4 flex flex-wrap items-center gap-2">
+            <StatusBadge
+              size="sm"
+              tone={schedule.activeCount > 0 ? "info" : "neutral"}
+              label={`${schedule.activeCount} active`}
+            />
+            <StatusBadge size="sm" tone="neutral" label={`${schedule.scheduledCount} upcoming`} />
+          </div>
+
+          {#if schedule.items.length === 0}
+            <div class="mt-4 space-y-2.5">
+              <p class="text-sm leading-relaxed text-fg-secondary">
+                No active or upcoming fuzzing or mutation windows scheduled.
+              </p>
+              <a href="/schedule" class={linkClass}>Book a window</a>
+            </div>
+          {:else}
+            <ul class="mt-4 space-y-2">
+              {#each schedule.items as slot (slot.publicId)}
+                <li>
+                  <a href={slot.href} class={rowLinkClass}>
+                    <div class="min-w-0 space-y-0.5">
+                      <p
+                        class="truncate text-sm font-medium text-fg-primary group-hover:text-accent"
+                      >
+                        {slot.projectSlug}
+                        <span class="font-mono text-xs text-fg-muted">
+                          · {slot.kind} · {slot.capacityUnit}
+                        </span>
+                      </p>
+                      <p class="truncate font-mono text-xs text-fg-secondary">
+                        {formatTimestamp(slot.startsAt)}
+                      </p>
+                    </div>
+                    <StatusBadge
+                      size="sm"
+                      tone={slotStatusTone(slot.status)}
+                      label={slot.status === "active" ? "Active" : "Scheduled"}
+                    />
+                  </a>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
+      {:else}
+        {@render fallbackCopy()}
+      {/if}
+    </div>
+  </SurfaceCard>
+</section>
