@@ -601,6 +601,25 @@ pub(crate) async fn enqueue_run_check_run_report(
     Ok(())
 }
 
+pub(crate) async fn enqueue_reopened_run_check_run_report(
+    connection: &mut database::WriteConnection<'_>,
+    run: &database::queries::ci_runs::RunRecord,
+) -> Result<(), database::Error> {
+    if !is_github_triggered(run.trigger.event()) && run.github_check_run_id.is_none() {
+        return Ok(());
+    }
+    let stage = match run.lifecycle {
+        database::queries::ci_runs::RunLifecycle::Running { .. } => CheckRunStage::InProgress,
+        database::queries::ci_runs::RunLifecycle::Pending => CheckRunStage::Queued,
+        database::queries::ci_runs::RunLifecycle::Succeeded { .. }
+        | database::queries::ci_runs::RunLifecycle::Failed { .. }
+        | database::queries::ci_runs::RunLifecycle::Cancelled { .. } => {
+            unreachable!("requeued run cannot remain terminal")
+        },
+    };
+    enqueue_run_check_run_report(connection, run.id, stage).await
+}
+
 pub(crate) async fn enqueue_run_check_run_reports(
     connection: &mut database::WriteConnection<'_>,
     reports: &[(database::types::RunId, CheckRunStage)],
@@ -1732,33 +1751,32 @@ async fn ingest_github_webhook_inner(
                 .map(database::types::GithubActor::as_str)
                 .collect();
             let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
-            let input = build_create_run_input(&project, event);
-            if matches!(event, project_config::WebhookEvent::Push(_))
-                && trust == project_config::TrustCheck::Trusted
-                && let Ok(input) = &input
-            {
-                database::queries::mcp_actions::remember_push(connection, repo_id, input).await?;
-            }
-            if let project_config::WebhookEvent::Push(push) = event
-                && push.branch() != &*project.default_branch
-            {
-                tracing::info!(
-                    delivery_id = delivery_id_ref.as_str(),
-                    event = event_name_ref.as_str(),
-                    project = project.slug.as_str(),
-                    project_id = *project.id,
-                    branch = push.branch(),
-                    default_branch = &*project.default_branch,
-                    "ignored push webhook to a branch other than the default branch"
-                );
-                return Ok((
-                    IngestWebhookOutcome::Ignored {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason: "push to a branch other than the default branch".to_owned(),
-                    },
-                    project_slug,
-                    Vec::new(),
-                ));
+            if let project_config::WebhookEvent::Push(push) = event {
+                if trust == project_config::TrustCheck::Trusted
+                    && let Ok(input) = build_push_run_input(&project, push)
+                {
+                    database::queries::mcp_actions::remember_push(connection, repo_id, &input)
+                        .await?;
+                }
+                if push.branch() != &*project.default_branch {
+                    tracing::info!(
+                        delivery_id = delivery_id_ref.as_str(),
+                        event = event_name_ref.as_str(),
+                        project = project.slug.as_str(),
+                        project_id = *project.id,
+                        branch = push.branch(),
+                        default_branch = &*project.default_branch,
+                        "ignored push webhook to a branch other than the default branch"
+                    );
+                    return Ok((
+                        IngestWebhookOutcome::Ignored {
+                            delivery_id: delivery_id_ref.as_str().to_owned(),
+                            reason: "push to a branch other than the default branch".to_owned(),
+                        },
+                        project_slug,
+                        Vec::new(),
+                    ));
+                }
             }
 
             if effective_trusted.is_empty() {
@@ -1798,6 +1816,23 @@ async fn ingest_github_webhook_inner(
                 ));
             }
 
+            let input = match event {
+                project_config::WebhookEvent::CheckRerun(check_rerun) => {
+                    let outcome = handle_check_rerun_in_tx(
+                        connection,
+                        delivery_id_ref.as_str(),
+                        event_name_ref.as_str(),
+                        &project,
+                        check_rerun,
+                    )
+                    .await?;
+                    return Ok((outcome, project_slug, Vec::new()));
+                },
+                project_config::WebhookEvent::Push(push) => build_push_run_input(&project, push),
+                project_config::WebhookEvent::PullRequest(pull_request) => {
+                    build_pull_request_run_input(&project, pull_request)
+                },
+            };
             let create_input = match input {
                 Ok(input) => input,
                 Err(reason) => {
@@ -2005,50 +2040,331 @@ async fn requeue_superseded_run(
     Ok(())
 }
 
-fn build_create_run_input(
+async fn handle_check_rerun_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    delivery_id: &str,
+    event_name: &str,
     project: &database::queries::ci_projects::Project,
-    event: &project_config::WebhookEvent,
-) -> Result<database::queries::ci_runs::CreateRunInput, String> {
-    let sender =
-        event.sender_login().ok_or_else(|| "webhook payload is missing sender.login".to_owned())?;
-    let actor = database::types::GithubActor::try_from(sender.to_owned())
-        .map_err(|error| format!("invalid actor: {error}"))?;
-    let head_sha = database::types::Commit::try_from(event.commit_sha())
-        .map_err(|error| format!("invalid head_sha: {error}"))?;
+    check_rerun: &project_config::CheckRerunEvent,
+) -> Result<IngestWebhookOutcome, database::Error> {
+    assert!(project.enabled);
+    assert!(project.installation_id.is_some());
+    assert_eq!(check_rerun.commit_sha().len(), 40);
 
-    let (trigger, ref_name) = match event {
-        project_config::WebhookEvent::Push(push) => {
-            let ref_name =
-                database::types::GitRefName::try_from(format!("refs/heads/{}", push.branch()))
-                    .map_err(|error| format!("invalid ref_name: {error}"))?;
-            let base_sha = match push.before_sha() {
-                Some(raw_base) => Some(
-                    database::types::Commit::try_from(raw_base)
-                        .map_err(|error| format!("invalid base_sha: {error}"))?,
-                ),
-                None => None,
-            };
-            (database::queries::ci_runs::RunTrigger::Push { base_sha }, ref_name)
-        },
-        project_config::WebhookEvent::PullRequest(pull_request) => {
-            let raw_base_sha = pull_request.base_sha().ok_or_else(|| {
-                "pull_request payload is missing pull_request.base.sha".to_owned()
-            })?;
-            let base_sha = database::types::Commit::try_from(raw_base_sha)
-                .map_err(|error| format!("invalid base_sha: {error}"))?;
-            let raw_number = i32::try_from(pull_request.number().get())
-                .map_err(|_| "pull_request number exceeds positive integer range".to_owned())?;
-            let pr_number = database::types::PositiveInteger::try_from(raw_number)
-                .map_err(|error| format!("invalid pr_number: {error}"))?;
-            let ref_name = database::types::GitRefName::try_from(format!(
-                "refs/pull/{}/head",
-                pull_request.number()
-            ))
-            .map_err(|error| format!("invalid ref_name: {error}"))?;
-            (database::queries::ci_runs::RunTrigger::PullRequest { base_sha, pr_number }, ref_name)
+    let head_sha = match database::types::Commit::try_from(check_rerun.commit_sha()) {
+        Ok(sha) => sha,
+        Err(error) => {
+            let reason = format!("invalid head_sha: {error}");
+            tracing::warn!(
+                delivery_id,
+                event = event_name,
+                project_id = *project.id,
+                %reason,
+                "rejected GitHub check rerun webhook: invalid head_sha"
+            );
+            return Ok(IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id.to_owned(),
+                reason,
+            });
         },
     };
 
+    match check_rerun.target() {
+        project_config::CheckRerunTarget::CheckRun { check_run_id: raw_check_run_id } => {
+            let Ok(check_run_id_i64) = i64::try_from(raw_check_run_id.get()) else {
+                return Ok(IngestWebhookOutcome::Ignored {
+                    delivery_id: delivery_id.to_owned(),
+                    reason: "no matching check run found".to_owned(),
+                });
+            };
+            let check_run_id = database::types::PositiveBigint::try_from(check_run_id_i64)
+                .unwrap_or_else(|_| unreachable!("NonZeroU64 fitting in i64 is positive"));
+
+            if let Some(job_id) = database::queries::ci_runs::find_job_by_github_check_run_id(
+                connection,
+                project.id,
+                check_run_id,
+                &head_sha,
+            )
+            .await?
+            {
+                let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
+                return match outcome {
+                    database::queries::ci_runs::RerunJobOutcome::Requeued { job, run } => {
+                        assert_eq!(job.id, job_id);
+                        assert_eq!(run.project_id, project.id);
+                        assert_eq!(job.github_check_run_id, Some(check_run_id));
+                        enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+                        enqueue_reopened_run_check_run_report(connection, &run).await?;
+                        tracing::info!(
+                            delivery_id,
+                            event = event_name,
+                            project = project.slug.as_str(),
+                            project_id = *project.id,
+                            run_id = *run.id,
+                            job_id = *job.id,
+                            head_sha = run.head_sha.as_str(),
+                            "requeued job from GitHub check_run rerequested webhook"
+                        );
+                        Ok(IngestWebhookOutcome::Accepted(AcceptedWebhook {
+                            delivery_id: delivery_id.to_owned(),
+                            run_id: run.id,
+                            job_id: job.id,
+                        }))
+                    },
+                    database::queries::ci_runs::RerunJobOutcome::NotFound
+                    | database::queries::ci_runs::RerunJobOutcome::NotRerunnable
+                    | database::queries::ci_runs::RerunJobOutcome::BlockedByDependency
+                    | database::queries::ci_runs::RerunJobOutcome::MaxAttemptsReached => {
+                        tracing::info!(
+                            delivery_id,
+                            event = event_name,
+                            project = project.slug.as_str(),
+                            project_id = *project.id,
+                            job_id = *job_id,
+                            ?outcome,
+                            "ignored GitHub check_run rerequested webhook: job cannot rerun"
+                        );
+                        Ok(IngestWebhookOutcome::Ignored {
+                            delivery_id: delivery_id.to_owned(),
+                            reason: "no eligible jobs to rerun".to_owned(),
+                        })
+                    },
+                };
+            }
+
+            let Some(run_id) = database::queries::ci_runs::find_run_by_github_check_run_id(
+                connection,
+                project.id,
+                check_run_id,
+                &head_sha,
+            )
+            .await?
+            else {
+                tracing::info!(
+                    delivery_id,
+                    event = event_name,
+                    project = project.slug.as_str(),
+                    project_id = *project.id,
+                    check_run_id = raw_check_run_id.get(),
+                    head_sha = head_sha.as_str(),
+                    "ignored GitHub check_run rerequested webhook: no matching check run"
+                );
+                return Ok(IngestWebhookOutcome::Ignored {
+                    delivery_id: delivery_id.to_owned(),
+                    reason: "no matching check run found".to_owned(),
+                });
+            };
+
+            requeue_run_for_check_rerun(connection, delivery_id, event_name, project, run_id).await
+        },
+        project_config::CheckRerunTarget::CheckSuite => {
+            let Some(run_id) = database::queries::ci_runs::find_latest_github_run_by_head_sha(
+                connection, project.id, &head_sha,
+            )
+            .await?
+            else {
+                tracing::info!(
+                    delivery_id,
+                    event = event_name,
+                    project = project.slug.as_str(),
+                    project_id = *project.id,
+                    head_sha = head_sha.as_str(),
+                    "ignored GitHub check_suite rerequested webhook: no matching run"
+                );
+                return Ok(IngestWebhookOutcome::Ignored {
+                    delivery_id: delivery_id.to_owned(),
+                    reason: "no matching run found for head_sha".to_owned(),
+                });
+            };
+
+            requeue_run_for_check_rerun(connection, delivery_id, event_name, project, run_id).await
+        },
+    }
+}
+
+async fn requeue_run_for_check_rerun(
+    connection: &mut database::WriteConnection<'_>,
+    delivery_id: &str,
+    event_name: &str,
+    project: &database::queries::ci_projects::Project,
+    run_id: database::types::RunId,
+) -> Result<IngestWebhookOutcome, database::Error> {
+    assert!(project.enabled);
+    assert!(project.installation_id.is_some());
+
+    let Some(existing) = database::queries::ci_runs::get_run(connection, run_id).await? else {
+        return Ok(IngestWebhookOutcome::Ignored {
+            delivery_id: delivery_id.to_owned(),
+            reason: "no matching run found".to_owned(),
+        });
+    };
+    assert_eq!(existing.run.id, run_id);
+    assert_eq!(existing.run.project_id, project.id);
+    assert!(existing.jobs.len() <= usize::from(database::queries::ci_runs::RUN_JOBS_MAX));
+
+    if existing.run.lifecycle.state() == database::types::RunState::Succeeded {
+        tracing::info!(
+            delivery_id,
+            event = event_name,
+            project = project.slug.as_str(),
+            project_id = *project.id,
+            run_id = *run_id,
+            "ignored GitHub check rerun webhook: run already succeeded"
+        );
+        return Ok(IngestWebhookOutcome::Ignored {
+            delivery_id: delivery_id.to_owned(),
+            reason: "no eligible jobs to rerun".to_owned(),
+        });
+    }
+
+    let mut remaining: Vec<database::types::JobId> = existing
+        .jobs
+        .iter()
+        .filter(|job| job.lifecycle.state().ended_without_success())
+        .map(|job| job.id)
+        .collect();
+    if remaining.is_empty() {
+        tracing::info!(
+            delivery_id,
+            event = event_name,
+            project = project.slug.as_str(),
+            project_id = *project.id,
+            run_id = *run_id,
+            "ignored GitHub check rerun webhook: no eligible jobs to rerun"
+        );
+        return Ok(IngestWebhookOutcome::Ignored {
+            delivery_id: delivery_id.to_owned(),
+            reason: "no eligible jobs to rerun".to_owned(),
+        });
+    }
+
+    let max_passes = remaining.len();
+    assert!(max_passes <= usize::from(database::queries::ci_runs::RUN_JOBS_MAX));
+    let mut requeued_reports: Vec<(database::types::JobId, CheckRunStage)> =
+        Vec::with_capacity(max_passes);
+    let mut first_requeued_job_id: Option<database::types::JobId> = None;
+    let mut reopened_run: Option<Box<database::queries::ci_runs::RunRecord>> = None;
+    for _ in 0..max_passes {
+        let previous_len = remaining.len();
+        let mut next_remaining = Vec::new();
+        let mut made_progress = false;
+        for job_id in remaining {
+            let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
+            match outcome {
+                database::queries::ci_runs::RerunJobOutcome::Requeued { job, run } => {
+                    assert_eq!(job.id, job_id);
+                    assert_eq!(run.id, run_id);
+                    if is_github_triggered(run.trigger.event()) || job.github_check_run_id.is_some()
+                    {
+                        requeued_reports.push((job.id, CheckRunStage::Queued));
+                    }
+                    if first_requeued_job_id.is_none() {
+                        first_requeued_job_id = Some(job.id);
+                    }
+                    reopened_run = Some(run);
+                    made_progress = true;
+                },
+                database::queries::ci_runs::RerunJobOutcome::BlockedByDependency => {
+                    next_remaining.push(job_id);
+                },
+                database::queries::ci_runs::RerunJobOutcome::NotFound
+                | database::queries::ci_runs::RerunJobOutcome::NotRerunnable
+                | database::queries::ci_runs::RerunJobOutcome::MaxAttemptsReached => {},
+            }
+        }
+        if !made_progress || next_remaining.is_empty() {
+            break;
+        }
+        assert!(next_remaining.len() < previous_len);
+        remaining = next_remaining;
+    }
+
+    let (Some(job_id), Some(run)) = (first_requeued_job_id, reopened_run) else {
+        tracing::info!(
+            delivery_id,
+            event = event_name,
+            project = project.slug.as_str(),
+            project_id = *project.id,
+            run_id = *run_id,
+            "ignored GitHub check rerun webhook: no eligible jobs to rerun"
+        );
+        return Ok(IngestWebhookOutcome::Ignored {
+            delivery_id: delivery_id.to_owned(),
+            reason: "no eligible jobs to rerun".to_owned(),
+        });
+    };
+
+    assert!(!run.lifecycle.is_terminal());
+    enqueue_check_run_reports(connection, &requeued_reports).await?;
+    enqueue_reopened_run_check_run_report(connection, &run).await?;
+    tracing::info!(
+        delivery_id,
+        event = event_name,
+        project = project.slug.as_str(),
+        project_id = *project.id,
+        run_id = *run_id,
+        job_id = *job_id,
+        "requeued run from GitHub check rerequested webhook"
+    );
+    Ok(IngestWebhookOutcome::Accepted(AcceptedWebhook {
+        delivery_id: delivery_id.to_owned(),
+        run_id,
+        job_id,
+    }))
+}
+
+fn parse_webhook_actor_and_head_sha(
+    sender_login: Option<&str>,
+    commit_sha: &str,
+) -> Result<(database::types::GithubActor, database::types::Commit), String> {
+    let sender =
+        sender_login.ok_or_else(|| "webhook payload is missing sender.login".to_owned())?;
+    let actor = database::types::GithubActor::try_from(sender.to_owned())
+        .map_err(|error| format!("invalid actor: {error}"))?;
+    let head_sha = database::types::Commit::try_from(commit_sha)
+        .map_err(|error| format!("invalid head_sha: {error}"))?;
+    Ok((actor, head_sha))
+}
+
+fn build_push_run_input(
+    project: &database::queries::ci_projects::Project,
+    push: &project_config::PushEvent,
+) -> Result<database::queries::ci_runs::CreateRunInput, String> {
+    let (actor, head_sha) =
+        parse_webhook_actor_and_head_sha(push.sender_login(), push.commit_sha())?;
+    let ref_name = database::types::GitRefName::try_from(format!("refs/heads/{}", push.branch()))
+        .map_err(|error| format!("invalid ref_name: {error}"))?;
+    let base_sha = match push.before_sha() {
+        Some(raw_base) => Some(
+            database::types::Commit::try_from(raw_base)
+                .map_err(|error| format!("invalid base_sha: {error}"))?,
+        ),
+        None => None,
+    };
+    let trigger = database::queries::ci_runs::RunTrigger::Push { base_sha };
+    Ok(ci_input(project, trigger, ref_name, head_sha, actor))
+}
+
+fn build_pull_request_run_input(
+    project: &database::queries::ci_projects::Project,
+    pull_request: &project_config::PullRequestEvent,
+) -> Result<database::queries::ci_runs::CreateRunInput, String> {
+    let (actor, head_sha) =
+        parse_webhook_actor_and_head_sha(pull_request.sender_login(), pull_request.commit_sha())?;
+    let raw_base_sha = pull_request
+        .base_sha()
+        .ok_or_else(|| "pull_request payload is missing pull_request.base.sha".to_owned())?;
+    let base_sha = database::types::Commit::try_from(raw_base_sha)
+        .map_err(|error| format!("invalid base_sha: {error}"))?;
+    let raw_number = i32::try_from(pull_request.number().get())
+        .map_err(|_| "pull_request number exceeds positive integer range".to_owned())?;
+    let pr_number = database::types::PositiveInteger::try_from(raw_number)
+        .map_err(|error| format!("invalid pr_number: {error}"))?;
+    let ref_name =
+        database::types::GitRefName::try_from(format!("refs/pull/{}/head", pull_request.number()))
+            .map_err(|error| format!("invalid ref_name: {error}"))?;
+    let trigger = database::queries::ci_runs::RunTrigger::PullRequest { base_sha, pr_number };
     Ok(ci_input(project, trigger, ref_name, head_sha, actor))
 }
 
@@ -2724,5 +3040,858 @@ mod tests {
             ),
             Some(crate::github::CheckRunConclusion::Neutral),
         );
+    }
+
+    fn sign_test_webhook(secret: &str, payload: &[u8]) -> String {
+        use sha2::Digest as _;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        const BLOCK: usize = 64;
+
+        let secret_bytes = secret.as_bytes();
+        let mut key_block = [0_u8; BLOCK];
+        if secret_bytes.len() > BLOCK {
+            let hashed: [u8; 32] = sha2::Sha256::digest(secret_bytes).into();
+            key_block[..32].copy_from_slice(&hashed);
+        } else {
+            key_block[..secret_bytes.len()].copy_from_slice(secret_bytes);
+        }
+
+        let mut ipad = [0x36_u8; BLOCK];
+        let mut opad = [0x5c_u8; BLOCK];
+        for index in 0..BLOCK {
+            ipad[index] ^= key_block[index];
+            opad[index] ^= key_block[index];
+        }
+
+        let mut inner = sha2::Sha256::new();
+        inner.update(ipad);
+        inner.update(payload);
+        let inner_digest: [u8; 32] = inner.finalize().into();
+
+        let mut outer = sha2::Sha256::new();
+        outer.update(opad);
+        outer.update(inner_digest);
+        let digest: [u8; 32] = outer.finalize().into();
+
+        let mut header = String::from("sha256=");
+        for byte in digest {
+            header.push(char::from(HEX[usize::from(byte >> 4)]));
+            header.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        header
+    }
+
+    async fn setup_check_rerun_project(
+        pool: &database::Pool,
+        slug: &str,
+        repo: &str,
+        repo_id: i64,
+    ) -> database::queries::ci_projects::Project {
+        let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
+            crate::ci_projects::upsert_project(
+                pool,
+                &database::queries::ci_projects::UpsertProjectInput {
+                    slug: database::types::ProjectSlug::try_from(slug).unwrap(),
+                    github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+                    github_repo: database::types::GithubRepoName::try_from(repo).unwrap(),
+                    github_repo_id: database::types::PositiveBigint::try_from(repo_id).unwrap(),
+                    installation_id: database::types::PositiveBigint::try_from(77).unwrap(),
+                    create_only: false,
+                    default_branch: None,
+                    visibility: database::types::ProjectVisibility::Public,
+                    mode: None,
+                    trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
+                        authors: database::types::ci::TrustedAuthors::parse(vec![
+                            "lorenzolfm".to_owned(),
+                        ])
+                        .unwrap(),
+                        allow_forks: false,
+                    },
+                    default_labels: database::types::ci::Labels::empty(),
+                    config_override_toml: None,
+                    cache_name: None,
+                    enabled: true,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("project upsert must succeed");
+        };
+        *project
+    }
+
+    async fn setup_check_rerun_worker(pool: &database::Pool) -> database::types::WorkerId {
+        let issued = crate::ci_workers::create_pairing_token(
+            pool,
+            &database::types::ci::Labels::empty(),
+            None,
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                std::time::Duration::from_secs(600),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let crate::ci_workers::PairOutcome::Paired { worker, .. } = crate::ci_workers::pair_worker(
+            pool,
+            issued.token.as_str(),
+            database::types::WorkerName::try_from("rerun-worker").unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(8_192).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(20_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                false,
+                false,
+                true,
+            ),
+            database::types::ci::Labels::empty(),
+            database::types::ci::MaxConcurrency::try_new(4).unwrap(),
+            true,
+        )
+        .await
+        .unwrap() else {
+            panic!("worker pairing must succeed");
+        };
+        worker.id
+    }
+
+    fn make_step_job_input(
+        name: &str,
+        depends_on: Vec<String>,
+    ) -> database::queries::ci_runs::NewJobSpec {
+        let job_name = database::types::JobName::try_from(name).unwrap();
+        let deps = database::types::ci::JobDependencies::parse(depends_on, &job_name).unwrap();
+        database::queries::ci_runs::NewJobSpec {
+            name: job_name,
+            kind: database::types::JobKind::Step,
+            depends_on: deps,
+            required_arch: database::types::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+        }
+    }
+
+    async fn read_outbox_check_runs(url: &str) -> Vec<crate::github::ReportCheckRun> {
+        let (client, connection) =
+            tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        let rows =
+            client.query("SELECT payload::text FROM outbox ORDER BY id ASC", &[]).await.unwrap();
+        rows.into_iter()
+            .filter_map(|row| {
+                let text: String = row.get(0);
+                serde_json::from_str::<crate::github::ReportCheckRun>(&text).ok()
+            })
+            .collect()
+    }
+
+    async fn clear_outbox(url: &str) {
+        let (client, connection) =
+            tokio_postgres::connect(url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client.execute("DELETE FROM outbox", &[]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn check_run_rerequested_requeues_single_job_and_enqueues_reports() {
+        const SECRET: &str = "check-rerun-secret";
+        const HEAD_SHA: &str = "1111111111111111111111111111111111111111";
+
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+        let project = setup_check_rerun_project(&pool, "garimpo", "garimpo", 5001).await;
+        let worker_id = setup_check_rerun_worker(&pool).await;
+        let lease_ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
+                .unwrap();
+
+        let create_input = database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            jobs: vec![
+                make_step_job_input("unit-tests", Vec::new()),
+                make_step_job_input("lint", Vec::new()),
+            ],
+        };
+        let database::queries::ci_runs::CreateRunOutcome::Created(created) =
+            crate::ci_runs::trigger_run(&pool, &create_input).await.unwrap()
+        else {
+            panic!("run creation must succeed");
+        };
+        let failed_job_id = created.jobs[0].id;
+        let succeeded_job_id = created.jobs[1].id;
+        let run_id = created.run.id;
+
+        let job_check_run_id = database::types::PositiveBigint::try_from(9101).unwrap();
+        let run_check_run_id = database::types::PositiveBigint::try_from(9201).unwrap();
+        pool.write(async move |connection| {
+            let _ = database::queries::ci_runs::set_job_github_check_run_id(
+                connection,
+                failed_job_id,
+                job_check_run_id,
+            )
+            .await?;
+            let _ = database::queries::ci_runs::set_run_github_check_run_id(
+                connection,
+                run_id,
+                run_check_run_id,
+            )
+            .await?;
+            for _ in 0..2 {
+                let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) =
+                    database::queries::ci_runs::lease_next_job(connection, worker_id, lease_ttl)
+                        .await?
+                else {
+                    panic!("expected leased job");
+                };
+                let _ = database::queries::ci_runs::renew_lease(
+                    connection,
+                    worker_id,
+                    leased.job.id,
+                    leased.lease_id,
+                    lease_ttl,
+                    true,
+                )
+                .await?;
+                let completion = if leased.job.id == failed_job_id {
+                    database::queries::ci_runs::JobCompletion::Failed {
+                        exit_code: std::num::NonZeroI32::new(1),
+                        summary_markdown: None,
+                    }
+                } else {
+                    database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None }
+                };
+                let completed = database::queries::ci_runs::complete_job(
+                    connection,
+                    worker_id,
+                    leased.job.id,
+                    leased.lease_id,
+                    &completion,
+                    None,
+                )
+                .await?;
+                assert!(matches!(
+                    completed,
+                    database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        clear_outbox(test_db.url()).await;
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "action": "rerequested",
+            "check_run": { "id": 9101, "head_sha": HEAD_SHA },
+            "repository": {
+                "id": 5001,
+                "html_url": "https://github.com/lorenzolfm/garimpo",
+            },
+            "sender": { "login": "lorenzolfm" },
+        }))
+        .unwrap();
+        let secret: crate::github::WebhookSecret = SECRET.parse().unwrap();
+        let trusted = crate::github::TrustedSenders::default_owner();
+        let sig = sign_test_webhook(SECRET, &payload);
+
+        let outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-single-job-rerun"),
+            Some("check_run"),
+            Some(&sig),
+            &payload,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            crate::github::IngestWebhookOutcome::Accepted(crate::github::AcceptedWebhook {
+                delivery_id: "delivery-single-job-rerun".to_owned(),
+                run_id,
+                job_id: failed_job_id,
+            }),
+        );
+
+        let crate::ci_runs::GetRunOutcome::Found(detail) =
+            crate::ci_runs::get_run(&pool, run_id).await.unwrap()
+        else {
+            panic!("run must exist");
+        };
+        assert!(matches!(
+            detail.run.lifecycle,
+            database::queries::ci_runs::RunLifecycle::Running { .. }
+        ));
+        let job_a = detail.jobs.iter().find(|job| job.id == failed_job_id).unwrap();
+        let job_b = detail.jobs.iter().find(|job| job.id == succeeded_job_id).unwrap();
+        assert!(matches!(job_a.lifecycle, database::queries::ci_runs::JobLifecycle::Queued { .. }));
+        assert!(matches!(
+            job_b.lifecycle,
+            database::queries::ci_runs::JobLifecycle::Succeeded { .. }
+        ));
+
+        let reports = read_outbox_check_runs(test_db.url()).await;
+        assert!(reports.contains(&crate::github::ReportCheckRun::new(
+            failed_job_id,
+            crate::github::CheckRunStage::Queued,
+        )));
+        assert!(reports.contains(&crate::github::ReportCheckRun::for_run(
+            run_id,
+            crate::github::CheckRunStage::InProgress,
+        )));
+    }
+
+    #[tokio::test]
+    async fn check_run_and_check_suite_rerequested_requeue_full_run_and_latest_run() {
+        const SECRET: &str = "check-rerun-secret";
+        const HEAD_SHA: &str = "2222222222222222222222222222222222222222";
+        const SUITE_SHA: &str = "3333333333333333333333333333333333333333";
+
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+        let project = setup_check_rerun_project(&pool, "garimpo", "garimpo", 5002).await;
+        let worker_id = setup_check_rerun_worker(&pool).await;
+        let lease_ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
+                .unwrap();
+
+        let create_input = database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            jobs: vec![
+                make_step_job_input("passed-job", Vec::new()),
+                make_step_job_input("child-job", vec!["dep-job".to_owned()]),
+                make_step_job_input("dep-job", Vec::new()),
+            ],
+        };
+        let database::queries::ci_runs::CreateRunOutcome::Created(created) =
+            crate::ci_runs::trigger_run(&pool, &create_input).await.unwrap()
+        else {
+            panic!("run creation must succeed");
+        };
+        let run_id = created.run.id;
+        let passed_job_id = created.jobs[0].id;
+        let child_job_id = created.jobs[1].id;
+        let dep_job_id = created.jobs[2].id;
+        let aggregate_check_run_id = database::types::PositiveBigint::try_from(9301).unwrap();
+
+        pool.write(async move |connection| {
+            let _ = database::queries::ci_runs::set_run_github_check_run_id(
+                connection,
+                run_id,
+                aggregate_check_run_id,
+            )
+            .await?;
+            for _ in 0..2 {
+                let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) =
+                    database::queries::ci_runs::lease_next_job(connection, worker_id, lease_ttl)
+                        .await?
+                else {
+                    panic!("expected leased job");
+                };
+                let _ = database::queries::ci_runs::renew_lease(
+                    connection,
+                    worker_id,
+                    leased.job.id,
+                    leased.lease_id,
+                    lease_ttl,
+                    true,
+                )
+                .await?;
+                let completion = if leased.job.id == dep_job_id {
+                    database::queries::ci_runs::JobCompletion::Failed {
+                        exit_code: std::num::NonZeroI32::new(1),
+                        summary_markdown: None,
+                    }
+                } else {
+                    database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None }
+                };
+                let completed = database::queries::ci_runs::complete_job(
+                    connection,
+                    worker_id,
+                    leased.job.id,
+                    leased.lease_id,
+                    &completion,
+                    None,
+                )
+                .await?;
+                assert!(matches!(
+                    completed,
+                    database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+                ));
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        clear_outbox(test_db.url()).await;
+
+        let secret: crate::github::WebhookSecret = SECRET.parse().unwrap();
+        let trusted = crate::github::TrustedSenders::default_owner();
+
+        let aggregate_payload = serde_json::to_vec(&serde_json::json!({
+            "action": "rerequested",
+            "check_run": { "id": 9301, "head_sha": HEAD_SHA },
+            "repository": {
+                "id": 5002,
+                "html_url": "https://github.com/lorenzolfm/garimpo",
+            },
+            "sender": { "login": "lorenzolfm" },
+        }))
+        .unwrap();
+        let aggregate_sig = sign_test_webhook(SECRET, &aggregate_payload);
+        let outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-aggregate-run-rerun"),
+            Some("check_run"),
+            Some(&aggregate_sig),
+            &aggregate_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            crate::github::IngestWebhookOutcome::Accepted(crate::github::AcceptedWebhook {
+                run_id: actual_run_id,
+                ..
+            }) if actual_run_id == run_id
+        ));
+
+        let crate::ci_runs::GetRunOutcome::Found(detail) =
+            crate::ci_runs::get_run(&pool, run_id).await.unwrap()
+        else {
+            panic!("run must exist");
+        };
+        assert!(matches!(
+            detail.jobs.iter().find(|job| job.id == passed_job_id).unwrap().lifecycle,
+            database::queries::ci_runs::JobLifecycle::Succeeded { .. }
+        ));
+        assert!(matches!(
+            detail.jobs.iter().find(|job| job.id == dep_job_id).unwrap().lifecycle,
+            database::queries::ci_runs::JobLifecycle::Queued { .. }
+        ));
+        assert!(matches!(
+            detail.jobs.iter().find(|job| job.id == child_job_id).unwrap().lifecycle,
+            database::queries::ci_runs::JobLifecycle::Queued { .. }
+        ));
+
+        let reports = read_outbox_check_runs(test_db.url()).await;
+        assert!(reports.contains(&crate::github::ReportCheckRun::new(
+            dep_job_id,
+            crate::github::CheckRunStage::Queued,
+        )));
+        assert!(reports.contains(&crate::github::ReportCheckRun::new(
+            child_job_id,
+            crate::github::CheckRunStage::Queued,
+        )));
+        assert!(reports.contains(&crate::github::ReportCheckRun::for_run(
+            run_id,
+            crate::github::CheckRunStage::InProgress,
+        )));
+
+        let suite_input = database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from(SUITE_SHA).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            jobs: vec![make_step_job_input("suite-step", Vec::new())],
+        };
+        let database::queries::ci_runs::CreateRunOutcome::Created(older_run) =
+            crate::ci_runs::trigger_run(&pool, &suite_input).await.unwrap()
+        else {
+            panic!("older run must be created");
+        };
+        let database::queries::ci_runs::CreateRunOutcome::Created(latest_run) =
+            crate::ci_runs::trigger_run(&pool, &suite_input).await.unwrap()
+        else {
+            panic!("latest run must be created");
+        };
+        let manual_suite_input = database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from(SUITE_SHA).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            jobs: vec![make_step_job_input("manual-step", Vec::new())],
+        };
+        let database::queries::ci_runs::CreateRunOutcome::Created(manual_run) =
+            crate::ci_runs::trigger_run(&pool, &manual_suite_input).await.unwrap()
+        else {
+            panic!("manual run must be created");
+        };
+        let older_run_id = older_run.run.id;
+        let latest_run_id = latest_run.run.id;
+        let latest_job_id = latest_run.jobs[0].id;
+        let manual_run_id = manual_run.run.id;
+        pool.write(async move |connection| {
+            let _ = database::queries::ci_runs::cancel_run_detailed(
+                connection,
+                older_run_id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await?;
+            let _ = database::queries::ci_runs::cancel_run_detailed(
+                connection,
+                latest_run_id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await?;
+            let _ = database::queries::ci_runs::cancel_run_detailed(
+                connection,
+                manual_run_id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        clear_outbox(test_db.url()).await;
+
+        let suite_payload = serde_json::to_vec(&serde_json::json!({
+            "action": "rerequested",
+            "check_suite": { "id": 777, "head_sha": SUITE_SHA },
+            "repository": {
+                "id": 5002,
+                "html_url": "https://github.com/lorenzolfm/garimpo",
+            },
+            "sender": { "login": "lorenzolfm" },
+        }))
+        .unwrap();
+        let suite_sig = sign_test_webhook(SECRET, &suite_payload);
+        let suite_outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-check-suite-rerun"),
+            Some("check_suite"),
+            Some(&suite_sig),
+            &suite_payload,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            suite_outcome,
+            crate::github::IngestWebhookOutcome::Accepted(crate::github::AcceptedWebhook {
+                delivery_id: "delivery-check-suite-rerun".to_owned(),
+                run_id: latest_run_id,
+                job_id: latest_job_id,
+            }),
+        );
+
+        let crate::ci_runs::GetRunOutcome::Found(older_detail) =
+            crate::ci_runs::get_run(&pool, older_run_id).await.unwrap()
+        else {
+            panic!("older run must exist");
+        };
+        assert!(matches!(
+            older_detail.jobs[0].lifecycle,
+            database::queries::ci_runs::JobLifecycle::Cancelled { .. }
+        ));
+        let crate::ci_runs::GetRunOutcome::Found(latest_detail) =
+            crate::ci_runs::get_run(&pool, latest_run_id).await.unwrap()
+        else {
+            panic!("latest run must exist");
+        };
+        assert!(matches!(
+            latest_detail.jobs[0].lifecycle,
+            database::queries::ci_runs::JobLifecycle::Queued { .. }
+        ));
+        let crate::ci_runs::GetRunOutcome::Found(manual_detail) =
+            crate::ci_runs::get_run(&pool, manual_run_id).await.unwrap()
+        else {
+            panic!("manual run must exist");
+        };
+        assert!(matches!(
+            manual_detail.jobs[0].lifecycle,
+            database::queries::ci_runs::JobLifecycle::Cancelled { .. }
+        ));
+        let suite_reports = read_outbox_check_runs(test_db.url()).await;
+        assert!(suite_reports.contains(&crate::github::ReportCheckRun::new(
+            latest_job_id,
+            crate::github::CheckRunStage::Queued,
+        )));
+        assert!(suite_reports.contains(&crate::github::ReportCheckRun::for_run(
+            latest_run_id,
+            crate::github::CheckRunStage::Queued,
+        )));
+    }
+
+    #[tokio::test]
+    async fn check_rerun_rejects_untrusted_senders_and_ignores_unknown_or_succeeded_runs() {
+        const SECRET: &str = "check-rerun-secret";
+        const HEAD_SHA: &str = "4444444444444444444444444444444444444444";
+        const OTHER_SHA: &str = "5555555555555555555555555555555555555555";
+
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+        let project = setup_check_rerun_project(&pool, "garimpo", "garimpo", 5003).await;
+        let other_project = setup_check_rerun_project(&pool, "other", "other", 5004).await;
+        let worker_id = setup_check_rerun_worker(&pool).await;
+        let lease_ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
+                .unwrap();
+
+        let create_input = database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            jobs: vec![make_step_job_input("green-step", Vec::new())],
+        };
+        let database::queries::ci_runs::CreateRunOutcome::Created(succeeded_run) =
+            crate::ci_runs::trigger_run(&pool, &create_input).await.unwrap()
+        else {
+            panic!("succeeded run must be created");
+        };
+        let succeeded_job_id = succeeded_run.jobs[0].id;
+        let succeeded_run_id = succeeded_run.run.id;
+        let succeeded_check_run_id = database::types::PositiveBigint::try_from(9401).unwrap();
+        pool.write(async move |connection| {
+            let _ = database::queries::ci_runs::set_job_github_check_run_id(
+                connection,
+                succeeded_job_id,
+                succeeded_check_run_id,
+            )
+            .await?;
+            let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) =
+                database::queries::ci_runs::lease_next_job(connection, worker_id, lease_ttl)
+                    .await?
+            else {
+                panic!("expected leased job");
+            };
+            let _ = database::queries::ci_runs::renew_lease(
+                connection,
+                worker_id,
+                leased.job.id,
+                leased.lease_id,
+                lease_ttl,
+                true,
+            )
+            .await?;
+            let completed = database::queries::ci_runs::complete_job(
+                connection,
+                worker_id,
+                leased.job.id,
+                leased.lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
+            )
+            .await?;
+            assert!(matches!(
+                completed,
+                database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+            ));
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let other_input = database::queries::ci_runs::CreateRunInput {
+            project_id: other_project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            jobs: vec![make_step_job_input("other-step", Vec::new())],
+        };
+        let database::queries::ci_runs::CreateRunOutcome::Created(other_run) =
+            crate::ci_runs::trigger_run(&pool, &other_input).await.unwrap()
+        else {
+            panic!("other run must be created");
+        };
+        let other_job_id = other_run.jobs[0].id;
+        let other_run_id = other_run.run.id;
+        let other_check_run_id = database::types::PositiveBigint::try_from(9402).unwrap();
+        pool.write(async move |connection| {
+            let _ = database::queries::ci_runs::set_job_github_check_run_id(
+                connection,
+                other_job_id,
+                other_check_run_id,
+            )
+            .await?;
+            let _ = database::queries::ci_runs::cancel_run_detailed(
+                connection,
+                other_run_id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let secret: crate::github::WebhookSecret = SECRET.parse().unwrap();
+        let trusted = crate::github::TrustedSenders::default_owner();
+
+        let untrusted_payload = serde_json::to_vec(&serde_json::json!({
+            "action": "rerequested",
+            "check_run": { "id": 9401, "head_sha": HEAD_SHA },
+            "repository": {
+                "id": 5003,
+                "html_url": "https://github.com/lorenzolfm/garimpo",
+            },
+            "sender": { "login": "stranger" },
+        }))
+        .unwrap();
+        let untrusted_sig = sign_test_webhook(SECRET, &untrusted_payload);
+        let untrusted_outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-untrusted"),
+            Some("check_run"),
+            Some(&untrusted_sig),
+            &untrusted_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(untrusted_outcome, crate::github::IngestWebhookOutcome::Rejected { .. }));
+
+        let succeeded_payload = serde_json::to_vec(&serde_json::json!({
+            "action": "rerequested",
+            "check_run": { "id": 9401, "head_sha": HEAD_SHA },
+            "repository": {
+                "id": 5003,
+                "html_url": "https://github.com/lorenzolfm/garimpo",
+            },
+            "sender": { "login": "lorenzolfm" },
+        }))
+        .unwrap();
+        let succeeded_sig = sign_test_webhook(SECRET, &succeeded_payload);
+        let succeeded_outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-already-succeeded"),
+            Some("check_run"),
+            Some(&succeeded_sig),
+            &succeeded_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(succeeded_outcome, crate::github::IngestWebhookOutcome::Ignored { .. }));
+
+        let cross_project_payload = serde_json::to_vec(&serde_json::json!({
+            "action": "rerequested",
+            "check_run": { "id": 9402, "head_sha": HEAD_SHA },
+            "repository": {
+                "id": 5003,
+                "html_url": "https://github.com/lorenzolfm/garimpo",
+            },
+            "sender": { "login": "lorenzolfm" },
+        }))
+        .unwrap();
+        let cross_project_sig = sign_test_webhook(SECRET, &cross_project_payload);
+        let cross_project_outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-cross-project"),
+            Some("check_run"),
+            Some(&cross_project_sig),
+            &cross_project_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            cross_project_outcome,
+            crate::github::IngestWebhookOutcome::Ignored { .. }
+        ));
+
+        let unknown_suite_payload = serde_json::to_vec(&serde_json::json!({
+            "action": "rerequested",
+            "check_suite": { "id": 888, "head_sha": OTHER_SHA },
+            "repository": {
+                "id": 5003,
+                "html_url": "https://github.com/lorenzolfm/garimpo",
+            },
+            "sender": { "login": "lorenzolfm" },
+        }))
+        .unwrap();
+        let unknown_suite_sig = sign_test_webhook(SECRET, &unknown_suite_payload);
+        let unknown_suite_outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-unknown-suite"),
+            Some("check_suite"),
+            Some(&unknown_suite_sig),
+            &unknown_suite_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            unknown_suite_outcome,
+            crate::github::IngestWebhookOutcome::Ignored { .. }
+        ));
+
+        let completed_payload = serde_json::to_vec(&serde_json::json!({
+            "action": "completed",
+            "check_run": { "id": 9401, "head_sha": HEAD_SHA },
+            "repository": {
+                "id": 5003,
+                "html_url": "https://github.com/lorenzolfm/garimpo",
+            },
+            "sender": { "login": "lorenzolfm" },
+        }))
+        .unwrap();
+        let completed_sig = sign_test_webhook(SECRET, &completed_payload);
+        let completed_outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-completed-ignored"),
+            Some("check_run"),
+            Some(&completed_sig),
+            &completed_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(completed_outcome, crate::github::IngestWebhookOutcome::Ignored { .. }));
+
+        let crate::ci_runs::GetRunOutcome::Found(detail) =
+            crate::ci_runs::get_run(&pool, succeeded_run_id).await.unwrap()
+        else {
+            panic!("succeeded run must still exist");
+        };
+        assert!(matches!(
+            detail.run.lifecycle,
+            database::queries::ci_runs::RunLifecycle::Succeeded { .. }
+        ));
     }
 }
