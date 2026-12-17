@@ -21,6 +21,7 @@
     copyButtonLabel,
     copyButtonVariant,
     createCopyController,
+    normalizeDefaultBranch,
     projectStatus,
     type CopyFeedback,
   } from "$lib/projects";
@@ -67,8 +68,12 @@
     };
   }
 
+  type ResolvedUndeclaredState = Awaited<PageData["undeclaredState"]>;
+
   let paused = $state(false);
   let refreshing = false;
+  let settledUndeclared = $state<ResolvedUndeclaredState | null>(null);
+  let undeclaredEpoch = 0;
   let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
   let localFormOpen = $state(
     initialUpsert !== null || untrack(() => form?.action === "upsert" && Boolean(form.problem)),
@@ -152,8 +157,25 @@
 
   $effect(() => () => copyController.dispose());
 
+  $effect(() => {
+    const incoming = data.undeclaredState;
+    const epoch = ++undeclaredEpoch;
+    void Promise.resolve(incoming).then(
+      (resolved) => {
+        if (epoch === undeclaredEpoch) {
+          settledUndeclared = resolved;
+        }
+      },
+      (caught) => {
+        if (epoch === undeclaredEpoch) {
+          console.error("Refreshing undeclared repositories failed:", caught);
+        }
+      },
+    );
+  });
+
   async function refresh() {
-    if (refreshing) {
+    if (refreshing || pollingPausedByForm) {
       return;
     }
     refreshing = true;
@@ -167,8 +189,11 @@
   }
 
   function togglePause() {
+    if (pollingPausedByForm) {
+      return;
+    }
     paused = !paused;
-    if (!paused && !pollingPausedByForm) {
+    if (!paused) {
       void refresh();
     }
   }
@@ -271,6 +296,7 @@
       <ul class="divide-y divide-border-subtle">
         {#each data.projects as project (project.id)}
           {@const status = projectStatus(project)}
+          {@const defaultBranch = normalizeDefaultBranch(project.defaultBranch ?? "")}
           {@const defaultBranchRun = project.defaultBranchRun ?? null}
           <li class="space-y-3 px-6 py-5">
             <div class="flex flex-wrap items-center justify-between gap-4">
@@ -287,7 +313,7 @@
                   {#if defaultBranchRun}
                     {@const runLabel = runStateLabel(defaultBranchRun.state)}
                     {@const runAriaLabel =
-                      `Latest ${project.defaultBranch} run #${defaultBranchRun.id}: ` + runLabel}
+                      `Latest ${defaultBranch} run #${defaultBranchRun.id}: ` + runLabel}
                     <a
                       href={`/runs/${defaultBranchRun.id}`}
                       aria-label={runAriaLabel}
@@ -296,7 +322,7 @@
                     >
                       <StatusBadge
                         tone={stateTone(defaultBranchRun.state)}
-                        label={`${project.defaultBranch}: ${runLabel}`}
+                        label={`${defaultBranch}: ${runLabel}`}
                         size="sm"
                         live={false}
                       />
@@ -402,8 +428,8 @@
                     name="branch"
                     label="Branch"
                     defaultValue={form?.action === "run" && form.projectId === project.id
-                      ? (form.values?.branch ?? (project.defaultBranch || "main"))
-                      : project.defaultBranch || "main"}
+                      ? (form.values?.branch ?? defaultBranch)
+                      : defaultBranch}
                     required
                     size="sm"
                     mono
@@ -485,14 +511,7 @@
       </ol>
     </SurfaceCard>
 
-    {#await data.undeclaredState}
-      <p role="status" class="text-xs text-fg-muted">Loading undeclared repositories…</p>
-      <noscript>
-        <a href="?discovery=wait#undeclared-repositories" class="text-sm text-fg-primary underline">
-          View undeclared repositories
-        </a>
-      </noscript>
-    {:then undeclaredState}
+    {#snippet undeclaredContent(undeclaredState: ResolvedUndeclaredState)}
       {#if undeclaredState.kind === "error"}
         <AlertBanner tone="warning" role="alert" class="py-2 text-xs">
           Could not list repositories visible to the GitHub App: {undeclaredState.problem}
@@ -557,7 +576,25 @@
           </ul>
         </SurfaceCard>
       {/if}
-    {/await}
+    {/snippet}
+
+    {#if settledUndeclared !== null}
+      {@render undeclaredContent(settledUndeclared)}
+    {:else}
+      {#await data.undeclaredState}
+        <p role="status" class="text-xs text-fg-muted">Loading undeclared repositories…</p>
+        <noscript>
+          <a
+            href="?discovery=wait#undeclared-repositories"
+            class="text-sm text-fg-primary underline"
+          >
+            View undeclared repositories
+          </a>
+        </noscript>
+      {:then undeclaredState}
+        {@render undeclaredContent(undeclaredState)}
+      {/await}
+    {/if}
     <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
       {copyAnnouncement(copyFeedback)}
     </span>

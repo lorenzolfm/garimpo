@@ -9,8 +9,14 @@ let vite;
 let render;
 /** @type {typeof import("../src/lib/projects").GITHUB_APP_SETTINGS_URL} */
 let GITHUB_APP_SETTINGS_URL;
+/** @type {typeof import("../src/lib/projects").DEFAULT_BRANCH_PROJECTS_MAX} */
+let DEFAULT_BRANCH_PROJECTS_MAX;
+/** @type {typeof import("../src/lib/projects").DEFAULT_BRANCH_RUNS_MAX} */
+let DEFAULT_BRANCH_RUNS_MAX;
 /** @type {typeof import("../src/lib/projects").matchDefaultBranchRuns} */
 let matchDefaultBranchRuns;
+/** @type {typeof import("../src/lib/projects").normalizeDefaultBranch} */
+let normalizeDefaultBranch;
 /** @type {typeof import("../src/lib/projects").projectStatus} */
 let projectStatus;
 /** @type {typeof import("../src/lib/projects").copyButtonVariant} */
@@ -25,8 +31,15 @@ before(async () => {
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
-  ({ GITHUB_APP_SETTINGS_URL, matchDefaultBranchRuns, projectStatus, copyButtonVariant } =
-    await vite.ssrLoadModule("/src/lib/projects.ts"));
+  ({
+    GITHUB_APP_SETTINGS_URL,
+    DEFAULT_BRANCH_PROJECTS_MAX,
+    DEFAULT_BRANCH_RUNS_MAX,
+    matchDefaultBranchRuns,
+    normalizeDefaultBranch,
+    projectStatus,
+    copyButtonVariant,
+  } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
 });
 
@@ -151,6 +164,80 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
         "primary",
       ),
       "primary",
+    );
+    assert.equal(normalizeDefaultBranch("  trunk  "), "trunk");
+    assert.equal(normalizeDefaultBranch("   "), "main");
+  });
+
+  it("rejects duplicate IDs, corrupt inputs, oversized slices, and invalid idle variants", () => {
+    const validRun = {
+      id: "10",
+      projectId: "1",
+      refName: "refs/heads/main",
+      state: "succeeded",
+      headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      createdAt: "2026-12-16T10:00:00.000Z",
+    };
+
+    assert.throws(
+      () =>
+        matchDefaultBranchRuns(
+          [
+            { id: "1", defaultBranch: "main" },
+            { id: "1", defaultBranch: "trunk" },
+          ],
+          [],
+        ),
+      /duplicate project\.id/,
+    );
+    assert.throws(
+      () => matchDefaultBranchRuns([{ id: "__proto__", defaultBranch: "main" }], []),
+      /project\.id must be a positive int64 string/,
+    );
+    assert.throws(
+      () => matchDefaultBranchRuns([{ id: "9223372036854775808", defaultBranch: "main" }], []),
+      /project\.id exceeds int64 max/,
+    );
+    assert.throws(
+      () =>
+        matchDefaultBranchRuns(
+          [{ id: "1", defaultBranch: "main" }],
+          [validRun, { ...validRun, state: "failed" }],
+        ),
+      /duplicate run\.id/,
+    );
+    assert.throws(
+      () =>
+        matchDefaultBranchRuns([{ id: "1", defaultBranch: "main" }], [{ ...validRun, id: "0" }]),
+      /run\.id must be a positive int64 string/,
+    );
+    assert.throws(
+      () =>
+        matchDefaultBranchRuns(
+          [{ id: "1", defaultBranch: "main" }],
+          [{ ...validRun, headSha: "   " }],
+        ),
+      /run\.headSha must be non-empty/,
+    );
+    const tooManyProjects = Array.from({ length: DEFAULT_BRANCH_PROJECTS_MAX + 1 }, (_, i) => ({
+      id: String(i + 1),
+      defaultBranch: "main",
+    }));
+    assert.throws(() => matchDefaultBranchRuns(tooManyProjects, []), /projects length/);
+
+    const tooManyRuns = Array.from({ length: DEFAULT_BRANCH_RUNS_MAX + 1 }, (_, i) => ({
+      ...validRun,
+      id: String(i + 1),
+    }));
+    assert.throws(
+      () => matchDefaultBranchRuns([{ id: "1", defaultBranch: "main" }], tooManyRuns),
+      /runs length/,
+    );
+
+    assert.throws(
+      () =>
+        copyButtonVariant({ kind: "idle" }, "lorenzolfm/garimpo", /** @type {any} */ ("success")),
+      /idleVariant must be 'primary' or 'secondary'/,
     );
   });
 });
@@ -413,6 +500,38 @@ describe("projects page server loader with ListRuns", () => {
     assert.equal(data.projects.length, 2);
     assert.equal(data.projects[0].defaultBranchRun, null);
     assert.equal(data.projects[1].defaultBranchRun, null);
+  });
+
+  it("degrades to runsProblem when ListRuns violates response invariants", async () => {
+    handleListRuns = (_req, callback) => {
+      const payload = ListRunsResponse.toBinary({
+        runs: [
+          {
+            id: 0n,
+            projectId: 1n,
+            version: 1n,
+            priority: RunPriority.NORMAL,
+            triggerEvent: RunTriggerEvent.PUSH,
+            refName: "refs/heads/main",
+            headSha: "deadbeef1234567890abcdef1234567890abcdef",
+            actor: "lorenzolfm",
+            state: RunState.FAILED,
+          },
+        ],
+      });
+      callback(null, Buffer.from(payload));
+    };
+
+    const data = await loadProjectsPage({
+      depends: () => {},
+      url: new URL("http://localhost/projects"),
+    });
+    await data.undeclaredState;
+
+    assert.equal(data.problem, null);
+    assert.ok(data.runsProblem, "expected runsProblem when ListRuns returns invalid run id");
+    assert.equal(data.projects.length, 2);
+    assert.equal(data.projects[0].defaultBranchRun, null);
   });
 });
 
