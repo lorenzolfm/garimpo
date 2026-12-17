@@ -2121,6 +2121,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CANCEL_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const RERUN_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const RERUN_JOB_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const WATCH_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const STREAM_JOB_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -2728,6 +2729,53 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 },
                 database::queries::ci_runs::CancelRunOutcome::NotFound => {
                     Err(tonic::Status::not_found("run not found"))
+                },
+            }
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn rerun_run(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::RerunRunRequest>,
+    ) -> Result<tonic::Response<crate::proto::RerunRunResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let run_id = database::types::RunId::try_from(request.run_id)
+            .map_err(|_| tonic::Status::invalid_argument("run_id must be positive"))?;
+        let mode = match request.mode {
+            crate::proto::RerunRunMode::Unspecified => {
+                return Err(tonic::Status::invalid_argument("mode must be specified"));
+            },
+            crate::proto::RerunRunMode::FailedOnly => {
+                database::queries::ci_runs::RerunRunMode::FailedOnly
+            },
+            crate::proto::RerunRunMode::All => database::queries::ci_runs::RerunRunMode::All,
+        };
+        let span =
+            tracing::info_span!("rerun_run", run_id = *run_id, project = tracing::field::Empty);
+        async move {
+            match features::ci_runs::rerun_run(&self.state.database, run_id, mode)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                database::queries::ci_runs::RerunRunOutcome::Requeued(requeued) => {
+                    Ok(tonic::Response::new(crate::proto::RerunRunResponse {
+                        run: Some(proto_run(&requeued.run)),
+                        jobs: requeued.jobs.iter().map(proto_job).collect(),
+                    }))
+                },
+                database::queries::ci_runs::RerunRunOutcome::NotFound => {
+                    Err(tonic::Status::not_found("run not found"))
+                },
+                database::queries::ci_runs::RerunRunOutcome::RunActive => {
+                    Err(tonic::Status::failed_precondition("cannot rerun an active run"))
+                },
+                database::queries::ci_runs::RerunRunOutcome::NoFailedJobs => {
+                    Err(tonic::Status::failed_precondition("run has no failed jobs to rerun"))
+                },
+                database::queries::ci_runs::RerunRunOutcome::MaxAttemptsReached => {
+                    Err(tonic::Status::failed_precondition("job reached maximum attempt limit"))
                 },
             }
         }

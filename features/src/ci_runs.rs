@@ -210,6 +210,70 @@ pub async fn cancel_run(
     Ok(outcome)
 }
 
+async fn enqueue_reopened_run_check_run(
+    connection: &mut database::WriteConnection<'_>,
+    run: &database::queries::ci_runs::RunRecord,
+) -> Result<(), database::Error> {
+    if !crate::github::is_github_triggered(run.trigger.event()) && run.github_check_run_id.is_none()
+    {
+        return Ok(());
+    }
+    match run.lifecycle {
+        database::queries::ci_runs::RunLifecycle::Running { .. } => {
+            crate::github::enqueue_run_check_run_report(
+                connection,
+                run.id,
+                crate::github::CheckRunStage::InProgress,
+            )
+            .await?;
+        },
+        database::queries::ci_runs::RunLifecycle::Pending => {
+            crate::github::enqueue_run_check_run_report(
+                connection,
+                run.id,
+                crate::github::CheckRunStage::Queued,
+            )
+            .await?;
+        },
+        database::queries::ci_runs::RunLifecycle::Succeeded { .. }
+        | database::queries::ci_runs::RunLifecycle::Failed { .. }
+        | database::queries::ci_runs::RunLifecycle::Cancelled { .. } => {},
+    }
+    Ok(())
+}
+
+pub(crate) async fn rerun_run_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+    mode: database::queries::ci_runs::RerunRunMode,
+) -> Result<
+    (database::queries::ci_runs::RerunRunOutcome, Option<database::types::ProjectSlug>),
+    database::Error,
+> {
+    let outcome = database::queries::ci_runs::rerun_run(connection, run_id, mode).await?;
+    if let database::queries::ci_runs::RerunRunOutcome::Requeued(ref requeued) = outcome {
+        enqueue_reopened_run_check_run(connection, &requeued.run).await?;
+        let slug =
+            database::queries::metrics::get_project_slug(connection, requeued.run.project_id)
+                .await?;
+        return Ok((outcome, Some(slug)));
+    }
+    Ok((outcome, None))
+}
+
+pub async fn rerun_run(
+    pool: &database::Pool,
+    run_id: database::types::RunId,
+    mode: database::queries::ci_runs::RerunRunMode,
+) -> Result<database::queries::ci_runs::RerunRunOutcome, database::Error> {
+    let (outcome, project_slug) =
+        pool.write(async move |connection| rerun_run_in_tx(connection, run_id, mode).await).await?;
+    if let Some(slug) = project_slug {
+        tracing::Span::current().record("project", &*slug);
+    }
+    Ok(outcome)
+}
+
 pub(crate) async fn rerun_job_in_tx(
     connection: &mut database::WriteConnection<'_>,
     job_id: database::types::JobId,
@@ -218,31 +282,8 @@ pub(crate) async fn rerun_job_in_tx(
     database::Error,
 > {
     let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
-    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome
-        && (crate::github::is_github_triggered(run.trigger.event())
-            || run.github_check_run_id.is_some())
-    {
-        match run.lifecycle {
-            database::queries::ci_runs::RunLifecycle::Running { .. } => {
-                crate::github::enqueue_run_check_run_report(
-                    connection,
-                    run.id,
-                    crate::github::CheckRunStage::InProgress,
-                )
-                .await?;
-            },
-            database::queries::ci_runs::RunLifecycle::Pending => {
-                crate::github::enqueue_run_check_run_report(
-                    connection,
-                    run.id,
-                    crate::github::CheckRunStage::Queued,
-                )
-                .await?;
-            },
-            database::queries::ci_runs::RunLifecycle::Succeeded { .. }
-            | database::queries::ci_runs::RunLifecycle::Failed { .. }
-            | database::queries::ci_runs::RunLifecycle::Cancelled { .. } => {},
-        }
+    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome {
+        enqueue_reopened_run_check_run(connection, run).await?;
     }
     let project_slug =
         if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome {

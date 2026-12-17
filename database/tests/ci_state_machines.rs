@@ -1165,7 +1165,19 @@ async fn rerun_job_refuses_dead_dependency_and_succeeds_after_dependency_is_requ
         .write(async |connection| database::queries::ci_runs::rerun_job(connection, build_id).await)
         .await
         .unwrap();
-    assert!(matches!(rerun_build, database::queries::ci_runs::RerunJobOutcome::Requeued { .. }));
+    assert_eq!(rerun_build, database::queries::ci_runs::RerunJobOutcome::NotRerunnable);
+
+    let after_rerun = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::get_run(connection, created.run.id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_rerun.run.lifecycle.state(), database::types::RunState::Running);
+    assert_eq!(after_rerun.jobs[0].lifecycle.state(), database::types::JobState::Queued);
+    assert_eq!(after_rerun.jobs[1].lifecycle.state(), database::types::JobState::Queued);
 }
 
 fn declared_project(
@@ -5090,4 +5102,501 @@ async fn release_lease_requeues_final_attempt_leased_and_running_jobs_and_bounds
     };
     assert_eq!(job.lifecycle.state(), database::types::JobState::WorkerLost);
     assert_eq!(run.lifecycle.state(), database::types::RunState::Failed);
+}
+
+#[tokio::test]
+async fn rerun_job_requeues_transitive_dependents_and_waits_for_diamond_parents() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "dag-worker", vec!["nix".to_owned()], 4).await.unwrap();
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+        head_sha: database::types::Commit::try_from("e".repeat(40)).unwrap(),
+        actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+        jobs: vec![
+            job_spec("left", database::types::JobKind::NixEval, vec![], 1).unwrap(),
+            job_spec("right", database::types::JobKind::NixEval, vec![], 1).unwrap(),
+            job_spec("build", database::types::JobKind::NixBuild, vec!["left"], 1).unwrap(),
+            job_spec("test", database::types::JobKind::Step, vec!["build"], 1).unwrap(),
+            job_spec("join", database::types::JobKind::Step, vec!["left", "right"], 1).unwrap(),
+        ],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let left_id = created.jobs[0].id;
+    let right_id = created.jobs[1].id;
+
+    for _ in 0..2 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected root job leased");
+        };
+        let completed = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::complete_job(
+                    connection,
+                    worker.id,
+                    leased.job.id,
+                    leased.lease_id,
+                    &database::queries::ci_runs::JobCompletion::Failed {
+                        exit_code: std::num::NonZeroI32::new(1),
+                        summary_markdown: None,
+                    },
+                    None,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            completed,
+            database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+        ));
+    }
+
+    let rerun_left = setup
+        .database
+        .write(async |connection| database::queries::ci_runs::rerun_job(connection, left_id).await)
+        .await
+        .unwrap();
+    assert!(matches!(rerun_left, database::queries::ci_runs::RerunJobOutcome::Requeued { .. }));
+
+    let after_left = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::get_run(connection, created.run.id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let state_of = |name: &str| {
+        after_left.jobs.iter().find(|job| job.name.as_str() == name).unwrap().lifecycle.state()
+    };
+    assert_eq!(state_of("left"), database::types::JobState::Queued);
+    assert_eq!(state_of("build"), database::types::JobState::Queued);
+    assert_eq!(state_of("test"), database::types::JobState::Queued);
+    assert_eq!(state_of("right"), database::types::JobState::Failed);
+    assert_eq!(state_of("join"), database::types::JobState::Cancelled);
+
+    let rerun_right = setup
+        .database
+        .write(async |connection| database::queries::ci_runs::rerun_job(connection, right_id).await)
+        .await
+        .unwrap();
+    assert!(matches!(rerun_right, database::queries::ci_runs::RerunJobOutcome::Requeued { .. }));
+
+    let after_right = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::get_run(connection, created.run.id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    for job in &after_right.jobs {
+        assert_eq!(
+            job.lifecycle.state(),
+            database::types::JobState::Queued,
+            "job {}",
+            job.name.as_str(),
+        );
+    }
+}
+
+#[tokio::test]
+async fn rerun_run_failed_only_and_all_reopen_runs_and_enforce_guards() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) = pair_named_worker(&setup.database, "rerun-worker", vec!["nix".to_owned()], 4)
+        .await
+        .unwrap();
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+        head_sha: database::types::Commit::try_from("f".repeat(40)).unwrap(),
+        actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+        jobs: vec![
+            job_spec("lint", database::types::JobKind::Step, vec![], 1).unwrap(),
+            job_spec("eval", database::types::JobKind::NixEval, vec![], 1).unwrap(),
+            job_spec("build", database::types::JobKind::NixBuild, vec!["eval"], 1).unwrap(),
+            job_spec("test", database::types::JobKind::Step, vec!["build"], 1).unwrap(),
+        ],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created");
+    };
+    let run_id = created.run.id;
+
+    let missing = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                database::types::RunId::try_from(999_999_i64).unwrap(),
+                database::queries::ci_runs::RerunRunMode::All,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(missing, database::queries::ci_runs::RerunRunOutcome::NotFound);
+
+    let active = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                run_id,
+                database::queries::ci_runs::RerunRunMode::All,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(active, database::queries::ci_runs::RerunRunOutcome::RunActive);
+
+    for _ in 0..2 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected job leased");
+        };
+        let completion = if leased.job.name.as_str() == "lint" {
+            let renewed = setup
+                .database
+                .write(async |connection| {
+                    database::queries::ci_runs::renew_lease(
+                        connection,
+                        worker.id,
+                        leased.job.id,
+                        leased.lease_id,
+                        lease_ttl,
+                        true,
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+            assert!(matches!(
+                renewed,
+                database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }
+            ));
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None }
+        } else {
+            database::queries::ci_runs::JobCompletion::Failed {
+                exit_code: std::num::NonZeroI32::new(1),
+                summary_markdown: None,
+            }
+        };
+        let completed = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::complete_job(
+                    connection,
+                    worker.id,
+                    leased.job.id,
+                    leased.lease_id,
+                    &completion,
+                    None,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            completed,
+            database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+        ));
+    }
+
+    let database::queries::ci_runs::RerunRunOutcome::Requeued(reopened) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                run_id,
+                database::queries::ci_runs::RerunRunMode::FailedOnly,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Requeued for FailedOnly");
+    };
+    assert_eq!(reopened.run.lifecycle.state(), database::types::RunState::Running);
+    assert_eq!(reopened.jobs[0].lifecycle.state(), database::types::JobState::Succeeded);
+    assert_eq!(reopened.jobs[1].lifecycle.state(), database::types::JobState::Queued);
+    assert_eq!(*reopened.jobs[1].attempt, 1);
+    assert_eq!(reopened.jobs[1].max_attempts.get(), 2);
+    assert_eq!(reopened.jobs[2].lifecycle.state(), database::types::JobState::Queued);
+    assert_eq!(reopened.jobs[3].lifecycle.state(), database::types::JobState::Queued);
+
+    for _ in 0..3 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected retried job leased");
+        };
+        let renewed = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::renew_lease(
+                    connection,
+                    worker.id,
+                    leased.job.id,
+                    leased.lease_id,
+                    lease_ttl,
+                    true,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+        let completed = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::complete_job(
+                    connection,
+                    worker.id,
+                    leased.job.id,
+                    leased.lease_id,
+                    &database::queries::ci_runs::JobCompletion::Succeeded {
+                        summary_markdown: None,
+                    },
+                    None,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            completed,
+            database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+        ));
+    }
+
+    let succeeded_run = setup
+        .database
+        .read(async |connection| database::queries::ci_runs::get_run(connection, run_id).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(succeeded_run.run.lifecycle.state(), database::types::RunState::Succeeded);
+
+    let no_failed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                run_id,
+                database::queries::ci_runs::RerunRunMode::FailedOnly,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(no_failed, database::queries::ci_runs::RerunRunOutcome::NoFailedJobs);
+
+    let database::queries::ci_runs::RerunRunOutcome::Requeued(all_reopened) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                run_id,
+                database::queries::ci_runs::RerunRunMode::All,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Requeued for All on Succeeded run");
+    };
+    assert_eq!(all_reopened.run.lifecycle.state(), database::types::RunState::Running);
+    for job in &all_reopened.jobs {
+        assert_eq!(job.lifecycle.state(), database::types::JobState::Queued);
+    }
+
+    let cancelled = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::cancel_run(
+                connection,
+                run_id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(cancelled, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+
+    let database::queries::ci_runs::RerunRunOutcome::Requeued(from_cancelled) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                run_id,
+                database::queries::ci_runs::RerunRunMode::All,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Requeued for All on Cancelled run");
+    };
+    assert!(matches!(
+        from_cancelled.run.lifecycle,
+        database::queries::ci_runs::RunLifecycle::Running { .. }
+    ));
+
+    let capped_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+        head_sha: database::types::Commit::try_from("1".repeat(40)).unwrap(),
+        actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+        jobs: vec![
+            job_spec("capped", database::types::JobKind::Step, vec![], 100).unwrap(),
+            job_spec("sibling", database::types::JobKind::Step, vec![], 1).unwrap(),
+        ],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(capped_run) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &capped_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected Created capped_run");
+    };
+    let (pg_client, pg_conn) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(pg_conn);
+    pg_client
+        .batch_execute(&format!(
+            "UPDATE runs
+                SET state = 'running', started_at = created_at, version = version + 1,
+                    updated_at = created_at
+              WHERE id = {};
+             DO $$
+             DECLARE
+               i SMALLINT;
+             BEGIN
+               FOR i IN 1..99 LOOP
+                 UPDATE jobs
+                    SET state = 'leased', worker_id = {}, lease_id = i, attempt = i,
+                        lease_expires_at = created_at + INTERVAL '60 seconds',
+                        updated_at = created_at
+                  WHERE id = {};
+                 UPDATE jobs
+                    SET state = 'queued', worker_id = NULL, lease_expires_at = NULL,
+                        updated_at = created_at
+                  WHERE id = {};
+               END LOOP;
+               UPDATE jobs
+                  SET state = 'leased', worker_id = {}, lease_id = 100, attempt = 100,
+                      lease_expires_at = created_at + INTERVAL '60 seconds',
+                      updated_at = created_at
+                WHERE id = {};
+               UPDATE jobs
+                  SET state = 'failed', lease_expires_at = NULL, finished_at = created_at,
+                      updated_at = created_at
+                WHERE id = {};
+             END $$;
+             UPDATE jobs
+                SET state = 'leased', worker_id = {}, lease_id = 1, attempt = 1,
+                    lease_expires_at = created_at + INTERVAL '60 seconds',
+                    updated_at = created_at
+              WHERE id = {};
+             UPDATE jobs
+                SET state = 'failed', lease_expires_at = NULL, finished_at = created_at,
+                    updated_at = created_at
+              WHERE id = {};
+             UPDATE runs
+                SET state = 'failed', finished_at = created_at, version = version + 1,
+                    updated_at = created_at
+              WHERE id = {};",
+            *capped_run.run.id,
+            *worker.id,
+            *capped_run.jobs[0].id,
+            *capped_run.jobs[0].id,
+            *worker.id,
+            *capped_run.jobs[0].id,
+            *capped_run.jobs[0].id,
+            *worker.id,
+            *capped_run.jobs[1].id,
+            *capped_run.jobs[1].id,
+            *capped_run.run.id,
+        ))
+        .await
+        .unwrap();
+
+    let capped_outcome = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                capped_run.run.id,
+                database::queries::ci_runs::RerunRunMode::FailedOnly,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(capped_outcome, database::queries::ci_runs::RerunRunOutcome::MaxAttemptsReached);
+    let unchanged = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::get_run(connection, capped_run.run.id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.run.lifecycle.state(), database::types::RunState::Failed);
+    assert_eq!(unchanged.jobs[1].lifecycle.state(), database::types::JobState::Failed);
 }

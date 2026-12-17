@@ -19,6 +19,7 @@ service ControlService {
   rpc GetRun(GetRunRequest) returns (GetRunResponse);
   rpc TriggerRun(TriggerRunRequest) returns (TriggerRunResponse);
   rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
+  rpc RerunRun(RerunRunRequest) returns (RerunRunResponse);
   rpc RerunJob(RerunJobRequest) returns (RerunJobResponse);
   rpc WatchRun(WatchRunRequest) returns (stream WatchRunResponse);
   rpc GetJobTestTimings(GetJobTestTimingsRequest) returns (GetJobTestTimingsResponse);
@@ -226,6 +227,22 @@ message CancelRunRequest {
 }
 
 message CancelRunResponse {
+  Run run = 1;
+  repeated Job jobs = 2;
+}
+
+enum RerunRunMode {
+  RERUN_RUN_MODE_UNSPECIFIED = 0;
+  RERUN_RUN_MODE_FAILED_ONLY = 1;
+  RERUN_RUN_MODE_ALL = 2;
+}
+
+message RerunRunRequest {
+  int64 run_id = 1;
+  RerunRunMode mode = 2;
+}
+
+message RerunRunResponse {
   Run run = 1;
   repeated Job jobs = 2;
 }

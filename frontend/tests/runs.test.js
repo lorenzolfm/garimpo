@@ -345,8 +345,67 @@ describe("run detail page", () => {
     assert.match(body, /<code[^>]*>flake-check<\/code>/);
     assert.match(body, /&lt;script(?:&gt;|>)alert\(1\)&lt;\/script(?:&gt;|>)/);
     assert.doesNotMatch(body, /<script>alert\(1\)<\/script>/);
+    assert.match(body, /Rerun failed jobs/);
+    assert.match(body, /Rerun all jobs/);
+    assert.match(body, /action="\?\/rerunRun"/);
+    assert.match(body, /name="mode" value="failed_only"/);
+    assert.match(body, /name="mode" value="all"/);
     assert.match(body, /Search logs of flake-check/);
     assert.match(body, /Copy/);
     assert.match(body, /Download/);
+  });
+
+  it("renders Rerun failed jobs and Rerun all jobs for cancelled runs", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #142",
+          run: { ...baseRun, state: "cancelled", cancelReason: "user_requested" },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          jobs: [],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /Rerun failed jobs/);
+    assert.match(body, /Rerun all jobs/);
+    assert.doesNotMatch(body, /Cancel run/);
+  });
+
+  it("renders only Rerun all jobs for succeeded runs", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #142",
+          run: { ...baseRun, state: "succeeded" },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          jobs: [],
+        },
+        form: null,
+      },
+    });
+    assert.doesNotMatch(body, /Rerun failed jobs/);
+    assert.match(body, /Rerun all jobs/);
+    assert.doesNotMatch(body, /Cancel run/);
+  });
+
+  it("hides run-level rerun buttons while a run is active", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #142",
+          run: { ...baseRun, state: "running", finishedAt: null },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          jobs: [],
+        },
+        form: null,
+      },
+    });
+    assert.doesNotMatch(body, /Rerun failed jobs/);
+    assert.doesNotMatch(body, /Rerun all jobs/);
+    assert.match(body, /Cancel run/);
   });
 });

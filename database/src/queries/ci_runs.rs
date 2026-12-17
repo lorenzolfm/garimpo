@@ -3100,6 +3100,22 @@ pub(crate) async fn release_worker_leases(
     Ok((terminated, terminated_runs))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RerunRunMode {
+    FailedOnly,
+    All,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum RerunRunOutcome {
+    Requeued(Box<RunWithJobs>),
+    NotFound,
+    RunActive,
+    NoFailedJobs,
+    MaxAttemptsReached,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum RerunJobOutcome {
@@ -3110,58 +3126,21 @@ pub enum RerunJobOutcome {
     MaxAttemptsReached,
 }
 
-pub async fn rerun_job(
-    connection: &mut crate::WriteConnection<'_>,
-    job_id: crate::types::JobId,
-) -> Result<RerunJobOutcome, crate::Error> {
-    let now = connection.now();
-    let run_id: Option<crate::types::RunId> = crate::schema::jobs::table
-        .filter(crate::schema::jobs::id.eq(job_id))
-        .select(crate::schema::jobs::run_id)
-        .load_at_most_one(connection)
-        .await?;
-    let Some(run_id) = run_id else {
-        return Ok(RerunJobOutcome::NotFound);
-    };
-    let run_row: RunRow = crate::schema::runs::table
-        .filter(crate::schema::runs::id.eq(run_id))
-        .select(RunRow::as_select())
-        .for_update()
-        .load_one(connection)
-        .await?;
-    let row: Option<JobRow> = crate::schema::jobs::table
-        .filter(crate::schema::jobs::id.eq(job_id))
-        .select(JobRow::as_select())
-        .for_update()
-        .load_at_most_one(connection)
-        .await?;
-    let Some(row) = row else {
-        return Ok(RerunJobOutcome::NotFound);
-    };
-    if run_row.state == crate::types::RunState::Succeeded || !row.state.ended_without_success() {
-        return Ok(RerunJobOutcome::NotRerunnable);
-    }
-    if !row.depends_on.as_slice().is_empty() {
-        let dep_states: Vec<crate::types::JobState> = crate::schema::jobs::table
-            .filter(crate::schema::jobs::run_id.eq(run_id))
-            .filter(crate::schema::jobs::name.eq_any(row.depends_on.as_slice()))
-            .select(crate::schema::jobs::state)
-            .load_at_most(connection, RUN_JOBS_MAX)
-            .await?;
-        let any_dead_dep = dep_states.len() != row.depends_on.as_slice().len()
-            || dep_states.iter().any(|state| state.ended_without_success());
-        if any_dead_dep {
-            return Ok(RerunJobOutcome::BlockedByDependency);
-        }
-    }
+fn next_rerun_max_attempts(row: &JobRow) -> Option<crate::types::ci::MaxAttempts> {
     let needed = (*row.attempt).saturating_add(1).max(row.max_attempts.get());
-    let Ok(next_max_attempts) = crate::types::ci::MaxAttempts::try_new(needed) else {
-        return Ok(RerunJobOutcome::MaxAttemptsReached);
-    };
+    crate::types::ci::MaxAttempts::try_new(needed).ok()
+}
+
+async fn requeue_job_row_locked(
+    connection: &mut crate::WriteConnection<'_>,
+    row: &JobRow,
+    next_max_attempts: crate::types::ci::MaxAttempts,
+) -> Result<JobRecord, crate::Error> {
+    let now = connection.now();
     let empty_summary = serde_json::json!({});
     let requeued: JobRow = diesel::update(
         crate::schema::jobs::table
-            .filter(crate::schema::jobs::id.eq(job_id))
+            .filter(crate::schema::jobs::id.eq(row.id))
             .filter(crate::schema::jobs::state.eq(row.state)),
     )
     .set((
@@ -3180,30 +3159,212 @@ pub async fn rerun_job(
     .returning(JobRow::as_select())
     .get_one(connection)
     .await?;
-    let job = JobRecord::from_row(requeued)?;
-    assert_eq!(job.run_id, run_row.id);
+    JobRecord::from_row(requeued)
+}
+
+async fn reopen_terminal_run_locked(
+    connection: &mut crate::WriteConnection<'_>,
+    run_row: &RunRow,
+) -> Result<RunRow, crate::Error> {
+    let now = connection.now();
+    let next_version = next_run_version(run_row.version)?;
+    let reopened_state = if run_row.started_at.is_some() {
+        crate::types::RunState::Running
+    } else {
+        crate::types::RunState::Pending
+    };
+    diesel::update(crate::schema::runs::table.filter(crate::schema::runs::id.eq(run_row.id)))
+        .set((
+            crate::schema::runs::state.eq(reopened_state),
+            crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),
+            crate::schema::runs::finished_at.eq(None::<time::OffsetDateTime>),
+            crate::schema::runs::version.eq(next_version),
+            crate::schema::runs::updated_at.eq(now),
+        ))
+        .returning(RunRow::as_select())
+        .get_one(connection)
+        .await
+}
+
+pub async fn rerun_run(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+    mode: RerunRunMode,
+) -> Result<RerunRunOutcome, crate::Error> {
+    let run_row: Option<RunRow> = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(run_id))
+        .select(RunRow::as_select())
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    let Some(run_row) = run_row else {
+        return Ok(RerunRunOutcome::NotFound);
+    };
+    if !run_row.state.is_terminal() {
+        return Ok(RerunRunOutcome::RunActive);
+    }
+    let job_rows: Vec<JobRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq(run_id))
+        .select(JobRow::as_select())
+        .order(crate::schema::jobs::id.asc())
+        .for_update()
+        .load_at_most(connection, RUN_JOBS_MAX)
+        .await?;
+    let mut target_names: std::collections::BTreeSet<String> = match mode {
+        RerunRunMode::All => job_rows.iter().map(|row| row.name.as_str().to_owned()).collect(),
+        RerunRunMode::FailedOnly => job_rows
+            .iter()
+            .filter(|row| row.state.ended_without_success())
+            .map(|row| row.name.as_str().to_owned())
+            .collect(),
+    };
+    if mode == RerunRunMode::FailedOnly {
+        if target_names.is_empty() {
+            return Ok(RerunRunOutcome::NoFailedJobs);
+        }
+        for _ in 0..job_rows.len() {
+            let mut added = false;
+            for row in &job_rows {
+                if target_names.contains(row.name.as_str()) {
+                    continue;
+                }
+                let depends_on_target =
+                    row.depends_on.as_slice().iter().any(|dep| target_names.contains(dep.as_str()));
+                if depends_on_target {
+                    target_names.insert(row.name.as_str().to_owned());
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+    }
+    let mut max_attempts_plan: Vec<Option<crate::types::ci::MaxAttempts>> =
+        Vec::with_capacity(job_rows.len());
+    for row in &job_rows {
+        if target_names.contains(row.name.as_str()) {
+            let Some(next_max) = next_rerun_max_attempts(row) else {
+                return Ok(RerunRunOutcome::MaxAttemptsReached);
+            };
+            max_attempts_plan.push(Some(next_max));
+        } else {
+            max_attempts_plan.push(None);
+        }
+    }
+    let mut jobs = Vec::with_capacity(job_rows.len());
+    for (row, next_max) in job_rows.into_iter().zip(max_attempts_plan) {
+        if let Some(next_max) = next_max {
+            let requeued = requeue_job_row_locked(connection, &row, next_max).await?;
+            assert_eq!(requeued.run_id, run_row.id);
+            jobs.push(requeued);
+        } else {
+            jobs.push(JobRecord::from_row(row)?);
+        }
+    }
+    let run_row = reopen_terminal_run_locked(connection, &run_row).await?;
+    let run = RunRecord::from_row(run_row)?;
+    notify_run_changed(connection, run.id).await?;
+    Ok(RerunRunOutcome::Requeued(Box::new(RunWithJobs { run, jobs })))
+}
+
+pub async fn rerun_job(
+    connection: &mut crate::WriteConnection<'_>,
+    job_id: crate::types::JobId,
+) -> Result<RerunJobOutcome, crate::Error> {
+    let run_id: Option<crate::types::RunId> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .select(crate::schema::jobs::run_id)
+        .load_at_most_one(connection)
+        .await?;
+    let Some(run_id) = run_id else {
+        return Ok(RerunJobOutcome::NotFound);
+    };
+    let run_row: RunRow = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(run_id))
+        .select(RunRow::as_select())
+        .for_update()
+        .load_one(connection)
+        .await?;
+    let job_rows: Vec<JobRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq(run_id))
+        .select(JobRow::as_select())
+        .order(crate::schema::jobs::id.asc())
+        .for_update()
+        .load_at_most(connection, RUN_JOBS_MAX)
+        .await?;
+    let Some(target_row) = job_rows.iter().find(|row| row.id == job_id) else {
+        return Ok(RerunJobOutcome::NotFound);
+    };
+    if run_row.state == crate::types::RunState::Succeeded
+        || !target_row.state.ended_without_success()
+    {
+        return Ok(RerunJobOutcome::NotRerunnable);
+    }
+    let state_by_name: std::collections::BTreeMap<&str, crate::types::JobState> =
+        job_rows.iter().map(|row| (row.name.as_str(), row.state)).collect();
+    let any_dead_dep = target_row.depends_on.as_slice().iter().any(|dep| {
+        state_by_name.get(dep.as_str()).is_none_or(|state| state.ended_without_success())
+    });
+    if any_dead_dep {
+        return Ok(RerunJobOutcome::BlockedByDependency);
+    }
+    let mut requeue_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    requeue_names.insert(target_row.name.as_str());
+    for _ in 0..job_rows.len() {
+        let mut added = false;
+        for row in &job_rows {
+            if row.state != crate::types::JobState::Cancelled
+                || requeue_names.contains(row.name.as_str())
+            {
+                continue;
+            }
+            let depends_on_requeued =
+                row.depends_on.as_slice().iter().any(|dep| requeue_names.contains(dep.as_str()));
+            if !depends_on_requeued {
+                continue;
+            }
+            let has_other_dead_dep = row.depends_on.as_slice().iter().any(|dep| {
+                !requeue_names.contains(dep.as_str())
+                    && state_by_name
+                        .get(dep.as_str())
+                        .is_none_or(|state| state.ended_without_success())
+            });
+            if !has_other_dead_dep {
+                requeue_names.insert(row.name.as_str());
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    let mut requeue_plan: Vec<(&JobRow, crate::types::ci::MaxAttempts)> = Vec::new();
+    for row in &job_rows {
+        if requeue_names.contains(row.name.as_str()) {
+            let Some(next_max) = next_rerun_max_attempts(row) else {
+                return Ok(RerunJobOutcome::MaxAttemptsReached);
+            };
+            requeue_plan.push((row, next_max));
+        }
+    }
+    let mut target_job: Option<JobRecord> = None;
+    for (row, next_max) in requeue_plan {
+        let requeued = requeue_job_row_locked(connection, row, next_max).await?;
+        assert_eq!(requeued.run_id, run_row.id);
+        if requeued.id == job_id {
+            target_job = Some(requeued);
+        }
+    }
+    let Some(job) = target_job else {
+        unreachable!("target job {} was included in requeue_plan", *job_id);
+    };
 
     let run_row = if matches!(
         run_row.state,
         crate::types::RunState::Failed | crate::types::RunState::Cancelled
     ) {
-        let next_version = next_run_version(run_row.version)?;
-        let reopened_state = if run_row.started_at.is_some() {
-            crate::types::RunState::Running
-        } else {
-            crate::types::RunState::Pending
-        };
-        diesel::update(crate::schema::runs::table.filter(crate::schema::runs::id.eq(job.run_id)))
-            .set((
-                crate::schema::runs::state.eq(reopened_state),
-                crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),
-                crate::schema::runs::finished_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::runs::version.eq(next_version),
-                crate::schema::runs::updated_at.eq(now),
-            ))
-            .returning(RunRow::as_select())
-            .get_one(connection)
-            .await?
+        reopen_terminal_run_locked(connection, &run_row).await?
     } else {
         update_run_version_locked(connection, &run_row).await?
     };

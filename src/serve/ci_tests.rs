@@ -1829,3 +1829,282 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
     assert_eq!(second_ids, vec![created_ids[0]]);
     assert_eq!(second.next_before_id, None);
 }
+
+#[tokio::test]
+async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["nix".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "rerun-rpc-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 20_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                attic: false,
+                fuzz: false,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "rerun-rpc".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "rerun-rpc".to_owned(),
+            github_repo_id: 901_001,
+            installation_id: 901_002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                crate::proto::PushTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "c".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![
+                crate::proto::NewJobInput {
+                    name: "eval".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                },
+                crate::proto::NewJobInput {
+                    name: "build".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
+                    }),
+                    depends_on: vec!["eval".to_owned()],
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                },
+            ],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+
+    let bad_id = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id: 0,
+            mode: i32::from(crate::proto::RerunRunMode::All),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_id.code(), tonic::Code::InvalidArgument);
+
+    let bad_mode = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id,
+            mode: i32::from(crate::proto::RerunRunMode::Unspecified),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_mode.code(), tonic::Code::InvalidArgument);
+
+    let missing = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id: 999_999,
+            mode: i32::from(crate::proto::RerunRunMode::All),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::NotFound);
+
+    let active = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id,
+            mode: i32::from(crate::proto::RerunRunMode::All),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(active.code(), tonic::Code::FailedPrecondition);
+
+    let leased = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let eval_job = leased.job.unwrap();
+    drop(
+        worker_client
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: eval_job.id,
+                    lease_id: leased.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                        crate::proto::JobFailedInput { exit_code: Some(1), summary_markdown: None },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let (pg_client, pg_conn) =
+        tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(pg_conn);
+    let outbox_before: i64 =
+        pg_client.query_one("SELECT count(*) FROM outbox", &[]).await.unwrap().get(0);
+
+    let reopened = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id,
+            mode: i32::from(crate::proto::RerunRunMode::FailedOnly),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reopened.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+    assert_eq!(reopened.jobs.len(), 2);
+    for job in &reopened.jobs {
+        assert_eq!(job.state, i32::from(crate::proto::JobState::Queued));
+    }
+
+    let outbox_after_failed_only: i64 =
+        pg_client.query_one("SELECT count(*) FROM outbox", &[]).await.unwrap().get(0);
+    assert!(
+        outbox_after_failed_only > outbox_before,
+        "expected GitHub check run update enqueued after FailedOnly rerun",
+    );
+
+    for _ in 0..2 {
+        let leased = worker_client
+            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .unwrap();
+        let job = leased.job.unwrap();
+        drop(
+            worker_client
+                .renew_lease(bearer_request(
+                    crate::proto::RenewLeaseRequest {
+                        job_id: job.id,
+                        lease_id: leased.lease_id,
+                        lease_ttl: None,
+                        mark_running: true,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+        drop(
+            worker_client
+                .complete_job(bearer_request(
+                    crate::proto::CompleteJobRequest {
+                        job_id: job.id,
+                        lease_id: leased.lease_id,
+                        outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                            crate::proto::JobSucceededInput { summary_markdown: None },
+                        )),
+                        stats: None,
+                        summary_json: None,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+    }
+
+    let no_failed = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id,
+            mode: i32::from(crate::proto::RerunRunMode::FailedOnly),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(no_failed.code(), tonic::Code::FailedPrecondition);
+
+    let outbox_before_all: i64 =
+        pg_client.query_one("SELECT count(*) FROM outbox", &[]).await.unwrap().get(0);
+
+    let reopened_all = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id,
+            mode: i32::from(crate::proto::RerunRunMode::All),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reopened_all.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+    for job in &reopened_all.jobs {
+        assert_eq!(job.state, i32::from(crate::proto::JobState::Queued));
+    }
+
+    let outbox_after_all: i64 =
+        pg_client.query_one("SELECT count(*) FROM outbox", &[]).await.unwrap().get(0);
+    assert!(
+        outbox_after_all > outbox_before_all,
+        "expected GitHub check run update enqueued after All rerun",
+    );
+}
