@@ -37,13 +37,19 @@ const _: () = assert!(ACTIVE_DEADLINE_SECONDS_MAX == 86_400);
 const _: () = assert!(ACTIVE_DEADLINE_GRACE_SECONDS < ACTIVE_DEADLINE_SECONDS_MAX);
 
 #[must_use]
-pub const fn active_deadline_seconds(deadline_seconds: std::num::NonZeroU32) -> u32 {
+pub const fn active_deadline_seconds(
+    deadline_seconds: std::num::NonZeroU32,
+) -> std::num::NonZeroU32 {
+    assert!(deadline_seconds.get() <= ACTIVE_DEADLINE_SECONDS_MAX);
     let buffered = deadline_seconds.get().saturating_add(ACTIVE_DEADLINE_GRACE_SECONDS);
-    let clamped =
-        if buffered > ACTIVE_DEADLINE_SECONDS_MAX { ACTIVE_DEADLINE_SECONDS_MAX } else { buffered };
-    assert!(clamped > 0);
+    let clamped = if buffered <= ACTIVE_DEADLINE_SECONDS_MAX {
+        buffered
+    } else {
+        ACTIVE_DEADLINE_SECONDS_MAX
+    };
+    assert!(clamped >= deadline_seconds.get());
     assert!(clamped <= ACTIVE_DEADLINE_SECONDS_MAX);
-    clamped
+    crate::spec::nonzero_u32(clamped)
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -125,6 +131,15 @@ impl K8sRunnerConfig {
                 ),
             });
         }
+        if self.budget.max_deadline_seconds.get() > ACTIVE_DEADLINE_SECONDS_MAX {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "budget.max_deadline_seconds",
+                reason: format!(
+                    "must be at most {ACTIVE_DEADLINE_SECONDS_MAX} \
+                     (Kubernetes activeDeadlineSeconds max)"
+                ),
+            });
+        }
         Ok(())
     }
 }
@@ -196,7 +211,8 @@ pub fn build_job_manifest(
     assert!(uid > 0);
     assert!(gid > 0);
     assert!(tmp_limit > 0);
-    assert!(active_deadline <= ACTIVE_DEADLINE_SECONDS_MAX);
+    assert!(active_deadline.get() >= spec.deadline_seconds.get());
+    assert!(active_deadline.get() <= ACTIVE_DEADLINE_SECONDS_MAX);
     assert_ne!(data_mount, "/");
     assert_ne!(data_mount, "/tmp");
 
@@ -294,7 +310,7 @@ pub fn build_job_manifest(
         },
         "spec": {
             "backoffLimit": 0,
-            "activeDeadlineSeconds": i64::from(active_deadline),
+            "activeDeadlineSeconds": i64::from(active_deadline.get()),
             "ttlSecondsAfterFinished": ttl_seconds,
             "template": {
                 "metadata": {
@@ -532,6 +548,47 @@ mod tests {
             ..crate::k8s_manifest::K8sRunnerConfig::default()
         };
         assert!(bad_ttl.validate().is_err());
+
+        let max_budget_deadline = crate::k8s_manifest::K8sRunnerConfig {
+            budget: crate::spec::ResourceBudget {
+                max_deadline_seconds: std::num::NonZeroU32::new(
+                    crate::k8s_manifest::ACTIVE_DEADLINE_SECONDS_MAX,
+                )
+                .unwrap(),
+                ..crate::spec::ResourceBudget::default()
+            },
+            ..crate::k8s_manifest::K8sRunnerConfig::default()
+        };
+        assert!(max_budget_deadline.validate().is_ok());
+
+        let bad_budget_deadline = crate::k8s_manifest::K8sRunnerConfig {
+            budget: crate::spec::ResourceBudget {
+                max_deadline_seconds: std::num::NonZeroU32::new(
+                    crate::k8s_manifest::ACTIVE_DEADLINE_SECONDS_MAX + 1,
+                )
+                .unwrap(),
+                ..crate::spec::ResourceBudget::default()
+            },
+            ..crate::k8s_manifest::K8sRunnerConfig::default()
+        };
+        assert!(matches!(
+            bad_budget_deadline.validate(),
+            Err(crate::error::RunnerError::InvalidConfig {
+                field: "budget.max_deadline_seconds",
+                ..
+            }),
+        ));
+        let mut over_cap_spec = sample_spec();
+        over_cap_spec.deadline_seconds =
+            std::num::NonZeroU32::new(crate::k8s_manifest::ACTIVE_DEADLINE_SECONDS_MAX + 1)
+                .unwrap();
+        assert!(matches!(
+            crate::k8s_manifest::build_job_manifest(&over_cap_spec, &bad_budget_deadline),
+            Err(crate::error::RunnerError::InvalidConfig {
+                field: "budget.max_deadline_seconds",
+                ..
+            }),
+        ));
     }
 
     #[test]
@@ -575,7 +632,7 @@ mod tests {
             let mut spec = sample_spec();
             spec.deadline_seconds = std::num::NonZeroU32::new(budget_seconds).unwrap();
             assert_eq!(
-                crate::k8s_manifest::active_deadline_seconds(spec.deadline_seconds),
+                crate::k8s_manifest::active_deadline_seconds(spec.deadline_seconds).get(),
                 expected_active,
                 "budget_seconds={budget_seconds}",
             );
@@ -593,5 +650,14 @@ mod tests {
                     && entry["value"].as_str() == Some(expected_budget.as_str())
             }));
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "ACTIVE_DEADLINE_SECONDS_MAX")]
+    fn active_deadline_seconds_rejects_budget_above_one_day_cap() {
+        let over_cap =
+            std::num::NonZeroU32::new(crate::k8s_manifest::ACTIVE_DEADLINE_SECONDS_MAX + 1)
+                .unwrap();
+        let _ = crate::k8s_manifest::active_deadline_seconds(over_cap);
     }
 }

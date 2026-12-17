@@ -36,6 +36,22 @@ const _: () = assert!(CRASH_ARTIFACTS_PER_JOB_MAX > 0);
 const _: () = assert!(CRASH_TOTAL_PAYLOAD_BYTES_MAX >= CRASH_ARTIFACT_BYTES_MAX);
 const _: () = assert!(ABANDON_LOG_DRAIN_CHUNKS_MAX > 0);
 
+#[must_use]
+fn poll_budget(deadline_seconds: std::num::NonZeroU32) -> std::time::Duration {
+    let deadline = u64::from(deadline_seconds.get());
+    let total_seconds = deadline.saturating_add(u64::from(POLL_GRACE_SECONDS));
+    assert!(total_seconds > deadline);
+    assert!(
+        total_seconds
+            >= deadline
+                .saturating_add(u64::from(runner::k8s_manifest::ACTIVE_DEADLINE_GRACE_SECONDS))
+                .saturating_add(u64::from(
+                    runner::k8s_manifest::DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS
+                ))
+    );
+    std::time::Duration::from_secs(total_seconds)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecordedCrash {
     pub relative_path: String,
@@ -386,9 +402,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     }
 
     let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
-    let budget = std::time::Duration::from_secs(
-        u64::from(spec.deadline_seconds.get()).saturating_add(u64::from(POLL_GRACE_SECONDS)),
-    );
+    let budget = poll_budget(spec.deadline_seconds);
     let poll_deadline = tokio::time::Instant::now() + budget;
     let mut current_interval = schedule.initial;
     let mut final_state = None;
@@ -526,9 +540,7 @@ async fn collect_after_submit<R: runner::Runner>(
     assert!(!schedule.initial.is_zero());
     assert!(schedule.max >= schedule.initial);
     assert!(schedule.multiplier >= 1);
-    let budget = std::time::Duration::from_secs(
-        u64::from(spec.deadline_seconds.get()).saturating_add(u64::from(POLL_GRACE_SECONDS)),
-    );
+    let budget = poll_budget(spec.deadline_seconds);
     let poll_deadline = tokio::time::Instant::now() + budget;
     let mut current_interval = schedule.initial;
     let mut final_state = None;
