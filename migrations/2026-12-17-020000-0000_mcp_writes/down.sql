@@ -1,5 +1,6 @@
 DROP TABLE github_trusted_pushes;
 DROP TABLE mcp_run_actions;
+DROP FUNCTION check_mcp_run_action();
 
 DELETE FROM mcp_tokens WHERE scope = 'write';
 

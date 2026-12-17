@@ -1,9 +1,29 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
+use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pair_not_equal!(crate::schema::mcp_run_actions::table, crate::schema::mcp_tokens::table);
+
+pair_not_equal!(crate::schema::jobs::table, crate::schema::targets::table);
+pair_not_equal!(crate::schema::runs::table, crate::schema::targets::table);
+pair_not_equal!(crate::schema::projects::table, crate::schema::targets::table);
+
+pub async fn rerun_enabled(
+    connection: &mut crate::ReadConnection<'_>,
+    job: crate::types::JobId,
+) -> Result<bool, crate::Error> {
+    let eligible = crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table.inner_join(crate::schema::projects::table))
+        .left_join(crate::schema::targets::table)
+        .filter(crate::schema::jobs::id.eq(job))
+        .filter(crate::schema::projects::enabled.eq(true))
+        .filter(
+            crate::schema::jobs::target_id.is_null().or(crate::schema::targets::enabled.eq(true)),
+        );
+    diesel::select(diesel::dsl::exists(eligible)).load_one(connection).await
+}
 
 pub async fn active_writer(
     connection: &mut crate::ReadConnection<'_>,
@@ -77,57 +97,50 @@ pub async fn recent(
         .await
 }
 
+fn canonical_sender(login: &crate::types::GithubActor) -> crate::types::GithubActor {
+    login
+        .as_str()
+        .to_ascii_lowercase()
+        .parse()
+        .unwrap_or_else(|_| unreachable!("lowercasing a GitHub login preserves its syntax"))
+}
+
 pub async fn remember_push(
     connection: &mut crate::WriteConnection<'_>,
     repo: crate::types::PositiveBigint,
     input: &crate::queries::ci_runs::CreateRunInput,
 ) -> Result<(), crate::Error> {
+    assert!(matches!(input.trigger, crate::queries::ci_runs::RunTrigger::Push { .. }));
+    assert!(input.ref_name.as_str().starts_with("refs/heads/"));
     diesel::insert_into(crate::schema::github_trusted_pushes::table)
         .values((
             crate::schema::github_trusted_pushes::github_repo_id.eq(repo),
             crate::schema::github_trusted_pushes::head_sha.eq(input.head_sha),
             crate::schema::github_trusted_pushes::ref_name.eq(&input.ref_name),
-            crate::schema::github_trusted_pushes::sender.eq(&input.actor),
+            crate::schema::github_trusted_pushes::sender.eq(canonical_sender(&input.actor)),
         ))
-        .on_conflict((
-            crate::schema::github_trusted_pushes::github_repo_id,
-            crate::schema::github_trusted_pushes::head_sha,
-            crate::schema::github_trusted_pushes::ref_name,
-        ))
-        .do_update()
-        .set(crate::schema::github_trusted_pushes::sender.eq(&input.actor))
-        .execute_one(connection)
-        .await
+        .on_conflict_do_nothing()
+        .execute_at_most_one(connection)
+        .await?;
+    Ok(())
 }
 
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::github_trusted_pushes, check_for_backend(diesel::pg::Pg))]
-pub struct TrustedPush {
-    pub sender: crate::types::GithubActor,
-    pub ref_name: crate::types::GitRefName,
-}
-
-pub async fn trusted_push(
+pub async fn has_trusted_push(
     connection: &mut crate::ReadConnection<'_>,
     repo: crate::types::PositiveBigint,
     sha: crate::types::Commit,
     branch: Option<&crate::types::GitRefName>,
-) -> Result<Option<TrustedPush>, crate::Error> {
+    trusted: &[&crate::types::GithubActor],
+) -> Result<bool, crate::Error> {
+    assert!(trusted.len() <= crate::types::ci::TRUSTED_AUTHORS_COUNT_MAX);
+    let senders: Vec<_> = trusted.iter().map(|login| canonical_sender(login)).collect();
     let query = crate::schema::github_trusted_pushes::table
         .filter(crate::schema::github_trusted_pushes::github_repo_id.eq(repo))
-        .filter(crate::schema::github_trusted_pushes::head_sha.eq(sha));
+        .filter(crate::schema::github_trusted_pushes::head_sha.eq(sha))
+        .filter(crate::schema::github_trusted_pushes::sender.eq_any(senders));
     if let Some(branch) = branch {
-        return query
-            .filter(crate::schema::github_trusted_pushes::ref_name.eq(branch))
-            .select(TrustedPush::as_select())
-            .load_at_most_one(connection)
-            .await;
+        let exact = query.filter(crate::schema::github_trusted_pushes::ref_name.eq(branch));
+        return diesel::select(diesel::dsl::exists(exact)).load_one(connection).await;
     }
-    Ok(query
-        .order(crate::schema::github_trusted_pushes::ref_name)
-        .select(TrustedPush::as_select())
-        .load_up_to(connection, std::num::NonZeroU16::MIN)
-        .await?
-        .into_iter()
-        .next())
+    diesel::select(diesel::dsl::exists(query)).load_one(connection).await
 }

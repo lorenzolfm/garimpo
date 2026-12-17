@@ -5,7 +5,12 @@ pub const RUNS_PER_HOUR_DEFAULT: std::num::NonZeroU16 = std::num::NonZeroU16::ne
 #[derive(Clone)]
 pub struct WriteSettings {
     pub runs_per_hour: std::num::NonZeroU16,
-    pub github: Option<std::sync::Arc<dyn RefResolver>>,
+    pub trigger: Option<TriggerSettings>,
+}
+
+#[derive(Clone)]
+pub struct TriggerSettings {
+    pub github: std::sync::Arc<dyn RefResolver>,
     pub trusted_senders: crate::github::TrustedSenders,
 }
 
@@ -95,7 +100,16 @@ impl WriteOutcome {
     }
 }
 
+enum Prepared {
+    Trigger(Box<Resolved>),
+    Rerun(crate::mcp::JobLookup),
+    Cancel(crate::mcp::RunLookup),
+    Acknowledge(database::types::Uuidv7),
+}
+
 struct Resolved {
+    requested: RequestedRef,
+    trusted_senders: crate::github::TrustedSenders,
     project: database::queries::ci_projects::Project,
     sha: database::types::Commit,
 }
@@ -103,11 +117,10 @@ struct Resolved {
 async fn resolve(
     pool: &database::Pool,
     settings: &WriteSettings,
-    filter: &crate::mcp::ProjectFilter,
-    requested: &RequestedRef,
+    filter: crate::mcp::ProjectFilter,
+    requested: RequestedRef,
     token: database::types::McpTokenId,
-) -> Result<Result<Resolved, WriteOutcome>, database::Error> {
-    let filter = filter.clone();
+) -> Result<Result<Prepared, WriteOutcome>, database::Error> {
     let limit = settings.runs_per_hour;
     let project = pool
         .read(async move |connection| {
@@ -127,21 +140,25 @@ async fn resolve(
         Ok(project) => project,
         Err(error) => return Ok(Err(error)),
     };
-    let Some(github) = &settings.github else {
-        return Ok(Err(WriteOutcome::Refused("GitHub App is not configured")));
+    let Some(config) = &settings.trigger else {
+        return Ok(Err(WriteOutcome::Refused("GitHub App and webhook must be configured")));
     };
-    let Some(sha) = github.resolve(&project, requested).await else {
+    let Some(sha) = config.github.resolve(&project, &requested).await else {
         return Ok(Err(WriteOutcome::Refused("cannot verify this ref in the GitHub repository")));
     };
-    Ok(Ok(Resolved { project, sha }))
+    Ok(Ok(Prepared::Trigger(Box::new(Resolved {
+        project,
+        sha,
+        requested,
+        trusted_senders: config.trusted_senders.clone(),
+    }))))
 }
 
 async fn trigger(
     connection: &mut database::WriteConnection<'_>,
     resolved: &Resolved,
-    requested: &RequestedRef,
-    settings: &WriteSettings,
 ) -> Result<WriteOutcome, database::Error> {
+    let requested = &resolved.requested;
     let project = &resolved.project;
     let current =
         database::queries::ci_projects::find_project_by_id(connection, project.id).await?;
@@ -156,16 +173,20 @@ async fn trigger(
         RequestedRef::Sha(sha) if *sha == resolved.sha => None,
         RequestedRef::Sha(_) => return Ok(WriteOutcome::Refused("GitHub SHA mismatch")),
     };
-    let push = database::queries::mcp_actions::trusted_push(connection, repo, resolved.sha, branch)
-        .await?;
-    let trusted = crate::github::effective_trusted(project, &settings.trusted_senders);
-    let Some(push) = push.filter(|push| {
-        trusted.iter().any(|login| login.eq_ignore_ascii_case(push.sender.as_str()))
-    }) else {
+    let trusted = crate::github::effective_trusted(project, &resolved.trusted_senders);
+    if !database::queries::mcp_actions::has_trusted_push(
+        connection,
+        repo,
+        resolved.sha,
+        branch,
+        &trusted,
+    )
+    .await?
+    {
         return Ok(WriteOutcome::Refused("no trusted push for this ref in the project repository"));
-    };
+    }
     let ref_name = match requested {
-        RequestedRef::Branch(_) => push.ref_name,
+        RequestedRef::Branch(name) => name.clone(),
         RequestedRef::Sha(sha) => format!("refs/commits/{sha}")
             .parse()
             .unwrap_or_else(|_| unreachable!("a commit SHA forms a valid ref")),
@@ -187,20 +208,12 @@ async fn trigger(
 
 async fn apply(
     connection: &mut database::WriteConnection<'_>,
-    request: &WriteRequest,
-    resolved: Option<&Resolved>,
-    settings: &WriteSettings,
+    request: &Prepared,
     events: &mut Vec<crate::metrics::TerminalJobEvent>,
 ) -> Result<WriteOutcome, database::Error> {
     match request {
-        WriteRequest::Invalid(_) => Ok(WriteOutcome::Invalid),
-        WriteRequest::Trigger(_, requested) => {
-            let Some(resolved) = resolved else {
-                return Ok(WriteOutcome::Refused("GitHub ref was not verified"));
-            };
-            trigger(connection, resolved, requested, settings).await
-        },
-        WriteRequest::Rerun(lookup) => {
+        Prepared::Trigger(resolved) => trigger(connection, resolved).await,
+        Prepared::Rerun(lookup) => {
             let job = match lookup {
                 crate::mcp::JobLookup::Id(id) => *id,
                 crate::mcp::JobLookup::PublicId(id) => {
@@ -213,6 +226,9 @@ async fn apply(
                     job.id
                 },
             };
+            if !database::queries::mcp_actions::rerun_enabled(connection, job).await? {
+                return Ok(WriteOutcome::Refused("job not found or project or target disabled"));
+            }
             let (outcome, _) = crate::ci_runs::rerun_job_in_tx(connection, job).await?;
             Ok(match outcome {
                 database::queries::ci_runs::RerunJobOutcome::Requeued { run, .. } => {
@@ -232,7 +248,7 @@ async fn apply(
                 },
             })
         },
-        WriteRequest::Cancel(lookup) => {
+        Prepared::Cancel(lookup) => {
             let id = match lookup {
                 crate::mcp::RunLookup::Id(id) => *id,
                 crate::mcp::RunLookup::PublicId(id) => {
@@ -263,14 +279,12 @@ async fn apply(
                 },
             })
         },
-        WriteRequest::Acknowledge(id) => {
-            let Some((_, job, _)) =
-                database::queries::fuzz::get_artifact_project_and_job(connection, *id).await?
+        Prepared::Acknowledge(id) => {
+            let Some(run) = database::queries::runs::acknowledge_new_crash(connection, *id).await?
             else {
-                return Ok(WriteOutcome::Refused("crash not found"));
+                return Ok(WriteOutcome::Refused("crash not found or already acknowledged"));
             };
-            drop(database::queries::runs::acknowledge_crash(connection, *id).await?);
-            Ok(WriteOutcome::Applied(job.run_id))
+            Ok(WriteOutcome::Applied(run))
         },
     }
 }
@@ -284,33 +298,40 @@ pub async fn execute_write(
     arguments: &serde_json::Value,
 ) -> Result<WriteOutcome, crate::admin_logs::Error> {
     let tool = request.tool();
-    let body = serde_json::json!({
-        "token_name": token.name.as_str(),
-        "token_id": token.public_id.to_string(),
-        "tool": tool.name(),
-        "arguments": arguments,
-    })
-    .to_string();
-    if body.len() > crate::admin_logs::BODY_BYTES_MAX {
-        return Ok(if token.scope.allows(database::types::mcp::McpTokenScope::Write) {
-            WriteOutcome::Invalid
-        } else {
-            WriteOutcome::Denied
-        });
-    }
+    let audit = |arguments: Option<&serde_json::Value>| {
+        serde_json::json!({
+            "token_name": token.name.as_str(),
+            "token_id": token.public_id.to_string(),
+            "tool": tool.name(),
+            "arguments": arguments,
+            "arguments_omitted": arguments.is_none(),
+        })
+        .to_string()
+    };
+    let body = audit(Some(arguments));
+    let oversized = body.len() > crate::admin_logs::BODY_BYTES_MAX;
+    let body = if oversized { audit(None) } else { body };
+    assert!(body.len() <= crate::admin_logs::BODY_BYTES_MAX);
     let body = cipher.seal(body.as_bytes()).map_err(crate::admin_logs::Error::Seal)?;
     let prepared = if !token.scope.allows(database::types::mcp::McpTokenScope::Write) {
         Err(WriteOutcome::Denied)
-    } else if let WriteRequest::Trigger(filter, requested) = &request {
-        resolve(pool, settings, filter, requested, token.id)
-            .await
-            .map_err(crate::admin_logs::Error::Database)?
-            .map(Some)
+    } else if oversized {
+        Err(WriteOutcome::Invalid)
     } else {
-        Ok(None)
+        match request {
+            WriteRequest::Invalid(_) => Err(WriteOutcome::Invalid),
+            WriteRequest::Trigger(filter, requested) => {
+                resolve(pool, settings, filter, requested, token.id)
+                    .await
+                    .map_err(crate::admin_logs::Error::Database)?
+            },
+            WriteRequest::Rerun(job) => Ok(Prepared::Rerun(job)),
+            WriteRequest::Cancel(run) => Ok(Prepared::Cancel(run)),
+            WriteRequest::Acknowledge(id) => Ok(Prepared::Acknowledge(id)),
+        }
     };
 
-    let settings = settings.clone();
+    let limit = settings.runs_per_hour;
     let token_id = token.id;
     let (outcome, events) = pool
         .write(async move |connection| {
@@ -326,32 +347,26 @@ pub async fn execute_write(
             )
             .await?;
             let mut events = Vec::new();
-            let outcome =
-                if !database::queries::mcp_actions::active_writer(connection, token_id).await? {
-                    WriteOutcome::Denied
-                } else if matches!(request, WriteRequest::Trigger(..) | WriteRequest::Rerun(_))
-                    && !database::queries::mcp_actions::budget_available(
-                        connection,
-                        token_id,
-                        settings.runs_per_hour,
-                    )
+            let outcome = if !database::queries::mcp_actions::active_writer(connection, token_id)
+                .await?
+            {
+                WriteOutcome::Denied
+            } else if matches!(prepared, Ok(Prepared::Trigger(_) | Prepared::Rerun(_)))
+                && !database::queries::mcp_actions::budget_available(connection, token_id, limit)
                     .await?
-                {
-                    WriteOutcome::Exhausted
-                } else {
-                    match &prepared {
-                        Err(error) => *error,
-                        Ok(resolved) => {
-                            apply(connection, &request, resolved.as_ref(), &settings, &mut events)
-                                .await?
-                        },
-                    }
-                };
+            {
+                WriteOutcome::Exhausted
+            } else {
+                match &prepared {
+                    Err(error) => *error,
+                    Ok(action) => apply(connection, action, &mut events).await?,
+                }
+            };
+            database::queries::admin_logs::answer(connection, log, outcome.code()).await?;
             if let WriteOutcome::Applied(run) = outcome {
                 database::queries::mcp_actions::record(connection, log, token_id, run, tool.name())
                     .await?;
             }
-            database::queries::admin_logs::answer(connection, log, outcome.code()).await?;
             Ok((outcome, events))
         })
         .await

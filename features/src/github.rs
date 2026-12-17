@@ -1413,13 +1413,12 @@ type IngestedWebhook = (
 pub(crate) fn effective_trusted<'a>(
     project: &'a database::queries::ci_projects::Project,
     trusted_senders: &TrustedSenders,
-) -> Vec<&'a str> {
+) -> Vec<&'a database::types::GithubActor> {
     match &project.trust_policy {
         database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
             .as_slice()
             .iter()
-            .map(database::types::GithubActor::as_str)
-            .filter(|login| trusted_senders.contains_login(login))
+            .filter(|login| trusted_senders.contains_login(login.as_str()))
             .collect(),
         database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
     }
@@ -1680,7 +1679,10 @@ async fn ingest_github_webhook_inner(
                 ));
             }
 
-            let effective_trusted = effective_trusted(&project, trusted_senders);
+            let effective_trusted: Vec<_> = effective_trusted(&project, trusted_senders)
+                .into_iter()
+                .map(database::types::GithubActor::as_str)
+                .collect();
             let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
             let input = build_create_run_input(&project, event);
             if matches!(event, project_config::WebhookEvent::Push(_))

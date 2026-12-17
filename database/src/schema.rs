@@ -671,7 +671,7 @@ diesel::table! {
     use super::sql_types::GitRefName;
     use super::sql_types::GithubActor;
 
-    github_trusted_pushes (github_repo_id, head_sha, ref_name) {
+    github_trusted_pushes (github_repo_id, head_sha, sender, ref_name) {
         github_repo_id -> PositiveBigint,
         head_sha -> GitCommit,
         ref_name -> GitRefName,

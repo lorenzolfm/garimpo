@@ -55,8 +55,7 @@ impl McpState {
             cipher,
             writes: features::mcp::WriteSettings {
                 runs_per_hour: features::mcp::RUNS_PER_HOUR_DEFAULT,
-                github: None,
-                trusted_senders: features::github::TrustedSenders::default_owner(),
+                trigger: None,
             },
             rate_limiter: std::sync::Arc::new(crate::mcp::rate_limit::RateLimiter::new(
                 calls_per_minute,

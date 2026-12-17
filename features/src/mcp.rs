@@ -2,6 +2,7 @@ mod write;
 pub use self::write::RUNS_PER_HOUR_DEFAULT;
 pub use self::write::RefResolver;
 pub use self::write::RequestedRef;
+pub use self::write::TriggerSettings;
 pub use self::write::WriteOutcome;
 pub use self::write::WriteRequest;
 pub use self::write::WriteSettings;

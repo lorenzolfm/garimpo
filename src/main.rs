@@ -211,14 +211,12 @@ async fn serve(
     let mcp_state = handlers::mcp::McpState::new(databases.public.pool(), cipher.clone())
         .with_writes(features::mcp::WriteSettings {
             runs_per_hour: mcp_runs_per_hour,
-            github: github_client
-                .clone()
-                .map(|client| -> std::sync::Arc<dyn features::mcp::RefResolver> { client }),
-            trusted_senders: webhook
-                .as_ref()
-                .map_or_else(features::github::TrustedSenders::default_owner, |config| {
-                    config.trusted_senders.clone()
-                }),
+            trigger: github_client.clone().zip(webhook.as_ref()).map(|(github, config)| {
+                features::mcp::TriggerSettings {
+                    github,
+                    trusted_senders: config.trusted_senders.clone(),
+                }
+            }),
         });
     let cache_cipher = std::sync::Arc::clone(&cipher);
     let cache_store = match cache.as_ref() {

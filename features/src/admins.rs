@@ -3165,6 +3165,7 @@ mod lifecycle {
     const RESET_ADMIN_TABLES: &str = "
         BEGIN;
         ALTER TABLE admin_logs DISABLE TRIGGER admin_logs_kept_truncate;
+        ALTER TABLE mcp_run_actions DISABLE TRIGGER mcp_run_actions_kept_truncate;
         ALTER TABLE admin_log_answers DISABLE TRIGGER admin_log_answers_kept_truncate;
         ALTER TABLE admin_user_permissions DISABLE TRIGGER admin_user_permissions_kept_truncate;
         ALTER TABLE crons DISABLE TRIGGER crons_kept_truncate;
@@ -3174,6 +3175,7 @@ mod lifecycle {
           admin_user_permissions, admin_user_recovery_codes, admin_user_totp_enrolments,
           admin_user_totps, admin_users, cron_runs, crons RESTART IDENTITY;
         ALTER TABLE admin_logs ENABLE TRIGGER admin_logs_kept_truncate;
+        ALTER TABLE mcp_run_actions ENABLE TRIGGER mcp_run_actions_kept_truncate;
         ALTER TABLE admin_log_answers ENABLE TRIGGER admin_log_answers_kept_truncate;
         ALTER TABLE admin_user_permissions ENABLE TRIGGER admin_user_permissions_kept_truncate;
         ALTER TABLE crons ENABLE TRIGGER crons_kept_truncate;

@@ -6549,16 +6549,57 @@ async fn mcp_router(harness: &WalkingHarness) -> axum::Router {
             archived: false,
         },
     ));
-    let state = handlers::mcp::McpState::new(
-        harness.public_db.pool(),
-        std::sync::Arc::new(seal::testing::cipher()),
-    )
-    .with_writes(features::mcp::WriteSettings {
-        github: Some(harness.github_client.clone()),
-        trusted_senders: features::github::TrustedSenders::default_owner(),
-        runs_per_hour: features::mcp::RUNS_PER_HOUR_DEFAULT,
-    });
+    mcp_router_with_pool(harness, harness.public_db.pool())
+}
+
+fn mcp_router_with_pool(harness: &WalkingHarness, pool: database::Pool) -> axum::Router {
+    let state = handlers::mcp::McpState::new(pool, std::sync::Arc::new(seal::testing::cipher()))
+        .with_writes(features::mcp::WriteSettings {
+            trigger: Some(features::mcp::TriggerSettings {
+                github: harness.github_client.clone(),
+                trusted_senders: features::github::TrustedSenders::default_owner(),
+            }),
+            runs_per_hour: features::mcp::RUNS_PER_HOUR_DEFAULT,
+        });
     handlers::mcp::router(state)
+}
+
+#[tokio::test]
+async fn mcp_checks_all_push_senders_but_only_for_the_requested_branch() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project = harness.register_garimpo_project(&mut control).await;
+    let router = mcp_router(&harness).await;
+    let writer = crate::serve::mcp_tests::mint_writer(&harness.public_db.pool(), "builder").await;
+    let trigger = async |reference: &str| {
+        crate::serve::mcp_tests::call_tool(
+            &router,
+            &writer,
+            "trigger_run",
+            serde_json::json!({"project":"garimpo","ref":reference}),
+        )
+        .await
+    };
+    let sha = "a".repeat(40);
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .execute(
+            "INSERT INTO github_trusted_pushes (github_repo_id, head_sha, ref_name, sender)
+         VALUES ($1::bigint, $2::text, 'refs/heads/topic/ci', 'former')",
+            &[&REPO_ID, &sha],
+        )
+        .await
+        .unwrap();
+    assert_eq!(trigger(&sha).await["result"]["isError"], true);
+    let body = push_payload(REPO_ID, "LorenzoLfm", "z-topic", &sha);
+    assert_eq!(deliver_webhook(&harness, "push", body).await["status"], "ignored");
+    assert_eq!(trigger("topic/ci").await["result"]["isError"], true);
+    assert_eq!(trigger(&sha).await["result"]["isError"], false);
+    assert_eq!(push_commit(&harness, "topic/ci", &sha).await["status"], "ignored");
+    assert_eq!(trigger("topic/ci").await["result"]["isError"], false);
+    assert_eq!(harness.count_runs(&mut control, project).await, 2);
 }
 
 #[tokio::test]
@@ -6634,18 +6675,39 @@ async fn mcp_requires_trusted_push_and_limits_concurrent_triggers_across_routers
     let extra =
         crate::serve::mcp_tests::call_tool(&other, &independent, "trigger_run", branch).await;
     assert_eq!(extra["result"]["isError"], false, "{extra}");
-    assert_eq!(
-        client
-            .execute(
-                "UPDATE mcp_run_actions SET at = at - interval '1 hour'
-         WHERE admin_log_id = (SELECT min(admin_log_id) FROM mcp_run_actions)",
-                &[],
-            )
-            .await
-            .unwrap(),
-        1
-    );
-    assert_eq!(trigger(by_sha).await["result"]["isError"], false);
+    for statement in [
+        "UPDATE mcp_run_actions SET at = at - interval '1 hour'",
+        "DELETE FROM mcp_run_actions",
+        "TRUNCATE mcp_run_actions",
+        "INSERT INTO mcp_run_actions
+         SELECT a.admin_log_id, m.token_id, m.run_id, m.tool, l.at
+         FROM admin_log_answers a JOIN admin_logs l ON l.id = a.admin_log_id
+         CROSS JOIN mcp_run_actions m WHERE a.code = 8 LIMIT 1",
+    ] {
+        let error = client.batch_execute(statement).await.unwrap_err();
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
+    }
+    let first_us: i64 = client
+        .query_one(
+            "SELECT (extract(epoch FROM min(at)) * 1000000)::bigint FROM mcp_run_actions",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let first =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(first_us) * 1000).unwrap();
+    let later = database::testing::pool_with_clock(
+        harness.test_database.url(),
+        std::num::NonZeroU16::MIN,
+        database::WaitTimeout::new(WAIT_MAX).unwrap(),
+        std::sync::Arc::new(move || first + time::Duration::HOUR),
+    )
+    .unwrap();
+    let later_router = mcp_router_with_pool(&harness, later);
+    let next =
+        crate::serve::mcp_tests::call_tool(&later_router, &writer, "trigger_run", by_sha).await;
+    assert_eq!(next["result"]["isError"], false, "{next}");
 }
 
 #[tokio::test]
@@ -6720,4 +6782,14 @@ async fn mcp_reruns_a_failed_job_and_run_detail_names_the_writer() {
         control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
     assert_eq!(detail.run.unwrap().state, i32::from(crate::proto::RunState::Cancelled));
     assert_eq!(detail.mcp_actions[0].tool, "cancel_run");
+
+    assert_eq!(client.execute("UPDATE projects SET enabled = false", &[]).await.unwrap(), 1);
+    let refused =
+        crate::serve::mcp_tests::call_tool(&router, &writer, "rerun_job", arguments).await;
+    assert!(refused.to_string().contains("disabled"), "{refused}");
+    let detail =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(detail.run.unwrap().state, i32::from(crate::proto::RunState::Cancelled));
+    assert_eq!(detail.jobs[0].state, i32::from(crate::proto::JobState::Cancelled));
+    assert_eq!(detail.mcp_actions.len(), 2);
 }
