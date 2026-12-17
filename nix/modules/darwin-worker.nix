@@ -9,10 +9,8 @@ let
   cfg = config.services.garimpo-worker;
   gate = cfg.availabilityGate;
   res = cfg.resources;
-  workstationMode =
-    if cfg.preset == null then cfg.mode == "agent" || gate.enable else cfg.preset == "workstation";
-
   common = import ./common.nix { inherit lib; };
+  workstationMode = common.resolveWorkstationMode cfg.preset (cfg.mode == "agent" || gate.enable);
 
   customGateExecutable = common.resolveCustomGateExecutable gate.command;
 
@@ -140,8 +138,8 @@ let
     '';
     preExec = lib.optionalString cfg.alwaysOn ''
       caffeinate_bin=${lib.escapeShellArg cfg.caffeinatePath}
-      if [ ! -x "$caffeinate_bin" ]; then
-        echo "garimpo-worker: caffeinate missing or not executable: $caffeinate_bin" >&2
+      if [ ! -f "$caffeinate_bin" ] || [ ! -x "$caffeinate_bin" ]; then
+        echo "garimpo-worker: caffeinate is not an executable file: $caffeinate_bin" >&2
         exit 1
       fi
       "$caffeinate_bin" -s -i -w "$$" </dev/null >/dev/null &

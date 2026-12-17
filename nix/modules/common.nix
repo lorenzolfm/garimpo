@@ -130,6 +130,26 @@ let
     "|"
   ];
 
+  presetValues = [
+    "dedicated"
+    "workstation"
+  ];
+
+  resolveWorkstationMode =
+    preset: fallback:
+    if preset == null then
+      let
+        fallbackIsBool = builtins.isBool fallback;
+      in
+      assert lib.assertMsg fallbackIsBool "resolveWorkstationMode: fallback must be a bool";
+      fallback
+    else if preset == "workstation" then
+      true
+    else if preset == "dedicated" then
+      false
+    else
+      throw "resolveWorkstationMode: unsupported preset ${toString preset}";
+
   sharedOptions =
     {
       self,
@@ -140,12 +160,7 @@ let
       enable = lib.mkEnableOption "garimpo-worker CI and fuzzing agent";
 
       preset = lib.mkOption {
-        type = lib.types.nullOr (
-          lib.types.enum [
-            "dedicated"
-            "workstation"
-          ]
-        );
+        type = lib.types.nullOr (lib.types.enum presetValues);
         default = null;
         example = "dedicated";
         description = ''
@@ -268,12 +283,21 @@ let
 
   sharedPresetConfig =
     cfg:
+    assert lib.assertMsg (builtins.isAttrs cfg) "sharedPresetConfig: cfg must be an attrset";
+    let
+      isPreset =
+        target:
+        assert lib.assertMsg (
+          cfg.preset == null || builtins.elem cfg.preset presetValues
+        ) "sharedPresetConfig: unsupported preset ${toString cfg.preset}";
+        cfg.preset == target;
+    in
     lib.mkMerge [
-      (lib.mkIf (cfg.preset == "dedicated") {
+      (lib.mkIf (isPreset "dedicated") {
         maxConcurrency = lib.mkDefault 2;
         availabilityGate.enable = lib.mkDefault false;
       })
-      (lib.mkIf (cfg.preset == "workstation") {
+      (lib.mkIf (isPreset "workstation") {
         maxConcurrency = lib.mkDefault 1;
         availabilityGate = {
           enable = lib.mkDefault true;
@@ -782,6 +806,7 @@ in
     escapeEre
     sharedOptions
     sharedPresetConfig
+    resolveWorkstationMode
     sharedAssertions
     sharedGateOptions
     sharedGateAssertions

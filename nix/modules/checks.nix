@@ -339,6 +339,21 @@ let
     };
   });
 
+  darwinWorkstationOverrideEval = assertAllPassed "darwin-preset-workstation-override" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      preset = "workstation";
+      alwaysOn = true;
+      resources.nice = 10;
+      availabilityGate = {
+        minIdleSeconds = null;
+        maxRootDiskPercent = 75;
+      };
+      serverUrl = "https://garimpo.tail174781.ts.net";
+    };
+  });
+
   darwinCustomAppGate = pkgs.writeShellApplication {
     name = "custom-darwin-gate-app";
     text = "exit 0";
@@ -371,6 +386,9 @@ let
     darwinDedicatedOverrideCfg.launchd.user.agents.garimpo-worker.serviceConfig;
   darwinWorkstationCfg = darwinWorkstationPresetEval.config;
   darwinWorkstationSvc = darwinWorkstationCfg.launchd.user.agents.garimpo-worker.serviceConfig;
+  darwinWorkstationOverrideCfg = darwinWorkstationOverrideEval.config;
+  darwinWorkstationOverrideSvc =
+    darwinWorkstationOverrideCfg.launchd.user.agents.garimpo-worker.serviceConfig;
 
   darwinDefaultPkgName = darwinDefaultPkgEval.config.services.garimpo-worker.package.pname;
 
@@ -513,6 +531,26 @@ let
       && lib.hasInfix "cores = 4" darwinWorkstationSvc.EnvironmentVariables.NIX_CONFIG
       && lib.hasInfix "max-jobs = 1" darwinWorkstationSvc.EnvironmentVariables.NIX_CONFIG
     ) "darwin workstation preset must configure low-priority Background QoS and Nix caps";
+    assert lib.assertMsg (
+      let
+        worker = darwinWorkstationOverrideCfg.services.garimpo-worker;
+        gate = worker.availabilityGate;
+      in
+      worker.alwaysOn == true
+      && gate.minIdleSeconds == null
+      && gate.maxRootDiskPercent == 75
+      && darwinWorkstationOverrideSvc.ProcessType == "Background"
+      && darwinWorkstationOverrideSvc.Nice == 10
+    ) "darwin workstation preset values must remain overridable";
+    assert lib.assertMsg (
+      let
+        common = import ./common.nix { inherit lib; };
+        badBranch = builtins.head (common.sharedPresetConfig { preset = "unknown"; }).contents;
+        badPreset = builtins.tryEval badBranch.condition;
+        badMode = builtins.tryEval (common.resolveWorkstationMode "unknown" false);
+      in
+      !badPreset.success && !badMode.success
+    ) "preset helpers must reject unrecognized preset values";
     assert lib.assertMsg (lib.all lib.id darwinNegativeChecks) "negative Darwin checks must fail";
     true;
 
@@ -566,6 +604,17 @@ let
     };
   });
 
+  darwinDirCaffeinateEval = assertAllPassed "darwin-dir-caffeinate" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = pidWorker;
+      preset = "dedicated";
+      mode = "agent";
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      caffeinatePath = toString pkgs.coreutils;
+    };
+  });
+
   darwinDedicatedLauncher = builtins.head darwinDedicatedSvc.ProgramArguments;
   darwinDedicatedOverrideLauncher = builtins.head darwinDedicatedOverrideSvc.ProgramArguments;
   darwinAlwaysOnLauncher =
@@ -576,6 +625,11 @@ let
   darwinMissingCaffeinateLauncher =
     let
       agent = darwinMissingCaffeinateEval.config.launchd.user.agents.garimpo-worker;
+    in
+    builtins.head agent.serviceConfig.ProgramArguments;
+  darwinDirCaffeinateLauncher =
+    let
+      agent = darwinDirCaffeinateEval.config.launchd.user.agents.garimpo-worker;
     in
     builtins.head agent.serviceConfig.ProgramArguments;
 
@@ -677,6 +731,10 @@ let
 
         if HOME="$caffeinate_home" ${darwinMissingCaffeinateLauncher} >/dev/null 2>&1; then
           echo "expected alwaysOn launcher to fail closed when caffeinate is missing" >&2
+          exit 1
+        fi
+        if HOME="$caffeinate_home" ${darwinDirCaffeinateLauncher} >/dev/null 2>&1; then
+          echo "expected alwaysOn launcher to fail closed when caffeinatePath is a directory" >&2
           exit 1
         fi
 

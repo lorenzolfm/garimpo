@@ -11,10 +11,8 @@ let
   podman = cfg.rootlessPodman;
   res = cfg.resources;
   sched = cfg.schedule;
-  workstationMode =
-    if cfg.preset == null then sched.enable || gate.enable else cfg.preset == "workstation";
-
   common = import ./common.nix { inherit lib; };
+  workstationMode = common.resolveWorkstationMode cfg.preset (sched.enable || gate.enable);
 
   customGateExecutable = common.resolveCustomGateExecutable gate.command;
 
@@ -623,6 +621,9 @@ in
     services.garimpo-worker = lib.mkMerge [
       (common.sharedPresetConfig cfg)
       (lib.mkIf (cfg.preset == "dedicated") {
+        schedule.enable = lib.mkDefault false;
+      })
+      (lib.mkIf (cfg.preset == "workstation") {
         schedule.enable = lib.mkDefault false;
       })
     ];

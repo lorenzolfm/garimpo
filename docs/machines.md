@@ -25,8 +25,10 @@ Any option set by a preset can be overridden directly in your host config.
 ## 1. Mint a Pairing Token
 
 Pairing tokens are single-use, expire in at most 24 hours (`--ttl <= 24h`), and are
-bound to `--machine <name>` (which must match `services.garimpo-worker.name`,
-defaulting to `networking.hostName`):
+bound to `--machine <name>`. `<name>` must be lowercase alphanumeric words joined by `-`
+(at most 64 bytes) and must match `services.garimpo-worker.name` (which defaults to
+`networking.hostName` — set `name` explicitly if your hostname uses uppercase letters or
+dots):
 
 ```sh
 garimpo admin pairing-token create --machine <machine-name> --ttl 24h
@@ -40,8 +42,13 @@ kubectl exec deploy/garimpo -c garimpo -- \
 ```
 
 Store the token outside `/nix/store` (for example via `sops-nix`, `agenix`, or a
-`0600` file such as `/etc/garimpo-worker/token`). On first start the worker redeems
-the token and persists its credential in `<stateDir>/credential` (`0600`).
+`0600` file such as `/etc/garimpo-worker/token`). On NixOS, systemd `LoadCredential`
+reads `tokenFile` as root so `0600 root:root` works; on macOS the launcher reads
+`tokenFile` directly as the worker user. On first start the worker redeems the token
+and persists its credential in `<stateDir>/credential` (`0600`).
+
+Use the plain `http://` gRPC endpoint over Tailscale (for example
+`http://garimpo.tail174781.ts.net:50051`); `garimpo-worker` currently rejects `https://`.
 
 ## 2. NixOS (`nixosModules.garimpo-worker`)
 
@@ -53,7 +60,7 @@ Add `garimpo` as a flake input and import `garimpo.nixosModules.garimpo-worker`.
 services.garimpo-worker = {
   enable = true;
   preset = "dedicated";
-  serverUrl = "https://garimpo.tail174781.ts.net";
+  serverUrl = "http://garimpo.tail174781.ts.net:50051";
   tokenFile = config.sops.secrets.garimpo-worker-token.path;
 };
 ```
@@ -64,10 +71,15 @@ services.garimpo-worker = {
 services.garimpo-worker = {
   enable = true;
   preset = "workstation";
-  serverUrl = "https://garimpo.tail174781.ts.net";
+  serverUrl = "http://garimpo.tail174781.ts.net:50051";
   tokenFile = config.sops.secrets.garimpo-worker-token.path;
 };
 ```
+
+Note: `preset = "workstation"` enables `availabilityGate.enable = true`, which passes
+`--gate-cmd` to `garimpo-worker` in addition to the systemd `ExecCondition` check. Until
+`garimpo-worker` supports `--gate-cmd`, override `availabilityGate.enable = false;` if
+you want workstation CPU/IO priority without the gate flag.
 
 Optional workstation overrides: `schedule.enable = true` (off-hours timer),
 `availabilityGate.nvidia.enable = true`, `rootlessPodman.enable = true`, or
@@ -91,7 +103,7 @@ services.garimpo-worker = {
   enable = true;
   preset = "dedicated";
   user = "lorenzo";
-  serverUrl = "https://garimpo.tail174781.ts.net";
+  serverUrl = "http://garimpo.tail174781.ts.net:50051";
   tokenFile = "/etc/garimpo-worker/token";
 };
 ```
@@ -99,16 +111,19 @@ services.garimpo-worker = {
 ### Daily-driver MacBook
 
 `preset = "workstation"` defaults to `mode = "agent"` with AC power, 10-minute HID
-idle, and 85% disk gates enabled:
+idle, and 85% disk gates enabled (ensure `tokenFile` is readable by the logged-in user):
 
 ```nix
 services.garimpo-worker = {
   enable = true;
   preset = "workstation";
-  serverUrl = "https://garimpo.tail174781.ts.net";
+  serverUrl = "http://garimpo.tail174781.ts.net:50051";
   tokenFile = "/etc/garimpo-worker/token";
 };
 ```
+
+As on NixOS, `availabilityGate.enable = true` passes `--gate-cmd` to `garimpo-worker`;
+override `availabilityGate.enable = false;` until `garimpo-worker` parses `--gate-cmd`.
 
 Rebuild with `sudo darwin-rebuild switch` and confirm the host appears online on
 `/machines`.
