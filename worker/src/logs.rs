@@ -132,8 +132,9 @@ impl<W: std::io::Write + Send> LogSink for TerminalLogSink<W> {
             return;
         }
         let mut guard = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        drop(guard.write_all(&chunk.data));
-        drop(guard.flush());
+        if guard.write_all(&chunk.data).is_ok() {
+            drop(guard.flush());
+        }
     }
 }
 
@@ -504,5 +505,40 @@ mod tests {
         assert_eq!(output, "starting [REDACTED]\nline two\n");
         assert!(!output.contains(secret.expose()));
         assert_eq!(writer.flushes, 2);
+    }
+
+    #[test]
+    fn terminal_log_sink_skips_flush_when_write_fails() {
+        struct FailingWriter {
+            writes: usize,
+            flushes: usize,
+        }
+
+        impl std::io::Write for FailingWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                self.writes += 1;
+                Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "broken pipe"))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let sink = crate::logs::TerminalLogSink::new(FailingWriter { writes: 0, flushes: 0 });
+        crate::logs::LogSink::emit(
+            &sink,
+            crate::logs::LogChunk {
+                stream: crate::logs::LogStream::Stdout,
+                seq: 0,
+                byte_offset: 0,
+                data: b"hello\n".to_vec(),
+            },
+        );
+
+        let writer = sink.into_inner();
+        assert_eq!(writer.writes, 1);
+        assert_eq!(writer.flushes, 0);
     }
 }

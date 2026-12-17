@@ -43,9 +43,10 @@ pub fn filter_steps_for_targets(
     for (index, step) in config.steps.iter().enumerate() {
         name_to_index.insert(step.name.as_str(), index);
     }
+    assert_eq!(name_to_index.len(), config.steps.len(), "step names must be unique");
 
     let mut included = vec![false; config.steps.len()];
-    let mut stack = Vec::new();
+    let mut stack = Vec::with_capacity(config.steps.len());
     for target in requested {
         let Some(&index) = name_to_index.get(target.as_str()) else {
             return Err(PipelineError::UnknownStep(target.as_str().to_owned()));
@@ -56,26 +57,39 @@ pub fn filter_steps_for_targets(
         }
     }
 
+    let mut has_external_dep = false;
+    let mut visited: usize = 0;
     while let Some(index) = stack.pop() {
+        visited += 1;
+        assert!(visited <= config.steps.len(), "each step can be visited at most once");
         for dep in &config.steps[index].needs {
-            if let Some(&dep_index) = name_to_index.get(dep.as_str())
-                && !included[dep_index]
-            {
-                included[dep_index] = true;
-                stack.push(dep_index);
+            if let Some(&dep_index) = name_to_index.get(dep.as_str()) {
+                if !included[dep_index] {
+                    included[dep_index] = true;
+                    stack.push(dep_index);
+                }
+            } else {
+                has_external_dep = true;
             }
         }
     }
 
-    let steps = config
+    let steps: Vec<crate::config::StepConfig> = config
         .steps
         .iter()
         .enumerate()
         .filter(|&(index, _)| included[index])
         .map(|(_, step)| step.clone())
         .collect();
+    assert!(!steps.is_empty(), "non-empty target selection must include at least one step");
+    assert!(steps.len() <= config.steps.len());
 
-    Ok(crate::config::CiConfig { nix: config.nix.clone(), steps })
+    let mut nix = config.nix.clone();
+    if !has_external_dep {
+        nix.enabled = false;
+    }
+
+    Ok(crate::config::CiConfig { nix, steps })
 }
 
 #[derive(Debug, Clone)]
@@ -1232,6 +1246,13 @@ command = "echo other"
         let filtered = crate::pipeline::filter_steps_for_targets(&config, &[after_nix]).unwrap();
         let names: Vec<&str> = filtered.steps.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["after-nix"]);
+        assert!(filtered.nix.enabled);
+
+        let other = crate::config::StepName::parse("other").unwrap();
+        let filtered_other = crate::pipeline::filter_steps_for_targets(&config, &[other]).unwrap();
+        let other_names: Vec<&str> = filtered_other.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(other_names, vec!["other"]);
+        assert!(!filtered_other.nix.enabled);
 
         let unknown = crate::config::StepName::parse("missing-step").unwrap();
         let err = crate::pipeline::filter_steps_for_targets(&config, &[unknown]).unwrap_err();
