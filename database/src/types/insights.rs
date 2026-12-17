@@ -176,6 +176,24 @@ impl InsightMetric {
             | Self::FlakyRate => true,
         }
     }
+
+    #[must_use]
+    pub const fn default_signal_kind(self) -> InsightSignalKind {
+        match self {
+            Self::MutationClusterSurvivors => InsightSignalKind::Mutation,
+            Self::RunDurationP50
+            | Self::RunDurationP95
+            | Self::JobDurationP50
+            | Self::JobDurationP95
+            | Self::QueueWaitP50
+            | Self::QueueWaitP95
+            | Self::WorkerUtilisation
+            | Self::FailureRate
+            | Self::InfraFailureRate
+            | Self::CodeFailureRate
+            | Self::FlakyRate => InsightSignalKind::Ci,
+        }
+    }
 }
 
 insight_sql_enum! {
@@ -1458,6 +1476,14 @@ mod tests {
                 5.0,
             )
             .is_ok()
+        );
+        assert_eq!(
+            crate::types::insights::InsightMetric::MutationClusterSurvivors.default_signal_kind(),
+            crate::types::insights::InsightSignalKind::Mutation
+        );
+        assert_eq!(
+            crate::types::insights::InsightMetric::JobDurationP95.default_signal_kind(),
+            crate::types::insights::InsightSignalKind::Ci
         );
         assert!(crate::types::insights::ThresholdRatio::try_new(0.0).is_err());
         assert!(crate::types::insights::ThresholdRatio::try_new(1.1).is_err());
