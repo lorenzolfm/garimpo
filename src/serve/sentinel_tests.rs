@@ -304,6 +304,7 @@ impl SentinelHarness {
             test_timings: features::nextest::Reports::new(public_db.pool()),
             clone_token_minter: None,
             accessible_repo_lister: None,
+            issue_opener: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             grafana_webhook_secret: Some(std::sync::Arc::new("grafana-key".parse().unwrap())),

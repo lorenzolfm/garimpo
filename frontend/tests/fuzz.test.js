@@ -193,6 +193,9 @@ before(async () => {
           finishedAt: { seconds: 1_700_086_400n, nanos: 0 },
           updatedAt: { seconds: 1_700_086_400n, nanos: 0 },
         },
+        mcpActions: [
+          { tool: "rerun_job", tokenName: "repair", at: { seconds: 1_700_086_405n, nanos: 0 } },
+        ],
         jobs: [
           {
             id: request.runId === 43n ? 103n : 102n,
@@ -619,6 +622,7 @@ describe("fuzzing results UI", () => {
     const html = await response.text();
     assert.equal(response.status, 200);
     assert.match(html, /normal priority/);
+    assert.match(html, /rerun by mcp:repair/);
     assert.match(html, /Fuzzing target: cbor_reader/);
     assert.match(html, /last run #41/);
     assert.match(html, /2,500/);

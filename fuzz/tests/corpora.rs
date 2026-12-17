@@ -113,4 +113,12 @@ fn garimpo_manifest_lists_every_fuzz_target_and_matches_image_layout() {
         assert_eq!(target.nix_flake_attr(), Some("fuzzImage"));
         assert_eq!(target.seed_corpus_dir(), Some(format!("/corpus/{}", target.name())).as_deref());
     }
+
+    assert_eq!(config.mutation_targets().len(), 1);
+    let mutation = &config.mutation_targets()[0];
+    assert_eq!(mutation.name(), "garimpo-mutants");
+    assert_eq!(mutation.tool(), project_config::MutationTool::CargoMutants);
+    assert_eq!(mutation.image(), "ghcr.io/lorenzolfm/garimpo-mutants:main");
+    assert_eq!(mutation.nix_flake_attr(), Some("mutantsImage"));
+    assert_eq!(mutation.default_overrun_policy(), project_config::OverrunPolicy::AllowOverrun);
 }

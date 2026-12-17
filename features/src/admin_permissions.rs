@@ -205,6 +205,15 @@ impl Permission {
     pub const CONTROL_CREATE_INSIGHT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlCreateInsight);
 
+    pub const CONTROL_SWEEP_INSIGHTS: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlSweepInsights);
+
+    pub const CONTROL_HANDOFF_INSIGHT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlHandoffInsight);
+
+    pub const CONTROL_DISMISS_INSIGHT: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlDismissInsight);
+
     pub const PROJECTS_UPSERT_DOMAIN_PROJECT: Self = Self(
         database::queries::admin_user_permissions::PermissionMethod::ProjectsUpsertDomainProject,
     );
@@ -263,7 +272,7 @@ impl Permission {
     pub const RUNS_GET_MUTATION_REPORT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetMutationReport);
 
-    pub const CONTROL_PLANE: [Self; 37] = [
+    pub const CONTROL_PLANE: [Self; 40] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
@@ -283,6 +292,9 @@ impl Permission {
         Self::CONTROL_GET_PROJECT_PERFORMANCE,
         Self::CONTROL_LIST_INSIGHTS,
         Self::CONTROL_CREATE_INSIGHT,
+        Self::CONTROL_SWEEP_INSIGHTS,
+        Self::CONTROL_HANDOFF_INSIGHT,
+        Self::CONTROL_DISMISS_INSIGHT,
         Self::PROJECTS_UPSERT_DOMAIN_PROJECT,
         Self::PROJECTS_SYNC_PROJECT_CONFIG,
         Self::PROJECTS_LIST_DOMAIN_PROJECTS,

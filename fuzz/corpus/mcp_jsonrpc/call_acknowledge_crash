@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"acknowledge_crash","arguments":{"artifact_id":"01900000-0000-7000-8000-000000000003"}}}

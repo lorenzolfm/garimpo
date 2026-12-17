@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_crashes","arguments":{"project":"garimpo","before_id":50,"limit":5}}}

@@ -150,6 +150,14 @@ pub mod sql_types {
     pub struct InsightAction;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_expected_impact"))]
+    pub struct InsightExpectedImpact;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_fingerprint"))]
+    pub struct InsightFingerprint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_metric"))]
     pub struct InsightMetric;
 
@@ -158,8 +166,16 @@ pub mod sql_types {
     pub struct InsightScopeKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_signal_kind"))]
+    pub struct InsightSignalKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_state"))]
     pub struct InsightState;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_summary"))]
+    pub struct InsightSummary;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_title"))]
@@ -666,6 +682,21 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::GitCommit;
+    use super::sql_types::GitRefName;
+    use super::sql_types::GithubActor;
+
+    github_trusted_pushes (github_repo_id, head_sha, sender, ref_name) {
+        github_repo_id -> PositiveBigint,
+        head_sha -> GitCommit,
+        ref_name -> GitRefName,
+        sender -> GithubActor,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonEmptyText;
 
     github_webhook_deliveries (delivery_id) {
@@ -687,6 +718,10 @@ diesel::table! {
     use super::sql_types::PositiveSmallint;
     use super::sql_types::PositiveInteger;
     use super::sql_types::InsightState;
+    use super::sql_types::InsightSignalKind;
+    use super::sql_types::InsightFingerprint;
+    use super::sql_types::InsightSummary;
+    use super::sql_types::InsightExpectedImpact;
 
     insights (id) {
         id -> Int8,
@@ -714,6 +749,15 @@ diesel::table! {
         evaluated_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        signal_kind -> InsightSignalKind,
+        fingerprint -> Nullable<InsightFingerprint>,
+        summary -> Nullable<InsightSummary>,
+        evidence_json -> Jsonb,
+        options_json -> Jsonb,
+        expected_impact -> Nullable<InsightExpectedImpact>,
+        confidence -> Float8,
+        rank_score -> Float8,
+        chosen_option -> Nullable<InsightTitle>,
     }
 }
 
@@ -823,6 +867,16 @@ diesel::table! {
         blind_index -> KeyCheckBlindIndex,
         totp -> SealedTotp,
         admin_log -> SealedAdminLog,
+    }
+}
+
+diesel::table! {
+    mcp_run_actions (admin_log_id) {
+        admin_log_id -> Int8,
+        token_id -> Int8,
+        run_id -> Int8,
+        tool -> Text,
+        at -> Timestamptz,
     }
 }
 
@@ -1262,6 +1316,9 @@ diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));
 diesel::joinable!(jobs -> targets (target_id));
 diesel::joinable!(jobs -> workers (worker_id));
+diesel::joinable!(mcp_run_actions -> admin_logs (admin_log_id));
+diesel::joinable!(mcp_run_actions -> mcp_tokens (token_id));
+diesel::joinable!(mcp_run_actions -> runs (run_id));
 diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
 diesel::joinable!(project_secrets -> projects (project_id));

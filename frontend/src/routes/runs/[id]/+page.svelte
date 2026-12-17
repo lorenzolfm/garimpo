@@ -458,6 +458,18 @@
       )}
       {#if run.cancelReason}· cancel reason: {runCancelReasonLabel(run.cancelReason)}{/if}
     </span>
+    {#each data.mcpActions as action}
+      {@const label =
+        {
+          trigger_run: "triggered",
+          rerun_job: "rerun",
+          cancel_run: "cancelled",
+          acknowledge_crash: "crash acknowledged",
+        }[action.tool] ?? action.tool}
+      <span class="mt-1 block font-mono text-xs text-fg-muted">
+        {label} by mcp:{action.name} · {formatTime(action.at)}
+      </span>
+    {/each}
     {#if data.project?.mode === "shadow"}
       <span
         class="mt-2 inline-block rounded-control border border-status-info-border

@@ -1,4 +1,13 @@
 import * as env from "$app/env/private";
+import type {
+  InsightEvidenceView,
+  InsightOptionView,
+  InsightSignalKindName,
+  OptionEffortName,
+  StitchInsightLifecycleView,
+  StitchInsightView,
+  SweepInsightsResult,
+} from "$lib/insights";
 import type { PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
 import type {
   InsightLifecycleView,
@@ -32,6 +41,8 @@ import type {
 } from "$lib/proto/garimpo/v1/types";
 import {
   InsightMetric,
+  InsightOptionEffort,
+  InsightSignalKind,
   JobKind,
   JobLogStream,
   JobState,
@@ -73,7 +84,7 @@ const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,244}$/;
 const ACTOR_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 
-function iso(timestamp: Timestamp | undefined): string | null {
+export function iso(timestamp: Timestamp | undefined): string | null {
   return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
 }
 
@@ -714,6 +725,94 @@ function insightLifecycleView(lifecycle: Insight["lifecycle"]): InsightLifecycle
   }
 }
 
+function insightSignalKindName(kind: InsightSignalKind): InsightSignalKindName {
+  switch (kind) {
+    case InsightSignalKind.FUZZ:
+      return "fuzz";
+    case InsightSignalKind.MUTATION:
+      return "mutation";
+    case InsightSignalKind.LOGS:
+      return "logs";
+    case InsightSignalKind.METRICS:
+      return "metrics";
+    case InsightSignalKind.TRACES:
+      return "traces";
+    case InsightSignalKind.CI:
+      return "ci";
+    default:
+      throw new Error(`unexpected InsightSignalKind enum value: ${String(kind)}`);
+  }
+}
+
+function insightOptionEffortName(effort: InsightOptionEffort): OptionEffortName {
+  switch (effort) {
+    case InsightOptionEffort.LOW:
+      return "low";
+    case InsightOptionEffort.MEDIUM:
+      return "medium";
+    case InsightOptionEffort.HIGH:
+      return "high";
+    default:
+      throw new Error(`unexpected InsightOptionEffort enum value: ${String(effort)}`);
+  }
+}
+
+function stitchInsightLifecycleView(lifecycle: Insight["lifecycle"]): StitchInsightLifecycleView {
+  if (lifecycle.oneofKind === "dismissed") {
+    return {
+      state: "dismissed",
+      githubIssueNumber: lifecycle.dismissed.githubIssueNumber ?? null,
+    };
+  }
+  return insightLifecycleView(lifecycle);
+}
+
+export function stitchInsightView(insight: Insight): StitchInsightView {
+  const lifecycle = stitchInsightLifecycleView(insight.lifecycle);
+  const evidence: InsightEvidenceView = {
+    summary: insight.evidence?.summary ?? "",
+    metricName: insight.evidence?.metricName ?? null,
+    query: insight.evidence?.query ?? null,
+    link: insight.evidence?.link ?? null,
+    linkLabel: insight.evidence?.linkLabel ?? null,
+    sampleCount: insight.evidence?.sampleCount ?? 0,
+    details: insight.evidence?.details ?? [],
+  };
+  const options: InsightOptionView[] = insight.options.map((option) => ({
+    title: option.title,
+    tradeoffs: option.tradeoffs,
+    effort: insightOptionEffortName(option.effort),
+    recommended: option.recommended,
+  }));
+  return {
+    id: insight.id.toString(),
+    projectId: insight.projectId.toString(),
+    signalKind: insightSignalKindName(insight.signalKind),
+    fingerprint: insight.fingerprint ?? null,
+    metric: insightMetricName(insight.metric),
+    scope: insightScopeView(insight.scope),
+    title: insight.title,
+    summary: insight.summary ?? null,
+    action: insight.action,
+    evidence,
+    options,
+    expectedImpact: insight.expectedImpact ?? null,
+    confidence: insight.confidence,
+    rankScore: insight.rankScore,
+    chosenOption: insight.chosenOption ?? null,
+    baselineValue: insight.baselineValue,
+    baselineWindowStart: iso(insight.baselineWindowStart),
+    baselineWindowEnd: iso(insight.baselineWindowEnd),
+    baselineSampleCount: insight.baselineSampleCount,
+    thresholdRatio: insight.thresholdRatio,
+    reflectWindowDays: insight.reflectWindowDays,
+    reflectMinRuns: insight.reflectMinRuns,
+    createdAt: iso(insight.createdAt),
+    updatedAt: iso(insight.updatedAt),
+    ...lifecycle,
+  };
+}
+
 export function insightView(insight: Insight): InsightView {
   const lifecycle = insightLifecycleView(insight.lifecycle);
   return {
@@ -924,4 +1023,98 @@ export async function createInsight(
     throw new Error("CreateInsight response missing insight payload");
   }
   return insightView(response.insight);
+}
+
+export type ListInsightsParams = {
+  projectId?: bigint;
+  includeDismissed?: boolean;
+  limit?: number;
+};
+
+export async function listInsights(
+  sessionToken: string,
+  params: ListInsightsParams = {},
+): Promise<StitchInsightView[]> {
+  const client = control();
+  const response = await unary(
+    client,
+    client.listInsights,
+    {
+      projectId: params.projectId,
+      includeDismissed: params.includeDismissed,
+      limit: params.limit ?? 200,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
+  return response.insights.map(stitchInsightView);
+}
+
+export async function sweepInsights(
+  sessionToken: string,
+  params: {
+    projectId?: bigint;
+    windowDays?: number;
+  } = {},
+): Promise<SweepInsightsResult> {
+  const client = control();
+  const response = await unary(
+    client,
+    client.sweepInsights,
+    {
+      projectId: params.projectId,
+      windowDays: params.windowDays,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
+  return {
+    projectsScanned: response.projectsScanned,
+    suggestionsGenerated: response.suggestionsGenerated,
+    created: response.created,
+    updated: response.updated,
+    skipped: response.skipped,
+  };
+}
+
+export async function handoffInsight(
+  sessionToken: string,
+  params: {
+    insightId: bigint;
+    optionIndex?: number;
+  },
+): Promise<{ insight: StitchInsightView; githubIssueNumber: number; issueUrl: string }> {
+  const client = control();
+  const response = await unary(
+    client,
+    client.handoffInsight,
+    {
+      insightId: params.insightId,
+      optionIndex: params.optionIndex,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
+  if (!response.insight) {
+    throw new Error("HandoffInsight response missing insight payload");
+  }
+  return {
+    insight: stitchInsightView(response.insight),
+    githubIssueNumber: response.githubIssueNumber,
+    issueUrl: response.issueUrl,
+  };
+}
+
+export async function dismissInsight(
+  sessionToken: string,
+  insightId: bigint,
+): Promise<StitchInsightView> {
+  const client = control();
+  const response = await unary(
+    client,
+    client.dismissInsight,
+    { insightId },
+    { metadata: authMetadata(sessionToken) },
+  );
+  if (!response.insight) {
+    throw new Error("DismissInsight response missing insight payload");
+  }
+  return stitchInsightView(response.insight);
 }

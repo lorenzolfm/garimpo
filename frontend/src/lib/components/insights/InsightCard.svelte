@@ -1,0 +1,312 @@
+<script lang="ts">
+  import { enhance } from "$app/forms";
+  import { Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import {
+    defaultOptionIndex,
+    effortLabel,
+    formatConfidence,
+    formatReflectSummary,
+    isExternalHref,
+    safeEvidenceHref,
+    signalKindLabel,
+    signalKindTone,
+    stitchStage,
+    stitchStageLabel,
+    stitchStageTone,
+    type InsightsProjectOption,
+    type StitchInsightView,
+  } from "$lib/insights";
+  import { formatMetricValue, formatScope, metricLabel } from "$lib/performance";
+
+  interface Props {
+    insight: StitchInsightView;
+    project?: InsightsProjectOption | null;
+    actionQuery?: string;
+  }
+
+  let { insight, project = null, actionQuery = "" }: Props = $props();
+
+  let selectedOptionIndex = $state<number | null>(null);
+  let submitting = $state<"handoff" | "dismiss" | null>(null);
+
+  const chosenIndex = $derived(
+    selectedOptionIndex !== null && selectedOptionIndex < insight.options.length
+      ? selectedOptionIndex
+      : defaultOptionIndex(insight.options),
+  );
+  const stage = $derived(stitchStage(insight));
+  const reflectSummary = $derived(formatReflectSummary(insight));
+  const evidenceHref = $derived(safeEvidenceHref(insight.evidence.link));
+  const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
+  const canHandoff = $derived(stage === "open");
+  const canDismiss = $derived(stage === "open" || stage === "issue_filed");
+  const githubIssueUrl = $derived(
+    insight.githubIssueNumber !== null && project !== null
+      ? `https://github.com/${project.repository}/issues/${insight.githubIssueNumber}`
+      : null,
+  );
+  const querySuffix = $derived(actionQuery.length > 0 ? `&${actionQuery}` : "");
+</script>
+
+<SurfaceCard as="article" padding="md" class="space-y-4">
+  <header class="flex flex-wrap items-start justify-between gap-3">
+    <div class="min-w-0 flex-1 space-y-1.5">
+      <div class="flex flex-wrap items-center gap-2">
+        <StatusBadge
+          tone={signalKindTone(insight.signalKind)}
+          label={signalKindLabel(insight.signalKind)}
+          size="sm"
+          live={false}
+        />
+        <StatusBadge
+          tone={stitchStageTone(stage)}
+          label={stitchStageLabel(stage)}
+          size="sm"
+          live={false}
+        />
+        {#if project}
+          <span
+            class="rounded-control border border-border-subtle bg-surface-subtle px-2 py-0.5
+                   font-mono text-xs text-fg-secondary"
+          >
+            {project.slug}
+          </span>
+        {/if}
+        <span class="font-mono text-xs text-fg-muted">
+          {formatConfidence(insight.confidence)}
+        </span>
+      </div>
+
+      <h2 class="text-base font-semibold tracking-tight text-fg-primary sm:text-lg">
+        {insight.title}
+      </h2>
+      <p class="text-sm font-medium text-fg-primary">
+        {insight.action}
+      </p>
+      {#if insight.summary}
+        <p class="text-sm text-fg-secondary">
+          {insight.summary}
+        </p>
+      {/if}
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+      {#if insight.expectedImpact}
+        <span
+          class="rounded-control border border-accent/35 bg-accent/10 px-2.5 py-1 font-mono
+                 text-xs font-medium text-accent-hover"
+        >
+          {insight.expectedImpact}
+        </span>
+      {/if}
+      {#if insight.githubIssueNumber !== null}
+        {#if githubIssueUrl}
+          <a
+            href={githubIssueUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="inline-flex items-center rounded-control border border-border-default
+                   bg-surface-subtle px-2.5 py-1 font-mono text-xs font-medium text-accent
+                   hover:border-border-strong hover:text-accent-hover"
+          >
+            Issue #{insight.githubIssueNumber}
+          </a>
+        {:else}
+          <span
+            class="rounded-control border border-border-default bg-surface-subtle px-2.5 py-1
+                   font-mono text-xs text-fg-secondary"
+          >
+            Issue #{insight.githubIssueNumber}
+          </span>
+        {/if}
+      {/if}
+    </div>
+  </header>
+
+  {#if reflectSummary}
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 rounded-control border
+             border-border-default bg-surface-subtle px-3.5 py-2.5 text-xs"
+      data-reflect-pill={insight.state}
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        <span class="font-mono font-semibold uppercase tracking-wide text-fg-secondary">
+          Reflect
+        </span>
+        <span class="font-mono text-fg-primary">{reflectSummary}</span>
+      </div>
+      {#if insight.chosenOption}
+        <span class="text-fg-secondary">
+          Option: <strong class="font-medium text-fg-primary">{insight.chosenOption}</strong>
+        </span>
+      {/if}
+    </div>
+  {/if}
+
+  <div class="rounded-control border border-border-subtle bg-surface-subtle/70 p-3.5 text-sm">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <span class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-secondary">
+        Evidence
+      </span>
+      <div class="flex flex-wrap items-center gap-3 font-mono text-xs text-fg-secondary">
+        <span>
+          {metricLabel(insight.metric)} ({formatScope(insight.scope)}):
+          <strong class="text-fg-primary">
+            {formatMetricValue(insight.metric, insight.baselineValue)}
+          </strong>
+        </span>
+        {#if insight.evidence.sampleCount > 0}
+          <span>{insight.evidence.sampleCount} samples</span>
+        {/if}
+        {#if evidenceHref}
+          <a
+            href={evidenceHref}
+            target={evidenceExternal ? "_blank" : undefined}
+            rel={evidenceExternal ? "noopener noreferrer" : undefined}
+            class="text-accent underline underline-offset-2 hover:text-accent-hover"
+          >
+            {insight.evidence.linkLabel ?? "View evidence"}
+          </a>
+        {/if}
+      </div>
+    </div>
+    {#if insight.evidence.summary}
+      <p class="mt-2 text-fg-primary">{insight.evidence.summary}</p>
+    {/if}
+    {#if insight.evidence.query}
+      <pre
+        class="mt-2 overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3
+               py-2 font-mono text-xs text-fg-secondary"><code>{insight.evidence.query}</code></pre>
+    {/if}
+    {#if insight.evidence.details.length > 0}
+      <ul class="mt-2 flex flex-wrap gap-x-4 gap-y-1 font-mono text-xs text-fg-secondary">
+        {#each insight.evidence.details as detail}
+          <li>{detail}</li>
+        {/each}
+      </ul>
+    {/if}
+  </div>
+
+  {#if insight.options.length > 0}
+    <fieldset class="space-y-2.5" disabled={!canHandoff || submitting !== null}>
+      <legend class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-secondary">
+        Solution options
+      </legend>
+      <div class="grid gap-2.5 md:grid-cols-3">
+        {#each insight.options as option, index (`${insight.id}-${index}`)}
+          {@const selected = chosenIndex === index}
+          {@const isChosen = insight.chosenOption === option.title}
+          <label
+            class={[
+              "flex cursor-pointer flex-col justify-between gap-2 rounded-control border p-3.5",
+              "transition-colors",
+              selected && canHandoff
+                ? "border-accent bg-accent/10"
+                : option.recommended
+                  ? "border-border-strong bg-surface-elevated/80"
+                  : "border-border-subtle bg-surface-subtle/50",
+              !canHandoff && "cursor-default",
+            ]}
+          >
+            <div class="space-y-1.5">
+              <div class="flex items-start gap-2">
+                <input
+                  type="radio"
+                  name={`option-${insight.id}`}
+                  value={index}
+                  checked={selected}
+                  disabled={!canHandoff}
+                  onchange={() => (selectedOptionIndex = index)}
+                  class="mt-1 accent-accent"
+                />
+                <div class="min-w-0 flex-1 space-y-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <span class="text-sm font-semibold text-fg-primary">{option.title}</span>
+                  </div>
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    {#if option.recommended}
+                      <span
+                        class="rounded-full border border-status-ok-border bg-status-ok-bg px-2
+                               py-0.5 font-mono text-[11px] font-medium text-status-ok-text"
+                      >
+                        Recommended
+                      </span>
+                    {/if}
+                    {#if isChosen}
+                      <span
+                        class="rounded-full border border-status-info-border bg-status-info-bg
+                               px-2 py-0.5 font-mono text-[11px] font-medium text-status-info-text"
+                      >
+                        Filed
+                      </span>
+                    {/if}
+                    <span class="font-mono text-[11px] text-fg-secondary">
+                      {effortLabel(option.effort)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+              <p class="pl-6 text-xs leading-relaxed text-fg-secondary">{option.tradeoffs}</p>
+            </div>
+          </label>
+        {/each}
+      </div>
+    </fieldset>
+  {/if}
+
+  <footer
+    class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3"
+  >
+    <p class="text-xs text-fg-secondary">
+      Hand-off opens a tracked GitHub issue with your chosen option; garimpo never edits code or
+      opens PRs.
+    </p>
+    <div class="flex flex-wrap items-center gap-2">
+      {#if canHandoff}
+        <form
+          method="POST"
+          action={`?/handoff${querySuffix}`}
+          use:enhance={() => {
+            submitting = "handoff";
+            return async ({ update }) => {
+              try {
+                await update();
+              } finally {
+                submitting = null;
+              }
+            };
+          }}
+        >
+          <input type="hidden" name="insightId" value={insight.id} />
+          {#if insight.options.length > 0}
+            <input type="hidden" name="optionIndex" value={chosenIndex} />
+          {/if}
+          <Button type="submit" variant="primary" size="sm" disabled={submitting !== null}>
+            {submitting === "handoff" ? "Filing issue…" : "File Issue"}
+          </Button>
+        </form>
+      {/if}
+      {#if canDismiss}
+        <form
+          method="POST"
+          action={`?/dismiss${querySuffix}`}
+          use:enhance={() => {
+            submitting = "dismiss";
+            return async ({ update }) => {
+              try {
+                await update();
+              } finally {
+                submitting = null;
+              }
+            };
+          }}
+        >
+          <input type="hidden" name="insightId" value={insight.id} />
+          <Button type="submit" variant="secondary" size="sm" disabled={submitting !== null}>
+            {submitting === "dismiss" ? "Dismissing…" : "Dismiss"}
+          </Button>
+        </form>
+      {/if}
+    </div>
+  </footer>
+</SurfaceCard>

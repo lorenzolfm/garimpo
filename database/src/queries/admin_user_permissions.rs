@@ -57,6 +57,9 @@ pub enum PermissionMethod {
     ControlGetProjectPerformance,
     ControlListInsights,
     ControlCreateInsight,
+    ControlSweepInsights,
+    ControlHandoffInsight,
+    ControlDismissInsight,
     ProjectsUpsertDomainProject,
     ProjectsSyncProjectConfig,
     ProjectsListDomainProjects,
@@ -78,7 +81,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 45] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -103,6 +106,9 @@ impl PermissionMethod {
         Self::ControlGetProjectPerformance,
         Self::ControlListInsights,
         Self::ControlCreateInsight,
+        Self::ControlSweepInsights,
+        Self::ControlHandoffInsight,
+        Self::ControlDismissInsight,
         Self::ProjectsUpsertDomainProject,
         Self::ProjectsSyncProjectConfig,
         Self::ProjectsListDomainProjects,
@@ -150,6 +156,9 @@ impl PermissionMethod {
             Self::ControlGetProjectPerformance => "ControlService/GetProjectPerformance",
             Self::ControlListInsights => "ControlService/ListInsights",
             Self::ControlCreateInsight => "ControlService/CreateInsight",
+            Self::ControlSweepInsights => "ControlService/SweepInsights",
+            Self::ControlHandoffInsight => "ControlService/HandoffInsight",
+            Self::ControlDismissInsight => "ControlService/DismissInsight",
             Self::ProjectsUpsertDomainProject => "ProjectsService/UpsertDomainProject",
             Self::ProjectsSyncProjectConfig => "ProjectsService/SyncProjectConfig",
             Self::ProjectsListDomainProjects => "ProjectsService/ListDomainProjects",
@@ -200,6 +209,9 @@ impl PermissionMethod {
             },
             Self::ControlListInsights => "/garimpo.v1.ControlService/ListInsights",
             Self::ControlCreateInsight => "/garimpo.v1.ControlService/CreateInsight",
+            Self::ControlSweepInsights => "/garimpo.v1.ControlService/SweepInsights",
+            Self::ControlHandoffInsight => "/garimpo.v1.ControlService/HandoffInsight",
+            Self::ControlDismissInsight => "/garimpo.v1.ControlService/DismissInsight",
             Self::ProjectsUpsertDomainProject => "/garimpo.v1.ProjectsService/UpsertDomainProject",
             Self::ProjectsSyncProjectConfig => "/garimpo.v1.ProjectsService/SyncProjectConfig",
             Self::ProjectsListDomainProjects => "/garimpo.v1.ProjectsService/ListDomainProjects",

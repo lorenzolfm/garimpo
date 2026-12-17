@@ -1,0 +1,4 @@
+garimpo-clippy> + cargo check
+garimpo-clippy> Checking old v1.0.0
+garimpo-clippy> error: could not compile `old` (lib) due to 1 previous error
+error: unable to download 'https://cache.nixos.org/abc.narinfo': 502 Bad Gateway

@@ -1,0 +1,4 @@
+   Compiling libghostty-vt-sys v0.2.1 (https://github.com/uzaaft/libghostty-rs?rev=cd4d497e)
+   Compiling alsa-sys v0.4.0
+   Compiling garimpo v0.1.0 (/build/source)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 01s

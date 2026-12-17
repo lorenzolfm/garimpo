@@ -1535,6 +1535,22 @@ fn the_response_oneofs_match_the_service_descriptors() {
                 "/garimpo.v1.ControlService/CreateInsight".to_owned(),
                 "insight.scope.scope".to_owned(),
             ),
+            (
+                "/garimpo.v1.ControlService/HandoffInsight".to_owned(),
+                "insight.lifecycle".to_owned(),
+            ),
+            (
+                "/garimpo.v1.ControlService/HandoffInsight".to_owned(),
+                "insight.scope.scope".to_owned(),
+            ),
+            (
+                "/garimpo.v1.ControlService/DismissInsight".to_owned(),
+                "insight.lifecycle".to_owned(),
+            ),
+            (
+                "/garimpo.v1.ControlService/DismissInsight".to_owned(),
+                "insight.scope.scope".to_owned(),
+            ),
             ("/garimpo.v1.RunsService/GetArtifactPayload".to_owned(), "payload".to_owned()),
         ]
     );

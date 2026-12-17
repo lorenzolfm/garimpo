@@ -1,0 +1,1 @@
+{"action":"synchronize","number":7,"repository":{"id":42,"html_url":"https://github.com/lorenzolfm/garimpo"},"sender":{"login":"outsider"},"pull_request":{"number":7,"draft":false,"user":{"login":"outsider"},"head":{"ref":"patch","sha":"cccccccccccccccccccccccccccccccccccccccc","repo":{"id":999,"owner":{"login":"outsider"}}},"base":{"ref":"main"}}}

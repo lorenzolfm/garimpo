@@ -3,6 +3,7 @@ import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
   grpcCode,
   grpcProblem,
+  iso,
   jobView,
   listProjects,
   listWorkers,
@@ -63,6 +64,11 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
       : [];
     return {
       mutations,
+      mcpActions: response.mcpActions.map((action) => ({
+        tool: action.tool,
+        name: action.tokenName,
+        at: iso(action.at),
+      })),
       pageTitle: `Run #${response.run.id}`,
       run: runView(response.run),
       jobs,

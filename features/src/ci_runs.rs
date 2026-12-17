@@ -43,8 +43,14 @@ pub async fn trigger_run(
 
 #[must_use]
 pub enum GetRunOutcome {
-    Found(Box<database::queries::ci_runs::RunWithJobs>),
+    Found(Box<RunDetail>),
     NotFound,
+}
+
+pub struct RunDetail {
+    pub run: database::queries::ci_runs::RunRecord,
+    pub jobs: Vec<database::queries::ci_runs::JobRecord>,
+    pub mcp_actions: Vec<database::queries::mcp_actions::RunAction>,
 }
 
 pub async fn get_run(
@@ -59,7 +65,9 @@ pub async fn get_run(
             let project_slug =
                 database::queries::metrics::get_project_slug(connection, run.run.project_id)
                     .await?;
-            Ok((Some(run), Some(project_slug)))
+            let mcp_actions = database::queries::mcp_actions::recent(connection, run_id).await?;
+            let detail = RunDetail { run: run.run, jobs: run.jobs, mcp_actions };
+            Ok((Some(detail), Some(project_slug)))
         })
         .await?;
     if let Some(slug) = project_slug {
@@ -147,43 +155,53 @@ pub(crate) async fn conclude_cancelled_run(
     crate::metrics::resolve_project_terminal_events(connection, run.run.project_id, &lookups).await
 }
 
+pub(crate) async fn cancel_run_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+    reason: database::types::RunCancelReason,
+) -> Result<
+    (
+        database::queries::ci_runs::CancelRunOutcome,
+        Option<database::types::ProjectSlug>,
+        Vec<crate::metrics::TerminalJobEvent>,
+    ),
+    database::Error,
+> {
+    let detailed =
+        database::queries::ci_runs::cancel_run_detailed(connection, run_id, reason).await?;
+    match detailed {
+        database::queries::ci_runs::CancelRunDetailedOutcome::Cancelled {
+            run,
+            newly_cancelled,
+        } => {
+            let events = conclude_cancelled_run(connection, &run, &newly_cancelled).await?;
+            let project_slug = if let Some(first) = events.first() {
+                first.project_slug.clone()
+            } else {
+                database::queries::metrics::get_project_slug(connection, run.run.project_id).await?
+            };
+            Ok((
+                database::queries::ci_runs::CancelRunOutcome::Cancelled(run),
+                Some(project_slug),
+                events,
+            ))
+        },
+        database::queries::ci_runs::CancelRunDetailedOutcome::AlreadyTerminal => {
+            Ok((database::queries::ci_runs::CancelRunOutcome::AlreadyTerminal, None, Vec::new()))
+        },
+        database::queries::ci_runs::CancelRunDetailedOutcome::NotFound => {
+            Ok((database::queries::ci_runs::CancelRunOutcome::NotFound, None, Vec::new()))
+        },
+    }
+}
+
 pub async fn cancel_run(
     pool: &database::Pool,
     run_id: database::types::RunId,
     reason: database::types::RunCancelReason,
 ) -> Result<database::queries::ci_runs::CancelRunOutcome, database::Error> {
     let (outcome, project_slug, events) = pool
-        .write(async move |connection| {
-            let detailed =
-                database::queries::ci_runs::cancel_run_detailed(connection, run_id, reason).await?;
-            match detailed {
-                database::queries::ci_runs::CancelRunDetailedOutcome::Cancelled {
-                    run,
-                    newly_cancelled,
-                } => {
-                    let events = conclude_cancelled_run(connection, &run, &newly_cancelled).await?;
-                    let project_slug = if let Some(first) = events.first() {
-                        first.project_slug.clone()
-                    } else {
-                        database::queries::metrics::get_project_slug(connection, run.run.project_id)
-                            .await?
-                    };
-                    Ok((
-                        database::queries::ci_runs::CancelRunOutcome::Cancelled(run),
-                        Some(project_slug),
-                        events,
-                    ))
-                },
-                database::queries::ci_runs::CancelRunDetailedOutcome::AlreadyTerminal => Ok((
-                    database::queries::ci_runs::CancelRunOutcome::AlreadyTerminal,
-                    None,
-                    Vec::new(),
-                )),
-                database::queries::ci_runs::CancelRunDetailedOutcome::NotFound => {
-                    Ok((database::queries::ci_runs::CancelRunOutcome::NotFound, None, Vec::new()))
-                },
-            }
-        })
+        .write(async move |connection| cancel_run_in_tx(connection, run_id, reason).await)
         .await?;
     if let Some(slug) = project_slug {
         tracing::Span::current().record("project", &*slug);
@@ -192,53 +210,55 @@ pub async fn cancel_run(
     Ok(outcome)
 }
 
+pub(crate) async fn rerun_job_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    job_id: database::types::JobId,
+) -> Result<
+    (database::queries::ci_runs::RerunJobOutcome, Option<database::types::ProjectSlug>),
+    database::Error,
+> {
+    let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
+    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome
+        && (crate::github::is_github_triggered(run.trigger.event())
+            || run.github_check_run_id.is_some())
+    {
+        match run.lifecycle {
+            database::queries::ci_runs::RunLifecycle::Running { .. } => {
+                crate::github::enqueue_run_check_run_report(
+                    connection,
+                    run.id,
+                    crate::github::CheckRunStage::InProgress,
+                )
+                .await?;
+            },
+            database::queries::ci_runs::RunLifecycle::Pending => {
+                crate::github::enqueue_run_check_run_report(
+                    connection,
+                    run.id,
+                    crate::github::CheckRunStage::Queued,
+                )
+                .await?;
+            },
+            database::queries::ci_runs::RunLifecycle::Succeeded { .. }
+            | database::queries::ci_runs::RunLifecycle::Failed { .. }
+            | database::queries::ci_runs::RunLifecycle::Cancelled { .. } => {},
+        }
+    }
+    let project_slug =
+        if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome {
+            Some(database::queries::metrics::get_project_slug(connection, run.project_id).await?)
+        } else {
+            None
+        };
+    Ok((outcome, project_slug))
+}
+
 pub async fn rerun_job(
     pool: &database::Pool,
     job_id: database::types::JobId,
 ) -> Result<database::queries::ci_runs::RerunJobOutcome, database::Error> {
-    let (outcome, project_slug) = pool
-        .write(async move |connection| {
-            let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
-            if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome
-                && (crate::github::is_github_triggered(run.trigger.event())
-                    || run.github_check_run_id.is_some())
-            {
-                match run.lifecycle {
-                    database::queries::ci_runs::RunLifecycle::Running { .. } => {
-                        crate::github::enqueue_run_check_run_report(
-                            connection,
-                            run.id,
-                            crate::github::CheckRunStage::InProgress,
-                        )
-                        .await?;
-                    },
-                    database::queries::ci_runs::RunLifecycle::Pending => {
-                        crate::github::enqueue_run_check_run_report(
-                            connection,
-                            run.id,
-                            crate::github::CheckRunStage::Queued,
-                        )
-                        .await?;
-                    },
-                    database::queries::ci_runs::RunLifecycle::Succeeded { .. }
-                    | database::queries::ci_runs::RunLifecycle::Failed { .. }
-                    | database::queries::ci_runs::RunLifecycle::Cancelled { .. } => {},
-                }
-            }
-            let project_slug =
-                if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } =
-                    outcome
-                {
-                    Some(
-                        database::queries::metrics::get_project_slug(connection, run.project_id)
-                            .await?,
-                    )
-                } else {
-                    None
-                };
-            Ok((outcome, project_slug))
-        })
-        .await?;
+    let (outcome, project_slug) =
+        pool.write(async move |connection| rerun_job_in_tx(connection, job_id).await).await?;
     if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref job, ref run } = outcome {
         let span = tracing::Span::current();
         span.record("run_id", *run.id);

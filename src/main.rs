@@ -127,6 +127,7 @@ async fn serve(
         grpc_socket,
         rest_socket,
         mcp_socket,
+        mcp_runs_per_hour,
         admin_grpc_socket,
         cache,
         webhook,
@@ -207,7 +208,22 @@ async fn serve(
             let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned;
             lister
         });
-    let mcp_state = handlers::mcp::McpState::new(databases.public.pool());
+    let issue_opener: Option<std::sync::Arc<dyn features::insights::IssueOpener>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let opener: std::sync::Arc<dyn features::insights::IssueOpener> = cloned;
+            opener
+        });
+    let mcp_state = handlers::mcp::McpState::new(databases.public.pool(), cipher.clone())
+        .with_writes(features::mcp::WriteSettings {
+            runs_per_hour: mcp_runs_per_hour,
+            trigger: github_client.clone().zip(webhook.as_ref()).map(|(github, config)| {
+                features::mcp::TriggerSettings {
+                    github,
+                    trusted_senders: config.trusted_senders.clone(),
+                }
+            }),
+        });
     let cache_cipher = std::sync::Arc::clone(&cipher);
     let cache_store = match cache.as_ref() {
         Some(crate::environment::CacheSettings { dir, .. }) => {
@@ -239,6 +255,7 @@ async fn serve(
         test_timings: features::nextest::Reports::new(databases.public.pool()),
         clone_token_minter,
         accessible_repo_lister,
+        issue_opener,
         nar_writer,
         cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
         grafana_webhook_secret: grafana_webhook_secret

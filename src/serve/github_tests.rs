@@ -256,6 +256,21 @@ async fn mock_github_handler(
         };
     }
 
+    if method == axum::http::Method::GET
+        && let Some(relative) = path.strip_prefix("/repos/lorenzolfm/garimpo/git/")
+    {
+        assert_eq!(auth, "Bearer ghs_short_lived_clone_token_ci_read_only");
+        if relative == "ref/heads/topic/ci" {
+            return axum::Json(serde_json::json!({
+                "ref":"refs/heads/topic/ci", "object":{"sha":"a".repeat(40)}
+            }))
+            .into_response();
+        }
+        if let Some(sha) = relative.strip_prefix("commits/") {
+            return axum::Json(serde_json::json!({ "sha":sha })).into_response();
+        }
+        return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
     if method == axum::http::Method::GET && path == "/app/installations" {
         state.verify_jwt(&auth);
         let mut ids = std::collections::BTreeSet::new();
@@ -506,7 +521,7 @@ fn mock_client(mock_addr: std::net::SocketAddr) -> std::sync::Arc<garimpo::githu
 }
 
 struct WalkingHarness {
-    _test_database: database::testing::TestDatabase,
+    test_database: database::testing::TestDatabase,
     public_db: database_runtime::Database,
     github_client: std::sync::Arc<garimpo::github::Client>,
     mock_addr: std::net::SocketAddr,
@@ -583,6 +598,8 @@ impl WalkingHarness {
         };
         let cloned_lister = std::sync::Arc::clone(&github_client);
         let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned_lister;
+        let cloned_opener = std::sync::Arc::clone(&github_client);
+        let opener: std::sync::Arc<dyn features::insights::IssueOpener> = cloned_opener;
         let app_state = handlers::state::AppState {
             database: public_db.pool(),
             cipher,
@@ -592,6 +609,7 @@ impl WalkingHarness {
             test_timings: features::nextest::Reports::new(public_db.pool()),
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
+            issue_opener: Some(opener),
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             grafana_webhook_secret: None,
@@ -653,7 +671,7 @@ impl WalkingHarness {
         .await;
 
         Self {
-            _test_database: test_database,
+            test_database,
             public_db,
             github_client,
             mock_addr,
@@ -6541,4 +6559,262 @@ visibility = \"private\"
     .await
     .unwrap();
     assert_eq!(enqueued_again, 0);
+}
+
+async fn mcp_router(harness: &WalkingHarness) -> axum::Router {
+    drop(harness.mock_state.repos.lock().await.insert(
+        "lorenzolfm/garimpo".to_owned(),
+        MockGithubRepo {
+            id: REPO_ID,
+            owner: "lorenzolfm".to_owned(),
+            name: "garimpo".to_owned(),
+            installation_id: INSTALLATION_ID,
+            private: true,
+            default_branch: "main".to_owned(),
+            archived: false,
+        },
+    ));
+    mcp_router_with_pool(harness, harness.public_db.pool())
+}
+
+fn mcp_router_with_pool(harness: &WalkingHarness, pool: database::Pool) -> axum::Router {
+    let state = handlers::mcp::McpState::new(pool, std::sync::Arc::new(seal::testing::cipher()))
+        .with_writes(features::mcp::WriteSettings {
+            trigger: Some(features::mcp::TriggerSettings {
+                github: harness.github_client.clone(),
+                trusted_senders: features::github::TrustedSenders::default_owner(),
+            }),
+            runs_per_hour: features::mcp::RUNS_PER_HOUR_DEFAULT,
+        });
+    handlers::mcp::router(state)
+}
+
+#[tokio::test]
+async fn mcp_checks_all_push_senders_but_only_for_the_requested_branch() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = harness.control_client().await;
+    let project = harness.register_garimpo_project(&mut control).await;
+    let router = mcp_router(&harness).await;
+    let writer = crate::serve::mcp_tests::mint_writer(&harness.public_db.pool(), "builder").await;
+    let trigger = async |reference: &str| {
+        crate::serve::mcp_tests::call_tool(
+            &router,
+            &writer,
+            "trigger_run",
+            serde_json::json!({"project":"garimpo","ref":reference}),
+        )
+        .await
+    };
+    let sha = "a".repeat(40);
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .execute(
+            "INSERT INTO github_trusted_pushes (github_repo_id, head_sha, ref_name, sender)
+         VALUES ($1::bigint, $2::text, 'refs/heads/topic/ci', 'former')",
+            &[&REPO_ID, &sha],
+        )
+        .await
+        .unwrap();
+    assert_eq!(trigger(&sha).await["result"]["isError"], true);
+    let body = push_payload(REPO_ID, "LorenzoLfm", "z-topic", &sha);
+    assert_eq!(deliver_webhook(&harness, "push", body).await["status"], "ignored");
+    assert_eq!(trigger("topic/ci").await["result"]["isError"], true);
+    assert_eq!(trigger(&sha).await["result"]["isError"], false);
+    assert_eq!(push_commit(&harness, "topic/ci", &sha).await["status"], "ignored");
+    assert_eq!(trigger("topic/ci").await["result"]["isError"], false);
+    assert_eq!(harness.count_runs(&mut control, project).await, 2);
+}
+
+#[tokio::test]
+async fn mcp_requires_trusted_push_and_limits_concurrent_triggers_across_routers() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = harness.control_client().await;
+    let project = harness.register_garimpo_project(&mut control).await;
+    let router = mcp_router(&harness).await;
+    let writer = crate::serve::mcp_tests::mint_writer(&harness.public_db.pool(), "builder").await;
+    let trigger = async |arguments| {
+        crate::serve::mcp_tests::call_tool(&router, &writer, "trigger_run", arguments).await
+    };
+    let branch = serde_json::json!({"project":"garimpo","ref":"topic/ci"});
+    let sha = "a".repeat(40);
+    let by_sha = serde_json::json!({"project":"garimpo","ref":sha});
+    let untrusted = push_payload(REPO_ID, "outsider", "topic/ci", &sha);
+    drop(post_webhook(&harness, "push", untrusted).await);
+    for args in [
+        branch.clone(),
+        by_sha.clone(),
+        serde_json::json!({"project":"garimpo","ref":"refs/pull/3/head"}),
+        serde_json::json!({"project":"garimpo","ref":"fork:main"}),
+        serde_json::json!({"project":"garimpo","ref":"missing"}),
+    ] {
+        let rejected = trigger(args).await;
+        assert_eq!(rejected["result"]["isError"], true, "{rejected}");
+    }
+    let ignored = push_commit(&harness, "topic/ci", &sha).await;
+    assert_eq!(ignored["status"], "ignored");
+    for extra in ["command", "env", "jobs", "actor"] {
+        let mut args = branch.clone();
+        args[extra] = serde_json::json!("unexpected");
+        assert_eq!(trigger(args).await["result"]["isError"], true);
+    }
+    assert_eq!(harness.count_runs(&mut control, project).await, 0);
+    for i in 0..9 {
+        let response = trigger(if i == 0 { by_sha.clone() } else { branch.clone() }).await;
+        let run_id = crate::serve::mcp_tests::tool_json(&response)["run_id"].as_i64().unwrap();
+        let detail =
+            control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+        assert_eq!(detail.jobs.len(), 1);
+        let run = detail.run.unwrap();
+        assert_eq!(run.head_sha, sha);
+        assert_eq!(run.actor, "garimpo-mcp");
+        if i == 0 {
+            assert_eq!(run.ref_name, format!("refs/commits/{sha}"));
+        } else {
+            assert_eq!(run.ref_name, "refs/heads/topic/ci");
+        }
+        assert_eq!(detail.mcp_actions[0].token_name, "builder");
+    }
+    let other = mcp_router(&harness).await;
+    let (a, b) = tokio::join!(
+        trigger(branch.clone()),
+        crate::serve::mcp_tests::call_tool(&other, &writer, "trigger_run", branch.clone())
+    );
+    let outcomes = [a, b];
+    assert_eq!(outcomes.iter().filter(|r| r["result"]["isError"] == false).count(), 1);
+    assert!(outcomes.iter().any(|r| r.to_string().contains("hourly budget exhausted")));
+    let exhausted = trigger(branch.clone()).await;
+    assert!(exhausted.to_string().contains("hourly budget exhausted"), "{exhausted}");
+    assert_eq!(harness.count_runs(&mut control, project).await, 10);
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let refused = client
+        .query_one("SELECT count(*) FROM admin_log_answers WHERE code = 8", &[])
+        .await
+        .unwrap();
+    assert_eq!(refused.get::<_, i64>(0), 2);
+    let independent =
+        crate::serve::mcp_tests::mint_writer(&harness.public_db.pool(), "second").await;
+    let extra =
+        crate::serve::mcp_tests::call_tool(&other, &independent, "trigger_run", branch).await;
+    assert_eq!(extra["result"]["isError"], false, "{extra}");
+    for statement in [
+        "UPDATE mcp_run_actions SET at = at - interval '1 hour'",
+        "DELETE FROM mcp_run_actions",
+        "TRUNCATE mcp_run_actions",
+        "INSERT INTO mcp_run_actions
+         SELECT a.admin_log_id, m.token_id, m.run_id, m.tool, l.at
+         FROM admin_log_answers a JOIN admin_logs l ON l.id = a.admin_log_id
+         CROSS JOIN mcp_run_actions m WHERE a.code = 8 LIMIT 1",
+    ] {
+        let error = client.batch_execute(statement).await.unwrap_err();
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
+    }
+    let first_us: i64 = client
+        .query_one(
+            "SELECT (extract(epoch FROM min(at)) * 1000000)::bigint FROM mcp_run_actions",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let first =
+        time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(first_us) * 1000).unwrap();
+    let later = database::testing::pool_with_clock(
+        harness.test_database.url(),
+        std::num::NonZeroU16::MIN,
+        database::WaitTimeout::new(WAIT_MAX).unwrap(),
+        std::sync::Arc::new(move || first + time::Duration::HOUR),
+    )
+    .unwrap();
+    let later_router = mcp_router_with_pool(&harness, later);
+    let next =
+        crate::serve::mcp_tests::call_tool(&later_router, &writer, "trigger_run", by_sha).await;
+    assert_eq!(next["result"]["isError"], false, "{next}");
+}
+
+#[tokio::test]
+async fn mcp_reruns_a_failed_job_and_run_detail_names_the_writer() {
+    use seal::Open as _;
+
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let router = mcp_router(&harness).await;
+    let writer = crate::serve::mcp_tests::mint_writer(&harness.public_db.pool(), "repair").await;
+    drop(push_commit(&harness, "main", &"b".repeat(40)).await);
+    let lease = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    let job_id = lease.job.unwrap().id;
+    let run_id = lease.run.unwrap().id;
+    start_push_job(&mut worker, &bearer, job_id, lease.lease_id).await;
+    let failed = worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: lease.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                    crate::proto::JobFailedInput { exit_code: Some(1), summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(failed.run.unwrap().state, i32::from(crate::proto::RunState::Failed));
+    let arguments = serde_json::json!({"job_id":job_id.to_string()});
+    let rerun =
+        crate::serve::mcp_tests::call_tool(&router, &writer, "rerun_job", arguments.clone()).await;
+    assert_eq!(crate::serve::mcp_tests::tool_json(&rerun)["run_id"], run_id);
+    let detail =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(detail.jobs[0].state, i32::from(crate::proto::JobState::Queued));
+    assert_eq!(detail.mcp_actions[0].tool, "rerun_job");
+    assert_eq!(detail.mcp_actions[0].token_name, "repair");
+
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let row = client
+        .query_one(
+            "SELECT body, code FROM admin_logs JOIN admin_log_answers ON admin_log_id = id
+         WHERE method LIKE '%/McpRerunJob'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i16>(1), 0);
+    let sealed: Vec<u8> = row.get(0);
+    let bytes =
+        seal::testing::cipher().open::<seal::AdminLog, Vec<u8>, _>(sealed.as_slice()).unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["token_name"], "repair");
+    assert_eq!(body["tool"], "rerun_job");
+    assert_eq!(body["arguments"], arguments);
+    assert!(!body.to_string().contains(&writer));
+    let cancel = crate::serve::mcp_tests::call_tool(
+        &router,
+        &writer,
+        "cancel_run",
+        serde_json::json!({"run_id":run_id.to_string()}),
+    )
+    .await;
+    assert_eq!(crate::serve::mcp_tests::tool_json(&cancel)["run_id"], run_id);
+    let detail =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(detail.run.unwrap().state, i32::from(crate::proto::RunState::Cancelled));
+    assert_eq!(detail.mcp_actions[0].tool, "cancel_run");
+
+    assert_eq!(client.execute("UPDATE projects SET enabled = false", &[]).await.unwrap(), 1);
+    let refused =
+        crate::serve::mcp_tests::call_tool(&router, &writer, "rerun_job", arguments).await;
+    assert!(refused.to_string().contains("disabled"), "{refused}");
+    let detail =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(detail.run.unwrap().state, i32::from(crate::proto::RunState::Cancelled));
+    assert_eq!(detail.jobs[0].state, i32::from(crate::proto::JobState::Cancelled));
+    assert_eq!(detail.mcp_actions.len(), 2);
 }

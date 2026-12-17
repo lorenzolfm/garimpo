@@ -18,14 +18,22 @@ async fn pool_of(
 }
 
 async fn mint_read_token(pool: &database::Pool, name: &str, ttl: &str) -> String {
+    mint_token(pool, name, ttl, database::types::mcp::McpTokenScope::Read).await
+}
+
+pub(super) async fn mint_writer(pool: &database::Pool, name: &str) -> String {
+    mint_token(pool, name, "1d", database::types::mcp::McpTokenScope::Write).await
+}
+
+async fn mint_token(
+    pool: &database::Pool,
+    name: &str,
+    ttl: &str,
+    scope: database::types::mcp::McpTokenScope,
+) -> String {
     let prepared = database::within(
         database::Budget::of(1),
-        features::mcp_tokens::prepare(
-            pool,
-            name.parse().unwrap(),
-            database::types::mcp::McpTokenScope::Read,
-            ttl.parse().unwrap(),
-        ),
+        features::mcp_tokens::prepare(pool, name.parse().unwrap(), scope, ttl.parse().unwrap()),
     )
     .await
     .unwrap();
@@ -63,7 +71,7 @@ async fn post_mcp(
     (status, headers, bytes)
 }
 
-async fn call_tool(
+pub(super) async fn call_tool(
     router: &axum::Router,
     token: &str,
     tool: &str,
@@ -87,7 +95,7 @@ async fn call_tool(
     serde_json::from_slice(&bytes).unwrap()
 }
 
-fn tool_json(rpc_response: &serde_json::Value) -> serde_json::Value {
+pub(super) fn tool_json(rpc_response: &serde_json::Value) -> serde_json::Value {
     assert_eq!(rpc_response["result"]["isError"], serde_json::json!(false), "{rpc_response}");
     let text = rpc_response["result"]["content"][0]["text"].as_str().unwrap();
     serde_json::from_str(text).unwrap()
@@ -98,7 +106,10 @@ async fn missing_wrong_expired_and_revoked_tokens_get_401_and_read_token_cannot_
 {
     let test_database = database::testing::test_database().await;
     let (pool, closer, client) = pool_of(&test_database).await;
-    let router = handlers::mcp::router(handlers::mcp::McpState::new(pool.clone()));
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(
+        pool.clone(),
+        std::sync::Arc::new(seal::testing::cipher()),
+    ));
 
     let active_token = mint_read_token(&pool, "claude-desktop", "7d").await;
     let expiring_token = mint_read_token(&pool, "expired-agent", "1s").await;
@@ -165,6 +176,20 @@ async fn missing_wrong_expired_and_revoked_tokens_get_401_and_read_token_cannot_
         );
     }
 
+    let oversized = call_tool(
+        &router,
+        &active_token,
+        "cancel_run",
+        serde_json::json!({"run_id":"1".repeat(65_400)}),
+    )
+    .await;
+    assert_eq!(oversized["error"]["code"], -32_003);
+    let refused = client
+        .query_one("SELECT count(*) FROM admin_log_answers WHERE code = 7", &[])
+        .await
+        .unwrap();
+    assert_eq!(refused.get::<_, i64>(0), 5);
+
     let (status, _, bytes) = post_mcp(
         &router,
         Some(&active_token),
@@ -193,7 +218,10 @@ async fn missing_wrong_expired_and_revoked_tokens_get_401_and_read_token_cannot_
 async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
     let test_database = database::testing::test_database().await;
     let (pool, closer, client) = pool_of(&test_database).await;
-    let router = handlers::mcp::router(handlers::mcp::McpState::new(pool.clone()));
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(
+        pool.clone(),
+        std::sync::Arc::new(seal::testing::cipher()),
+    ));
     let token = mint_read_token(&pool, "lune-agent", "7d").await;
 
     let (status, headers, bytes) = post_mcp(
@@ -354,6 +382,17 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         panic!("expected paired worker");
     };
 
+    let target = "01900000-0000-7000-8000-000000000001";
+    client
+        .execute(
+            "INSERT INTO targets
+         (public_id, project_id, name, kind, cpu_millicores, memory_mib,
+          default_duration_seconds, enabled, created_at, updated_at)
+         VALUES ($1::text::uuid, $2, 'parser', 'fuzz', 1000, 512, 60, true, now(), now())",
+            &[&target, &*project_enabled.id],
+        )
+        .await
+        .unwrap();
     let run_main_failed = database::within(
         database::Budget::of(1),
         features::runs::trigger_run(
@@ -380,7 +419,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
                     features::runs::TriggerJobSpec {
                         name: "fuzz-parser".parse().unwrap(),
                         kind: database::types::JobKind::Fuzz,
-                        target_public_id: None,
+                        target_public_id: Some(target.parse().unwrap()),
                         depends_on: Vec::new(),
                         required_arch: database::types::WorkerArch::X86_64,
                         required_labels: vec!["homelab".to_owned()],
@@ -647,6 +686,63 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         serde_json::json!(unacked_crash.public_id.to_string())
     );
 
+    let writer = mint_writer(&pool, "triage").await;
+    let disabled = call_tool(
+        &router,
+        &writer,
+        "trigger_run",
+        serde_json::json!({"project":"archived","ref":"main"}),
+    )
+    .await;
+    assert!(disabled.to_string().contains("project disabled"), "{disabled}");
+    let ack = call_tool(
+        &router,
+        &writer,
+        "acknowledge_crash",
+        serde_json::json!({
+            "artifact_id":unacked_crash.public_id.to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(tool_json(&ack)["run_id"], *fuzz_job.run_id);
+    for id in [unacked_crash.public_id, acked_crash.public_id, corpus_summary.public_id] {
+        let repeated = call_tool(
+            &router,
+            &writer,
+            "acknowledge_crash",
+            serde_json::json!({"artifact_id":id.to_string()}),
+        )
+        .await;
+        assert_eq!(repeated["result"]["isError"], true);
+    }
+    let actions = client.query_one("SELECT count(*) FROM mcp_run_actions", &[]).await.unwrap();
+    assert_eq!(actions.get::<_, i64>(0), 1);
+    let remaining = call_tool(&router, &token, "list_crashes", serde_json::json!({})).await;
+    assert_eq!(tool_json(&remaining)["crashes"], serde_json::json!([]));
+
+    let cancel = call_tool(
+        &router,
+        &writer,
+        "cancel_run",
+        serde_json::json!({"run_id":run_main.public_id.to_string()}),
+    )
+    .await;
+    assert_eq!(tool_json(&cancel)["run_id"], *run_main.id);
+    let rerun = async || {
+        call_tool(
+            &router,
+            &writer,
+            "rerun_job",
+            serde_json::json!({"job_id":fuzz_job.public_id.to_string()}),
+        )
+        .await
+    };
+    assert_eq!(client.execute("UPDATE targets SET enabled = false", &[]).await.unwrap(), 1);
+    let refused = rerun().await;
+    assert!(refused.to_string().contains("disabled"), "{refused}");
+    assert_eq!(client.execute("UPDATE targets SET enabled = true", &[]).await.unwrap(), 1);
+    assert_eq!(tool_json(&rerun().await)["run_id"], *run_main.id);
+
     let all_outputs =
         format!("{projects_all} {runs_filtered} {run_detail} {log_tail} {workers} {crashes}");
     for forbidden in [
@@ -684,6 +780,7 @@ async fn per_token_rate_limit_caps_calls_per_minute_independently() {
     drop(client);
     let state = handlers::mcp::McpState::with_rate_limit(
         pool.clone(),
+        std::sync::Arc::new(seal::testing::cipher()),
         std::num::NonZeroU32::new(3).unwrap(),
     );
     let router = handlers::mcp::router(state);
@@ -732,7 +829,10 @@ async fn per_token_rate_limit_caps_calls_per_minute_independently() {
 async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradictory_args() {
     let test_database = database::testing::test_database().await;
     let (pool, closer, client) = pool_of(&test_database).await;
-    let router = handlers::mcp::router(handlers::mcp::McpState::new(pool.clone()));
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(
+        pool.clone(),
+        std::sync::Arc::new(seal::testing::cipher()),
+    ));
     let token = mint_read_token(&pool, "tail-agent", "1d").await;
 
     let contradictory_workers = call_tool(
