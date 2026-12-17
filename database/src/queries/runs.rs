@@ -617,12 +617,12 @@ pub async fn list_artifacts_for_run(
     query.load_up_to(connection, ARTIFACTS_PER_QUERY_MAX_NZ).await
 }
 
-pub async fn acknowledge_crash(
+async fn mark_crash_acknowledged(
     connection: &mut crate::WriteConnection<'_>,
     public_id: crate::types::Uuidv7,
 ) -> Result<Option<JobArtifactRow>, crate::Error> {
     let now = connection.now();
-    let updated = diesel::update(
+    diesel::update(
         crate::schema::job_artifacts::table.filter(
             crate::schema::job_artifacts::public_id
                 .eq(public_id)
@@ -633,7 +633,29 @@ pub async fn acknowledge_crash(
     .set(crate::schema::job_artifacts::acknowledged_at.eq(Some(now)))
     .returning(JobArtifactRow::as_returning())
     .get_at_most_one(connection)
-    .await?;
+    .await
+}
+
+pub async fn acknowledge_new_crash(
+    connection: &mut crate::WriteConnection<'_>,
+    public_id: crate::types::Uuidv7,
+) -> Result<Option<crate::types::RunId>, crate::Error> {
+    let Some(artifact) = mark_crash_acknowledged(connection, public_id).await? else {
+        return Ok(None);
+    };
+    crate::schema::jobs::table
+        .find(artifact.job_id)
+        .select(crate::schema::jobs::run_id)
+        .load_one(connection)
+        .await
+        .map(Some)
+}
+
+pub async fn acknowledge_crash(
+    connection: &mut crate::WriteConnection<'_>,
+    public_id: crate::types::Uuidv7,
+) -> Result<Option<JobArtifactRow>, crate::Error> {
+    let updated = mark_crash_acknowledged(connection, public_id).await?;
     if let Some(row) = updated {
         return Ok(Some(row));
     }

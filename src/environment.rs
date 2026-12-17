@@ -32,6 +32,7 @@ pub(crate) struct CacheSettings {
 pub(crate) struct Settings {
     pub(crate) grpc_socket: std::net::SocketAddr,
     pub(crate) rest_socket: std::net::SocketAddr,
+    pub(crate) mcp_runs_per_hour: std::num::NonZeroU16,
     pub(crate) mcp_socket: std::net::SocketAddr,
     pub(crate) admin_grpc_socket: std::net::SocketAddr,
     pub(crate) cache: Option<CacheSettings>,
@@ -90,6 +91,9 @@ impl Settings {
             grpc_socket,
             rest_socket,
             mcp_socket,
+            mcp_runs_per_hour: sources
+                .maybe_parse("MCP_RUNS_PER_HOUR")?
+                .unwrap_or(features::mcp::RUNS_PER_HOUR_DEFAULT),
             admin_grpc_socket,
             cache,
             webhook,
@@ -347,6 +351,7 @@ trait Public: std::str::FromStr<Err: std::fmt::Display> {}
 impl Public for bool {}
 impl Public for std::net::SocketAddr {}
 impl Public for std::num::NonZeroU8 {}
+impl Public for std::num::NonZeroU16 {}
 impl Public for features::forwarded::TrustedProxies {}
 impl Public for telemetry::Filter {}
 impl Public for telemetry::LogFormat {}
@@ -370,6 +375,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             grpc_socket: _,
             rest_socket: _,
             mcp_socket: _,
+            mcp_runs_per_hour: _,
             admin_grpc_socket: _,
             cache: _,
             webhook: _,
@@ -892,6 +898,7 @@ mod tests {
         .unwrap();
         assert_eq!(format!("{:?}", settings.database_url), "Secret(..)");
         assert_eq!(settings.telemetry.service_name, "garimpo");
+        assert_eq!(settings.mcp_runs_per_hour.get(), 10);
         assert_eq!(settings.telemetry.log_format, telemetry::LogFormat::Text);
         assert_eq!(settings.telemetry.endpoints, telemetry::Endpoints::default());
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
