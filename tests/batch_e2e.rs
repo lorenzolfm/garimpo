@@ -257,9 +257,10 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
                 github_repo: database::types::GithubRepoName::try_from("elo").unwrap(),
                 github_repo_id: database::types::PositiveBigint::try_from(9107).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(42).unwrap(),
-                default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+                create_only: false,
+                default_branch: None,
                 visibility: database::types::ProjectVisibility::Private,
-                mode: database::types::ProjectMode::Gate,
+                mode: None,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
                         "lorenzolfm".to_owned(),

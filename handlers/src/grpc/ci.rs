@@ -2406,21 +2406,29 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .transpose()
             .map_err(|error| tonic::Status::invalid_argument(format!("cache_name: {error}")))?;
         let mode = match request.mode {
-            Some(crate::proto::ProjectMode::Shadow) => database::types::ProjectMode::Shadow,
-            None
-            | Some(crate::proto::ProjectMode::Gate | crate::proto::ProjectMode::Unspecified) => {
-                database::types::ProjectMode::Gate
-            },
+            Some(crate::proto::ProjectMode::Shadow) => Some(database::types::ProjectMode::Shadow),
+            Some(crate::proto::ProjectMode::Gate) => Some(database::types::ProjectMode::Gate),
+            Some(crate::proto::ProjectMode::Unspecified) | None => None,
         };
-        let default_branch = match request.default_branch {
-            Some(raw) => {
-                database::types::NonEmptyText::try_from(raw.trim().to_owned()).map_err(|error| {
-                    tonic::Status::invalid_argument(format!("default_branch: {error}"))
-                })?
-            },
-            None => database::types::NonEmptyText::try_from("main".to_owned())
-                .unwrap_or_else(|_| unreachable!()),
-        };
+        let default_branch = request
+            .default_branch
+            .map(|raw| {
+                let branch = raw.trim();
+                let invalid =
+                    || tonic::Status::invalid_argument("default_branch: invalid branch name");
+                database::types::GitRefName::try_from(format!("refs/heads/{branch}"))
+                    .map_err(|_| invalid())?;
+                if branch.starts_with('-')
+                    || branch.ends_with('.')
+                    || branch
+                        .split('/')
+                        .any(|part| part.starts_with('.') || part.as_bytes().ends_with(b".lock"))
+                {
+                    return Err(invalid());
+                }
+                database::types::NonEmptyText::try_from(branch.to_owned()).map_err(|_| invalid())
+            })
+            .transpose()?;
         let input = database::queries::ci_projects::UpsertProjectInput {
             slug,
             github_owner,
@@ -2428,6 +2436,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             github_repo_id,
             installation_id,
             default_branch,
+            create_only: request.create_only,
             visibility,
             mode,
             trust_policy,
@@ -2444,6 +2453,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 Ok(tonic::Response::new(crate::proto::UpsertProjectResponse {
                     project: Some(proto_project(&project, None)),
                 }))
+            },
+            database::queries::ci_projects::UpsertProjectOutcome::SlugConflict => {
+                Err(tonic::Status::already_exists("project slug is taken; choose another slug"))
             },
             database::queries::ci_projects::UpsertProjectOutcome::RepoConflict => {
                 Err(tonic::Status::already_exists(

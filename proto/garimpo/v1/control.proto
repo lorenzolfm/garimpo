@@ -131,6 +131,7 @@ message UpsertProjectRequest {
   optional string cache_name = 13;
   optional ProjectMode mode = 14;
   optional string default_branch = 15;
+  bool create_only = 16;
 }
 
 message UpsertProjectResponse {

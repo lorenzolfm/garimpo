@@ -291,15 +291,21 @@ describe("projects page", () => {
 describe("shadow mode on runs and projectSummaries", () => {
   it("maps project summaries preserving slug and mode", () => {
     const summaries = mapProjectSummaries([
-      /** @type {any} */ ({ id: 1n, slug: "garimpo", mode: ProjectMode.GATE }),
-      /** @type {any} */ ({ id: 2n, slug: "nix-infra", mode: ProjectMode.SHADOW }),
-      /** @type {any} */ ({ id: 3n, slug: "legacy", mode: ProjectMode.UNSPECIFIED }),
+      { id: 1n, slug: "garimpo", mode: ProjectMode.GATE },
+      { id: 2n, slug: "nix-infra", mode: ProjectMode.SHADOW },
+      { id: 3n, slug: "legacy", mode: ProjectMode.UNSPECIFIED },
     ]);
     assert.deepEqual(summaries, {
       1: { slug: "garimpo", mode: "gate" },
       2: { slug: "nix-infra", mode: "shadow" },
       3: { slug: "legacy", mode: "gate" },
     });
+  });
+
+  it("rejects duplicate project IDs and oversized summary lists", () => {
+    const project = { id: 1n, slug: "api", mode: ProjectMode.SHADOW };
+    assert.throws(() => mapProjectSummaries([project, project]), /repeated project/);
+    assert.throws(() => mapProjectSummaries(Array(201).fill(project)), /requested limit/);
   });
 
   it("renders a shadow badge with hover context on /runs for shadow projects", () => {

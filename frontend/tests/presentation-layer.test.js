@@ -229,9 +229,28 @@ describe("project installation selection", () => {
     fields.set("repoId", "100");
     await assert.rejects(submit(), { status: 303, location: "/projects" });
     assert.equal(write.mock.calls[0].arguments[0].installationId, 42n);
+    assert.equal(write.mock.calls[0].arguments[0].mode, undefined);
+    assert.equal(write.mock.calls[0].arguments[0].defaultBranch, undefined);
+    assert.equal(write.mock.calls[0].arguments[0].createOnly, false);
     fields.set("installationId", "55");
+    fields.set("createOnly", "on");
+    fields.set("mode", "shadow");
+    for (const invalid of ["", "a..b", "a//b", ".hidden", "a/b.lock", "bad name", "-a", "a."]) {
+      fields.set("defaultBranch", invalid);
+      const failure = await submit();
+      assert.equal(failure.status, 400);
+      assert.equal(failure.data.values.createOnly, true);
+      assert.equal(failure.data.values.mode, "shadow");
+    }
+    assert.equal(write.mock.callCount(), 1);
+    fields.set("defaultBranch", "release/v2");
     await assert.rejects(submit(), { status: 303, location: "/projects" });
-    assert.equal(write.mock.calls[1].arguments[0].installationId, 55n);
+    const saved = write.mock.calls[1].arguments[0];
+    const { ProjectMode } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    assert.equal(saved.installationId, 55n);
+    assert.equal(saved.mode, ProjectMode.SHADOW);
+    assert.equal(saved.defaultBranch, "release/v2");
+    assert.equal(saved.createOnly, true);
   });
 });
 

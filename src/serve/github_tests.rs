@@ -634,6 +634,7 @@ impl WalkingHarness {
                 config_override_toml: None,
                 enabled: true,
                 cache_name: None,
+                create_only: false,
                 mode: None,
                 default_branch: None,
             })
@@ -2608,6 +2609,7 @@ async fn explicit_upsert_installation_id_is_not_overridden_by_stale_cache() {
             config_override_toml: None,
             enabled: true,
             cache_name: None,
+            create_only: false,
             mode: None,
             default_branch: None,
         })

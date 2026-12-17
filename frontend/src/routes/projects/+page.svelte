@@ -74,6 +74,7 @@
   let installationIdValue = $state(initialUpsert?.installationId ?? "");
   let defaultBranchValue = $state(initialUpsert?.defaultBranch ?? "main");
   let isPrivateValue = $state(initialUpsert?.isPrivate ?? false);
+  let createOnly = $state(initialUpsert?.createOnly ?? false);
   let modeValue = $state<"gate" | "shadow">(initialUpsert?.mode ?? "gate");
   let invisibleDeclared = $derived(
     data.projects.filter((project) => project.enabled && !project.appVisible),
@@ -99,6 +100,7 @@
         defaultBranchValue = form.values.defaultBranch ?? "main";
         isPrivateValue = form.values.isPrivate;
         modeValue = form.values.mode ?? "gate";
+        createOnly = form.values.createOnly;
       }
     }
   });
@@ -112,6 +114,8 @@
     defaultBranch: string;
     visibility: string;
   }) {
+    createOnly = true;
+    modeValue = "gate";
     slugValue = repo.suggestedSlug;
     ownerValue = repo.githubOwner;
     repoValue = repo.githubRepo;
@@ -397,6 +401,7 @@
                       type="button"
                       variant="secondary"
                       size="sm"
+                      disabled={pending !== null}
                       onclick={() => prefillLocalForm(repo)}
                     >
                       Use in local form
@@ -443,6 +448,13 @@
         class="mt-4 space-y-4"
         use:enhance={submit({ action: "upsert" })}
       >
+        {#if createOnly}
+          <input type="hidden" name="createOnly" value="on" />
+          <p class="text-xs text-fg-secondary">
+            Creating a new project. Choose an unused slug.
+            <a class="underline" href="/projects" data-sveltekit-reload>Clear form</a>
+          </p>
+        {/if}
         <div class="grid gap-3 sm:grid-cols-2">
           <TextInput
             id="project-slug"
@@ -499,12 +511,13 @@
           <legend class="text-xs text-fg-secondary">Mode</legend>
           <div class="grid gap-3 sm:grid-cols-2">
             <label
-              class={`cursor-pointer rounded-card border p-3 transition-colors ${
-                modeValue === "gate"
-                  ? "border-accent/70 bg-accent/10"
-                  : "border-border-subtle bg-canvas hover:border-border-default " +
-                    "hover:bg-surface-subtle"
-              }`}
+              class={`cursor-pointer rounded-card border p-3 transition-colors
+                      focus-within:outline-2 focus-within:outline-accent ${
+                        modeValue === "gate"
+                          ? "border-accent/70 bg-accent/10"
+                          : "border-border-subtle bg-canvas hover:border-border-default " +
+                            "hover:bg-surface-subtle"
+                      }`}
             >
               <input type="radio" name="mode" value="gate" bind:group={modeValue} class="sr-only" />
               <span
@@ -519,12 +532,13 @@
               </span>
             </label>
             <label
-              class={`cursor-pointer rounded-card border p-3 transition-colors ${
-                modeValue === "shadow"
-                  ? "border-status-info-border bg-status-info-bg"
-                  : "border-border-subtle bg-canvas hover:border-border-default " +
-                    "hover:bg-surface-subtle"
-              }`}
+              class={`cursor-pointer rounded-card border p-3 transition-colors
+                      focus-within:outline-2 focus-within:outline-accent ${
+                        modeValue === "shadow"
+                          ? "border-status-info-border bg-status-info-bg"
+                          : "border-border-subtle bg-canvas hover:border-border-default " +
+                            "hover:bg-surface-subtle"
+                      }`}
             >
               <input
                 type="radio"

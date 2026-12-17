@@ -13,7 +13,7 @@ import {
   type ProjectModeName,
 } from "$lib/server/ci";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
-import { control, unary } from "$lib/server/grpc";
+import { control, describeGrpcError, grpcStatusToHttp, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
@@ -143,6 +143,7 @@ type UpsertValues = {
   defaultBranch: string;
   isPrivate: boolean;
   mode: ProjectModeName;
+  createOnly: boolean;
 };
 
 type RunValues = {
@@ -281,18 +282,19 @@ export const actions: Actions = {
     const repoIdRaw = text(form, "repoId").trim();
     const installationIdRaw = text(form, "installationId").trim();
     const rawDefaultBranch = text(form, "defaultBranch").trim();
-    const defaultBranch = rawDefaultBranch.length === 0 ? "main" : parseBranch(rawDefaultBranch);
+    const defaultBranch = form.has("defaultBranch") ? parseBranch(rawDefaultBranch) : undefined;
     const isPrivate = form.get("private") === "on";
     const rawMode = text(form, "mode").trim();
     const mode: ProjectModeName | null =
-      rawMode === "" || rawMode === "gate" ? "gate" : rawMode === "shadow" ? "shadow" : null;
+      !form.has("mode") || rawMode === "gate" ? "gate" : rawMode === "shadow" ? "shadow" : null;
     const values: UpsertValues = {
       slug,
       owner,
       repo,
       repoId: repoIdRaw,
       installationId: installationIdRaw,
-      defaultBranch: rawDefaultBranch || "main",
+      defaultBranch: form.has("defaultBranch") ? rawDefaultBranch : "main",
+      createOnly: form.has("createOnly"),
       isPrivate,
       mode: mode ?? "gate",
     };
@@ -405,12 +407,17 @@ export const actions: Actions = {
         },
         defaultLabels: [],
         enabled: true,
-        mode: mode === "shadow" ? ProjectMode.SHADOW : ProjectMode.GATE,
+        createOnly: values.createOnly,
+        mode: form.has("mode")
+          ? mode === "shadow"
+            ? ProjectMode.SHADOW
+            : ProjectMode.GATE
+          : undefined,
         defaultBranch,
       });
     } catch (caught) {
-      console.error("UpsertProject failed:", caught);
-      return upsertFail(502, values, grpcProblem(caught));
+      const error = describeGrpcError(caught, { service: "control" });
+      return upsertFail(grpcStatusToHttp(error.code), values, error.message);
     }
     redirect(303, "/projects");
   },

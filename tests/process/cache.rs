@@ -837,6 +837,7 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
             config_override_toml: None,
             enabled: true,
             cache_name: Some("main".to_owned()),
+            create_only: false,
             mode: None,
             default_branch: None,
         })
