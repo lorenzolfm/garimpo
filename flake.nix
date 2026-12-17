@@ -101,12 +101,56 @@
           };
 
           onTestPostgres = command: ''
-            DATABASE_URL="$(test-postgres up)"
+            run_lock="$(test-postgres run-lock)"
+            run_dir="$(${pkgs.coreutils}/bin/dirname "$run_lock")"
+            run_uid="$(${pkgs.coreutils}/bin/id -u)"
+            run_acquired=false
+            for ((run_attempt = 0; run_attempt < 4; run_attempt++)); do
+              DATABASE_URL="$(test-postgres up)"
+              run_dir_identity="$(${pkgs.coreutils}/bin/stat --format='%F %u %a %d:%i' \
+                "$run_dir" 2>/dev/null || true)"
+              if [[ "$run_dir_identity" != "directory $run_uid 700 "* ]]; then
+                continue
+              fi
+              if [ -L "$run_lock" ] || [ ! -f "$run_lock" ]; then
+                continue
+              fi
+              run_identity="$(${pkgs.coreutils}/bin/stat --format='%d:%i' \
+                "$run_lock" 2>/dev/null || true)"
+              if [ -z "$run_identity" ]; then
+                continue
+              fi
+              if ! { exec 6< "$run_lock"; } 2>/dev/null; then
+                continue
+              fi
+              if ! ${pkgs.lib.getExe pkgs.flock} --shared --timeout 120 6; then
+                exec 6<&-
+                echo "test Postgres run lock timed out after 120 seconds" >&2
+                exit 1
+              fi
+              run_after_dir="$(${pkgs.coreutils}/bin/stat --format='%F %u %a %d:%i' \
+                "$run_dir" 2>/dev/null || true)"
+              run_after_lock="$(${pkgs.coreutils}/bin/stat --format='%d:%i' \
+                "$run_lock" 2>/dev/null || true)"
+              if [ "$run_after_dir" = "$run_dir_identity" ] \
+                && [ "$run_after_lock" = "$run_identity" ]; then
+                run_acquired=true
+                break
+              fi
+              exec 6<&-
+            done
+            if [ "$run_acquired" != true ]; then
+              echo "test Postgres was removed during startup" >&2
+              exit 1
+            fi
             export DATABASE_URL PGREQUIREAUTH=none
 
             status=0
-            ${pkgs.lib.trim command} || status=$?
-            test-postgres ssi-check || status=$?
+            {
+              ${pkgs.lib.trim command}
+            } 6<&- || status=$?
+            test-postgres ssi-check 6<&- || status=$?
+            exec 6<&-
             if [ "$status" -ne 0 ]; then
               exit "$status"
             fi
@@ -1311,7 +1355,13 @@
           );
 
           testPostgresCheck = import ./nix/test-postgres-check.nix {
-            inherit pkgs postgres sandboxTestPostgres;
+            inherit
+              pkgs
+              postgres
+              sandboxTestPostgres
+              onTestPostgres
+              testPostgres
+              ;
           };
 
           moduleChecks = import ./nix/modules/checks.nix {
