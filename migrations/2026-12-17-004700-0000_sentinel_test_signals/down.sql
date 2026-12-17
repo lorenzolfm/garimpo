@@ -1,3 +1,5 @@
+ALTER TABLE sentinel_findings DROP CONSTRAINT sentinel_test_evidence;
+
 DELETE FROM sentinel_findings WHERE kind IN ('crash', 'mutants', 'failures');
 
 ALTER TYPE sentinel_probe_kind RENAME TO sentinel_probe_kind_with_tests;

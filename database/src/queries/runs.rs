@@ -955,7 +955,7 @@ pub async fn mutation_report_payload(
 #[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 pub struct TargetOutcome {
-    pub id: crate::types::JobId,
+    pub run_id: crate::types::RunId,
     pub state: crate::types::JobState,
     #[diesel(select_expression = crate::schema::runs::public_id)]
     pub run_public_id: crate::types::Uuidv7,
@@ -965,15 +965,18 @@ pub struct TargetOutcome {
 
 pub async fn has_crash_artifact(
     connection: &mut crate::ReadConnection<'_>,
-    job_ids: &[crate::types::JobId],
+    target_id: crate::types::TargetId,
+    run_ids: &[crate::types::RunId],
 ) -> Result<bool, crate::Error> {
     let crashes = crate::schema::job_artifacts::table
-        .filter(crate::schema::job_artifacts::job_id.eq_any(job_ids))
+        .inner_join(crate::schema::jobs::table)
+        .filter(crate::schema::jobs::target_id.eq(target_id))
+        .filter(crate::schema::jobs::run_id.eq_any(run_ids))
         .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::Crash));
     diesel::select(diesel::dsl::exists(crashes)).load_one(connection).await
 }
 
-pub async fn recent_target_jobs(
+pub async fn recent_target_runs(
     connection: &mut crate::ReadConnection<'_>,
     target_id: crate::types::TargetId,
     limit: std::num::NonZeroU16,
@@ -984,7 +987,10 @@ pub async fn recent_target_jobs(
         .filter(crate::schema::runs::finished_at.is_not_null())
         .filter(crate::schema::jobs::finished_at.is_not_null())
         .distinct_on(crate::schema::jobs::run_id)
-        .order((crate::schema::jobs::run_id.desc(), crate::schema::jobs::id.desc()))
+        .order((
+            crate::schema::jobs::run_id.desc(),
+            crate::schema::jobs::state.eq(crate::types::JobState::Failed).asc(),
+        ))
         .select(TargetOutcome::as_select())
         .load_up_to(connection, limit)
         .await
@@ -1000,12 +1006,13 @@ pub async fn latest_mutation_jobs(
         &[crate::types::JobState::Succeeded, crate::types::JobState::Incomplete],
     )
     .await
+    .map(crate::Page::into_rows)
 }
 
 pub async fn latest_completed_mutation_jobs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
-) -> Result<Vec<JobRow>, crate::Error> {
+) -> Result<crate::Page<JobRow>, crate::Error> {
     mutation_jobs_by_state(connection, project_id, &[crate::types::JobState::Succeeded]).await
 }
 
@@ -1013,7 +1020,7 @@ async fn mutation_jobs_by_state(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
     states: &[crate::types::JobState],
-) -> Result<Vec<JobRow>, crate::Error> {
+) -> Result<crate::Page<JobRow>, crate::Error> {
     let fallback_name =
         diesel::dsl::case_when(crate::schema::jobs::target_id.is_null(), crate::schema::jobs::name);
     crate::schema::jobs::table
@@ -1029,7 +1036,7 @@ async fn mutation_jobs_by_state(
             crate::schema::jobs::id.desc(),
         ))
         .select(JobRow::as_select())
-        .load_up_to(connection, nonzero_u16(JOBS_PER_RUN_MAX))
+        .load_page(connection, nonzero_u16(JOBS_PER_RUN_MAX))
         .await
 }
 

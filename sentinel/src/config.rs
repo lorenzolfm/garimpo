@@ -162,9 +162,26 @@ pub struct Config {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TestProbe {
-    pub name: ProbeName,
-    pub project: String,
-    pub consecutive_failures: std::num::NonZeroU16,
+    pub(crate) name: ProbeName,
+    pub(crate) project: String,
+    consecutive_failures: std::num::NonZeroU16,
+}
+
+impl TestProbe {
+    #[must_use]
+    pub const fn name(&self) -> &ProbeName {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    #[must_use]
+    pub const fn consecutive_failures(&self) -> std::num::NonZeroU16 {
+        self.consecutive_failures
+    }
 }
 
 impl Config {
@@ -241,12 +258,12 @@ impl Config {
     pub fn evidence_for_repo(&self, repo: &Repo) -> EvidencePolicy {
         let mut matched = false;
         let mut all_raw = true;
-        if &self.policy.default_repo == repo {
+        if self.policy.default_repo.same_repository(repo) {
             matched = true;
             all_raw &= self.policy.default_evidence == EvidencePolicy::Raw;
         }
         for route in &self.routes {
-            if &route.repo == repo {
+            if route.repo.same_repository(repo) {
                 matched = true;
                 all_raw &= route.evidence == EvidencePolicy::Raw;
             }
@@ -901,6 +918,16 @@ impl<'de> serde::Deserialize<'de> for Repo {
 }
 
 impl Repo {
+    #[must_use]
+    pub fn same_repository(&self, other: &Self) -> bool {
+        self.owner.eq_ignore_ascii_case(&other.owner) && self.name.eq_ignore_ascii_case(&other.name)
+    }
+
+    #[must_use]
+    pub fn key(&self) -> String {
+        self.to_string().to_ascii_lowercase()
+    }
+
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         let Some((owner, name)) = value.split_once('/') else {
             return Err("a repository is owner/name");
@@ -1400,13 +1427,13 @@ impl Errors {
             .enumerate()
             .filter_map(|(index, route)| self.route(index, &route))
             .collect();
-        let mut repo_evidence: std::collections::BTreeMap<&Repo, EvidencePolicy> =
+        let mut repo_evidence: std::collections::BTreeMap<String, EvidencePolicy> =
             std::collections::BTreeMap::new();
         if let Some(ref policy) = policy {
-            repo_evidence.insert(&policy.default_repo, policy.default_evidence);
+            repo_evidence.insert(policy.default_repo.key(), policy.default_evidence);
         }
         for (index, route) in routes.iter().enumerate() {
-            if let Some(&previous) = repo_evidence.get(&route.repo) {
+            if let Some(&previous) = repo_evidence.get(&route.repo.key()) {
                 if previous != route.evidence {
                     self.list.push(ValidationError::Invalid {
                         path: format!("route[{index}].evidence"),
@@ -1414,7 +1441,7 @@ impl Errors {
                     });
                 }
             } else {
-                repo_evidence.insert(&route.repo, route.evidence);
+                repo_evidence.insert(route.repo.key(), route.evidence);
             }
         }
         let probes = raw.metric_probe.len()

@@ -1197,6 +1197,7 @@ consecutive_failures = 1
     .await
     .unwrap();
     closer.close();
+    assert!(tests.failures.is_empty());
     assert_eq!(tests.repos, [sentinel::config::Repo::parse("lorenzolfm/fuzzdemo").unwrap()]);
     tests.findings
 }

@@ -1025,15 +1025,22 @@ fn reproduce(
     Reproduction { reproducer_command, inline_reproducer_script: None, regression_test }
 }
 
+pub(crate) struct CrashSignals {
+    pub signals: Vec<sentinel::finding::TestSignal>,
+    pub incomplete: bool,
+}
+
 pub(crate) async fn crash_signals(
     connection: &mut database::ReadConnection<'_>,
     project: &database::queries::projects::ProjectRow,
     targets: &[database::queries::projects::TargetRow],
-) -> Result<Vec<sentinel::finding::TestSignal>, database::Error> {
+) -> Result<CrashSignals, database::Error> {
     let artifacts = database::queries::fuzz::list_unacknowledged_project_crash_artifacts(
         connection, project.id,
     )
     .await?;
+    let mut incomplete = artifacts.more_after().is_some();
+    let artifacts = artifacts.into_rows();
     let targets_by_id = targets.iter().map(|row| (row.id, row.name.as_str().to_owned())).collect();
     let ids: Vec<_> = artifacts.iter().map(|row| row.job_id).collect();
     let jobs: std::collections::BTreeMap<_, _> =
@@ -1052,11 +1059,17 @@ pub(crate) async fn crash_signals(
     let mut seen = std::collections::BTreeSet::new();
     let mut signals = Vec::new();
     for artifact in artifacts {
-        let Some(job) = jobs.get(&artifact.job_id) else { continue };
+        let Some(job) = jobs.get(&artifact.job_id) else {
+            incomplete = true;
+            continue;
+        };
         if job.kind != database::types::JobKind::Fuzz {
             continue;
         }
-        let Some(run) = runs.get(&job.run_id) else { continue };
+        let Some(run) = runs.get(&job.run_id) else {
+            incomplete = true;
+            continue;
+        };
         let resolved = resolve_crash_meta(&artifact, job, &targets_by_id, None);
         if !seen.insert(resolved.signature.clone()) {
             continue;
@@ -1078,5 +1091,7 @@ pub(crate) async fn crash_signals(
             regression_test: report.regression_test,
         });
     }
-    Ok(signals)
+    assert_eq!(signals.len(), seen.len());
+    assert!(signals.len() <= usize::from(database::queries::fuzz::PROJECT_CRASHES_MAX));
+    Ok(CrashSignals { signals, incomplete })
 }

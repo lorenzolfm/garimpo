@@ -80,6 +80,7 @@ impl SentinelRuntime {
             crate::sentinel::sweep::fetch_ledger(&self.config, &self.github, login, tests.repos),
         );
         observed.findings.extend(tests.findings);
+        observed.failures.extend(tests.failures);
         let (_, repo_ledgers) = ledger_result
             .map_err(|error| features::sentinel::SweepError::Ledger(error.to_string()))?;
 

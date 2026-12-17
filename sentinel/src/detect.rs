@@ -404,7 +404,7 @@ pub fn test_signal(
     signal: crate::finding::TestSignal,
 ) -> crate::finding::Finding {
     let subject = crate::finding::Subject::from_label(Some(&probe.project));
-    let mut identity = vec![("repo".to_owned(), repo.to_string())];
+    let mut identity = vec![("repo".to_owned(), repo.key())];
     let (kind, severity, title) = match &signal {
         crate::finding::TestSignal::Crash { signature, target, crash_kind, .. } => {
             identity.push(("signature".to_owned(), signature.clone()));

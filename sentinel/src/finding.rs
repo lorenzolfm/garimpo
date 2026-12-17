@@ -178,6 +178,14 @@ impl Finding {
     }
 
     #[must_use]
+    pub fn accepts_repo(&self, candidate: &crate::config::Repo) -> bool {
+        match &self.evidence {
+            Evidence::Test { repo, .. } => repo.same_repository(candidate),
+            _ => true,
+        }
+    }
+
+    #[must_use]
     pub const fn evidence(&self) -> &Evidence {
         &self.evidence
     }
@@ -207,6 +215,8 @@ pub enum TestSignal {
         file: String,
         function: String,
         survivors: Vec<String>,
+        #[serde(default)]
+        omitted: u32,
     },
     Failures {
         target: String,

@@ -4,6 +4,7 @@ pub enum Hold {
     Muted { reason: String },
     MutedInLedger { reason: String },
     MutedByHuman { repo: String, number: u64 },
+    WrongRepository,
     BelowSeverity,
     SweepBudget,
     DayBudget,
@@ -18,6 +19,7 @@ impl std::fmt::Display for Hold {
             Self::MutedByHuman { repo, number } => {
                 write!(formatter, "muted: {repo}#{number} was closed as not planned")
             },
+            Self::WrongRepository => formatter.write_str("issue outside the project repository"),
             Self::BelowSeverity => formatter.write_str("below min_severity"),
             Self::SweepBudget => formatter.write_str("max_opened_per_sweep reached"),
             Self::DayBudget => formatter.write_str("max_opened_per_day reached"),
@@ -312,6 +314,9 @@ fn decide<'p>(
     let Some(entry) = ledger_index.get(&finding.fingerprint).copied() else {
         return spend_opening(Decision::Open { route });
     };
+    if !finding.accepts_repo(entry.repo()) {
+        return Decision::Held(Hold::WrongRepository);
+    }
     let entry_route =
         crate::config::ResolvedRoute { evidence: config.evidence_for_repo(&entry.repo), ..route };
     match entry.state {

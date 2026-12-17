@@ -811,6 +811,19 @@ pub async fn commit_plan(
         else {
             continue;
         };
+        if existing.evidence_json["kind"] == "test" {
+            let repo = serde_json::from_value::<sentinel::config::Repo>(
+                existing.evidence_json["repo"].clone(),
+            );
+            if !repo.is_ok_and(|repo| repo.same_repository(entry.repo())) {
+                tracing::warn!(
+                    fingerprint = fp.as_str(),
+                    "ignoring Sentinel issue outside the project repository"
+                );
+                superseded_ledger.insert(entry.fingerprint());
+                continue;
+            }
+        }
         if existing
             .issue_updated_at
             .is_some_and(|at| at > input.ledger_started_at && at > entry.updated_at())
@@ -902,7 +915,10 @@ pub async fn commit_plan(
                 }
             },
         };
-        let ledger_entry = best_ledger.get(&item.finding.fingerprint()).copied();
+        let ledger_entry = best_ledger
+            .get(&item.finding.fingerprint())
+            .copied()
+            .filter(|entry| finding.accepts_repo(entry.repo()));
         let ledger_issue = ledger_entry.and_then(issue_link_from_ledger);
         let existing_issue =
             existing.as_ref().and_then(database::queries::sentinel::SentinelFinding::issue_link);

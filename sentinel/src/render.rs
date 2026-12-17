@@ -552,11 +552,17 @@ fn test_evidence(signal: &crate::finding::TestSignal) -> String {
                 fenced(regression_test, "rust")
             )
         },
-        crate::finding::TestSignal::Mutants { file, function, survivors } => {
+        crate::finding::TestSignal::Mutants { file, function, survivors, omitted } => {
             let quoted = file.replace('\'', "'\\''");
+            let count = survivors.len()
+                + usize::try_from(*omitted).unwrap_or_else(|_| unreachable!("u32 fits in usize"));
+            let notice = if *omitted == 0 {
+                String::new()
+            } else {
+                format!("\n\n{omitted} replacements omitted from this sample.")
+            };
             format!(
-                "{} surviving mutants in {} in {}\n\n{}\n#### Reproduce\n\n{}",
-                survivors.len(),
+                "{count} surviving mutants in {} in {}{notice}\n\n{}\n#### Reproduce\n\n{}",
                 code(function),
                 code(file),
                 fenced(&survivors.join("\n"), "text"),

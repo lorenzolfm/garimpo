@@ -1386,7 +1386,7 @@ min_active_minutes = 0
     )
     .await
     .unwrap();
-    for (index, state) in ["failed", "crashed", "failed", "failed"].iter().enumerate() {
+    for (index, state) in ["failed", "crashed", "failed", "failed", "failed"].iter().enumerate() {
         db.execute(
             "WITH run AS (
                 INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha,
@@ -1404,12 +1404,37 @@ min_active_minutes = 0
         )
         .await
         .unwrap();
-        if index == 3 {
+        if index == 1 || index == 2 {
+            db.batch_execute(
+                "INSERT INTO jobs (public_id, run_id, target_id, name, kind, depends_on,
+                    required_arch, required_labels, spec_json, state, attempt, max_attempts,
+                    worker_id, lease_id, summary_json, created_at, started_at, finished_at,
+                    updated_at)
+                 SELECT uuidv7(), run_id, target_id, 'retry', kind, depends_on, required_arch,
+                    required_labels, spec_json, 'failed', 1, 1, worker_id, 1, '{}',
+                    now(), now(), now(), now() FROM jobs ORDER BY id DESC LIMIT 1",
+            )
+            .await
+            .unwrap();
+        }
+        if index == 2 {
+            db.batch_execute(
+                "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, size_bytes,
+                    sha256, metadata_json, created_at, acknowledged_at)
+                 SELECT uuidv7(), id, 'crash', 'crash-input', 1, decode(repeat('aa', 32), 'hex'),
+                    '{}', now(), now() FROM jobs WHERE name = 'fuzz:reader'
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .await
+            .unwrap();
+        }
+        if index == 4 {
             harness.mocks.set_alerts(alerts_json(&[("DiskFull", "db", "critical")]));
         }
         let sweep =
             harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
-        if index < 3 {
+        assert_eq!(sweep.probe_failures, 0);
+        if index < 4 {
             assert_eq!(sweep.findings_observed, 0);
             continue;
         }
@@ -1430,6 +1455,7 @@ min_active_minutes = 0
         harness.mocks.set_alerts("[]".to_owned());
         let next =
             harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+        assert_eq!(next.findings_observed, 1);
         assert_eq!(next.tally.unwrap().opened, 1);
         let detail = harness
             .wait_for_state(&held.fingerprint, crate::proto::SentinelFindingState::Open)
@@ -1443,5 +1469,36 @@ min_active_minutes = 0
             .iter()
             .any(|request| request.target.starts_with("/repos/acme/ops/issues?"))
     );
+    for update in [
+        "UPDATE sentinel_findings SET issue_repo = 'acme/default' WHERE kind = 'failures'",
+        "UPDATE sentinel_findings SET kind = 'mutants' WHERE kind = 'failures'",
+    ] {
+        let error = db.execute(update, &[]).await.unwrap_err();
+        assert_eq!(error.as_db_error().unwrap().constraint(), Some("sentinel_test_evidence"));
+    }
+    db.batch_execute(
+        "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch,
+            required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id,
+            summary_json, created_at, started_at, finished_at, updated_at)
+         SELECT uuidv7(), run_id, 'mutation:lost', 'mutation', '{}', required_arch, '{}', '{}',
+            'succeeded', 1, 1, worker_id, 1, '{}', now(), now(), now(), now()
+         FROM jobs ORDER BY id DESC LIMIT 1",
+    )
+    .await
+    .unwrap();
+    let partial =
+        harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+    assert_eq!(partial.probe_failures, 1);
+    assert_eq!(partial.findings_observed, 1);
+    db.execute("UPDATE targets SET enabled = false", &[]).await.unwrap();
+    let absent =
+        harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+    assert_eq!(absent.probe_failures, 1);
+    assert_eq!(absent.findings_observed, 0);
+    let row = db
+        .query_one("SELECT absent_sweeps FROM sentinel_findings WHERE kind = 'failures'", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 0);
     harness.stop().await;
 }

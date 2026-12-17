@@ -348,8 +348,8 @@ pub(crate) async fn fetch_ledger(
     let shared_login = std::sync::Arc::new(login);
     let mut repos = projects;
     repos.extend(config.repos().into_iter().cloned());
-    repos.sort_by_cached_key(|repo| repo.to_string().to_ascii_lowercase());
-    repos.dedup_by(|a, b| a.to_string().eq_ignore_ascii_case(&b.to_string()));
+    repos.sort_by_cached_key(sentinel::config::Repo::key);
+    repos.dedup_by(|a, b| a.same_repository(b));
     let repo_count = repos.len();
     assert!(repo_count > 0);
     let repo_ledgers = try_run_bounded(repos, GITHUB_LEDGER_CONCURRENCY_MAX, |repo| {
@@ -413,6 +413,7 @@ pub async fn sweep(
         fetch_ledger(config, clients.github, clients.login, tests.repos),
     );
     observed.findings.extend(tests.findings);
+    observed.failures.extend(tests.failures);
     writeln!(
         out,
         "sentinel: {} probes, {} findings, {} probes failed",

@@ -96,6 +96,9 @@ repository. A missing project or an unreadable ledger stops the sweep before any
 The subject is the project slug. Use it with the probe name to mute the project or mute a single
 fingerprint. Project and Grafana findings share one plan, severity floor and opening budget.
 The project repository enters the ledger lookup even when the project has no current findings.
+Owner and repository names compare case-insensitively. If the selected GitHub issue for a test
+fingerprint belongs to another repository, Sentinel holds the write. Check for a transferred
+issue or a copied marker before retrying.
 
 - **Crash** (critical). Sentinel groups the latest 500 unacknowledged crash artifacts by the
   worker's signature, which includes the target, crash kind and normalized top frames. The
@@ -106,9 +109,16 @@ The project repository enters the ledger lookup even when the project has no cur
   Incomplete jobs leave the previous completed result in effect. Each file and function gets
   one finding with the surviving replacements and a `cargo mutants` command for the file.
   When the report omits a function name, the source location identifies the finding.
-- **Failures** (warning). For each enabled target, the last `consecutive_failures` finished
-  target jobs from distinct runs must all have state `failed`. The default is 3, with a range
-  of 1 through 100. A crash, including a failed job with a crash artifact, breaks the streak.
+  Each finding lists up to 8 KiB of whole replacements and counts any omitted ones.
+- **Failures** (warning). For each enabled target, every job for that target in its last
+  `consecutive_failures` finished runs must have state `failed`. The default is 3, with a range
+  of 1 through 100. A crash artifact on any of those jobs breaks the streak.
+
+A sweep groups up to 5,000 mutant findings from up to 32 MiB of file names, function names
+and replacement lines across all projects. If these limits or the crash or mutation query
+windows leave results unread, or a successful job lacks a usable report, Sentinel reports a
+probe failure. It still processes observed findings and skips quieting absent findings for
+that project probe until a complete sweep.
 
 ## 3. Detect: Findings and Fingerprints
 
