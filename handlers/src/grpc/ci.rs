@@ -1468,6 +1468,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 ) => database::queries::ci_runs::JobCompletion::InfraFailed {
                     summary_markdown: parse_summary(infra_failed.summary_markdown)?,
                 },
+                crate::grpc::whole::public::complete_job_request::Outcome::Incomplete(input) => {
+                    database::queries::ci_runs::JobCompletion::Incomplete {
+                        summary_markdown: parse_summary(input.summary_markdown)?,
+                    }
+                },
                 crate::grpc::whole::public::complete_job_request::Outcome::Crashed(crashed) => {
                     database::queries::ci_runs::JobCompletion::Crashed {
                         exit_code: crashed.exit_code,

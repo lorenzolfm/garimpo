@@ -1087,20 +1087,15 @@ async fn reconcile_terminal_run(
             }
         },
         crate::types::RunState::Running => {
-            let job_states: Vec<crate::types::JobState> = crate::schema::jobs::table
+            let jobs = crate::schema::jobs::table
                 .filter(crate::schema::jobs::run_id.eq(run.id))
-                .select(crate::schema::jobs::state)
+                .select(crate::queries::ci_runs::JobReconcileRow::as_select())
                 .load_at_most(connection, crate::queries::runs::JOBS_PER_RUN_MAX)
                 .await?;
-            if job_states.iter().any(|state| !state.is_terminal()) {
+            let Some(final_state) =
+                crate::queries::ci_runs::terminal_run_state(run.trigger_event, &jobs)
+            else {
                 return Ok(());
-            }
-            let final_state = if !job_states.is_empty()
-                && job_states.iter().all(|state| *state == crate::types::JobState::Succeeded)
-            {
-                crate::types::RunState::Succeeded
-            } else {
-                crate::types::RunState::Failed
             };
             let updated = diesel::update(
                 crate::schema::runs::table.filter(

@@ -6,10 +6,19 @@
   import CargoTimings from "$lib/components/CargoTimings.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
+  import MutationReport from "$lib/components/MutationReport.svelte";
   import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
-  import { AlertBanner, LiveRefreshControl } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    Button,
+    LiveRefreshControl,
+    PageHeader,
+    SectionHeading,
+    StatusBadge,
+    SurfaceCard,
+  } from "$lib/components/ui";
   import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     formatDuration,
@@ -55,6 +64,10 @@
   let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
+  const incomplete = $derived(
+    run.state === "succeeded" && jobs.some((job) => job.state === "incomplete"),
+  );
+  const runTone = $derived(stateTone(incomplete ? "incomplete" : run.state));
   let timings = $state<Record<string, JobTestTimings>>({});
   type LiveLog = JobLog & { cargo: CargoLog; commands: CargoTiming[] };
   let logs = $state<Record<string, LiveLog>>({});
@@ -249,7 +262,7 @@
       statusAnnouncement = "Stream ended.";
       source.close();
       clearInterval(timer);
-      if (jobs.some((job) => job.kind === "fuzz")) {
+      if (jobs.some((job) => job.kind === "fuzz" || job.kind === "mutation")) {
         void invalidateAll();
       }
     });
@@ -396,177 +409,174 @@
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
-<section class="space-y-6">
+<div class="space-y-6">
   <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
     {statusAnnouncement}
   </span>
 
-  <div class="flex flex-wrap items-start justify-between gap-4">
-    <div class="space-y-1">
-      <a
-        href="/runs"
-        class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded px-2 text-xs font-medium
-               text-fg-secondary transition-colors hover:bg-zinc-900 hover:text-fg-primary"
-      >
-        ← Runs
-      </a>
-      <h1 class="flex flex-wrap items-center gap-3 text-2xl font-semibold tracking-tight">
-        Run #{run.id}
-        <span class={`rounded border px-2 py-0.5 font-mono text-sm ${stateTone(run.state)}`}>
-          {runStateLabel(run.state)}
-        </span>
-        {#if data.project?.mode === "shadow"}
-          <span
-            class="rounded border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 font-mono
-                   text-xs uppercase text-violet-300"
-          >
-            shadow
-          </span>
-        {/if}
-      </h1>
-      <p class="font-mono text-xs text-fg-secondary">
-        {#if data.project}
-          <a
-            href={`/projects/${data.project.slug}`}
-            class="underline-offset-2 hover:text-fg-primary hover:underline">{data.project.slug}</a
-          >
-        {:else}
-          project {run.projectId}
-        {/if}
-        ·
-        {run.refName.replace(/^refs\/heads\//, "")} ·
-        {#if data.project}
-          <a
-            href={`https://github.com/${data.project.repository}/commit/${run.headSha}`}
-            class="hover:text-fg-primary"
-            rel="noreferrer"
-            target="_blank">{shortSha(run.headSha)}</a
-          >
-        {:else}
-          {shortSha(run.headSha)}
-        {/if}
-        · {runTriggerLabel(run.trigger)} by {run.actor}{#if run.priority}
-          · {run.priority} priority{/if}
-      </p>
-      <p class="text-xs text-fg-muted">
-        created {formatTime(run.createdAt)} · took {formatDuration(
-          run.startedAt,
-          run.finishedAt,
-          now,
-        )}
-        {#if run.cancelReason}· cancel reason: {runCancelReasonLabel(run.cancelReason)}{/if}
-      </p>
-      {#if data.project?.mode === "shadow"}
-        <p
-          class="inline-block rounded border border-violet-500/30 bg-violet-500/10 px-2.5 py-1
-                 text-xs text-violet-200"
-        >
-          Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating
-          projects.
-        </p>
-      {/if}
-    </div>
+  <div>
+    <a
+      href="/runs"
+      class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded-control px-2 text-xs
+             font-medium text-fg-secondary transition-colors hover:bg-surface-subtle
+             hover:text-fg-primary"
+    >
+      ← Runs
+    </a>
+  </div>
 
-    <div class="flex flex-wrap items-center gap-3">
-      {#if connection === "ended"}
-        <span class="font-mono text-xs text-fg-muted">stream ended</span>
-      {:else if connection === "disconnected"}
-        <span class="font-mono text-xs text-fg-muted" aria-live="polite">
-          <span class="text-rose-400">●</span> disconnected
-        </span>
-        <div class="flex items-center gap-2">
-          <a
-            href={`/login?next=${encodeURIComponent(`/runs/${data.run.id}`)}`}
-            class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900
-                   px-2.5 text-xs font-medium text-zinc-200 transition-colors
-                   hover:border-amber-400/60 hover:text-amber-300"
-          >
-            Sign in again
-          </a>
-          <button
-            type="button"
-            onclick={() => {
-              statusAnnouncement = "Reloading stream.";
-              streamGeneration += 1;
-            }}
-            class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900
-                   px-2.5 text-xs font-medium text-zinc-300 transition-colors
-                   hover:border-zinc-600 hover:text-zinc-100"
-          >
-            Reload stream
-          </button>
-        </div>
+  <PageHeader title={`Run #${run.id}`}>
+    <span class="block font-mono text-xs text-fg-secondary">
+      {#if data.project}
+        <a
+          href={`/projects/${data.project.slug}`}
+          class="underline-offset-2 transition-colors hover:text-fg-primary hover:underline"
+          >{data.project.slug}</a
+        >
       {:else}
-        <LiveRefreshControl
-          paused={connection === "paused"}
-          status={connection === "paused" ? "live" : connection}
-          onToggle={togglePause}
-          onRefresh={() => void refresh()}
-        />
+        project {run.projectId}
       {/if}
-      {#if !isTerminalRun(run.state)}
-        {#if cancelState !== "idle"}
-          {@const submittingCancel = cancelState === "submitting"}
-          <div
-            role="group"
-            aria-label={`Confirm cancellation for run #${run.id}`}
-            class="flex flex-wrap items-center gap-2"
-          >
-            <form
-              method="POST"
-              action="?/cancel"
-              use:enhance={() => {
-                const submittedRunId = data.run.id;
-                cancelState = transitionCancelFlow(cancelState, { kind: "submit" });
-                return async ({ update }) => {
-                  try {
-                    await update();
-                  } finally {
-                    if (data.run.id === submittedRunId) {
-                      cancelState = transitionCancelFlow(cancelState, { kind: "settled" });
-                    }
-                  }
-                };
+      ·
+      {run.refName.replace(/^refs\/heads\//, "")} ·
+      {#if data.project}
+        <a
+          href={`https://github.com/${data.project.repository}/commit/${run.headSha}`}
+          class="transition-colors hover:text-fg-primary"
+          rel="noreferrer"
+          target="_blank">{shortSha(run.headSha)}</a
+        >
+      {:else}
+        {shortSha(run.headSha)}
+      {/if}
+      · {runTriggerLabel(run.trigger)} by {run.actor}{#if run.priority}
+        · {run.priority} priority{/if}
+    </span>
+    <span class="mt-1 block text-xs text-fg-muted">
+      created {formatTime(run.createdAt)} · took {formatDuration(
+        run.startedAt,
+        run.finishedAt,
+        now,
+      )}
+      {#if run.cancelReason}· cancel reason: {runCancelReasonLabel(run.cancelReason)}{/if}
+    </span>
+    {#if data.project?.mode === "shadow"}
+      <span
+        class="mt-2 inline-block rounded-control border border-status-info-border
+               bg-status-info-bg px-2.5 py-1 text-xs text-status-info-text"
+      >
+        Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating
+        projects.
+      </span>
+    {/if}
+
+    {#snippet status()}
+      <div class="flex flex-wrap items-center gap-3">
+        <StatusBadge
+          tone={runTone}
+          label={incomplete ? jobStateLabel("incomplete") : runStateLabel(run.state)}
+        />
+        {#if data.project?.mode === "shadow"}
+          <StatusBadge tone="info" label="shadow" size="sm" live={false} />
+        {/if}
+        {#if connection === "ended"}
+          <span class="font-mono text-xs text-fg-muted">stream ended</span>
+        {:else if connection === "disconnected"}
+          <StatusBadge tone="error" label="disconnected" size="sm" live={true} />
+          <div class="flex flex-wrap items-center gap-2">
+            <Button
+              href={`/login?next=${encodeURIComponent(`/runs/${data.run.id}`)}`}
+              variant="secondary"
+              size="sm"
+              class="min-h-9 hover:border-accent/60 hover:text-accent"
+            >
+              Sign in again
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              class="min-h-9"
+              onclick={() => {
+                statusAnnouncement = "Reloading stream.";
+                streamGeneration += 1;
               }}
             >
-              <button
-                type="submit"
-                disabled={submittingCancel}
-                class="inline-flex min-h-9 items-center rounded border border-rose-500/50
-                       bg-rose-500/15 px-3.5 text-xs font-medium text-rose-200 transition-colors
-                       hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {submittingCancel ? "Cancelling…" : "Confirm cancel"}
-              </button>
-            </form>
-            <button
-              bind:this={keepRunningButton}
-              type="button"
-              disabled={submittingCancel}
-              onclick={() => void dismissCancelConfirmation()}
-              class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900
-                     px-3.5 text-xs font-medium text-zinc-200 transition-colors
-                     hover:border-zinc-600 hover:bg-zinc-800 disabled:cursor-not-allowed
-                     disabled:opacity-60"
-            >
-              Keep running
-            </button>
+              Reload stream
+            </Button>
           </div>
         {:else}
-          <button
-            bind:this={cancelTriggerButton}
-            type="button"
-            onclick={() => void openCancelConfirmation()}
-            class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900
-                   px-3.5 text-xs font-medium text-zinc-200 transition-colors
-                   hover:border-rose-500/60 hover:text-rose-300"
-          >
-            Cancel run
-          </button>
+          <LiveRefreshControl
+            paused={connection === "paused"}
+            status={connection === "paused" ? "live" : connection}
+            onToggle={togglePause}
+            onRefresh={() => void refresh()}
+          />
         {/if}
-      {/if}
-    </div>
-  </div>
+        {#if !isTerminalRun(run.state)}
+          {#if cancelState !== "idle"}
+            {@const submittingCancel = cancelState === "submitting"}
+            <div
+              role="group"
+              aria-label={`Confirm cancellation for run #${run.id}`}
+              class="flex flex-wrap items-center gap-2"
+            >
+              <form
+                method="POST"
+                action="?/cancel"
+                use:enhance={() => {
+                  const submittedRunId = data.run.id;
+                  cancelState = transitionCancelFlow(cancelState, { kind: "submit" });
+                  return async ({ update }) => {
+                    try {
+                      await update();
+                    } finally {
+                      if (data.run.id === submittedRunId) {
+                        cancelState = transitionCancelFlow(cancelState, { kind: "settled" });
+                      }
+                    }
+                  };
+                }}
+              >
+                <button
+                  type="submit"
+                  disabled={submittingCancel}
+                  class="inline-flex min-h-9 items-center rounded-control border
+                         border-status-error-border bg-status-error-bg px-3.5 text-xs font-medium
+                         text-status-error-text transition-colors hover:border-status-error-dot/60
+                         disabled:cursor-not-allowed disabled:opacity-60"
+                >
+                  {submittingCancel ? "Cancelling…" : "Confirm cancel"}
+                </button>
+              </form>
+              <button
+                bind:this={keepRunningButton}
+                type="button"
+                disabled={submittingCancel}
+                onclick={() => void dismissCancelConfirmation()}
+                class="inline-flex min-h-9 items-center rounded-control border
+                       border-border-default bg-surface-subtle px-3.5 text-xs font-medium
+                       text-fg-primary transition-colors hover:border-border-strong
+                       hover:bg-surface-elevated disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                Keep running
+              </button>
+            </div>
+          {:else}
+            <button
+              bind:this={cancelTriggerButton}
+              type="button"
+              onclick={() => void openCancelConfirmation()}
+              class="inline-flex min-h-9 items-center rounded-control border border-border-default
+                     bg-surface-subtle px-3.5 text-xs font-medium text-fg-primary transition-colors
+                     hover:border-status-error-border hover:text-status-error-text"
+            >
+              Cancel run
+            </button>
+          {/if}
+        {/if}
+      </div>
+    {/snippet}
+  </PageHeader>
 
   {#if form?.problem}
     <AlertBanner tone="error">{form.problem}</AlertBanner>
@@ -578,31 +588,28 @@
   {#each jobs as job (job.id)}
     {@const log = logs[job.id]}
     {@const report = timings[job.id]}
+    {@const mutation = data.mutations?.find((item) => item.jobId === job.id)}
     {@const fuzzSummary = data.fuzzSummaries?.[job.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
-    <article
-      id={`job-${job.id}`}
-      class="scroll-mt-20 overflow-hidden rounded-lg border border-zinc-800 bg-zinc-900/40"
-    >
+    <SurfaceCard id={`job-${job.id}`} padding="none" class="scroll-mt-20 overflow-hidden">
       <header
-        class="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 px-4 py-3"
+        class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-5
+               py-3.5"
       >
-        <div class="flex flex-wrap items-center gap-2.5">
-          <span class="font-mono text-sm font-semibold">{job.name}</span>
-          <span class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(job.state)}`}>
-            {jobStateLabel(job.state)}
-          </span>
+        <div class="flex flex-wrap items-center gap-3 wrap-anywhere">
+          <SectionHeading title={job.name} />
+          <StatusBadge
+            tone={stateTone(job.state)}
+            label={jobStateLabel(job.state)}
+            size="sm"
+            live={false}
+          />
           {#if job.exitCode !== null}
             <span class="font-mono text-xs text-fg-secondary">exit {job.exitCode}</span>
           {/if}
           {#if unfollowed[job.id]}
-            <span
-              class="rounded border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 font-mono
-                     text-xs text-amber-300"
-            >
-              Auto-scroll paused
-            </span>
+            <StatusBadge tone="warning" label="Auto-scroll paused" size="sm" live={false} />
           {/if}
         </div>
         <div class="flex flex-wrap items-center gap-3">
@@ -617,10 +624,10 @@
             disabled={!hasOutput}
             aria-label={copyButtonAriaLabel(copyFeedback, job.id, job.name)}
             onclick={() => void copyLogs(job)}
-            class="inline-flex min-h-9 items-center gap-1.5 rounded border border-zinc-700
-                   bg-zinc-900 px-3 text-xs font-medium text-zinc-200 transition-colors
-                   hover:border-zinc-600 hover:bg-zinc-800 disabled:cursor-not-allowed
-                   disabled:opacity-50"
+            class="inline-flex min-h-9 items-center gap-1.5 rounded-control border
+                   border-border-default bg-surface-subtle px-3 text-xs font-medium text-fg-primary
+                   transition-colors hover:border-border-strong hover:bg-surface-elevated
+                   disabled:cursor-not-allowed disabled:opacity-50"
           >
             <svg
               aria-hidden="true"
@@ -638,7 +645,7 @@
             </svg>
             <span>{copyButtonText(copyFeedback, job.id)}</span>
           </button>
-          {#if isRerunnableJob(job.state)}
+          {#if run.state !== "succeeded" && isRerunnableJob(job.state)}
             <form
               method="POST"
               action="?/rerun"
@@ -667,9 +674,9 @@
                 type="submit"
                 disabled={rerunningJobId !== null}
                 aria-label={`Rerun job ${job.name}`}
-                class="inline-flex min-h-9 items-center rounded border border-amber-400/50
-                       bg-amber-400/5 px-3 text-xs font-medium text-amber-300 transition-colors
-                       hover:border-amber-400 hover:bg-amber-400/15 disabled:cursor-not-allowed
+                class="inline-flex min-h-9 items-center rounded-control border border-accent/50
+                       bg-accent/5 px-3 text-xs font-medium text-accent transition-colors
+                       hover:border-accent hover:bg-accent/15 disabled:cursor-not-allowed
                        disabled:opacity-50"
               >
                 {rerunningJobId === job.id ? "Rerunning…" : "Rerun job"}
@@ -680,6 +687,9 @@
       </header>
       {#if job.summary}
         <MarkdownSummary content={job.summary} />
+      {/if}
+      {#if mutation}
+        <MutationReport report={mutation} />
       {/if}
       {#if fuzzSummary}
         <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
@@ -699,6 +709,6 @@
         unfollowed={unfollowed[job.id] === true}
         onUnfollowedChange={(value) => setUnfollowed(job, value)}
       />
-    </article>
+    </SurfaceCard>
   {/each}
-</section>
+</div>

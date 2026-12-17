@@ -367,6 +367,12 @@ let
           src_dir="$out_root"
         fi
 
+        if [ -L "$src_dir/mutants.json" ]; then
+          die 1 "refusing symlink mutation inventory: $src_dir/mutants.json"
+        fi
+        if [ -f "$src_dir/mutants.json" ]; then
+          atomic_copy "$src_dir/mutants.json" "$report_dir/mutants.json"
+        fi
         if [ -L "$src_dir/diff" ]; then
           die 1 "refusing symlink mutation diff directory: $src_dir/diff"
         fi
@@ -678,6 +684,12 @@ let
       child_pid=""
 
       copy_mutation_outputs "$mutants_out" "$report_dir"
+      if [ "$termination_signal" = "INT" ]; then
+        exit 130
+      fi
+      if [ -n "$termination_signal" ]; then
+        exit 143
+      fi
 
       exit "$child_exit"
     '';
@@ -797,6 +809,7 @@ let
     case "''${MOCK_MODE:-nested}" in
       nested)
         mkdir --parents "$out_dir/mutants.out/diff"
+        printf '[{}]\n' > "$out_dir/mutants.out/mutants.json"
         printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
           > "$out_dir/mutants.out/outcomes.json"
         printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n' \
@@ -1097,6 +1110,8 @@ let
             fail "missing isolated --output arg"
           grep --quiet --fixed-strings "args= --package elo -- --nocapture" "$args_log" ||
             fail "extra mutation args not preserved"
+          [ -f "$data/projects/elo/reports/mut-001/mutants.json" ] ||
+            fail "missing mutants.json"
           [ -f "$data/projects/elo/reports/mut-001/outcomes.json" ] ||
             fail "missing outcomes.json"
           [ -f "$data/projects/elo/reports/mut-001/diff/0001.diff" ] ||

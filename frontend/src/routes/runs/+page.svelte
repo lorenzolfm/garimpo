@@ -2,8 +2,12 @@
   import { goto, invalidate } from "$app/navigation";
   import {
     AlertBanner,
+    Button,
     DataTable,
     LiveRefreshControl,
+    PageHeader,
+    StatusBadge,
+    SurfaceCard,
     type DataTableColumns,
   } from "$lib/components/ui";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
@@ -186,47 +190,38 @@
   });
 </script>
 
-<section class="space-y-6">
-  <div class="flex flex-wrap items-end justify-between gap-4">
-    <div>
-      <h1 class="text-2xl font-semibold tracking-tight">Runs</h1>
-      <p class="mt-1 text-sm text-zinc-400">
-        {#if data.unknownProjectSlug}
-          No matching project.
-        {:else if activeProjectSlug}
-          Every run for
-          <span class="font-mono text-zinc-200">{activeProjectSlug}</span>, newest first. Older runs
-          load as you scroll.
-        {:else}
-          Every run, newest first. Older runs load as you scroll.
+<div class="space-y-6">
+  <PageHeader title="Runs">
+    {#if data.unknownProjectSlug}
+      No matching project.
+    {:else if activeProjectSlug}
+      Every run for
+      <span class="font-mono text-fg-primary">{activeProjectSlug}</span>, newest first. Older runs
+      load as you scroll.
+    {:else}
+      Every run, newest first. Older runs load as you scroll.
+    {/if}
+    {#snippet status()}
+      <div class="flex flex-wrap items-center gap-3">
+        <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
+        {#if activeProjectSlug}
+          <Button
+            href={`/performance?project=${encodeURIComponent(activeProjectSlug)}`}
+            variant="secondary"
+            size="sm"
+            class="min-h-9"
+          >
+            Performance
+          </Button>
         {/if}
-      </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-3">
-      <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
-      {#if activeProjectSlug}
-        <a
-          href={`/performance?project=${encodeURIComponent(activeProjectSlug)}`}
-          class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900 px-3
-                 py-1.5 text-xs font-medium text-zinc-300 transition-colors hover:border-zinc-500
-                 hover:text-zinc-100"
-        >
-          Performance
-        </a>
-      {/if}
-      <a
-        href="/projects"
-        class="inline-flex min-h-9 items-center rounded bg-amber-400 px-3.5 py-1.5 text-xs
-               font-semibold text-zinc-950 transition-colors hover:bg-amber-300"
-      >
-        Run a project
-      </a>
-    </div>
-  </div>
+        <Button href="/projects" variant="primary" size="sm" class="min-h-9">Run a project</Button>
+      </div>
+    {/snippet}
+  </PageHeader>
 
   <div
-    class="flex flex-wrap items-end justify-between gap-3 rounded-lg border border-zinc-800
-           bg-zinc-900/50 px-4 py-3"
+    class="flex flex-wrap items-end justify-between gap-3 rounded-card border border-border-subtle
+           bg-surface px-4 py-3"
   >
     <div class="flex flex-wrap items-end gap-3">
       <label class="flex flex-col gap-1">
@@ -239,8 +234,8 @@
             const raw = event.currentTarget.value;
             void applyFilters({ projectId: raw === "" ? null : raw });
           }}
-          class="min-h-9 rounded-md border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 font-mono
-                 text-xs text-zinc-100"
+          class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
+                 font-mono text-xs text-fg-primary"
         >
           <option value="">All projects</option>
           {#if data.unknownProjectSlug}
@@ -261,8 +256,8 @@
           value={data.filters.state ?? ""}
           onchange={(event) =>
             void applyFilters({ state: parseRunStateFilter(event.currentTarget.value) })}
-          class="min-h-9 rounded-md border border-zinc-700/80 bg-zinc-950 px-2.5 py-1.5 font-mono
-                 text-xs text-zinc-100"
+          class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
+                 font-mono text-xs text-fg-primary"
         >
           <option value="">All states</option>
           {#each RUN_STATES as state (state)}
@@ -277,16 +272,16 @@
           {visibleRuns.length} of the {data.runs.length} runs loaded
         </span>
       {/if}
-      <button
+      <Button
         type="button"
+        variant="secondary"
+        size="sm"
+        class="min-h-9"
         onclick={() => void applyFilters({ projectId: null, state: null })}
         disabled={!hasActiveFilters}
-        class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900 px-3
-               text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-600
-               hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-50"
       >
         Clear filters
-      </button>
+      </Button>
     </div>
   </div>
 
@@ -306,61 +301,74 @@
   {#if data.problem !== null}
     <AlertBanner tone="error">Could not list runs: {data.problem}</AlertBanner>
   {:else if data.unknownProjectSlug}
-    <p class="text-sm text-zinc-400">Select a registered project above to view its runs.</p>
+    <SurfaceCard>
+      <p class="text-sm text-fg-secondary">Select a registered project above to view its runs.</p>
+    </SurfaceCard>
   {:else if data.runs.length === 0}
-    <p class="text-sm text-zinc-400">
-      {data.filters.projectId === null ? "No runs yet." : "No runs for this project yet."}
-    </p>
+    <SurfaceCard>
+      <p class="text-sm text-fg-secondary">
+        {data.filters.projectId === null ? "No runs yet." : "No runs for this project yet."}
+      </p>
+    </SurfaceCard>
   {:else}
     {#if visibleRuns.length === 0}
-      <p class="text-sm text-zinc-400">
-        {#if data.filters.state === null}
-          No runs match the current filters.
-        {:else}
-          No {runStateLabel(data.filters.state).toLowerCase()} runs among the latest
-          {data.runs.length}.
-        {/if}
-      </p>
+      <SurfaceCard>
+        <p class="text-sm text-fg-secondary">
+          {#if data.filters.state === null}
+            No runs match the current filters.
+          {:else}
+            No {runStateLabel(data.filters.state).toLowerCase()} runs among the latest
+            {data.runs.length}.
+          {/if}
+        </p>
+      </SurfaceCard>
     {:else}
       <DataTable caption="Runs" columns={runColumns} density="compact">
         {#each visibleRuns as run (run.id)}
           {@const project = data.projectSummaries[run.projectId]}
-          <tr class="hover:bg-zinc-900">
+          <tr class="transition-colors hover:bg-surface-subtle">
             <td class="px-4 py-2.5 font-mono">
               <a
                 href={`/runs/${run.id}`}
-                class="inline-flex min-h-7 min-w-7 items-center py-1 text-amber-300
-                       hover:text-amber-200">#{run.id}</a
+                class="inline-flex min-h-7 min-w-7 items-center py-1 text-accent transition-colors
+                       hover:text-accent-hover"
               >
+                #{run.id}
+              </a>
             </td>
             <td class="px-4 py-2.5">
-              <span class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(run.state)}`}>
-                {runStateLabel(run.state)}
-              </span>
+              <StatusBadge
+                tone={stateTone(run.state)}
+                label={runStateLabel(run.state)}
+                size="sm"
+                live={false}
+              />
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs">
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
               <span class="inline-flex items-center gap-1.5">
                 <span>{project?.slug ?? run.projectId}</span>
                 {#if project?.mode === "shadow"}
                   <span
                     title={SHADOW_MODE_HINT}
-                    class="rounded border border-violet-500/40 bg-violet-500/10 px-1.5 py-0.5
-                           font-mono text-[10px] uppercase text-violet-300"
+                    class="rounded-control border border-status-info-border bg-status-info-bg
+                           px-1.5 py-0.5 font-mono text-[10px] uppercase text-status-info-text"
                   >
                     shadow
                   </span>
                 {/if}
               </span>
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-zinc-300">
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
               {run.refName.replace(/^refs\/heads\//, "")}
             </td>
-            <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">{shortSha(run.headSha)}</td>
-            <td class="px-4 py-2.5 text-xs text-zinc-400">
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+              {shortSha(run.headSha)}
+            </td>
+            <td class="px-4 py-2.5 text-xs text-fg-secondary">
               {runTriggerLabel(run.trigger)} · {run.actor}
             </td>
-            <td class="px-4 py-2.5 text-xs text-zinc-400">{formatTime(run.createdAt)}</td>
-            <td class="px-4 py-2.5 font-mono text-xs text-zinc-400">
+            <td class="px-4 py-2.5 text-xs text-fg-secondary">{formatTime(run.createdAt)}</td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
               {formatDuration(run.startedAt, run.finishedAt, now)}
             </td>
           </tr>
@@ -370,17 +378,17 @@
     <div bind:this={sentinel} class="flex flex-col items-center gap-2">
       {#if data.paging.state === "more"}
         {#if loadOlderError !== null}
-          <p class="text-xs text-rose-300">{loadOlderError}</p>
+          <p class="text-xs text-status-error-text">{loadOlderError}</p>
         {/if}
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           onclick={loadOlder}
           disabled={loadingOlder}
-          class="rounded border border-zinc-700 px-3.5 py-1.5 text-xs text-zinc-300
-                 transition-colors hover:bg-zinc-900 disabled:opacity-50"
         >
           {loadingOlder ? "Loading older runs…" : "Load older runs"}
-        </button>
+        </Button>
       {:else if data.paging.state === "capped"}
         <p class="text-xs text-fg-muted">
           Showing the latest {data.runs.length} runs (display limit reached).
@@ -394,4 +402,4 @@
       {/if}
     </div>
   {/if}
-</section>
+</div>

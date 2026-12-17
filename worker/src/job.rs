@@ -6,9 +6,9 @@ const ARTIFACT_UPLOAD_CHUNK_BYTES: usize = 65_536;
 const ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const FUZZ_SUMMARY_JSON_BYTES_MAX: usize = 65_536;
 const CRASH_METADATA_JSON_BYTES_MAX: usize = 32_768;
-const DEFAULT_FUZZ_CPU_MILLICORES: u32 = 1_000;
-const DEFAULT_FUZZ_MEMORY_MIB: u32 = 1_024;
-const DEFAULT_FUZZ_DURATION_SECONDS: u32 = 1_800;
+const DEFAULT_BATCH_CPU_MILLICORES: u32 = 1_000;
+const DEFAULT_BATCH_MEMORY_MIB: u32 = 1_024;
+const DEFAULT_BATCH_DURATION_SECONDS: u32 = 1_800;
 
 const COMPLETE_ATTEMPTS: u32 = 5;
 const COMPLETE_RPC_STEPS_MAX: u32 = COMPLETE_ATTEMPTS + 1;
@@ -1453,13 +1453,16 @@ struct ExecutionStats {
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
-struct RawFuzzJobSpec {
+struct RawBatchJobSpec {
     #[serde(default)]
     target: Option<String>,
     #[serde(default)]
     image: Option<String>,
     #[serde(default)]
     binary: Option<String>,
+    package: Option<String>,
+    #[serde(default)]
+    scope: Vec<String>,
     #[serde(default)]
     command: Option<Vec<String>>,
     #[serde(default)]
@@ -1482,8 +1485,8 @@ struct RawFuzzJobSpec {
     timeout_seconds: Option<u32>,
 }
 
-fn fuzz_run_id(job: &crate::proto::Job, lease_id: i64) -> uuid::Uuid {
-    assert!(lease_id >= 1, "fuzz_run_id requires positive lease_id");
+fn batch_run_id(job: &crate::proto::Job, lease_id: i64) -> uuid::Uuid {
+    assert!(lease_id >= 1, "batch_run_id requires positive lease_id");
     let parsed_public = job.public_id.as_deref().and_then(|raw| uuid::Uuid::parse_str(raw).ok());
     if lease_id == 1
         && let Some(public_id) = parsed_public
@@ -1508,20 +1511,34 @@ fn fuzz_run_id(job: &crate::proto::Job, lease_id: i64) -> uuid::Uuid {
     derived
 }
 
-fn build_fuzz_run_spec(
+fn build_batch_run_spec(
     job: &crate::proto::Job,
     run: &crate::proto::Run,
     project: &crate::proto::Project,
     lease_id: i64,
 ) -> Result<runner::RunSpec, String> {
-    let raw: RawFuzzJobSpec = serde_json::from_str(&job.spec_json)
-        .map_err(|error| format!("invalid fuzz job spec_json: {error}"))?;
-    let target_name = raw
-        .target
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| job.name.strip_prefix("fuzz:").unwrap_or(&job.name).to_owned());
+    let kind = match crate::proto::JobKind::try_from(job.kind) {
+        Ok(crate::proto::JobKind::Mutation) => runner::RunKind::Mutation,
+        Ok(crate::proto::JobKind::Fuzz) => runner::RunKind::Fuzz,
+        _ => return Err(format!("unexpected batch job kind {}", job.kind)),
+    };
+    let mut raw: RawBatchJobSpec = serde_json::from_str(&job.spec_json)
+        .map_err(|error| format!("invalid batch job spec_json: {error}"))?;
+    let target_name = raw.target.filter(|value| !value.is_empty()).unwrap_or_else(|| {
+        job.name.strip_prefix(&format!("{kind}:")).unwrap_or(&job.name).to_owned()
+    });
+    if kind == runner::RunKind::Mutation {
+        raw.env.insert("CARGO_NET_OFFLINE".to_owned(), "true".to_owned());
+    }
     let (command, args) = if let Some(command) = raw.command.filter(|cmd| !cmd.is_empty()) {
         (command, raw.args)
+    } else if kind == runner::RunKind::Mutation {
+        let mut args = Vec::new();
+        if let Some(package) = raw.package {
+            args.extend(["--package".to_owned(), package]);
+        }
+        args.extend(raw.scope);
+        (vec!["garimpo-job-run".to_owned(), "cargo".to_owned(), "mutants".to_owned()], args)
     } else if let Some(binary) = raw.binary.filter(|bin| !bin.is_empty()) {
         let mut args = Vec::new();
         if let Some(max_len) = raw.max_len {
@@ -1541,21 +1558,21 @@ fn build_fuzz_run_spec(
     } else {
         return Err("fuzz job spec must set binary or command".to_owned());
     };
-    let cpu_raw = raw.cpu_millicores.unwrap_or(DEFAULT_FUZZ_CPU_MILLICORES);
+    let cpu_raw = raw.cpu_millicores.unwrap_or(DEFAULT_BATCH_CPU_MILLICORES);
     let cpu_millicores = std::num::NonZeroU32::new(cpu_raw)
-        .ok_or_else(|| "fuzz job cpu_millicores must be positive".to_owned())?;
-    let memory_raw = raw.memory_mib.unwrap_or(DEFAULT_FUZZ_MEMORY_MIB);
+        .ok_or_else(|| "batch job cpu_millicores must be positive".to_owned())?;
+    let memory_raw = raw.memory_mib.unwrap_or(DEFAULT_BATCH_MEMORY_MIB);
     let memory_mib = std::num::NonZeroU32::new(memory_raw)
-        .ok_or_else(|| "fuzz job memory_mib must be positive".to_owned())?;
+        .ok_or_else(|| "batch job memory_mib must be positive".to_owned())?;
     let deadline_raw =
-        raw.deadline_seconds.or(raw.duration_seconds).unwrap_or(DEFAULT_FUZZ_DURATION_SECONDS);
+        raw.deadline_seconds.or(raw.duration_seconds).unwrap_or(DEFAULT_BATCH_DURATION_SECONDS);
     let deadline_seconds = std::num::NonZeroU32::new(deadline_raw)
-        .ok_or_else(|| "fuzz job duration_seconds must be positive".to_owned())?;
+        .ok_or_else(|| "batch job duration_seconds must be positive".to_owned())?;
     Ok(runner::RunSpec {
-        run_id: fuzz_run_id(job, lease_id),
+        run_id: batch_run_id(job, lease_id),
         project_slug: project.slug.clone(),
         target_name,
-        kind: runner::RunKind::Fuzz,
+        kind,
         image: raw.image.unwrap_or_default(),
         command,
         args,
@@ -1813,7 +1830,131 @@ fn is_permanent_batch_spec_error(error: &crate::batch::BatchError) -> bool {
     )
 }
 
-async fn execute_fuzz(
+async fn finish_mutation(
+    context: &crate::agent::Context,
+    job_id: i64,
+    lease_id: i64,
+    spec: &runner::RunSpec,
+    batch: &crate::batch::StreamedBatchReport,
+    elapsed: std::time::Duration,
+) -> (Ending, ExecutionStats) {
+    if let Some(
+        cause @ (crate::process::StopCause::Shutdown | crate::process::StopCause::LeaseLost),
+    ) = batch.stopped_by
+    {
+        return (Ending::Abandon(cause), ExecutionStats::default());
+    }
+    let interrupted = batch.stopped_by.is_some()
+        || matches!(
+            batch.state,
+            runner::JobState::TimedOut
+                | runner::JobState::Cancelled
+                | runner::JobState::Failed { exit_code: Some(130 | 143), .. }
+        );
+    let runtime = context.batch.as_ref().unwrap_or_else(|| unreachable!("batch runtime started"));
+    let root = runtime.data_dir.clone();
+    let owned = spec.clone();
+    if interrupted && matches!(runtime.runner, crate::batch::BatchRunner::Kubernetes(_)) {
+        let path = root
+            .join(format!("projects/{}/reports/{}/outcomes.json", spec.project_slug, spec.run_id));
+        let grace_seconds = runner::k8s_manifest::DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS;
+        for _ in 0..grace_seconds * 10 {
+            match tokio::fs::try_exists(&path).await {
+                Ok(true) => break,
+                Ok(false) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                Err(error) => return (infra_failed(error.to_string()), ExecutionStats::default()),
+            }
+        }
+    }
+    let artifacts = match tokio::task::spawn_blocking(move || {
+        crate::batch::collect_mutation(&root, &owned, interrupted)
+    })
+    .await
+    {
+        Ok(Ok(artifacts)) => artifacts,
+        Ok(Err(error)) => {
+            return (failed(None, format!("Mutation report: {error}")), ExecutionStats::default());
+        },
+        Err(error) => return (infra_failed(error.to_string()), ExecutionStats::default()),
+    };
+    let report = &artifacts.report;
+    let tested = report.total();
+    let total = artifacts.total.map_or_else(|| "?".to_owned(), |value| value.to_string());
+    let summary = format!(
+        "Mutation target `{}`: {tested} / {total} tested, {} caught, {} missed, \
+         {} timeout, {} unviable.",
+        spec.target_name,
+        report.caught,
+        report.missed(),
+        report.timeout,
+        report.unviable
+    );
+    let metadata = serde_json::json!({
+        "target": spec.target_name, "tested": tested, "total": artifacts.total,
+        "report_path": format!("{}/report.json", artifacts.directory),
+        "caught": report.caught, "missed": report.missed(), "timeout": report.timeout,
+        "unviable": report.unviable,
+    })
+    .to_string();
+    let serialized = match serde_json::to_vec(report) {
+        Ok(bytes) => bytes,
+        Err(error) => return (failed(None, error.to_string()), ExecutionStats::default()),
+    };
+    for (name, payload) in [
+        ("outcomes.json", artifacts.outcomes.as_deref()),
+        ("report.json", Some(serialized.as_slice())),
+    ] {
+        let Some(payload) = payload else {
+            continue;
+        };
+        let upload = crate::proto::UploadJobArtifactMetadata {
+            job_id,
+            lease_id,
+            kind: Some(crate::proto::ArtifactKindInput {
+                kind: Some(crate::proto::artifact_kind_input::Kind::MutationReport(())),
+            }),
+            relative_path: format!("{}/{name}", artifacts.directory),
+            size_bytes: u64::try_from(payload.len()).unwrap_or(u64::MAX),
+            sha256: sha2::Sha256::digest(payload).to_vec(),
+            metadata_json: metadata.clone(),
+            has_payload: true,
+        };
+        if let Err(error) = upload_job_artifact(&context.client, upload, Some(payload)).await {
+            return (
+                infra_failed(format!("Mutation artifact {name}: {error}")),
+                ExecutionStats::default(),
+            );
+        }
+    }
+    let normal_exit = matches!(
+        batch.state,
+        runner::JobState::Succeeded | runner::JobState::Failed { exit_code: Some(2 | 3), .. }
+    );
+    let partial = artifacts.total.is_some_and(|planned| tested < planned);
+    let ending = if interrupted || (normal_exit && partial && !report.baseline_failed) {
+        Ending::Complete(crate::proto::complete_job_request::Outcome::Incomplete(
+            crate::proto::JobIncompleteInput { summary_markdown: Some(summary) },
+        ))
+    } else if report.baseline_failed {
+        failed(None, format!("Unmutated baseline failed. {summary}"))
+    } else if normal_exit {
+        Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
+            crate::proto::JobSucceededInput { summary_markdown: Some(summary) },
+        ))
+    } else {
+        failed(None, format!("cargo-mutants failed: {:?}. {summary}", batch.state))
+    };
+    (
+        ending,
+        ExecutionStats {
+            build_duration: Some(elapsed),
+            summary_json: Some(metadata),
+            ..ExecutionStats::default()
+        },
+    )
+}
+
+async fn execute_batch(
     context: &crate::agent::Context,
     lease_id: i64,
     job: &crate::proto::Job,
@@ -1825,21 +1966,25 @@ async fn execute_fuzz(
     let Some(batch) = context.batch.as_ref() else {
         return (
             infra_failed(
-                "garimpo-worker has no batch backend configured for fuzz jobs.".to_owned(),
+                "garimpo-worker has no batch backend configured for batch jobs.".to_owned(),
             ),
             ExecutionStats::default(),
         );
     };
-    let spec = match build_fuzz_run_spec(job, run, project, lease_id) {
+    let spec = match build_batch_run_spec(job, run, project, lease_id) {
         Ok(spec) => spec,
         Err(reason) => return (failed(None, reason), ExecutionStats::default()),
     };
     logs.system(&format!(
-        "running fuzz target `{}` (cpu={}m, memory={}Mi, budget={}s)",
-        spec.target_name, spec.cpu_millicores, spec.memory_mib, spec.deadline_seconds
+        "running {} target `{}` (cpu={}m, memory={}Mi, budget={}s)",
+        spec.kind, spec.target_name, spec.cpu_millicores, spec.memory_mib, spec.deadline_seconds
     ))
     .await;
     let started = tokio::time::Instant::now();
+    if spec.kind == runner::RunKind::Mutation {
+        let budget = std::time::Duration::from_secs(u64::from(spec.deadline_seconds.get()));
+        stopper.tighten_deadline(started + budget);
+    }
     let report = match batch
         .runner
         .execute_leased(&spec, &batch.data_dir, batch.schedule, logs, stopper)
@@ -1855,17 +2000,20 @@ async fn execute_fuzz(
             }
             if is_permanent_batch_spec_error(&error) {
                 return (
-                    failed(None, format!("invalid fuzz job spec: {error}")),
+                    failed(None, format!("invalid batch job spec: {error}")),
                     ExecutionStats::default(),
                 );
             }
             return (
-                infra_failed(format!("fuzz job runner failed: {error}")),
+                infra_failed(format!("batch job runner failed: {error}")),
                 ExecutionStats::default(),
             );
         },
     };
     let elapsed = elapsed_text(started.elapsed());
+    if spec.kind == runner::RunKind::Mutation {
+        return finish_mutation(context, job.id, lease_id, &spec, &report, started.elapsed()).await;
+    }
     let summary_json = Some(build_fuzz_summary_json(&spec.target_name, &report));
     let mut stats = ExecutionStats {
         build_duration: Some(started.elapsed()),
@@ -3288,19 +3436,9 @@ async fn execute(
         Ok(crate::proto::JobKind::Step) => {
             execute_step(context, clone_token, job, run, project, scratch, logs, stopper).await
         },
-        Ok(crate::proto::JobKind::Fuzz) => {
-            execute_fuzz(context, assignment.lease_id, job, run, project, logs, stopper).await
+        Ok(crate::proto::JobKind::Fuzz | crate::proto::JobKind::Mutation) => {
+            execute_batch(context, assignment.lease_id, job, run, project, logs, stopper).await
         },
-        Ok(crate::proto::JobKind::Mutation) => (
-            failed(
-                None,
-                format!(
-                    "garimpo-worker does not run batch job kind {} via the CI lease loop.",
-                    job.kind
-                ),
-            ),
-            ExecutionStats::default(),
-        ),
         Ok(crate::proto::JobKind::Unspecified) | Err(_) => {
             (failed(None, format!("Unknown job kind {}.", job.kind)), ExecutionStats::default())
         },
@@ -3326,6 +3464,9 @@ fn ending_line(ending: &Ending) -> String {
                 "infrastructure failure: {}",
                 input.summary_markdown.as_deref().unwrap_or_default()
             )
+        },
+        Ending::Complete(crate::proto::complete_job_request::Outcome::Incomplete(input)) => {
+            format!("incomplete: {}", input.summary_markdown.as_deref().unwrap_or_default())
         },
         Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(input)) => {
             format!("crashed: {}", input.summary_markdown.as_deref().unwrap_or_default())
@@ -6903,7 +7044,7 @@ mod tests {
             ..Default::default()
         };
 
-        let spec = crate::job::build_fuzz_run_spec(&job, &run, &project, 1).unwrap();
+        let spec = crate::job::build_batch_run_spec(&job, &run, &project, 1).unwrap();
         assert_eq!(spec.run_id, public_id);
         assert_eq!(spec.target_name, "cbor_reader");
         assert_eq!(spec.command, ["garimpo-job-run", "/usr/local/bin/fuzz_cbor_reader"]);
@@ -6967,25 +7108,25 @@ mod tests {
             .to_string(),
             ..Default::default()
         };
-        assert!(crate::job::build_fuzz_run_spec(&job, &run, &project, 1).is_err());
+        assert!(crate::job::build_batch_run_spec(&job, &run, &project, 1).is_err());
 
         job.spec_json = serde_json::json!({
             "binary": "/usr/local/bin/fuzz_cbor_reader",
             "timeout_seconds": 0,
         })
         .to_string();
-        assert!(crate::job::build_fuzz_run_spec(&job, &run, &project, 1).is_err());
+        assert!(crate::job::build_batch_run_spec(&job, &run, &project, 1).is_err());
 
-        let fallback_lease_1 = crate::job::fuzz_run_id(&job, 1);
-        let fallback_lease_2 = crate::job::fuzz_run_id(&job, 2);
+        let fallback_lease_1 = crate::job::batch_run_id(&job, 1);
+        let fallback_lease_2 = crate::job::batch_run_id(&job, 2);
         assert!(!fallback_lease_1.is_nil());
         assert!(!fallback_lease_2.is_nil());
         assert_ne!(fallback_lease_1, fallback_lease_2);
 
         let public_id = uuid::Uuid::from_u128(0x0195_0000_0000_7000_8000_0000_0000_0253);
         job.public_id = Some(public_id.to_string());
-        assert_eq!(crate::job::fuzz_run_id(&job, 1), public_id);
-        let retry_id = crate::job::fuzz_run_id(&job, 2);
+        assert_eq!(crate::job::batch_run_id(&job, 1), public_id);
+        let retry_id = crate::job::batch_run_id(&job, 2);
         assert_ne!(retry_id, public_id);
         assert!(!retry_id.is_nil());
 

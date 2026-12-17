@@ -20,7 +20,7 @@
   }: Props = $props();
 
   const sizeClasses = {
-    md: "px-3 py-2 text-sm",
+    md: "px-3.5 py-2.5 text-sm",
     sm: "px-2.5 py-1.5 text-xs",
   } as const;
 </script>
@@ -28,8 +28,8 @@
 <select
   bind:value
   class={[
-    "w-full rounded-control border border-zinc-700 bg-zinc-950 text-zinc-100",
-    "transition-[border-color] focus:border-amber-400",
+    "w-full rounded-control border border-border-default bg-canvas text-fg-primary",
+    "transition-colors focus:border-accent/60 disabled:cursor-not-allowed disabled:opacity-60",
     sizeClasses[size],
     className,
   ]}

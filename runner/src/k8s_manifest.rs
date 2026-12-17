@@ -58,6 +58,8 @@ pub struct K8sRunnerConfig {
     pub run_as_group: std::num::NonZeroU32,
     pub ttl_seconds_after_finished: u32,
     pub tmp_size_limit_mib: std::num::NonZeroU32,
+    #[serde(default = "crate::spec::mutation_tmp_limit")]
+    pub mutation_tmp_size_limit_mib: std::num::NonZeroU32,
     pub image_pull_policy: ImagePullPolicy,
     pub budget: crate::spec::ResourceBudget,
 }
@@ -71,6 +73,7 @@ impl Default for K8sRunnerConfig {
             run_as_user: DEFAULT_RUN_AS_USER,
             run_as_group: DEFAULT_RUN_AS_GROUP,
             ttl_seconds_after_finished: DEFAULT_TTL_SECONDS_AFTER_FINISHED,
+            mutation_tmp_size_limit_mib: crate::spec::mutation_tmp_limit(),
             tmp_size_limit_mib: DEFAULT_TMP_SIZE_LIMIT_MIB,
             image_pull_policy: ImagePullPolicy::Always,
             budget: crate::spec::ResourceBudget::default(),
@@ -164,7 +167,10 @@ pub fn build_job_manifest(
     let handle = crate::spec::JobHandle::for_run(spec.run_id);
     let uid = config.run_as_user.get();
     let gid = config.run_as_group.get();
-    let tmp_limit = config.tmp_size_limit_mib.get();
+    let tmp_limit = match spec.kind {
+        crate::spec::RunKind::Fuzz => config.tmp_size_limit_mib.get(),
+        crate::spec::RunKind::Mutation => config.mutation_tmp_size_limit_mib.get(),
+    };
     let cpu = format!("{}m", spec.cpu_millicores.get());
     let memory = format!("{}Mi", spec.memory_mib.get());
     let data_mount = spec.data_mount_path.as_str();

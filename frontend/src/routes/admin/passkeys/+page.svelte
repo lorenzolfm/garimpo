@@ -1,7 +1,16 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
-  import { AlertBanner, FormField, SelectField, TextInput } from "$lib/components/ui";
+  import {
+    AdminSubNav,
+    AlertBanner,
+    Button,
+    PageHeader,
+    SectionHeading,
+    SelectInput,
+    SurfaceCard,
+    TextInput,
+  } from "$lib/components/ui";
   import { formatTimestamp, shortId } from "$lib/format";
   import {
     createPasskeyCredential,
@@ -140,301 +149,209 @@
   }
 </script>
 
-<section class="mx-auto max-w-2xl space-y-8">
-  <div class="flex flex-wrap items-start justify-between gap-4">
-    <div>
-      <h1 class="text-2xl font-semibold tracking-tight">Passkeys</h1>
-      <p class="mt-1 text-sm text-zinc-400">
-        Register WebAuthn passkeys for passwordless sign-in and step-up verification.
-      </p>
-    </div>
+<div class="mx-auto max-w-3xl space-y-6">
+  <PageHeader title="Passkeys">
+    Register WebAuthn passkeys for passwordless sign-in and step-up verification.
+    {#snippet status()}
+      <AdminSubNav current="/admin/passkeys" />
+    {/snippet}
+  </PageHeader>
 
-    <nav class="flex flex-wrap items-center gap-2 text-xs" aria-label="Admin sections">
-      <a
-        href="/admin"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        Overview
-      </a>
-      <a
-        href="/admin/password"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        Password
-      </a>
-      <a
-        href="/admin/totp"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        TOTP 2FA
-      </a>
-      <a
-        href="/admin/passkeys"
-        aria-current="page"
-        class="rounded border border-amber-400/50 bg-amber-400/10 px-3 py-1.5 font-medium
-               text-amber-300"
-      >
-        Passkeys
-      </a>
-      <a
-        href="/admin/permissions"
-        class="rounded border border-zinc-800 bg-zinc-900 px-3 py-1.5 font-medium text-zinc-300
-               transition-colors hover:border-zinc-700 hover:text-zinc-100"
-      >
-        Permissions
-      </a>
-    </nav>
-  </div>
-
-  <div class="space-y-4">
-    <h2 class="text-base font-semibold tracking-tight">Registered Passkeys</h2>
+  <section class="space-y-4">
+    <SectionHeading title="Registered Passkeys" />
 
     {#if form?.removed}
-      <div
-        role="status"
-        class="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-4 py-3 text-sm
-               text-emerald-200"
-      >
-        Passkey removed.
-      </div>
+      <AlertBanner tone="ok">Passkey removed.</AlertBanner>
     {/if}
 
     {#if form?.removeError}
-      <div
-        role="alert"
-        class="rounded-lg border border-rose-500/40 bg-rose-950/50 px-4 py-3 text-sm text-rose-200"
-      >
-        {form.removeError}
-      </div>
+      <AlertBanner tone="error">{form.removeError}</AlertBanner>
     {/if}
 
     {#if !data.passkeys.ok}
       <AlertBanner tone="error">{data.passkeys.message}</AlertBanner>
     {:else if data.passkeys.items.length === 0}
-      <div class="rounded-lg border border-zinc-800 bg-zinc-900/50 p-5 text-sm text-zinc-400">
-        No passkeys registered yet.
-      </div>
+      <SurfaceCard padding="sm">
+        <p class="text-sm text-fg-secondary">No passkeys registered yet.</p>
+      </SurfaceCard>
     {:else}
-      <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/40">
-        {#each data.passkeys.items as passkey (passkey.credentialId)}
-          {@const isRemoveOpen = activeRemoveId === passkey.credentialId}
-          {@const removeFormId = `rm-form-${passkey.credentialId}`}
-          <li class="space-y-3 p-4">
-            <div class="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p class="text-sm font-medium text-zinc-100">{passkey.name}</p>
-                <p class="mt-0.5 font-mono text-xs text-fg-muted">
-                  ID: {shortId(passkey.credentialId)} &middot; added
-                  {formatTimestamp(passkey.addedAt)}
-                </p>
-              </div>
-              <button
-                type="button"
-                aria-expanded={isRemoveOpen}
-                aria-controls={removeFormId}
-                aria-label={isRemoveOpen
-                  ? `Cancel removing passkey ${passkey.name}`
-                  : `Remove passkey ${passkey.name}`}
-                onclick={() => {
-                  removeOverride = isRemoveOpen
-                    ? { forForm: form, state: "closed" }
-                    : { forForm: form, state: "open", credentialId: passkey.credentialId };
-                }}
-                class="rounded border border-rose-500/40 bg-rose-500/10 px-3 py-1 text-xs
-                       font-medium text-rose-300 transition-colors hover:bg-rose-500/20"
-              >
-                {isRemoveOpen ? "Cancel" : "Remove"}
-              </button>
-            </div>
-
-            {#if isRemoveOpen}
-              <form
-                id={removeFormId}
-                method="POST"
-                action="?/remove"
-                use:enhance={() => {
-                  removing = true;
-                  return async ({ update }) => {
-                    removing = false;
-                    removeOverride = null;
-                    await update();
-                  };
-                }}
-                class="space-y-3 rounded border border-zinc-800 bg-zinc-950/70 p-4"
-              >
-                <input type="hidden" name="credentialId" value={passkey.credentialId} />
-
-                <FormField
-                  for={`rm-pwd-${passkey.credentialId}`}
-                  label="Current Password"
-                  density="sm"
+      <SurfaceCard as="div" padding="none" class="wrap-anywhere">
+        <ul class="divide-y divide-border-subtle">
+          {#each data.passkeys.items as passkey (passkey.credentialId)}
+            {@const isRemoveOpen = activeRemoveId === passkey.credentialId}
+            {@const removeFormId = `rm-form-${passkey.credentialId}`}
+            <li class="space-y-3 p-5">
+              <div class="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <p class="text-sm font-medium text-fg-primary">{passkey.name}</p>
+                  <p class="mt-0.5 font-mono text-xs text-fg-muted">
+                    ID: {shortId(passkey.credentialId)} &middot; added
+                    {formatTimestamp(passkey.addedAt)}
+                  </p>
+                </div>
+                <Button
+                  type="button"
+                  variant={isRemoveOpen ? "secondary" : "destructive"}
+                  size="sm"
+                  aria-expanded={isRemoveOpen}
+                  aria-controls={removeFormId}
+                  aria-label={isRemoveOpen
+                    ? `Cancel removing passkey ${passkey.name}`
+                    : `Remove passkey ${passkey.name}`}
+                  onclick={() => {
+                    removeOverride = isRemoveOpen
+                      ? { forForm: form, state: "closed" }
+                      : { forForm: form, state: "open", credentialId: passkey.credentialId };
+                  }}
                 >
+                  {isRemoveOpen ? "Cancel" : "Remove"}
+                </Button>
+              </div>
+
+              {#if isRemoveOpen}
+                <form
+                  id={removeFormId}
+                  method="POST"
+                  action="?/remove"
+                  use:enhance={() => {
+                    removing = true;
+                    return async ({ update }) => {
+                      removing = false;
+                      removeOverride = null;
+                      await update();
+                    };
+                  }}
+                  class="space-y-3 rounded-control border border-border-subtle
+                         bg-surface-elevated/60 p-4"
+                >
+                  <input type="hidden" name="credentialId" value={passkey.credentialId} />
+
                   <TextInput
                     id={`rm-pwd-${passkey.credentialId}`}
                     name="password"
                     type="password"
-                    size="sm"
+                    label="Current Password"
                     required
+                    size="sm"
                     autocomplete="current-password"
                   />
-                </FormField>
 
-                <div class="grid gap-3 sm:grid-cols-2">
-                  <FormField
-                    for={`rm-sf-kind-${passkey.credentialId}`}
-                    label="Second Factor"
-                    density="sm"
-                  >
-                    <SelectField
+                  <div class="grid gap-3 sm:grid-cols-2">
+                    <SelectInput
                       id={`rm-sf-kind-${passkey.credentialId}`}
                       name="secondFactorKind"
+                      label="Second Factor"
                       size="sm"
                       bind:value={removeSecondFactorKind}
                     >
                       <option value="none">None</option>
                       <option value="totp">Authenticator code (TOTP)</option>
                       <option value="recovery">One-time recovery code</option>
-                    </SelectField>
-                  </FormField>
+                    </SelectInput>
 
-                  {#if removeSecondFactorKind !== "none"}
-                    <FormField
-                      for={`rm-sf-code-${passkey.credentialId}`}
-                      label={removeSecondFactorKind === "totp" ? "TOTP code" : "Recovery code"}
-                      density="sm"
-                    >
+                    {#if removeSecondFactorKind !== "none"}
                       <TextInput
                         id={`rm-sf-code-${passkey.credentialId}`}
                         name="secondFactorCode"
                         type="text"
+                        label={removeSecondFactorKind === "totp" ? "TOTP code" : "Recovery code"}
+                        required
                         size="sm"
                         mono
-                        required
                       />
-                    </FormField>
-                  {/if}
-                </div>
+                    {/if}
+                  </div>
 
-                <button
-                  type="submit"
-                  disabled={removing}
-                  class="rounded bg-rose-500 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-                         hover:bg-rose-400 disabled:opacity-60"
-                >
-                  {removing ? "Removing..." : "Confirm removal"}
-                </button>
-              </form>
-            {/if}
-          </li>
-        {/each}
-      </ul>
+                  <Button type="submit" variant="destructive" size="sm" disabled={removing}>
+                    {removing ? "Removing..." : "Confirm removal"}
+                  </Button>
+                </form>
+              {/if}
+            </li>
+          {/each}
+        </ul>
+      </SurfaceCard>
     {/if}
-  </div>
+  </section>
 
-  <div class="space-y-4 rounded-lg border border-zinc-800 bg-zinc-900/50 p-6">
+  <SurfaceCard as="section" class="space-y-4">
     <div>
-      <h2 class="text-base font-semibold tracking-tight">Add Passkey</h2>
-      <p class="mt-1 text-xs text-zinc-400">
+      <SectionHeading title="Add Passkey" />
+      <p class="mt-1 text-xs text-fg-secondary">
         Requires fresh verification with your password (and TOTP if enabled) or an existing passkey.
       </p>
     </div>
 
     {#if !webauthnSupported}
-      <p class="text-sm text-zinc-400">
+      <p class="text-sm text-fg-secondary">
         WebAuthn passkeys are not supported in this browser context.
       </p>
     {:else}
       {#if addError}
-        <div
-          role="alert"
-          class="rounded-lg border border-rose-500/40 bg-rose-950/50 px-4 py-3 text-sm
-                 text-rose-200"
-        >
-          {addError}
-        </div>
+        <AlertBanner tone="error">{addError}</AlertBanner>
       {/if}
 
       {#if addSuccess}
-        <div
-          role="status"
-          class="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-4 py-3 text-sm
-                 text-emerald-200"
-        >
-          {addSuccess}
-        </div>
+        <AlertBanner tone="ok">{addSuccess}</AlertBanner>
       {/if}
 
       <form onsubmit={handleAddPasskey} class="space-y-4">
-        <FormField for="passkeyName" label="Passkey Name">
-          <TextInput
-            id="passkeyName"
-            type="text"
-            required
-            maxlength={64}
-            bind:value={passkeyName}
-            placeholder="YubiKey 5C / Laptop"
-          />
-        </FormField>
+        <TextInput
+          id="passkeyName"
+          type="text"
+          label="Passkey Name"
+          required
+          maxlength={64}
+          bind:value={passkeyName}
+          placeholder="YubiKey 5C / Laptop"
+        />
 
         {#if data.passkeys.ok && data.passkeys.items.length > 0}
-          <FormField for="stepUpKind" label="Confirm With">
-            <SelectField id="stepUpKind" bind:value={stepUpKind}>
-              <option value="password">Password (and TOTP if enabled)</option>
-              <option value="passkey">Existing passkey</option>
-            </SelectField>
-          </FormField>
+          <SelectInput id="stepUpKind" label="Confirm With" bind:value={stepUpKind}>
+            <option value="password">Password (and TOTP if enabled)</option>
+            <option value="passkey">Existing passkey</option>
+          </SelectInput>
         {/if}
 
         {#if stepUpKind === "password"}
-          <FormField for="addPassword" label="Current Password">
-            <TextInput
-              id="addPassword"
-              type="password"
-              required
-              autocomplete="current-password"
-              bind:value={addPassword}
-            />
-          </FormField>
+          <TextInput
+            id="addPassword"
+            type="password"
+            label="Current Password"
+            required
+            autocomplete="current-password"
+            bind:value={addPassword}
+          />
 
           <div class="grid gap-4 sm:grid-cols-2">
-            <FormField for="addSecondFactorKind" label="Second Factor">
-              <SelectField id="addSecondFactorKind" bind:value={addSecondFactorKind}>
-                <option value="none">None</option>
-                <option value="totp">Authenticator code (TOTP)</option>
-                <option value="recovery">One-time recovery code</option>
-              </SelectField>
-            </FormField>
+            <SelectInput
+              id="addSecondFactorKind"
+              label="Second Factor"
+              bind:value={addSecondFactorKind}
+            >
+              <option value="none">None</option>
+              <option value="totp">Authenticator code (TOTP)</option>
+              <option value="recovery">One-time recovery code</option>
+            </SelectInput>
 
             {#if addSecondFactorKind !== "none"}
-              <FormField
-                for="addSecondFactorCode"
+              <TextInput
+                id="addSecondFactorCode"
+                type="text"
                 label={addSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-              >
-                <TextInput
-                  id="addSecondFactorCode"
-                  type="text"
-                  required
-                  mono
-                  bind:value={addSecondFactorCode}
-                  placeholder={addSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-                />
-              </FormField>
+                required
+                mono
+                bind:value={addSecondFactorCode}
+                placeholder={addSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
+              />
             {/if}
           </div>
         {/if}
 
-        <button
-          type="submit"
-          disabled={adding}
-          class="rounded bg-amber-400 px-4 py-2 text-sm font-semibold text-zinc-950
-                 transition-colors hover:bg-amber-300 disabled:opacity-60"
-        >
+        <Button type="submit" variant="primary" disabled={adding}>
           {adding ? "Registering passkey..." : "Register passkey"}
-        </button>
+        </Button>
       </form>
     {/if}
-  </div>
-</section>
+  </SurfaceCard>
+</div>

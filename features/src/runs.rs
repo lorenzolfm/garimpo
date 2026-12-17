@@ -127,10 +127,10 @@ fn missing_or_null(object: &serde_json::Map<String, serde_json::Value>, key: &st
     object.get(key).is_none_or(serde_json::Value::is_null)
 }
 
-pub(crate) fn enrich_fuzz_spec(
+pub(crate) fn enrich_batch_spec(
     base_spec: &serde_json::Value,
     target: &database::queries::projects::TargetRow,
-    fuzz_config: Option<&project_config::FuzzTarget>,
+    project: Option<&project_config::ProjectConfig>,
 ) -> serde_json::Value {
     let Some(base_object) = base_spec.as_object() else {
         unreachable!("trigger_run validates spec_json as a JSON object");
@@ -151,7 +151,25 @@ pub(crate) fn enrich_fuzz_spec(
             serde_json::json!(*target.default_duration_seconds),
         );
     }
-    if let Some(config) = fuzz_config {
+    let Some(project) = project else {
+        return serde_json::Value::Object(object);
+    };
+    if target.kind == database::types::JobKind::Mutation {
+        if let Some(config) =
+            project.mutation_targets().iter().find(|item| item.name() == &*target.name)
+        {
+            if missing_or_null(&object, "package")
+                && let Some(package) = config.package()
+            {
+                object.insert("package".to_owned(), serde_json::json!(package));
+            }
+            if missing_or_null(&object, "scope") && !config.scope().is_empty() {
+                object.insert("scope".to_owned(), serde_json::json!(config.scope()));
+            }
+        }
+    } else if let Some(config) =
+        project.fuzz_targets().iter().find(|item| item.name() == &*target.name)
+    {
         if missing_or_null(&object, "binary") && missing_or_null(&object, "command") {
             object
                 .insert("binary".to_owned(), serde_json::Value::String(config.binary().to_owned()));
@@ -250,14 +268,8 @@ pub async fn trigger_run(
                                 project_slug,
                             ));
                         }
-                        let spec_json = if job.kind == database::types::JobKind::Fuzz {
-                            let fuzz_config = parsed_config.as_ref().and_then(|cfg| {
-                                cfg.fuzz_targets().iter().find(|item| item.name() == &*found.name)
-                            });
-                            enrich_fuzz_spec(&job.spec_json, found, fuzz_config)
-                        } else {
-                            job.spec_json.clone()
-                        };
+                        let spec_json =
+                            enrich_batch_spec(&job.spec_json, found, parsed_config.as_ref());
                         (Some(found.id), spec_json)
                     },
                 };

@@ -1,3 +1,5 @@
+import type { StatusTone } from "$lib/components/ui";
+
 export type WorkerStatusName = "online" | "offline" | "draining" | "revoked" | "unknown";
 
 export type WorkerView = {
@@ -145,31 +147,17 @@ export function parsePairingTtlSeconds(raw: string): ParseResult<number> {
   return { ok: true, value: totalSeconds };
 }
 
-export function workerStatusTone(status: WorkerStatusName): string {
+export function workerStatusTone(status: WorkerStatusName): StatusTone {
   switch (status) {
     case "online":
-      return "border-emerald-500/40 bg-emerald-500/10 text-emerald-300";
+      return "ok";
     case "draining":
-      return "border-amber-500/40 bg-amber-500/10 text-amber-300";
+      return "warning";
     case "revoked":
-      return "border-rose-500/40 bg-rose-500/10 text-rose-300";
+      return "error";
     case "offline":
     case "unknown":
-      return "border-zinc-600 bg-zinc-800 text-zinc-300";
-  }
-}
-
-export function workerStatusDot(status: WorkerStatusName): string {
-  switch (status) {
-    case "online":
-      return "bg-emerald-400";
-    case "draining":
-      return "bg-amber-400";
-    case "revoked":
-      return "bg-rose-400";
-    case "offline":
-    case "unknown":
-      return "bg-zinc-400";
+      return "neutral";
   }
 }
 

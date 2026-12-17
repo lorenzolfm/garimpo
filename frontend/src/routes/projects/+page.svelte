@@ -1,13 +1,21 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { tick, untrack } from "svelte";
-  import { AlertBanner, FormField, TextInput } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    Button,
+    PageHeader,
+    SectionHeading,
+    StatusBadge,
+    SurfaceCard,
+    TextInput,
+  } from "$lib/components/ui";
   import {
     INITIAL_COPY_FEEDBACK,
     copyAnnouncement,
     copyButtonAriaLabel,
     copyButtonLabel,
-    copyButtonTone,
+    copyButtonVariant,
     createCopyController,
     projectStatus,
     type CopyFeedback,
@@ -136,41 +144,48 @@
   }
 </script>
 
-<section class="space-y-6">
-  <div>
-    <h1 class="text-2xl font-semibold tracking-tight">Projects</h1>
-    <p class="mt-1 text-sm text-zinc-400">
-      "Run now" queues
-      <code class="font-mono text-zinc-300">nix-eval</code>
-      on a branch head (or a commit you paste) to evaluate flake checks and
-      <code class="font-mono text-zinc-300">ci.toml</code> steps across free workers.
-    </p>
-  </div>
+<div class="space-y-6">
+  <PageHeader title="Projects">
+    "Run now" queues
+    <code
+      class="rounded-control border border-border-default bg-surface-subtle px-1.5 py-0.5 font-mono
+             text-xs text-fg-primary"
+    >
+      nix-eval
+    </code>
+    on a branch head (or a commit you paste) to evaluate flake checks and
+    <code
+      class="rounded-control border border-border-default bg-surface-subtle px-1.5 py-0.5 font-mono
+             text-xs text-fg-primary"
+    >
+      ci.toml
+    </code>
+    steps across free workers.
+  </PageHeader>
 
   {#if data.problem}
     <AlertBanner tone="error">Could not list projects: {data.problem}</AlertBanner>
   {/if}
 
   {#if invisibleDeclared.length > 0}
-    <div
-      role="alert"
-      class="rounded border border-rose-500/50 bg-rose-500/10 px-4 py-3 text-sm text-rose-200"
-    >
-      <p class="font-medium text-rose-100">
-        GitHub App cannot see {invisibleDeclared.length === 1
+    <AlertBanner
+      tone="error"
+      title={`GitHub App cannot see ${
+        invisibleDeclared.length === 1
           ? "1 declared repository"
-          : `${invisibleDeclared.length} declared repositories`}
-      </p>
-      <p class="mt-1 text-xs text-rose-200/90">
+          : `${invisibleDeclared.length} declared repositories`
+      }`}
+    >
+      <p class="text-xs">
         Grant the GitHub App access to
         {#each invisibleDeclared as project, index (project.id)}
           {#if index > 0},
-          {/if}<code class="font-mono text-rose-100">{project.repository}</code>
+          {/if}<code class="font-mono text-fg-primary">{project.repository}</code>
         {/each}
-        (or fix the repo name in <code class="font-mono text-rose-100">projects.toml</code>) so
+        (or fix the repo name in <code class="font-mono text-fg-primary">projects.toml</code>) so
         garimpo can resolve its repository ID and run builds.
       </p>
-    </div>
+    </AlertBanner>
   {/if}
 
   {#if form?.action === "run" && form.problem && !form.projectId}
@@ -178,139 +193,122 @@
   {/if}
 
   {#if data.projects.length === 0 && !data.problem}
-    <p class="text-sm text-zinc-400">
-      No projects yet. Declare repos in <code class="font-mono text-zinc-300">projects.toml</code>.
-    </p>
-  {:else}
-    <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/50">
-      {#each data.projects as project (project.id)}
-        {@const status = projectStatus(project)}
-        <li class="space-y-3 px-5 py-4">
-          <div class="flex flex-wrap items-center justify-between gap-4">
-            <div class="min-w-0 space-y-1.5">
-              <div class="flex flex-wrap items-center gap-2">
-                <a
-                  href={`/projects/${project.slug}`}
-                  class="font-mono text-sm font-semibold text-zinc-100 underline-offset-2
-                         hover:text-amber-300 hover:underline"
-                >
-                  {project.slug}
-                </a>
-                <span
-                  class={`inline-flex items-center rounded border px-2 py-0.5 font-mono text-[11px]
-                          font-medium ${status.tone}`}
-                >
-                  {status.label}
-                </span>
-                {#if project.mode === "shadow"}
-                  <span
-                    title={SHADOW_MODE_HINT}
-                    class="inline-flex items-center rounded border border-violet-500/40
-                           bg-violet-500/10 px-2 py-0.5 font-mono text-[11px] font-medium
-                           text-violet-300"
+    <SurfaceCard>
+      <p class="text-sm text-fg-secondary">
+        No projects yet. Declare repos in
+        <code class="font-mono text-fg-primary">projects.toml</code>.
+      </p>
+    </SurfaceCard>
+  {:else if data.projects.length > 0}
+    <SurfaceCard as="section" padding="none" class="wrap-anywhere">
+      <ul class="divide-y divide-border-subtle">
+        {#each data.projects as project (project.id)}
+          {@const status = projectStatus(project)}
+          <li class="space-y-3 px-6 py-5">
+            <div class="flex flex-wrap items-center justify-between gap-4">
+              <div class="min-w-0 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <a
+                    href={`/projects/${project.slug}`}
+                    class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
+                         transition-colors hover:text-accent hover:underline"
                   >
-                    Shadow
-                  </span>
-                {/if}
-                <a
-                  href={`/projects/${project.slug}/fuzzing`}
-                  class="inline-flex items-center rounded border border-zinc-700 bg-zinc-900 px-2
-                         py-0.5 font-mono text-[11px] font-medium text-fg-secondary
-                         transition-colors hover:border-amber-400/50 hover:text-amber-300"
-                >
-                  Fuzzing
-                </a>
-              </div>
-              <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
-                <a
-                  href={`https://github.com/${project.repository}`}
-                  class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
-                         hover:text-fg-primary"
-                  rel="noreferrer"
-                  target="_blank">{project.repository}</a
-                >
-                <span aria-hidden="true" class="text-fg-muted">·</span>
-                <span>{project.visibility}</span>
-                {#if project.managedInGit}
-                  <span aria-hidden="true" class="text-fg-muted">·</span>
-                  <span>managed in git</span>
-                {/if}
-                {#if project.trustedAuthors.length > 0}
-                  <span aria-hidden="true" class="text-fg-muted">·</span>
-                  <span class="font-mono text-fg-muted">
-                    trusted: {project.trustedAuthors.join(", ")}
-                  </span>
-                {/if}
-                {#if project.labels.length > 0}
-                  <span aria-hidden="true" class="text-fg-muted">·</span>
-                  <span class="font-mono text-fg-muted">
-                    labels: {project.labels.join(", ")}
-                  </span>
-                {/if}
-              </div>
-              {#if project.mode === "shadow"}
-                <p
-                  class="inline-block rounded border border-violet-500/30 bg-violet-500/10 px-2.5
-                         py-1 text-[11px] text-violet-200"
-                >
-                  Shadow mode: posts neutral GitHub checks immediately and yields worker priority to
-                  gating projects.
-                </p>
-              {/if}
-              {#if status.kind === "app_access_needed"}
-                <p class="text-xs text-rose-300">
-                  Install the GitHub App on
-                  <code class="font-mono text-rose-200">{project.repository}</code>
-                  {#if project.githubRepoId === null}
-                    (repository ID unresolved)
+                    {project.slug}
+                  </a>
+                  <StatusBadge tone={status.tone} label={status.label} size="sm" live={false} />
+                  {#if project.mode === "shadow"}
+                    <span title={SHADOW_MODE_HINT} class="inline-flex">
+                      <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
+                    </span>
                   {/if}
-                  to run builds.
-                </p>
-              {:else if status.kind === "no_linux_checks"}
-                <p class="text-xs text-amber-300/90">
-                  Last run found no <code class="font-mono text-amber-200">checks.x86_64-linux</code
+                  <a
+                    href={`/projects/${project.slug}/fuzzing`}
+                    class="inline-flex items-center rounded-control border border-border-default
+                         bg-surface-subtle px-2 py-0.5 font-mono text-[11px] font-medium
+                         text-fg-secondary transition-colors hover:border-accent/50
+                         hover:text-accent"
                   >
-                  in the root flake.
-                </p>
-              {/if}
-            </div>
+                    Fuzzing
+                  </a>
+                </div>
+                <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
+                  <a
+                    href={`https://github.com/${project.repository}`}
+                    class="inline-flex min-h-7 items-center py-1 font-mono text-fg-secondary
+                         transition-colors hover:text-fg-primary"
+                    rel="noreferrer"
+                    target="_blank">{project.repository}</a
+                  >
+                  <span aria-hidden="true" class="text-fg-muted">·</span>
+                  <span>{project.visibility}</span>
+                  {#if project.managedInGit}
+                    <span aria-hidden="true" class="text-fg-muted">·</span>
+                    <span>managed in git</span>
+                  {/if}
+                  {#if project.trustedAuthors.length > 0}
+                    <span aria-hidden="true" class="text-fg-muted">·</span>
+                    <span class="font-mono text-fg-muted">
+                      trusted: {project.trustedAuthors.join(", ")}
+                    </span>
+                  {/if}
+                  {#if project.labels.length > 0}
+                    <span aria-hidden="true" class="text-fg-muted">·</span>
+                    <span class="font-mono text-fg-muted">
+                      labels: {project.labels.join(", ")}
+                    </span>
+                  {/if}
+                </div>
+                {#if project.mode === "shadow"}
+                  <p
+                    class="inline-block rounded-control border border-status-info-border
+                           bg-status-info-bg px-2.5 py-1 text-[11px] text-status-info-text"
+                  >
+                    Shadow mode: posts neutral GitHub checks immediately and yields worker priority
+                    to gating projects.
+                  </p>
+                {/if}
+                {#if status.kind === "app_access_needed"}
+                  <p class="text-xs text-status-error-text">
+                    Install the GitHub App on
+                    <code class="font-mono text-fg-primary">{project.repository}</code>
+                    {#if project.githubRepoId === null}
+                      (repository ID unresolved)
+                    {/if}
+                    to run builds.
+                  </p>
+                {:else if status.kind === "no_linux_checks"}
+                  <p class="text-xs text-status-warning-text">
+                    Last run found no
+                    <code class="font-mono text-fg-primary">checks.x86_64-linux</code>
+                    in the root flake.
+                  </p>
+                {/if}
+              </div>
 
-            <form
-              method="POST"
-              action="?/run"
-              use:enhance={submit({ action: "run", projectId: project.id })}
-            >
-              <input type="hidden" name="projectId" value={project.id} />
-              <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
-                <legend class="sr-only">Run {project.slug}</legend>
-                <FormField
-                  for={`run-branch-${project.id}`}
-                  label="Branch"
-                  density="sm"
-                  labelStyle="compact"
-                  class="w-32"
-                >
+              <form
+                method="POST"
+                action="?/run"
+                use:enhance={submit({ action: "run", projectId: project.id })}
+              >
+                <input type="hidden" name="projectId" value={project.id} />
+                <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
+                  <legend class="sr-only">Run {project.slug}</legend>
                   <TextInput
                     id={`run-branch-${project.id}`}
                     name="branch"
+                    label="Branch"
                     defaultValue={form?.action === "run" && form.projectId === project.id
                       ? (form.values?.branch ?? (project.defaultBranch || "main"))
                       : project.defaultBranch || "main"}
                     required
                     size="sm"
                     mono
+                    class="w-32"
                   />
-                </FormField>
-                <FormField
-                  for={`run-sha-${project.id}`}
-                  label="Commit (optional)"
-                  density="sm"
-                  labelStyle="compact"
-                  class="w-44"
-                >
                   <TextInput
                     id={`run-sha-${project.id}`}
                     name="sha"
+                    label="Commit (optional)"
                     defaultValue={form?.action === "run" && form.projectId === project.id
                       ? (form.values?.sha ?? "")
                       : ""}
@@ -318,41 +316,39 @@
                     pattern={"[0-9a-fA-F]{40}"}
                     size="sm"
                     mono
+                    class="w-44"
                   />
-                </FormField>
-                <button
-                  type="submit"
-                  disabled={pending !== null || !project.enabled || !project.appVisible}
-                  aria-label={queuingProject === project.id
-                    ? `Queuing… ${project.slug}`
-                    : `Run now for ${project.slug}`}
-                  class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-                         transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
-                         disabled:opacity-50"
-                >
-                  {queuingProject === project.id ? "Queuing…" : "Run now"}
-                </button>
-              </fieldset>
-            </form>
-          </div>
-          {#if form?.action === "run" && form.projectId === project.id && form.problem}
-            <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
-          {/if}
-        </li>
-      {/each}
-    </ul>
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={pending !== null || !project.enabled || !project.appVisible}
+                    aria-label={queuingProject === project.id
+                      ? `Queuing… ${project.slug}`
+                      : `Run now for ${project.slug}`}
+                  >
+                    {queuingProject === project.id ? "Queuing…" : "Run now"}
+                  </Button>
+                </fieldset>
+              </form>
+            </div>
+            {#if form?.action === "run" && form.projectId === project.id && form.problem}
+              <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </SurfaceCard>
   {/if}
 
   <div class="space-y-3">
     <div>
-      <h2 id="undeclared-repositories" class="text-lg font-semibold tracking-tight text-zinc-100">
-        Undeclared repositories
-      </h2>
-      <p class="mt-1 text-xs text-zinc-400">
+      <SectionHeading id="undeclared-repositories" title="Undeclared repositories" />
+      <p class="mt-1 text-xs text-fg-secondary">
         Repositories the GitHub App can see that are not yet in
-        <code class="font-mono text-zinc-300">projects.toml</code>. Config stays in git. Paste an
+        <code class="font-mono text-fg-primary">projects.toml</code>. Config stays in git. Paste an
         entry into the
-        <code class="font-mono text-zinc-300">projects.toml</code>
+        <code class="font-mono text-fg-primary">projects.toml</code>
         repository to onboard it, or use the local form below.
       </p>
     </div>
@@ -366,13 +362,9 @@
       </noscript>
     {:then undeclaredState}
       {#if undeclaredState.kind === "error"}
-        <p
-          role="alert"
-          class="rounded border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs
-                 text-amber-200"
-        >
+        <AlertBanner tone="warning" role="alert" class="py-2 text-xs">
           Could not list repositories visible to the GitHub App: {undeclaredState.problem}
-        </p>
+        </AlertBanner>
       {:else if undeclaredState.kind === "not_configured"}
         <p class="text-xs text-fg-muted">
           GitHub App is not configured; undeclared repository discovery is inactive.
@@ -382,60 +374,53 @@
           Every repository visible to the GitHub App is already declared.
         </p>
       {:else}
-        <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/40">
-          {#each undeclaredState.repos as repo (repo.githubRepoId)}
-            <li class="space-y-2.5 px-5 py-4">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="flex flex-wrap items-center gap-2">
-                  <a
-                    href={`https://github.com/${repo.repository}`}
-                    class="font-mono text-sm font-medium text-zinc-100 hover:text-amber-300"
-                    rel="noreferrer"
-                    target="_blank">{repo.repository}</a
-                  >
-                  <span
-                    class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                           uppercase text-zinc-400"
-                  >
-                    {repo.visibility}
-                  </span>
-                  {#if repo.archived}
-                    <span
-                      class="rounded border border-zinc-700 px-1.5 py-0.5 font-mono text-[10px]
-                             uppercase text-fg-muted"
+        <SurfaceCard as="section" padding="none" class="wrap-anywhere">
+          <ul class="divide-y divide-border-subtle">
+            {#each undeclaredState.repos as repo (repo.githubRepoId)}
+              <li class="space-y-2.5 px-6 py-4">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <div class="flex flex-wrap items-center gap-2">
+                    <a
+                      href={`https://github.com/${repo.repository}`}
+                      class="font-mono text-sm font-medium text-fg-primary transition-colors
+                             hover:text-accent"
+                      rel="noreferrer"
+                      target="_blank">{repo.repository}</a
                     >
-                      archived
-                    </span>
-                  {/if}
+                    <StatusBadge tone="neutral" label={repo.visibility} size="sm" live={false} />
+                    {#if repo.archived}
+                      <StatusBadge tone="neutral" label="archived" size="sm" live={false} />
+                    {/if}
+                  </div>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onclick={() => prefillLocalForm(repo)}
+                    >
+                      Use in local form
+                    </Button>
+                    <Button
+                      type="button"
+                      variant={copyButtonVariant(copyFeedback, repo.repository)}
+                      size="sm"
+                      aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
+                      onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
+                    >
+                      {copyButtonLabel(copyFeedback, repo.repository)}
+                    </Button>
+                  </div>
                 </div>
-                <div class="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onclick={() => prefillLocalForm(repo)}
-                    class="rounded border border-amber-500/40 bg-amber-500/15 px-2.5 py-1
-                           text-[11px] font-medium text-amber-200 transition-colors
-                           hover:border-amber-400/60 hover:bg-amber-500/25"
-                  >
-                    Use in local form
-                  </button>
-                  <button
-                    type="button"
-                    aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
-                    onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
-                    class={`rounded border px-2.5 py-1 text-[11px] font-medium transition-colors
-                            ${copyButtonTone(copyFeedback, repo.repository)}`}
-                  >
-                    {copyButtonLabel(copyFeedback, repo.repository)}
-                  </button>
-                </div>
-              </div>
-              <pre
-                class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3 py-2
-                       font-mono text-xs text-zinc-200"><code>{repo.projectsTomlSnippet}</code
-                ></pre>
-            </li>
-          {/each}
-        </ul>
+                <pre
+                  class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3
+                         py-2 font-mono text-xs text-fg-primary"><code
+                    >{repo.projectsTomlSnippet}</code
+                  ></pre>
+              </li>
+            {/each}
+          </ul>
+        </SurfaceCard>
       {/if}
     {/await}
     <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
@@ -443,184 +428,171 @@
     </span>
   </div>
 
-  <details
-    bind:this={localFormDetails}
-    bind:open={localFormOpen}
-    class="rounded-lg border border-zinc-800 bg-zinc-900/30 px-5 py-4"
-  >
-    <summary class="cursor-pointer text-sm font-medium text-zinc-200"
-      >Add or update a local project</summary
-    >
-    <p class="mt-3 text-xs text-zinc-400">
-      Projects marked <span class="font-mono text-sky-300">managed in git</span> are read-only.
-    </p>
-    <form
-      method="POST"
-      action="?/upsert"
-      class="mt-4 space-y-4"
-      use:enhance={submit({ action: "upsert" })}
-    >
-      <div class="grid gap-3 sm:grid-cols-2">
-        <FormField for="project-slug" label="Project slug" density="sm" labelStyle="compact">
+  <SurfaceCard as="section" padding="sm">
+    <details bind:this={localFormDetails} bind:open={localFormOpen}>
+      <summary class="cursor-pointer text-sm font-medium text-fg-primary">
+        Add or update a local project
+      </summary>
+      <p class="mt-3 text-xs text-fg-secondary">
+        Projects marked
+        <span class="font-mono text-status-info-text">managed in git</span> are read-only.
+      </p>
+      <form
+        method="POST"
+        action="?/upsert"
+        class="mt-4 space-y-4"
+        use:enhance={submit({ action: "upsert" })}
+      >
+        <div class="grid gap-3 sm:grid-cols-2">
           <TextInput
             id="project-slug"
             name="slug"
+            label="Project slug"
             required
             placeholder="my-service"
             bind:value={slugValue}
             size="sm"
             mono
           />
-        </FormField>
-        <FormField for="project-owner" label="GitHub owner" density="sm" labelStyle="compact">
           <TextInput
             id="project-owner"
             name="owner"
+            label="GitHub owner"
             required
             placeholder="lorenzolfm"
             bind:value={ownerValue}
             size="sm"
             mono
           />
-        </FormField>
-        <FormField for="project-repo" label="Repository name" density="sm" labelStyle="compact">
           <TextInput
             id="project-repo"
             name="repo"
+            label="Repository name"
             required
             placeholder="garimpo-docs"
             bind:value={repoValue}
             size="sm"
             mono
           />
-        </FormField>
-        <FormField
-          for="project-default-branch"
-          label="Default branch"
-          density="sm"
-          labelStyle="compact"
-        >
           <TextInput
             id="project-default-branch"
             name="defaultBranch"
+            label="Default branch"
             required
             placeholder="main"
             bind:value={defaultBranchValue}
             size="sm"
             mono
           />
-        </FormField>
-        <label class="flex items-center gap-2 text-xs text-zinc-300 sm:col-span-2">
-          <input
-            type="checkbox"
-            name="private"
-            bind:checked={isPrivateValue}
-            class="accent-amber-400"
-          />
-          Private repository
-        </label>
-      </div>
-
-      <fieldset class="space-y-2">
-        <legend class="text-xs text-zinc-400">Mode</legend>
-        <div class="grid gap-3 sm:grid-cols-2">
-          <label
-            class={`cursor-pointer rounded-lg border p-3 transition-colors ${
-              modeValue === "gate"
-                ? "border-amber-400/70 bg-amber-400/10"
-                : "border-zinc-800 bg-zinc-950 hover:border-zinc-700 hover:bg-zinc-900/60"
-            }`}
-          >
-            <input type="radio" name="mode" value="gate" bind:group={modeValue} class="sr-only" />
-            <span
-              class={`block font-mono text-xs font-semibold ${
-                modeValue === "gate" ? "text-amber-300" : "text-zinc-200"
-              }`}
-            >
-              Gate (default)
-            </span>
-            <span class="mt-1 block text-xs text-zinc-400">
-              Blocks PR checks and gets priority worker leases.
-            </span>
-          </label>
-          <label
-            class={`cursor-pointer rounded-lg border p-3 transition-colors ${
-              modeValue === "shadow"
-                ? "border-violet-500/60 bg-violet-500/10"
-                : "border-zinc-800 bg-zinc-950 hover:border-zinc-700 hover:bg-zinc-900/60"
-            }`}
-          >
-            <input type="radio" name="mode" value="shadow" bind:group={modeValue} class="sr-only" />
-            <span
-              class={`block font-mono text-xs font-semibold ${
-                modeValue === "shadow" ? "text-violet-300" : "text-zinc-200"
-              }`}
-            >
-              Shadow
-            </span>
-            <span class="mt-1 block text-xs text-zinc-400">
-              Posts neutral checks immediately and yields worker priority.
-            </span>
+          <label class="flex items-center gap-2 text-xs text-fg-secondary sm:col-span-2">
+            <input
+              type="checkbox"
+              name="private"
+              bind:checked={isPrivateValue}
+              class="accent-accent"
+            />
+            Private repository
           </label>
         </div>
-      </fieldset>
 
-      <p class="text-xs text-fg-muted">
-        For new projects, enter the GitHub App installation ID under Advanced. Public repository IDs
-        are looked up automatically. Enter private repository IDs manually. Saved with the trust
-        policy "trusted authors only: the owner, no forks".
-      </p>
+        <fieldset class="space-y-2">
+          <legend class="text-xs text-fg-secondary">Mode</legend>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label
+              class={`cursor-pointer rounded-card border p-3 transition-colors ${
+                modeValue === "gate"
+                  ? "border-accent/70 bg-accent/10"
+                  : "border-border-subtle bg-canvas hover:border-border-default " +
+                    "hover:bg-surface-subtle"
+              }`}
+            >
+              <input type="radio" name="mode" value="gate" bind:group={modeValue} class="sr-only" />
+              <span
+                class={`block font-mono text-xs font-semibold ${
+                  modeValue === "gate" ? "text-accent" : "text-fg-primary"
+                }`}
+              >
+                Gate (default)
+              </span>
+              <span class="mt-1 block text-xs text-fg-secondary">
+                Blocks PR checks and gets priority worker leases.
+              </span>
+            </label>
+            <label
+              class={`cursor-pointer rounded-card border p-3 transition-colors ${
+                modeValue === "shadow"
+                  ? "border-status-info-border bg-status-info-bg"
+                  : "border-border-subtle bg-canvas hover:border-border-default " +
+                    "hover:bg-surface-subtle"
+              }`}
+            >
+              <input
+                type="radio"
+                name="mode"
+                value="shadow"
+                bind:group={modeValue}
+                class="sr-only"
+              />
+              <span
+                class={`block font-mono text-xs font-semibold ${
+                  modeValue === "shadow" ? "text-status-info-text" : "text-fg-primary"
+                }`}
+              >
+                Shadow
+              </span>
+              <span class="mt-1 block text-xs text-fg-secondary">
+                Posts neutral checks immediately and yields worker priority.
+              </span>
+            </label>
+          </div>
+        </fieldset>
 
-      <details class="border-t border-zinc-800/80 pt-3" bind:open={advancedOpen}>
-        <summary class="cursor-pointer text-xs font-medium text-zinc-400 hover:text-zinc-200">
-          Advanced: enter repository and installation IDs manually
-        </summary>
-        <div class="mt-3 grid gap-3 sm:grid-cols-2">
-          <FormField for="project-repo-id" label="Repository ID" density="sm" labelStyle="compact">
+        <p class="text-xs text-fg-muted">
+          For new projects, enter the GitHub App installation ID under Advanced. Public repository
+          IDs are looked up automatically. Enter private repository IDs manually. Saved with the
+          trust policy "trusted authors only: the owner, no forks".
+        </p>
+
+        <details class="border-t border-border-subtle pt-3" bind:open={advancedOpen}>
+          <summary
+            class="cursor-pointer text-xs font-medium text-fg-secondary hover:text-fg-primary"
+          >
+            Advanced: enter repository and installation IDs manually
+          </summary>
+          <div class="mt-3 grid gap-3 sm:grid-cols-2">
             <TextInput
               id="project-repo-id"
               name="repoId"
+              label="Repository ID"
               inputmode="numeric"
               placeholder="e.g. 849201924"
               bind:value={repoIdValue}
               size="sm"
               mono
             />
-          </FormField>
-          <FormField
-            for="project-installation-id"
-            label="Installation ID"
-            density="sm"
-            labelStyle="compact"
-          >
             <TextInput
               id="project-installation-id"
               name="installationId"
+              label="Installation ID"
               inputmode="numeric"
               placeholder="e.g. 51209481"
               bind:value={installationIdValue}
               size="sm"
               mono
             />
-          </FormField>
+          </div>
+        </details>
+
+        {#if form?.action === "upsert" && form.problem}
+          <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
+        {/if}
+
+        <div>
+          <Button type="submit" variant="primary" size="sm" disabled={pending !== null}>
+            {pending?.action === "upsert" ? "Saving…" : "Save project"}
+          </Button>
         </div>
-      </details>
-
-      {#if form?.action === "upsert" && form.problem}
-        <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
-      {/if}
-
-      <div>
-        <button
-          type="submit"
-          disabled={pending !== null}
-          class="rounded bg-amber-400 px-3.5 py-1.5 text-xs font-semibold text-zinc-950
-                 transition-colors hover:bg-amber-300 disabled:cursor-not-allowed
-                 disabled:opacity-50"
-        >
-          {pending?.action === "upsert" ? "Saving…" : "Save project"}
-        </button>
-      </div>
-    </form>
-  </details>
-</section>
+      </form>
+    </details>
+  </SurfaceCard>
+</div>

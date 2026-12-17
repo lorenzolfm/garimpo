@@ -1531,6 +1531,10 @@
               fuzzImage = fuzzImageBundle.check;
             };
 
+          eloMutantsImage = import ./nix/elo-mutants-image.nix {
+            inherit pkgs craneLib;
+            runnerEntrypoint = runnerEntrypointBundle.package;
+          };
           inherit formatter shell;
         };
 
@@ -1538,6 +1542,8 @@
     in
     {
       devShells = nixpkgs.lib.mapAttrs (_: built: { default = built.shell; }) bySystem;
+
+      lib.eloMutantsImage = nixpkgs.lib.mapAttrs (_: built: built.eloMutantsImage) bySystem;
 
       packages = nixpkgs.lib.mapAttrs (_: built: built.packages) bySystem;
 
