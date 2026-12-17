@@ -3328,6 +3328,9 @@ fn parse_insight_metric(
         crate::grpc::whole::public::insight_metric_input::Metric::FlakyRate(()) => {
             database::types::insights::InsightMetric::FlakyRate
         },
+        crate::grpc::whole::public::insight_metric_input::Metric::MutationClusterSurvivors(()) => {
+            database::types::insights::InsightMetric::MutationClusterSurvivors
+        },
     }
 }
 
@@ -3391,6 +3394,9 @@ fn proto_insight_metric(metric: database::types::insights::InsightMetric) -> i32
         },
         database::types::insights::InsightMetric::FlakyRate => {
             crate::proto::InsightMetric::FlakyRate
+        },
+        database::types::insights::InsightMetric::MutationClusterSurvivors => {
+            crate::proto::InsightMetric::MutationClusterSurvivors
         },
     };
     value.into()

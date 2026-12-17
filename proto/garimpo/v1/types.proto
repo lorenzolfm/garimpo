@@ -122,6 +122,7 @@ enum InsightMetric {
   INSIGHT_METRIC_INFRA_FAILURE_RATE = 9;
   INSIGHT_METRIC_CODE_FAILURE_RATE = 10;
   INSIGHT_METRIC_FLAKY_RATE = 11;
+  INSIGHT_METRIC_MUTATION_CLUSTER_SURVIVORS = 12;
 }
 
 enum InsightSignalKind {
@@ -321,6 +322,7 @@ message InsightMetricInput {
     google.protobuf.Empty infra_failure_rate = 9;
     google.protobuf.Empty code_failure_rate = 10;
     google.protobuf.Empty flaky_rate = 11;
+    google.protobuf.Empty mutation_cluster_survivors = 12;
   }
 }
 

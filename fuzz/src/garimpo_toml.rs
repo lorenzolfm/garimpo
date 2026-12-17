@@ -107,6 +107,17 @@ pub fn run(data: &[u8]) {
                 );
             }
 
+            let prefixes = config.mutation_triage().priority_path_prefixes();
+            assert!(prefixes.len() <= project_config::PRIORITY_PATH_PREFIXES_MAX);
+            let mut seen_prefixes = std::collections::BTreeSet::new();
+            for prefix in prefixes {
+                assert_ne!(prefix, "");
+                assert!(prefix.len() <= project_config::PRIORITY_PATH_PREFIX_MAX_LEN);
+                assert!(!prefix.starts_with('/'));
+                assert!(!prefix.ends_with('/'));
+                assert!(seen_prefixes.insert(prefix.as_str()));
+            }
+
             assert_eq!(seen_names.len(), total);
             let encoded = serde_json::to_string(&config)
                 .unwrap_or_else(|error| unreachable!("ProjectConfig always serializes: {error}"));

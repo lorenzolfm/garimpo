@@ -18,8 +18,10 @@ const FUZZ_EXEC_REGRESSION_DROP_RATIO: f64 = 0.30;
 const FUZZ_EXEC_REGRESSION_MIN_PREV: u64 = 100;
 const FUZZ_STAGNANT_MIN_RUNS: u32 = 3;
 const FUZZ_STAGNANT_MIN_EXECS: u64 = 10_000;
-const MUTATION_CLUSTER_MIN_SURVIVORS: u32 = 3;
+const MUTATION_CLUSTER_MIN_SURVIVORS: u32 = 2;
 const MUTATION_CLUSTER_TOP_MAX: usize = 5;
+const MUTATION_REFLECT_WINDOW_DAYS: i16 = 1;
+const MUTATION_REFLECT_MIN_RUNS: i32 = 1;
 const SUGGESTIONS_PER_PROJECT_MAX: usize = 64;
 const SENTINEL_LABELS_SCAN_MAX: usize = 64;
 const PROJECTS_SWEEP_MAX: u16 = 64;
@@ -62,11 +64,17 @@ pub struct FuzzTargetRunStats {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MutationClusterSignal {
-    pub file: String,
     pub package: String,
+    pub file: String,
+    pub function_name: Option<String>,
     pub surviving_count: u32,
     pub total_mutants: u32,
+    pub priority_tier: crate::mutants::PriorityTier,
+    pub priority_score: u32,
+    pub mutant_kinds: Vec<crate::mutants::MutantKindCount>,
     pub sample_survivors: Vec<String>,
+    pub sample_diffs: Vec<String>,
+    pub exclude_re: String,
     pub run_id: Option<database::types::RunId>,
 }
 
@@ -780,82 +788,136 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
         .iter()
         .filter(|cluster| {
             cluster.surviving_count >= MUTATION_CLUSTER_MIN_SURVIVORS
-                || (cluster.surviving_count >= 2
-                    && cluster.total_mutants > 0
-                    && f64::from(cluster.surviving_count) / f64::from(cluster.total_mutants)
-                        >= 0.25)
+                || (cluster.surviving_count >= 1
+                    && cluster.priority_tier >= crate::mutants::PriorityTier::Security)
         })
         .collect();
     ranked_clusters.sort_by(|left, right| {
-        right.surviving_count.cmp(&left.surviving_count).then_with(|| left.file.cmp(&right.file))
+        right
+            .priority_score
+            .cmp(&left.priority_score)
+            .then_with(|| right.priority_tier.cmp(&left.priority_tier))
+            .then_with(|| right.surviving_count.cmp(&left.surviving_count))
+            .then_with(|| left.package.cmp(&right.package))
+            .then_with(|| left.file.cmp(&right.file))
+            .then_with(|| left.function_name.cmp(&right.function_name))
     });
     for cluster in ranked_clusters.into_iter().take(MUTATION_CLUSTER_TOP_MAX) {
-        let fp = sanitize_fingerprint("mutation:cluster", &cluster.file);
-        let metric = database::types::insights::InsightMetric::CodeFailureRate;
+        let fp = crate::mutants::cluster_fingerprint(
+            &cluster.package,
+            &cluster.file,
+            cluster.function_name.as_deref(),
+        );
+        let metric = database::types::insights::InsightMetric::MutationClusterSurvivors;
         let target = database::types::insights::InsightTarget::try_new(
             metric,
             database::types::insights::InsightScope::Project,
         )
-        .unwrap_or_else(|_| unreachable!("CodeFailureRate accepts Project scope"));
-        let survival_ratio = if cluster.total_mutants > 0 {
-            (f64::from(cluster.surviving_count) / f64::from(cluster.total_mutants)).clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
-        let baseline_value =
-            database::types::insights::MetricValue::try_new(metric, survival_ratio)
-                .unwrap_or_else(|_| unreachable!("clamped ratio is valid"));
+        .unwrap_or_else(|_| unreachable!("MutationClusterSurvivors accepts Project scope"));
+        let baseline_value = database::types::insights::MetricValue::try_new(
+            metric,
+            f64::from(cluster.surviving_count),
+        )
+        .unwrap_or_else(|_| unreachable!("u32 survivor count is non-negative finite"));
         let confidence =
-            make_confidence(0.70 + (f64::from(cluster.surviving_count.min(10)) * 0.025));
+            make_confidence(0.72 + (f64::from(cluster.surviving_count.min(10)) * 0.025));
         let rank_score = make_rank(
-            68.0 + f64::from(cluster.surviving_count.min(25)) * 1.5,
+            55.0 + f64::from(cluster.priority_score.min(120)),
             confidence,
             kind,
             &inputs.outcome_history,
         );
-        let mut details: Vec<String> = cluster
-            .sample_survivors
-            .iter()
-            .take(5)
-            .map(|item| sanitize_single_line(item, 220))
-            .collect();
-        details.insert(0, format!("package: {}", cluster.package));
-        let query = format!("file=\"{}\" package=\"{}\"", cluster.file, cluster.package);
+        let cluster_label = match cluster.function_name.as_deref() {
+            Some(fn_name) if !fn_name.trim().is_empty() => {
+                format!("{}::{}", cluster.file, fn_name.trim())
+            },
+            _ => cluster.file.clone(),
+        };
+        let survivor_noun =
+            if cluster.surviving_count == 1 { "surviving mutant" } else { "surviving mutants" };
+        let kinds_summary = if cluster.mutant_kinds.is_empty() {
+            String::new()
+        } else {
+            cluster
+                .mutant_kinds
+                .iter()
+                .take(4)
+                .map(|entry| format!("{} ({})", entry.kind, entry.count))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut details = vec![
+            format!("package: {}", cluster.package),
+            format!(
+                "priority: {} (score {})",
+                cluster.priority_tier.as_str(),
+                cluster.priority_score
+            ),
+        ];
+        if !kinds_summary.is_empty() {
+            details.push(format!("kinds: {kinds_summary}"));
+        }
+        if !cluster.exclude_re.is_empty() {
+            details.push(format!("exclude_re: {}", cluster.exclude_re));
+        }
+        for sample in cluster.sample_survivors.iter().take(4) {
+            details.push(sanitize_single_line(sample, 220));
+        }
+        let query = match cluster.function_name.as_deref() {
+            Some(fn_name) if !fn_name.trim().is_empty() => format!(
+                "package=\"{}\" file=\"{}\" function=\"{}\"",
+                cluster.package,
+                cluster.file,
+                fn_name.trim()
+            ),
+            _ => format!("package=\"{}\" file=\"{}\"", cluster.package, cluster.file),
+        };
         let link = format!("/projects/{}/mutants", inputs.project_slug);
         let evidence = make_evidence(
             &format!(
-                "{} surviving mutants clustered in {} (package {}, {:.0}% survival rate).",
+                "{} {} clustered in {} (package {}, {} priority).",
                 cluster.surviving_count,
-                cluster.file,
+                survivor_noun,
+                cluster_label,
                 cluster.package,
-                survival_ratio * 100.0
+                cluster.priority_tier.as_str(),
             ),
-            Some("surviving_mutants"),
+            Some("mutation_cluster_survivors"),
             Some(&query),
             Some(&link),
-            Some("Inspect surviving mutants"),
-            cluster.total_mutants.max(cluster.surviving_count),
+            Some("Inspect surviving mutant cluster"),
+            cluster.surviving_count,
             details,
         );
+        let exclude_hint = if cluster.exclude_re.is_empty() {
+            "exclude_re".to_owned()
+        } else {
+            format!("exclude_re '{}'", cluster.exclude_re)
+        };
         let options = make_options(vec![
             make_option(
-                &format!("Add targeted unit tests for surviving mutants in {}", cluster.file),
-                "Directly kills weak test assertions with minimal production risk; \
-                 modest test authoring time.",
+                &format!("Add behavioral or invariant test for {cluster_label}"),
+                &format!(
+                    "Directly kills all {} {} in this cluster with minimal production risk; \
+                     locks the contract against regressions.",
+                    cluster.surviving_count, survivor_noun
+                ),
                 database::types::insights::OptionEffort::Medium,
                 true,
             ),
             make_option(
-                "Strengthen domain types and assertions to remove untested branches",
-                "Eliminates whole classes of mutations by construction; \
-                 may require wider refactor.",
-                database::types::insights::OptionEffort::High,
+                &format!("Delete dead or unreachable branch in {cluster_label}"),
+                "Removes untested code paths permanently and shrinks maintenance surface; \
+                 verify no edge-case callers rely on the branch.",
+                database::types::insights::OptionEffort::Medium,
                 false,
             ),
             make_option(
-                "Document and exclude provably equivalent mutants in mutants.toml",
-                "Clears false-positive noise quickly; \
-                 must be reviewed carefully to avoid hiding real gaps.",
+                "Exclude as equivalent in .cargo/mutants.toml",
+                &format!(
+                    "Mutes provably equivalent mutants cleanly in git via {exclude_hint}; \
+                     review carefully so real test gaps are not hidden."
+                ),
                 database::types::insights::OptionEffort::Low,
                 false,
             ),
@@ -865,29 +927,31 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
             fingerprint: fp,
             target,
             title: make_title(&format!(
-                "Kill {} surviving mutants in {}",
-                cluster.surviving_count, cluster.file
+                "Kill {} {} in {cluster_label}",
+                cluster.surviving_count, survivor_noun
             )),
             summary: make_summary(&format!(
-                "Offline mutation testing found {} surviving mutants in {} ({}).",
-                cluster.surviving_count, cluster.file, cluster.package
+                "Offline mutation testing clustered {} actionable {} in {} ({}, {} priority).",
+                cluster.surviving_count,
+                survivor_noun,
+                cluster_label,
+                cluster.package,
+                cluster.priority_tier.as_str()
             )),
             action: make_action(&format!(
-                "Add behavioural tests covering the {} surviving mutants in {} (package {}).",
-                cluster.surviving_count, cluster.file, cluster.package
+                "Add a behavioral or invariant test covering the {} {} in {} (package {}).",
+                cluster.surviving_count, survivor_noun, cluster_label, cluster.package
             )),
             evidence,
             options,
             expected_impact: make_impact(&format!(
-                "Kill {} surviving mutants in {}",
-                cluster.surviving_count, cluster.package
+                "Kill {} {} in {cluster_label}",
+                cluster.surviving_count, survivor_noun
             )),
             confidence,
             rank_score,
             baseline_value,
-            baseline_sample_count: make_sample_count(
-                cluster.total_mutants.max(cluster.surviving_count),
-            ),
+            baseline_sample_count: make_sample_count(cluster.surviving_count),
         });
     }
 }
@@ -1977,13 +2041,6 @@ pub fn scan_cargo_log_for_cache_misses(
     worst
 }
 
-fn package_from_file(path: &str) -> String {
-    match path.split_once('/') {
-        Some((first, _)) if !first.is_empty() && first != "src" => first.to_owned(),
-        _ => "root".to_owned(),
-    }
-}
-
 fn subject_matches_identifier(subject: &str, identifier: &str) -> bool {
     if subject.eq_ignore_ascii_case(identifier) {
         return true;
@@ -2219,10 +2276,18 @@ async fn collect_project_inputs(
         });
     }
 
-    let mut mutation_by_file: std::collections::BTreeMap<String, MutationClusterSignal> =
-        std::collections::BTreeMap::new();
+    let priority_config = database::queries::projects::get_by_id(connection, project.id)
+        .await?
+        .as_ref()
+        .map_or_default(crate::mutants::PriorityConfig::from_project_row);
     let mutation_jobs =
         database::queries::runs::latest_completed_mutation_jobs(connection, project.id).await?;
+    let mut missed_by_key: std::collections::BTreeMap<
+        artifacts::mutants::MutantKey,
+        artifacts::mutants::SurvivingMutant,
+    > = std::collections::BTreeMap::new();
+    let mut total_mutants: u32 = 0;
+    let mut latest_run_id: Option<database::types::RunId> = None;
     for job in mutation_jobs.into_rows() {
         let Some(report) = crate::mutants::load_report(connection, &job).await? else {
             continue;
@@ -2230,34 +2295,52 @@ async fn collect_project_inputs(
         if report.baseline_failed {
             continue;
         }
-        let total = u32::try_from(report.total()).unwrap_or(u32::MAX);
+        latest_run_id = latest_run_id.or(Some(job.run_id));
+        total_mutants =
+            total_mutants.saturating_add(u32::try_from(report.total()).unwrap_or(u32::MAX));
         for mutant in report.missed_mutants {
-            let file = mutant.file.to_string();
-            let entry =
-                mutation_by_file.entry(file.clone()).or_insert_with(|| MutationClusterSignal {
-                    package: mutant.package.clone().unwrap_or_else(|| package_from_file(&file)),
-                    file,
-                    surviving_count: 0,
-                    total_mutants: total,
-                    sample_survivors: Vec::new(),
-                    run_id: Some(job.run_id),
-                });
-            if entry.run_id != Some(job.run_id) {
-                entry.total_mutants = entry.total_mutants.saturating_add(total);
-                entry.run_id = Some(job.run_id);
-            }
-            entry.surviving_count = entry.surviving_count.saturating_add(1);
-            if entry.sample_survivors.len() < 5 {
-                entry.sample_survivors.push(format!(
-                    "{}:{} {}",
-                    mutant.line(),
-                    mutant.column(),
-                    mutant.replacement
-                ));
+            if missed_by_key.len() < artifacts::mutants::OUTCOMES_MAX {
+                missed_by_key.entry(mutant.key()).or_insert(mutant);
             }
         }
     }
-    let mutation_clusters: Vec<MutationClusterSignal> = mutation_by_file.into_values().collect();
+    let all_missed: Vec<artifacts::mutants::SurvivingMutant> =
+        missed_by_key.into_values().collect();
+    let clustered_mutants = crate::mutants::cluster_survivors(
+        &all_missed,
+        &std::collections::BTreeSet::new(),
+        &priority_config,
+    );
+    let mutation_clusters: Vec<MutationClusterSignal> = clustered_mutants
+        .actionable
+        .into_iter()
+        .map(|cluster| MutationClusterSignal {
+            package: cluster.package,
+            file: cluster.file,
+            function_name: cluster.function_name,
+            surviving_count: cluster.survivor_count,
+            total_mutants,
+            priority_tier: cluster.priority_tier,
+            priority_score: cluster.priority_score,
+            mutant_kinds: cluster.mutant_kinds,
+            sample_survivors: cluster
+                .mutants
+                .iter()
+                .take(5)
+                .map(|item| {
+                    format!(
+                        "{}:{} {}",
+                        item.mutant.line(),
+                        item.mutant.column(),
+                        item.mutant.replacement
+                    )
+                })
+                .collect(),
+            sample_diffs: cluster.sample_diffs,
+            exclude_re: cluster.exclusion.exclude_re,
+            run_id: latest_run_id,
+        })
+        .collect();
 
     let mut sentinel_findings = Vec::new();
     for finding in &shared.sentinel_findings {
@@ -2313,6 +2396,21 @@ async fn sweep_project_on_connection(
         skipped: 0,
     };
     for suggestion in suggestions {
+        let (reflect_window_days, reflect_min_runs) = if suggestion.target.metric()
+            == database::types::insights::InsightMetric::MutationClusterSurvivors
+        {
+            (
+                database::types::insights::ReflectWindowDays::try_new(MUTATION_REFLECT_WINDOW_DAYS)
+                    .unwrap_or_else(|_| unreachable!("MUTATION_REFLECT_WINDOW_DAYS is valid")),
+                database::types::insights::ReflectMinRuns::try_new(MUTATION_REFLECT_MIN_RUNS)
+                    .unwrap_or_else(|_| unreachable!("MUTATION_REFLECT_MIN_RUNS is valid")),
+            )
+        } else {
+            (
+                database::types::insights::ReflectWindowDays::default_days(),
+                database::types::insights::ReflectMinRuns::default_runs(),
+            )
+        };
         let new_insight = database::queries::insights::NewInsight {
             project_id: project.id,
             signal_kind: suggestion.signal_kind,
@@ -2331,8 +2429,8 @@ async fn sweep_project_on_connection(
             baseline_window_end: window_end,
             baseline_sample_count: suggestion.baseline_sample_count,
             threshold_ratio: database::types::insights::ThresholdRatio::DEFAULT,
-            reflect_window_days: database::types::insights::ReflectWindowDays::default_days(),
-            reflect_min_runs: database::types::insights::ReflectMinRuns::default_runs(),
+            reflect_window_days,
+            reflect_min_runs,
             github_issue_number: None,
         };
         match database::queries::insights::upsert_suggested_insight(connection, &new_insight)
@@ -2464,11 +2562,20 @@ mod tests {
                 latest_corpus_files: Some(48),
             }],
             mutation_clusters: vec![super::MutationClusterSignal {
-                file: "database/src/queries/insights.rs".to_owned(),
                 package: "database".to_owned(),
+                file: "database/src/queries/insights.rs".to_owned(),
+                function_name: Some("check_bounds".to_owned()),
                 surviving_count: 6,
                 total_mutants: 18,
+                priority_tier: crate::mutants::PriorityTier::Core,
+                priority_score: 28,
+                mutant_kinds: vec![crate::mutants::MutantKindCount {
+                    kind: "BinaryOperator".to_owned(),
+                    count: 6,
+                }],
                 sample_survivors: vec!["120:5 replace > with >=".to_owned()],
+                sample_diffs: Vec::new(),
+                exclude_re: r"database/src/queries/insights\.rs:.*check_bounds".to_owned(),
                 run_id: None,
             }],
             cargo_cache_misses: vec![super::CargoCacheMissSignal {
@@ -2741,5 +2848,87 @@ mod tests {
             &penalized,
         );
         assert!(high.get() > low.get());
+    }
+
+    #[test]
+    fn mutation_suggestions_rank_by_priority_and_emit_three_stitch_loop_options() {
+        let inputs = super::SuggestionInputs {
+            project_slug: "garimpo".to_owned(),
+            summary: crate::performance::PerformanceSummary {
+                total_runs: 1,
+                run_p50_seconds: None,
+                run_p95_seconds: None,
+                queue_wait_p50_seconds: None,
+                queue_wait_p95_seconds: None,
+                total_terminal_jobs: 1,
+                infra_failures: 0,
+                code_failures: 0,
+                infra_failure_rate: 0.0,
+                code_failure_rate: 0.0,
+                flaky_pairs: 0,
+                evaluated_pairs: 0,
+                flaky_rate: 0.0,
+            },
+            check_duration_series: Vec::new(),
+            flaky_checks: Vec::new(),
+            fuzz_crashes: Vec::new(),
+            fuzz_targets: Vec::new(),
+            mutation_clusters: vec![
+                super::MutationClusterSignal {
+                    package: "misc".to_owned(),
+                    file: "misc/src/helper.rs".to_owned(),
+                    function_name: Some("parse_csv".to_owned()),
+                    surviving_count: 4,
+                    total_mutants: 20,
+                    priority_tier: crate::mutants::PriorityTier::Standard,
+                    priority_score: 12,
+                    mutant_kinds: vec![crate::mutants::MutantKindCount {
+                        kind: "BinaryOperator".to_owned(),
+                        count: 4,
+                    }],
+                    sample_survivors: vec!["12:4 replace == with !=".to_owned()],
+                    sample_diffs: Vec::new(),
+                    exclude_re: r"misc/src/helper\.rs:.*parse_csv".to_owned(),
+                    run_id: None,
+                },
+                super::MutationClusterSignal {
+                    package: "seal".to_owned(),
+                    file: "seal/src/lib.rs".to_owned(),
+                    function_name: Some("open".to_owned()),
+                    surviving_count: 4,
+                    total_mutants: 20,
+                    priority_tier: crate::mutants::PriorityTier::Security,
+                    priority_score: 37,
+                    mutant_kinds: vec![crate::mutants::MutantKindCount {
+                        kind: "BinaryOperator".to_owned(),
+                        count: 4,
+                    }],
+                    sample_survivors: vec!["42:8 replace == with !=".to_owned()],
+                    sample_diffs: Vec::new(),
+                    exclude_re: r"seal/src/lib\.rs:.*open".to_owned(),
+                    run_id: None,
+                },
+            ],
+            cargo_cache_misses: Vec::new(),
+            sentinel_findings: Vec::new(),
+            trace_anomalies: Vec::new(),
+            outcome_history: std::collections::BTreeMap::new(),
+        };
+
+        let suggestions = super::synthesize_suggestions(&inputs);
+        assert_eq!(suggestions.len(), 2);
+        assert!(suggestions[0].title.as_str().contains("seal/src/lib.rs::open"));
+        assert!(suggestions[1].title.as_str().contains("misc/src/helper.rs::parse_csv"));
+        assert_eq!(
+            suggestions[0].target.metric(),
+            database::types::insights::InsightMetric::MutationClusterSurvivors
+        );
+        assert!((suggestions[0].baseline_value.get() - 4.0).abs() < 1e-6);
+        let opts = suggestions[0].options.as_slice();
+        assert_eq!(opts.len(), 3);
+        assert!(opts[0].recommended());
+        assert!(opts[0].title().contains("behavioral or invariant test"));
+        assert!(opts[1].title().contains("Delete dead or unreachable branch"));
+        assert!(opts[2].title().contains(".cargo/mutants.toml"));
     }
 }

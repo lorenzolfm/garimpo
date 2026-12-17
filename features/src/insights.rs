@@ -231,15 +231,163 @@ pub fn evaluate_weekly_recheck(
     current
 }
 
+async fn measure_mutation_cluster_on_connection(
+    connection: &mut database::ReadConnection<'_>,
+    project_id: database::types::ProjectId,
+    fingerprint: Option<&database::types::insights::InsightFingerprint>,
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+) -> Result<crate::performance::TargetMeasurement, database::Error> {
+    type TargetKey = (Option<database::types::TargetId>, String);
+    assert!(window_end >= window_start);
+    let jobs = database::queries::runs::completed_mutation_jobs_in_window(
+        connection,
+        project_id,
+        window_start,
+        window_end,
+    )
+    .await?;
+    if jobs.is_empty() {
+        return Ok(crate::performance::TargetMeasurement::NoSamples);
+    }
+    let priority_config = database::queries::projects::get_by_id(connection, project_id)
+        .await?
+        .as_ref()
+        .map_or_default(crate::mutants::PriorityConfig::from_project_row);
+
+    let mut by_target: std::collections::BTreeMap<
+        TargetKey,
+        Vec<&database::queries::runs::JobRow>,
+    > = std::collections::BTreeMap::new();
+    for job in &jobs {
+        let key = (job.target_id, job.name.as_str().to_owned());
+        by_target.entry(key).or_default().push(job);
+    }
+
+    let mut mutants_by_key: std::collections::BTreeMap<
+        artifacts::mutants::MutantKey,
+        artifacts::mutants::SurvivingMutant,
+    > = std::collections::BTreeMap::new();
+    let mut evaluated_reports: u32 = 0;
+    let mut complete_cycle = false;
+
+    for target_jobs in by_target.into_values() {
+        let Some(latest) = target_jobs.first() else {
+            continue;
+        };
+        if let Some(latest_shard) = crate::mutants::job_shard(latest) {
+            let shard_count = latest_shard.count().get();
+            let mut seen_shards = std::collections::BTreeSet::new();
+            let mut loaded_shards = std::collections::BTreeSet::new();
+            for job in target_jobs {
+                let Some(shard) = crate::mutants::job_shard(job) else {
+                    continue;
+                };
+                if shard.count().get() != shard_count {
+                    continue;
+                }
+                if !seen_shards.insert(shard.index().get()) {
+                    continue;
+                }
+                let Some(report) = crate::mutants::load_report(connection, job).await? else {
+                    continue;
+                };
+                if report.baseline_failed {
+                    continue;
+                }
+                evaluated_reports = evaluated_reports.saturating_add(1);
+                loaded_shards.insert(shard.index().get());
+                for mutant in report.missed_mutants {
+                    if mutants_by_key.len() < artifacts::mutants::OUTCOMES_MAX {
+                        mutants_by_key.entry(mutant.key()).or_insert(mutant);
+                    }
+                }
+            }
+            if loaded_shards.len() == usize::try_from(shard_count).unwrap_or(usize::MAX) {
+                complete_cycle = true;
+            }
+        } else {
+            for job in target_jobs {
+                if crate::mutants::job_shard(job).is_some() {
+                    continue;
+                }
+                let Some(report) = crate::mutants::load_report(connection, job).await? else {
+                    continue;
+                };
+                if report.baseline_failed {
+                    continue;
+                }
+                evaluated_reports = evaluated_reports.saturating_add(1);
+                complete_cycle = true;
+                for mutant in report.missed_mutants {
+                    if mutants_by_key.len() < artifacts::mutants::OUTCOMES_MAX {
+                        mutants_by_key.entry(mutant.key()).or_insert(mutant);
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    if evaluated_reports == 0 {
+        return Ok(crate::performance::TargetMeasurement::NoSamples);
+    }
+
+    let deduped_mutants: Vec<artifacts::mutants::SurvivingMutant> =
+        mutants_by_key.into_values().collect();
+    let clustered = crate::mutants::cluster_survivors(
+        &deduped_mutants,
+        &std::collections::BTreeSet::new(),
+        &priority_config,
+    );
+    let remaining_survivors = if let Some(fp) = fingerprint {
+        if let Some(found) = clustered.actionable.iter().find(|cluster| cluster.fingerprint == *fp)
+        {
+            found.survivor_count
+        } else {
+            if !complete_cycle {
+                return Ok(crate::performance::TargetMeasurement::NoSamples);
+            }
+            0
+        }
+    } else {
+        if !complete_cycle {
+            return Ok(crate::performance::TargetMeasurement::NoSamples);
+        }
+        clustered.actionable_survivor_count
+    };
+    let value = database::types::insights::MetricValue::try_new(
+        database::types::insights::InsightMetric::MutationClusterSurvivors,
+        f64::from(remaining_survivors),
+    )
+    .unwrap_or_else(|_| unreachable!("u32 fits non-negative finite MutationClusterSurvivors"));
+    let sample_count = database::types::NonNegativeInteger::try_from(
+        i32::try_from(evaluated_reports).unwrap_or(i32::MAX),
+    )
+    .unwrap_or_else(|_| unreachable!("positive capped i32 fits NonNegativeInteger"));
+    Ok(crate::performance::TargetMeasurement::Measured { value, sample_count })
+}
+
 async fn measure_target_on_connection(
     connection: &mut database::ReadConnection<'_>,
     project_id: database::types::ProjectId,
+    fingerprint: Option<&database::types::insights::InsightFingerprint>,
     target: &database::types::insights::InsightTarget,
     window_start: time::OffsetDateTime,
     window_end: time::OffsetDateTime,
 ) -> Result<crate::performance::TargetMeasurement, database::Error> {
     assert!(window_end >= window_start);
     let metric = target.metric();
+    if metric == database::types::insights::InsightMetric::MutationClusterSurvivors {
+        return measure_mutation_cluster_on_connection(
+            connection,
+            project_id,
+            fingerprint,
+            window_start,
+            window_end,
+        )
+        .await;
+    }
     let needs_runs = matches!(
         metric,
         database::types::insights::InsightMetric::RunDurationP50
@@ -325,6 +473,7 @@ pub async fn create_insight_for_project(
         let (baseline_value, baseline_sample_count) = match measure_target_on_connection(
             connection,
             project.id,
+            None,
             &cloned.target,
             window_start,
             window_end,
@@ -790,6 +939,7 @@ pub async fn reflect_once(
                 } = measure_target_on_connection(
                     connection,
                     insight.project_id,
+                    insight.fingerprint.as_ref(),
                     &insight.target,
                     insight.tracking_started_at,
                     now,
@@ -847,6 +997,7 @@ pub async fn reflect_once(
                 } = measure_target_on_connection(
                     connection,
                     insight.project_id,
+                    insight.fingerprint.as_ref(),
                     &insight.target,
                     recent_start,
                     now,

@@ -95,6 +95,7 @@ pub struct OpenInsightWithProject {
 pub struct TrackingInsight {
     pub id: crate::types::InsightId,
     pub project_id: crate::types::ProjectId,
+    pub fingerprint: Option<crate::types::insights::InsightFingerprint>,
     pub target: crate::types::insights::InsightTarget,
     pub baseline_value: crate::types::insights::MetricValue,
     pub threshold_ratio: crate::types::insights::ThresholdRatio,
@@ -108,6 +109,7 @@ pub struct TrackingInsight {
 pub struct EvaluatedInsight {
     pub id: crate::types::InsightId,
     pub project_id: crate::types::ProjectId,
+    pub fingerprint: Option<crate::types::insights::InsightFingerprint>,
     pub target: crate::types::insights::InsightTarget,
     pub baseline_value: crate::types::insights::MetricValue,
     pub threshold_ratio: crate::types::insights::ThresholdRatio,
@@ -985,6 +987,7 @@ pub async fn list_tracking_insights(
         out.push(TrackingInsight {
             id: insight.id,
             project_id: insight.project_id,
+            fingerprint: insight.fingerprint,
             target: insight.target,
             baseline_value: insight.baseline_value,
             threshold_ratio: insight.threshold_ratio,
@@ -1065,6 +1068,7 @@ pub async fn list_evaluated_insights_due_for_recheck(
         out.push(EvaluatedInsight {
             id: insight.id,
             project_id: insight.project_id,
+            fingerprint: insight.fingerprint,
             target: insight.target,
             baseline_value: insight.baseline_value,
             threshold_ratio: insight.threshold_ratio,

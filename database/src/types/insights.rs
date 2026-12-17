@@ -137,6 +137,7 @@ insight_sql_enum! {
         InfraFailureRate => "infra_failure_rate",
         CodeFailureRate => "code_failure_rate",
         FlakyRate => "flaky_rate",
+        MutationClusterSurvivors => "mutation_cluster_survivors",
     }
 }
 
@@ -157,7 +158,7 @@ impl InsightMetric {
     pub const fn allows_scope_kind(self, kind: InsightScopeKind) -> bool {
         match self {
             Self::WorkerUtilisation => matches!(kind, InsightScopeKind::Machine),
-            Self::RunDurationP50 | Self::RunDurationP95 => {
+            Self::RunDurationP50 | Self::RunDurationP95 | Self::MutationClusterSurvivors => {
                 matches!(kind, InsightScopeKind::Project)
             },
             Self::JobDurationP50

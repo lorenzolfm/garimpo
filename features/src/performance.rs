@@ -1068,6 +1068,7 @@ pub fn compute_target_metric(
                 ))
             }
         },
+        database::types::insights::InsightMetric::MutationClusterSurvivors => None,
     };
     match measured {
         Some((raw_value, sample_count)) => {

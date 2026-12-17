@@ -1056,6 +1056,27 @@ pub async fn latest_completed_mutation_jobs(
     mutation_jobs_by_state(connection, project_id, &[crate::types::JobState::Succeeded]).await
 }
 
+pub async fn completed_mutation_jobs_in_window(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+) -> Result<Vec<JobRow>, crate::Error> {
+    assert!(window_end >= window_start);
+    crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
+        .filter(crate::schema::jobs::state.eq(crate::types::JobState::Succeeded))
+        .filter(crate::schema::runs::trigger_event.ne(crate::types::RunTriggerEvent::PullRequest))
+        .filter(crate::schema::jobs::finished_at.ge(window_start))
+        .filter(crate::schema::jobs::finished_at.le(window_end))
+        .order((crate::schema::jobs::run_id.desc(), crate::schema::jobs::id.desc()))
+        .select(JobRow::as_select())
+        .load_up_to(connection, nonzero_u16(JOBS_PER_RUN_MAX))
+        .await
+}
+
 async fn mutation_jobs_by_state(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
