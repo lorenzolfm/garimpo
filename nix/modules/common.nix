@@ -130,6 +130,26 @@ let
     "|"
   ];
 
+  presetValues = [
+    "dedicated"
+    "workstation"
+  ];
+
+  resolveWorkstationMode =
+    preset: fallback:
+    if preset == null then
+      let
+        fallbackIsBool = builtins.isBool fallback;
+      in
+      assert lib.assertMsg fallbackIsBool "resolveWorkstationMode: fallback must be a bool";
+      fallback
+    else if preset == "workstation" then
+      true
+    else if preset == "dedicated" then
+      false
+    else
+      throw "resolveWorkstationMode: unsupported preset ${toString preset}";
+
   sharedOptions =
     {
       self,
@@ -138,6 +158,19 @@ let
     }:
     {
       enable = lib.mkEnableOption "garimpo-worker CI and fuzzing agent";
+
+      preset = lib.mkOption {
+        type = lib.types.nullOr (lib.types.enum presetValues);
+        default = null;
+        example = "dedicated";
+        description = ''
+          Role preset applying overridable lib.mkDefault values. "dedicated" is an
+          always-on build and fuzz machine: no availability gate, maxConcurrency 2,
+          and uncapped resource priority. "workstation" is a daily-driver desktop
+          or laptop: low CPU and IO priority behind the availability gate with a
+          root disk ceiling. null keeps every option at its plain default.
+        '';
+      };
 
       package = lib.mkOption {
         type = lib.types.package;
@@ -247,6 +280,31 @@ let
         description = "Additional environment variables passed to garimpo-worker.";
       };
     };
+
+  sharedPresetConfig =
+    cfg:
+    assert lib.assertMsg (builtins.isAttrs cfg) "sharedPresetConfig: cfg must be an attrset";
+    let
+      isPreset =
+        target:
+        assert lib.assertMsg (
+          cfg.preset == null || builtins.elem cfg.preset presetValues
+        ) "sharedPresetConfig: unsupported preset ${toString cfg.preset}";
+        cfg.preset == target;
+    in
+    lib.mkMerge [
+      (lib.mkIf (isPreset "dedicated") {
+        maxConcurrency = lib.mkDefault 2;
+        availabilityGate.enable = lib.mkDefault false;
+      })
+      (lib.mkIf (isPreset "workstation") {
+        maxConcurrency = lib.mkDefault 1;
+        availabilityGate = {
+          enable = lib.mkDefault true;
+          maxRootDiskPercent = lib.mkDefault 85;
+        };
+      })
+    ];
 
   sharedAssertions =
     cfg:
@@ -571,6 +629,7 @@ let
       tokenMode,
       runtimeInputs ? [ ],
       preLaunch ? "",
+      preExec ? "",
       extraExports ? { },
     }:
     assert lib.assertMsg (isSafeIdentifier name)
@@ -654,6 +713,7 @@ let
       "mkLauncherScript: runtimeInputs must be a list";
     assert lib.assertMsg (builtins.isString preLaunch)
       "mkLauncherScript: preLaunch must be a bash string";
+    assert lib.assertMsg (builtins.isString preExec) "mkLauncherScript: preExec must be a string";
     assert lib.assertMsg (
       builtins.isAttrs extraExports
       && lib.all isEnvVarName (builtins.attrNames extraExports)
@@ -716,6 +776,8 @@ let
           args+=(${lib.escapeShellArg arg})
         '') cfg.extraArgs}
 
+        ${preExec}
+
         exec ${lib.escapeShellArg (lib.getExe cfg.package)} "''${args[@]}"
       '';
     };
@@ -743,6 +805,8 @@ in
     isCpuQuota
     escapeEre
     sharedOptions
+    sharedPresetConfig
+    resolveWorkstationMode
     sharedAssertions
     sharedGateOptions
     sharedGateAssertions
