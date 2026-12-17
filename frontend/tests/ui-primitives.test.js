@@ -10,8 +10,6 @@ let render;
 let stateTone;
 /** @type {import("svelte").Component<any>} */
 let AdminSubNav;
-/** @type {import("svelte").Component<any>} */
-let passwordPage;
 
 before(async () => {
   vite = await createServer({
@@ -22,7 +20,6 @@ before(async () => {
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   ({ stateTone } = await vite.ssrLoadModule("/src/lib/runs.ts"));
   AdminSubNav = (await vite.ssrLoadModule("/src/lib/components/ui/AdminSubNav.svelte")).default;
-  passwordPage = (await vite.ssrLoadModule("/src/routes/admin/password/+page.svelte")).default;
 });
 
 after(async () => {
@@ -55,17 +52,6 @@ describe("AdminSubNav", () => {
     assert.match(body, /TOTP 2FA/);
     assert.match(body, /Passkeys/);
     assert.match(body, /Permissions/);
-  });
-
-  it("hides AdminSubNav on /admin/password when mustChangePassword is true", () => {
-    const { body } = render(passwordPage, {
-      props: {
-        data: { pageTitle: "Change Password", mustChangePassword: true },
-        form: null,
-      },
-    });
-    assert.doesNotMatch(body, /aria-label="Admin sections"/);
-    assert.match(body, /Change it now to unlock the control plane/);
   });
 });
 

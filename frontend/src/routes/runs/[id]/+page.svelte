@@ -15,7 +15,6 @@
     Button,
     LiveRefreshControl,
     PageHeader,
-    SectionHeading,
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
@@ -414,24 +413,24 @@
     {statusAnnouncement}
   </span>
 
-  <div>
-    <a
-      href="/runs"
-      class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded-control px-2 text-xs
-             font-medium text-fg-secondary transition-colors hover:bg-surface-subtle
-             hover:text-fg-primary"
-    >
-      ← Runs
-    </a>
-  </div>
-
   <PageHeader title={`Run #${run.id}`}>
+    {#snippet eyebrow()}
+      <a
+        href="/runs"
+        class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded-control px-2 font-mono
+               text-xs font-medium text-fg-secondary transition-colors hover:bg-surface-elevated
+               hover:text-fg-primary"
+      >
+        ← Runs
+      </a>
+    {/snippet}
+
     <span class="block font-mono text-xs text-fg-secondary">
       {#if data.project}
         <a
           href={`/projects/${data.project.slug}`}
-          class="underline-offset-2 transition-colors hover:text-fg-primary hover:underline"
-          >{data.project.slug}</a
+          class="rounded-sm underline-offset-2 transition-colors hover:text-fg-primary
+                 hover:underline">{data.project.slug}</a
         >
       {:else}
         project {run.projectId}
@@ -441,7 +440,7 @@
       {#if data.project}
         <a
           href={`https://github.com/${data.project.repository}/commit/${run.headSha}`}
-          class="transition-colors hover:text-fg-primary"
+          class="rounded-sm text-accent transition-colors hover:text-accent-hover"
           rel="noreferrer"
           target="_blank">{shortSha(run.headSha)}</a
         >
@@ -451,7 +450,7 @@
       · {runTriggerLabel(run.trigger)} by {run.actor}{#if run.priority}
         · {run.priority} priority{/if}
     </span>
-    <span class="mt-1 block text-xs text-fg-muted">
+    <span class="mt-1 block font-mono text-xs text-fg-muted">
       created {formatTime(run.createdAt)} · took {formatDuration(
         run.startedAt,
         run.finishedAt,
@@ -474,6 +473,7 @@
         <StatusBadge
           tone={runTone}
           label={incomplete ? jobStateLabel("incomplete") : runStateLabel(run.state)}
+          size="sm"
         />
         {#if data.project?.mode === "shadow"}
           <StatusBadge tone="info" label="shadow" size="sm" live={false} />
@@ -481,13 +481,15 @@
         {#if connection === "ended"}
           <span class="font-mono text-xs text-fg-muted">stream ended</span>
         {:else if connection === "disconnected"}
-          <StatusBadge tone="error" label="disconnected" size="sm" live={true} />
-          <div class="flex flex-wrap items-center gap-2">
+          <span class="font-mono text-xs text-fg-muted" aria-live="polite">
+            <span class="text-status-error-dot">●</span> disconnected
+          </span>
+          <div class="flex items-center gap-2">
             <Button
               href={`/login?next=${encodeURIComponent(`/runs/${data.run.id}`)}`}
               variant="secondary"
               size="sm"
-              class="min-h-9 hover:border-accent/60 hover:text-accent"
+              class="min-h-9"
             >
               Sign in again
             </Button>
@@ -537,26 +539,25 @@
                   };
                 }}
               >
-                <button
+                <Button
                   type="submit"
+                  variant="danger"
+                  size="sm"
+                  class="min-h-9"
                   disabled={submittingCancel}
-                  class="inline-flex min-h-9 items-center rounded-control border
-                         border-status-error-border bg-status-error-bg px-3.5 text-xs font-medium
-                         text-status-error-text transition-colors hover:border-status-error-dot/60
-                         disabled:cursor-not-allowed disabled:opacity-60"
                 >
                   {submittingCancel ? "Cancelling…" : "Confirm cancel"}
-                </button>
+                </Button>
               </form>
               <button
                 bind:this={keepRunningButton}
                 type="button"
                 disabled={submittingCancel}
                 onclick={() => void dismissCancelConfirmation()}
-                class="inline-flex min-h-9 items-center rounded-control border
-                       border-border-default bg-surface-subtle px-3.5 text-xs font-medium
-                       text-fg-primary transition-colors hover:border-border-strong
-                       hover:bg-surface-elevated disabled:cursor-not-allowed disabled:opacity-60"
+                class="inline-flex min-h-9 items-center rounded-control border border-border-default
+                       bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary
+                       transition-colors hover:border-border-strong hover:bg-surface
+                       disabled:cursor-not-allowed disabled:opacity-60"
               >
                 Keep running
               </button>
@@ -567,8 +568,9 @@
               type="button"
               onclick={() => void openCancelConfirmation()}
               class="inline-flex min-h-9 items-center rounded-control border border-border-default
-                     bg-surface-subtle px-3.5 text-xs font-medium text-fg-primary transition-colors
-                     hover:border-status-error-border hover:text-status-error-text"
+                     bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary
+                     transition-colors hover:border-status-error-border
+                     hover:text-status-error-text"
             >
               Cancel run
             </button>
@@ -592,13 +594,18 @@
     {@const fuzzSummary = data.fuzzSummaries?.[job.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
-    <SurfaceCard id={`job-${job.id}`} padding="none" class="scroll-mt-20 overflow-hidden">
+    <SurfaceCard
+      as="article"
+      id={`job-${job.id}`}
+      padding="none"
+      class="scroll-mt-20 overflow-hidden"
+    >
       <header
-        class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-5
-               py-3.5"
+        class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle
+               bg-surface-header/60 px-5 py-3"
       >
-        <div class="flex flex-wrap items-center gap-3 wrap-anywhere">
-          <SectionHeading title={job.name} />
+        <div class="flex flex-wrap items-center gap-2.5">
+          <h2 class="font-mono text-sm font-semibold wrap-anywhere text-fg-primary">{job.name}</h2>
           <StatusBadge
             tone={stateTone(job.state)}
             label={jobStateLabel(job.state)}
@@ -625,8 +632,8 @@
             aria-label={copyButtonAriaLabel(copyFeedback, job.id, job.name)}
             onclick={() => void copyLogs(job)}
             class="inline-flex min-h-9 items-center gap-1.5 rounded-control border
-                   border-border-default bg-surface-subtle px-3 text-xs font-medium text-fg-primary
-                   transition-colors hover:border-border-strong hover:bg-surface-elevated
+                   border-border-default bg-surface-elevated px-3 text-xs font-medium
+                   text-fg-primary transition-colors hover:border-border-strong hover:bg-surface
                    disabled:cursor-not-allowed disabled:opacity-50"
           >
             <svg
@@ -674,10 +681,10 @@
                 type="submit"
                 disabled={rerunningJobId !== null}
                 aria-label={`Rerun job ${job.name}`}
-                class="inline-flex min-h-9 items-center rounded-control border border-accent/50
-                       bg-accent/5 px-3 text-xs font-medium text-accent transition-colors
-                       hover:border-accent hover:bg-accent/15 disabled:cursor-not-allowed
-                       disabled:opacity-50"
+                class="inline-flex min-h-9 items-center rounded-control border
+                       border-status-warning-border bg-status-warning-bg px-3 text-xs font-medium
+                       text-status-warning-text transition-colors hover:border-accent
+                       hover:bg-surface-elevated disabled:cursor-not-allowed disabled:opacity-50"
               >
                 {rerunningJobId === job.id ? "Rerunning…" : "Rerun job"}
               </button>

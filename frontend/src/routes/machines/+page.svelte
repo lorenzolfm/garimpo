@@ -8,7 +8,7 @@
     DataTable,
     LiveRefreshControl,
     PageHeader,
-    SelectInput,
+    Select,
     StatusBadge,
     SurfaceCard,
     TextInput,
@@ -285,13 +285,14 @@
         />
         <Button
           type="submit"
+          variant="primary"
+          size="sm"
           form="machine-controls"
           name={pairingPanelOpen ? "hide" : "pair"}
           disabled={pending !== null}
           id="toggle-pairing-btn"
           aria-expanded={pairingPanelOpen}
           aria-controls="pairing-panel"
-          size="sm"
           class="min-h-9 font-mono"
         >
           {pairingPanelOpen ? "Hide pairing panel" : "Pair machine"}
@@ -301,131 +302,149 @@
   </PageHeader>
 
   {#if pairingPanelOpen}
-    <section
-      id="pairing-panel"
-      aria-label="Create pairing token"
-      class="surface-card space-y-4 rounded-card border border-border-subtle p-5"
-    >
-      <div class="flex items-center justify-between">
-        <h2 class="text-sm font-semibold text-fg-primary">Create pairing token</h2>
-      </div>
-
-      <form
-        method="POST"
-        action="?/pair"
-        class="grid grid-cols-1 items-end gap-3 md:grid-cols-12"
-        use:enhance={submit({ action: "pair" })}
-      >
-        <TextInput
-          id="machine-name"
-          name="machineName"
-          type="text"
-          label="Machine name"
-          size="sm"
-          mono
-          required
-          placeholder="homelab-3"
-          maxlength={WORKER_NAME_SIZE_MAX}
-          disabled={pending?.action === "pair"}
-          bind:value={pairMachineName}
-          wrapperClass="md:col-span-4"
-        />
-
-        <TextInput
-          id="machine-labels"
-          name="labels"
-          type="text"
-          label="Labels"
-          size="sm"
-          mono
-          placeholder="homelab, nix"
-          maxlength={LABELS_INPUT_MAX}
-          disabled={pending?.action === "pair"}
-          bind:value={pairLabels}
-          wrapperClass="md:col-span-4"
-        />
-
-        <SelectInput
-          id="token-ttl"
-          name="ttl"
-          label="TTL"
-          size="sm"
-          class="font-mono"
-          disabled={pending?.action === "pair"}
-          bind:value={pairTtl}
-          wrapperClass="md:col-span-2"
-        >
-          <option value="15m">15m</option>
-          <option value="1h">1h</option>
-          <option value="24h">24h</option>
-        </SelectInput>
-
-        <div class="md:col-span-2">
-          <Button type="submit" size="sm" fullWidth disabled={pending !== null} class="font-mono">
-            {pending?.action === "pair" ? "Creating…" : "Create token"}
-          </Button>
+    <section id="pairing-panel" aria-label="Create pairing token">
+      <SurfaceCard as="div" padding="sm" class="space-y-4">
+        <div class="flex items-center justify-between">
+          <h2 class="text-sm font-semibold text-fg-primary">Create pairing token</h2>
         </div>
-      </form>
 
-      {#if failure?.action === "pair"}
-        <AlertBanner tone="error" class="px-3 py-2 text-xs">
-          {failure.problem}
-        </AlertBanner>
-      {/if}
-
-      {#if pairingToken}
-        {@const issued = pairingToken}
-        <div
-          role="group"
-          aria-label="Issued pairing token"
-          class="flex flex-col justify-between gap-3 rounded-lg border border-status-ok-border
-                 bg-status-ok-bg px-4 py-3 md:flex-row md:items-center"
+        <form
+          method="POST"
+          action="?/pair"
+          class="grid grid-cols-1 items-end gap-3 md:grid-cols-12"
+          use:enhance={submit({ action: "pair" })}
         >
-          <div class="flex flex-wrap items-center gap-3">
-            <span
-              aria-hidden="true"
-              class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-status-ok-dot"
-            ></span>
-            <code class="break-all font-mono text-xs font-medium text-status-ok-text">
-              {pairingToken.token}
-            </code>
-            <span
-              class="font-mono text-[11px] text-fg-secondary"
-              title={formatTime(pairingToken.expiresAt)}
+          <div class="space-y-1.5 md:col-span-4">
+            <label
+              for="machine-name"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
             >
-              {now ? formatExpiryCountdown(issued.expiresAt, now) : issued.expiresAt}
-            </span>
-          </div>
-          <div class="flex flex-wrap items-center gap-2">
-            <code
-              class="rounded border border-border-default bg-canvas px-2 py-1 font-mono text-[11px]
-                     text-fg-secondary"
-            >
-              {workerCommand(pairingToken.machineName)}
-            </code>
-            <Button
-              type="button"
-              id="copy-token-btn"
-              variant="secondary"
+              Machine name
+            </label>
+            <TextInput
+              id="machine-name"
+              name="machineName"
+              type="text"
               size="sm"
-              class="font-mono"
-              onclick={() => void copy.copy(issued.tokenId, issued.token)}
+              mono
+              required
+              placeholder="homelab-3"
+              maxlength={WORKER_NAME_SIZE_MAX}
+              disabled={pending?.action === "pair"}
+              bind:value={pairMachineName}
+            />
+          </div>
+
+          <div class="space-y-1.5 md:col-span-4">
+            <label
+              for="machine-labels"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
             >
-              {copyLabel}
-            </Button>
+              Labels
+            </label>
+            <TextInput
+              id="machine-labels"
+              name="labels"
+              type="text"
+              size="sm"
+              mono
+              placeholder="homelab, nix"
+              maxlength={LABELS_INPUT_MAX}
+              disabled={pending?.action === "pair"}
+              bind:value={pairLabels}
+            />
+          </div>
+
+          <div class="space-y-1.5 md:col-span-2">
+            <label
+              for="token-ttl"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              TTL
+            </label>
+            <Select
+              id="token-ttl"
+              name="ttl"
+              size="sm"
+              disabled={pending?.action === "pair"}
+              bind:value={pairTtl}
+              class="font-mono"
+            >
+              <option value="15m">15m</option>
+              <option value="1h">1h</option>
+              <option value="24h">24h</option>
+            </Select>
+          </div>
+
+          <div class="md:col-span-2">
             <Button
               type="submit"
-              form="machine-controls"
-              name="dismiss"
-              variant="secondary"
+              variant="primary"
               size="sm"
+              fullWidth
+              disabled={pending !== null}
               class="font-mono"
             >
-              Dismiss
+              {pending?.action === "pair" ? "Creating…" : "Create token"}
             </Button>
           </div>
-        </div>
-      {/if}
+        </form>
+
+        {#if failure?.action === "pair"}
+          <AlertBanner tone="error">{failure.problem}</AlertBanner>
+        {/if}
+
+        {#if pairingToken}
+          {@const issued = pairingToken}
+          <div
+            role="group"
+            aria-label="Issued pairing token"
+            class="flex flex-col justify-between gap-3 rounded-lg border border-status-ok-border
+                   bg-status-ok-bg px-4 py-3 md:flex-row md:items-center"
+          >
+            <div class="flex flex-wrap items-center gap-3">
+              <span class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-status-ok-dot"></span>
+              <code class="break-all font-mono text-xs font-medium text-status-ok-text">
+                {pairingToken.token}
+              </code>
+              <span
+                class="font-mono text-[11px] text-fg-secondary"
+                title={formatTime(pairingToken.expiresAt)}
+              >
+                {now ? formatExpiryCountdown(issued.expiresAt, now) : issued.expiresAt}
+              </span>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <code
+                class="rounded border border-border-default bg-canvas px-2 py-1 font-mono
+                       text-[11px] text-fg-secondary"
+              >
+                {workerCommand(pairingToken.machineName)}
+              </code>
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                id="copy-token-btn"
+                onclick={() => void copy.copy(issued.tokenId, issued.token)}
+                class="font-mono"
+              >
+                {copyLabel}
+              </Button>
+              <Button
+                type="submit"
+                variant="secondary"
+                size="sm"
+                form="machine-controls"
+                name="dismiss"
+                class="font-mono"
+              >
+                Dismiss
+              </Button>
+            </div>
+          </div>
+        {/if}
+      </SurfaceCard>
     </section>
   {/if}
 
@@ -433,15 +452,17 @@
     <AlertBanner tone="error">
       {rowError}
       {#snippet action()}
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           onclick={() => {
             failure = null;
           }}
-          class="font-mono text-xs text-status-error-text underline-offset-2 hover:underline"
+          class="font-mono"
         >
           Dismiss
-        </button>
+        </Button>
       {/snippet}
     </AlertBanner>
   {/if}
@@ -449,10 +470,11 @@
   {#if data.problem}
     <AlertBanner tone="error">Could not list machines: {data.problem}</AlertBanner>
   {:else if data.workers.length === 0}
-    <SurfaceCard>
-      <p class="text-sm leading-relaxed text-fg-secondary">
-        No machines enrolled yet. Use
-        <strong class="font-medium text-fg-primary">Pair machine</strong>
+    <SurfaceCard as="div" padding="sm">
+      <p class="text-sm text-fg-secondary">
+        No machines enrolled yet. Use <strong class="font-medium text-fg-primary"
+          >Pair machine</strong
+        >
         above or create a pairing token with
         <code class="font-mono text-fg-primary">garimpo admin pairing-token create</code>
         and pass it to <code class="font-mono text-fg-primary">garimpo-worker</code> via
@@ -468,7 +490,7 @@
         {@const isRevoked = worker.status === "revoked"}
         <tr
           class={[
-            "transition-colors hover:bg-surface-elevated/60",
+            "transition-colors hover:bg-surface-subtle",
             isEditing && "bg-surface-elevated/40",
           ]}
         >
@@ -553,7 +575,7 @@
                     disabled={busy}
                     class="rounded border border-status-error-border bg-status-error-bg px-2 py-1
                            font-mono text-[11px] font-medium text-status-error-text
-                           transition-colors hover:border-status-error-dot/60
+                           transition-colors hover:border-status-error-dot/50
                            disabled:cursor-not-allowed disabled:opacity-50"
                   >
                     {pending?.action === "revoke" && pending.id === worker.id
@@ -651,10 +673,12 @@
                   <div class="flex flex-wrap items-center gap-4">
                     <div class="flex items-center gap-2">
                       <label for={`edit-slots-${worker.id}`} class={editLabelClass}> Slots </label>
-                      <input
+                      <TextInput
                         id={`edit-slots-${worker.id}`}
                         name="maxConcurrency"
                         type="text"
+                        size="sm"
+                        mono
                         inputmode="numeric"
                         required
                         disabled={busy}
@@ -662,46 +686,50 @@
                         aria-invalid={activeEditErrors?.fieldErrors.maxConcurrency
                           ? "true"
                           : undefined}
-                        class="w-20 rounded-control border border-border-default bg-canvas
-                               px-2.5 py-1 font-mono text-xs text-fg-primary
-                               transition-colors focus:border-accent/60"
+                        class="max-w-20"
                       />
                     </div>
                     <div class="flex items-center gap-2">
                       <label for={`edit-labels-${worker.id}`} class={editLabelClass}>
                         Labels
                       </label>
-                      <input
+                      <TextInput
                         id={`edit-labels-${worker.id}`}
                         name="labels"
                         type="text"
+                        size="sm"
+                        mono
                         placeholder="homelab, nix"
                         disabled={busy}
                         maxlength={LABELS_INPUT_MAX}
                         bind:value={row.labels}
                         aria-invalid={activeEditErrors?.fieldErrors.labels ? "true" : undefined}
-                        class="w-64 rounded-control border border-border-default bg-canvas
-                               px-2.5 py-1 font-mono text-xs text-fg-primary
-                               placeholder:text-fg-muted transition-colors focus:border-accent/60"
+                        class="max-w-64"
                       />
                     </div>
                   </div>
 
                   <div class="flex items-center gap-2">
-                    <Button type="submit" size="sm" disabled={busy} class="py-1 font-mono">
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      disabled={busy}
+                      class="font-mono"
+                    >
                       {pending?.action === "update" && pending.id === worker.id
                         ? "Saving…"
                         : "Save"}
                     </Button>
                     <Button
                       type="submit"
+                      variant="secondary"
+                      size="sm"
                       form="machine-controls"
                       name="cancel"
                       formnovalidate
-                      variant="secondary"
-                      size="sm"
                       disabled={busy}
-                      class="py-1 font-mono"
+                      class="font-mono"
                     >
                       Cancel
                     </Button>

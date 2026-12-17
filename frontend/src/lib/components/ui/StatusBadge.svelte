@@ -78,7 +78,7 @@
 <span
   role={live ? "status" : undefined}
   class={[
-    "inline-flex items-center rounded-full border",
+    "inline-flex items-center rounded-full border whitespace-nowrap",
     resolved.sizeStyle.container,
     resolved.toneStyle.container,
   ]}

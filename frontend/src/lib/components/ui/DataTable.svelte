@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
+  import SurfaceCard from "./SurfaceCard.svelte";
 
   export type DataTableAlign = "left" | "right";
 
@@ -14,7 +15,6 @@
   export type DataTableDensity = "default" | "compact";
 
   interface DataTableDensityStyle {
-    readonly wrapper: string;
     readonly thead: string;
     readonly headerCell: string;
     readonly tbody: string;
@@ -42,18 +42,16 @@
 
   const densityStyles: Record<DataTableDensity, DataTableDensityStyle> = {
     default: {
-      wrapper: "overflow-x-auto rounded-card border border-border-subtle bg-surface",
       thead:
-        "border-b border-border-subtle bg-surface-elevated/60 " +
-        "font-mono text-xs uppercase tracking-wider text-fg-muted",
+        "border-b border-border-subtle bg-surface-header/70 font-mono text-[11px] font-medium " +
+        "uppercase tracking-wider text-fg-muted",
       headerCell: "px-4 py-3",
       tbody: "divide-y divide-border-subtle",
     },
     compact: {
-      wrapper: "overflow-x-auto rounded-card border border-border-subtle bg-surface",
       thead:
-        "border-b border-border-subtle bg-surface-elevated/60 " +
-        "font-mono text-[11px] uppercase tracking-wider text-fg-muted",
+        "border-b border-border-subtle bg-surface-header/70 font-mono text-[11px] font-medium " +
+        "uppercase tracking-wider text-fg-muted",
       headerCell: "px-4 py-2.5",
       tbody: "divide-y divide-border-subtle",
     },
@@ -110,27 +108,36 @@
   });
 </script>
 
-<div class={[style.wrapper, className]}>
-  <table class="w-full text-left text-sm">
-    <caption
-      class={captionVisible
-        ? "border-b border-border-subtle bg-surface-elevated/60 px-4 py-2.5 text-left text-xs " +
-          "font-medium text-fg-secondary"
-        : "sr-only"}
-    >
-      {caption}
-    </caption>
-    <thead class={style.thead}>
-      <tr>
-        {#each columns as column}
-          <th scope="col" class={[style.headerCell, resolveAlignClass(column.align), column.class]}>
-            {column.label}
-          </th>
-        {/each}
-      </tr>
-    </thead>
-    <tbody class={style.tbody}>
-      {@render children()}
-    </tbody>
-  </table>
-</div>
+<SurfaceCard
+  as="div"
+  padding="none"
+  class={className ? `overflow-hidden ${className}` : "overflow-hidden"}
+>
+  <div class="overflow-x-auto">
+    <table class="w-full border-collapse text-left text-sm">
+      <caption
+        class={captionVisible
+          ? "border-b border-border-subtle bg-surface-header/50 px-4 py-2.5 text-left text-xs " +
+            "font-medium text-fg-secondary"
+          : "sr-only"}
+      >
+        {caption}
+      </caption>
+      <thead class={style.thead}>
+        <tr>
+          {#each columns as column}
+            <th
+              scope="col"
+              class={[style.headerCell, resolveAlignClass(column.align), column.class]}
+            >
+              {column.label}
+            </th>
+          {/each}
+        </tr>
+      </thead>
+      <tbody class={style.tbody}>
+        {@render children()}
+      </tbody>
+    </table>
+  </div>
+</SurfaceCard>

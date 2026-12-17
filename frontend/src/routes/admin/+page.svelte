@@ -1,11 +1,9 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import {
-    AdminSubNav,
     AlertBanner,
     Button,
     DataTable,
-    PageHeader,
     SectionHeading,
     StatusBadge,
     SurfaceCard,
@@ -55,76 +53,140 @@
 </script>
 
 <div class="space-y-8">
-  <PageHeader title="Admin & Crons">
-    Manage account security settings, inspect permissions, and control background crons.
-    {#snippet status()}
-      <AdminSubNav current="/admin" />
-    {/snippet}
-  </PageHeader>
-
-  <div class="grid gap-5 md:grid-cols-3">
-    <SurfaceCard class="flex flex-col justify-between">
-      <div>
-        <SectionHeading title="Account" />
-        <p class="mt-3 break-all font-mono text-xs text-fg-primary">{data.publicId}</p>
+  <section aria-label="Security Overview" class="grid grid-cols-1 gap-5 md:grid-cols-3">
+    <SurfaceCard padding="sm" class="flex flex-col justify-between gap-4">
+      <div class="space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <SectionHeading title="Account" level="h2" />
+          <svg
+            aria-hidden="true"
+            class="h-4 w-4 shrink-0 text-fg-muted"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <rect width="18" height="14" x="3" y="5" rx="2" />
+            <circle cx="9" cy="12" r="2" />
+            <path d="M15 10h2" />
+            <path d="M15 14h2" />
+          </svg>
+        </div>
+        <p class="font-mono text-xs text-fg-secondary">
+          ID:
+          <code
+            class="break-all rounded-control border border-border-subtle bg-surface-header px-1.5
+                   py-0.5 text-fg-primary"
+          >
+            {data.publicId}
+          </code>
+        </p>
       </div>
-      <div class="mt-4">
+      <div>
         <a
           href="/admin/password"
-          class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
-                 hover:text-accent-hover"
+          class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
+                 text-accent transition-colors hover:text-accent-hover"
         >
           Change password &rarr;
         </a>
       </div>
     </SurfaceCard>
 
-    <SurfaceCard class="flex flex-col justify-between">
-      <div>
-        <SectionHeading title="Two-Factor Auth (TOTP)" />
-        <p class="mt-3 text-sm leading-relaxed text-fg-secondary">
+    <SurfaceCard padding="sm" class="flex flex-col justify-between gap-4">
+      <div class="space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <SectionHeading title="Two-Factor Auth (TOTP)" level="h2" />
+          <svg
+            aria-hidden="true"
+            class="h-4 w-4 shrink-0 text-status-ok-dot"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+            <path d="m9 12 2 2 4-4" />
+          </svg>
+        </div>
+        <p class="text-sm leading-relaxed text-fg-secondary">
           Enroll an authenticator app, generate recovery codes, or remove TOTP.
         </p>
       </div>
-      <div class="mt-4">
+      <div>
         <a
           href="/admin/totp"
-          class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
-                 hover:text-accent-hover"
+          class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
+                 text-accent transition-colors hover:text-accent-hover"
         >
           Manage TOTP &rarr;
         </a>
       </div>
     </SurfaceCard>
 
-    <SurfaceCard class="flex flex-col justify-between">
-      <div>
-        <SectionHeading title="Passkeys" />
+    <SurfaceCard padding="sm" class="flex flex-col justify-between gap-4">
+      <div class="space-y-2.5">
+        <div class="flex items-center justify-between gap-2">
+          <SectionHeading title="Passkeys" level="h2" />
+          <svg
+            aria-hidden="true"
+            class="h-4 w-4 shrink-0 text-fg-muted"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="7.5" cy="15.5" r="4.5" />
+            <path d="m21 2-9.6 9.6" />
+            <path d="m15.5 7.5 3 3L22 7l-3-3" />
+          </svg>
+        </div>
         {#if data.passkeys.status === "ok"}
-          <p class="mt-3 text-sm text-fg-primary">
+          <p class="text-sm leading-relaxed text-fg-secondary">
             {data.passkeys.items.length}
             {data.passkeys.items.length === 1 ? "passkey" : "passkeys"} registered
           </p>
         {:else}
-          <p class="mt-3 text-xs text-status-error-text">{data.passkeys.message}</p>
+          <p class="text-xs text-status-error-text">{data.passkeys.message}</p>
         {/if}
       </div>
-      <div class="mt-4">
+      <div>
         <a
           href="/admin/passkeys"
-          class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
-                 hover:text-accent-hover"
+          class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
+                 text-accent transition-colors hover:text-accent-hover"
         >
           Manage passkeys &rarr;
         </a>
       </div>
     </SurfaceCard>
-  </div>
+  </section>
 
-  <section class="space-y-4">
-    <div>
-      <SectionHeading title="Background Crons" />
-      <p class="mt-1 text-xs text-fg-secondary">
+  <section aria-label="Background Crons" class="space-y-3.5">
+    <div class="space-y-1">
+      <SectionHeading title="Background Crons">
+        {#snippet icon()}
+          <svg
+            class="h-4 w-4"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.75"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <circle cx="12" cy="12" r="10" />
+            <polyline points="12 6 12 12 16 14" />
+          </svg>
+        {/snippet}
+      </SectionHeading>
+      <p class="text-xs text-fg-secondary">
         Crons default to disabled until explicitly switched on by a permitted admin.
       </p>
     </div>
@@ -134,9 +196,8 @@
         {form.cronError}
         {#if form.cronPermissionDenied && form.requiredPermission}
           Missing permission:
-          <span class="font-medium text-fg-primary">
-            {permissionLabel(form.requiredPermission)}
-          </span>.
+          <span class="font-medium text-fg-primary">{permissionLabel(form.requiredPermission)}</span
+          >.
         {/if}
       </AlertBanner>
     {/if}
@@ -145,7 +206,7 @@
       <AlertBanner tone="ok">
         Cron
         <code
-          class="rounded-control border border-status-ok-border bg-canvas/40 px-1.5 py-0.5 font-mono
+          class="rounded-control border border-status-ok-border bg-canvas px-1.5 py-0.5 font-mono
                  text-xs"
         >
           {form.cronKey}
@@ -159,15 +220,15 @@
         {data.crons.message}
         {#if data.crons.requiredPermission}
           Requires
-          <span class="font-medium text-fg-primary">
-            {permissionLabel(data.crons.requiredPermission)}
-          </span>.
+          <span class="font-medium text-fg-primary"
+            >{permissionLabel(data.crons.requiredPermission)}</span
+          >.
         {/if}
       </AlertBanner>
     {:else if data.crons.status === "error"}
       <AlertBanner tone="error">{data.crons.message}</AlertBanner>
     {:else if data.crons.items.length === 0}
-      <SurfaceCard padding="sm">
+      <SurfaceCard as="div" padding="sm">
         <p class="text-sm text-fg-secondary">No background crons are registered.</p>
       </SurfaceCard>
     {:else}
@@ -184,14 +245,14 @@
               timeout {formatDuration(cron.timeoutSeconds)}
             </td>
             <td class="px-4 py-3.5">
-              <StatusBadge tone={badge.tone} label={badge.label} size="sm" live={false} />
+              <StatusBadge tone={badge.tone} label={badge.label} live={false} size="sm" />
             </td>
-            <td class="px-4 py-3.5 text-xs text-fg-secondary">
+            <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
               {#if cron.state.kind === "never_changed"}
                 <span class="text-fg-muted">Never changed</span>
               {:else}
                 <div>{formatTimestamp(cron.state.at)}</div>
-                <div class="font-mono text-[11px] text-fg-muted" title={cron.state.by}>
+                <div class="text-[11px] text-fg-muted" title={cron.state.by}>
                   by {shortId(cron.state.by)}
                 </div>
               {/if}
@@ -212,7 +273,7 @@
                 <input type="hidden" name="enabled" value={isEnabled ? "false" : "true"} />
                 <Button
                   type="submit"
-                  variant={isEnabled ? "destructive" : "success"}
+                  variant="secondary"
                   size="sm"
                   disabled={isToggling}
                   aria-label={isToggling
@@ -235,18 +296,34 @@
     {/if}
   </section>
 
-  <section class="space-y-4">
+  <section aria-label="Granted Permissions" class="space-y-3.5">
     <div class="flex flex-wrap items-center justify-between gap-4">
-      <div>
-        <SectionHeading title="Granted Permissions" />
-        <p class="mt-1 text-xs text-fg-secondary">
+      <div class="space-y-1">
+        <SectionHeading title="Granted Permissions">
+          {#snippet icon()}
+            <svg
+              class="h-4 w-4"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+              <rect width="6" height="5" x="9" y="11" rx="1" />
+              <path d="M10 11V9a2 2 0 1 1 4 0v2" />
+            </svg>
+          {/snippet}
+        </SectionHeading>
+        <p class="text-xs text-fg-secondary">
           Capabilities currently granted to your admin identity.
         </p>
       </div>
       <a
         href="/admin/permissions"
-        class="inline-flex min-h-9 items-center text-xs font-medium text-accent transition-colors
-               hover:text-accent-hover"
+        class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
+               text-accent transition-colors hover:text-accent-hover"
       >
         Manage permissions &rarr;
       </a>
@@ -257,30 +334,30 @@
         {data.permissions.message}
         {#if data.permissions.requiredPermission}
           Requires
-          <span class="font-medium text-fg-primary">
-            {permissionLabel(data.permissions.requiredPermission)}
-          </span>.
+          <span class="font-medium text-fg-primary"
+            >{permissionLabel(data.permissions.requiredPermission)}</span
+          >.
         {/if}
       </AlertBanner>
     {:else if data.permissions.status === "error"}
       <AlertBanner tone="error">{data.permissions.message}</AlertBanner>
     {:else if data.permissions.items.length === 0}
-      <SurfaceCard padding="sm">
+      <SurfaceCard as="div" padding="sm">
         <p class="text-sm text-fg-secondary">No explicit permissions granted.</p>
       </SurfaceCard>
     {:else}
       {#if data.permissions.truncated}
-        <AlertBanner tone="warning" class="py-2.5 text-xs">
+        <AlertBanner tone="warning">
           Showing the first {data.permissions.items.length} grants; more records exist.
         </AlertBanner>
       {/if}
       <DataTable caption="Granted Permissions" columns={permissionColumns}>
         {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
           <tr class="transition-colors hover:bg-surface-subtle">
-            <td class="px-4 py-3 text-xs font-medium text-fg-primary">
+            <td class="px-4 py-3.5 text-xs font-medium text-fg-primary">
               {permissionLabel(perm.method)}
             </td>
-            <td class="px-4 py-3">
+            <td class="px-4 py-3.5">
               {#if perm.status.kind === "active"}
                 <StatusBadge tone="ok" label="Active" size="sm" live={false} />
               {:else if perm.status.kind === "revoked"}
@@ -289,10 +366,10 @@
                 <StatusBadge tone="neutral" label="Expired" size="sm" live={false} />
               {/if}
             </td>
-            <td class="px-4 py-3 text-xs text-fg-secondary">
+            <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
               {formatTimestamp(perm.grantedAt)}
             </td>
-            <td class="px-4 py-3 text-xs text-fg-secondary">
+            <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
               {#if perm.granter.kind === "at_creation"}
                 Granted at creation (no expiry)
               {:else}

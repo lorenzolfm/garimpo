@@ -10,8 +10,8 @@
     "role" | "aria-live" | "class" | "children" | "title"
   > {
     tone?: AlertTone;
-    role?: AlertRole;
     title?: string;
+    role?: AlertRole;
     class?: string;
     children: Snippet;
     action?: Snippet;
@@ -19,8 +19,8 @@
 
   let {
     tone = "error",
-    role,
     title,
+    role,
     class: className = "",
     children,
     action,
