@@ -4216,7 +4216,13 @@ async fn list_runs_pages_newest_first_by_id_until_the_oldest_run() {
         let page = setup
             .database
             .read(async |connection| {
-                database::queries::ci_runs::list_runs(connection, None, before_id, limit).await
+                database::queries::ci_runs::list_runs(
+                    connection,
+                    &database::queries::ci_runs::RunListFilters::default(),
+                    before_id,
+                    limit,
+                )
+                .await
             })
             .await
             .unwrap();
@@ -4234,21 +4240,158 @@ async fn list_runs_pages_newest_first_by_id_until_the_oldest_run() {
     sorted.dedup();
     assert_eq!(all, sorted, "pages run newest first with no repeats or gaps");
 
+    let other_filters = database::queries::ci_runs::RunListFilters {
+        project_id: Some(database::types::ProjectId::try_from(*project.id + 1).unwrap()),
+        ..Default::default()
+    };
     let other = setup
         .database
         .read(async |connection| {
-            database::queries::ci_runs::list_runs(
-                connection,
-                Some(database::types::ProjectId::try_from(*project.id + 1).unwrap()),
-                None,
-                limit,
-            )
-            .await
+            database::queries::ci_runs::list_runs(connection, &other_filters, None, limit).await
         })
         .await
         .unwrap();
     assert_eq!(other.rows().len(), 0);
     assert!(other.more_after().is_none());
+}
+
+#[tokio::test]
+async fn list_runs_filters_by_state_ref_trigger_actor_and_sha_prefix_with_cursor_paging() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let specs = [
+        (
+            "refs/heads/main",
+            "deadbeef00000000000000000000000000000001",
+            "alice",
+            database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            true,
+        ),
+        (
+            "refs/heads/main",
+            "deadbeef00000000000000000000000000000002",
+            "alice",
+            database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            true,
+        ),
+        (
+            "refs/heads/main",
+            "deadbeef00000000000000000000000000000003",
+            "alice",
+            database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            true,
+        ),
+        (
+            "refs/pull/12/head",
+            "cafebabe00000000000000000000000000000004",
+            "bob",
+            database::queries::ci_runs::RunTrigger::PullRequest {
+                pr_number: database::types::PositiveInteger::try_from(12).unwrap(),
+                base_sha: database::types::Commit::try_from(
+                    "1111111111111111111111111111111111111111",
+                )
+                .unwrap(),
+            },
+            false,
+        ),
+        (
+            "refs/heads/main",
+            "dead000000000000000000000000000000000005",
+            "alice",
+            database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            false,
+        ),
+    ];
+
+    let mut run_ids = Vec::new();
+    for (ref_name, head_sha, actor, trigger, cancel) in specs {
+        let input = database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger,
+            ref_name: database::types::GitRefName::try_from(ref_name).unwrap(),
+            head_sha: database::types::Commit::try_from(head_sha).unwrap(),
+            actor: database::types::GithubActor::try_from(actor).unwrap(),
+            jobs: vec![job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1).unwrap()],
+        };
+        let created = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::create_run(connection, &input).await
+            })
+            .await
+            .unwrap();
+        let database::queries::ci_runs::CreateRunOutcome::Created(created) = created else {
+            panic!("expected created run");
+        };
+        let id = created.run.id;
+        if cancel {
+            let outcome = setup
+                .database
+                .write(async |connection| {
+                    database::queries::ci_runs::cancel_run(
+                        connection,
+                        id,
+                        database::types::RunCancelReason::UserRequested,
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+            assert!(matches!(outcome, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+        }
+        run_ids.push(id);
+    }
+
+    let combined = database::queries::ci_runs::RunListFilters {
+        project_id: Some(project.id),
+        state: Some(database::types::RunState::Cancelled),
+        ref_name: Some(database::types::GitRefName::try_from("refs/heads/main").unwrap()),
+        trigger_event: Some(database::types::RunTriggerEvent::Push),
+        actor: Some(database::types::GithubActor::try_from("alice").unwrap()),
+        head_sha: Some(database::types::CommitPrefix::new("deadbeef").unwrap()),
+    };
+    let page_limit = std::num::NonZeroU16::new(2).unwrap();
+    let first = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::list_runs(connection, &combined, None, page_limit).await
+        })
+        .await
+        .unwrap();
+    let first_ids: Vec<database::types::RunId> = first.rows().iter().map(|run| run.id).collect();
+    assert_eq!(first_ids, vec![run_ids[2], run_ids[1]]);
+    let cursor = first.more_after().map(|run| run.id);
+    assert_eq!(cursor, Some(run_ids[1]));
+
+    let second = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::list_runs(connection, &combined, cursor, page_limit).await
+        })
+        .await
+        .unwrap();
+    let second_ids: Vec<database::types::RunId> = second.rows().iter().map(|run| run.id).collect();
+    assert_eq!(second_ids, vec![run_ids[0]]);
+    assert!(second.more_after().is_none());
+
+    let pr_filter = database::queries::ci_runs::RunListFilters {
+        trigger_event: Some(database::types::RunTriggerEvent::PullRequest),
+        actor: Some(database::types::GithubActor::try_from("bob").unwrap()),
+        head_sha: Some(
+            database::types::CommitPrefix::new("cafebabe00000000000000000000000000000004").unwrap(),
+        ),
+        ..Default::default()
+    };
+    let pr_page = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::list_runs(connection, &pr_filter, None, page_limit).await
+        })
+        .await
+        .unwrap();
+    let pr_ids: Vec<database::types::RunId> = pr_page.rows().iter().map(|run| run.id).collect();
+    assert_eq!(pr_ids, vec![run_ids[3]]);
+    assert!(pr_page.more_after().is_none());
 }
 
 #[tokio::test]

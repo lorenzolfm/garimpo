@@ -187,6 +187,11 @@ message ListRunsRequest {
   optional int64 project_id = 1;
   optional uint32 limit = 2;
   optional int64 before_id = 3;
+  optional RunState state = 4;
+  optional string ref_name = 5;
+  optional RunTriggerEvent trigger_event = 6;
+  optional string actor = 7;
+  optional string head_sha = 8;
 }
 
 message ListRunsResponse {

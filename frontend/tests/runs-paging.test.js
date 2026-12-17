@@ -308,8 +308,16 @@ describe("project drill-down", () => {
     assert.match(body, /Project 'missing' not found/);
 
     const bySlug = await visit("garimpo");
-    assert.deepEqual(bySlug.filters, { projectId: "42", state: "failed" });
+    assert.deepEqual(bySlug.filters, {
+      projectId: "42",
+      state: "failed",
+      branch: null,
+      trigger: null,
+      actor: null,
+      sha: null,
+    });
     assert.equal(rpc.mock.calls[0].arguments[0].projectId, 42n);
+    assert.equal(rpc.mock.calls[0].arguments[0].state, 4);
     const byId = await visit("1");
     assert.equal(byId.filters.projectId, "1");
     assert.equal(rpc.mock.calls[1].arguments[0].projectId, 1n);
@@ -317,5 +325,81 @@ describe("project drill-down", () => {
       render(runsPage, { props: { data: byId } }).body,
       /href="\/performance\?project=42"/,
     );
+  });
+
+  it("forwards all query filters to ListRuns and rejects invalid inputs", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/runs/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Project, RunState, RunTriggerEvent } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const projects = [Project.create({ id: 7n, slug: "garimpo" })];
+    const client = control();
+    /**
+     * @template T
+     * @param {T} response
+     */
+    function respond(response) {
+      /**
+       * @param {unknown} _request
+       * @param {unknown} _metadata
+       * @param {unknown} _options
+       * @param {import("@grpc/grpc-js").requestCallback<T>} reply
+       */
+      return function (_request, _metadata, _options, reply) {
+        reply(null, response);
+      };
+    }
+    t.mock.method(client, "listProjects", respond({ projects }));
+    const rpc = t.mock.method(client, "listRuns", respond({ runs: [] }));
+
+    const filtered = await load({
+      depends() {},
+      url: new URL(
+        "http://localhost/runs?project=garimpo&state=failed&branch=main" +
+          "&trigger=pull_request&actor=alice&sha=DEADBEEF",
+      ),
+    });
+    assert.equal(filtered.problem, null);
+    assert.deepEqual(filtered.filters, {
+      projectId: "7",
+      state: "failed",
+      branch: "main",
+      trigger: "pull_request",
+      actor: "alice",
+      sha: "deadbeef",
+    });
+    assert.equal(rpc.mock.callCount(), 1);
+    assert.deepEqual(rpc.mock.calls[0].arguments[0], {
+      limit: 100,
+      beforeId: undefined,
+      projectId: 7n,
+      state: RunState.FAILED,
+      refName: "main",
+      triggerEvent: RunTriggerEvent.PULL_REQUEST,
+      actor: "alice",
+      headSha: "deadbeef",
+    });
+
+    const badSha = await load({
+      depends() {},
+      url: new URL("http://localhost/runs?sha=not-hex"),
+    });
+    assert.match(badSha.problem ?? "", /Invalid commit SHA filter/);
+    assert.equal(rpc.mock.callCount(), 1);
+
+    const badState = await load({
+      depends() {},
+      url: new URL("http://localhost/runs?state=bogus"),
+    });
+    assert.match(badState.problem ?? "", /Invalid state filter/);
+    assert.equal(rpc.mock.callCount(), 1);
+
+    const badTrigger = await load({
+      depends() {},
+      url: new URL("http://localhost/runs?trigger=bogus"),
+    });
+    assert.match(badTrigger.problem ?? "", /Invalid trigger filter/);
+    assert.equal(rpc.mock.callCount(), 1);
   });
 });

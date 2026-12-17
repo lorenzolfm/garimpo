@@ -1742,6 +1742,7 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
                 project_id: None,
                 limit: Some(10),
                 before_id: Some(invalid_before_id),
+                ..Default::default()
             })
             .await
             .unwrap_err();
@@ -1808,6 +1809,7 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
             project_id: Some(project.id),
             limit: Some(2),
             before_id: None,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -1821,6 +1823,7 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
             project_id: Some(project.id),
             limit: Some(2),
             before_id: first.next_before_id,
+            ..Default::default()
         })
         .await
         .unwrap()
