@@ -110,6 +110,7 @@ pub(crate) fn validate(
     assert!(total_targets <= TARGETS_MAX);
     assert_eq!(seen_names.len(), total_targets);
     assert!(raw.triggers.branches.len() <= TRIGGER_BRANCHES_MAX);
+    assert!(raw.triggers.tags.len() <= TRIGGER_BRANCHES_MAX);
     assert!(priority_path_prefixes.len() <= PRIORITY_PATH_PREFIXES_MAX);
     if let Some(diff) = &raw.mutation_diff {
         assert!(mutation_names.contains(diff.target.as_str()));
@@ -127,7 +128,9 @@ pub(crate) fn validate(
         triggers: crate::schema::TriggerPolicy {
             on_push: raw.triggers.on_push,
             on_pull_request: raw.triggers.on_pull_request,
+            on_tag: raw.triggers.on_tag,
             branches: raw.triggers.branches,
+            tags: raw.triggers.tags,
         },
         fuzz_targets: raw
             .fuzz_targets
@@ -212,7 +215,7 @@ fn validate_triggers(
     let mut seen = std::collections::BTreeSet::new();
     for (index, branch) in triggers.branches.iter().enumerate().take(TRIGGER_BRANCHES_MAX) {
         assert!(index < TRIGGER_BRANCHES_MAX);
-        if !is_valid_branch(branch) {
+        if !is_valid_ref_pattern(branch) {
             errors.push(crate::error::ValidationError::InvalidTriggerBranch {
                 path: format!("triggers.branches[{index}]"),
                 value: branch.clone(),
@@ -225,6 +228,29 @@ fn validate_triggers(
         }
     }
     assert!(seen.len() <= TRIGGER_BRANCHES_MAX);
+
+    if triggers.tags.len() > TRIGGER_BRANCHES_MAX {
+        errors.push(crate::error::ValidationError::TooManyTriggerTags {
+            count: triggers.tags.len(),
+            max: TRIGGER_BRANCHES_MAX,
+        });
+    }
+    let mut seen_tags = std::collections::BTreeSet::new();
+    for (index, tag) in triggers.tags.iter().enumerate().take(TRIGGER_BRANCHES_MAX) {
+        assert!(index < TRIGGER_BRANCHES_MAX);
+        if !is_valid_ref_pattern(tag) {
+            errors.push(crate::error::ValidationError::InvalidTriggerTag {
+                path: format!("triggers.tags[{index}]"),
+                value: tag.clone(),
+            });
+        } else if !seen_tags.insert(tag.as_str()) {
+            errors.push(crate::error::ValidationError::DuplicateTriggerTag {
+                path: format!("triggers.tags[{index}]"),
+                tag: tag.clone(),
+            });
+        }
+    }
+    assert!(seen_tags.len() <= TRIGGER_BRANCHES_MAX);
 }
 
 fn validate_fuzz_target(
@@ -612,6 +638,10 @@ const fn is_valid_url_path_byte(byte: u8) -> bool {
 }
 
 pub(crate) fn is_valid_branch(value: &str) -> bool {
+    !value.contains('*') && is_valid_ref_pattern(value)
+}
+
+fn is_valid_ref_pattern(value: &str) -> bool {
     if value.len() > BRANCH_MAX_LEN {
         return false;
     }
@@ -619,9 +649,7 @@ pub(crate) fn is_valid_branch(value: &str) -> bool {
         return false;
     }
     if value.chars().any(|ch| {
-        ch.is_whitespace()
-            || ch.is_control()
-            || matches!(ch, '~' | '^' | ':' | '?' | '*' | '[' | '\\')
+        ch.is_whitespace() || ch.is_control() || matches!(ch, '~' | '^' | ':' | '?' | '[' | '\\')
     }) {
         return false;
     }

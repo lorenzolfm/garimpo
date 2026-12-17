@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Developer guide — Garimpo</title>
+    <meta name="description" content="Connect a GitHub project to Garimpo, run your first
+      pull request check and schedule fuzzing and mutation testing." />
+    <meta name="theme-color" content="#faf9f4" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="preload" href="/fonts/geist-latin.woff2" as="font" crossorigin />
+    <link rel="preload" href="/fonts/instrument-serif-italic.woff2" as="font" crossorigin />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body id="top">
+    <a class="skip" href="#main">Skip to content</a>
+    <header>
+      <div class="wrap bar guide-bar">
+        <a class="brand" href="/" aria-label="Garimpo home">
+          <img src="/favicon.svg" width="40" height="40" alt="" />garimpo
+        </a>
+        <nav aria-label="Primary">
+          <a href="/">Home</a>
+          <a href="/#config">Configuration</a>
+          <a href="https://github.com/lorenzolfm/garimpo"
+            aria-label="Garimpo on GitHub (private)">GitHub (private)</a>
+        </nav>
+      </div>
+    </header>
+    <main class="wrap guide" id="main" tabindex="-1">
+      <div class="intro">
+        <div class="kicker">Developer guide</div>
+        <h1>Your first <em>passing check.</em></h1>
+        <p>Start with a running Garimpo instance and a GitHub repository called
+          <code>your-org/parser</code>. You’ll run a Rust test on a pull request, then
+          schedule deeper tests after merge. Replace <code>your-org</code> and
+          <code>your-login</code> with your GitHub owner and username.</p>
+      </div>
+      <nav class="contents" aria-label="On this page">
+        <div class="kicker">On this page</div>
+        <ol>
+          <li><a href="#registration">Register the project</a></li>
+          <li><a href="#ci">Define the check</a></li>
+          <li><a href="#pull-request">Open a pull request</a></li>
+          <li><a href="#troubleshooting">Troubleshoot a run</a></li>
+          <li><a href="#scheduled-tests">Schedule deeper tests</a></li>
+          <li><a href="#contributing">Contribute to Garimpo</a></li>
+        </ol>
+      </nav>
+      <div class="chapters">
+        <section id="registration">
+          <h2>Register the project</h2>
+          <p>The server receives GitHub events, queues jobs and posts check results.
+            A paired worker requests jobs, checks out the commit and sends logs and
+            results back. Ask your <strong>instance operator</strong>
+            to complete these steps before you open a pull request.</p>
+          <ul>
+            <li>Install the GitHub App on <code>your-org/parser</code>. Give it read access
+              to contents and pull requests and write access to checks. Configure the server
+              with the App ID and private key. Send signed push and pull request events as
+              <code>application/json</code> to <code>/webhooks/github</code> with the same
+              webhook secret on both ends.</li>
+            <li>Pair an <code>x86_64-linux</code> worker with the server. Give it Git
+              and access to clone the repository. Install Nix and <code>nix-eval-jobs</code>
+              for the initial job, even for projects without a flake. Give the test job
+              access to Rust, Cargo and a linker on its PATH.</li>
+            <li>Only trust people who can safely run code on that machine. Both the event
+              sender and the pull request author must appear in the server’s
+              <code>GITHUB_TRUSTED_SENDERS</code> and the project’s
+              <code>trusted_authors</code>. Use a branch in the same repository.
+              Garimpo rejects fork pull requests.</li>
+          </ul>
+          <p>The operator registers the project by adding this entry to
+            <code>projects.toml</code>, the server’s registry at the path set by
+            <code>PROJECTS_FILE</code>. Keep this file and all credentials outside the
+            parser repository. App access alone won’t register a project.</p>
+          <div class="example">
+            <div class="file">projects.toml <span>Server</span></div>
+            <pre translate="no"><code>[[projects]]
+slug = "parser"
+repo = "your-org/parser"
+default_branch = "main"
+mode = "gate"
+trusted_authors = ["your-login"]</code></pre>
+          </div>
+          <p>Use the repository’s actual default branch. The server reloads the file
+            and resolves the repository and installation IDs through the App. Confirm
+            both lookups in the server logs before opening the pull request.</p>
+        </section>
+        <section id="ci">
+          <h2>Define the check</h2>
+          <p>As the <strong>project developer</strong>, you need Git and Rust with Cargo
+            locally. Start a branch from <code>main</code> in your clone of
+            <code>your-org/parser</code>. For a repository that only has a README, run
+            <code>cargo init --lib --name parser</code> at its root. This gives you
+            a library and a unit test in <code>src/lib.rs</code>. Run <code>cargo test</code>
+            to check it locally and generate <code>Cargo.lock</code>.</p>
+          <p>Save this as <code>ci.toml</code> next to <code>Cargo.toml</code>. The worker
+            runs the command from the checkout root. Each array element is one argument.</p>
+          <div class="example">
+            <div class="file">ci.toml <span>Repository root</span></div>
+            <pre translate="no"><code>[[steps]]
+name = "test"
+arch = "x86_64-linux"
+command = ["cargo", "test", "--locked"]</code></pre>
+          </div>
+          <p>On a shared instance, different workers can pick up evaluation and testing.
+            The scheduler matches CPU architecture and labels. If only some x86-64 workers
+            run Linux with Rust, ask the operator to label those workers
+            <code>linux-rust</code> and add <code>labels = ["linux-rust"]</code> to
+            the test step.</p>
+          <p>Run <code>cargo test --locked</code> locally. Expect one passing unit test
+            in the new library. If you have the worker CLI on x86-64 Linux, you can also
+            check the file and run the step locally from the same directory.</p>
+          <pre translate="no"><code>garimpo-worker validate-config ci.toml
+garimpo-worker run-local . --event pull_request</code></pre>
+          <h3>How Garimpo finds work</h3>
+          <p>The first job, <code>nix-eval</code>, reads the checked-out commit.
+            With a root <code>flake.nix</code>, <code>ci.toml</code> is optional.
+            The worker uses <code>nix-eval-jobs</code> to discover builds under
+            <code>checks.&lt;system&gt;</code>, here <code>checks.x86_64-linux</code>.
+            The worker needs Nix with flakes enabled for this path.</p>
+          <p>With both files, Garimpo adds matching <code>[[steps]]</code> alongside
+            flake checks. The worker discovers checks for its own system only.
+            Under <code>[nix]</code> in <code>ci.toml</code>, a nonempty
+            <code>systems</code> list skips discovery if the worker’s system is missing
+            from the list. Set <code>enabled = false</code> to skip all flake checks.</p>
+          <p>A step’s <code>when</code> filters events and <code>needs</code> names jobs
+            it depends on. With neither file and no operator override, evaluation fails.
+            Our example needs only <code>ci.toml</code>.</p>
+        </section>
+        <section id="pull-request">
+          <h2>Open a pull request</h2>
+          <p>Commit <code>Cargo.toml</code>, <code>Cargo.lock</code>, <code>src/lib.rs</code>
+            and <code>ci.toml</code>. Push your branch to <code>your-org/parser</code>
+            and open a non-draft pull request against <code>main</code>.</p>
+          <p>In the pull request’s <strong>Checks</strong> tab, look for these results
+            on the latest head commit. Follow the details link to the Garimpo run
+            for individual job logs if you have instance access.</p>
+          <div class="example">
+            <div class="file">Checks <span>Expected result</span></div>
+            <pre class="output" translate="no"><span>✓</span> garimpo / nix-eval
+<span>✓</span> garimpo / test
+<span>✓</span> garimpo / all</pre>
+          </div>
+          <p>Check that <strong>test</strong> ran. The aggregate
+            <code>garimpo / all</code> covers the jobs Garimpo discovered.
+            An empty plan can finish without running your tests.</p>
+          <p>Garimpo checks non-draft pull requests when you open or reopen them,
+            mark them ready for review or push a new head commit. It reuses an existing
+            run if the PR’s head and base commits are unchanged. A push alone triggers
+            CI only when a trusted sender pushes to the default branch. After merge, look for
+            <code>garimpo (push) / all</code> on <code>main</code>.</p>
+        </section>
+        <section id="troubleshooting">
+          <h2>Troubleshoot a run</h2>
+          <h3>No check on the commit</h3>
+          <p>Confirm the PR is ready and the branch belongs to the same repository.
+            Ask the operator to check App access, webhook delivery and signature,
+            the enabled project and both trust lists. After a fix, push a new commit
+            to trigger a fresh run. A project in <code>shadow</code> mode reports a neutral
+            result even when jobs fail.</p>
+          <h3>Still queued</h3>
+          <p>Tell the operator which job is waiting and share the commit SHA.
+            Check for a connected worker with a free slot, matching architecture and
+            all project and step labels. If <code>nix-eval</code> is waiting, confirm
+            an x86-64 worker detected both Nix and <code>nix-eval-jobs</code> at startup.</p>
+          <h3>Evaluation failed or skipped the test</h3>
+          <p>Check the filenames at the root of the PR head commit. Read the
+            <code>nix-eval</code> output for TOML errors, flake evaluation errors and
+            skipped steps. Check <code>when</code>, dependencies and the worker’s
+            system. Ask whether a server-side <code>config_override_toml</code>
+            replaces your CI file.</p>
+          <h3>Test failed</h3>
+          <p>Read the failing job’s output, then reproduce with
+            <code>cargo test --locked</code> on the same commit. If the lockfile is stale,
+            run <code>cargo test</code> and review the lockfile changes. If Cargo is
+            missing on the worker, ask the operator to check the job’s PATH. Push the
+            fix and check the new head SHA.</p>
+        </section>
+        <section id="scheduled-tests">
+          <h2>Schedule deeper tests</h2>
+          <p>Once the library parses packets, use libFuzzer to exercise the parser
+            with generated inputs and Rust’s cargo-mutants to find changes your tests
+            miss. Other mutation tools are on the <a href="/#roadmap">roadmap</a>.</p>
+          <p>Ask the operator for a batch worker with an image backend such as Podman
+            and storage for results. Publish two images the worker can pull.
+            Include <code>garimpo-job-run</code> on the PATH in both images.
+            In the fuzz image, put a compiled libFuzzer harness at
+            <code>/targets/packet</code> that calls the parser.
+            The mutation image needs the parser source, Rust,
+            cargo-mutants and dependencies ready for offline tests. Set its working
+            directory to the Cargo workspace root.</p>
+          <p>In the parser repository, add the optional <code>garimpo.toml</code>
+            beside <code>ci.toml</code>. Match the registration and replace both example
+            image references with your builds. Scheduled jobs run the code in the
+            images. Give each build a unique tag, such as its source commit SHA.</p>
+          <div class="example">
+            <div class="file">garimpo.toml <span>Repository root</span></div>
+            <pre translate="no"><code>[project]
+slug = "parser"
+repo_url = "https://github.com/your-org/parser"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "packet"
+image = "ghcr.io/your-org/fuzz:abc1234"
+binary = "/targets/packet"
+default_duration_seconds = 1800
+cpu_millicores = 1000
+memory_mib = 1024
+
+[[mutation_targets]]
+name = "parser-mutants"
+image = "ghcr.io/your-org/mutants:abc1234"
+tool = "cargo_mutants"
+scope = ["--package", "parser"]
+default_duration_seconds = 7200
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 4000
+memory_mib = 4096</code></pre>
+          </div>
+          <p>With the CLI, run <code>garimpo-worker validate-config garimpo.toml</code>.
+            Expect one fuzz target and one mutation target. The worker parses this file
+            during PR evaluation, so a syntax error can fail the check.</p>
+          <p>Merge the file into <code>main</code>. The server syncs targets from the
+            default branch on registration and on trusted pushes to that branch.
+            If targets are missing, ask the operator to check the sync logs for an
+            invalid file or mismatched slug.</p>
+          <h3>Book two windows</h3>
+          <p>The durations are defaults in seconds. To set start times, ask the operator
+            to open <strong>Schedule → New slot</strong>, choose <code>parser</code>,
+            its batch machine and <strong>Every night</strong>. Check the time zone
+            and book separate windows for fuzzing (01:00–01:30) and mutation testing
+            (03:00–05:00). Each window shares its time among enabled targets of that kind.</p>
+          <h3>Read the findings</h3>
+          <p>Open the scheduled run for the job summary. The project’s
+            <strong>Fuzzing</strong> tab lists crashes and <strong>Mutants</strong>
+            shows the mutation report. With read access through MCP, you can also call
+            <code>list_crashes</code> for unacknowledged crashes and
+            <code>list_mutation_runs</code> for survivors. Pass
+            <code>{"project": "parser"}</code> to either tool.</p>
+          <p>Turn a saved crash input into a regression test. A missed mutation means
+            the tests still passed with the change. If replacing <code>&lt;</code>
+            with <code>&lt;=</code>
+            survives, add a test for a packet exactly as long as its header.
+            Publish the rebuilt images and merge their new tags into
+            <code>garimpo.toml</code> on <code>main</code> before comparing the next run.
+            Podman can reuse a cached image if you keep the old tag.</p>
+        </section>
+        <section id="contributing">
+          <h2>Contribute to Garimpo</h2>
+          <p>If you have access to Garimpo’s private repository, clone it and run
+            these commands from its root with Nix and flakes enabled.</p>
+          <pre translate="no"><code>nix develop
+dev fmt --check
+dev lint
+dev test</code></pre>
+          <p>The development shell pins the tools. The tests run on a temporary
+            PostgreSQL instance with nextest, followed by Rust doctests.</p>
+          <p>If Git can’t sign a temporary test commit because <code>ssh-keygen</code>
+            is missing, disable signing for the test process only.</p>
+          <pre translate="no"><code>GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=commit.gpgsign \
+  GIT_CONFIG_VALUE_0=false dev test</code></pre>
+        </section>
+      </div>
+    </main>
+    <footer>
+      <div class="wrap bar">
+        <a class="brand" href="/" aria-label="Garimpo home">
+          <img src="/favicon.svg" width="34" height="34" alt="" />garimpo
+        </a>
+        <a href="https://github.com/lorenzolfm/garimpo"
+          aria-label="Garimpo on GitHub (private)">GitHub (private)</a>
+        <a href="#top">Back to top ↑</a>
+      </div>
+    </footer>
+  </body>
+</html>

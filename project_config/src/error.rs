@@ -59,6 +59,9 @@ pub enum ValidationError {
     InvalidTriggerBranch { path: String, value: String },
     DuplicateTriggerBranch { path: String, branch: String },
     TooManyTriggerBranches { count: usize, max: usize },
+    InvalidTriggerTag { path: String, value: String },
+    DuplicateTriggerTag { path: String, tag: String },
+    TooManyTriggerTags { count: usize, max: usize },
     NoTargets,
     TooManyTargets { count: usize, max: usize },
     DuplicateTargetName { path: String, name: String },
@@ -119,13 +122,26 @@ impl std::fmt::Display for ValidationError {
                 crate::validate::DESCRIPTION_MAX_LEN,
             ),
             Self::InvalidTriggerBranch { path, value } => {
-                write!(formatter, "{path} {:?} must be a valid branch name", preview_value(value))
+                write!(
+                    formatter,
+                    "{path} {:?} must be a valid branch pattern",
+                    preview_value(value)
+                )
             },
             Self::DuplicateTriggerBranch { path, branch } => {
                 write!(formatter, "{path} duplicates trigger branch {:?}", preview_value(branch))
             },
             Self::TooManyTriggerBranches { count, max } => {
                 write!(formatter, "triggers.branches has {count} entries, exceeding maximum {max}")
+            },
+            Self::InvalidTriggerTag { path, value } => {
+                write!(formatter, "{path} {:?} must be a valid tag pattern", preview_value(value))
+            },
+            Self::DuplicateTriggerTag { path, tag } => {
+                write!(formatter, "{path} duplicates trigger tag {:?}", preview_value(tag))
+            },
+            Self::TooManyTriggerTags { count, max } => {
+                write!(formatter, "triggers.tags has {count} entries, exceeding maximum {max}")
             },
             Self::NoTargets => formatter.write_str(
                 "config must declare at least one fuzz_targets or mutation_targets entry",

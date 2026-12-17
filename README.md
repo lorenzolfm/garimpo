@@ -29,18 +29,33 @@ Adding a repository to `garimpo` takes two steps — and configuration always st
    - copy the exact ready-to-paste `[[projects]]` block for any repository visible to the App that is not yet declared, and
    - verify per project whether its root flake exposed `checks.x86_64-linux` on the last run.
 
-Garimpo runs CI for every project on two kinds of event only: pushes to the project's default
-branch, and non-draft PRs when they open, reopen, receive a new head commit, or are marked ready
-for review. A push to any other branch starts no run, whether or not the branch has a PR. After
-changing a PR's target branch, reopen the PR or push a new commit to get a check against the
-current target. This also refreshes an open PR whose last check came from a push before the naming
-change.
+Garimpo runs CI for trusted pushes to the project's default branch and for non-draft PRs when
+they open, reopen, receive a new head commit, or are marked ready for review. After changing a PR's
+target branch, reopen the PR or push a new commit to get a check against the current target.
 
-Pull requests report the aggregate check `garimpo / all`. Pushes to the default branch report
+Trusted tag pushes also start CI by default. To limit tags or enable additional branches, add a
+`[triggers]` table to the project's `garimpo.toml` on the default branch.
+
+```toml
+[triggers]
+on_push = true
+branches = ["release/*"]
+on_tag = true
+tags = ["v*"]
+```
+
+Patterns match the whole name without the Git ref prefix. A `*` matches any sequence, including
+slashes. An empty branch list adds no branches. An empty tag list allows all tags. Set
+`on_tag = false` to disable tag runs or `on_push = false` to disable additional branch runs.
+Default-branch pushes still run CI and sync the manifest. A tag with the same name never syncs it.
+In `ci.toml`, use `when.event = ["tag"]` for tag steps and `when.event = ["push"]` for branch
+steps. To limit a step to particular tags, use a full ref such as `when.branch = ["refs/tags/v*"]`.
+
+Pull requests report the aggregate check `garimpo / all`. Branch and tag pushes report
 `garimpo (push) / all`. Use the PR check for pull request rules. If two PRs share a head commit,
 the linked run shows the PR ref, and its `GetRun` response includes the base SHA. History steps
-receive the PR target SHA or the push's previous tip in `GARIMPO_BASE_SHA`. The first push of a
-branch has no previous tip.
+receive the PR target SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch or tag
+has no previous tip.
 
 See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` reference and machine enrollment commands.
 
@@ -70,7 +85,7 @@ The run page shows the 50 most recent successful actions with the agent's name.
 
 A trigger requires an enabled project, GitHub App access and a configured webhook.
 Garimpo checks the repository ID and ref on GitHub, pins the commit and uses the same initial
-job as a push. It also requires a signed push webhook for that commit in the project repository.
+job as a push. It requires a signed branch push for that commit in the project repository.
 For a branch, the push must match the branch too. The sender must still appear in both
 `GITHUB_TRUSTED_SENDERS` and the project's trusted authors. Push records start at deployment.
 Older commits without a record are refused.

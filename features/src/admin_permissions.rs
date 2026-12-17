@@ -171,6 +171,17 @@ impl Permission {
         database::queries::admin_user_permissions::PermissionMethod::ControlUpsertProjectSecret,
     );
 
+    pub const CONTROL_SAVE_PROJECT_SECRET: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlSaveProjectSecret);
+
+    pub const CONTROL_LIST_PROJECT_SECRETS: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlListProjectSecrets,
+    );
+
+    pub const CONTROL_DELETE_PROJECT_SECRET: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlDeleteProjectSecret,
+    );
+
     pub const CONTROL_LIST_RUNS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlListRuns);
 
@@ -182,6 +193,9 @@ impl Permission {
 
     pub const CONTROL_CANCEL_RUN: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlCancelRun);
+
+    pub const CONTROL_RERUN_RUN: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlRerunRun);
 
     pub const CONTROL_RERUN_JOB: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlRerunJob);
@@ -272,7 +286,7 @@ impl Permission {
     pub const RUNS_GET_MUTATION_REPORT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetMutationReport);
 
-    pub const CONTROL_PLANE: [Self; 40] = [
+    pub const CONTROL_PLANE: [Self; 44] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
@@ -281,10 +295,14 @@ impl Permission {
         Self::CONTROL_LIST_UNDECLARED_REPOS,
         Self::CONTROL_UPSERT_PROJECT,
         Self::CONTROL_UPSERT_PROJECT_SECRET,
+        Self::CONTROL_SAVE_PROJECT_SECRET,
+        Self::CONTROL_LIST_PROJECT_SECRETS,
+        Self::CONTROL_DELETE_PROJECT_SECRET,
         Self::CONTROL_LIST_RUNS,
         Self::CONTROL_GET_RUN,
         Self::CONTROL_TRIGGER_RUN,
         Self::CONTROL_CANCEL_RUN,
+        Self::CONTROL_RERUN_RUN,
         Self::CONTROL_RERUN_JOB,
         Self::CONTROL_WATCH_RUN,
         Self::CONTROL_GET_JOB_TEST_TIMINGS,

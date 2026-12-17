@@ -158,6 +158,22 @@ fn no_session() -> tonic::Status {
     tonic::Status::unauthenticated(NO_SESSION)
 }
 
+async fn full_session(
+    database: &database::Pool,
+    token: &features::admin_sessions::Token,
+) -> Result<features::admin_sessions::FullSession, tonic::Status> {
+    let outcome = features::admin_sessions::authenticate(database, token)
+        .await
+        .map_err(|error| session_status(&error))?;
+    match outcome {
+        features::admin_sessions::AuthenticateOutcome::Full(session) => Ok(session),
+        features::admin_sessions::AuthenticateOutcome::MustChangePassword => {
+            Err(tonic::Status::permission_denied(MUST_CHANGE))
+        },
+        features::admin_sessions::AuthenticateOutcome::NoSession => Err(no_session()),
+    }
+}
+
 fn session_status(error: &features::admin_sessions::Error) -> tonic::Status {
     match error {
         features::admin_sessions::Error::Database(error) => crate::grpc::database_status(error),
@@ -895,18 +911,7 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
         _: tonic::Request<crate::grpc::whole::admin::WhoAmIRequest>,
     ) -> Result<tonic::Response<crate::proto::admin::WhoAmIResponse>, tonic::Status> {
         let AdminState { database, .. } = &admin.0;
-        let outcome = features::admin_sessions::authenticate(database, &token)
-            .await
-            .map_err(|error| session_status(&error))?;
-        let session = match outcome {
-            features::admin_sessions::AuthenticateOutcome::Full(session) => session,
-            features::admin_sessions::AuthenticateOutcome::MustChangePassword => {
-                return Err(tonic::Status::permission_denied(MUST_CHANGE));
-            },
-            features::admin_sessions::AuthenticateOutcome::NoSession => {
-                return Err(no_session());
-            },
-        };
+        let session = full_session(database, &token).await?;
         Ok(tonic::Response::new(crate::proto::admin::WhoAmIResponse {
             public_id: session.public_id().to_string(),
             totp_enabled: session.totp_enabled(),

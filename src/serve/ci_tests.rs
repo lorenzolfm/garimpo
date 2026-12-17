@@ -2422,3 +2422,571 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
     assert_eq!(second_ids, vec![created_ids[0]]);
     assert_eq!(second.next_before_id, None);
 }
+
+#[tokio::test]
+async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let (revoked, _) = super::schedules_tests::create_admin_session(&served).await;
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let mut anonymous = ControlClient::new(admin_channel.clone());
+    let list = crate::proto::ListProjectSecretsRequest { project_id: 1 };
+    let denied = anonymous.list_project_secrets(list).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+    let denied = anonymous.list_project_secrets(bearer_request(list, &revoked)).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+    let denied = anonymous
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: 1,
+            secret_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+    let mut control =
+        ControlClient::with_interceptor(admin_channel, move |mut request: tonic::Request<()>| {
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            Ok(request)
+        });
+
+    let bad_list = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: 0 })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_list.code(), tonic::Code::InvalidArgument);
+
+    let negative_list = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: -1 })
+        .await
+        .unwrap_err();
+    assert_eq!(negative_list.code(), tonic::Code::InvalidArgument);
+
+    let missing_list = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: 999_999 })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_list.code(), tonic::Code::NotFound);
+
+    let missing_delete = control
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: 999_999,
+            secret_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_delete.code(), tonic::Code::NotFound);
+
+    let bad_delete_project = control
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: 0,
+            secret_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_delete_project.code(), tonic::Code::InvalidArgument);
+
+    let bad_delete_secret = control
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: 1,
+            secret_id: -5,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_delete_secret.code(), tonic::Code::InvalidArgument);
+
+    let project_a = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "secrets-a".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "secrets-a".to_owned(),
+            github_repo_id: 7101,
+            installation_id: 8101,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let project_b = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "secrets-b".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "secrets-b".to_owned(),
+            github_repo_id: 7102,
+            installation_id: 8102,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let initial = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: project_a.id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(initial.secrets, Vec::new());
+
+    let save = |mode, value: &[u8]| crate::proto::SaveProjectSecretRequest {
+        secret: Some(crate::proto::UpsertProjectSecretRequest {
+            project_id: project_a.id,
+            name: "ATTIC_TOKEN".to_owned(),
+            branch_pattern: "refs/heads/main".to_owned(),
+            plaintext_value: value.to_vec(),
+        }),
+        mode,
+    };
+    let create = Some(crate::proto::save_project_secret_request::Mode::Create(()));
+    let rotate = |id| Some(crate::proto::save_project_secret_request::Mode::RotateId(id));
+    for mode in [None, rotate(0), rotate(-1)] {
+        let bad_save = control.save_project_secret(save(mode, b"value")).await.unwrap_err();
+        assert_eq!(bad_save.code(), tonic::Code::InvalidArgument);
+    }
+
+    let denied = anonymous.save_project_secret(save(create, b"denied")).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+    let created = control
+        .save_project_secret(save(create, b"first-secret-value"))
+        .await
+        .unwrap()
+        .into_inner()
+        .secret
+        .unwrap();
+    assert_eq!(created.project_id, project_a.id);
+    assert_eq!(created.name, "ATTIC_TOKEN");
+    assert_eq!(created.branch_pattern, "refs/heads/main");
+    assert!(created.created_at.is_some());
+    assert!(created.updated_at.is_some());
+
+    let duplicate = control.save_project_secret(save(create, b"duplicate")).await.unwrap_err();
+    assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
+    let mut wrong_name = save(rotate(created.id), b"wrong-name");
+    wrong_name.secret.as_mut().unwrap().name = "OTHER".to_owned();
+    let mut wrong_branch = save(rotate(created.id), b"wrong-branch");
+    wrong_branch.secret.as_mut().unwrap().branch_pattern = "refs/heads/other".to_owned();
+    let mut wrong_project = save(rotate(created.id), b"wrong-project");
+    wrong_project.secret.as_mut().unwrap().project_id = project_b.id;
+    for stale in [wrong_name, wrong_branch, wrong_project] {
+        let rejected = control.save_project_secret(stale).await.unwrap_err();
+        assert_eq!(rejected.code(), tonic::Code::NotFound);
+    }
+
+    let rotated = control
+        .save_project_secret(save(rotate(created.id), b"rotated-secret-value"))
+        .await
+        .unwrap()
+        .into_inner()
+        .secret
+        .unwrap();
+    assert_eq!(rotated.id, created.id);
+    assert_eq!(rotated.created_at, created.created_at);
+    let created_updated = created.updated_at.unwrap();
+    let rotated_updated = rotated.updated_at.unwrap();
+    assert!(
+        (rotated_updated.seconds, rotated_updated.nanos)
+            >= (created_updated.seconds, created_updated.nanos)
+    );
+
+    let listed = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: project_a.id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.secrets.len(), 1);
+    assert_eq!(listed.secrets[0].id, created.id);
+    assert_eq!(listed.secrets[0].name, "ATTIC_TOKEN");
+    assert_eq!(listed.secrets[0].branch_pattern, "refs/heads/main");
+
+    let cross_project = control
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: project_b.id,
+            secret_id: created.id,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(cross_project.code(), tonic::Code::NotFound);
+
+    drop(
+        control
+            .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+                project_id: project_a.id,
+                secret_id: created.id,
+            })
+            .await
+            .unwrap(),
+    );
+
+    let repeat_delete = control
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: project_a.id,
+            secret_id: created.id,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(repeat_delete.code(), tonic::Code::NotFound);
+
+    let stale = control.save_project_secret(save(rotate(created.id), b"stale")).await.unwrap_err();
+    assert_eq!(stale.code(), tonic::Code::NotFound);
+
+    let after_delete = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: project_a.id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after_delete.secrets, Vec::new());
+
+    let recreated = control
+        .save_project_secret(save(create, b"replacement"))
+        .await
+        .unwrap()
+        .into_inner()
+        .secret
+        .unwrap();
+    assert_ne!(recreated.id, created.id);
+    let stale = control.save_project_secret(save(rotate(created.id), b"stale")).await.unwrap_err();
+    assert_eq!(stale.code(), tonic::Code::NotFound);
+}
+
+#[tokio::test]
+async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let mut control =
+        ControlClient::with_interceptor(admin_channel, move |mut request: tonic::Request<()>| {
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            Ok(request)
+        });
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut worker_client = WorkerClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["nix".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "rerun-rpc-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 20_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                attic: false,
+                fuzz: false,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "rerun-rpc".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "rerun-rpc".to_owned(),
+            github_repo_id: 901_001,
+            installation_id: 901_002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                crate::proto::PushTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "c".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![
+                crate::proto::NewJobInput {
+                    name: "eval".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                },
+                crate::proto::NewJobInput {
+                    name: "build".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
+                    }),
+                    depends_on: vec!["eval".to_owned()],
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                },
+            ],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = triggered.run.unwrap().id;
+
+    let bad_id = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id: 0,
+            mode: i32::from(crate::proto::RerunRunMode::All),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_id.code(), tonic::Code::InvalidArgument);
+
+    for mode in [i32::from(crate::proto::RerunRunMode::Unspecified), 999] {
+        let bad_mode =
+            control.rerun_run(crate::proto::RerunRunRequest { run_id, mode }).await.unwrap_err();
+        assert_eq!(bad_mode.code(), tonic::Code::InvalidArgument);
+    }
+
+    let missing = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id: 999_999,
+            mode: i32::from(crate::proto::RerunRunMode::All),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing.code(), tonic::Code::NotFound);
+
+    let active = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id,
+            mode: i32::from(crate::proto::RerunRunMode::All),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(active.code(), tonic::Code::FailedPrecondition);
+
+    let leased = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let eval_job = leased.job.unwrap();
+    drop(
+        worker_client
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: eval_job.id,
+                    lease_id: leased.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                        crate::proto::JobFailedInput { exit_code: Some(1), summary_markdown: None },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap(),
+    );
+
+    let (pg_client, pg_conn) =
+        tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(pg_conn);
+    let assert_reports = async || {
+        let reports: Vec<features::github::ReportCheckRun> = pg_client
+            .query("SELECT payload::text FROM outbox", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| serde_json::from_str(row.get(0)).unwrap())
+            .collect();
+        assert_eq!(reports.len(), 3, "{reports:?}");
+        for job in &triggered.jobs {
+            let id = database::types::JobId::try_from(job.id).unwrap();
+            assert!(reports.contains(&features::github::ReportCheckRun::queued(id)));
+        }
+        let id = database::types::RunId::try_from(run_id).unwrap();
+        assert!(reports.contains(&features::github::ReportCheckRun::run_in_progress(id)));
+    };
+    pg_client.execute("DELETE FROM outbox", &[]).await.unwrap();
+
+    let reopened = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id,
+            mode: i32::from(crate::proto::RerunRunMode::FailedOnly),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reopened.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+    assert_eq!(reopened.jobs.len(), 2);
+    for job in &reopened.jobs {
+        assert_eq!(job.state, i32::from(crate::proto::JobState::Queued));
+    }
+
+    assert_reports().await;
+
+    for _ in 0..2 {
+        let leased = worker_client
+            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .unwrap();
+        let job = leased.job.unwrap();
+        drop(
+            worker_client
+                .renew_lease(bearer_request(
+                    crate::proto::RenewLeaseRequest {
+                        job_id: job.id,
+                        lease_id: leased.lease_id,
+                        lease_ttl: None,
+                        mark_running: true,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+        drop(
+            worker_client
+                .complete_job(bearer_request(
+                    crate::proto::CompleteJobRequest {
+                        job_id: job.id,
+                        lease_id: leased.lease_id,
+                        outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                            crate::proto::JobSucceededInput { summary_markdown: None },
+                        )),
+                        stats: None,
+                        summary_json: None,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap(),
+        );
+    }
+
+    let no_failed = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id,
+            mode: i32::from(crate::proto::RerunRunMode::FailedOnly),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(no_failed.code(), tonic::Code::FailedPrecondition);
+
+    pg_client.execute("DELETE FROM outbox", &[]).await.unwrap();
+
+    let reopened_all = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id,
+            mode: i32::from(crate::proto::RerunRunMode::All),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(reopened_all.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+    for job in &reopened_all.jobs {
+        assert_eq!(job.state, i32::from(crate::proto::JobState::Queued));
+    }
+
+    assert_reports().await;
+
+    control
+        .cancel_run(crate::proto::CancelRunRequest {
+            run_id,
+            reason: Some(crate::proto::cancel_run_request::Reason::UserRequested(())),
+        })
+        .await
+        .unwrap();
+    pg_client.execute("DELETE FROM outbox", &[]).await.unwrap();
+    let rerun = control
+        .rerun_job(crate::proto::RerunJobRequest { job_id: eval_job.id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rerun.job.unwrap().id, eval_job.id);
+    assert_reports().await;
+}

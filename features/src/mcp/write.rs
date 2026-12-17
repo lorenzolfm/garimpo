@@ -424,18 +424,14 @@ async fn apply(
                     job.id
                 },
             };
-            if !database::queries::mcp_actions::rerun_enabled(connection, job).await? {
-                return Ok(WriteOutcome::Refused(
-                    "job not found or project or target disabled".to_owned(),
-                ));
-            }
             let (outcome, _) = crate::ci_runs::rerun_job_in_tx(connection, job).await?;
             Ok(match outcome {
                 database::queries::ci_runs::RerunJobOutcome::Requeued { run, .. } => {
                     WriteOutcome::Applied(run.id)
                 },
-                database::queries::ci_runs::RerunJobOutcome::NotFound => {
-                    WriteOutcome::Refused("job not found".to_owned())
+                database::queries::ci_runs::RerunJobOutcome::NotFound
+                | database::queries::ci_runs::RerunJobOutcome::Disabled => {
+                    WriteOutcome::Refused("job not found or project or target disabled".to_owned())
                 },
                 database::queries::ci_runs::RerunJobOutcome::NotRerunnable => {
                     WriteOutcome::Refused("job is not rerunnable".to_owned())

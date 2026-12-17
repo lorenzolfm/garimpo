@@ -339,6 +339,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
             project_enabled.id,
             &database::types::ci::SecretName::parse("DEPLOY_KEY").unwrap(),
             &database::types::ci::BranchPattern::parse("refs/heads/main").unwrap(),
+            database::queries::ci_projects::ProjectSecretWrite::Upsert,
             secret_plaintext.as_bytes(),
         ),
     )
