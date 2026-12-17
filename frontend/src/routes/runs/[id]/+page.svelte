@@ -6,6 +6,7 @@
   import CargoTimings from "$lib/components/CargoTimings.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
+  import MutationReport from "$lib/components/MutationReport.svelte";
   import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
@@ -63,6 +64,10 @@
   let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
+  const incomplete = $derived(
+    run.state === "succeeded" && jobs.some((job) => job.state === "incomplete"),
+  );
+  const runTone = $derived(stateTone(incomplete ? "incomplete" : run.state));
   let timings = $state<Record<string, JobTestTimings>>({});
   type LiveLog = JobLog & { cargo: CargoLog; commands: CargoTiming[] };
   let logs = $state<Record<string, LiveLog>>({});
@@ -257,7 +262,7 @@
       statusAnnouncement = "Stream ended.";
       source.close();
       clearInterval(timer);
-      if (jobs.some((job) => job.kind === "fuzz")) {
+      if (jobs.some((job) => job.kind === "fuzz" || job.kind === "mutation")) {
         void invalidateAll();
       }
     });
@@ -457,7 +462,10 @@
 
     {#snippet status()}
       <div class="flex flex-wrap items-center gap-3">
-        <StatusBadge tone={stateTone(run.state)} label={runStateLabel(run.state)} />
+        <StatusBadge
+          tone={runTone}
+          label={incomplete ? jobStateLabel("incomplete") : runStateLabel(run.state)}
+        />
         {#if connection === "ended"}
           <span class="font-mono text-xs text-fg-muted">stream ended</span>
         {:else if connection === "disconnected"}
@@ -568,6 +576,7 @@
   {#each jobs as job (job.id)}
     {@const log = logs[job.id]}
     {@const report = timings[job.id]}
+    {@const mutation = data.mutations?.find((item) => item.jobId === job.id)}
     {@const fuzzSummary = data.fuzzSummaries?.[job.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
@@ -624,7 +633,7 @@
             </svg>
             <span>{copyButtonText(copyFeedback, job.id)}</span>
           </button>
-          {#if isRerunnableJob(job.state)}
+          {#if run.state !== "succeeded" && isRerunnableJob(job.state)}
             <form
               method="POST"
               action="?/rerun"
@@ -666,6 +675,9 @@
       </header>
       {#if job.summary}
         <MarkdownSummary content={job.summary} />
+      {/if}
+      {#if mutation}
+        <MutationReport report={mutation} />
       {/if}
       {#if fuzzSummary}
         <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />

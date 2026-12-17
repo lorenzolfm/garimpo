@@ -7,6 +7,8 @@ import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 service RunsService {
+  rpc ListMutationJobs(ListMutationJobsRequest) returns (ListMutationJobsResponse);
+  rpc GetMutationReport(GetMutationReportRequest) returns (GetMutationReportResponse);
   rpc TriggerRun(RunsServiceTriggerRunRequest) returns (RunsServiceTriggerRunResponse);
   rpc CancelRun(RunsServiceCancelRunRequest) returns (RunsServiceCancelRunResponse);
   rpc ListRuns(RunsServiceListRunsRequest) returns (RunsServiceListRunsResponse);
@@ -349,4 +351,49 @@ message GetCrashReportResponse {
   optional CrashPayloadPreview payload_preview = 19;
   optional google.protobuf.Timestamp group_acknowledged_at = 20;
   repeated CrashOccurrence occurrences = 21;
+}
+
+message ListMutationJobsRequest {
+  oneof scope {
+    int64 project_id = 1;
+    int64 run_id = 2;
+  }
+}
+
+message MutationJob {
+  int64 job_id = 1;
+  int64 run_id = 2;
+  string target = 3;
+  JobState state = 4;
+}
+
+message ListMutationJobsResponse {
+  repeated MutationJob jobs = 1;
+}
+
+message GetMutationReportRequest {
+  int64 job_id = 1;
+  uint32 offset = 2;
+}
+
+message SurvivingMutant {
+  string file = 1;
+  uint32 line = 2;
+  uint32 column = 3;
+  optional string function_name = 4;
+  string replacement = 5;
+  optional string diff = 6;
+  bool newly_missed = 7;
+}
+
+message GetMutationReportResponse {
+  uint64 caught = 1;
+  uint64 missed = 2;
+  uint64 timeout = 3;
+  uint64 unviable = 4;
+  optional uint64 total = 5;
+  optional int64 previous_run_id = 6;
+  repeated SurvivingMutant survivors = 7;
+  optional uint32 next_offset = 8;
+  uint64 newly_missed = 9;
 }
