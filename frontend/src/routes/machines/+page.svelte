@@ -26,10 +26,8 @@
     PAIRING_TTL_DEFAULT,
     WORKER_NAME_SIZE_MAX,
     WORKER_SETUP_PLATFORMS,
-    buildLinuxCliCommand,
-    buildMacosSnippet,
-    buildNixosSnippet,
     buildSopsTokenCommand,
+    buildWorkerSetupSnippets,
     formatExpiryCountdown,
     formatMib,
     formatRelativeTime,
@@ -90,17 +88,28 @@
   }
 
   function initialRow(): Row | null {
-    const failed = form?.action === "update" && !form.ok ? form : null;
-    if (failed) {
-      const worker = data.workers.find((item) => item.id === failed.workerId && canManage(item));
-      if (!worker) return null;
-      return {
-        ...editRow(worker),
-        slots: failed.values.maxConcurrency,
-        labels: failed.values.labels,
-        originalSlots: failed.values.originalSlots,
-        originalLabels: failed.values.originalLabels,
-      };
+    if (form && !form.ok) {
+      if (form.action === "update") {
+        const worker = data.workers.find((item) => item.id === form.workerId && canManage(item));
+        if (!worker) return null;
+        return {
+          ...editRow(worker),
+          slots: form.values.maxConcurrency,
+          labels: form.values.labels,
+          originalSlots: form.values.originalSlots,
+          originalLabels: form.values.originalLabels,
+        };
+      }
+      if (form.action === "drain") {
+        const worker = data.workers.find(
+          (item) => item.id === form.workerId && canManage(item) && item.status !== "draining",
+        );
+        if (worker) return { kind: "drain", id: worker.id };
+      }
+      if (form.action === "revoke") {
+        const worker = data.workers.find((item) => item.id === form.workerId && canManage(item));
+        if (worker) return { kind: "revoke", id: worker.id };
+      }
     }
     if (data.controls?.edit) {
       const worker = data.workers.find(
@@ -108,16 +117,16 @@
       );
       if (worker) return editRow(worker);
     }
-    const drainId = form?.action === "drain" && !form.ok ? form.workerId : data.controls?.drain;
-    if (drainId) {
+    if (data.controls?.drain) {
       const worker = data.workers.find(
-        (item) => item.id === drainId && canManage(item) && item.status !== "draining",
+        (item) => item.id === data.controls?.drain && canManage(item) && item.status !== "draining",
       );
       if (worker) return { kind: "drain", id: worker.id };
     }
-    const revokeId = form?.action === "revoke" && !form.ok ? form.workerId : data.controls?.revoke;
-    if (revokeId) {
-      const worker = data.workers.find((item) => item.id === revokeId && canManage(item));
+    if (data.controls?.revoke) {
+      const worker = data.workers.find(
+        (item) => item.id === data.controls?.revoke && canManage(item),
+      );
       if (worker) return { kind: "revoke", id: worker.id };
     }
     return null;
@@ -162,6 +171,7 @@
   let returnFocusId: string | null = null;
 
   const fleet = $derived(summarizeFleet(data.workers));
+  const parsedServerUrl = $derived(parseWorkerServerUrl(serverUrl));
   const serverUrlUsesHttps = $derived(isHttpsServerUrl(serverUrl));
 
   const activeRow = $derived(
@@ -261,6 +271,14 @@
     }
   }
 
+  async function invalidateMachines() {
+    try {
+      await invalidate("garimpo:machines");
+    } catch (caught) {
+      console.error("Refreshing machines failed:", caught);
+    }
+  }
+
   function submit(operation: Pending): SubmitFunction {
     const { action } = operation;
     return ({ cancel }) => {
@@ -295,12 +313,14 @@
                 row = null;
                 returnFocusId = null;
               }
-              await invalidate("garimpo:machines");
+              await invalidateMachines();
             }
           } else if (result.type === "failure" && result.data) {
             failure = result.data;
             if (action !== "pair" && (result.status === 404 || result.status === 412)) {
-              await invalidate("garimpo:machines");
+              row = null;
+              returnFocusId = null;
+              await invalidateMachines();
             }
           } else {
             await update();
@@ -321,9 +341,7 @@
     }
     refreshing = true;
     try {
-      await invalidate("garimpo:machines");
-    } catch (caught) {
-      console.error("Refreshing machines failed:", caught);
+      await invalidateMachines();
     } finally {
       refreshing = false;
     }
@@ -375,6 +393,11 @@
 </script>
 
 <div class="space-y-6">
+  {#snippet invalidUrlNotice(target: string)}
+    <p class="rounded-control border border-border-default bg-canvas p-3 text-xs text-fg-secondary">
+      Enter a valid <code class={inlineCodeClass}>http://</code> URL above to view {target}.
+    </p>
+  {/snippet}
   <form id="machine-controls" method="GET" onsubmit={selectControl} hidden></form>
   <PageHeader title="Machines">
     Manage enrolled build workers and mint one-time pairing tokens.
@@ -500,20 +523,9 @@
         {#if pairingToken}
           {@const issued = pairingToken}
           {@const sopsCommand = buildSopsTokenCommand(issued.machineName)}
-          {@const nixosSnippet = buildNixosSnippet({
-            machineName: issued.machineName,
-            serverUrl,
-            preset: onboardingPreset,
-          })}
-          {@const macosSnippet = buildMacosSnippet({
-            machineName: issued.machineName,
-            serverUrl,
-            preset: onboardingPreset,
-          })}
-          {@const cliCommand = buildLinuxCliCommand({
-            machineName: issued.machineName,
-            serverUrl,
-          })}
+          {@const setupSnippets = parsedServerUrl.ok
+            ? buildWorkerSetupSnippets(issued.machineName, parsedServerUrl.value, onboardingPreset)
+            : null}
           <div
             role="group"
             aria-label="Issued pairing token"
@@ -572,7 +584,8 @@
                     size="sm"
                     mono
                     bind:value={serverUrl}
-                    aria-invalid={serverUrlUsesHttps ? "true" : undefined}
+                    aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+                    aria-describedby="onboarding-server-url-hint"
                     placeholder={DEFAULT_WORKER_SERVER_URL}
                   />
                 </div>
@@ -596,19 +609,21 @@
                 </div>
               </div>
 
-              {#if serverUrlUsesHttps}
-                <AlertBanner tone="warning">
-                  <code>garimpo-worker</code> currently rejects <code>https://</code> endpoints. Use
-                  plain <code>http://</code> over Tailscale or LAN (for example
-                  <code>http://garimpo.tail174781.ts.net:50051</code>).
+              {#if !parsedServerUrl.ok}
+                <AlertBanner id="onboarding-server-url-hint" tone="warning">
+                  {#if serverUrlUsesHttps}
+                    <code>garimpo-worker</code> currently rejects <code>https://</code> endpoints.
+                    Use plain <code>http://</code> over Tailscale or LAN (for example
+                    <code>http://garimpo.tail174781.ts.net:50051</code>).
+                  {:else}
+                    {parsedServerUrl.problem}
+                  {/if}
                 </AlertBanner>
               {:else}
-                <p class="text-xs text-fg-secondary">
-                  Use the plain <code class="font-mono text-fg-primary">http://</code> gRPC endpoint
-                  over Tailscale or LAN (<code class="font-mono text-fg-primary"
-                    >garimpo-worker</code
-                  >
-                  rejects <code class="font-mono text-fg-primary">https://</code>).
+                <p id="onboarding-server-url-hint" class="text-xs text-fg-secondary">
+                  Use the plain <code class={inlineCodeClass}>http://</code> gRPC endpoint over
+                  Tailscale or LAN (<code class={inlineCodeClass}>garimpo-worker</code>
+                  rejects <code class={inlineCodeClass}>https://</code>).
                 </p>
               {/if}
 
@@ -662,17 +677,24 @@
                     <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
                       Linux CLI command
                     </span>
-                    <CopyButton
-                      value={cliCommand}
-                      label="Copy command"
-                      statusMessage="CLI command copied"
-                      errorMessage="Could not copy CLI command"
-                      class={copyButtonClass}
-                    />
+                    {#if setupSnippets}
+                      <CopyButton
+                        value={setupSnippets.cli}
+                        label="Copy command"
+                        statusMessage="CLI command copied"
+                        errorMessage="Could not copy CLI command"
+                        class={copyButtonClass}
+                      />
+                    {/if}
                   </div>
-                  <pre
-                    class="overflow-x-auto rounded-control border border-border-default bg-canvas
-                           p-3 font-mono text-xs text-fg-primary"><code>{cliCommand}</code></pre>
+                  {#if setupSnippets}
+                    <pre
+                      class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                             p-3 font-mono text-xs text-fg-primary"><code>{setupSnippets.cli}</code
+                      ></pre>
+                  {:else}
+                    {@render invalidUrlNotice("the CLI command")}
+                  {/if}
                 </div>
               </div>
 
@@ -716,17 +738,25 @@
                     <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
                       2. NixOS host configuration ({onboardingPreset})
                     </span>
-                    <CopyButton
-                      value={nixosSnippet}
-                      label="Copy NixOS config"
-                      statusMessage="NixOS config copied"
-                      errorMessage="Could not copy NixOS config"
-                      class={copyButtonClass}
-                    />
+                    {#if setupSnippets}
+                      <CopyButton
+                        value={setupSnippets.nixos}
+                        label="Copy NixOS config"
+                        statusMessage="NixOS config copied"
+                        errorMessage="Could not copy NixOS config"
+                        class={copyButtonClass}
+                      />
+                    {/if}
                   </div>
-                  <pre
-                    class="overflow-x-auto rounded-control border border-border-default bg-canvas
-                           p-3 font-mono text-xs text-fg-primary"><code>{nixosSnippet}</code></pre>
+                  {#if setupSnippets}
+                    <pre
+                      class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                             p-3 font-mono text-xs text-fg-primary"><code
+                        >{setupSnippets.nixos}</code
+                      ></pre>
+                  {:else}
+                    {@render invalidUrlNotice("the NixOS configuration")}
+                  {/if}
                 </div>
 
                 <p class="text-xs text-fg-secondary">
@@ -763,17 +793,25 @@
                     <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
                       nix-darwin configuration ({onboardingPreset})
                     </span>
-                    <CopyButton
-                      value={macosSnippet}
-                      label="Copy macOS config"
-                      statusMessage="macOS config copied"
-                      errorMessage="Could not copy macOS config"
-                      class={copyButtonClass}
-                    />
+                    {#if setupSnippets}
+                      <CopyButton
+                        value={setupSnippets.darwin}
+                        label="Copy macOS config"
+                        statusMessage="macOS config copied"
+                        errorMessage="Could not copy macOS config"
+                        class={copyButtonClass}
+                      />
+                    {/if}
                   </div>
-                  <pre
-                    class="overflow-x-auto rounded-control border border-border-default bg-canvas
-                           p-3 font-mono text-xs text-fg-primary"><code>{macosSnippet}</code></pre>
+                  {#if setupSnippets}
+                    <pre
+                      class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                             p-3 font-mono text-xs text-fg-primary"><code
+                        >{setupSnippets.darwin}</code
+                      ></pre>
+                  {:else}
+                    {@render invalidUrlNotice("the nix-darwin configuration")}
+                  {/if}
                 </div>
 
                 <p class="text-xs text-fg-secondary">
@@ -998,7 +1036,7 @@
               {#if worker.paused}
                 <StatusBadge tone="neutral" label="paused" size="sm" live={false} />
               {/if}
-              {#if !isRevoked && worker.acceptingWork === false}
+              {#if canManage(worker) && !worker.acceptingWork}
                 <StatusBadge
                   tone={worker.status === "online" ? "warning" : "neutral"}
                   label="not accepting work"

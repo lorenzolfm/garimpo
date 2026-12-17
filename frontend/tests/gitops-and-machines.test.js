@@ -1125,39 +1125,57 @@ describe("machines page", () => {
     assert.equal(machinesLib.isHttpsServerUrl("https://garimpo.example.com:50051"), true);
     assert.equal(machinesLib.isHttpsServerUrl("http://garimpo.example.com:50051"), false);
 
-    const nixDedicated = machinesLib.buildNixosSnippet({
-      machineName: "homelab-3",
-      serverUrl: "http://garimpo.tail174781.ts.net:50051",
-      preset: "dedicated",
-    });
+    const nixDedicated = machinesLib.buildWorkerNixosSnippet(
+      "homelab-3",
+      "http://garimpo.tail174781.ts.net:50051",
+      "dedicated",
+    );
     assert.match(nixDedicated, /preset = "dedicated";/);
     assert.match(nixDedicated, /config\.sops\.secrets\.garimpo_worker_token\.path/);
     assert.doesNotMatch(nixDedicated, /availabilityGate\.enable = false;/);
 
-    const nixWorkstation = machinesLib.buildNixosSnippet({
-      machineName: "nixos-desk",
-      serverUrl: "http://garimpo.tail174781.ts.net:50051",
-      preset: "workstation",
-    });
+    const nixWorkstation = machinesLib.buildWorkerNixosSnippet(
+      "nixos-desk",
+      "http://garimpo.tail174781.ts.net:50051",
+      "workstation",
+    );
     assert.match(nixWorkstation, /preset = "workstation";/);
     assert.match(nixWorkstation, /availabilityGate\.enable = false;/);
 
-    const macDedicated = machinesLib.buildMacosSnippet({
-      machineName: "macbook-m3",
-      serverUrl: "http://garimpo.tail174781.ts.net:50051",
-      preset: "dedicated",
-    });
+    const macDedicated = machinesLib.buildWorkerDarwinSnippet(
+      "macbook-m3",
+      "http://garimpo.tail174781.ts.net:50051",
+      "dedicated",
+    );
     assert.match(macDedicated, /preset = "dedicated";/);
     assert.match(macDedicated, /user = config\.system\.primaryUser;/);
 
-    const macWorkstation = machinesLib.buildMacosSnippet({
-      machineName: "macbook-air",
-      serverUrl: "http://garimpo.tail174781.ts.net:50051",
-      preset: "workstation",
-    });
+    const macWorkstation = machinesLib.buildWorkerDarwinSnippet(
+      "macbook-air",
+      "http://garimpo.tail174781.ts.net:50051",
+      "workstation",
+    );
     assert.match(macWorkstation, /preset = "workstation";/);
     assert.match(macWorkstation, /availabilityGate\.enable = false;/);
     assert.doesNotMatch(macWorkstation, /user =/);
+
+    assert.equal(
+      machinesLib.buildSopsTokenCommand("homelab-3"),
+      `sops --set '["garimpo_worker_token"] "<paste-token>"' secrets/homelab-3.yaml`,
+    );
+    assert.throws(
+      () => machinesLib.buildSopsTokenCommand("../evil;id"),
+      /Invariant violation: machineName/,
+    );
+    assert.throws(
+      () =>
+        machinesLib.buildWorkerNixosSnippet(
+          "homelab-3",
+          "http://garimpo.tail174781.ts.net:50051",
+          /** @type {any} */ ("custom"),
+        ),
+      /Invariant violation: unexpected OnboardingPreset/,
+    );
 
     const baseWorker = {
       id: "1",
@@ -1221,6 +1239,14 @@ describe("machines page", () => {
         acceptingWork: false,
         maxConcurrency: 8,
       },
+      {
+        ...baseWorker,
+        id: "7",
+        status: "unknown",
+        paused: true,
+        acceptingWork: false,
+        maxConcurrency: 6,
+      },
     ]);
     assert.deepEqual(summary, {
       online: 3,
@@ -1230,6 +1256,34 @@ describe("machines page", () => {
       totalSlots: 12,
       readySlots: 4,
     });
+    assert.throws(
+      () =>
+        machinesLib.summarizeFleet([
+          {
+            ...baseWorker,
+            id: "8",
+            status: "online",
+            paused: false,
+            acceptingWork: true,
+            maxConcurrency: -1,
+          },
+        ]),
+      /Invariant violation: worker\.maxConcurrency/,
+    );
+    assert.throws(
+      () =>
+        machinesLib.summarizeFleet([
+          {
+            ...baseWorker,
+            id: "9",
+            status: /** @type {any} */ ("bogus"),
+            paused: false,
+            acceptingWork: true,
+            maxConcurrency: 1,
+          },
+        ]),
+      /Invariant violation: unexpected WorkerStatusName/,
+    );
   });
 
   it("clears draining state through UpdateWorker when undrain action succeeds", async (t) => {
@@ -1320,6 +1374,8 @@ describe("machines page", () => {
       os: "linux",
       arch: "x86_64",
       capabilities: [],
+      paused: false,
+      acceptingWork: false,
       lastHeartbeatAt: null,
     };
     const form = {
@@ -1338,8 +1394,31 @@ describe("machines page", () => {
     assert.match(view(), /name="originalLabels"[^>]*value="old"/);
     assert.match(view(), /Invalid slots/);
     for (const status of ["unknown", "revoked"]) {
-      assert.doesNotMatch(view(status), /action="\?\/(?:revoke|update|togglePause|drain)"/);
+      const rendered = view(status);
+      assert.doesNotMatch(rendered, /action="\?\/(?:revoke|update|togglePause|drain|undrain)"/);
+      assert.doesNotMatch(rendered, />not accepting work</);
     }
+
+    const failedDrainOverEdit = render(machinesPage, {
+      props: {
+        data: {
+          controls: { pair: false, edit: "7", drain: null, revoke: null },
+          workers: [
+            worker,
+            { ...worker, id: "8", name: "box-2", status: "online", acceptingWork: true },
+          ],
+          problem: null,
+        },
+        form: {
+          action: "drain",
+          ok: false,
+          workerId: "8",
+          problem: "Control plane unavailable.",
+        },
+      },
+    }).body;
+    assert.match(failedDrainOverEdit, /Drain box-2\?/);
+    assert.doesNotMatch(failedDrainOverEdit, /id="edit-row-7"/);
   });
 
   it("keeps a token valid through its last fractional second", () => {
@@ -1585,7 +1664,7 @@ describe("machines page", () => {
     assert.match(snippets.nixos, /name = "homelab-3";/);
     assert.match(snippets.nixos, /preset = "dedicated";/);
     assert.match(snippets.nixos, /serverUrl = "http:\/\/garimpo\.tail174781\.ts\.net:50051";/);
-    assert.match(snippets.nixos, /tokenFile = "\/etc\/garimpo-worker\/token";/);
+    assert.match(snippets.nixos, /tokenFile = config\.sops\.secrets\.garimpo_worker_token\.path;/);
 
     assert.match(snippets.darwin, /services\.garimpo-worker = \{/);
     assert.match(snippets.darwin, /enable = true;/);
