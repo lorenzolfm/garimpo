@@ -13,7 +13,11 @@
     StatusBadge,
     type LiveRefreshStatus,
   } from "$lib/components/ui";
-  import { makeBriefingErrorState, type MorningBriefing } from "$lib/morning-briefing";
+  import {
+    deriveBriefingViewState,
+    makeBriefingErrorState,
+    type MorningBriefing,
+  } from "$lib/morning-briefing";
   import MorningBriefingCards from "./MorningBriefingCards.svelte";
   import type { PageData } from "./$types";
 
@@ -26,7 +30,8 @@
     $state.raw();
   let retrying = $state(false);
   let paused = $state(false);
-  let refreshing = false;
+  let refreshing = $state(false);
+  let refreshFailed = $state(false);
 
   const checking = $derived(
     retrying || (settled?.status.state !== "connected" && settled?.check !== data.backend),
@@ -63,11 +68,13 @@
       (value) => {
         if (current) {
           settledBriefing = { load, value };
+          refreshFailed = false;
         }
       },
       (caught) => {
         console.error("Morning briefing stream failed:", caught);
         if (current) {
+          refreshFailed = true;
           settledBriefing = {
             load,
             value: makeBriefingErrorState(
@@ -84,18 +91,22 @@
   });
 
   const overview = $derived(deriveOverviewState(settled?.status, checking));
-  const briefing = $derived(settledBriefing?.value);
-  const refreshStatus = $derived<LiveRefreshStatus>(briefing === undefined ? "connecting" : "live");
+  const briefingState = $derived(deriveBriefingViewState(overview.kind, settledBriefing?.value));
+  const refreshStatus = $derived<LiveRefreshStatus>(
+    refreshFailed ? "retrying" : briefingState.kind === "ready" ? "live" : "connecting",
+  );
 
   async function refreshBriefing() {
-    if (refreshing) {
+    if (refreshing || retrying) {
       return;
     }
     refreshing = true;
     try {
-      await Promise.all([invalidate("garimpo:briefing"), invalidate("ci:backend-status")]);
+      await invalidate("garimpo:briefing");
+      refreshFailed = false;
     } catch (caught) {
       console.error("Refreshing morning briefing failed:", caught);
+      refreshFailed = true;
     } finally {
       refreshing = false;
     }
@@ -119,12 +130,13 @@
   });
 
   async function retry() {
-    if (checking) {
+    if (checking || refreshing) {
       return;
     }
     retrying = true;
     try {
-      await Promise.all([invalidate("ci:backend-status"), invalidate("garimpo:briefing")]);
+      await invalidate("ci:backend-status");
+      refreshFailed = false;
     } catch (caught) {
       console.error("Control plane status retry failed:", caught);
       settled = { check: data.backend, status: makeBackendErrorStatus("unreachable") };
@@ -184,4 +196,8 @@
   </AlertBanner>
 {/if}
 
-<MorningBriefingCards mode={overview.kind} {briefing} onRetry={() => void refreshBriefing()} />
+<MorningBriefingCards
+  state={briefingState}
+  retrying={refreshing}
+  onRetry={() => void refreshBriefing()}
+/>

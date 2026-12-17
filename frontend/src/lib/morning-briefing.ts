@@ -10,17 +10,62 @@ import type { WorkerView } from "$lib/machines";
 import type { RunView } from "$lib/runs";
 import type { BatchKindName, SlotStatusName, SlotView } from "$lib/schedule";
 
+export const BRIEFING_WORKERS_MAX = 200;
+export const BRIEFING_PROJECTS_MAX = 200;
 export const BRIEFING_RUNS_LIMIT = 50;
-export const BRIEFING_INSIGHTS_LIMIT = 20;
+export const BRIEFING_INSIGHTS_LIMIT = 200;
+export const BRIEFING_FINDINGS_MAX_INPUT = 256;
+export const BRIEFING_SLOTS_MAX_INPUT = 500;
 export const BRIEFING_ACTIVE_RUNS_MAX = 5;
 export const BRIEFING_FAILURES_MAX = 5;
 export const BRIEFING_INSIGHTS_MAX = 3;
 export const BRIEFING_FINDINGS_MAX = 3;
 export const BRIEFING_SLOTS_MAX = 5;
 
+const HEADS_PREFIX = "refs/heads/";
+const SENTINEL_FINGERPRINT_PATTERN = /^[0-9a-f]{16}$/;
+
+function assertInvariant(condition: unknown, message: string): asserts condition {
+  if (!condition) {
+    throw new Error(`Invariant violation: ${message}`);
+  }
+}
+
+function assertNever(value: never): never {
+  throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
+}
+
+assertInvariant(BRIEFING_WORKERS_MAX > 0, "BRIEFING_WORKERS_MAX must be positive");
+assertInvariant(BRIEFING_PROJECTS_MAX > 0, "BRIEFING_PROJECTS_MAX must be positive");
+assertInvariant(
+  BRIEFING_ACTIVE_RUNS_MAX > 0 && BRIEFING_ACTIVE_RUNS_MAX <= BRIEFING_RUNS_LIMIT,
+  "BRIEFING_ACTIVE_RUNS_MAX must be within BRIEFING_RUNS_LIMIT",
+);
+assertInvariant(
+  BRIEFING_FAILURES_MAX > 0 && BRIEFING_FAILURES_MAX <= BRIEFING_RUNS_LIMIT,
+  "BRIEFING_FAILURES_MAX must be within BRIEFING_RUNS_LIMIT",
+);
+assertInvariant(
+  BRIEFING_INSIGHTS_MAX > 0 && BRIEFING_INSIGHTS_MAX <= BRIEFING_INSIGHTS_LIMIT,
+  "BRIEFING_INSIGHTS_MAX must be within BRIEFING_INSIGHTS_LIMIT",
+);
+assertInvariant(
+  BRIEFING_FINDINGS_MAX > 0 && BRIEFING_FINDINGS_MAX <= BRIEFING_FINDINGS_MAX_INPUT,
+  "BRIEFING_FINDINGS_MAX must be within BRIEFING_FINDINGS_MAX_INPUT",
+);
+assertInvariant(
+  BRIEFING_SLOTS_MAX > 0 && BRIEFING_SLOTS_MAX <= BRIEFING_SLOTS_MAX_INPUT,
+  "BRIEFING_SLOTS_MAX must be within BRIEFING_SLOTS_MAX_INPUT",
+);
+
 export type BriefingSource<T> =
   | { readonly status: "ok"; readonly data: T }
   | { readonly status: "error"; readonly problem: string };
+
+export type BriefingFindingSeverity = "critical" | "warning" | "info" | "unknown";
+
+export type BriefingFindingState =
+  "held" | "open" | "quiet" | "closed completed" | "closed not planned" | "muted" | "unknown";
 
 export interface BriefingProject {
   readonly id: string;
@@ -33,8 +78,8 @@ export interface BriefingFinding {
   readonly fingerprint: string;
   readonly title: string;
   readonly subject: string;
-  readonly severity: string;
-  readonly state: string;
+  readonly severity: BriefingFindingSeverity;
+  readonly state: BriefingFindingState;
   readonly lastSeen: string | null;
 }
 
@@ -101,6 +146,7 @@ export interface BriefingInsightItem {
 
 export interface InsightsBriefing {
   readonly openCount: number;
+  readonly hasMore: boolean;
   readonly items: readonly BriefingInsightItem[];
 }
 
@@ -108,7 +154,7 @@ export interface BriefingFindingItem {
   readonly fingerprint: string;
   readonly title: string;
   readonly subject: string;
-  readonly severity: string;
+  readonly severity: BriefingFindingSeverity;
   readonly lastSeen: string | null;
   readonly href: string;
 }
@@ -148,6 +194,12 @@ export interface MorningBriefing {
   readonly schedule: BriefingSource<ScheduleBriefing>;
 }
 
+export type BriefingViewState =
+  | { readonly kind: "checking" }
+  | { readonly kind: "loading" }
+  | { readonly kind: "ready"; readonly briefing: MorningBriefing }
+  | { readonly kind: "disconnected" };
+
 export interface MorningBriefingSources {
   readonly workers: BriefingSource<readonly WorkerView[]>;
   readonly projects: BriefingSource<readonly BriefingProject[]>;
@@ -157,9 +209,67 @@ export interface MorningBriefingSources {
   readonly slots: BriefingSource<readonly SlotView[]>;
 }
 
-const HEADS_PREFIX = "refs/heads/";
+export function deriveBriefingViewState(
+  overviewKind: "checking" | "connected" | "error",
+  briefing: MorningBriefing | undefined,
+): BriefingViewState {
+  switch (overviewKind) {
+    case "checking":
+      return { kind: "checking" };
+    case "error":
+      return { kind: "disconnected" };
+    case "connected":
+      return briefing === undefined ? { kind: "loading" } : { kind: "ready", briefing };
+    default:
+      return assertNever(overviewKind);
+  }
+}
+
+export function parseFindingSeverity(raw: string): BriefingFindingSeverity {
+  assertInvariant(typeof raw === "string", "finding severity must be a string");
+  switch (raw.trim().toLowerCase()) {
+    case "critical":
+      return "critical";
+    case "warning":
+      return "warning";
+    case "info":
+      return "info";
+    default:
+      return "unknown";
+  }
+}
+
+export function parseFindingState(raw: string): BriefingFindingState {
+  assertInvariant(typeof raw === "string", "finding state must be a string");
+  switch (raw.trim().toLowerCase()) {
+    case "held":
+      return "held";
+    case "open":
+      return "open";
+    case "quiet":
+      return "quiet";
+    case "closed completed":
+      return "closed completed";
+    case "closed not planned":
+      return "closed not planned";
+    case "muted":
+      return "muted";
+    default:
+      return "unknown";
+  }
+}
+
+export function findingHref(fingerprint: string): string {
+  assertInvariant(typeof fingerprint === "string", "finding fingerprint must be a string");
+  const normalized = fingerprint.trim();
+  if (SENTINEL_FINGERPRINT_PATTERN.test(normalized)) {
+    return `/sentinel/${encodeURIComponent(normalized)}`;
+  }
+  return "/sentinel";
+}
 
 export function normalizeBranchRef(refName: string): string {
+  assertInvariant(typeof refName === "string", "refName must be a string");
   const trimmed = refName.trim();
   if (trimmed.startsWith(HEADS_PREFIX)) {
     return trimmed.slice(HEADS_PREFIX.length);
@@ -168,6 +278,8 @@ export function normalizeBranchRef(refName: string): string {
 }
 
 export function matchesDefaultBranch(refName: string, defaultBranch: string): boolean {
+  assertInvariant(typeof refName === "string", "refName must be a string");
+  assertInvariant(typeof defaultBranch === "string", "defaultBranch must be a string");
   const normalizedBranch = normalizeBranchRef(defaultBranch);
   if (normalizedBranch.length === 0) {
     return false;
@@ -182,7 +294,7 @@ export function matchesDefaultBranch(refName: string, defaultBranch: string): bo
   return normalizeBranchRef(trimmedRef) === normalizedBranch;
 }
 
-export function findingSeverityTone(severity: string): StatusTone {
+export function findingSeverityTone(severity: BriefingFindingSeverity): StatusTone {
   switch (severity) {
     case "critical":
       return "error";
@@ -190,8 +302,10 @@ export function findingSeverityTone(severity: string): StatusTone {
       return "warning";
     case "info":
       return "info";
-    default:
+    case "unknown":
       return "neutral";
+    default:
+      return assertNever(severity);
   }
 }
 
@@ -208,11 +322,11 @@ export function slotStatusTone(status: SlotStatusName): StatusTone {
     case "cancelled":
       return "error";
     default:
-      return "neutral";
+      return assertNever(status);
   }
 }
 
-function severityRank(severity: string): number {
+function severityRank(severity: BriefingFindingSeverity): number {
   switch (severity) {
     case "critical":
       return 3;
@@ -220,8 +334,10 @@ function severityRank(severity: string): number {
       return 2;
     case "info":
       return 1;
-    default:
+    case "unknown":
       return 0;
+    default:
+      return assertNever(severity);
   }
 }
 
@@ -233,12 +349,24 @@ function parseIsoMs(iso: string | null): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+function sanitizeSlots(raw: number): number {
+  if (!Number.isFinite(raw) || raw <= 0) {
+    return 0;
+  }
+  return Math.floor(raw);
+}
+
 function deriveCapacity(
   source: BriefingSource<readonly WorkerView[]>,
 ): BriefingSource<CapacityBriefing> {
   if (source.status === "error") {
     return source;
   }
+  assertInvariant(
+    source.data.length <= BRIEFING_WORKERS_MAX,
+    `workers count ${source.data.length} exceeded BRIEFING_WORKERS_MAX (${BRIEFING_WORKERS_MAX})`,
+  );
+
   let online = 0;
   let offline = 0;
   let draining = 0;
@@ -246,22 +374,34 @@ function deriveCapacity(
   let onlineSlots = 0;
 
   for (const worker of source.data) {
-    if (worker.status === "revoked") {
-      continue;
-    }
-    const slots = Math.max(0, worker.maxConcurrency);
-    totalSlots += slots;
-    if (worker.status === "online") {
-      online += 1;
-      if (!worker.paused && worker.acceptingWork) {
-        onlineSlots += slots;
-      }
-    } else if (worker.status === "offline") {
-      offline += 1;
-    } else if (worker.status === "draining") {
-      draining += 1;
+    const slots = sanitizeSlots(worker.maxConcurrency);
+    switch (worker.status) {
+      case "revoked":
+        break;
+      case "online":
+        online += 1;
+        totalSlots += slots;
+        if (!worker.paused && worker.acceptingWork) {
+          onlineSlots += slots;
+        }
+        break;
+      case "draining":
+        draining += 1;
+        totalSlots += slots;
+        break;
+      case "offline":
+      case "unknown":
+        offline += 1;
+        totalSlots += slots;
+        break;
+      default:
+        assertNever(worker.status);
     }
   }
+
+  const totalWorkers = online + offline + draining;
+  assertInvariant(totalWorkers <= source.data.length, "totalWorkers cannot exceed input count");
+  assertInvariant(onlineSlots <= totalSlots, "onlineSlots cannot exceed totalSlots");
 
   return {
     status: "ok",
@@ -269,7 +409,7 @@ function deriveCapacity(
       online,
       offline,
       draining,
-      totalWorkers: online + offline + draining,
+      totalWorkers,
       totalSlots,
       onlineSlots,
     },
@@ -283,6 +423,11 @@ function deriveActiveRuns(
   if (runsSource.status === "error") {
     return runsSource;
   }
+  assertInvariant(
+    runsSource.data.length <= BRIEFING_RUNS_LIMIT,
+    `runs count ${runsSource.data.length} exceeded BRIEFING_RUNS_LIMIT (${BRIEFING_RUNS_LIMIT})`,
+  );
+
   const running: ActiveRunItem[] = [];
   const pending: ActiveRunItem[] = [];
 
@@ -309,12 +454,22 @@ function deriveActiveRuns(
     }
   }
 
+  const items = [...running, ...pending].slice(0, BRIEFING_ACTIVE_RUNS_MAX);
+  assertInvariant(
+    items.length <= BRIEFING_ACTIVE_RUNS_MAX,
+    "active runs items exceeded BRIEFING_ACTIVE_RUNS_MAX",
+  );
+  assertInvariant(
+    items.length <= running.length + pending.length,
+    "active runs items cannot exceed total active count",
+  );
+
   return {
     status: "ok",
     data: {
       runningCount: running.length,
       pendingCount: pending.length,
-      items: [...running, ...pending].slice(0, BRIEFING_ACTIVE_RUNS_MAX),
+      items,
     },
   };
 }
@@ -330,6 +485,14 @@ function deriveDefaultBranchFailures(
   if (projectsSource.status === "error") {
     return projectsSource;
   }
+  assertInvariant(
+    runsSource.data.length <= BRIEFING_RUNS_LIMIT,
+    `runs count ${runsSource.data.length} exceeded BRIEFING_RUNS_LIMIT (${BRIEFING_RUNS_LIMIT})`,
+  );
+  assertInvariant(
+    projectsById.size === projectsSource.data.length,
+    "projectsById size must match projectsSource length",
+  );
 
   const failures: DefaultBranchFailureItem[] = [];
   for (const run of runsSource.data) {
@@ -357,12 +520,19 @@ function deriveDefaultBranchFailures(
     });
   }
 
+  const items = failures.slice(0, BRIEFING_FAILURES_MAX);
+  assertInvariant(
+    items.length <= BRIEFING_FAILURES_MAX,
+    "failure items exceeded BRIEFING_FAILURES_MAX",
+  );
+  assertInvariant(items.length <= failures.length, "failure items cannot exceed failureCount");
+
   return {
     status: "ok",
     data: {
       totalProjects: projectsSource.data.length,
       failureCount: failures.length,
-      items: failures.slice(0, BRIEFING_FAILURES_MAX),
+      items,
     },
   };
 }
@@ -374,20 +544,35 @@ function deriveInsights(
   if (insightsSource.status === "error") {
     return insightsSource;
   }
+  assertInvariant(
+    insightsSource.data.length <= BRIEFING_INSIGHTS_LIMIT,
+    `insights count ${insightsSource.data.length} exceeded BRIEFING_INSIGHTS_LIMIT ` +
+      `(${BRIEFING_INSIGHTS_LIMIT})`,
+  );
+
   const openInsights = insightsSource.data.filter((insight) => insight.state === "open");
   const ranked = filterAndRankInsights(openInsights, "all");
+  const items = ranked.slice(0, BRIEFING_INSIGHTS_MAX).map((insight) => ({
+    id: insight.id,
+    projectSlug: projectsById.get(insight.projectId)?.slug ?? `project #${insight.projectId}`,
+    title: insight.title,
+    signalKind: insight.signalKind,
+    stage: stitchStage(insight),
+    href: "/insights",
+  }));
+
+  assertInvariant(
+    items.length <= BRIEFING_INSIGHTS_MAX,
+    "insight items exceeded BRIEFING_INSIGHTS_MAX",
+  );
+  assertInvariant(items.length <= ranked.length, "insight items cannot exceed openCount");
+
   return {
     status: "ok",
     data: {
       openCount: ranked.length,
-      items: ranked.slice(0, BRIEFING_INSIGHTS_MAX).map((insight) => ({
-        id: insight.id,
-        projectSlug: projectsById.get(insight.projectId)?.slug ?? `project #${insight.projectId}`,
-        title: insight.title,
-        signalKind: insight.signalKind,
-        stage: stitchStage(insight),
-        href: "/insights",
-      })),
+      hasMore: insightsSource.data.length >= BRIEFING_INSIGHTS_LIMIT,
+      items,
     },
   };
 }
@@ -398,8 +583,18 @@ function deriveFindings(
   if (findingsSource.status === "error") {
     return findingsSource;
   }
+  assertInvariant(
+    findingsSource.data.findings.length <= BRIEFING_FINDINGS_MAX_INPUT,
+    `findings count ${findingsSource.data.findings.length} exceeded ` +
+      `BRIEFING_FINDINGS_MAX_INPUT (${BRIEFING_FINDINGS_MAX_INPUT})`,
+  );
+
   const openFindings = findingsSource.data.findings
-    .filter((finding) => finding.state === "open")
+    .filter((finding) => parseFindingState(finding.state) === "open")
+    .map((finding) => ({
+      ...finding,
+      severity: parseFindingSeverity(finding.severity),
+    }))
     .sort((left, right) => {
       const severityDiff = severityRank(right.severity) - severityRank(left.severity);
       if (severityDiff !== 0) {
@@ -408,19 +603,27 @@ function deriveFindings(
       return parseIsoMs(right.lastSeen) - parseIsoMs(left.lastSeen);
     });
 
+  const items = openFindings.slice(0, BRIEFING_FINDINGS_MAX).map((finding) => ({
+    fingerprint: finding.fingerprint,
+    title: finding.title,
+    subject: finding.subject,
+    severity: finding.severity,
+    lastSeen: finding.lastSeen,
+    href: findingHref(finding.fingerprint),
+  }));
+
+  assertInvariant(
+    items.length <= BRIEFING_FINDINGS_MAX,
+    "finding items exceeded BRIEFING_FINDINGS_MAX",
+  );
+  assertInvariant(items.length <= openFindings.length, "finding items cannot exceed openCount");
+
   return {
     status: "ok",
     data: {
       openCount: openFindings.length,
       hasMore: findingsSource.data.hasMore,
-      items: openFindings.slice(0, BRIEFING_FINDINGS_MAX).map((finding) => ({
-        fingerprint: finding.fingerprint,
-        title: finding.title,
-        subject: finding.subject,
-        severity: finding.severity,
-        lastSeen: finding.lastSeen,
-        href: "/sentinel",
-      })),
+      items,
     },
   };
 }
@@ -429,9 +632,16 @@ function deriveSchedule(
   slotsSource: BriefingSource<readonly SlotView[]>,
   nowMs: number,
 ): BriefingSource<ScheduleBriefing> {
+  assertInvariant(Number.isFinite(nowMs), "deriveSchedule requires finite nowMs");
   if (slotsSource.status === "error") {
     return slotsSource;
   }
+  assertInvariant(
+    slotsSource.data.length <= BRIEFING_SLOTS_MAX_INPUT,
+    `slots count ${slotsSource.data.length} exceeded BRIEFING_SLOTS_MAX_INPUT ` +
+      `(${BRIEFING_SLOTS_MAX_INPUT})`,
+  );
+
   const active: UpcomingSlotItem[] = [];
   const scheduled: UpcomingSlotItem[] = [];
 
@@ -463,12 +673,19 @@ function deriveSchedule(
   active.sort((left, right) => parseIsoMs(left.startsAt) - parseIsoMs(right.startsAt));
   scheduled.sort((left, right) => parseIsoMs(left.startsAt) - parseIsoMs(right.startsAt));
 
+  const items = [...active, ...scheduled].slice(0, BRIEFING_SLOTS_MAX);
+  assertInvariant(items.length <= BRIEFING_SLOTS_MAX, "slot items exceeded BRIEFING_SLOTS_MAX");
+  assertInvariant(
+    items.length <= active.length + scheduled.length,
+    "slot items cannot exceed activeCount + scheduledCount",
+  );
+
   return {
     status: "ok",
     data: {
       activeCount: active.length,
       scheduledCount: scheduled.length,
-      items: [...active, ...scheduled].slice(0, BRIEFING_SLOTS_MAX),
+      items,
     },
   };
 }
@@ -477,15 +694,27 @@ export function deriveMorningBriefing(
   sources: MorningBriefingSources,
   nowIso: string,
 ): MorningBriefing {
+  const nowMs = Date.parse(nowIso);
+  assertInvariant(
+    Number.isFinite(nowMs),
+    `deriveMorningBriefing requires valid ISO now: ${nowIso}`,
+  );
+
   const projectsById = new Map<string, BriefingProject>();
   if (sources.projects.status === "ok") {
+    assertInvariant(
+      sources.projects.data.length <= BRIEFING_PROJECTS_MAX,
+      `projects count ${sources.projects.data.length} exceeded BRIEFING_PROJECTS_MAX ` +
+        `(${BRIEFING_PROJECTS_MAX})`,
+    );
     for (const project of sources.projects.data) {
+      assertInvariant(
+        !projectsById.has(project.id),
+        `duplicate project id in morning briefing sources: #${project.id}`,
+      );
       projectsById.set(project.id, project);
     }
   }
-
-  const parsedNow = Date.parse(nowIso);
-  const nowMs = Number.isNaN(parsedNow) ? Date.now() : parsedNow;
 
   return {
     loadedAt: nowIso,
@@ -505,6 +734,11 @@ export function deriveMorningBriefing(
 }
 
 export function makeBriefingErrorState(problem: string, nowIso: string): MorningBriefing {
+  assertInvariant(problem.trim().length > 0, "briefing error problem must be non-empty");
+  assertInvariant(
+    Number.isFinite(Date.parse(nowIso)),
+    `makeBriefingErrorState requires valid ISO now: ${nowIso}`,
+  );
   const err: BriefingSource<never> = { status: "error", problem };
   return {
     loadedAt: nowIso,

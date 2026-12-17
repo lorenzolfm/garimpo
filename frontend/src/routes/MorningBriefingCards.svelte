@@ -3,23 +3,29 @@
   import { formatTimestamp } from "$lib/format";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
-  import { findingSeverityTone, slotStatusTone, type MorningBriefing } from "$lib/morning-briefing";
+  import {
+    findingSeverityTone,
+    slotStatusTone,
+    type BriefingViewState,
+  } from "$lib/morning-briefing";
   import { shortSha, stateTone } from "$lib/runs";
 
   interface Props {
-    mode: "checking" | "connected" | "error";
-    briefing?: MorningBriefing;
+    state: BriefingViewState;
+    retrying?: boolean;
     onRetry?: () => void;
   }
 
-  let { mode, briefing, onRetry }: Props = $props();
+  let { state, retrying = false, onRetry }: Props = $props();
 
   const cardClass = $derived(
-    mode === "error"
+    state.kind === "disconnected"
       ? "flex min-h-[196px] flex-col justify-between opacity-75"
       : "flex min-h-[196px] flex-col justify-between",
   );
-  const placeholderTone = $derived(mode === "connected" ? "text-fg-secondary" : "text-fg-muted");
+  const placeholderTone = $derived(
+    state.kind === "loading" ? "text-fg-secondary" : "text-fg-muted",
+  );
   const linkClass =
     "inline-flex items-center gap-1 rounded-control text-xs font-medium text-accent " +
     "transition-colors hover:text-accent-hover";
@@ -46,12 +52,14 @@
         <button
           type="button"
           onclick={onRetry}
+          disabled={retrying}
           aria-label={retryLabel}
           class="inline-flex min-h-9 items-center rounded-control border border-border-default
                  bg-surface-elevated px-3 py-1.5 text-xs font-medium text-fg-primary
-                 transition-colors hover:border-border-strong hover:bg-surface"
+                 transition-colors hover:border-border-strong hover:bg-surface
+                 disabled:cursor-wait disabled:opacity-70"
         >
-          Retry
+          {retrying ? "Retrying…" : "Retry"}
         </button>
       </div>
     {/if}
@@ -60,8 +68,10 @@
 
 {#snippet fallbackCopy()}
   <p class={["mt-5 text-sm leading-relaxed", placeholderTone]}>
-    {#if mode === "error"}
+    {#if state.kind === "disconnected"}
       Status unavailable while disconnected.
+    {:else if state.kind === "loading"}
+      Loading morning briefing…
     {:else}
       Checking control plane status…
     {/if}
@@ -96,10 +106,11 @@
         <a href="/machines" class={linkClass}>Machines</a>
       </div>
 
-      {#if mode === "connected" && briefing}
-        {#if briefing.capacity.status === "error"}
-          {@render inlineError(briefing.capacity.problem, "Retry loading machines and capacity")}
-        {:else if briefing.capacity.data.totalWorkers === 0}
+      {#if state.kind === "ready"}
+        {@const capacity = state.briefing.capacity}
+        {#if capacity.status === "error"}
+          {@render inlineError(capacity.problem, "Retry loading machines and capacity")}
+        {:else if capacity.data.totalWorkers === 0}
           <div class="mt-5 space-y-3">
             <p class="text-sm leading-relaxed text-fg-secondary">
               No machines paired yet. Pair a worker to start dispatching builds.
@@ -107,7 +118,7 @@
             <a href="/machines" class={linkClass}>Pair a machine</a>
           </div>
         {:else}
-          {@const cap = briefing.capacity.data}
+          {@const cap = capacity.data}
           <div class="mt-5 space-y-4">
             <div class="flex items-baseline justify-between gap-2">
               <div>
@@ -120,6 +131,7 @@
               </div>
               <StatusBadge
                 size="sm"
+                live={false}
                 tone={cap.online > 0 ? "ok" : "warning"}
                 label={`${cap.online}/${cap.totalWorkers} online`}
               />
@@ -184,19 +196,22 @@
         <a href="/runs" class={linkClass}>All runs</a>
       </div>
 
-      {#if mode === "connected" && briefing}
-        {#if briefing.activeRuns.status === "error"}
-          {@render inlineError(briefing.activeRuns.problem, "Retry loading active runs")}
+      {#if state.kind === "ready"}
+        {@const activeRuns = state.briefing.activeRuns}
+        {#if activeRuns.status === "error"}
+          {@render inlineError(activeRuns.problem, "Retry loading active runs")}
         {:else}
-          {@const active = briefing.activeRuns.data}
+          {@const active = activeRuns.data}
           <div class="mt-4 flex flex-wrap items-center gap-2">
             <StatusBadge
               size="sm"
+              live={false}
               tone={active.runningCount > 0 ? "info" : "neutral"}
               label={`${active.runningCount} running`}
             />
             <StatusBadge
               size="sm"
+              live={false}
               tone={active.pendingCount > 0 ? "warning" : "neutral"}
               label={`${active.pendingCount} queued`}
             />
@@ -215,9 +230,7 @@
                 <li>
                   <a href={run.href} class={rowLinkClass}>
                     <div class="min-w-0 space-y-0.5">
-                      <p
-                        class="truncate text-sm font-medium text-fg-primary group-hover:text-accent"
-                      >
+                      <p class={rowTitleClass}>
                         {run.projectSlug}
                         <span class="font-mono text-xs text-fg-muted">#{run.id}</span>
                       </p>
@@ -227,6 +240,7 @@
                     </div>
                     <StatusBadge
                       size="sm"
+                      live={false}
                       tone={stateTone(run.state)}
                       label={runStateLabel(run.state)}
                     />
@@ -265,14 +279,12 @@
         <a href="/projects" class={linkClass}>Projects</a>
       </div>
 
-      {#if mode === "connected" && briefing}
-        {#if briefing.defaultBranchFailures.status === "error"}
-          {@render inlineError(
-            briefing.defaultBranchFailures.problem,
-            "Retry loading default-branch failures",
-          )}
+      {#if state.kind === "ready"}
+        {@const branchFailures = state.briefing.defaultBranchFailures}
+        {#if branchFailures.status === "error"}
+          {@render inlineError(branchFailures.problem, "Retry loading default-branch failures")}
         {:else}
-          {@const failures = briefing.defaultBranchFailures.data}
+          {@const failures = branchFailures.data}
           {#if failures.totalProjects === 0}
             <div class="mt-5 space-y-3">
               <p class="text-sm leading-relaxed text-fg-secondary">
@@ -282,7 +294,7 @@
             </div>
           {:else if failures.failureCount === 0}
             <div class="mt-4 space-y-3">
-              <StatusBadge size="sm" tone="ok" label="All default branches green" />
+              <StatusBadge size="sm" live={false} tone="ok" label="All default branches green" />
               <p class="text-sm leading-relaxed text-fg-secondary">
                 No recent failures on default branches across {failures.totalProjects}
                 {failures.totalProjects === 1 ? "project" : "projects"}.
@@ -292,6 +304,7 @@
             <div class="mt-4">
               <StatusBadge
                 size="sm"
+                live={false}
                 tone="error"
                 label={failureBadgeLabel(failures.failureCount)}
               />
@@ -301,9 +314,7 @@
                 <li>
                   <a href={item.href} class={rowLinkClass}>
                     <div class="min-w-0 space-y-0.5">
-                      <p
-                        class="truncate text-sm font-medium text-fg-primary group-hover:text-accent"
-                      >
+                      <p class={rowTitleClass}>
                         {item.projectSlug}
                         <span class="font-mono text-xs text-fg-muted">#{item.id}</span>
                       </p>
@@ -344,7 +355,8 @@
         {/snippet}
       </SectionHeading>
 
-      {#if mode === "connected" && briefing}
+      {#if state.kind === "ready"}
+        {@const alerts = state.briefing.alerts}
         <div class="mt-5 grid grid-cols-1 gap-5 sm:grid-cols-2">
           <div class="space-y-3">
             <div class="flex items-center justify-between gap-2">
@@ -356,17 +368,15 @@
               <a href="/insights" class={linkClass}>Insights</a>
             </div>
 
-            {#if briefing.alerts.insights.status === "error"}
-              {@render inlineError(
-                briefing.alerts.insights.problem,
-                "Retry loading Stitch-Loop insights",
-              )}
+            {#if alerts.insights.status === "error"}
+              {@render inlineError(alerts.insights.problem, "Retry loading Stitch-Loop insights")}
             {:else}
-              {@const insights = briefing.alerts.insights.data}
+              {@const insights = alerts.insights.data}
               <StatusBadge
                 size="sm"
+                live={false}
                 tone={insights.openCount > 0 ? "info" : "neutral"}
-                label={`${insights.openCount} open`}
+                label={`${insights.openCount}${insights.hasMore ? "+" : ""} open`}
               />
               {#if insights.items.length === 0}
                 <p class="text-sm leading-relaxed text-fg-secondary">
@@ -387,6 +397,7 @@
                         </div>
                         <StatusBadge
                           size="sm"
+                          live={false}
                           tone={signalKindTone(insight.signalKind)}
                           label={signalKindLabel(insight.signalKind)}
                         />
@@ -408,15 +419,13 @@
               <a href="/sentinel" class={linkClass}>Sentinel</a>
             </div>
 
-            {#if briefing.alerts.findings.status === "error"}
-              {@render inlineError(
-                briefing.alerts.findings.problem,
-                "Retry loading Sentinel findings",
-              )}
+            {#if alerts.findings.status === "error"}
+              {@render inlineError(alerts.findings.problem, "Retry loading Sentinel findings")}
             {:else}
-              {@const findings = briefing.alerts.findings.data}
+              {@const findings = alerts.findings.data}
               <StatusBadge
                 size="sm"
+                live={false}
                 tone={findings.openCount > 0 ? "warning" : "ok"}
                 label={`${findings.openCount}${findings.hasMore ? "+" : ""} open`}
               />
@@ -439,6 +448,7 @@
                         </div>
                         <StatusBadge
                           size="sm"
+                          live={false}
                           tone={findingSeverityTone(finding.severity)}
                           label={finding.severity}
                         />
@@ -480,18 +490,25 @@
         <a href="/schedule" class={linkClass}>Schedule</a>
       </div>
 
-      {#if mode === "connected" && briefing}
-        {#if briefing.schedule.status === "error"}
-          {@render inlineError(briefing.schedule.problem, "Retry loading scheduled windows")}
+      {#if state.kind === "ready"}
+        {@const scheduleSource = state.briefing.schedule}
+        {#if scheduleSource.status === "error"}
+          {@render inlineError(scheduleSource.problem, "Retry loading scheduled windows")}
         {:else}
-          {@const schedule = briefing.schedule.data}
+          {@const schedule = scheduleSource.data}
           <div class="mt-4 flex flex-wrap items-center gap-2">
             <StatusBadge
               size="sm"
+              live={false}
               tone={schedule.activeCount > 0 ? "info" : "neutral"}
               label={`${schedule.activeCount} active`}
             />
-            <StatusBadge size="sm" tone="neutral" label={`${schedule.scheduledCount} upcoming`} />
+            <StatusBadge
+              size="sm"
+              live={false}
+              tone="neutral"
+              label={`${schedule.scheduledCount} upcoming`}
+            />
           </div>
 
           {#if schedule.items.length === 0}
@@ -507,9 +524,7 @@
                 <li>
                   <a href={slot.href} class={rowLinkClass}>
                     <div class="min-w-0 space-y-0.5">
-                      <p
-                        class="truncate text-sm font-medium text-fg-primary group-hover:text-accent"
-                      >
+                      <p class={rowTitleClass}>
                         {slot.projectSlug}
                         <span class="font-mono text-xs text-fg-muted">
                           · {slot.kind} · {slot.capacityUnit}
@@ -521,6 +536,7 @@
                     </div>
                     <StatusBadge
                       size="sm"
+                      live={false}
                       tone={slotStatusTone(slot.status)}
                       label={slot.status === "active" ? "Active" : "Scheduled"}
                     />

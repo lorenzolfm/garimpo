@@ -4,6 +4,10 @@ import { status as grpcStatus } from "@grpc/grpc-js";
 import { createServer } from "vite";
 
 const NOW_ISO = "2026-12-17T08:00:00.000Z";
+const VALID_FINGERPRINT_A = "aaaa1111bbbb2222";
+const VALID_FINGERPRINT_B = "bbbb3333cccc4444";
+const VALID_FINGERPRINT_C = "cccc5555dddd6666";
+const VALID_FINGERPRINT_D = "dddd7777eeee8888";
 
 /** @type {import("vite").ViteDevServer} */
 let vite;
@@ -172,7 +176,7 @@ function makeSources(overrides = {}) {
   };
 }
 
-describe("morning briefing branch matching", () => {
+describe("morning briefing branch matching and parsers", () => {
   it("matches refs/heads/ and bare branch names while rejecting pull refs", () => {
     assert.equal(briefing.matchesDefaultBranch("refs/heads/main", "main"), true);
     assert.equal(briefing.matchesDefaultBranch("main", "main"), true);
@@ -182,10 +186,37 @@ describe("morning briefing branch matching", () => {
     assert.equal(briefing.matchesDefaultBranch("", "main"), false);
     assert.equal(briefing.matchesDefaultBranch("refs/heads/main", ""), false);
   });
+
+  it("parses finding severities, states, and validated detail links", () => {
+    assert.equal(briefing.parseFindingSeverity("critical"), "critical");
+    assert.equal(briefing.parseFindingSeverity(" WARNING "), "warning");
+    assert.equal(briefing.parseFindingSeverity("info"), "info");
+    assert.equal(briefing.parseFindingSeverity(""), "unknown");
+    assert.equal(briefing.parseFindingSeverity("   "), "unknown");
+
+    assert.equal(briefing.parseFindingState("open"), "open");
+    assert.equal(briefing.parseFindingState("closed completed"), "closed completed");
+    assert.equal(briefing.parseFindingState(""), "unknown");
+
+    assert.equal(briefing.findingHref(VALID_FINGERPRINT_A), `/sentinel/${VALID_FINGERPRINT_A}`);
+    assert.equal(briefing.findingHref("short"), "/sentinel");
+    assert.equal(briefing.findingHref("../admin"), "/sentinel");
+  });
+
+  it("derives closed BriefingViewState variants from overview state and briefing", () => {
+    const sample = briefing.deriveMorningBriefing(makeSources(), NOW_ISO);
+    assert.deepEqual(briefing.deriveBriefingViewState("checking", undefined), { kind: "checking" });
+    assert.deepEqual(briefing.deriveBriefingViewState("connected", undefined), { kind: "loading" });
+    assert.deepEqual(briefing.deriveBriefingViewState("connected", sample), {
+      kind: "ready",
+      briefing: sample,
+    });
+    assert.deepEqual(briefing.deriveBriefingViewState("error", sample), { kind: "disconnected" });
+  });
 });
 
 describe("deriveMorningBriefing", () => {
-  it("computes worker capacity totals and excludes revoked workers", () => {
+  it("computes worker capacity totals, handles unknown workers, and skips revoked", () => {
     const derived = briefing.deriveMorningBriefing(
       makeSources({
         workers: {
@@ -202,6 +233,8 @@ describe("deriveMorningBriefing", () => {
             makeWorker({ id: "3", status: "draining", maxConcurrency: 2 }),
             makeWorker({ id: "4", status: "offline", maxConcurrency: 8 }),
             makeWorker({ id: "5", status: "revoked", maxConcurrency: 16 }),
+            makeWorker({ id: "6", status: "unknown", maxConcurrency: 3 }),
+            makeWorker({ id: "7", status: "online", maxConcurrency: Number.NaN }),
           ],
         },
       }),
@@ -210,11 +243,11 @@ describe("deriveMorningBriefing", () => {
 
     assert.equal(derived.capacity.status, "ok");
     assert.deepEqual(derived.capacity.data, {
-      online: 2,
-      offline: 1,
+      online: 3,
+      offline: 2,
       draining: 1,
-      totalWorkers: 4,
-      totalSlots: 20,
+      totalWorkers: 6,
+      totalSlots: 23,
       onlineSlots: 6,
     });
   });
@@ -292,7 +325,7 @@ describe("deriveMorningBriefing", () => {
     );
   });
 
-  it("ranks open insights, sorts sentinel findings by severity, and keeps them isolated", () => {
+  it("ranks open insights, flags truncation, and links Sentinel findings to details", () => {
     const derived = briefing.deriveMorningBriefing(
       makeSources({
         projects: {
@@ -313,7 +346,7 @@ describe("deriveMorningBriefing", () => {
             hasMore: true,
             findings: [
               {
-                fingerprint: "aaaa",
+                fingerprint: VALID_FINGERPRINT_A,
                 title: "Info drift",
                 subject: "worker-1",
                 severity: "info",
@@ -321,7 +354,7 @@ describe("deriveMorningBriefing", () => {
                 lastSeen: "2026-12-17T07:50:00.000Z",
               },
               {
-                fingerprint: "bbbb",
+                fingerprint: VALID_FINGERPRINT_B,
                 title: "Disk critical",
                 subject: "homelab-1",
                 severity: "critical",
@@ -329,7 +362,7 @@ describe("deriveMorningBriefing", () => {
                 lastSeen: "2026-12-17T07:40:00.000Z",
               },
               {
-                fingerprint: "cccc",
+                fingerprint: VALID_FINGERPRINT_C,
                 title: "Muted alert",
                 subject: "homelab-2",
                 severity: "critical",
@@ -337,7 +370,7 @@ describe("deriveMorningBriefing", () => {
                 lastSeen: "2026-12-17T07:59:00.000Z",
               },
               {
-                fingerprint: "dddd",
+                fingerprint: VALID_FINGERPRINT_D,
                 title: "Queue warning",
                 subject: "control",
                 severity: "warning",
@@ -353,6 +386,7 @@ describe("deriveMorningBriefing", () => {
 
     assert.equal(derived.alerts.insights.status, "ok");
     assert.equal(derived.alerts.insights.data.openCount, 2);
+    assert.equal(derived.alerts.insights.data.hasMore, false);
     assert.deepEqual(
       derived.alerts.insights.data.items.map((item) => item.title),
       ["Highest rank", "Lower rank"],
@@ -362,13 +396,40 @@ describe("deriveMorningBriefing", () => {
     assert.equal(derived.alerts.findings.data.openCount, 3);
     assert.equal(derived.alerts.findings.data.hasMore, true);
     assert.deepEqual(
-      derived.alerts.findings.data.items.map((item) => [item.fingerprint, item.severity]),
+      derived.alerts.findings.data.items.map((item) => [
+        item.fingerprint,
+        item.severity,
+        item.href,
+      ]),
       [
-        ["bbbb", "critical"],
-        ["dddd", "warning"],
-        ["aaaa", "info"],
+        [VALID_FINGERPRINT_B, "critical", `/sentinel/${VALID_FINGERPRINT_B}`],
+        [VALID_FINGERPRINT_D, "warning", `/sentinel/${VALID_FINGERPRINT_D}`],
+        [VALID_FINGERPRINT_A, "info", `/sentinel/${VALID_FINGERPRINT_A}`],
       ],
     );
+  });
+
+  it("sets insights hasMore when the fetch limit is saturated", () => {
+    const insights = Array.from({ length: briefing.BRIEFING_INSIGHTS_LIMIT }, (_, index) =>
+      makeInsight({
+        id: String(index + 1),
+        title: `Insight ${index + 1}`,
+        rankScore: 100 - (index % 10),
+        state: index < 25 ? "tracking" : "open",
+      }),
+    );
+
+    const derived = briefing.deriveMorningBriefing(
+      makeSources({
+        insights: { status: "ok", data: insights },
+      }),
+      NOW_ISO,
+    );
+
+    assert.equal(derived.alerts.insights.status, "ok");
+    assert.equal(derived.alerts.insights.data.openCount, briefing.BRIEFING_INSIGHTS_LIMIT - 25);
+    assert.equal(derived.alerts.insights.data.hasMore, true);
+    assert.equal(derived.alerts.insights.data.items.length, briefing.BRIEFING_INSIGHTS_MAX);
   });
 
   it("filters schedule slots to active and upcoming scheduled windows ordered active-first", () => {
@@ -423,9 +484,36 @@ describe("deriveMorningBriefing", () => {
     );
     assert.equal(derived.schedule.data.items[0].href, "/schedule?slot=slot-active");
   });
+
+  it("rejects invalid timestamps, duplicate project IDs, and blank error messages", () => {
+    assert.throws(
+      () => briefing.deriveMorningBriefing(makeSources(), "not-a-timestamp"),
+      /requires valid ISO now/,
+    );
+    assert.throws(
+      () =>
+        briefing.deriveMorningBriefing(
+          makeSources({
+            projects: {
+              status: "ok",
+              data: [
+                { id: "1", slug: "garimpo", defaultBranch: "main", enabled: true },
+                { id: "1", slug: "garimpo-dup", defaultBranch: "main", enabled: true },
+              ],
+            },
+          }),
+          NOW_ISO,
+        ),
+      /duplicate project id/,
+    );
+    assert.throws(
+      () => briefing.makeBriefingErrorState("   ", NOW_ISO),
+      /briefing error problem must be non-empty/,
+    );
+  });
 });
 
-describe("loadMorningBriefing parallel partial-failure isolation", () => {
+describe("loadMorningBriefing parallel partial-failure isolation and auth", () => {
   it("keeps healthy sections populated when Sentinel and Schedules RPCs fail", async () => {
     const unavailable = Object.assign(new Error("14 UNAVAILABLE: upstream down"), {
       code: grpcStatus.UNAVAILABLE,
@@ -462,10 +550,29 @@ describe("loadMorningBriefing parallel partial-failure isolation", () => {
     assert.equal(result.schedule.status, "error");
     assert.match(result.schedule.problem, /Schedule service is temporarily unavailable/);
   });
+
+  it("redirects unauthenticated callers from load as defense in depth", () => {
+    assert.throws(
+      () =>
+        pageServer.load(
+          /** @type {any} */ ({
+            depends: () => {},
+            locals: { session: null },
+          }),
+        ),
+      (caught) =>
+        typeof caught === "object" &&
+        caught !== null &&
+        "status" in caught &&
+        caught.status === 303 &&
+        "location" in caught &&
+        caught.location === "/login",
+    );
+  });
 });
 
 describe("MorningBriefingCards SSR", () => {
-  it("renders all five signal groups with one-click detail and section links", () => {
+  it("renders all five signal groups with one-click detail links and non-live badges", () => {
     const data = briefing.deriveMorningBriefing(
       makeSources({
         workers: { status: "ok", data: [makeWorker({ id: "1", maxConcurrency: 12 })] },
@@ -487,7 +594,7 @@ describe("MorningBriefingCards SSR", () => {
             hasMore: false,
             findings: [
               {
-                fingerprint: "abcd1234",
+                fingerprint: VALID_FINGERPRINT_A,
                 title: "High disk usage",
                 subject: "homelab-1",
                 severity: "warning",
@@ -503,7 +610,7 @@ describe("MorningBriefingCards SSR", () => {
     );
 
     const { body } = render(cardsComponent, {
-      props: { mode: "connected", briefing: data, onRetry: () => {} },
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
     });
 
     assert.match(body, /href="\/machines"/);
@@ -513,14 +620,16 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /href="\/projects"/);
     assert.match(body, /href="\/insights"/);
     assert.match(body, /href="\/sentinel"/);
+    assert.match(body, new RegExp(`href="/sentinel/${VALID_FINGERPRINT_A}"`));
     assert.match(body, /href="\/schedule"/);
     assert.match(body, /href="\/schedule\?slot=slot-1"/);
     assert.match(body, /12/);
     assert.match(body, /Fuzz crash/);
     assert.match(body, /High disk usage/);
+    assert.doesNotMatch(body, /role="status"/);
   });
 
-  it("renders onboarding empty states and isolated partial error notices", () => {
+  it("renders onboarding empty states, unknown severities safely, and isolated errors", () => {
     const data = briefing.deriveMorningBriefing(
       makeSources({
         findings: { status: "error", problem: "Sentinel is temporarily unavailable." },
@@ -529,7 +638,7 @@ describe("MorningBriefingCards SSR", () => {
     );
 
     const { body } = render(cardsComponent, {
-      props: { mode: "connected", briefing: data, onRetry: () => {} },
+      props: { state: { kind: "ready", briefing: data }, retrying: true, onRetry: () => {} },
     });
 
     assert.match(body, /Pair a machine/);
@@ -538,14 +647,26 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /No open Stitch-Loop insights/);
     assert.match(body, /Sentinel is temporarily unavailable\./);
     assert.match(body, /aria-label="Retry loading Sentinel findings"/);
+    assert.match(body, /Retrying…/);
+    assert.match(body, /disabled=""/);
   });
 
-  it("renders disconnected copy when mode is error", () => {
-    const { body } = render(cardsComponent, {
-      props: { mode: "error" },
+  it("renders distinct checking, loading, and disconnected copy", () => {
+    const checking = render(cardsComponent, {
+      props: { state: { kind: "checking" } },
     });
+    assert.match(checking.body, /Checking control plane status…/);
 
-    assert.match(body, /Status unavailable while disconnected\./);
-    assert.match(body, /opacity-75/);
+    const loading = render(cardsComponent, {
+      props: { state: { kind: "loading" } },
+    });
+    assert.match(loading.body, /Loading morning briefing…/);
+    assert.doesNotMatch(loading.body, /Checking control plane status…/);
+
+    const disconnected = render(cardsComponent, {
+      props: { state: { kind: "disconnected" } },
+    });
+    assert.match(disconnected.body, /Status unavailable while disconnected\./);
+    assert.match(disconnected.body, /opacity-75/);
   });
 });
