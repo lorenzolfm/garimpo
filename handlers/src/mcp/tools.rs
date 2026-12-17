@@ -9,6 +9,10 @@ pub(crate) enum ToolKind {
     JobLog,
     ListWorkers,
     ListCrashes,
+    ListSchedules,
+    ListFuzzTargetsAndRuns,
+    ListMutationRuns,
+    ListInsights,
     Write(features::mcp::WriteTool),
 }
 
@@ -62,6 +66,34 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         summary: "List unacknowledged fuzz crash artifacts newest-first, optionally filtered by \
                   project (slug or public_id). Bounded to 50 crashes per page.",
     },
+    ToolSpec {
+        kind: ToolKind::ListSchedules,
+        name: "list_schedules",
+        summary: "List recurring fuzz/mutation schedules and upcoming agenda slots, optionally \
+                  filtered by project (slug or public_id) and capacity_unit. Bounded to 50 \
+                  schedules and 50 slots per call.",
+    },
+    ToolSpec {
+        kind: ToolKind::ListFuzzTargetsAndRuns,
+        name: "list_fuzz_targets_and_runs",
+        summary: "Summarize configured fuzz targets, recent fuzz runs with execution rates and \
+                  corpus metrics, and recent unacknowledged crashes, optionally filtered by \
+                  project (slug or public_id). Bounded to 50 items per section.",
+    },
+    ToolSpec {
+        kind: ToolKind::ListMutationRuns,
+        name: "list_mutation_runs",
+        summary: "Summarize recent mutation runs newest-first with killed vs surviving mutant \
+                  counts and top surviving mutants, optionally filtered by project (slug or \
+                  public_id). Bounded to 50 runs per page.",
+    },
+    ToolSpec {
+        kind: ToolKind::ListInsights,
+        name: "list_insights",
+        summary: "List tracked CI performance insights with lifecycle status, baseline and \
+                  current metric values, and linked GitHub issues, optionally filtered by \
+                  project (slug or public_id) and state. Bounded to 50 insights per page.",
+    },
     write_tool(
         features::mcp::WriteTool::TriggerRun,
         "Start CI for a trusted GitHub push using a project slug or UUIDv7 and branch or full SHA.",
@@ -78,6 +110,20 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         features::mcp::WriteTool::AcknowledgeCrash,
         "Acknowledge one crash by its artifact public_id (UUIDv7) from list_crashes.",
     ),
+    write_tool(
+        features::mcp::WriteTool::CreateSchedule,
+        "Create a recurring fuzz or mutation schedule for a project and capacity unit, \
+         materializing upcoming agenda slots.",
+    ),
+    write_tool(
+        features::mcp::WriteTool::BookSlot,
+        "Book a one-off fuzz or mutation agenda slot for a project and capacity unit, returning \
+         structured conflict details on overlap.",
+    ),
+    write_tool(
+        features::mcp::WriteTool::CancelSlot,
+        "Cancel a scheduled or active agenda slot by slot_id (UUIDv7) with audit attribution.",
+    ),
 ];
 
 pub(crate) fn find_tool(name: &str) -> Option<ToolSpec> {
@@ -88,25 +134,120 @@ pub(crate) fn tool_description(spec: ToolSpec) -> String {
     format!("{} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
 }
 
+fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
+    let properties: serde_json::Map<String, serde_json::Value> =
+        keys.iter().map(|key| ((*key).to_owned(), serde_json::json!({"type":"string"}))).collect();
+    serde_json::json!({
+        "type":"object",
+        "additionalProperties":false,
+        "required": keys,
+        "properties":properties,
+    })
+}
+
 pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     match kind {
-        ToolKind::Write(tool) => {
-            let keys: &[&str] = match tool {
-                features::mcp::WriteTool::TriggerRun => &["project", "ref"],
-                features::mcp::WriteTool::RerunJob => &["job_id"],
-                features::mcp::WriteTool::CancelRun => &["run_id"],
-                features::mcp::WriteTool::AcknowledgeCrash => &["artifact_id"],
-            };
-            let properties: serde_json::Map<String, serde_json::Value> = keys
-                .iter()
-                .map(|key| ((*key).to_owned(), serde_json::json!({"type":"string"})))
-                .collect();
-            serde_json::json!({
-                "type":"object",
-                "additionalProperties":false,
-                "required": keys,
-                "properties":properties,
-            })
+        ToolKind::Write(tool) => match tool {
+            features::mcp::WriteTool::TriggerRun => simple_write_schema(&["project", "ref"]),
+            features::mcp::WriteTool::RerunJob => simple_write_schema(&["job_id"]),
+            features::mcp::WriteTool::CancelRun => simple_write_schema(&["run_id"]),
+            features::mcp::WriteTool::AcknowledgeCrash => simple_write_schema(&["artifact_id"]),
+            features::mcp::WriteTool::CreateSchedule => serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "project",
+                    "kind",
+                    "capacity_unit",
+                    "days_of_week",
+                    "start_minute_of_day",
+                    "time_zone",
+                    "duration_seconds"
+                ],
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Project slug or public_id (UUIDv7)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["fuzz", "mutation"],
+                        "description": "Batch workload kind."
+                    },
+                    "capacity_unit": {
+                        "type": "string",
+                        "description": "Capacity unit identifier (lowercase ASCII letters, digits, \
+                                        '-', or '_', 1..=64 bytes)."
+                    },
+                    "days_of_week": {
+                        "type": "integer",
+                        "minimum": database::types::DAYS_OF_WEEK_MASK_MIN,
+                        "maximum": database::types::DAYS_OF_WEEK_MASK_MAX,
+                        "description": "Bitmask of days (Mon=1, Tue=2, Wed=4, Thu=8, Fri=16, \
+                                        Sat=32, Sun=64; 1..=127)."
+                    },
+                    "start_minute_of_day": {
+                        "type": "integer",
+                        "minimum": database::types::MINUTE_OF_DAY_MIN,
+                        "maximum": database::types::MINUTE_OF_DAY_MAX,
+                        "description": "Minutes after midnight in time_zone (0..=1439)."
+                    },
+                    "time_zone": {
+                        "type": "string",
+                        "description": "IANA time zone name (e.g. 'UTC', 'America/Sao_Paulo')."
+                    },
+                    "duration_seconds": {
+                        "type": "integer",
+                        "minimum": database::types::SCHEDULE_DURATION_SECONDS_MIN,
+                        "maximum": database::types::SCHEDULE_DURATION_SECONDS_MAX,
+                        "description": "Slot duration in seconds (1..=86400)."
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Whether the schedule is enabled (default true)."
+                    }
+                }
+            }),
+            features::mcp::WriteTool::BookSlot => serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["project", "kind", "capacity_unit", "starts_at", "ends_at"],
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Project slug or public_id (UUIDv7)."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["fuzz", "mutation"],
+                        "description": "Batch workload kind."
+                    },
+                    "capacity_unit": {
+                        "type": "string",
+                        "description": "Capacity unit identifier."
+                    },
+                    "starts_at": {
+                        "type": "string",
+                        "description": "Slot start timestamp in RFC 3339 format."
+                    },
+                    "ends_at": {
+                        "type": "string",
+                        "description": "Slot end timestamp in RFC 3339 format (after starts_at, \
+                                        at most 24 hours)."
+                    }
+                }
+            }),
+            features::mcp::WriteTool::CancelSlot => serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["slot_id"],
+                "properties": {
+                    "slot_id": {
+                        "type": "string",
+                        "description": "Slot public_id (UUIDv7)."
+                    }
+                }
+            }),
         },
         ToolKind::ListProjects => serde_json::json!({
             "type": "object",
@@ -247,6 +388,118 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                 }
             }
         }),
+        ToolKind::ListSchedules => serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "project": {
+                    "type": "string",
+                    "description": "Filter by project slug or public_id (UUIDv7)."
+                },
+                "capacity_unit": {
+                    "type": "string",
+                    "description": "Filter by capacity unit identifier."
+                },
+                "include_disabled": {
+                    "type": "boolean",
+                    "description": "Include disabled recurring schedules (default false)."
+                },
+                "horizon_days": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": features::mcp::SCHEDULE_HORIZON_DAYS_MAX,
+                    "description": "Days ahead for upcoming agenda slots (default 7, max 90)."
+                },
+                "include_cancelled": {
+                    "type": "boolean",
+                    "description": "Include cancelled agenda slots (default false)."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": features::mcp::PAGE_LIMIT_MAX,
+                    "description": "Maximum schedules and slots per list (default 25, max 50)."
+                }
+            }
+        }),
+        ToolKind::ListFuzzTargetsAndRuns => serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "project": {
+                    "type": "string",
+                    "description": "Filter by project slug or public_id (UUIDv7)."
+                },
+                "include_disabled_targets": {
+                    "type": "boolean",
+                    "description": "Include disabled fuzz targets (default false)."
+                },
+                "before_job_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Cursor from a previous page's next_before_job_id."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": features::mcp::PAGE_LIMIT_MAX,
+                    "description": "Maximum items per section (default 25, max 50)."
+                }
+            }
+        }),
+        ToolKind::ListMutationRuns => serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "project": {
+                    "type": "string",
+                    "description": "Filter by project slug or public_id (UUIDv7)."
+                },
+                "before_job_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Cursor from a previous page's next_before_job_id."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": features::mcp::PAGE_LIMIT_MAX,
+                    "description": "Maximum mutation runs to return (default 25, max 50)."
+                },
+                "survivors_per_run": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": features::mcp::SURVIVORS_PER_RUN_MAX,
+                    "description": "Maximum surviving mutants per run (default 10, max 25)."
+                }
+            }
+        }),
+        ToolKind::ListInsights => serde_json::json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "project": {
+                    "type": "string",
+                    "description": "Filter by project slug or public_id (UUIDv7)."
+                },
+                "state": {
+                    "type": "string",
+                    "enum": ["open", "tracking", "improved", "no_change", "worse"],
+                    "description": "Filter by insight lifecycle state."
+                },
+                "before_id": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Cursor from a previous page's next_before_id."
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": features::mcp::PAGE_LIMIT_MAX,
+                    "description": "Maximum insights to return (default 25, max 50)."
+                }
+            }
+        }),
     }
 }
 
@@ -329,6 +582,81 @@ struct ListCrashesArgs {
     project: Option<String>,
     before_id: Option<i64>,
     limit: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListSchedulesArgs {
+    project: Option<String>,
+    capacity_unit: Option<String>,
+    #[serde(default)]
+    include_disabled: bool,
+    horizon_days: Option<u32>,
+    #[serde(default)]
+    include_cancelled: bool,
+    limit: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListFuzzTargetsAndRunsArgs {
+    project: Option<String>,
+    #[serde(default)]
+    include_disabled_targets: bool,
+    before_job_id: Option<i64>,
+    limit: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListMutationRunsArgs {
+    project: Option<String>,
+    before_job_id: Option<i64>,
+    limit: Option<u32>,
+    survivors_per_run: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListInsightsArgs {
+    project: Option<String>,
+    state: Option<String>,
+    before_id: Option<i64>,
+    limit: Option<u32>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateScheduleArgs {
+    project: String,
+    kind: String,
+    capacity_unit: String,
+    days_of_week: i16,
+    start_minute_of_day: i16,
+    time_zone: String,
+    duration_seconds: i32,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BookSlotArgs {
+    project: String,
+    kind: String,
+    capacity_unit: String,
+    starts_at: String,
+    ends_at: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelSlotArgs {
+    slot_id: String,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -525,10 +853,221 @@ pub(crate) struct ListCrashesOutput {
     pub(crate) next_before_id: Option<i64>,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpScheduleOutput {
+    pub(crate) public_id: String,
+    pub(crate) project_public_id: String,
+    pub(crate) project_slug: String,
+    pub(crate) kind: String,
+    pub(crate) capacity_unit: String,
+    pub(crate) days_of_week: i16,
+    pub(crate) days: Vec<String>,
+    pub(crate) start_minute_of_day: i16,
+    pub(crate) start_time: String,
+    pub(crate) time_zone: String,
+    pub(crate) duration_seconds: i32,
+    pub(crate) enabled: bool,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpSlotOutput {
+    pub(crate) public_id: String,
+    pub(crate) schedule_public_id: Option<String>,
+    pub(crate) schedule_date: Option<String>,
+    pub(crate) project_public_id: String,
+    pub(crate) project_slug: String,
+    pub(crate) kind: String,
+    pub(crate) capacity_unit: String,
+    pub(crate) starts_at: String,
+    pub(crate) ends_at: String,
+    pub(crate) status: String,
+    pub(crate) run_id: Option<i64>,
+    pub(crate) run_public_id: Option<String>,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ListSchedulesOutput {
+    pub(crate) schedules: Vec<McpScheduleOutput>,
+    pub(crate) upcoming_slots: Vec<McpSlotOutput>,
+    pub(crate) window_start: String,
+    pub(crate) window_end: String,
+    pub(crate) schedules_truncated: bool,
+    pub(crate) slots_truncated: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpFuzzTargetOutput {
+    pub(crate) public_id: String,
+    pub(crate) project_public_id: String,
+    pub(crate) project_slug: String,
+    pub(crate) name: String,
+    pub(crate) cpu_millicores: i32,
+    pub(crate) memory_mib: i32,
+    pub(crate) default_duration_seconds: i32,
+    pub(crate) enabled: bool,
+    pub(crate) updated_at: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpFuzzRunOutput {
+    pub(crate) job_id: i64,
+    pub(crate) job_public_id: String,
+    pub(crate) run_id: i64,
+    pub(crate) run_public_id: String,
+    pub(crate) project_public_id: String,
+    pub(crate) project_slug: String,
+    pub(crate) target_name: String,
+    pub(crate) job_name: String,
+    pub(crate) head_sha: String,
+    pub(crate) state: String,
+    pub(crate) executions: Option<u64>,
+    pub(crate) execs_per_sec: Option<u64>,
+    pub(crate) coverage_edges: Option<u64>,
+    pub(crate) features: Option<u64>,
+    pub(crate) corpus_files: Option<u64>,
+    pub(crate) corpus_total_bytes: Option<u64>,
+    pub(crate) peak_rss_mb: Option<u64>,
+    pub(crate) crashes_found: u32,
+    pub(crate) unacknowledged_crashes: u32,
+    pub(crate) created_at: String,
+    pub(crate) started_at: Option<String>,
+    pub(crate) finished_at: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ListFuzzTargetsAndRunsOutput {
+    pub(crate) targets: Vec<McpFuzzTargetOutput>,
+    pub(crate) recent_runs: Vec<McpFuzzRunOutput>,
+    pub(crate) crashes: Vec<McpCrashOutput>,
+    pub(crate) next_before_job_id: Option<i64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpSurvivingMutantOutput {
+    pub(crate) package: Option<String>,
+    pub(crate) file: String,
+    pub(crate) line: u32,
+    pub(crate) column: u32,
+    pub(crate) function_name: Option<String>,
+    pub(crate) replacement: String,
+    pub(crate) genre: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpMutationRunOutput {
+    pub(crate) job_id: i64,
+    pub(crate) job_public_id: String,
+    pub(crate) run_id: i64,
+    pub(crate) run_public_id: String,
+    pub(crate) project_public_id: String,
+    pub(crate) project_slug: String,
+    pub(crate) target_name: String,
+    pub(crate) job_name: String,
+    pub(crate) head_sha: String,
+    pub(crate) state: String,
+    pub(crate) killed: Option<u64>,
+    pub(crate) surviving: Option<u64>,
+    pub(crate) timeout: Option<u64>,
+    pub(crate) unviable: Option<u64>,
+    pub(crate) tested: Option<u64>,
+    pub(crate) total: Option<u64>,
+    pub(crate) baseline_failed: Option<bool>,
+    pub(crate) top_surviving_mutants: Vec<McpSurvivingMutantOutput>,
+    pub(crate) surviving_mutants_truncated: bool,
+    pub(crate) created_at: String,
+    pub(crate) started_at: Option<String>,
+    pub(crate) finished_at: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ListMutationRunsOutput {
+    pub(crate) runs: Vec<McpMutationRunOutput>,
+    pub(crate) next_before_job_id: Option<i64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpInsightOutput {
+    pub(crate) id: i64,
+    pub(crate) public_id: String,
+    pub(crate) project_public_id: String,
+    pub(crate) project_slug: String,
+    pub(crate) github_owner: String,
+    pub(crate) github_repo: String,
+    pub(crate) metric: String,
+    pub(crate) scope_kind: String,
+    pub(crate) scope_value: Option<String>,
+    pub(crate) title: String,
+    pub(crate) action: String,
+    pub(crate) status: String,
+    pub(crate) baseline_value: f64,
+    pub(crate) baseline_window_start: String,
+    pub(crate) baseline_window_end: String,
+    pub(crate) baseline_sample_count: i32,
+    pub(crate) current_value: Option<f64>,
+    pub(crate) current_window_start: Option<String>,
+    pub(crate) current_window_end: Option<String>,
+    pub(crate) current_sample_count: Option<i32>,
+    pub(crate) threshold_ratio: f64,
+    pub(crate) reflect_window_days: i16,
+    pub(crate) reflect_min_runs: i32,
+    pub(crate) github_issue_number: Option<i32>,
+    pub(crate) github_issue_url: Option<String>,
+    pub(crate) tracking_started_at: Option<String>,
+    pub(crate) evaluated_at: Option<String>,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct ListInsightsOutput {
+    pub(crate) insights: Vec<McpInsightOutput>,
+    pub(crate) next_before_id: Option<i64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct CreateScheduleOutput {
+    pub(crate) schedule: McpScheduleOutput,
+    pub(crate) materialized_slots_count: usize,
+    pub(crate) materialized_slots: Vec<McpSlotOutput>,
+    pub(crate) actor: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct BookSlotOutput {
+    pub(crate) slot: McpSlotOutput,
+    pub(crate) actor: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct CancelSlotOutput {
+    pub(crate) slot: McpSlotOutput,
+    pub(crate) actor: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpSlotConflictDetailOutput {
+    pub(crate) capacity_unit: Option<String>,
+    pub(crate) conflicting_slot_public_id: Option<String>,
+    pub(crate) conflicting_starts_at: Option<String>,
+    pub(crate) conflicting_ends_at: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpSlotConflictOutput {
+    pub(crate) error: String,
+    pub(crate) message: String,
+    pub(crate) conflict: McpSlotConflictDetailOutput,
+}
+
 pub(crate) enum ToolCallError {
     InvalidArguments(String),
     Forbidden,
     Refused(String),
+    Conflict(serde_json::Value),
     Audit,
     NotFound(String),
     Database(database::Error),
@@ -537,6 +1076,148 @@ pub(crate) enum ToolCallError {
 fn format_timestamp(at: time::OffsetDateTime) -> String {
     at.format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|error| unreachable!("OffsetDateTime formats as RFC 3339: {error}"))
+}
+
+fn format_date(date: time::Date) -> String {
+    format!("{:04}-{:02}-{:02}", date.year(), u8::from(date.month()), date.day())
+}
+
+fn format_days_of_week(mask: database::types::DaysOfWeekMask) -> Vec<String> {
+    let entries = [
+        (time::Weekday::Monday, "mon"),
+        (time::Weekday::Tuesday, "tue"),
+        (time::Weekday::Wednesday, "wed"),
+        (time::Weekday::Thursday, "thu"),
+        (time::Weekday::Friday, "fri"),
+        (time::Weekday::Saturday, "sat"),
+        (time::Weekday::Sunday, "sun"),
+    ];
+    entries
+        .into_iter()
+        .filter(|&(day, _)| mask.contains(day))
+        .map(|(_, label)| label.to_owned())
+        .collect()
+}
+
+fn format_minute_of_day(minute: database::types::MinuteOfDay) -> String {
+    format!("{:02}:{:02}", minute.hour(), minute.minute())
+}
+
+fn map_schedule_row(
+    schedule: &database::queries::schedules::ScheduleRow,
+    project_public_id: database::types::Uuidv7,
+    project_slug: &database::types::ProjectSlug,
+) -> McpScheduleOutput {
+    McpScheduleOutput {
+        public_id: schedule.public_id.to_string(),
+        project_public_id: project_public_id.to_string(),
+        project_slug: project_slug.clone().into_string(),
+        kind: schedule.kind.as_str().to_owned(),
+        capacity_unit: schedule.capacity_unit.as_str().to_owned(),
+        days_of_week: schedule.days_of_week.get(),
+        days: format_days_of_week(schedule.days_of_week),
+        start_minute_of_day: schedule.start_minute_of_day.get(),
+        start_time: format_minute_of_day(schedule.start_minute_of_day),
+        time_zone: schedule.time_zone.as_str().to_owned(),
+        duration_seconds: schedule.duration_seconds.get(),
+        enabled: schedule.enabled,
+        created_at: format_timestamp(schedule.created_at),
+        updated_at: format_timestamp(schedule.updated_at),
+    }
+}
+
+fn map_slot_row(
+    slot: &database::queries::schedules::SlotRow,
+    project_public_id: database::types::Uuidv7,
+    project_slug: &database::types::ProjectSlug,
+    schedule_public_id: Option<database::types::Uuidv7>,
+    run_public_id: Option<database::types::Uuidv7>,
+) -> McpSlotOutput {
+    McpSlotOutput {
+        public_id: slot.public_id.to_string(),
+        schedule_public_id: schedule_public_id.map(|id| id.to_string()),
+        schedule_date: slot.schedule_date.map(format_date),
+        project_public_id: project_public_id.to_string(),
+        project_slug: project_slug.clone().into_string(),
+        kind: slot.kind.as_str().to_owned(),
+        capacity_unit: slot.capacity_unit.as_str().to_owned(),
+        starts_at: format_timestamp(slot.starts_at),
+        ends_at: format_timestamp(slot.ends_at),
+        status: slot.status.as_str().to_owned(),
+        run_id: slot.run_id.map(|id| *id),
+        run_public_id: run_public_id.map(|id| id.to_string()),
+        created_at: format_timestamp(slot.created_at),
+        updated_at: format_timestamp(slot.updated_at),
+    }
+}
+
+fn map_crash_output(crash: database::queries::mcp_read::UnacknowledgedCrashRow) -> McpCrashOutput {
+    McpCrashOutput {
+        id: *crash.artifact.id,
+        public_id: crash.artifact.public_id.to_string(),
+        project_public_id: crash.project_public_id.to_string(),
+        project_slug: crash.project_slug.into_string(),
+        run_public_id: crash.run_public_id.to_string(),
+        job_id: *crash.job_id,
+        job_public_id: crash.job_public_id.to_string(),
+        job_name: crash.job_name.into_string(),
+        relative_path: crash.artifact.relative_path.into_string(),
+        size_bytes: *crash.artifact.size_bytes,
+        sha256: format_sha256_hex(&crash.artifact.sha256),
+        metadata_json: crash.artifact.metadata_json,
+        created_at: format_timestamp(crash.artifact.created_at),
+    }
+}
+
+fn map_slot_conflict(conflict: &features::schedules::SlotConflict) -> McpSlotConflictOutput {
+    McpSlotConflictOutput {
+        error: "slot_conflict".to_owned(),
+        message: conflict.to_string(),
+        conflict: McpSlotConflictDetailOutput {
+            capacity_unit: conflict.capacity_unit.as_ref().map(|unit| unit.as_str().to_owned()),
+            conflicting_slot_public_id: conflict
+                .conflicting_slot
+                .as_ref()
+                .and_then(|slot| slot.public_id.map(|id| id.to_string())),
+            conflicting_starts_at: conflict
+                .conflicting_slot
+                .as_ref()
+                .map(|slot| format_timestamp(slot.window.starts_at())),
+            conflicting_ends_at: conflict
+                .conflicting_slot
+                .as_ref()
+                .map(|slot| format_timestamp(slot.window.ends_at())),
+        },
+    }
+}
+
+fn parse_horizon_days(
+    raw: Option<u32>,
+) -> Result<features::mcp::ScheduleHorizonDays, ToolCallError> {
+    let max = features::mcp::SCHEDULE_HORIZON_DAYS_MAX;
+    let Some(n) = raw else {
+        return Ok(features::mcp::ScheduleHorizonDays::DEFAULT);
+    };
+    u16::try_from(n).ok().and_then(features::mcp::ScheduleHorizonDays::try_new).ok_or_else(|| {
+        ToolCallError::InvalidArguments(format!("horizon_days must be in 1..={max}"))
+    })
+}
+
+fn parse_survivors_per_run(
+    raw: Option<u32>,
+) -> Result<features::mcp::SurvivorsPerRun, ToolCallError> {
+    let max = features::mcp::SURVIVORS_PER_RUN_MAX;
+    let Some(n) = raw else {
+        return Ok(features::mcp::SurvivorsPerRun::DEFAULT);
+    };
+    u16::try_from(n).ok().and_then(features::mcp::SurvivorsPerRun::try_new).ok_or_else(|| {
+        ToolCallError::InvalidArguments(format!("survivors_per_run must be in 1..={max}"))
+    })
+}
+
+fn parse_rfc3339_timestamp(field: &'static str, raw: &str) -> Result<time::OffsetDateTime, String> {
+    time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
+        .map_err(|error| format!("{field} must be a valid RFC 3339 timestamp: {error}"))
 }
 
 fn format_sha256_hex(digest: &database::types::Sha256Digest) -> String {
@@ -1015,22 +1696,332 @@ pub(crate) async fn execute(
                 },
                 features::mcp::ListCrashesOutcome::Listed { crashes, next_before_id } => {
                     let output = ListCrashesOutput {
-                        crashes: crashes
+                        crashes: crashes.into_iter().map(map_crash_output).collect(),
+                        next_before_id: next_before_id.map(|id| *id),
+                    };
+                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
+                        unreachable!("typed MCP output serializes: {error}")
+                    }))
+                },
+            }
+        },
+        ToolKind::ListSchedules => {
+            let args: ListSchedulesArgs = serde_json::from_value(arguments).map_err(|error| {
+                ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
+            })?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
+            let capacity_unit = args
+                .capacity_unit
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<database::types::CapacityUnitId>().map_err(|error| {
+                        ToolCallError::InvalidArguments(format!("capacity_unit: {error}"))
+                    })
+                })
+                .transpose()?;
+            let horizon = parse_horizon_days(args.horizon_days)?;
+            let limit = parse_page_limit(args.limit)?;
+            match features::mcp::list_schedules(
+                pool,
+                project,
+                capacity_unit,
+                args.include_disabled,
+                horizon,
+                args.include_cancelled,
+                limit,
+            )
+            .await
+            .map_err(ToolCallError::Database)?
+            {
+                features::mcp::ListSchedulesOutcome::ProjectNotFound => {
+                    Err(ToolCallError::NotFound("project not found".to_owned()))
+                },
+                features::mcp::ListSchedulesOutcome::Listed {
+                    schedules,
+                    upcoming_slots,
+                    window_start,
+                    window_end,
+                    schedules_truncated,
+                    slots_truncated,
+                } => {
+                    let output = ListSchedulesOutput {
+                        schedules: schedules
+                            .iter()
+                            .map(|item| {
+                                map_schedule_row(
+                                    &item.schedule,
+                                    item.project_public_id,
+                                    &item.project_slug,
+                                )
+                            })
+                            .collect(),
+                        upcoming_slots: upcoming_slots
+                            .iter()
+                            .map(|item| {
+                                map_slot_row(
+                                    &item.slot,
+                                    item.project_public_id,
+                                    &item.project_slug,
+                                    item.schedule_public_id,
+                                    item.run_public_id,
+                                )
+                            })
+                            .collect(),
+                        window_start: format_timestamp(window_start),
+                        window_end: format_timestamp(window_end),
+                        schedules_truncated,
+                        slots_truncated,
+                    };
+                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
+                        unreachable!("typed MCP output serializes: {error}")
+                    }))
+                },
+            }
+        },
+        ToolKind::ListFuzzTargetsAndRuns => {
+            let args: ListFuzzTargetsAndRunsArgs =
+                serde_json::from_value(arguments).map_err(|error| {
+                    ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
+                })?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
+            let before_job_id = args
+                .before_job_id
+                .map(|raw| {
+                    database::types::JobId::try_from(raw).map_err(|_| {
+                        ToolCallError::InvalidArguments("before_job_id must be positive".to_owned())
+                    })
+                })
+                .transpose()?;
+            let limit = parse_page_limit(args.limit)?;
+            match features::mcp::list_fuzz_targets_and_runs(
+                pool,
+                project,
+                args.include_disabled_targets,
+                before_job_id,
+                limit,
+            )
+            .await
+            .map_err(ToolCallError::Database)?
+            {
+                features::mcp::ListFuzzTargetsAndRunsOutcome::ProjectNotFound => {
+                    Err(ToolCallError::NotFound("project not found".to_owned()))
+                },
+                features::mcp::ListFuzzTargetsAndRunsOutcome::Listed {
+                    targets,
+                    recent_runs,
+                    crashes,
+                    next_before_job_id,
+                } => {
+                    let output = ListFuzzTargetsAndRunsOutput {
+                        targets: targets
                             .into_iter()
-                            .map(|crash| McpCrashOutput {
-                                id: *crash.artifact.id,
-                                public_id: crash.artifact.public_id.to_string(),
-                                project_public_id: crash.project_public_id.to_string(),
-                                project_slug: crash.project_slug.into_string(),
-                                run_public_id: crash.run_public_id.to_string(),
-                                job_id: *crash.job_id,
-                                job_public_id: crash.job_public_id.to_string(),
-                                job_name: crash.job_name.into_string(),
-                                relative_path: crash.artifact.relative_path.into_string(),
-                                size_bytes: *crash.artifact.size_bytes,
-                                sha256: format_sha256_hex(&crash.artifact.sha256),
-                                metadata_json: crash.artifact.metadata_json,
-                                created_at: format_timestamp(crash.artifact.created_at),
+                            .map(|row| McpFuzzTargetOutput {
+                                public_id: row.target.public_id.to_string(),
+                                project_public_id: row.project_public_id.to_string(),
+                                project_slug: row.project_slug.into_string(),
+                                name: row.target.name.into_string(),
+                                cpu_millicores: *row.target.cpu_millicores,
+                                memory_mib: *row.target.memory_mib,
+                                default_duration_seconds: *row.target.default_duration_seconds,
+                                enabled: row.target.enabled,
+                                updated_at: format_timestamp(row.target.updated_at),
+                            })
+                            .collect(),
+                        recent_runs: recent_runs
+                            .into_iter()
+                            .map(|row| McpFuzzRunOutput {
+                                job_id: *row.job.id,
+                                job_public_id: row.job.public_id.to_string(),
+                                run_id: *row.job.run_id,
+                                run_public_id: row.run_public_id.to_string(),
+                                project_public_id: row.project_public_id.to_string(),
+                                project_slug: row.project_slug.into_string(),
+                                target_name: row.target_name,
+                                job_name: row.job.name.into_string(),
+                                head_sha: row.head_sha.to_string(),
+                                state: row.job.state.as_str().to_owned(),
+                                executions: row.metrics.executions,
+                                execs_per_sec: row.metrics.execs_per_sec,
+                                coverage_edges: row.metrics.coverage_edges,
+                                features: row.metrics.features,
+                                corpus_files: row.metrics.corpus_files,
+                                corpus_total_bytes: row.metrics.corpus_total_bytes,
+                                peak_rss_mb: row.metrics.peak_rss_mb,
+                                crashes_found: row.metrics.crashes_found,
+                                unacknowledged_crashes: row.unacknowledged_crashes,
+                                created_at: format_timestamp(row.job.created_at),
+                                started_at: row.job.started_at.map(format_timestamp),
+                                finished_at: row.job.finished_at.map(format_timestamp),
+                            })
+                            .collect(),
+                        crashes: crashes.into_iter().map(map_crash_output).collect(),
+                        next_before_job_id: next_before_job_id.map(|id| *id),
+                    };
+                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
+                        unreachable!("typed MCP output serializes: {error}")
+                    }))
+                },
+            }
+        },
+        ToolKind::ListMutationRuns => {
+            let args: ListMutationRunsArgs =
+                serde_json::from_value(arguments).map_err(|error| {
+                    ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
+                })?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
+            let before_job_id = args
+                .before_job_id
+                .map(|raw| {
+                    database::types::JobId::try_from(raw).map_err(|_| {
+                        ToolCallError::InvalidArguments("before_job_id must be positive".to_owned())
+                    })
+                })
+                .transpose()?;
+            let limit = parse_page_limit(args.limit)?;
+            let survivors_per_run = parse_survivors_per_run(args.survivors_per_run)?;
+            match features::mcp::list_mutation_runs(
+                pool,
+                project,
+                before_job_id,
+                limit,
+                survivors_per_run,
+            )
+            .await
+            .map_err(ToolCallError::Database)?
+            {
+                features::mcp::ListMutationRunsOutcome::ProjectNotFound => {
+                    Err(ToolCallError::NotFound("project not found".to_owned()))
+                },
+                features::mcp::ListMutationRunsOutcome::Listed { runs, next_before_job_id } => {
+                    let output = ListMutationRunsOutput {
+                        runs: runs
+                            .into_iter()
+                            .map(|row| McpMutationRunOutput {
+                                job_id: *row.job.id,
+                                job_public_id: row.job.public_id.to_string(),
+                                run_id: *row.job.run_id,
+                                run_public_id: row.run_public_id.to_string(),
+                                project_public_id: row.project_public_id.to_string(),
+                                project_slug: row.project_slug.into_string(),
+                                target_name: row.target_name,
+                                job_name: row.job.name.into_string(),
+                                head_sha: row.head_sha.to_string(),
+                                state: row.job.state.as_str().to_owned(),
+                                killed: row.killed,
+                                surviving: row.surviving,
+                                timeout: row.timeout,
+                                unviable: row.unviable,
+                                tested: row.tested,
+                                total: row.total,
+                                baseline_failed: row.baseline_failed,
+                                top_surviving_mutants: row
+                                    .top_surviving_mutants
+                                    .into_iter()
+                                    .map(|mutant| McpSurvivingMutantOutput {
+                                        line: mutant.line(),
+                                        column: mutant.column(),
+                                        package: mutant.package,
+                                        file: mutant.file.to_string(),
+                                        function_name: mutant.function_name,
+                                        replacement: mutant.replacement,
+                                        genre: mutant.genre,
+                                    })
+                                    .collect(),
+                                surviving_mutants_truncated: row.surviving_mutants_truncated,
+                                created_at: format_timestamp(row.job.created_at),
+                                started_at: row.job.started_at.map(format_timestamp),
+                                finished_at: row.job.finished_at.map(format_timestamp),
+                            })
+                            .collect(),
+                        next_before_job_id: next_before_job_id.map(|id| *id),
+                    };
+                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
+                        unreachable!("typed MCP output serializes: {error}")
+                    }))
+                },
+            }
+        },
+        ToolKind::ListInsights => {
+            let args: ListInsightsArgs = serde_json::from_value(arguments).map_err(|error| {
+                ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
+            })?;
+            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
+            let state = args
+                .state
+                .as_deref()
+                .map(|raw| {
+                    raw.parse::<database::types::insights::InsightState>()
+                        .map_err(|error| ToolCallError::InvalidArguments(format!("state: {error}")))
+                })
+                .transpose()?;
+            let before_id = args
+                .before_id
+                .map(|raw| {
+                    database::types::InsightId::try_from(raw).map_err(|_| {
+                        ToolCallError::InvalidArguments("before_id must be positive".to_owned())
+                    })
+                })
+                .transpose()?;
+            let limit = parse_page_limit(args.limit)?;
+            match features::mcp::list_insights(pool, project, state, before_id, limit)
+                .await
+                .map_err(ToolCallError::Database)?
+            {
+                features::mcp::ListInsightsOutcome::ProjectNotFound => {
+                    Err(ToolCallError::NotFound("project not found".to_owned()))
+                },
+                features::mcp::ListInsightsOutcome::Listed { insights, next_before_id } => {
+                    let output = ListInsightsOutput {
+                        insights: insights
+                            .into_iter()
+                            .map(|row| {
+                                let github_issue_number = row.github_issue_number.map(|n| *n);
+                                let github_issue_url = github_issue_number.map(|number| {
+                                    format!(
+                                        "https://github.com/{}/{}/issues/{number}",
+                                        row.github_owner.as_str(),
+                                        row.github_repo.as_str()
+                                    )
+                                });
+                                McpInsightOutput {
+                                    id: *row.id,
+                                    public_id: row.public_id.to_string(),
+                                    project_public_id: row.project_public_id.to_string(),
+                                    project_slug: row.project_slug.into_string(),
+                                    github_owner: row.github_owner.into_string(),
+                                    github_repo: row.github_repo.into_string(),
+                                    metric: row.metric.as_str().to_owned(),
+                                    scope_kind: row.scope_kind.as_str().to_owned(),
+                                    scope_value: row
+                                        .scope_value
+                                        .map(database::types::NonEmptyText::into_string),
+                                    title: row.title.as_str().to_owned(),
+                                    action: row.action.as_str().to_owned(),
+                                    status: row.state.as_str().to_owned(),
+                                    baseline_value: row.baseline_value,
+                                    baseline_window_start: format_timestamp(
+                                        row.baseline_window_start,
+                                    ),
+                                    baseline_window_end: format_timestamp(row.baseline_window_end),
+                                    baseline_sample_count: *row.baseline_sample_count,
+                                    current_value: row.result_value,
+                                    current_window_start: row
+                                        .result_window_start
+                                        .map(format_timestamp),
+                                    current_window_end: row.result_window_end.map(format_timestamp),
+                                    current_sample_count: row.result_sample_count.map(|n| *n),
+                                    threshold_ratio: row.threshold_ratio,
+                                    reflect_window_days: *row.reflect_window_days,
+                                    reflect_min_runs: *row.reflect_min_runs,
+                                    github_issue_number,
+                                    github_issue_url,
+                                    tracking_started_at: row
+                                        .tracking_started_at
+                                        .map(format_timestamp),
+                                    evaluated_at: row.evaluated_at.map(format_timestamp),
+                                    created_at: format_timestamp(row.created_at),
+                                    updated_at: format_timestamp(row.updated_at),
+                                }
                             })
                             .collect(),
                         next_before_id: next_before_id.map(|id| *id),
@@ -1052,34 +2043,124 @@ pub(crate) struct WriteOutput {
 fn parse_write(
     tool: features::mcp::WriteTool,
     arguments: &serde_json::Value,
-) -> Option<features::mcp::WriteRequest> {
-    let object = arguments.as_object()?;
-    let field = |key: &str| object.get(key)?.as_str();
+) -> Result<features::mcp::WriteRequest, Option<String>> {
     match tool {
-        features::mcp::WriteTool::TriggerRun if object.len() == 2 => {
-            let project = parse_project_filter(field("project")?).ok()?;
-            let raw = field("ref")?;
-            let requested = if let Ok(sha) = raw.parse::<database::types::Commit>() {
-                features::mcp::RequestedRef::Sha(sha)
-            } else {
-                let branch = parse_branch_ref(raw).ok()?;
-                if !branch.as_str().starts_with("refs/heads/") {
-                    return None;
-                }
-                features::mcp::RequestedRef::Branch(branch)
-            };
-            Some(features::mcp::WriteRequest::Trigger(project, requested))
+        features::mcp::WriteTool::CreateSchedule => {
+            let args: CreateScheduleArgs = serde_json::from_value(arguments.clone())
+                .map_err(|error| Some(error.to_string()))?;
+            let project = parse_project_filter(&args.project).map_err(|error| match error {
+                ToolCallError::InvalidArguments(message) => Some(message),
+                _ => None,
+            })?;
+            let kind = args
+                .kind
+                .parse::<database::types::BatchKind>()
+                .map_err(|error| Some(format!("kind: {error}")))?;
+            let capacity_unit = args
+                .capacity_unit
+                .parse::<database::types::CapacityUnitId>()
+                .map_err(|error| Some(format!("capacity_unit: {error}")))?;
+            let days_of_week = database::types::DaysOfWeekMask::new(args.days_of_week)
+                .map_err(|error| Some(format!("days_of_week: {error}")))?;
+            let start_minute_of_day =
+                database::types::MinuteOfDay::new(args.start_minute_of_day)
+                    .map_err(|error| Some(format!("start_minute_of_day: {error}")))?;
+            let time_zone = args
+                .time_zone
+                .parse::<database::types::IanaTimeZone>()
+                .map_err(|error| Some(format!("time_zone: {error}")))?;
+            let duration_seconds =
+                database::types::ScheduleDurationSeconds::new(args.duration_seconds)
+                    .map_err(|error| Some(format!("duration_seconds: {error}")))?;
+            Ok(features::mcp::WriteRequest::CreateSchedule(Box::new(
+                features::mcp::CreateScheduleWrite {
+                    project,
+                    kind,
+                    capacity_unit,
+                    days_of_week,
+                    start_minute_of_day,
+                    time_zone,
+                    duration_seconds,
+                    enabled: args.enabled,
+                },
+            )))
         },
-        features::mcp::WriteTool::RerunJob if object.len() == 1 => {
-            Some(features::mcp::WriteRequest::Rerun(parse_job_lookup(field("job_id")?).ok()?))
+        features::mcp::WriteTool::BookSlot => {
+            let args: BookSlotArgs = serde_json::from_value(arguments.clone())
+                .map_err(|error| Some(error.to_string()))?;
+            let project = parse_project_filter(&args.project).map_err(|error| match error {
+                ToolCallError::InvalidArguments(message) => Some(message),
+                _ => None,
+            })?;
+            let kind = args
+                .kind
+                .parse::<database::types::BatchKind>()
+                .map_err(|error| Some(format!("kind: {error}")))?;
+            let capacity_unit = args
+                .capacity_unit
+                .parse::<database::types::CapacityUnitId>()
+                .map_err(|error| Some(format!("capacity_unit: {error}")))?;
+            let starts_at = parse_rfc3339_timestamp("starts_at", &args.starts_at).map_err(Some)?;
+            let ends_at = parse_rfc3339_timestamp("ends_at", &args.ends_at).map_err(Some)?;
+            let window = features::schedules::TimeWindow::new(starts_at, ends_at)
+                .map_err(|error| Some(error.to_string()))?;
+            Ok(features::mcp::WriteRequest::BookSlot(Box::new(features::mcp::BookSlotWrite {
+                project,
+                kind,
+                capacity_unit,
+                window,
+            })))
         },
-        features::mcp::WriteTool::CancelRun if object.len() == 1 => {
-            Some(features::mcp::WriteRequest::Cancel(parse_run_lookup(field("run_id")?).ok()?))
+        features::mcp::WriteTool::CancelSlot => {
+            let args: CancelSlotArgs = serde_json::from_value(arguments.clone())
+                .map_err(|error| Some(error.to_string()))?;
+            let slot_public_id = args
+                .slot_id
+                .parse::<database::types::Uuidv7>()
+                .map_err(|error| Some(format!("slot_id must be a UUIDv7: {error}")))?;
+            Ok(features::mcp::WriteRequest::CancelSlot(features::mcp::CancelSlotWrite {
+                slot_public_id,
+            }))
         },
-        features::mcp::WriteTool::AcknowledgeCrash if object.len() == 1 => {
-            Some(features::mcp::WriteRequest::Acknowledge(field("artifact_id")?.parse().ok()?))
+        features::mcp::WriteTool::TriggerRun
+        | features::mcp::WriteTool::RerunJob
+        | features::mcp::WriteTool::CancelRun
+        | features::mcp::WriteTool::AcknowledgeCrash => {
+            let object = arguments.as_object().ok_or(None)?;
+            let field = |key: &str| object.get(key).and_then(serde_json::Value::as_str).ok_or(None);
+            match tool {
+                features::mcp::WriteTool::TriggerRun if object.len() == 2 => {
+                    let project = parse_project_filter(field("project")?).map_err(|_| None)?;
+                    let raw = field("ref")?;
+                    let requested = if let Ok(sha) = raw.parse::<database::types::Commit>() {
+                        features::mcp::RequestedRef::Sha(sha)
+                    } else {
+                        let branch = parse_branch_ref(raw).map_err(|_| None)?;
+                        if !branch.as_str().starts_with("refs/heads/") {
+                            return Err(None);
+                        }
+                        features::mcp::RequestedRef::Branch(branch)
+                    };
+                    Ok(features::mcp::WriteRequest::Trigger(project, requested))
+                },
+                features::mcp::WriteTool::RerunJob if object.len() == 1 => {
+                    Ok(features::mcp::WriteRequest::Rerun(
+                        parse_job_lookup(field("job_id")?).map_err(|_| None)?,
+                    ))
+                },
+                features::mcp::WriteTool::CancelRun if object.len() == 1 => {
+                    Ok(features::mcp::WriteRequest::Cancel(
+                        parse_run_lookup(field("run_id")?).map_err(|_| None)?,
+                    ))
+                },
+                features::mcp::WriteTool::AcknowledgeCrash if object.len() == 1 => {
+                    Ok(features::mcp::WriteRequest::Acknowledge(
+                        field("artifact_id")?.parse().map_err(|_| None)?,
+                    ))
+                },
+                _ => Err(None),
+            }
         },
-        _ => None,
     }
 }
 
@@ -1089,8 +2170,10 @@ async fn execute_write(
     tool: features::mcp::WriteTool,
     arguments: serde_json::Value,
 ) -> Result<serde_json::Value, ToolCallError> {
-    let request =
-        parse_write(tool, &arguments).unwrap_or(features::mcp::WriteRequest::Invalid(tool));
+    let request = match parse_write(tool, &arguments) {
+        Ok(request) => request,
+        Err(detail) => features::mcp::WriteRequest::Invalid(tool, detail),
+    };
     match features::mcp::execute_write(
         &state.database,
         &state.cipher,
@@ -1105,15 +2188,92 @@ async fn execute_write(
             Ok(serde_json::to_value(WriteOutput { run_id: *run })
                 .unwrap_or_else(|_| unreachable!("run id serializes")))
         },
+        Ok(features::mcp::WriteOutcome::ScheduleCreated {
+            schedule,
+            materialized_slots,
+            actor,
+        }) => {
+            const {
+                assert!(features::schedules::MATERIALIZE_HORIZON_DAYS + 2 <= 50);
+                assert!(features::mcp::PAGE_LIMIT_MAX >= 50);
+            }
+            let materialized_slots_count = materialized_slots.len();
+            let slots: Vec<McpSlotOutput> = materialized_slots
+                .iter()
+                .take(usize::from(features::mcp::PAGE_LIMIT_MAX))
+                .map(|view| {
+                    map_slot_row(
+                        &view.slot,
+                        view.project_public_id,
+                        &view.project_slug,
+                        view.schedule_public_id,
+                        view.run_public_id,
+                    )
+                })
+                .collect();
+            assert_eq!(slots.len(), materialized_slots_count);
+            let output = CreateScheduleOutput {
+                schedule: map_schedule_row(
+                    &schedule.schedule,
+                    schedule.project_public_id,
+                    &schedule.project_slug,
+                ),
+                materialized_slots_count,
+                materialized_slots: slots,
+                actor,
+            };
+            Ok(serde_json::to_value(output)
+                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+        },
+        Ok(features::mcp::WriteOutcome::SlotBooked { slot, actor }) => {
+            let output = BookSlotOutput {
+                slot: map_slot_row(
+                    &slot.slot,
+                    slot.project_public_id,
+                    &slot.project_slug,
+                    slot.schedule_public_id,
+                    slot.run_public_id,
+                ),
+                actor,
+            };
+            Ok(serde_json::to_value(output)
+                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+        },
+        Ok(features::mcp::WriteOutcome::SlotCancelled { slot, actor }) => {
+            let output = CancelSlotOutput {
+                slot: map_slot_row(
+                    &slot.slot,
+                    slot.project_public_id,
+                    &slot.project_slug,
+                    slot.schedule_public_id,
+                    slot.run_public_id,
+                ),
+                actor,
+            };
+            Ok(serde_json::to_value(output)
+                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+        },
+        Ok(features::mcp::WriteOutcome::Conflict(conflict)) => {
+            let output = map_slot_conflict(&conflict);
+            Err(ToolCallError::Conflict(
+                serde_json::to_value(output)
+                    .unwrap_or_else(|error| unreachable!("typed MCP conflict serializes: {error}")),
+            ))
+        },
+        Ok(features::mcp::WriteOutcome::NotFound(message)) => {
+            Err(ToolCallError::NotFound(message.to_owned()))
+        },
         Ok(features::mcp::WriteOutcome::Denied) => Err(ToolCallError::Forbidden),
-        Ok(features::mcp::WriteOutcome::Invalid) => {
+        Ok(features::mcp::WriteOutcome::Invalid(Some(message))) => {
+            Err(ToolCallError::InvalidArguments(message))
+        },
+        Ok(features::mcp::WriteOutcome::Invalid(None)) => {
             Err(ToolCallError::InvalidArguments(format!("invalid arguments for {}", tool.name())))
         },
-        Ok(features::mcp::WriteOutcome::Refused(message)) => {
-            Err(ToolCallError::Refused(message.to_owned()))
-        },
+        Ok(features::mcp::WriteOutcome::Refused(message)) => Err(ToolCallError::Refused(message)),
         Ok(features::mcp::WriteOutcome::Exhausted) => Err(ToolCallError::Refused(format!(
-            "hourly budget exhausted: at most {} triggers or reruns per token in a rolling hour",
+            "hourly budget exhausted: at most {} budgeted write actions per token in a rolling \
+             hour",
             state.writes.runs_per_hour
         ))),
         Err(features::admin_logs::Error::Database(error)) => Err(ToolCallError::Database(error)),

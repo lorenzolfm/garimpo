@@ -206,6 +206,10 @@ pub mod sql_types {
     pub struct KeyCheckBlindIndex;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "mcp_schedule_tool"))]
+    pub struct McpScheduleTool;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mcp_token_name"))]
     pub struct McpTokenName;
 
@@ -882,6 +886,18 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::McpScheduleTool;
+
+    mcp_schedule_actions (admin_log_id) {
+        admin_log_id -> Int8,
+        token_id -> Int8,
+        tool -> McpScheduleTool,
+        at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::McpTokenName;
     use super::sql_types::McpTokenScope;
@@ -1319,6 +1335,8 @@ diesel::joinable!(jobs -> workers (worker_id));
 diesel::joinable!(mcp_run_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_run_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_run_actions -> runs (run_id));
+diesel::joinable!(mcp_schedule_actions -> admin_logs (admin_log_id));
+diesel::joinable!(mcp_schedule_actions -> mcp_tokens (token_id));
 diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
 diesel::joinable!(project_secrets -> projects (project_id));

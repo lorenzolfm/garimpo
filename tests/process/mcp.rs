@@ -130,7 +130,18 @@ async fn cli_mints_read_token_server_answers_mcp_logs_token_name_and_revoke_cuts
         .collect();
     assert_eq!(
         names,
-        ["list_projects", "list_runs", "get_run", "job_log", "list_workers", "list_crashes"]
+        [
+            "list_projects",
+            "list_runs",
+            "get_run",
+            "job_log",
+            "list_workers",
+            "list_crashes",
+            "list_schedules",
+            "list_fuzz_targets_and_runs",
+            "list_mutation_runs",
+            "list_insights",
+        ]
     );
 
     let list_runs_body = concat!(

@@ -974,6 +974,24 @@ pub async fn mutation_report_payload(
         .await
 }
 
+pub async fn mutation_report_payload_if_within(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+    path: &crate::types::ArtifactRelativePath,
+    max_bytes: crate::types::NonNegativeBigint,
+) -> Result<Option<Vec<u8>>, crate::Error> {
+    assert!(*max_bytes > 0);
+    crate::schema::job_artifacts::table
+        .inner_join(crate::schema::job_artifact_payloads::table)
+        .filter(crate::schema::job_artifacts::job_id.eq(job_id))
+        .filter(crate::schema::job_artifacts::relative_path.eq(path))
+        .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::MutationReport))
+        .filter(crate::schema::job_artifacts::size_bytes.le(max_bytes))
+        .select(crate::schema::job_artifact_payloads::content)
+        .load_at_most_one(connection)
+        .await
+}
+
 #[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 pub struct TargetOutcome {
