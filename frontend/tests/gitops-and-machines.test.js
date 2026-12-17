@@ -25,8 +25,8 @@ let createCopyController;
 let copyButtonLabel;
 /** @type {typeof import("../src/lib/projects").copyButtonAriaLabel} */
 let copyButtonAriaLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonTone} */
-let copyButtonTone;
+/** @type {typeof import("../src/lib/projects").copyButtonVariant} */
+let copyButtonVariant;
 /** @type {typeof import("../src/lib/projects").copyAnnouncement} */
 let copyAnnouncement;
 /** @type {import("svelte").Component<any>} */
@@ -52,7 +52,7 @@ before(async () => {
     createCopyController,
     copyButtonLabel,
     copyButtonAriaLabel,
-    copyButtonTone,
+    copyButtonVariant,
     copyAnnouncement,
   } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
@@ -256,45 +256,45 @@ describe("projects page", () => {
 
 describe("project helpers", () => {
   it("derives primary status pill with clear precedence", () => {
-    assert.equal(
+    assert.deepEqual(
       projectStatus({
         enabled: false,
         appVisible: false,
         lastRunHasX8664LinuxChecks: false,
-      }).label,
-      "Disabled",
+      }),
+      { kind: "disabled", label: "Disabled", tone: "neutral" },
     );
-    assert.equal(
+    assert.deepEqual(
       projectStatus({
         enabled: true,
         appVisible: false,
         lastRunHasX8664LinuxChecks: true,
-      }).label,
-      "App access needed",
+      }),
+      { kind: "app_access_needed", label: "App access needed", tone: "error" },
     );
-    assert.equal(
+    assert.deepEqual(
       projectStatus({
         enabled: true,
         appVisible: true,
         lastRunHasX8664LinuxChecks: false,
-      }).label,
-      "No Linux checks",
+      }),
+      { kind: "no_linux_checks", label: "No Linux checks", tone: "warning" },
     );
-    assert.equal(
+    assert.deepEqual(
       projectStatus({
         enabled: true,
         appVisible: true,
         lastRunHasX8664LinuxChecks: true,
-      }).label,
-      "Ready",
+      }),
+      { kind: "ready", label: "Ready", tone: "ok" },
     );
-    assert.equal(
+    assert.deepEqual(
       projectStatus({
         enabled: true,
         appVisible: true,
         lastRunHasX8664LinuxChecks: null,
-      }).label,
-      "Unchecked",
+      }),
+      { kind: "unchecked", label: "Unchecked", tone: "neutral" },
     );
   });
 
@@ -339,7 +339,8 @@ describe("project helpers", () => {
       copyButtonAriaLabel(okController.getState(), "org/alpha"),
       "Copied TOML snippet for org/alpha",
     );
-    assert.match(copyButtonTone(okController.getState(), "org/alpha"), /emerald/);
+    assert.equal(copyButtonVariant(okController.getState(), "org/alpha"), "success");
+    assert.equal(copyButtonVariant(okController.getState(), "org/beta"), "secondary");
     assert.match(copyAnnouncement(okController.getState()), /Copied.*org\/alpha/);
     assert.equal(timers.length, 1);
 
@@ -412,7 +413,7 @@ describe("project helpers", () => {
         copyButtonAriaLabel(controller.getState(), testCase.repo),
         `Copy failed for ${testCase.repo}`,
       );
-      assert.match(copyButtonTone(controller.getState(), testCase.repo), /rose/);
+      assert.equal(copyButtonVariant(controller.getState(), testCase.repo), "destructive");
       assert.match(
         copyAnnouncement(controller.getState()),
         new RegExp(`Unable to copy.*${testCase.repo.replace("/", "\\/")}`),
@@ -772,9 +773,11 @@ describe("machines page", () => {
     assert.equal(formatMib("-1"), "—");
     assert.equal(formatMib(512), "512 MiB");
     assert.equal(formatMib("2048"), "2.0 GiB");
-    assert.match(workerStatusTone("online"), /emerald/);
-    assert.match(workerStatusTone("revoked"), /rose/);
-    assert.match(workerStatusTone("offline"), /zinc/);
+    assert.equal(workerStatusTone("online"), "ok");
+    assert.equal(workerStatusTone("draining"), "warning");
+    assert.equal(workerStatusTone("revoked"), "error");
+    assert.equal(workerStatusTone("offline"), "neutral");
+    assert.equal(workerStatusTone("unknown"), "neutral");
   });
 
   it("renders inline worker controls and hides mutations for revoked workers", () => {

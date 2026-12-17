@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { AlertBanner, DataTable, SurfaceCard } from "$lib/components/ui";
+  import { AlertBanner, DataTable, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
   import { formatTime, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
@@ -87,9 +87,7 @@
               </a>
             </td>
             <td class="px-4 py-2.5">
-              <span class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(run.state)}`}>
-                {run.state}
-              </span>
+              <StatusBadge tone={stateTone(run.state)} label={run.state} size="sm" live={false} />
             </td>
             <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
               {run.refName.replace(/^refs\/heads\//, "")}
