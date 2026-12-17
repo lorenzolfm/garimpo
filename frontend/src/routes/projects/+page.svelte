@@ -9,18 +9,16 @@
     StatusBadge,
     SurfaceCard,
     TextInput,
-    type ButtonVariant,
-    type StatusTone,
   } from "$lib/components/ui";
   import {
     INITIAL_COPY_FEEDBACK,
     copyAnnouncement,
     copyButtonAriaLabel,
     copyButtonLabel,
+    copyButtonVariant,
     createCopyController,
     projectStatus,
     type CopyFeedback,
-    type ProjectStatusKind,
   } from "$lib/projects";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
@@ -52,24 +50,6 @@
   let invisibleDeclared = $derived(
     data.projects.filter((project) => project.enabled && !project.appVisible),
   );
-
-  const projectStatusTones: Record<ProjectStatusKind, StatusTone> = {
-    disabled: "neutral",
-    app_access_needed: "error",
-    no_linux_checks: "warning",
-    ready: "ok",
-    unchecked: "neutral",
-  };
-
-  function copyButtonVariant(state: CopyFeedback, repository: string): ButtonVariant {
-    if (state.kind === "copied" && state.repository === repository) {
-      return "success";
-    }
-    if (state.kind === "failed" && state.repository === repository) {
-      return "destructive";
-    }
-    return "secondary";
-  }
 
   const copyController = createCopyController({
     flushTick: () => tick(),
@@ -153,7 +133,7 @@
       </p>
     </SurfaceCard>
   {:else if data.projects.length > 0}
-    <SurfaceCard as="section" padding="none" class="overflow-hidden">
+    <SurfaceCard as="section" padding="none" class="wrap-anywhere">
       <ul class="divide-y divide-border-subtle">
         {#each data.projects as project (project.id)}
           {@const status = projectStatus(project)}
@@ -168,12 +148,7 @@
                   >
                     {project.slug}
                   </a>
-                  <StatusBadge
-                    tone={projectStatusTones[status.kind]}
-                    label={status.label}
-                    size="sm"
-                    live={false}
-                  />
+                  <StatusBadge tone={status.tone} label={status.label} size="sm" live={false} />
                   {#if project.mode === "shadow"}
                     <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
                   {/if}
@@ -321,7 +296,7 @@
           Every repository visible to the GitHub App is already declared.
         </p>
       {:else}
-        <SurfaceCard as="section" padding="none" class="overflow-hidden">
+        <SurfaceCard as="section" padding="none" class="wrap-anywhere">
           <ul class="divide-y divide-border-subtle">
             {#each undeclaredState.repos as repo (repo.githubRepoId)}
               <li class="space-y-2.5 px-6 py-4">

@@ -175,7 +175,7 @@
         <p class="text-sm text-fg-secondary">No passkeys registered yet.</p>
       </SurfaceCard>
     {:else}
-      <SurfaceCard as="div" padding="none" class="overflow-hidden">
+      <SurfaceCard as="div" padding="none" class="wrap-anywhere">
         <ul class="divide-y divide-border-subtle">
           {#each data.passkeys.items as passkey (passkey.credentialId)}
             {@const isRemoveOpen = activeRemoveId === passkey.credentialId}

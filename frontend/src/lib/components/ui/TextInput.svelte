@@ -3,9 +3,8 @@
   import type { HTMLInputAttributes } from "svelte/elements";
 
   interface Props extends Omit<HTMLInputAttributes, "size" | "class" | "value"> {
-    label?: string;
-    labelContent?: Snippet;
-    type?: HTMLInputAttributes["type"];
+    label?: string | Snippet;
+    type?: "text" | "password" | "email" | "search" | "tel" | "url";
     defaultValue?: string;
     value?: string;
     size?: "sm" | "md";
@@ -14,10 +13,10 @@
     wrapperClass?: string;
   }
 
+  const controlId = $props.id();
   let {
-    id,
+    id = controlId,
     label,
-    labelContent,
     type = "text",
     defaultValue,
     value = $bindable(defaultValue),
@@ -57,15 +56,15 @@
   />
 {/snippet}
 
-{#if labelContent || label || wrapperClass}
+{#if label || wrapperClass}
   <div class={["space-y-1.5", wrapperClass]}>
-    {#if labelContent}
+    {#if label}
       <label for={id} class={labelClasses[size]}>
-        {@render labelContent()}
-      </label>
-    {:else if label}
-      <label for={id} class={labelClasses[size]}>
-        {label}
+        {#if typeof label === "string"}
+          {label}
+        {:else}
+          {@render label()}
+        {/if}
       </label>
     {/if}
     {@render inputControl()}

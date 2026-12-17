@@ -1,24 +1,27 @@
 <script lang="ts">
   import type { Snippet } from "svelte";
-  import type { HTMLButtonAttributes } from "svelte/elements";
+  import type { HTMLAnchorAttributes, HTMLButtonAttributes } from "svelte/elements";
 
   export type ButtonVariant = "primary" | "secondary" | "destructive" | "success";
 
-  interface Props extends Omit<HTMLButtonAttributes, "class"> {
+  interface CommonProps {
     variant?: ButtonVariant;
     size?: "sm" | "md";
     fullWidth?: boolean;
-    href?: string;
     class?: string;
     children: Snippet;
   }
+
+  type Props = CommonProps &
+    (
+      | (Omit<HTMLButtonAttributes, keyof CommonProps> & { href?: never })
+      | (Omit<HTMLAnchorAttributes, keyof CommonProps> & { href: string; disabled?: never })
+    );
 
   let {
     variant = "primary",
     size = "md",
     fullWidth = false,
-    href,
-    type = "button",
     class: className = "",
     children,
     ...rest
@@ -53,12 +56,12 @@
   ]);
 </script>
 
-{#if href}
-  <a {href} class={baseClasses}>
+{#if rest.href !== undefined}
+  <a {...rest} class={baseClasses}>
     {@render children()}
   </a>
 {:else}
-  <button {type} class={baseClasses} {...rest}>
+  <button {...rest} type={rest.type ?? "button"} class={baseClasses}>
     {@render children()}
   </button>
 {/if}

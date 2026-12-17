@@ -1,31 +1,21 @@
-<script lang="ts">
-  import type { Snippet } from "svelte";
-  import type { HTMLSelectAttributes } from "svelte/elements";
+<script lang="ts" generics="T extends string = string">
+  import type { ComponentProps } from "svelte";
+  import SelectField from "./SelectField.svelte";
 
-  interface Props extends Omit<HTMLSelectAttributes, "size" | "class" | "value"> {
+  type Props = ComponentProps<typeof SelectField<T>> & {
     label?: string;
-    value?: string;
-    size?: "sm" | "md";
-    class?: string;
     wrapperClass?: string;
-    children: Snippet;
-  }
+  };
 
+  const controlId = $props.id();
   let {
-    id,
+    id = controlId,
     label,
     value = $bindable(),
     size = "md",
-    class: className = "",
     wrapperClass = "",
-    children,
     ...rest
   }: Props = $props();
-
-  const sizeClasses = {
-    sm: "px-2.5 py-1.5 text-xs",
-    md: "px-3.5 py-2.5 text-sm",
-  } as const;
 
   const labelClasses = {
     sm: "block text-[11px] font-medium text-fg-secondary",
@@ -39,17 +29,5 @@
       {label}
     </label>
   {/if}
-  <select
-    {id}
-    bind:value
-    class={[
-      "w-full rounded-control border border-border-default bg-canvas text-fg-primary",
-      "transition-colors focus:border-accent/60 disabled:cursor-not-allowed disabled:opacity-60",
-      sizeClasses[size],
-      className,
-    ]}
-    {...rest}
-  >
-    {@render children()}
-  </select>
+  <SelectField {id} {size} bind:value {...rest} />
 </div>

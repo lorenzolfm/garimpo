@@ -14,8 +14,8 @@
 </script>
 
 <SurfaceCard as="section" padding={compact ? "md" : "lg"} ariaLabelledby={titleId}>
-  <div class="flex flex-col gap-6 sm:flex-row sm:items-center sm:justify-between">
-    <div class="max-w-2xl space-y-2.5">
+  <div class="flex flex-wrap items-center justify-between gap-6">
+    <div class="min-w-0 max-w-2xl flex-[1_1_18rem] space-y-2.5 wrap-anywhere">
       <h1
         id={titleId}
         class={[
@@ -33,7 +33,7 @@
     </div>
 
     {#if status}
-      <div class="shrink-0 self-start sm:self-center">
+      <div class="min-w-0 max-w-full">
         {@render status()}
       </div>
     {/if}

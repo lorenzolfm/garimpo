@@ -462,7 +462,7 @@
           <span class="font-mono text-xs text-fg-muted">stream ended</span>
         {:else if connection === "disconnected"}
           <StatusBadge tone="error" label="disconnected" size="sm" live={true} />
-          <div class="flex items-center gap-2">
+          <div class="flex flex-wrap items-center gap-2">
             <Button
               href={`/login?next=${encodeURIComponent(`/runs/${data.run.id}`)}`}
               variant="secondary"
@@ -576,7 +576,7 @@
         class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle px-5
                py-3.5"
       >
-        <div class="flex flex-wrap items-center gap-3">
+        <div class="flex flex-wrap items-center gap-3 wrap-anywhere">
           <SectionHeading title={job.name} />
           <StatusBadge
             tone={stateTone(job.state)}
