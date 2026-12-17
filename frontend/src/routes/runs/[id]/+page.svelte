@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { invalidateAll } from "$app/navigation";
+  import { afterNavigate, invalidateAll, pushState } from "$app/navigation";
+  import { page } from "$app/state";
   import { onDestroy, tick } from "svelte";
   import { CargoLog, type CargoTiming } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
@@ -53,9 +54,24 @@
     type CopyFeedback,
     type StreamConnection,
   } from "$lib/run-detail-controls";
+  import {
+    buildJobSelectionUrl,
+    filterJobs,
+    isFailingJobState,
+    nextJobListIndex,
+    parseJobHash,
+    parseJobQueryParam,
+    reconcileSelectedJobId,
+    resolveHashChangeJobId,
+    resolvePopStateJobId,
+    resolveSelectedJob,
+    selectInitialJobId,
+    type JobListFilter,
+  } from "$lib/run-job-selection";
   import type { ActionData, PageData } from "./$types";
 
   const PENDING_CHUNKS_MAX = 256;
+  const DESKTOP_LAYOUT_MEDIA_QUERY = "(min-width: 64rem)";
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   const runId = $derived(data.run.id);
@@ -89,6 +105,19 @@
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
+  let userSelectedJobId = $state<string | null>(null);
+  let jobFilter = $state<JobListFilter>("all");
+  let mobileJobsOpen = $state(false);
+  let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
+
+  const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
+  const visibleJobs = $derived(filterJobs(jobs, jobFilter));
+  const selectedJobId = $derived(
+    userSelectedJobId !== null && jobs.some((job) => job.id === userSelectedJobId)
+      ? userSelectedJobId
+      : selectInitialJobId(jobs, data.initialJobId ?? null, null),
+  );
+  const selectedJobEntry = $derived(resolveSelectedJob(jobs, selectedJobId));
 
   const decoder = new LogChunkDecoder();
   const lastSeq = new Map<string, bigint>();
@@ -183,6 +212,42 @@
       cancelState = transitionCancelFlow(cancelState, { kind: "run_changed" });
       resetCopyFeedback();
       statusAnnouncement = "";
+      userSelectedJobId = null;
+      jobFilter = "all";
+      mobileJobsOpen = false;
+    };
+  });
+
+  $effect(() => {
+    void runId;
+    if (typeof window === "undefined" || jobs.length === 0 || userSelectedJobId !== null) {
+      return;
+    }
+    const queryJobId = parseJobQueryParam(window.location.search);
+    const hashJobId = parseJobHash(window.location.hash);
+    userSelectedJobId = selectInitialJobId(
+      jobs,
+      queryJobId ?? data.initialJobId ?? null,
+      hashJobId,
+    );
+  });
+
+  $effect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mediaQuery = window.matchMedia(DESKTOP_LAYOUT_MEDIA_QUERY);
+    if (mediaQuery.matches) {
+      mobileJobsOpen = false;
+    }
+    const handleViewportChange = (event: MediaQueryListEvent) => {
+      if (event.matches) {
+        mobileJobsOpen = false;
+      }
+    };
+    mediaQuery.addEventListener("change", handleViewportChange);
+    return () => {
+      mediaQuery.removeEventListener("change", handleViewportChange);
     };
   });
 
@@ -415,14 +480,165 @@
     }
   }
 
+  function syncJobUrl(jobId: string) {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const nextHref = buildJobSelectionUrl(window.location.href, jobId);
+    const { pathname, search, hash } = window.location;
+    const currentHref = `${pathname}${search}${hash}`;
+    if (nextHref === currentHref) {
+      return;
+    }
+    try {
+      pushState(nextHref, page.state);
+    } catch (caught) {
+      console.error("Failed to sync selected job to URL:", caught);
+    }
+  }
+
+  function selectJob(
+    job: JobView,
+    options: { syncUrl?: boolean; closeMobile?: boolean; announce?: boolean } = {},
+  ) {
+    const { syncUrl = true, closeMobile = true, announce = true } = options;
+    userSelectedJobId = job.id;
+    if (jobFilter === "failed" && !isFailingJobState(job.state)) {
+      jobFilter = "all";
+    }
+    if (closeMobile && mobileJobsOpen) {
+      mobileJobsOpen = false;
+      mobileSelectorTrigger?.focus();
+    }
+    if (syncUrl) {
+      syncJobUrl(job.id);
+    }
+    if (announce) {
+      statusAnnouncement = `Selected job ${job.name} (${jobStateLabel(job.state)}).`;
+    }
+  }
+
+  function setJobFilter(nextFilter: JobListFilter) {
+    if (jobFilter === nextFilter) {
+      return;
+    }
+    jobFilter = nextFilter;
+    const nextId = reconcileSelectedJobId(jobs, selectedJobId, nextFilter);
+    if (nextId !== null && nextId !== selectedJobId) {
+      const nextJob = jobs.find((job) => job.id === nextId);
+      if (nextJob !== undefined) {
+        selectJob(nextJob, { syncUrl: true, closeMobile: false, announce: false });
+      }
+    }
+    const count = filterJobs(jobs, nextFilter).length;
+    statusAnnouncement =
+      nextFilter === "failed"
+        ? `Showing ${count} failing ${count === 1 ? "job" : "jobs"}.`
+        : `Showing all ${count} ${count === 1 ? "job" : "jobs"}.`;
+  }
+
+  function applyJobSelectionFromUrl(search: string, hash: string, options: { announce: boolean }) {
+    const resolution = resolvePopStateJobId(jobs, search, hash);
+    if (resolution.kind === "keep") {
+      return;
+    }
+    if (resolution.kind === "none") {
+      userSelectedJobId = null;
+      return;
+    }
+    const matched = jobs.find((job) => job.id === resolution.jobId);
+    if (matched === undefined) {
+      return;
+    }
+    const filterConflict = jobFilter === "failed" && !isFailingJobState(matched.state);
+    if (matched.id === selectedJobEntry?.job.id && !filterConflict) {
+      return;
+    }
+    selectJob(matched, { syncUrl: false, closeMobile: true, announce: options.announce });
+  }
+
+  afterNavigate(({ from, to, type }) => {
+    if (type === "enter" || to === null) {
+      return;
+    }
+    if (from?.params?.id !== to.params?.id) {
+      return;
+    }
+    applyJobSelectionFromUrl(to.url.search, to.url.hash, { announce: false });
+  });
+
+  function handlePopState() {
+    if (typeof window === "undefined") {
+      return;
+    }
+    applyJobSelectionFromUrl(window.location.search, window.location.hash, { announce: true });
+  }
+
+  function handleHashChange() {
+    if (typeof window === "undefined") {
+      return;
+    }
+    const nextId = resolveHashChangeJobId(jobs, window.location.hash);
+    if (nextId === null) {
+      return;
+    }
+    const matched = jobs.find((job) => job.id === nextId);
+    if (matched === undefined) {
+      return;
+    }
+    const filterConflict = jobFilter === "failed" && !isFailingJobState(matched.state);
+    if (matched.id === selectedJobEntry?.job.id && !filterConflict) {
+      return;
+    }
+    selectJob(matched, { syncUrl: false, closeMobile: true, announce: true });
+  }
+
+  function handleJobListKeydown(event: KeyboardEvent, index: number) {
+    if (event.altKey || event.ctrlKey || event.metaKey) {
+      return;
+    }
+    const button = event.currentTarget as HTMLButtonElement | null;
+    const container = button?.closest("[data-job-list]");
+    if (container === null || container === undefined) {
+      return;
+    }
+    const items = Array.from(
+      container.querySelectorAll<HTMLButtonElement>("button[data-job-item]"),
+    );
+    if (items.length === 0) {
+      return;
+    }
+    const currentIndex = button !== null ? items.indexOf(button) : index;
+    if (currentIndex < 0 || currentIndex >= items.length) {
+      return;
+    }
+    const nextIndex = nextJobListIndex(currentIndex, items.length, event.key);
+    if (nextIndex !== null) {
+      event.preventDefault();
+      items[nextIndex]?.focus();
+    }
+  }
+
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && cancelState === "confirming") {
+    if (event.defaultPrevented || event.key !== "Escape") {
+      return;
+    }
+    if (cancelState === "confirming") {
+      event.preventDefault();
       void dismissCancelConfirmation();
+    } else if (mobileJobsOpen) {
+      event.preventDefault();
+      mobileJobsOpen = false;
+      mobileSelectorTrigger?.focus();
     }
   }
 </script>
 
-<svelte:window onkeydown={handleWindowKeydown} />
+<svelte:window
+  onkeydown={handleWindowKeydown}
+  onpopstate={handlePopState}
+  onhashchange={handleHashChange}
+/>
 
 <div class="space-y-6">
   <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
@@ -690,135 +906,354 @@
     <AlertBanner tone="error">{streamProblem}</AlertBanner>
   {/if}
 
-  {#each jobs as job (job.id)}
-    {@const log = logs[job.id]}
-    {@const report = timings[job.id]}
-    {@const mutation = data.mutations?.find((item) => item.jobId === job.id)}
-    {@const fuzzSummary = data.fuzzSummaries?.[job.id]}
-    {@const hasOutput = hasJobLogOutput(log)}
-    {@const workerLabel = formatWorkerLabel(job.workerId, data.workerNames)}
-    <SurfaceCard
-      as="article"
-      id={`job-${job.id}`}
-      padding="none"
-      class="scroll-mt-20 overflow-hidden"
+  {#if failingJobs.length > 0}
+    <section
+      aria-label="Failing jobs summary"
+      class="rounded-control border border-status-error-border bg-status-error-bg px-4 py-3"
     >
-      <header
-        class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle
-               bg-surface-header/60 px-5 py-3"
-      >
-        <div class="flex flex-wrap items-center gap-2.5">
-          <h2 class="font-mono text-sm font-semibold wrap-anywhere text-fg-primary">{job.name}</h2>
-          <StatusBadge
-            tone={stateTone(job.state)}
-            label={jobStateLabel(job.state)}
-            size="sm"
-            live={false}
-          />
-          {#if job.exitCode !== null}
-            <span class="font-mono text-xs text-fg-secondary">exit {job.exitCode}</span>
-          {/if}
-          {#if unfollowed[job.id]}
-            <StatusBadge tone="warning" label="Auto-scroll paused" size="sm" live={false} />
-          {/if}
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span aria-hidden="true" class="h-2 w-2 shrink-0 rounded-full bg-status-error-dot"></span>
+          <p class="font-mono text-xs font-semibold text-status-error-text">
+            {failingJobs.length} failing {failingJobs.length === 1 ? "job" : "jobs"}
+          </p>
         </div>
-        <div class="flex flex-wrap items-center gap-3">
-          <div class="font-mono text-xs text-fg-muted">
-            attempt {job.attempt}/{job.maxAttempts}
-            {#if workerLabel !== null}· {workerLabel}{/if}
-            · {formatDuration(job.startedAt, job.finishedAt, now)}
-            {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
-          </div>
+        <span class="font-mono text-xs text-fg-secondary">Select a job to inspect its logs</span>
+      </div>
+      <div class="mt-2.5 flex flex-wrap gap-2">
+        {#each failingJobs as job (job.id)}
+          {@const active = selectedJobEntry?.job.id === job.id}
           <button
             type="button"
-            disabled={!hasOutput}
-            aria-label={copyButtonAriaLabel(copyFeedback, job.id, job.name)}
-            onclick={() => void copyLogs(job)}
-            class="inline-flex min-h-9 items-center gap-1.5 rounded-control border
-                   border-border-default bg-surface-elevated px-3 text-xs font-medium
-                   text-fg-primary transition-colors hover:border-border-strong hover:bg-surface
-                   disabled:cursor-not-allowed disabled:opacity-50"
+            aria-current={active ? "true" : undefined}
+            onclick={() => selectJob(job)}
+            class={[
+              "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
+                "font-mono text-xs font-medium transition-colors",
+              active
+                ? "border-accent bg-surface-elevated text-fg-primary"
+                : "border-status-error-border bg-surface/80 text-status-error-text " +
+                  "hover:border-accent/60 hover:bg-surface-elevated hover:text-fg-primary",
+            ]}
           >
-            <svg
-              aria-hidden="true"
-              viewBox="0 0 16 16"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="1.5"
-              class="h-3.5 w-3.5 shrink-0"
-            >
-              <rect x="5.5" y="5.5" width="8" height="8" rx="1.25" />
-              <path
-                d="M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5h-5.5
-                   A1.25 1.25 0 0 0 2.5 3.75v5.5a1.25 1.25 0 0 0 1.25 1.25H5.5"
-              />
-            </svg>
-            <span>{copyButtonText(copyFeedback, job.id)}</span>
+            <span class="truncate">{job.name}</span>
+            <span class="shrink-0 text-[11px] text-fg-secondary">{jobStateLabel(job.state)}</span>
+            {#if job.exitCode !== null}
+              <span class="shrink-0 text-[11px] text-fg-muted">exit {job.exitCode}</span>
+            {/if}
           </button>
-          {#if run.state !== "succeeded" && isRerunnableJob(job.state)}
-            <form
-              method="POST"
-              action="?/rerun"
-              use:enhance={() => {
-                const submittedRunId = data.run.id;
-                const submittedJobId = job.id;
-                const submittedJobName = job.name;
-                const versionBeforeRerun = liveVersion;
-                rerunningJobId = submittedJobId;
-                return async ({ result, update }) => {
-                  try {
-                    await update({ reset: false });
-                    if (!destroyed && result.type === "success" && data.run.id === submittedRunId) {
-                      onRerunSucceeded(submittedJobName, versionBeforeRerun);
-                    }
-                  } finally {
-                    if (data.run.id === submittedRunId && rerunningJobId === submittedJobId) {
-                      rerunningJobId = null;
-                    }
-                  }
-                };
-              }}
+        {/each}
+      </div>
+    </section>
+  {/if}
+
+  {#snippet jobFilterToggle()}
+    <div
+      role="group"
+      aria-label="Filter jobs"
+      class="inline-flex rounded-control border border-border-default bg-surface p-0.5"
+    >
+      <button
+        type="button"
+        aria-pressed={jobFilter === "all"}
+        onclick={() => setJobFilter("all")}
+        class={[
+          "inline-flex min-h-9 items-center rounded-sm border px-2.5 font-mono text-xs " +
+            "font-medium transition-colors",
+          jobFilter === "all"
+            ? "border-accent/60 bg-surface-elevated text-fg-primary"
+            : "border-transparent text-fg-secondary hover:text-fg-primary",
+        ]}
+      >
+        All ({jobs.length})
+      </button>
+      <button
+        type="button"
+        aria-pressed={jobFilter === "failed"}
+        onclick={() => setJobFilter("failed")}
+        class={[
+          "inline-flex min-h-9 items-center rounded-sm border px-2.5 font-mono text-xs " +
+            "font-medium transition-colors",
+          jobFilter === "failed"
+            ? "border-accent/60 bg-surface-elevated text-fg-primary"
+            : "border-transparent text-fg-secondary hover:text-fg-primary",
+        ]}
+      >
+        Failed ({failingJobs.length})
+      </button>
+    </div>
+  {/snippet}
+
+  {#snippet jobListItems(closeOnSelect: boolean)}
+    {#if visibleJobs.length === 0}
+      <div class="px-3.5 py-6 text-center">
+        <p class="font-mono text-xs text-fg-muted">No failing jobs in this run.</p>
+        <button
+          type="button"
+          onclick={() => setJobFilter("all")}
+          class="mt-2.5 inline-flex min-h-9 items-center rounded-control border
+                 border-border-default bg-surface-elevated px-3 font-mono text-xs font-medium
+                 text-fg-primary transition-colors hover:border-border-strong hover:bg-surface"
+        >
+          Show all jobs
+        </button>
+      </div>
+    {:else}
+      <div data-job-list class="divide-y divide-border-subtle">
+        {#each visibleJobs as job, index (job.id)}
+          {@const active = selectedJobEntry?.job.id === job.id}
+          {@const sidebarWorker = formatWorkerLabel(job.workerId, data.workerNames)}
+          <button
+            type="button"
+            data-job-item
+            aria-current={active ? "true" : undefined}
+            onclick={() => selectJob(job, { closeMobile: closeOnSelect })}
+            onkeydown={(event) => handleJobListKeydown(event, index)}
+            class={[
+              "flex min-h-11 w-full flex-col gap-1.5 border-l-2 px-3.5 py-2.5 text-left " +
+                "transition-colors",
+              active
+                ? "border-l-accent bg-surface-elevated text-fg-primary"
+                : "border-l-transparent text-fg-secondary hover:bg-surface-subtle " +
+                  "hover:text-fg-primary",
+            ]}
+          >
+            <div class="flex min-w-0 items-center justify-between gap-2">
+              <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
+                {job.name}
+              </span>
+              <StatusBadge
+                tone={stateTone(job.state)}
+                label={jobStateLabel(job.state)}
+                size="sm"
+                live={false}
+              />
+            </div>
+            <div
+              class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-fg-muted"
             >
-              <input type="hidden" name="jobId" value={job.id} />
-              <button
-                type="submit"
-                disabled={rerunInFlight}
-                aria-label={`Rerun job ${job.name}`}
-                class="inline-flex min-h-9 items-center rounded-control border
-                       border-status-warning-border bg-status-warning-bg px-3 text-xs font-medium
-                       text-status-warning-text transition-colors hover:border-accent
-                       hover:bg-surface-elevated disabled:cursor-not-allowed disabled:opacity-50"
+              <span>{formatDuration(job.startedAt, job.finishedAt, now)}</span>
+              {#if job.exitCode !== null}
+                <span>· exit {job.exitCode}</span>
+              {/if}
+              {#if sidebarWorker !== null}
+                <span class="truncate">· {sidebarWorker}</span>
+              {/if}
+            </div>
+          </button>
+        {/each}
+      </div>
+    {/if}
+  {/snippet}
+
+  {#if selectedJobEntry !== null}
+    {@const selectedJob = selectedJobEntry.job}
+    {@const log = logs[selectedJob.id]}
+    {@const report = timings[selectedJob.id]}
+    {@const mutation = data.mutations?.find((item) => item.jobId === selectedJob.id)}
+    {@const fuzzSummary = data.fuzzSummaries?.[selectedJob.id]}
+    {@const hasOutput = hasJobLogOutput(log)}
+    {@const workerLabel = formatWorkerLabel(selectedJob.workerId, data.workerNames)}
+
+    <div class="lg:hidden">
+      <SurfaceCard padding="none" class="overflow-hidden">
+        <button
+          bind:this={mobileSelectorTrigger}
+          type="button"
+          aria-expanded={mobileJobsOpen}
+          aria-controls="mobile-job-drawer"
+          onclick={() => (mobileJobsOpen = !mobileJobsOpen)}
+          class="flex min-h-11 w-full items-center justify-between gap-3 bg-surface-header/60 px-4
+                 py-2.5 text-left transition-colors hover:bg-surface-elevated"
+        >
+          <div class="min-w-0 flex-1">
+            <span class="block font-mono text-xs text-fg-muted">
+              Job {selectedJobEntry.index + 1} of {jobs.length}
+            </span>
+            <span class="mt-0.5 block truncate font-mono text-sm font-semibold text-fg-primary">
+              {selectedJob.name}
+            </span>
+          </div>
+          <div class="flex shrink-0 items-center gap-2">
+            <StatusBadge
+              tone={stateTone(selectedJob.state)}
+              label={jobStateLabel(selectedJob.state)}
+              size="sm"
+              live={false}
+            />
+            <span aria-hidden="true" class="font-mono text-xs text-fg-secondary">
+              {mobileJobsOpen ? "▲" : "▼"}
+            </span>
+          </div>
+        </button>
+        {#if mobileJobsOpen}
+          <div id="mobile-job-drawer" class="border-t border-border-subtle">
+            <div class="border-b border-border-subtle bg-surface-header/40 px-3.5 py-2.5">
+              {@render jobFilterToggle()}
+            </div>
+            <nav aria-label="Mobile job list" class="max-h-72 overflow-y-auto">
+              {@render jobListItems(true)}
+            </nav>
+          </div>
+        {/if}
+      </SurfaceCard>
+    </div>
+
+    <div class="grid grid-cols-1 gap-6 lg:grid-cols-[17.5rem_minmax(0,1fr)] lg:items-start">
+      <aside aria-label="Run jobs" class="hidden lg:sticky lg:top-20 lg:block">
+        <SurfaceCard padding="none" class="flex max-h-[calc(100vh-6rem)] flex-col overflow-hidden">
+          <div
+            class="shrink-0 space-y-2.5 border-b border-border-subtle bg-surface-header/60 p-3.5"
+          >
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-mono text-xs font-semibold tracking-wide text-fg-primary uppercase">
+                Jobs
+              </span>
+              <span class="font-mono text-xs text-fg-muted">{visibleJobs.length}/{jobs.length}</span
               >
-                {rerunningJobId === job.id ? "Rerunning…" : "Rerun job"}
+            </div>
+            {@render jobFilterToggle()}
+          </div>
+          <nav aria-label="Job list" class="min-h-0 flex-1 overflow-y-auto">
+            {@render jobListItems(false)}
+          </nav>
+        </SurfaceCard>
+      </aside>
+
+      <div class="min-w-0">
+        <SurfaceCard
+          as="article"
+          id={`job-${selectedJob.id}`}
+          padding="none"
+          class="scroll-mt-20 overflow-hidden"
+        >
+          <header
+            class="flex flex-wrap items-center justify-between gap-3 border-b border-border-subtle
+                   bg-surface-header/60 px-5 py-3"
+          >
+            <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+              <h2 class="font-mono text-sm font-semibold wrap-anywhere text-fg-primary">
+                {selectedJob.name}
+              </h2>
+              <StatusBadge
+                tone={stateTone(selectedJob.state)}
+                label={jobStateLabel(selectedJob.state)}
+                size="sm"
+                live={false}
+              />
+              {#if selectedJob.exitCode !== null}
+                <span class="font-mono text-xs text-fg-secondary">exit {selectedJob.exitCode}</span>
+              {/if}
+              {#if unfollowed[selectedJob.id]}
+                <StatusBadge tone="warning" label="Auto-scroll paused" size="sm" live={false} />
+              {/if}
+            </div>
+            <div class="flex flex-wrap items-center gap-3">
+              <div class="font-mono text-xs text-fg-muted">
+                attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
+                {#if workerLabel !== null}· {workerLabel}{/if}
+                · {formatDuration(selectedJob.startedAt, selectedJob.finishedAt, now)}
+                {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
+              </div>
+              <button
+                type="button"
+                disabled={!hasOutput}
+                aria-label={copyButtonAriaLabel(copyFeedback, selectedJob.id, selectedJob.name)}
+                onclick={() => void copyLogs(selectedJob)}
+                class="inline-flex min-h-9 items-center gap-1.5 rounded-control border
+                       border-border-default bg-surface-elevated px-3 text-xs font-medium
+                       text-fg-primary transition-colors hover:border-border-strong
+                       hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  class="h-3.5 w-3.5 shrink-0"
+                >
+                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.25" />
+                  <path
+                    d="M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5h-5.5
+                       A1.25 1.25 0 0 0 2.5 3.75v5.5a1.25 1.25 0 0 0 1.25 1.25H5.5"
+                  />
+                </svg>
+                <span>{copyButtonText(copyFeedback, selectedJob.id)}</span>
               </button>
-            </form>
+              {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
+                <form
+                  method="POST"
+                  action="?/rerun"
+                  use:enhance={() => {
+                    const submittedRunId = data.run.id;
+                    const submittedJobId = selectedJob.id;
+                    const submittedJobName = selectedJob.name;
+                    const versionBeforeRerun = liveVersion;
+                    rerunningJobId = submittedJobId;
+                    return async ({ result, update }) => {
+                      try {
+                        await update({ reset: false });
+                        if (
+                          !destroyed &&
+                          result.type === "success" &&
+                          data.run.id === submittedRunId
+                        ) {
+                          onRerunSucceeded(submittedJobName, versionBeforeRerun);
+                        }
+                      } finally {
+                        if (data.run.id === submittedRunId && rerunningJobId === submittedJobId) {
+                          rerunningJobId = null;
+                        }
+                      }
+                    };
+                  }}
+                >
+                  <input type="hidden" name="jobId" value={selectedJob.id} />
+                  <button
+                    type="submit"
+                    disabled={rerunInFlight}
+                    aria-label={`Rerun job ${selectedJob.name}`}
+                    class="inline-flex min-h-9 items-center rounded-control border
+                           border-status-warning-border bg-status-warning-bg px-3 text-xs
+                           font-medium text-status-warning-text transition-colors
+                           hover:border-accent hover:bg-surface-elevated
+                           disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {rerunningJobId === selectedJob.id ? "Rerunning…" : "Rerun job"}
+                  </button>
+                </form>
+              {/if}
+            </div>
+          </header>
+          {#if selectedJob.summary}
+            <MarkdownSummary content={selectedJob.summary} />
           {/if}
-        </div>
-      </header>
-      {#if job.summary}
-        <MarkdownSummary content={job.summary} />
-      {/if}
-      {#if mutation}
-        <MutationReport report={mutation} />
-      {/if}
-      {#if fuzzSummary}
-        <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
-      {/if}
-      {#if job.finishedAt && report?.attempt === job.attempt}
-        <TestTimings suites={report.suites} />
-      {/if}
-      {#if log?.commands.length}
-        <CargoTimings timings={log.commands} />
-      {/if}
-      <JobLogViewer
-        runId={run.id}
-        {job}
-        {log}
-        {flushed}
-        {connection}
-        unfollowed={unfollowed[job.id] === true}
-        onUnfollowedChange={(value) => setUnfollowed(job, value)}
-      />
-    </SurfaceCard>
-  {/each}
+          {#if mutation}
+            <MutationReport report={mutation} />
+          {/if}
+          {#if fuzzSummary}
+            <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
+          {/if}
+          {#if selectedJob.finishedAt && report?.attempt === selectedJob.attempt}
+            <TestTimings suites={report.suites} />
+          {/if}
+          {#if log?.commands.length}
+            <CargoTimings timings={log.commands} />
+          {/if}
+          {#key selectedJob.id}
+            <JobLogViewer
+              runId={run.id}
+              job={selectedJob}
+              {log}
+              {flushed}
+              {connection}
+              unfollowed={unfollowed[selectedJob.id] === true}
+              onUnfollowedChange={(value) => setUnfollowed(selectedJob, value)}
+            />
+          {/key}
+        </SurfaceCard>
+      </div>
+    </div>
+  {/if}
 </div>

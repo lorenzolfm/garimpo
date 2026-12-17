@@ -1171,6 +1171,58 @@ pub async fn find_matching_webhook_run(
     Ok(run_id)
 }
 
+pub async fn find_job_by_github_check_run_id(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    github_check_run_id: crate::types::PositiveBigint,
+    head_sha: &crate::types::Commit,
+) -> Result<Option<crate::types::JobId>, crate::Error> {
+    crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::runs::head_sha.eq(head_sha))
+        .filter(crate::schema::jobs::github_check_run_id.eq(github_check_run_id))
+        .select(crate::schema::jobs::id)
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn find_run_by_github_check_run_id(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    github_check_run_id: crate::types::PositiveBigint,
+    head_sha: &crate::types::Commit,
+) -> Result<Option<crate::types::RunId>, crate::Error> {
+    crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::runs::head_sha.eq(head_sha))
+        .filter(crate::schema::runs::github_check_run_id.eq(github_check_run_id))
+        .select(crate::schema::runs::id)
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn find_latest_github_run_by_head_sha(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    head_sha: &crate::types::Commit,
+) -> Result<Option<crate::types::RunId>, crate::Error> {
+    let run_id: Option<crate::types::RunId> = crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::runs::head_sha.eq(head_sha))
+        .filter(
+            crate::schema::runs::trigger_event
+                .eq_any(crate::types::RunTriggerEvent::GITHUB_WEBHOOK),
+        )
+        .select(crate::schema::runs::id)
+        .order(crate::schema::runs::id.desc())
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?
+        .into_iter()
+        .next();
+    Ok(run_id)
+}
+
 pub async fn get_run(
     connection: &mut crate::ReadConnection<'_>,
     run_id: crate::types::RunId,

@@ -717,12 +717,13 @@ describe("projects loader", () => {
   const projectsUrl = new URL("http://localhost/projects");
 
   before(async () => {
-    const { ListProjectsResponse, ListUndeclaredReposResponse } = await vite.ssrLoadModule(
-      "/src/lib/proto/garimpo/v1/control.ts",
-    );
+    const { ListProjectsResponse, ListRunsResponse, ListUndeclaredReposResponse } =
+      await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
     const { ProjectMode, ProjectVisibility } = await vite.ssrLoadModule(
       "/src/lib/proto/garimpo/v1/types.ts",
     );
+
+    const emptyRuns = Buffer.from(ListRunsResponse.toBinary({ runs: [] }));
 
     listedRepos = Buffer.from(
       ListUndeclaredReposResponse.toBinary({
@@ -769,6 +770,15 @@ describe("projects loader", () => {
           responseSerialize: (/** @type {Buffer} */ value) => value,
           responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
         },
+        listRuns: {
+          path: "/garimpo.v1.ControlService/ListRuns",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
       },
       {
         listProjects: (
@@ -799,6 +809,12 @@ describe("projects loader", () => {
           /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
         ) => {
           respondToDiscovery(callback);
+        },
+        listRuns: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          callback(null, emptyRuns);
         },
       },
     );
@@ -836,7 +852,7 @@ describe("projects loader", () => {
     const request = Promise.withResolvers();
     respondToDiscovery = request.resolve;
 
-    const data = await loadProjectsPage({ url: projectsUrl });
+    const data = await loadProjectsPage({ depends: () => {}, url: projectsUrl });
     assert.equal(data.projects.length, 1);
     assert.equal(data.projects[0].slug, "garimpo");
     assert.ok(data.undeclaredState instanceof Promise);
@@ -851,14 +867,14 @@ describe("projects loader", () => {
 
   it("serves the repository snippet as HTML when following the no-script link", async () => {
     respondToDiscovery = (reply) => reply(null, listedRepos);
-    const data = await loadProjectsPage({ url: projectsUrl });
+    const data = await loadProjectsPage({ depends: () => {}, url: projectsUrl });
     const pending = render(projectsPage, { props: { data, form: null } });
     const link = pending.body.match(/<noscript>\s*<a[^>]*href="([^"]+)"/);
     assert.ok(link, "the loading section must offer a no-script link");
     await data.undeclaredState;
 
     const url = new URL(link[1], projectsUrl);
-    const loaded = await loadProjectsPage({ url });
+    const loaded = await loadProjectsPage({ depends: () => {}, url });
     const { body } = render(projectsPage, { props: { data: loaded, form: null } });
     assert.match(body, /<code>\[\[projects\]\][\s\S]*lorenzolfm\/serialmint/);
     assert.doesNotMatch(body, /Loading undeclared repositories/);
@@ -868,7 +884,7 @@ describe("projects loader", () => {
     respondToDiscovery = (reply) =>
       reply({ code: grpcStatus.DEADLINE_EXCEEDED, details: "github timeout" });
 
-    const data = await loadProjectsPage({ url: projectsUrl });
+    const data = await loadProjectsPage({ depends: () => {}, url: projectsUrl });
     const undeclared = await data.undeclaredState;
     assert.equal(undeclared.kind, "error");
     assert.equal(undeclared.problem, "Control plane request timed out. Please try again.");
@@ -1016,23 +1032,72 @@ describe("machines page", () => {
       },
     });
     assert.match(body, /Pair machine/);
+    assert.match(body, /aria-label="Fleet capacity summary"/);
     assert.match(body, /action="\?\/togglePause"/);
-    assert.match(body, /action="\?\/drain"/);
+    assert.match(body, /name="drain"/);
+    assert.match(body, /action="\?\/undrain"/);
+    assert.doesNotMatch(body, /action="\?\/drain"/);
     assert.match(body, />Pause</);
     assert.match(body, />Resume</);
     assert.match(body, />Drain</);
+    assert.match(body, />Undrain</);
     assert.match(body, />Edit</);
     assert.match(body, />Revoke</);
+    assert.match(body, />not accepting work</);
     const oldMiniRow = body.slice(body.indexOf("old-mini"));
     assert.match(oldMiniRow, />Revoked</);
     assert.doesNotMatch(oldMiniRow, /action="\?\/togglePause"/);
     assert.doesNotMatch(oldMiniRow, /action="\?\/drain"/);
+    assert.doesNotMatch(oldMiniRow, /action="\?\/undrain"/);
+    assert.doesNotMatch(oldMiniRow, />not accepting work</);
   });
 
-  it("displays the one-time pairing token reveal banner when pair action succeeds", () => {
+  it("requires inline confirmation before submitting drain", () => {
     const { body } = render(machinesPage, {
       props: {
-        data: { pageTitle: "Machines", problem: null, workers: [] },
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: false, edit: null, drain: "1", revoke: null },
+          workers: [
+            {
+              id: "1",
+              name: "homelab-2",
+              status: "online",
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 16,
+              memoryMib: 65536,
+              diskFreeMib: "422400",
+              capabilities: ["nix"],
+              labels: ["homelab"],
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: true,
+              lastHeartbeatAt: "2026-12-13T15:00:00.000Z",
+              revokedAt: null,
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /Drain homelab-2\?/);
+    assert.match(body, /action="\?\/drain"/);
+    assert.match(body, /id="confirm-drain-1"/);
+    assert.match(body, />Confirm drain</);
+    assert.match(body, /aria-label="Cancel drain homelab-2"/);
+  });
+
+  it("displays guided NixOS, macOS, and Linux CLI onboarding when pair action succeeds", () => {
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workers: [],
+        },
         form: {
           action: "pair",
           ok: true,
@@ -1047,10 +1112,228 @@ describe("machines page", () => {
     });
     assert.match(body, /Create pairing token/);
     assert.match(body, /grp_pair_test_token_12345/);
+    assert.match(body, /role="tablist"/);
+    assert.match(body, />CLI</);
+    assert.match(body, />NixOS</);
+    assert.match(body, />nix-darwin</);
+    assert.match(body, /value="http:\/\/garimpo\.tail174781\.ts\.net:50051"/);
+    assert.match(body, /nixosModules\.garimpo-worker/);
+    assert.match(body, /darwinModules\.garimpo-worker/);
+    assert.match(body, /sops --set/);
+    assert.match(body, /availabilityGate\.enable = false/);
+    assert.match(body, /Always-on MacBook checklist/);
+    assert.match(body, /sudo pmset -c sleep 0/);
+    assert.match(body, /sudo pmset -c autorestart 1/);
+    assert.match(body, /sudo pmset -a disablesleep 1/);
+    assert.match(body, /pmset -g assertions/);
+    assert.match(body, /sudo launchctl print system\/org\.garimpo\.worker/);
     assert.match(body, /garimpo-worker run --name homelab-3/);
     assert.match(body, /--token-file/);
     assert.match(body, /Copy token/);
+    assert.match(body, /Copy NixOS config/);
+    assert.match(body, /Copy macOS config/);
+    assert.match(body, /Copy command/);
+    assert.match(body, /role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
     assert.match(body, /Dismiss/);
+  });
+
+  it("checks https warnings, builds platform presets, and summarizes fleet capacity", () => {
+    assert.equal(machinesLib.isHttpsServerUrl("https://garimpo.example.com:50051"), true);
+    assert.equal(machinesLib.isHttpsServerUrl("http://garimpo.example.com:50051"), false);
+
+    const nixDedicated = machinesLib.buildWorkerNixosSnippet(
+      "homelab-3",
+      "http://garimpo.tail174781.ts.net:50051",
+      "dedicated",
+    );
+    assert.match(nixDedicated, /preset = "dedicated";/);
+    assert.match(nixDedicated, /config\.sops\.secrets\.garimpo_worker_token\.path/);
+    assert.doesNotMatch(nixDedicated, /availabilityGate\.enable = false;/);
+
+    const nixWorkstation = machinesLib.buildWorkerNixosSnippet(
+      "nixos-desk",
+      "http://garimpo.tail174781.ts.net:50051",
+      "workstation",
+    );
+    assert.match(nixWorkstation, /preset = "workstation";/);
+    assert.match(nixWorkstation, /availabilityGate\.enable = false;/);
+
+    const macDedicated = machinesLib.buildWorkerDarwinSnippet(
+      "macbook-m3",
+      "http://garimpo.tail174781.ts.net:50051",
+      "dedicated",
+    );
+    assert.match(macDedicated, /preset = "dedicated";/);
+    assert.match(macDedicated, /user = config\.system\.primaryUser;/);
+
+    const macWorkstation = machinesLib.buildWorkerDarwinSnippet(
+      "macbook-air",
+      "http://garimpo.tail174781.ts.net:50051",
+      "workstation",
+    );
+    assert.match(macWorkstation, /preset = "workstation";/);
+    assert.match(macWorkstation, /availabilityGate\.enable = false;/);
+    assert.doesNotMatch(macWorkstation, /user =/);
+
+    assert.equal(
+      machinesLib.buildSopsTokenCommand("homelab-3"),
+      `sops --set '["garimpo_worker_token"] "<paste-token>"' secrets/homelab-3.yaml`,
+    );
+    assert.throws(
+      () => machinesLib.buildSopsTokenCommand("../evil;id"),
+      /Invariant violation: machineName/,
+    );
+    assert.throws(
+      () =>
+        machinesLib.buildWorkerNixosSnippet(
+          "homelab-3",
+          "http://garimpo.tail174781.ts.net:50051",
+          /** @type {any} */ ("custom"),
+        ),
+      /Invariant violation: unexpected OnboardingPreset/,
+    );
+
+    const baseWorker = {
+      id: "1",
+      name: "w",
+      os: "linux",
+      arch: "x86_64",
+      cpuCores: 8,
+      memoryMib: 16384,
+      diskFreeMib: "100000",
+      capabilities: ["nix"],
+      labels: [],
+      lastHeartbeatAt: null,
+      revokedAt: null,
+    };
+    const summary = machinesLib.summarizeFleet([
+      {
+        ...baseWorker,
+        id: "1",
+        status: "online",
+        paused: false,
+        acceptingWork: true,
+        maxConcurrency: 4,
+      },
+      {
+        ...baseWorker,
+        id: "2",
+        status: "online",
+        paused: true,
+        acceptingWork: true,
+        maxConcurrency: 2,
+      },
+      {
+        ...baseWorker,
+        id: "3",
+        status: "online",
+        paused: false,
+        acceptingWork: false,
+        maxConcurrency: 3,
+      },
+      {
+        ...baseWorker,
+        id: "4",
+        status: "draining",
+        paused: false,
+        acceptingWork: false,
+        maxConcurrency: 2,
+      },
+      {
+        ...baseWorker,
+        id: "5",
+        status: "offline",
+        paused: false,
+        acceptingWork: false,
+        maxConcurrency: 1,
+      },
+      {
+        ...baseWorker,
+        id: "6",
+        status: "revoked",
+        paused: true,
+        acceptingWork: false,
+        maxConcurrency: 8,
+      },
+      {
+        ...baseWorker,
+        id: "7",
+        status: "unknown",
+        paused: true,
+        acceptingWork: false,
+        maxConcurrency: 6,
+      },
+    ]);
+    assert.deepEqual(summary, {
+      online: 3,
+      draining: 1,
+      paused: 1,
+      offline: 1,
+      totalSlots: 12,
+      readySlots: 4,
+    });
+    assert.throws(
+      () =>
+        machinesLib.summarizeFleet([
+          {
+            ...baseWorker,
+            id: "8",
+            status: "online",
+            paused: false,
+            acceptingWork: true,
+            maxConcurrency: -1,
+          },
+        ]),
+      /Invariant violation: worker\.maxConcurrency/,
+    );
+    assert.throws(
+      () =>
+        machinesLib.summarizeFleet([
+          {
+            ...baseWorker,
+            id: "9",
+            status: /** @type {any} */ ("bogus"),
+            paused: false,
+            acceptingWork: true,
+            maxConcurrency: 1,
+          },
+        ]),
+      /Invariant violation: unexpected WorkerStatusName/,
+    );
+  });
+
+  it("clears draining state through UpdateWorker when undrain action succeeds", async (t) => {
+    const { Worker } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    /**
+     * @param {Control.UpdateWorkerRequest} request
+     * @param {unknown} _metadata
+     * @param {unknown} _options
+     * @param {import("@grpc/grpc-js").requestCallback<Control.UpdateWorkerResponse>} reply
+     */
+    function update(request, _metadata, _options, reply) {
+      reply(null, { worker: Worker.create({ id: request.workerId }) });
+    }
+    const rpc = t.mock.method(control(), "updateWorker", update);
+
+    const formData = new FormData();
+    formData.set("workerId", "9");
+    const result = await machinesActions.undrain({
+      request: new Request("http://localhost/machines", { method: "POST", body: formData }),
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.action, "undrain");
+    assert.equal(rpc.mock.callCount(), 1);
+    assert.equal(rpc.mock.calls[0].arguments[0].workerId, 9n);
+    assert.equal(rpc.mock.calls[0].arguments[0].drain, false);
+
+    const invalid = new FormData();
+    invalid.set("workerId", "not-an-id");
+    const badResult = await machinesActions.undrain({
+      request: new Request("http://localhost/machines", { method: "POST", body: invalid }),
+    });
+    assert.equal(badResult.status, 400);
+    assert.equal(badResult.data.action, "undrain");
+    assert.equal(badResult.data.ok, false);
   });
 
   it("patches only edited worker settings and distinguishes clearing from omission", async (t) => {
@@ -1107,6 +1390,8 @@ describe("machines page", () => {
       os: "linux",
       arch: "x86_64",
       capabilities: [],
+      paused: false,
+      acceptingWork: false,
       lastHeartbeatAt: null,
     };
     const form = {
@@ -1125,8 +1410,31 @@ describe("machines page", () => {
     assert.match(view(), /name="originalLabels"[^>]*value="old"/);
     assert.match(view(), /Invalid slots/);
     for (const status of ["unknown", "revoked"]) {
-      assert.doesNotMatch(view(status), /action="\?\/(?:revoke|update|togglePause|drain)"/);
+      const rendered = view(status);
+      assert.doesNotMatch(rendered, /action="\?\/(?:revoke|update|togglePause|drain|undrain)"/);
+      assert.doesNotMatch(rendered, />not accepting work</);
     }
+
+    const failedDrainOverEdit = render(machinesPage, {
+      props: {
+        data: {
+          controls: { pair: false, edit: "7", drain: null, revoke: null },
+          workers: [
+            worker,
+            { ...worker, id: "8", name: "box-2", status: "online", acceptingWork: true },
+          ],
+          problem: null,
+        },
+        form: {
+          action: "drain",
+          ok: false,
+          workerId: "8",
+          problem: "Control plane unavailable.",
+        },
+      },
+    }).body;
+    assert.match(failedDrainOverEdit, /Drain box-2\?/);
+    assert.doesNotMatch(failedDrainOverEdit, /id="edit-row-7"/);
   });
 
   it("keeps a token valid through its last fractional second", () => {
@@ -1372,7 +1680,7 @@ describe("machines page", () => {
     assert.match(snippets.nixos, /name = "homelab-3";/);
     assert.match(snippets.nixos, /preset = "dedicated";/);
     assert.match(snippets.nixos, /serverUrl = "http:\/\/garimpo\.tail174781\.ts\.net:50051";/);
-    assert.match(snippets.nixos, /tokenFile = "\/etc\/garimpo-worker\/token";/);
+    assert.match(snippets.nixos, /tokenFile = config\.sops\.secrets\.garimpo_worker_token\.path;/);
 
     assert.match(snippets.darwin, /services\.garimpo-worker = \{/);
     assert.match(snippets.darwin, /enable = true;/);

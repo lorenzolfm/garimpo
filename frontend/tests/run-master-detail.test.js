@@ -1,0 +1,366 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer | undefined} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("../src/lib/run-job-selection")} */
+let jobSelection;
+/** @type {import("svelte").Component<any>} */
+let runDetailPage;
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  jobSelection = /** @type {typeof import("../src/lib/run-job-selection")} */ (
+    await vite.ssrLoadModule("/src/lib/run-job-selection.ts")
+  );
+  runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
+});
+
+after(async () => {
+  if (vite !== undefined) {
+    await vite.close();
+  }
+});
+
+/**
+ * @param {Partial<import("../src/lib/runs").JobView> & {
+ *   id: string;
+ *   name: string;
+ *   state: string;
+ * }} overrides
+ * @returns {import("../src/lib/runs").JobView}
+ */
+function makeJob(overrides) {
+  return {
+    kind: "step",
+    attempt: 1,
+    maxAttempts: 3,
+    workerId: "7",
+    exitCode: overrides.state === "succeeded" ? 0 : overrides.state === "failed" ? 1 : null,
+    summary: null,
+    leaseExpiresAt: null,
+    startedAt: "2026-12-16T10:00:05.000Z",
+    finishedAt:
+      overrides.state === "running" || overrides.state === "queued"
+        ? null
+        : "2026-12-16T10:01:25.000Z",
+    ...overrides,
+  };
+}
+
+const sampleRun = {
+  id: "240",
+  projectId: "1",
+  trigger: "pull_request",
+  priority: "normal",
+  refName: "refs/heads/feat/master-detail",
+  headSha: "a1b2c3d4e5f67890abcdef1234567890abcdef12",
+  actor: "lorenzolfm",
+  state: "failed",
+  cancelReason: null,
+  createdAt: "2026-12-16T10:00:00.000Z",
+  startedAt: "2026-12-16T10:00:02.000Z",
+  finishedAt: "2026-12-16T10:05:10.000Z",
+};
+
+describe("run-job-selection helpers", () => {
+  it("classifies error states, incomplete, and active running states accurately", () => {
+    for (const state of ["failed", "crashed", "timed_out", "worker_lost", "incomplete"]) {
+      assert.equal(jobSelection.isFailingJobState(state), true, `${state} should be failing`);
+    }
+    for (const state of [
+      "succeeded",
+      "running",
+      "leased",
+      "stopping",
+      "queued",
+      "cancelled",
+      "preempted",
+    ]) {
+      assert.equal(jobSelection.isFailingJobState(state), false, `${state} should not be failing`);
+    }
+    for (const state of ["running", "leased", "stopping"]) {
+      assert.equal(jobSelection.isRunningJobState(state), true, `${state} should be active`);
+    }
+    for (const state of ["queued", "succeeded", "failed", "cancelled", "preempted"]) {
+      assert.equal(jobSelection.isRunningJobState(state), false, `${state} should not be active`);
+    }
+  });
+
+  it("parses query parameter and legacy #job-<id> hashes and rejects malformed inputs", () => {
+    assert.equal(jobSelection.parseJobQueryParam("?job=502"), "502");
+    assert.equal(jobSelection.parseJobQueryParam("?foo=1&job=job-9"), "job-9");
+    assert.equal(jobSelection.parseJobQueryParam("?job=   "), null);
+    assert.equal(jobSelection.parseJobQueryParam(`?job=${"a".repeat(257)}`), null);
+    assert.equal(jobSelection.parseJobQueryParam(""), null);
+
+    assert.equal(jobSelection.parseJobHash("#job-502"), "502");
+    assert.equal(jobSelection.parseJobHash("#job-abc%201"), "abc 1");
+    assert.equal(jobSelection.parseJobHash("#job-%E0%A4%A"), null);
+    assert.equal(jobSelection.parseJobHash("#job-"), null);
+    assert.equal(jobSelection.parseJobHash("#main-content"), null);
+    assert.equal(jobSelection.parseJobHash("#other-502"), null);
+    assert.equal(jobSelection.parseJobHash(""), null);
+  });
+
+  it("selects initial job with deterministic priority", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "fmt", state: "succeeded" }),
+      makeJob({ id: "2", name: "clippy", state: "running" }),
+      makeJob({ id: "3", name: "test-unit", state: "failed" }),
+      makeJob({ id: "4", name: "fuzz-smoke", state: "incomplete" }),
+    ];
+
+    assert.equal(jobSelection.selectInitialJobId(jobs, "1", "2"), "1");
+    assert.equal(jobSelection.selectInitialJobId(jobs, null, "2"), "2");
+    assert.equal(jobSelection.selectInitialJobId(jobs, "missing", "4"), "4");
+    assert.equal(jobSelection.selectInitialJobId(jobs, "missing", "also-missing"), "3");
+    assert.equal(jobSelection.selectInitialJobId(jobs, null, null), "3");
+
+    const runningOnly = [
+      makeJob({ id: "1", name: "fmt", state: "succeeded" }),
+      makeJob({ id: "2", name: "clippy", state: "leased" }),
+      makeJob({ id: "3", name: "test", state: "queued" }),
+    ];
+    assert.equal(jobSelection.selectInitialJobId(runningOnly, null, null), "2");
+
+    const stoppingOnly = [
+      makeJob({ id: "1", name: "fmt", state: "succeeded" }),
+      makeJob({ id: "2", name: "fuzz", state: "stopping" }),
+      makeJob({ id: "3", name: "test", state: "queued" }),
+    ];
+    assert.equal(jobSelection.selectInitialJobId(stoppingOnly, null, null), "2");
+
+    const allPassing = [
+      makeJob({ id: "10", name: "fmt", state: "succeeded" }),
+      makeJob({ id: "11", name: "clippy", state: "succeeded" }),
+    ];
+    assert.equal(jobSelection.selectInitialJobId(allPassing, null, null), "10");
+    assert.equal(jobSelection.selectInitialJobId([], "10", "10"), null);
+    assert.throws(
+      () =>
+        jobSelection.selectInitialJobId([makeJob({ id: "", name: "bad", state: "failed" })], null),
+      /invalid jobId/,
+    );
+  });
+
+  it("couples selected job and zero-based index without a sentinel", () => {
+    const jobs = [
+      makeJob({ id: "10", name: "fmt", state: "succeeded" }),
+      makeJob({ id: "20", name: "test", state: "failed" }),
+    ];
+    assert.deepEqual(jobSelection.resolveSelectedJob(jobs, "20"), { job: jobs[1], index: 1 });
+    assert.equal(jobSelection.resolveSelectedJob(jobs, "999"), null);
+    assert.equal(jobSelection.resolveSelectedJob(jobs, null), null);
+    assert.equal(jobSelection.resolveSelectedJob([], "10"), null);
+  });
+
+  it("filters jobs and reconciles active selection when toggling Failed filter", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "fmt", state: "succeeded" }),
+      makeJob({ id: "2", name: "clippy", state: "failed" }),
+      makeJob({ id: "3", name: "fuzz", state: "timed_out" }),
+    ];
+
+    assert.deepEqual(
+      jobSelection.filterJobs(jobs, "all").map((job) => job.id),
+      ["1", "2", "3"],
+    );
+    assert.deepEqual(
+      jobSelection.filterJobs(jobs, "failed").map((job) => job.id),
+      ["2", "3"],
+    );
+    assert.equal(jobSelection.reconcileSelectedJobId(jobs, "1", "failed"), "2");
+    assert.equal(jobSelection.reconcileSelectedJobId(jobs, "3", "failed"), "3");
+    assert.equal(jobSelection.reconcileSelectedJobId(jobs, "1", "all"), "1");
+
+    const passingOnly = [makeJob({ id: "1", name: "fmt", state: "succeeded" })];
+    assert.equal(jobSelection.reconcileSelectedJobId(passingOnly, "1", "failed"), "1");
+    assert.equal(jobSelection.reconcileSelectedJobId([], null, "failed"), null);
+    assert.throws(
+      () => jobSelection.filterJobs(jobs, /** @type {any} */ ("invalid")),
+      /unexpected JobListFilter/,
+    );
+    assert.throws(
+      () => jobSelection.reconcileSelectedJobId([], null, /** @type {any} */ ("invalid")),
+      /unexpected JobListFilter/,
+    );
+  });
+
+  it("resolves popstate and hashchange locations without clobbering on #main-content", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "fmt", state: "succeeded" }),
+      makeJob({ id: "2", name: "clippy", state: "failed" }),
+    ];
+
+    assert.equal(jobSelection.resolveHashChangeJobId(jobs, "#main-content"), null);
+    assert.equal(jobSelection.resolveHashChangeJobId(jobs, "#job-999"), null);
+    assert.equal(jobSelection.resolveHashChangeJobId(jobs, "#job-1"), "1");
+
+    assert.deepEqual(jobSelection.resolvePopStateJobId(jobs, "", "#main-content"), {
+      kind: "keep",
+    });
+    assert.deepEqual(jobSelection.resolvePopStateJobId(jobs, "?job=1", "#main-content"), {
+      kind: "select",
+      jobId: "1",
+    });
+    assert.deepEqual(jobSelection.resolvePopStateJobId(jobs, "?job=missing", "#job-1"), {
+      kind: "select",
+      jobId: "1",
+    });
+    assert.deepEqual(jobSelection.resolvePopStateJobId(jobs, "", ""), {
+      kind: "select",
+      jobId: "2",
+    });
+    assert.deepEqual(jobSelection.resolvePopStateJobId([], "", ""), { kind: "none" });
+  });
+
+  it("computes bounded keyboard navigation indices for the job list", () => {
+    assert.equal(jobSelection.nextJobListIndex(0, 3, "ArrowDown"), 1);
+    assert.equal(jobSelection.nextJobListIndex(2, 3, "ArrowDown"), 0);
+    assert.equal(jobSelection.nextJobListIndex(0, 3, "ArrowUp"), 2);
+    assert.equal(jobSelection.nextJobListIndex(1, 3, "Home"), 0);
+    assert.equal(jobSelection.nextJobListIndex(0, 3, "End"), 2);
+    assert.equal(jobSelection.nextJobListIndex(0, 3, "Enter"), null);
+
+    assert.throws(() => jobSelection.nextJobListIndex(0, 0, "ArrowDown"), /positive integer/);
+    assert.throws(() => jobSelection.nextJobListIndex(-1, 3, "ArrowDown"), /out of bounds/);
+    assert.throws(() => jobSelection.nextJobListIndex(3, 3, "ArrowDown"), /out of bounds/);
+  });
+
+  it("builds shareable job selection URLs and strips legacy #job- hashes", () => {
+    assert.equal(
+      jobSelection.buildJobSelectionUrl("https://ci.example/runs/240#job-1", "3"),
+      "/runs/240?job=3",
+    );
+    assert.equal(
+      jobSelection.buildJobSelectionUrl("https://ci.example/runs/240?job=1&tab=logs", "2"),
+      "/runs/240?job=2&tab=logs",
+    );
+    assert.equal(
+      jobSelection.buildJobSelectionUrl("https://ci.example/runs/240#main-content", "2"),
+      "/runs/240?job=2#main-content",
+    );
+    assert.throws(
+      () => jobSelection.buildJobSelectionUrl("https://ci.example/runs/240", "   "),
+      /jobId must be non-empty/,
+    );
+    assert.throws(
+      () => jobSelection.buildJobSelectionUrl("javascript:alert(1)", "2"),
+      /unsupported URL protocol/,
+    );
+    assert.throws(
+      () => jobSelection.buildJobSelectionUrl("https://ci.example//evil.example/runs/240", "2"),
+      /same-origin path/,
+    );
+  });
+});
+
+describe("run detail master-detail SSR layout", () => {
+  it("shows failure summary banner, sidebar, and auto-selects first failing job", () => {
+    const jobs = [
+      makeJob({ id: "101", name: "fmt", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "102", name: "clippy", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "103", name: "test-postgres", state: "failed", exitCode: 101 }),
+      makeJob({ id: "104", name: "mutants-shard-2", state: "timed_out", exitCode: 124 }),
+    ];
+
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #240",
+          run: sampleRun,
+          jobs,
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: { 7: "homelab-nix-01" },
+          mcpActions: [],
+          mutations: [],
+          fuzzSummaries: {},
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /aria-label="Failing jobs summary"/);
+    assert.match(body, /2 failing jobs/);
+    assert.match(body, /aria-label="Run jobs"/);
+    assert.match(body, /aria-label="Filter jobs"/);
+    assert.match(body, /All \(4\)/);
+    assert.match(body, /Failed \(2\)/);
+    assert.match(body, /<h2\b[^>]*>\s*test-postgres\s*<\/h2>/);
+    assert.match(body, /aria-label="log of test-postgres"/);
+    assert.doesNotMatch(body, /aria-label="log of fmt"/);
+    assert.doesNotMatch(body, /aria-label="log of clippy"/);
+    assert.doesNotMatch(body, /aria-label="log of mutants-shard-2"/);
+    assert.match(body, /id="job-103"/);
+    assert.match(body, /aria-current="true"/);
+    assert.match(body, /Job 3 of 4/);
+  });
+
+  it("honors initialJobId deep link over automatic failure selection", () => {
+    const jobs = [
+      makeJob({ id: "101", name: "fmt", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "102", name: "test-unit", state: "failed", exitCode: 1 }),
+    ];
+
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          initialJobId: "101",
+          pageTitle: "Run #240",
+          run: sampleRun,
+          jobs,
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          mcpActions: [],
+          mutations: [],
+          fuzzSummaries: {},
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /aria-label="Failing jobs summary"/);
+    assert.match(body, /1 failing job/);
+    assert.match(body, /<h2\b[^>]*>\s*fmt\s*<\/h2>/);
+    assert.match(body, /aria-label="log of fmt"/);
+    assert.doesNotMatch(body, /aria-label="log of test-unit"/);
+    assert.match(body, /id="job-101"/);
+  });
+
+  it("omits failure banner on all-passing runs and picks running or first job", () => {
+    const jobs = [
+      makeJob({ id: "201", name: "fmt", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "202", name: "test-integration", state: "running", exitCode: null }),
+    ];
+
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #240",
+          run: { ...sampleRun, state: "running", finishedAt: null },
+          jobs,
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          mcpActions: [],
+          mutations: [],
+          fuzzSummaries: {},
+        },
+        form: null,
+      },
+    });
+
+    assert.doesNotMatch(body, /aria-label="Failing jobs summary"/);
+    assert.match(body, /<h2\b[^>]*>\s*test-integration\s*<\/h2>/);
+    assert.match(body, /aria-label="log of test-integration"/);
+    assert.match(body, /Failed \(0\)/);
+  });
+});

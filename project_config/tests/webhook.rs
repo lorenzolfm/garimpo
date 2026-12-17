@@ -263,7 +263,7 @@ fn parses_push_events_and_ignores_tags_deletes_and_non_branch_refs() {
         panic!("expected push event from clone_url");
     };
     assert_eq!(event.repo_url(), "https://github.com/lorenzolfm/elo");
-    assert_eq!(event.target_branch(), "main");
+    assert_eq!(event.target_branch(), Some("main"));
     assert_eq!(event.commit_sha(), SAMPLE_SHA);
 
     let tag_push = push_json(
@@ -476,7 +476,7 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
             panic!("expected pull request event for {action_name}");
         };
         assert_eq!(event.repo_url(), "https://github.com/lorenzolfm/elo");
-        assert_eq!(event.target_branch(), "main");
+        assert_eq!(event.target_branch(), Some("main"));
         assert_eq!(event.commit_sha(), SAMPLE_SHA);
         let project_config::WebhookEvent::PullRequest(pull_request) = event else {
             panic!("expected pull request variant for {action_name}");
@@ -1323,5 +1323,262 @@ fn parses_push_before_sha_and_treats_zero_before_as_none() {
     assert_eq!(
         project_config::parse_github_webhook("push", bad_before.as_bytes()),
         Err(project_config::WebhookParseError::InvalidCommitSha { value: "not-a-sha".to_owned() }),
+    );
+}
+
+#[test]
+fn parses_check_run_and_check_suite_rerequested_events_and_ignores_other_actions() {
+    let check_run_payload = serde_json::json!({
+        "action": "rerequested",
+        "check_run": {
+            "id": 987654,
+            "head_sha": SAMPLE_SHA,
+        },
+        "repository": {
+            "id": 42,
+            "html_url": "https://GITHUB.COM/lorenzolfm/garimpo",
+            "clone_url": "https://github.com:443/lorenzolfm/garimpo.git",
+        },
+        "sender": {
+            "login": "lorenzolfm",
+        },
+    })
+    .to_string();
+
+    let parsed =
+        project_config::parse_github_webhook("check_run", check_run_payload.as_bytes()).unwrap();
+    let project_config::ParsedWebhookEvent::Event(event) = parsed else {
+        panic!("expected check_run rerequested event, got {parsed:?}");
+    };
+    assert_eq!(event.repo_url(), "https://github.com/lorenzolfm/garimpo");
+    assert_eq!(event.repository_id(), Some(nonzero(42)));
+    assert_eq!(event.commit_sha(), SAMPLE_SHA);
+    assert_eq!(event.sender_login(), Some("lorenzolfm"));
+    assert_eq!(event.target_branch(), None);
+    let project_config::WebhookEvent::CheckRerun(ref rerun) = event else {
+        panic!("expected CheckRerun variant");
+    };
+    assert_eq!(
+        rerun.target(),
+        project_config::CheckRerunTarget::CheckRun { check_run_id: nonzero(987654) }
+    );
+
+    let check_suite_payload = serde_json::json!({
+        "action": "rerequested",
+        "check_suite": {
+            "id": 112233,
+            "head_sha": SAMPLE_SHA,
+        },
+        "repository": {
+            "id": 42,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+        },
+        "sender": {
+            "login": "lorenzolfm",
+        },
+    })
+    .to_string();
+
+    let parsed_suite =
+        project_config::parse_github_webhook("check_suite", check_suite_payload.as_bytes())
+            .unwrap();
+    let project_config::ParsedWebhookEvent::Event(suite_event) = parsed_suite else {
+        panic!("expected check_suite rerequested event, got {parsed_suite:?}");
+    };
+    assert_eq!(suite_event.repo_url(), "https://github.com/lorenzolfm/garimpo");
+    assert_eq!(suite_event.repository_id(), Some(nonzero(42)));
+    assert_eq!(suite_event.commit_sha(), SAMPLE_SHA);
+    assert_eq!(suite_event.sender_login(), Some("lorenzolfm"));
+    assert_eq!(suite_event.target_branch(), None);
+    let project_config::WebhookEvent::CheckRerun(ref suite_rerun) = suite_event else {
+        panic!("expected CheckRerun variant");
+    };
+    assert_eq!(suite_rerun.target(), project_config::CheckRerunTarget::CheckSuite);
+
+    for action in ["created", "completed", "requested_action"] {
+        let ignored = serde_json::json!({
+            "action": action,
+            "check_run": { "id": 1, "head_sha": SAMPLE_SHA },
+            "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+        })
+        .to_string();
+        assert_eq!(
+            project_config::parse_github_webhook("check_run", ignored.as_bytes()),
+            Ok(project_config::ParsedWebhookEvent::Ignored(
+                project_config::IgnoreReason::CheckActionIgnored,
+            )),
+            "expected check_run action {action:?} to be ignored",
+        );
+    }
+
+    for action in ["completed", "requested"] {
+        let ignored = serde_json::json!({
+            "action": action,
+            "check_suite": { "head_sha": SAMPLE_SHA },
+            "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+        })
+        .to_string();
+        assert_eq!(
+            project_config::parse_github_webhook("check_suite", ignored.as_bytes()),
+            Ok(project_config::ParsedWebhookEvent::Ignored(
+                project_config::IgnoreReason::CheckActionIgnored,
+            )),
+            "expected check_suite action {action:?} to be ignored",
+        );
+    }
+
+    let cfg =
+        config_with_triggers("https://github.com/lorenzolfm/garimpo", "main", true, true, &[])
+            .unwrap();
+    assert_eq!(
+        project_config::evaluate_trigger(&cfg, &event),
+        project_config::TriggerDecision::Skip(project_config::SkipReason::CheckRerun),
+    );
+    let other_cfg =
+        config_with_triggers("https://github.com/lorenzolfm/other", "main", true, true, &[])
+            .unwrap();
+    assert_eq!(
+        project_config::evaluate_trigger(&other_cfg, &suite_event),
+        project_config::TriggerDecision::Skip(project_config::SkipReason::RepositoryMismatch),
+    );
+}
+
+#[test]
+fn rejects_malformed_check_rerun_payloads_and_enforces_sender_trust() {
+    let missing_check_run = serde_json::json!({
+        "action": "rerequested",
+        "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook("check_run", missing_check_run.as_bytes()),
+        Err(project_config::WebhookParseError::MissingCheckRun),
+    );
+
+    let missing_check_run_id = serde_json::json!({
+        "action": "rerequested",
+        "check_run": { "head_sha": SAMPLE_SHA },
+        "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook("check_run", missing_check_run_id.as_bytes()),
+        Err(project_config::WebhookParseError::MissingCheckRunId),
+    );
+
+    let zero_check_run_id = serde_json::json!({
+        "action": "rerequested",
+        "check_run": { "id": 0, "head_sha": SAMPLE_SHA },
+        "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook("check_run", zero_check_run_id.as_bytes()),
+        Err(project_config::WebhookParseError::InvalidCheckRunId { value: 0 }),
+    );
+
+    let missing_check_run_sha = serde_json::json!({
+        "action": "rerequested",
+        "check_run": { "id": 7 },
+        "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook("check_run", missing_check_run_sha.as_bytes()),
+        Err(project_config::WebhookParseError::MissingCheckHeadSha),
+    );
+
+    let bad_check_run_sha = serde_json::json!({
+        "action": "rerequested",
+        "check_run": { "id": 7, "head_sha": ZERO_SHA },
+        "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook("check_run", bad_check_run_sha.as_bytes()),
+        Err(project_config::WebhookParseError::InvalidCommitSha { value: ZERO_SHA.to_owned() }),
+    );
+
+    let missing_check_suite = serde_json::json!({
+        "action": "rerequested",
+        "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook("check_suite", missing_check_suite.as_bytes()),
+        Err(project_config::WebhookParseError::MissingCheckSuite),
+    );
+
+    let missing_check_suite_sha = serde_json::json!({
+        "action": "rerequested",
+        "check_suite": {},
+        "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook("check_suite", missing_check_suite_sha.as_bytes()),
+        Err(project_config::WebhookParseError::MissingCheckHeadSha),
+    );
+
+    let bad_check_suite_sha = serde_json::json!({
+        "action": "rerequested",
+        "check_suite": { "head_sha": "not-a-sha" },
+        "repository": { "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    assert_eq!(
+        project_config::parse_github_webhook("check_suite", bad_check_suite_sha.as_bytes()),
+        Err(project_config::WebhookParseError::InvalidCommitSha { value: "not-a-sha".to_owned() }),
+    );
+
+    let untrusted_payload = serde_json::json!({
+        "action": "rerequested",
+        "check_run": { "id": 12, "head_sha": SAMPLE_SHA },
+        "repository": { "id": 42, "html_url": "https://github.com/lorenzolfm/garimpo" },
+        "sender": { "login": "stranger" },
+    })
+    .to_string();
+    let project_config::ParsedWebhookEvent::Event(untrusted_event) =
+        project_config::parse_github_webhook("check_run", untrusted_payload.as_bytes()).unwrap()
+    else {
+        panic!("expected check_run event");
+    };
+    assert_eq!(
+        project_config::evaluate_webhook_trust(&untrusted_event, &["lorenzolfm"], false),
+        project_config::TrustCheck::UntrustedSender { sender: "stranger".to_owned() },
+    );
+
+    let trusted_payload = serde_json::json!({
+        "action": "rerequested",
+        "check_suite": { "head_sha": SAMPLE_SHA },
+        "repository": { "id": 42, "html_url": "https://github.com/lorenzolfm/garimpo" },
+        "sender": { "login": "LORENZOLFM" },
+    })
+    .to_string();
+    let project_config::ParsedWebhookEvent::Event(trusted_event) =
+        project_config::parse_github_webhook("check_suite", trusted_payload.as_bytes()).unwrap()
+    else {
+        panic!("expected check_suite event");
+    };
+    assert_eq!(
+        project_config::evaluate_webhook_trust(&trusted_event, &["lorenzolfm"], false),
+        project_config::TrustCheck::Trusted,
+    );
+
+    let missing_sender_payload = serde_json::json!({
+        "action": "rerequested",
+        "check_suite": { "head_sha": SAMPLE_SHA },
+        "repository": { "id": 42, "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string();
+    let project_config::ParsedWebhookEvent::Event(missing_sender_event) =
+        project_config::parse_github_webhook("check_suite", missing_sender_payload.as_bytes())
+            .unwrap()
+    else {
+        panic!("expected check_suite event");
+    };
+    assert_eq!(
+        project_config::evaluate_webhook_trust(&missing_sender_event, &["lorenzolfm"], false),
+        project_config::TrustCheck::MissingSender,
     );
 }

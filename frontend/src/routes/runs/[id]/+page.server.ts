@@ -55,6 +55,11 @@ export const load: PageServerLoad = async ({ params, url }) => {
       fuzzSummaries[summary.jobId] = summary;
     }
     const jobs = response.jobs.map(jobView);
+    const requestedJobId = parseId(url.searchParams.get("job")?.trim());
+    const initialJobId =
+      requestedJobId !== null && jobs.some((job) => job.id === requestedJobId.toString())
+        ? requestedJobId.toString()
+        : null;
     const mutations = jobs.some((job) => job.kind === "mutation")
       ? await mutationReports({ oneofKind: "runId", runId }, url).catch((caught) => {
           console.error("ListMutationJobs failed", caught);
@@ -62,6 +67,7 @@ export const load: PageServerLoad = async ({ params, url }) => {
         })
       : [];
     return {
+      initialJobId,
       mutations,
       mcpActions: response.mcpActions.map((action) => ({
         tool: action.tool,

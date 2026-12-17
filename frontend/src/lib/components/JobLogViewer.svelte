@@ -24,8 +24,9 @@
   const SEARCH_DEBOUNCE_MS = 120;
   const DOWNLOAD_URL_REVOKE_DELAY_MS = 1_000;
   const LOG_CLASS =
-    "max-h-[65vh] overflow-auto bg-zinc-950 px-4 py-3 font-mono text-xs leading-relaxed " +
-    "whitespace-pre-wrap break-all focus-visible:-outline-offset-2";
+    "max-h-[70vh] lg:max-h-[max(18rem,calc(100vh-16rem))] overflow-auto bg-zinc-950 px-4 py-3 " +
+    "font-mono text-xs leading-relaxed whitespace-pre-wrap break-all " +
+    "focus-visible:-outline-offset-2";
   const BUTTON_CLASS =
     "inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900 px-3 text-xs " +
     "font-medium text-zinc-200 transition-colors hover:border-zinc-600 hover:bg-zinc-800 " +
