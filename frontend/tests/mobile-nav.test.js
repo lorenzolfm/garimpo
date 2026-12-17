@@ -106,27 +106,28 @@ const fetchWithToken = (path, token) =>
   fetch(`${origin}${path}`, token ? { headers: { cookie: `garimpo_session=${token}` } } : {});
 
 describe("responsive header layout", () => {
-  it("renders mobile menu toggle and hides desktop nav below md when authenticated", async () => {
+  it("renders mobile menu toggle and hides desktop nav below lg when authenticated", async () => {
     const response = await fetchWithToken("/no-such-page", AUTH_TOKEN);
     const body = await response.text();
     assert.equal(response.status, 404);
 
-    // Control plane badge is hidden below sm:
+    // Control plane badge is visible on sm..md, hidden at lg, and visible again at xl:
     assert.match(
       body,
       new RegExp(
-        '<span[^>]*class="[^"]*\\bhidden\\b[^"]*\\bsm:inline-flex\\b[^"]*"[^>]*>' +
-          "\\s*control plane\\s*</span>",
+        '<span[^>]*class="[^"]*\\bhidden\\b[^"]*\\bsm:inline-flex\\b[^"]*\\blg:hidden\\b[^"]*' +
+          '\\bxl:inline-flex\\b[^"]*"[^>]*>\\s*control plane\\s*</span>',
       ),
     );
 
-    // Desktop nav + Sign out container is hidden below md:
+    // Desktop nav + quick-jump trigger + Sign out container is hidden below lg:
     assert.match(
       body,
-      /<div[^>]*class="[^"]*\bhidden\b[^"]*\bmd:flex\b[^"]*"[^>]*>\s*<nav aria-label="Primary"/,
+      /<div[^>]*class="[^"]*\bhidden\b[^"]*\blg:flex\b[^"]*"[^>]*>\s*<nav aria-label="Primary"/,
     );
+    assert.match(body, /aria-label="Quick jump to section"/);
 
-    // Mobile toggle button renders with 44x44px size, ARIA attributes, and md:hidden
+    // Mobile toggle button renders with 44x44px size, ARIA attributes, and lg:hidden
     assert.match(
       body,
       new RegExp(
@@ -135,13 +136,15 @@ describe("responsive header layout", () => {
           '[^>]*aria-expanded="false"',
           '[^>]*aria-controls="mobile-primary-nav"',
           '[^>]*aria-label="Open navigation menu"',
-          '[^>]*class="[^"]*\\bh-11\\b[^"]*\\bw-11\\b[^"]*\\bmd:hidden\\b[^"]*"',
+          '[^>]*class="[^"]*\\bh-11\\b[^"]*\\bw-11\\b[^"]*\\blg:hidden\\b[^"]*"',
         ].join(""),
       ),
     );
 
-    // Disclosure panel is closed by default in SSR and password-change banner is absent
+    // Disclosure panel and shortcut dialogs are closed by default in SSR
     assert.doesNotMatch(body, /id="mobile-primary-nav"/);
+    assert.doesNotMatch(body, /id="quick-jump-dialog"/);
+    assert.doesNotMatch(body, /id="shortcut-help-dialog"/);
     assert.doesNotMatch(body, /Password change required/);
   });
 
@@ -192,9 +195,10 @@ describe("responsive header layout", () => {
     assert.doesNotMatch(body, /aria-label="Admin sections"/);
     assert.match(body, /Change it now to unlock the control plane/);
 
-    // No primary nav or mobile drawer toggle in must_change_password state
+    // No primary nav, quick-jump trigger, or mobile drawer toggle in must_change_password state
     assert.doesNotMatch(body, /aria-controls="mobile-primary-nav"/);
     assert.doesNotMatch(body, /<nav aria-label="Primary"/);
+    assert.doesNotMatch(body, /aria-label="Quick jump to section"/);
   });
 
   it("renders minimal header without nav or drawer toggle when unauthenticated", async () => {
@@ -205,6 +209,7 @@ describe("responsive header layout", () => {
     assert.match(body, /garimpo/);
     assert.doesNotMatch(body, /aria-controls="mobile-primary-nav"/);
     assert.doesNotMatch(body, /<nav aria-label="Primary"/);
+    assert.doesNotMatch(body, /aria-label="Quick jump to section"/);
     assert.doesNotMatch(body, /Password change required/);
     assert.doesNotMatch(body, /action="\/logout"/);
   });
