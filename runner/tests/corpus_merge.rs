@@ -69,7 +69,10 @@ fn merge_run_spec_and_k8s_manifest_preserve_all_security_invariants() {
 
     let job_spec = &manifest["spec"];
     assert_eq!(job_spec["backoffLimit"], 0);
-    assert_eq!(job_spec["activeDeadlineSeconds"], 1_800);
+    assert_eq!(
+        job_spec["activeDeadlineSeconds"],
+        1_800 + runner::k8s_manifest::ACTIVE_DEADLINE_GRACE_SECONDS,
+    );
     assert_eq!(job_spec["ttlSecondsAfterFinished"], 3_600);
     assert_eq!(job_spec["template"]["metadata"]["labels"], *labels);
 

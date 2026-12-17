@@ -658,6 +658,8 @@ function insightMetricName(metric: InsightMetric): InsightMetricName {
       return "code_failure_rate";
     case InsightMetric.FLAKY_RATE:
       return "flaky_rate";
+    case InsightMetric.MUTATION_CLUSTER_SURVIVORS:
+      return "mutation_cluster_survivors";
     default:
       throw new Error(`unexpected InsightMetric enum value: ${String(metric)}`);
   }
@@ -972,6 +974,8 @@ function insightMetricInput(metric: InsightMetricName): InsightMetricInput {
       return { metric: { oneofKind: "codeFailureRate", codeFailureRate: {} } };
     case "flaky_rate":
       return { metric: { oneofKind: "flakyRate", flakyRate: {} } };
+    case "mutation_cluster_survivors":
+      return { metric: { oneofKind: "mutationClusterSurvivors", mutationClusterSurvivors: {} } };
   }
 }
 

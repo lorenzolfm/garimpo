@@ -1793,6 +1793,13 @@ esac
         assert_eq!(survivors, &["1:2 *"]);
         assert_eq!(report.survivors[0].diff.as_deref(), partial.then_some("-a+b\n+a-b\n"));
         assert_eq!(report.next_offset, None);
+        assert_eq!(report.actionable_survivors, 1);
+        assert_eq!(report.cosmetic_survivors, 0);
+        assert_eq!(report.actionable_clusters.len(), 1);
+        assert_eq!(report.actionable_clusters[0].file, "src/lib.rs");
+        assert_eq!(report.actionable_clusters[0].function_name.as_deref(), Some("add"));
+        assert_eq!(report.actionable_clusters[0].survivor_count, 1);
+        assert!(report.actionable_clusters[0].exclusion.is_some());
         previous = Some(run.id);
     }
     assert!(temp.path().join("stopped").exists());

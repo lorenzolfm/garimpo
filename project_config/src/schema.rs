@@ -5,6 +5,7 @@ pub struct ProjectConfig {
     pub(crate) fuzz_targets: Vec<FuzzTarget>,
     pub(crate) mutation_targets: Vec<MutationTarget>,
     pub(crate) mutation_diff: Option<MutationDiffConfig>,
+    pub(crate) mutation_triage: MutationTriageConfig,
 }
 
 impl ProjectConfig {
@@ -31,6 +32,11 @@ impl ProjectConfig {
     #[must_use]
     pub const fn mutation_diff(&self) -> Option<&MutationDiffConfig> {
         self.mutation_diff.as_ref()
+    }
+
+    #[must_use]
+    pub const fn mutation_triage(&self) -> &MutationTriageConfig {
+        &self.mutation_triage
     }
 }
 
@@ -262,6 +268,18 @@ impl MutationDiffConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct MutationTriageConfig {
+    pub(crate) priority_path_prefixes: Vec<String>,
+}
+
+impl MutationTriageConfig {
+    #[must_use]
+    pub fn priority_path_prefixes(&self) -> &[String] {
+        &self.priority_path_prefixes
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MutationTool {
@@ -288,6 +306,8 @@ pub(crate) struct RawProjectConfig {
     pub(crate) mutation_targets: Vec<RawMutationTarget>,
     #[serde(default)]
     pub(crate) mutation_diff: Option<RawMutationDiffConfig>,
+    #[serde(default)]
+    pub(crate) mutation_triage: RawMutationTriageConfig,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -355,6 +375,13 @@ pub(crate) struct RawMutationDiffConfig {
     pub(crate) timeout_seconds: u32,
     #[serde(default)]
     pub(crate) fail_on_survivor: bool,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawMutationTriageConfig {
+    #[serde(default)]
+    pub(crate) priority_path_prefixes: Vec<String>,
 }
 
 const fn default_stop_on_crash() -> bool {

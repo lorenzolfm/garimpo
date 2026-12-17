@@ -15,5 +15,6 @@ migrations = [
   "2026-12-17-004700-0000_sentinel_test_signals",
   "2026-12-17-030000-0000_stitch_loop_insights",
   "2026-12-17-050000-0000_mutation_schedule_sharding",
-  "2026-12-17-060000-0000_control_plane_admin_permissions",
+  "2026-12-17-060000-0000_mutation_cluster_survivors_metric",
+  "2026-12-17-070000-0000_control_plane_admin_permissions",
 ]

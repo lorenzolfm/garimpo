@@ -12,6 +12,8 @@ pub const NIX_FLAKE_ATTR_MAX_LEN: usize = 256;
 pub const SCOPE_ARG_MAX_LEN: usize = 256;
 pub const SCOPE_ARGS_MAX: usize = 64;
 pub const TRIGGER_BRANCHES_MAX: usize = 32;
+pub const PRIORITY_PATH_PREFIXES_MAX: usize = 32;
+pub const PRIORITY_PATH_PREFIX_MAX_LEN: usize = 128;
 
 pub const CPU_MILLICORES_MIN: u32 = 100;
 pub const CPU_MILLICORES_MAX: u32 = 16_000;
@@ -47,6 +49,8 @@ const _: () = assert!(NIX_FLAKE_ATTR_MAX_LEN > 0);
 const _: () = assert!(SCOPE_ARG_MAX_LEN > 0);
 const _: () = assert!(SCOPE_ARGS_MAX > 0);
 const _: () = assert!(TRIGGER_BRANCHES_MAX > 0);
+const _: () = assert!(PRIORITY_PATH_PREFIXES_MAX > 0);
+const _: () = assert!(PRIORITY_PATH_PREFIX_MAX_LEN > 0);
 const _: () = assert!(CPU_MILLICORES_MIN > 0);
 const _: () = assert!(CPU_MILLICORES_MIN <= CPU_MILLICORES_MAX);
 const _: () = assert!(MEMORY_MIB_MIN > 0);
@@ -95,6 +99,7 @@ pub(crate) fn validate(
     if let Some(diff) = &raw.mutation_diff {
         validate_mutation_diff(diff, &mutation_names, &mut errors);
     }
+    let priority_path_prefixes = validate_mutation_triage(&raw.mutation_triage, &mut errors);
 
     if !errors.is_empty() {
         return Err(crate::error::ParseError::new(errors));
@@ -105,6 +110,7 @@ pub(crate) fn validate(
     assert!(total_targets <= TARGETS_MAX);
     assert_eq!(seen_names.len(), total_targets);
     assert!(raw.triggers.branches.len() <= TRIGGER_BRANCHES_MAX);
+    assert!(priority_path_prefixes.len() <= PRIORITY_PATH_PREFIXES_MAX);
     if let Some(diff) = &raw.mutation_diff {
         assert!(mutation_names.contains(diff.target.as_str()));
         assert!(diff.timeout_seconds >= MUTATION_DIFF_TIMEOUT_SECONDS_MIN);
@@ -163,6 +169,7 @@ pub(crate) fn validate(
             timeout_seconds: diff.timeout_seconds,
             fail_on_survivor: diff.fail_on_survivor,
         }),
+        mutation_triage: crate::schema::MutationTriageConfig { priority_path_prefixes },
     })
 }
 
@@ -352,6 +359,64 @@ fn validate_mutation_diff(
         MUTATION_DIFF_TIMEOUT_SECONDS_MAX,
         errors,
     );
+}
+
+fn validate_mutation_triage(
+    triage: &crate::schema::RawMutationTriageConfig,
+    errors: &mut Vec<crate::error::ValidationError>,
+) -> Vec<String> {
+    if triage.priority_path_prefixes.len() > PRIORITY_PATH_PREFIXES_MAX {
+        errors.push(crate::error::ValidationError::TooManyPriorityPathPrefixes {
+            count: triage.priority_path_prefixes.len(),
+            max: PRIORITY_PATH_PREFIXES_MAX,
+        });
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut normalized =
+        Vec::with_capacity(triage.priority_path_prefixes.len().min(PRIORITY_PATH_PREFIXES_MAX));
+    for (index, raw) in
+        triage.priority_path_prefixes.iter().enumerate().take(PRIORITY_PATH_PREFIXES_MAX)
+    {
+        assert!(index < PRIORITY_PATH_PREFIXES_MAX);
+        let path = format!("mutation_triage.priority_path_prefixes[{index}]");
+        let Some(clean) = normalize_priority_path_prefix(raw) else {
+            errors.push(crate::error::ValidationError::InvalidPriorityPathPrefix {
+                path,
+                value: raw.clone(),
+            });
+            continue;
+        };
+        if !seen.insert(clean.clone()) {
+            errors.push(crate::error::ValidationError::DuplicatePriorityPathPrefix {
+                path,
+                prefix: clean,
+            });
+            continue;
+        }
+        normalized.push(clean);
+    }
+    assert!(normalized.len() <= PRIORITY_PATH_PREFIXES_MAX);
+    normalized
+}
+
+#[must_use]
+pub fn normalize_priority_path_prefix(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > PRIORITY_PATH_PREFIX_MAX_LEN {
+        return None;
+    }
+    if raw.starts_with('/')
+        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\\')
+    {
+        return None;
+    }
+    let trimmed = raw.strip_suffix('/').unwrap_or(raw);
+    if trimmed.is_empty() || trimmed.ends_with('/') {
+        return None;
+    }
+    if !trimmed.split('/').all(|segment| !segment.is_empty() && segment != "." && segment != "..") {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn validate_target_name(

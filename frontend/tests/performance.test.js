@@ -909,4 +909,16 @@ describe("performance page", () => {
     assert.doesNotMatch(emptyBody, /role="alert"/);
     assert.match(emptyBody, /No projects registered yet/);
   });
+
+  it("formats mutation_cluster_survivors count metrics and deltas", () => {
+    assert.equal(perfLib.isCountMetric("mutation_cluster_survivors"), true);
+    assert.equal(perfLib.isRatioMetric("mutation_cluster_survivors"), false);
+    assert.deepEqual(perfLib.allowedScopeKindsForMetric("mutation_cluster_survivors"), ["project"]);
+    assert.equal(perfLib.metricLabel("mutation_cluster_survivors"), "Mutation cluster survivors");
+    assert.equal(perfLib.formatMetricValue("mutation_cluster_survivors", 6), "6 survivors");
+    assert.equal(perfLib.formatMetricValue("mutation_cluster_survivors", 1), "1 survivor");
+    assert.equal(perfLib.formatMetricValue("mutation_cluster_survivors", 0), "0 survivors");
+    assert.equal(perfLib.formatDeltaPercent(6, 0, "mutation_cluster_survivors"), "-100.0%");
+    assert.equal(perfLib.formatDeltaPercent(0, 3, "mutation_cluster_survivors"), "+3");
+  });
 });
