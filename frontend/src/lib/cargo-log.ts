@@ -1,33 +1,74 @@
 import type { LogSegment } from "$lib/run-log";
 
+export type CargoTimingStatus = "running" | "failed" | "finished";
+
 export type CargoTiming = {
   derivation: string;
   command: string;
-  seconds: number;
+  seconds: number | null;
   external: number;
   restoreId: number | null;
+  status: CargoTimingStatus;
+  crates: string[];
 };
 
-type Build = Pick<CargoTiming, "restoreId" | "command" | "external">;
+export type RunCargoCacheJobSummary = {
+  jobId: string;
+  jobName: string;
+  external: number;
+  crates: string[];
+};
+
+export type RunCargoCacheSummary = {
+  totalExternal: number;
+  jobs: RunCargoCacheJobSummary[];
+  crates: string[];
+  extraCratesCount: number;
+  firstJobId: string;
+  firstJobName: string;
+};
+
+type Build = Pick<CargoTiming, "restoreId" | "command" | "external"> & {
+  crates: Set<string>;
+};
 
 const MAX_CHARS = 2 * 1024 * 1024;
 const MAX_LINE = 4096;
 const MAX_BUILDS = 64;
 const MAX_COMMANDS = 256;
+export const MAX_CRATES_PER_COMMAND = 50;
+const DEFAULT_RUN_SUMMARY_CRATES_MAX = 8;
 
 const WORKER_COMMAND = /^\[garimpo-worker\] running `(cargo [^`]+)`$/;
 const PREFIX = /^([\w.+-]{1,192})>\s*/;
 const RESTORE = /^(?:decompressing|copying) cargo artifacts from /;
 const COMMAND = /^(?:(?:\++(?: command)?|\$) )?(cargo (?:\+\S+ )?[a-z][\w-]*(?: .*)?)$/;
-const CRATE = /^(?:Compiling|Checking) [\w-]+ v\d+\.\d+\.\d+[\w.+-]*(?: \((.+)\))?$/;
+const CRATE = /^(?:Compiling|Checking) ([\w-]+) v\d+\.\d+\.\d+[\w.+-]*(?: \((.+)\))?$/;
 const FINISHED =
   /^Finished `[^`]+` profile \[[^\]]+\] target\(s\) in (?:(\d{1,5})m )?(\d{1,6}(?:\.\d+)?)s$/;
+
+function createBuild(restoreId: number | null, command: string): Build {
+  return { restoreId, command, external: 0, crates: new Set<string>() };
+}
+
+function recordExternalCrate(build: Build, crateName: string) {
+  build.external++;
+  if (build.crates.size < MAX_CRATES_PER_COMMAND) {
+    build.crates.add(crateName);
+  }
+}
 
 export function hasCacheMiss(timing: CargoTiming): boolean {
   return timing.restoreId !== null && timing.external > 0;
 }
 
-type PackageGroup = Omit<CargoTiming, "restoreId"> & { commands: number };
+type PackageGroup = {
+  derivation: string;
+  command: string;
+  commands: number;
+  external: number;
+  seconds: number;
+};
 
 const PACKAGE_SELECTION = /\s(?:--(?:workspace|all|package)(?=[=\s]|$)|-[qrv]*p)/g;
 const NAMED_PACKAGE = /\s(?:-p(?:=|\s+)?|--package(?:=|\s+))\w[\w-]*(?:[@:][\w.+-]+)?(?=\s|$)/;
@@ -61,7 +102,7 @@ export function perPackageMisses(timings: CargoTiming[]): PackageGroup[] {
     }
     group.commands++;
     group.external += timing.external;
-    group.seconds += timing.seconds;
+    group.seconds += timing.seconds ?? 0;
   }
   return [...groups.values()].filter((group) => group.commands > 1 && group.external > 0);
 }
@@ -104,6 +145,25 @@ export class CargoLog {
     return timings;
   }
 
+  activeTimings(): CargoTiming[] {
+    const active: CargoTiming[] = [];
+    for (const [derivation, build] of this.#builds) {
+      if (build.external === 0 && build.command === "cargo") {
+        continue;
+      }
+      active.push({
+        derivation,
+        command: build.command,
+        seconds: null,
+        external: build.external,
+        restoreId: build.restoreId,
+        status: "running",
+        crates: [...build.crates],
+      });
+    }
+    return active;
+  }
+
   #line(stream: LogSegment["stream"], line: string): CargoTiming | undefined {
     if (stream === "system") {
       if (
@@ -115,7 +175,7 @@ export class CargoLog {
         this.#tails.clear();
         const command = WORKER_COMMAND.exec(line);
         if (command) {
-          this.#builds.set("", { restoreId: null, command: command[1], external: 0 });
+          this.#builds.set("", createBuild(null, command[1]));
         }
       }
       return;
@@ -133,43 +193,114 @@ export class CargoLog {
 
     if (RESTORE.test(body)) {
       const restoreId = /(?:^|-)deps(?:-|$)/.test(derivation) ? null : ++this.#restores;
-      this.#builds.set(derivation, { restoreId, command: "cargo", external: 0 });
+      this.#builds.set(derivation, createBuild(restoreId, "cargo"));
       return;
     }
 
     const restoreId = build?.restoreId ?? null;
     const command = COMMAND.exec(body);
     if (command) {
-      this.#builds.set(derivation, { restoreId, command: command[1], external: 0 });
+      this.#builds.set(derivation, createBuild(restoreId, command[1]));
       return;
     }
 
     const crate = CRATE.exec(body);
     if (crate) {
-      if (!crate[1] || /^(?:https?|ssh|git):\/\//.test(crate[1])) {
-        if (build) build.external++;
-        else this.#builds.set(derivation, { restoreId, command: "cargo", external: 1 });
+      if (!crate[2] || /^(?:https?|ssh|git):\/\//.test(crate[2])) {
+        const target = build ?? createBuild(restoreId, "cargo");
+        if (!build) {
+          this.#builds.set(derivation, target);
+        }
+        recordExternalCrate(target, crate[1]);
       }
       return;
     }
 
     const finished = FINISHED.exec(body);
-    if (!finished && !body.startsWith("error: could not compile ")) return;
+    const failed = !finished && body.startsWith("error: could not compile ");
+    if (!finished && !failed) return;
+
+    const external = build?.external ?? 0;
+    const commandName = build?.command ?? "cargo";
+    const crates = build ? [...build.crates] : [];
 
     if (restoreId !== null) {
-      this.#builds.set(derivation, { restoreId, command: "cargo", external: 0 });
+      this.#builds.set(derivation, createBuild(restoreId, "cargo"));
     } else {
       this.#builds.delete(derivation);
     }
-    if (!finished) return;
 
-    const external = build?.external ?? 0;
     return {
       derivation,
-      command: build?.command ?? "cargo",
-      seconds: Number(finished[1] ?? 0) * 60 + Number(finished[2]),
+      command: commandName,
+      seconds: finished ? Number(finished[1] ?? 0) * 60 + Number(finished[2]) : null,
       external,
       restoreId,
+      status: finished ? "finished" : "failed",
+      crates,
     };
   }
+}
+
+export function summarizeRunCargoCache(
+  jobs: ReadonlyArray<{ id: string; name: string }>,
+  timingsByJob: Readonly<Record<string, readonly CargoTiming[] | undefined>>,
+  maxCrates: number = DEFAULT_RUN_SUMMARY_CRATES_MAX,
+): RunCargoCacheSummary | null {
+  const affectedJobs: RunCargoCacheJobSummary[] = [];
+  const uniqueCrates: string[] = [];
+  const seenCrates = new Set<string>();
+  let totalExternal = 0;
+
+  for (const job of jobs) {
+    const jobTimings = timingsByJob[job.id];
+    if (!jobTimings || jobTimings.length === 0) {
+      continue;
+    }
+    let jobExternal = 0;
+    const jobCrates: string[] = [];
+    const jobSeen = new Set<string>();
+    for (const timing of jobTimings) {
+      if (!hasCacheMiss(timing)) {
+        continue;
+      }
+      jobExternal += timing.external;
+      for (const crate of timing.crates ?? []) {
+        if (!jobSeen.has(crate)) {
+          jobSeen.add(crate);
+          jobCrates.push(crate);
+        }
+        if (!seenCrates.has(crate)) {
+          seenCrates.add(crate);
+          uniqueCrates.push(crate);
+        }
+      }
+    }
+    if (jobExternal > 0) {
+      totalExternal += jobExternal;
+      affectedJobs.push({
+        jobId: job.id,
+        jobName: job.name,
+        external: jobExternal,
+        crates: jobCrates,
+      });
+    }
+  }
+
+  if (affectedJobs.length === 0) {
+    return null;
+  }
+
+  const limit = Math.max(1, maxCrates);
+  const crates = uniqueCrates.slice(0, limit);
+  const extraCratesCount = Math.max(0, uniqueCrates.length - crates.length);
+
+  return {
+    totalExternal,
+    jobs: affectedJobs,
+    crates,
+    extraCratesCount,
+    firstJobId: affectedJobs[0].jobId,
+    firstJobName: affectedJobs[0].jobName,
+  };
 }

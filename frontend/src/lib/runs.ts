@@ -27,8 +27,10 @@ export type JobView = {
   exitCode: number | null;
   summary: string | null;
   leaseExpiresAt: string | null;
+  createdAt?: string | null;
   startedAt: string | null;
   finishedAt: string | null;
+  dependsOn?: string[];
 };
 
 export type LogStreamName = "stdout" | "stderr" | "system";

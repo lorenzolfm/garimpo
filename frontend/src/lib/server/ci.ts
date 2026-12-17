@@ -146,8 +146,10 @@ export function jobView(job: Job): JobView {
     exitCode: job.exitCode ?? null,
     summary: job.summaryMarkdown ?? null,
     leaseExpiresAt: iso(job.leaseExpiresAt),
+    createdAt: iso(job.createdAt),
     startedAt: iso(job.startedAt),
     finishedAt: iso(job.finishedAt),
+    dependsOn: [...(job.dependsOn ?? [])],
   };
 }
 

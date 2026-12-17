@@ -3,8 +3,9 @@
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
   import { onDestroy, tick } from "svelte";
-  import { CargoLog, type CargoTiming } from "$lib/cargo-log";
+  import { CargoLog, summarizeRunCargoCache, type CargoTiming } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
+  import RunWaterfall from "$lib/components/RunWaterfall.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
   import MutationReport from "$lib/components/MutationReport.svelte";
@@ -20,6 +21,7 @@
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
+  import { isEditableTarget } from "$lib/keyboard-shortcuts";
   import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     formatDuration,
@@ -60,6 +62,7 @@
     type CopyFeedback,
     type StreamConnection,
   } from "$lib/run-detail-controls";
+  import { firstFailedJob } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
     filterJobs,
@@ -88,7 +91,11 @@
   );
   const runTone = $derived(stateTone(incomplete ? "incomplete" : run.state));
   let timings = $state<Record<string, JobTestTimings>>({});
-  type LiveLog = JobLog & { cargo: CargoLog; commands: CargoTiming[] };
+  type LiveLog = JobLog & {
+    cargo: CargoLog;
+    commands: CargoTiming[];
+    activeCommands: CargoTiming[];
+  };
   type LogViewerHandle = {
     focusSearch(): void;
     nextMatch(): void;
@@ -128,6 +135,25 @@
       : selectInitialJobId(jobs, data.initialJobId ?? null, null),
   );
   const selectedJobEntry = $derived(resolveSelectedJob(jobs, selectedJobId));
+
+  const failedJob = $derived(firstFailedJob(jobs));
+
+  const cargoTimingsByJob = $derived.by(() => {
+    const byJob: Record<string, CargoTiming[]> = {};
+    for (const job of jobs) {
+      const log = logs[job.id];
+      if (!log) {
+        continue;
+      }
+      const combined = [...log.commands, ...log.activeCommands];
+      if (combined.length > 0) {
+        byJob[job.id] = combined;
+      }
+    }
+    return byJob;
+  });
+
+  const cargoCacheSummary = $derived(summarizeRunCargoCache(jobs, cargoTimingsByJob));
 
   const decoder = new LogChunkDecoder();
   const lastSeq = new Map<string, bigint>();
@@ -171,13 +197,20 @@
     pending = [];
     for (const [jobId, delta] of groupByJob(batch.map((chunk) => decoder.decode(chunk)))) {
       if (logs[jobId] === undefined) {
-        logs[jobId] = { segments: [], bytes: 0, cargo: new CargoLog(), commands: [] };
+        logs[jobId] = {
+          segments: [],
+          bytes: 0,
+          cargo: new CargoLog(),
+          commands: [],
+          activeCommands: [],
+        };
       }
       const log = logs[jobId];
       for (const segment of delta.segments) {
         log.commands.push(...log.cargo.append(segment));
         appendSegment(log.segments, segment.stream, segment.text);
       }
+      log.activeCommands = log.cargo.activeTimings();
       log.bytes += delta.bytes;
     }
   }
@@ -508,6 +541,28 @@
     }
   }
 
+  async function jumpToJob(job: JobView, reason: "failure" | "waterfall" | "cache") {
+    selectJob(job, { syncUrl: true, closeMobile: true, announce: false });
+    statusAnnouncement =
+      reason === "failure"
+        ? `Jumped to first failed job ${job.name}.`
+        : reason === "cache"
+          ? `Jumped to job ${job.name} with Cargo cache rebuilds.`
+          : `Jumped to job ${job.name}.`;
+    await tick();
+    if (destroyed || typeof document === "undefined") {
+      return;
+    }
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const card = document.getElementById(`job-${job.id}`);
+    card?.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "start" });
+    const heading = document.getElementById(`job-heading-${job.id}`);
+    heading?.focus({ preventScroll: true });
+  }
+
   function selectLine(jobId: string, line: number) {
     lineTarget = { jobId, line, pending: false };
     syncJobUrl(jobId, formatLineFragment(jobId, line));
@@ -520,6 +575,9 @@
   }
 
   function syncJobUrl(jobId: string, fragment?: string) {
+    if (typeof window === "undefined") {
+      return;
+    }
     const url = new URL(buildJobSelectionUrl(window.location.href, jobId), window.location.href);
     if (fragment !== undefined) {
       url.hash = fragment;
@@ -668,6 +726,19 @@
     if (cancelState !== "idle") {
       return;
     }
+    if (
+      event.key === "f" &&
+      !event.isComposing &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !isEditableTarget(event.target) &&
+      failedJob !== null
+    ) {
+      event.preventDefault();
+      void jumpToJob(failedJob, "failure");
+      return;
+    }
     const shortcut = matchRunDetailShortcut(event);
     if (shortcut === null) {
       return;
@@ -743,8 +814,12 @@
         · {run.priority} priority{/if}
     </span>
     <span class="mt-1 block font-mono text-xs text-fg-muted">
-      created {formatTime(run.createdAt)} · took {formatDuration(
-        run.startedAt,
+      created {formatTime(run.createdAt)} · wait {formatDuration(
+        run.createdAt,
+        run.startedAt ?? run.finishedAt,
+        now,
+      )} · exec {formatDuration(run.startedAt, run.finishedAt, now)} · wall {formatDuration(
+        run.createdAt,
         run.finishedAt,
         now,
       )}
@@ -928,6 +1003,51 @@
   {#if streamProblem}
     <AlertBanner tone="error">{streamProblem}</AlertBanner>
   {/if}
+  {#if cargoCacheSummary}
+    {@const firstCacheJob = jobs.find((item) => item.id === cargoCacheSummary.firstJobId)}
+    {@const crateWord = cargoCacheSummary.totalExternal === 1 ? "crate" : "crates"}
+    {@const affectedJobsText = cargoCacheSummary.jobs
+      .map((item) => `${item.jobName} (${item.external})`)
+      .join(", ")}
+    <AlertBanner tone="warning" title="Cargo dependency cache rebuild detected">
+      <p>
+        Cargo rebuilt {cargoCacheSummary.totalExternal} external {crateWord} across
+        {affectedJobsText}.
+      </p>
+      {#if cargoCacheSummary.crates.length > 0}
+        <p class="mt-1 font-mono text-xs text-fg-secondary">
+          Crates: {cargoCacheSummary.crates.join(", ")}{#if cargoCacheSummary.extraCratesCount > 0}
+            {" "}(+{cargoCacheSummary.extraCratesCount} more){/if}
+        </p>
+      {/if}
+      {#snippet action()}
+        {#if firstCacheJob}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            class="min-h-9"
+            onclick={() => void jumpToJob(firstCacheJob, "cache")}
+          >
+            Jump to {firstCacheJob.name}
+          </Button>
+        {/if}
+      {/snippet}
+    </AlertBanner>
+  {/if}
+
+  {#if jobs.length > 0}
+    <RunWaterfall
+      {run}
+      {jobs}
+      {now}
+      selectedJobId={selectedJobEntry?.job.id ?? null}
+      onJumpToJob={(job, reason) => void jumpToJob(job, reason)}
+      onAnnounce={(message) => {
+        statusAnnouncement = message;
+      }}
+    />
+  {/if}
 
   {#if failingJobs.length > 0}
     <section
@@ -1072,11 +1192,18 @@
   {#if selectedJobEntry !== null}
     {@const selectedJob = selectedJobEntry.job}
     {@const log = logs[selectedJob.id]}
+    {@const jobCargoTimings = cargoTimingsByJob[selectedJob.id] ?? []}
     {@const report = timings[selectedJob.id]}
     {@const mutation = data.mutations?.find((item) => item.jobId === selectedJob.id)}
     {@const fuzzSummary = data.fuzzSummaries?.[selectedJob.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(selectedJob.workerId, data.workerNames)}
+    {@const jobWait = formatDuration(
+      selectedJob.createdAt ?? null,
+      selectedJob.startedAt ?? selectedJob.finishedAt,
+      now,
+    )}
+    {@const jobExec = formatDuration(selectedJob.startedAt, selectedJob.finishedAt, now)}
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">
@@ -1155,7 +1282,11 @@
                    bg-surface-header/60 px-5 py-3"
           >
             <div class="flex min-w-0 flex-wrap items-center gap-2.5">
-              <h2 class="font-mono text-sm font-semibold wrap-anywhere text-fg-primary">
+              <h2
+                id={`job-heading-${selectedJob.id}`}
+                tabindex="-1"
+                class="rounded-sm font-mono text-sm font-semibold wrap-anywhere text-fg-primary"
+              >
                 {selectedJob.name}
               </h2>
               <StatusBadge
@@ -1175,7 +1306,7 @@
               <div class="font-mono text-xs text-fg-muted">
                 attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
                 {#if workerLabel !== null}· {workerLabel}{/if}
-                · {formatDuration(selectedJob.startedAt, selectedJob.finishedAt, now)}
+                · wait {jobWait} · exec {jobExec}
                 {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
               </div>
               <button
@@ -1245,8 +1376,8 @@
           {#if selectedJob.finishedAt && report?.attempt === selectedJob.attempt}
             <TestTimings suites={report.suites} />
           {/if}
-          {#if log?.commands.length}
-            <CargoTimings timings={log.commands} />
+          {#if jobCargoTimings.length > 0}
+            <CargoTimings timings={jobCargoTimings} />
           {/if}
           {#key selectedJob.id}
             <JobLogViewer
