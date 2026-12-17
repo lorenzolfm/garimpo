@@ -203,7 +203,7 @@ pub async fn list_project_crash_artifacts(
 }
 
 pub async fn list_unacknowledged_project_crash_artifacts(
-    connection: &mut crate::WriteConnection<'_>,
+    connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
 ) -> Result<Vec<crate::queries::runs::JobArtifactRow>, crate::Error> {
     crate::schema::job_artifacts::table

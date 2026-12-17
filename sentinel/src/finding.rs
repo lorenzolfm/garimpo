@@ -52,6 +52,9 @@ pub enum ProbeKind {
     Metric,
     Logs,
     Alert,
+    Failures,
+    Mutants,
+    Crash,
 }
 
 impl ProbeKind {
@@ -61,6 +64,9 @@ impl ProbeKind {
             Self::Metric => "metric",
             Self::Logs => "logs",
             Self::Alert => "alert",
+            Self::Failures => "failures",
+            Self::Mutants => "mutants",
+            Self::Crash => "crash",
         }
     }
 }
@@ -183,6 +189,29 @@ pub enum Evidence {
     Metric(MetricEvidence),
     Logs(LogEvidence),
     Alert(AlertEvidence),
+    Test { repo: crate::config::Repo, signal: TestSignal },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum TestSignal {
+    Crash {
+        target: String,
+        crash_kind: String,
+        commit: String,
+        signature: String,
+        reproducer: String,
+        regression_test: String,
+    },
+    Mutants {
+        file: String,
+        function: String,
+        survivors: Vec<String>,
+    },
+    Failures {
+        target: String,
+        runs: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

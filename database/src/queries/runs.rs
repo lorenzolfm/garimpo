@@ -559,6 +559,14 @@ pub async fn get_artifact_with_payload(
         return Ok(None);
     };
     let job_public_id = get_job_public_id(connection, artifact.job_id).await?;
+    let payload = artifact_payload(connection, &artifact).await?;
+    Ok(Some(ArtifactWithPayload { job_public_id, artifact, payload }))
+}
+
+pub async fn artifact_payload(
+    connection: &mut crate::ReadConnection<'_>,
+    artifact: &JobArtifactRow,
+) -> Result<Option<Vec<u8>>, crate::Error> {
     let payload: Option<Vec<u8>> = crate::schema::job_artifact_payloads::table
         .filter(crate::schema::job_artifact_payloads::artifact_id.eq(artifact.id))
         .select(crate::schema::job_artifact_payloads::content)
@@ -578,7 +586,7 @@ pub async fn get_artifact_with_payload(
             )));
         }
     }
-    Ok(Some(ArtifactWithPayload { job_public_id, artifact, payload }))
+    Ok(payload)
 }
 
 pub async fn list_artifacts_for_run(
@@ -944,9 +952,67 @@ pub async fn mutation_report_payload(
         .await
 }
 
+#[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+pub struct TargetOutcome {
+    pub id: crate::types::JobId,
+    pub state: crate::types::JobState,
+    #[diesel(select_expression = crate::schema::runs::public_id)]
+    pub run_public_id: crate::types::Uuidv7,
+    #[diesel(select_expression = crate::schema::runs::head_sha)]
+    pub head_sha: crate::types::Commit,
+}
+
+pub async fn has_crash_artifact(
+    connection: &mut crate::ReadConnection<'_>,
+    job_ids: &[crate::types::JobId],
+) -> Result<bool, crate::Error> {
+    let crashes = crate::schema::job_artifacts::table
+        .filter(crate::schema::job_artifacts::job_id.eq_any(job_ids))
+        .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::Crash));
+    diesel::select(diesel::dsl::exists(crashes)).load_one(connection).await
+}
+
+pub async fn recent_target_jobs(
+    connection: &mut crate::ReadConnection<'_>,
+    target_id: crate::types::TargetId,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<TargetOutcome>, crate::Error> {
+    crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
+        .filter(crate::schema::jobs::target_id.eq(target_id))
+        .filter(crate::schema::runs::finished_at.is_not_null())
+        .filter(crate::schema::jobs::finished_at.is_not_null())
+        .distinct_on(crate::schema::jobs::run_id)
+        .order((crate::schema::jobs::run_id.desc(), crate::schema::jobs::id.desc()))
+        .select(TargetOutcome::as_select())
+        .load_up_to(connection, limit)
+        .await
+}
+
 pub async fn latest_mutation_jobs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
+) -> Result<Vec<JobRow>, crate::Error> {
+    mutation_jobs_by_state(
+        connection,
+        project_id,
+        &[crate::types::JobState::Succeeded, crate::types::JobState::Incomplete],
+    )
+    .await
+}
+
+pub async fn latest_completed_mutation_jobs(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Vec<JobRow>, crate::Error> {
+    mutation_jobs_by_state(connection, project_id, &[crate::types::JobState::Succeeded]).await
+}
+
+async fn mutation_jobs_by_state(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    states: &[crate::types::JobState],
 ) -> Result<Vec<JobRow>, crate::Error> {
     let fallback_name =
         diesel::dsl::case_when(crate::schema::jobs::target_id.is_null(), crate::schema::jobs::name);
@@ -954,10 +1020,7 @@ pub async fn latest_mutation_jobs(
         .inner_join(crate::schema::runs::table)
         .filter(crate::schema::runs::project_id.eq(project_id))
         .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
-        .filter(
-            crate::schema::jobs::state
-                .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete]),
-        )
+        .filter(crate::schema::jobs::state.eq_any(states))
         .distinct_on((crate::schema::jobs::target_id, fallback_name))
         .order((
             crate::schema::jobs::target_id.asc(),

@@ -165,7 +165,7 @@ pub fn explore_links(
                     url: explore_url(grafana, &logs.datasource_uid, &logs.volume_query, from, now),
                 });
             },
-            crate::finding::Evidence::Alert(_) => {},
+            crate::finding::Evidence::Alert(_) | crate::finding::Evidence::Test { .. } => {},
         }
     }
     if let crate::finding::Evidence::Alert(alert) = evidence
@@ -302,6 +302,7 @@ fn open_fence(text: &str) -> Option<usize> {
 
 fn evidence(finding: &crate::finding::Finding, context: Context<'_>) -> String {
     match &finding.evidence {
+        crate::finding::Evidence::Test { signal, .. } => test_evidence(signal),
         crate::finding::Evidence::Metric(metric) => metric_evidence(metric),
         crate::finding::Evidence::Logs(logs) => log_evidence(logs, context.evidence),
         crate::finding::Evidence::Alert(alert) => alert_evidence(alert, context.now),
@@ -530,5 +531,43 @@ pub fn span(duration: time::Duration) -> String {
         (0, 0) => format!("{rest} min"),
         (0, _) => format!("{hours} h {rest} min"),
         _ => format!("{days} d {hours} h"),
+    }
+}
+
+fn test_evidence(signal: &crate::finding::TestSignal) -> String {
+    match signal {
+        crate::finding::TestSignal::Crash {
+            commit,
+            signature,
+            reproducer,
+            regression_test,
+            ..
+        } => {
+            format!(
+                "Commit {}\n\nCrash signature {}\n\n#### Reproducer\n\n{}\n\
+                 #### Regression test\n\n{}",
+                code(commit),
+                code(signature),
+                fenced(reproducer, "sh"),
+                fenced(regression_test, "rust")
+            )
+        },
+        crate::finding::TestSignal::Mutants { file, function, survivors } => {
+            let quoted = file.replace('\'', "'\\''");
+            format!(
+                "{} surviving mutants in {} in {}\n\n{}\n#### Reproduce\n\n{}",
+                survivors.len(),
+                code(function),
+                code(file),
+                fenced(&survivors.join("\n"), "text"),
+                fenced(&format!("cargo mutants --file='{quoted}'"), "sh")
+            )
+        },
+        crate::finding::TestSignal::Failures { target, runs } => format!(
+            "The last {} runs of {} failed. Newest first\n\n{}",
+            runs.len(),
+            code(target),
+            fenced(&runs.join("\n"), "text")
+        ),
     }
 }

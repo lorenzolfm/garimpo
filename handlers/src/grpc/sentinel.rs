@@ -19,6 +19,15 @@ fn proto_probe_kind(kind: database::types::sentinel::SentinelProbeKind) -> i32 {
         database::types::sentinel::SentinelProbeKind::Alert => {
             crate::proto::SentinelProbeKind::Alert.into()
         },
+        database::types::sentinel::SentinelProbeKind::Failures => {
+            crate::proto::SentinelProbeKind::Failures.into()
+        },
+        database::types::sentinel::SentinelProbeKind::Mutants => {
+            crate::proto::SentinelProbeKind::Mutants.into()
+        },
+        database::types::sentinel::SentinelProbeKind::Crash => {
+            crate::proto::SentinelProbeKind::Crash.into()
+        },
     }
 }
 
@@ -281,7 +290,7 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
     const LIST_FINDINGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_FINDING_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_FILING_STATUS_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const SWEEP_NOW_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const SWEEP_NOW_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const FILE_ISSUE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const MUTE_TRANSACTIONS: database::Budget = database::Budget::of(1);
 

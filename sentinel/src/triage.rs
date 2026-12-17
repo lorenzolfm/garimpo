@@ -298,7 +298,7 @@ fn decide<'p>(
     if finding.severity < policy.min_severity() {
         return Decision::Held(Hold::BelowSeverity);
     }
-    let route = config.route_for(&finding.subject);
+    let route = config.route_finding(finding);
     let mut spend_opening = |decision: Decision<'p>| {
         if *opened_this_sweep >= policy.max_opened_per_sweep() {
             return Decision::Held(Hold::SweepBudget);
