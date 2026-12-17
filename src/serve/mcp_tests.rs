@@ -1845,14 +1845,17 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
     client
         .execute(
             "INSERT INTO insights (
-               public_id, project_id, metric, scope_kind, scope_value, title, action,
+               public_id, project_id, signal_kind, metric, scope_kind, scope_value, title, action,
+               evidence_json, options_json, confidence, rank_score,
                baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count,
                threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number,
                state, created_at, updated_at
              ) VALUES (
                '01900000-0000-7000-8000-000000000201'::uuidv7, $1,
-               'run_duration_p95'::insight_metric, 'project'::insight_scope_kind, NULL,
+               'ci'::insight_signal_kind, 'run_duration_p95'::insight_metric,
+               'project'::insight_scope_kind, NULL,
                'Cut PR check duration', 'Warm Attic binary cache',
+               '{}'::jsonb, '[]'::jsonb, 0.5, 0.0,
                240.0, now() - interval '30 days', now() - interval '1 day', 60,
                0.1, 7, 50, 42, 'open'::insight_state, now(), now()
              )",
@@ -1863,15 +1866,18 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
     client
         .execute(
             "INSERT INTO insights (
-               public_id, project_id, metric, scope_kind, scope_value, title, action,
+               public_id, project_id, signal_kind, metric, scope_kind, scope_value, title, action,
+               evidence_json, options_json, confidence, rank_score,
                baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count,
                threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number,
                state, tracking_started_at, result_value, result_window_start, result_window_end,
                result_sample_count, evaluated_at, created_at, updated_at
              ) VALUES (
                '01900000-0000-7000-8000-000000000202'::uuidv7, $1,
-               'failure_rate'::insight_metric, 'check'::insight_scope_kind, 'clippy',
+               'ci'::insight_signal_kind, 'failure_rate'::insight_metric,
+               'check'::insight_scope_kind, 'clippy',
                'Stabilize clippy check', 'Pin nightly toolchain',
+               '{}'::jsonb, '[]'::jsonb, 0.5, 0.0,
                0.25, now() - interval '30 days', now() - interval '10 days', 80,
                0.1, 7, 50, 99, 'improved'::insight_state,
                now() - interval '9 days', 0.05, now() - interval '8 days', now() - interval '1 day',
