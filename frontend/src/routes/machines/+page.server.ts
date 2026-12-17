@@ -1,11 +1,11 @@
 import * as env from "$app/env/private";
 import {
   PAIRING_TTL_DEFAULT,
-  deriveWorkerServerUrl,
   parseLabelsInput,
   parseMachineName,
   parseMaxConcurrency,
   parsePairingTtlSeconds,
+  resolveWorkerServerUrlWithStatus,
 } from "$lib/machines";
 import {
   createPairingToken,
@@ -29,18 +29,31 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     drain: url.searchParams.get("drain"),
     revoke: url.searchParams.get("revoke"),
   };
-  const defaultServerUrl = deriveWorkerServerUrl(url, env.GARIMPO_GRPC_URL);
+  const workerServerResolution = resolveWorkerServerUrlWithStatus(
+    env.GARIMPO_WORKER_SERVER_URL,
+    url,
+  );
+  if (
+    workerServerResolution.source === "fallback" &&
+    workerServerResolution.rejectedReason !== null
+  ) {
+    console.warn(
+      `Ignoring invalid GARIMPO_WORKER_SERVER_URL (${workerServerResolution.rejectedReason}); ` +
+        `falling back to ${workerServerResolution.url}.`,
+    );
+  }
+  const workerServerUrl = workerServerResolution.url;
   try {
     const workers = await listWorkers();
     return {
       controls,
-      defaultServerUrl,
+      workerServerUrl,
       workers: workers.map(workerView),
       problem: null,
     };
   } catch (caught) {
     console.error("ListWorkers failed:", caught);
-    return { controls, defaultServerUrl, workers: [], problem: grpcProblem(caught) };
+    return { controls, workerServerUrl, workers: [], problem: grpcProblem(caught) };
   }
 };
 

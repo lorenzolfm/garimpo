@@ -25,6 +25,7 @@
     MACOS_ALWAYS_ON_VERIFY_COMMANDS,
     PAIRING_TTL_DEFAULT,
     WORKER_NAME_SIZE_MAX,
+    WORKER_SETUP_PLATFORMS,
     buildLinuxCliCommand,
     buildMacosSnippet,
     buildNixosSnippet,
@@ -33,23 +34,19 @@
     formatMib,
     formatRelativeTime,
     isHttpsServerUrl,
+    nextWorkerSetupPlatform,
+    parseWorkerServerUrl,
     summarizeFleet,
     workerStatusTone,
-    type OnboardingPlatform,
     type OnboardingPreset,
     type PairingTokenView,
+    type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
   import { formatTime } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
-
-  const ONBOARDING_TABS: readonly { id: OnboardingPlatform; label: string }[] = [
-    { id: "nixos", label: "NixOS" },
-    { id: "macos", label: "macOS" },
-    { id: "cli", label: "Linux CLI" },
-  ];
 
   const machineColumns: DataTableColumns = [
     { label: "Machine", class: "whitespace-nowrap" },
@@ -145,9 +142,15 @@
   let pairTtl = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.ttl : PAIRING_TTL_DEFAULT)),
   );
-  let onboardingPlatform = $state<OnboardingPlatform>("nixos");
+  let setupPlatform = $state<WorkerSetupPlatform>("cli");
   let onboardingPreset = $state<OnboardingPreset>("dedicated");
-  let serverUrl = $state(untrack(() => data.defaultServerUrl ?? DEFAULT_WORKER_SERVER_URL));
+  let serverUrl = $state<string>(
+    untrack(() => {
+      const parsed =
+        data.workerServerUrl === undefined ? null : parseWorkerServerUrl(data.workerServerUrl);
+      return parsed?.ok ? parsed.value : DEFAULT_WORKER_SERVER_URL;
+    }),
+  );
   type Pending =
     | { action: "pair" }
     | {
@@ -191,25 +194,14 @@
     }
   }
 
-  function handlePlatformTabKeydown(event: KeyboardEvent) {
-    const index = ONBOARDING_TABS.findIndex((tab) => tab.id === onboardingPlatform);
-    let nextIndex = -1;
-    if (event.key === "ArrowRight") {
-      nextIndex = (index + 1) % ONBOARDING_TABS.length;
-    } else if (event.key === "ArrowLeft") {
-      nextIndex = (index - 1 + ONBOARDING_TABS.length) % ONBOARDING_TABS.length;
-    } else if (event.key === "Home") {
-      nextIndex = 0;
-    } else if (event.key === "End") {
-      nextIndex = ONBOARDING_TABS.length - 1;
-    }
-    if (nextIndex === -1) {
+  function handleSetupTabKeydown(event: KeyboardEvent, current: WorkerSetupPlatform) {
+    const next = nextWorkerSetupPlatform(current, event.key);
+    if (next === null) {
       return;
     }
     event.preventDefault();
-    const nextTab = ONBOARDING_TABS[nextIndex];
-    onboardingPlatform = nextTab.id;
-    void focusElementById(`onboarding-tab-${nextTab.id}`);
+    setupPlatform = next;
+    void focusElementById(`setup-tab-${next}`);
   }
 
   function selectControl(event: SubmitEvent) {
@@ -622,22 +614,22 @@
 
               <div
                 role="tablist"
-                aria-label="Onboarding platform"
+                aria-label="Worker setup platform"
                 class="flex flex-wrap gap-1.5 border-b border-border-subtle pb-2"
               >
-                {#each ONBOARDING_TABS as tab (tab.id)}
-                  {@const selected = onboardingPlatform === tab.id}
+                {#each WORKER_SETUP_PLATFORMS as platform (platform.id)}
+                  {@const selected = setupPlatform === platform.id}
                   <button
                     type="button"
                     role="tab"
-                    id={`onboarding-tab-${tab.id}`}
+                    id={`setup-tab-${platform.id}`}
                     aria-selected={selected}
-                    aria-controls={`onboarding-panel-${tab.id}`}
+                    aria-controls={`setup-panel-${platform.id}`}
                     tabindex={selected ? 0 : -1}
                     onclick={() => {
-                      onboardingPlatform = tab.id;
+                      setupPlatform = platform.id;
                     }}
-                    onkeydown={handlePlatformTabKeydown}
+                    onkeydown={(event) => handleSetupTabKeydown(event, platform.id)}
                     class={[
                       "rounded-control border px-3 py-1.5 font-mono text-xs transition-colors",
                       selected
@@ -646,16 +638,50 @@
                           "hover:border-border-strong hover:text-fg-primary",
                     ]}
                   >
-                    {tab.label}
+                    {platform.label}
                   </button>
                 {/each}
               </div>
 
               <div
-                id="onboarding-panel-nixos"
                 role="tabpanel"
-                aria-labelledby="onboarding-tab-nixos"
-                hidden={onboardingPlatform !== "nixos"}
+                id="setup-panel-cli"
+                aria-labelledby="setup-tab-cli"
+                tabindex={setupPlatform === "cli" ? 0 : undefined}
+                hidden={setupPlatform !== "cli"}
+                class="space-y-3"
+              >
+                <p class="text-xs text-fg-secondary">
+                  Write the pairing token to a <code class="font-mono text-fg-primary">0600</code>
+                  file (for example
+                  <code class="font-mono text-fg-primary">/etc/garimpo-worker/token</code>) and
+                  launch <code class="font-mono text-fg-primary">garimpo-worker</code>:
+                </p>
+                <div class="space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                      Linux CLI command
+                    </span>
+                    <CopyButton
+                      value={cliCommand}
+                      label="Copy command"
+                      statusMessage="CLI command copied"
+                      errorMessage="Could not copy CLI command"
+                      class={copyButtonClass}
+                    />
+                  </div>
+                  <pre
+                    class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                           p-3 font-mono text-xs text-fg-primary"><code>{cliCommand}</code></pre>
+                </div>
+              </div>
+
+              <div
+                role="tabpanel"
+                id="setup-panel-nixos"
+                aria-labelledby="setup-tab-nixos"
+                tabindex={setupPlatform === "nixos" ? 0 : undefined}
+                hidden={setupPlatform !== "nixos"}
                 class="space-y-3"
               >
                 <p class="text-xs text-fg-secondary">
@@ -714,10 +740,11 @@
               </div>
 
               <div
-                id="onboarding-panel-macos"
                 role="tabpanel"
-                aria-labelledby="onboarding-tab-macos"
-                hidden={onboardingPlatform !== "macos"}
+                id="setup-panel-darwin"
+                aria-labelledby="setup-tab-darwin"
+                tabindex={setupPlatform === "darwin" ? 0 : undefined}
+                hidden={setupPlatform !== "darwin"}
                 class="space-y-3"
               >
                 <p class="text-xs text-fg-secondary">
@@ -754,11 +781,15 @@
                     <code class={inlineCodeClass}>preset = "dedicated"</code> runs as a
                     <code class={inlineCodeClass}>launchd</code> daemon with
                     <code class={inlineCodeClass}>alwaysOn = true</code>
-                    (<code class={inlineCodeClass}>caffeinate -s -i</code>). Set
-                    <code class={inlineCodeClass}>user</code> to the macOS worker user.
+                    (<code class={inlineCodeClass}>caffeinate -s -i</code>). For
+                    <code class={inlineCodeClass}>preset = "workstation"</code>, omit
+                    <code class={inlineCodeClass}>user</code> on nix-darwin and set
+                    <code class={inlineCodeClass}>availabilityGate.enable = false;</code> until
+                    <code class={inlineCodeClass}>--gate-cmd</code> is supported.
                   {:else}
                     <code class="font-mono text-fg-primary">preset = "workstation"</code> runs as a
-                    user agent with AC power, idle, and disk gates. Keep
+                    user agent (omit <code class={inlineCodeClass}>user</code> on nix-darwin) with
+                    AC power, idle, and disk gates. Keep
                     <code class="font-mono text-fg-primary">availabilityGate.enable = false;</code>
                     until <code class="font-mono text-fg-primary">garimpo-worker</code> supports
                     <code class="font-mono text-fg-primary">--gate-cmd</code>.
@@ -827,38 +858,6 @@
                     </div>
                   </div>
                 </details>
-              </div>
-
-              <div
-                id="onboarding-panel-cli"
-                role="tabpanel"
-                aria-labelledby="onboarding-tab-cli"
-                hidden={onboardingPlatform !== "cli"}
-                class="space-y-3"
-              >
-                <p class="text-xs text-fg-secondary">
-                  Write the pairing token to a <code class="font-mono text-fg-primary">0600</code>
-                  file (for example
-                  <code class="font-mono text-fg-primary">/etc/garimpo-worker/token</code>) and
-                  launch <code class="font-mono text-fg-primary">garimpo-worker</code>:
-                </p>
-                <div class="space-y-1.5">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
-                      Linux CLI command
-                    </span>
-                    <CopyButton
-                      value={cliCommand}
-                      label="Copy CLI command"
-                      statusMessage="Linux CLI command copied"
-                      errorMessage="Could not copy CLI command"
-                      class={copyButtonClass}
-                    />
-                  </div>
-                  <pre
-                    class="overflow-x-auto rounded-control border border-border-default bg-canvas
-                           p-3 font-mono text-xs text-fg-primary"><code>{cliCommand}</code></pre>
-                </div>
               </div>
             </div>
           </div>
