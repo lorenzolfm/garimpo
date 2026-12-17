@@ -5,10 +5,12 @@
     Button,
     DataTable,
     FormField,
+    HiddenInput,
     SectionHeading,
     StatusBadge,
     SurfaceCard,
     TextInput,
+    TextareaInput,
     type DataTableColumns,
   } from "$lib/components/ui";
   import { formatTimestamp } from "$lib/format";
@@ -213,13 +215,13 @@
             };
           }}
         >
-          <input type="hidden" name="mode" value={panel.mode} />
-          <input type="hidden" name="projectId" value={data.project.id} />
+          <HiddenInput name="mode" value={panel.mode} />
+          <HiddenInput name="projectId" value={data.project.id} />
 
           {#if panel.mode === "rotate"}
-            <input type="hidden" name="secretId" value={panel.secretId} />
-            <input type="hidden" name="name" value={panel.name} />
-            <input type="hidden" name="branchPattern" value={panel.branchPattern} />
+            <HiddenInput name="secretId" value={panel.secretId} />
+            <HiddenInput name="name" value={panel.name} />
+            <HiddenInput name="branchPattern" value={panel.branchPattern} />
             <div class="grid gap-4 sm:grid-cols-2">
               <div class="space-y-1">
                 <p class="text-xs font-medium uppercase tracking-wider text-fg-secondary">Name</p>
@@ -283,10 +285,11 @@
           {/if}
 
           <FormField for="secret-value" label="Secret value">
-            <textarea
+            <TextareaInput
               id="secret-value"
               name="value"
               rows={4}
+              mono
               disabled={pending !== null}
               oninput={(event) => (valueBytes = secretByteLength(event.currentTarget.value))}
               required
@@ -295,10 +298,7 @@
               placeholder={panel.mode === "rotate"
                 ? "Paste the replacement secret value"
                 : "Paste the plaintext secret value"}
-              class="w-full rounded-control border border-border-default bg-canvas px-3.5 py-2.5
-                   font-mono text-sm text-fg-primary placeholder:text-fg-muted transition-colors
-                   focus:border-accent/60"
-            ></textarea>
+            />
             <div class="flex flex-wrap items-center justify-between gap-2 text-xs">
               <span class="text-fg-muted">
                 Encrypted immediately on the server and never shown again.
@@ -421,8 +421,8 @@
                   };
                 }}
               >
-                <input type="hidden" name="projectId" value={data.project.id} />
-                <input type="hidden" name="secretId" value={secret.id} />
+                <HiddenInput name="projectId" value={data.project.id} />
+                <HiddenInput name="secretId" value={secret.id} />
                 <p class="text-xs text-fg-primary">
                   Permanently delete <code class="font-mono font-semibold">{secret.name}</code>
                   for <code class="font-mono">{secret.branchPattern}</code>? A broader pattern may

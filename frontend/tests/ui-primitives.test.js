@@ -82,6 +82,12 @@ describe("native control semantics", () => {
     const { default: SelectInput } = await vite.ssrLoadModule(
       "/src/lib/components/ui/SelectInput.svelte",
     );
+    const { default: TextareaInput } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/TextareaInput.svelte",
+    );
+    const { default: HiddenInput } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/HiddenInput.svelte",
+    );
     const input = render(TextInput, { props: { label: "Name" } });
     const select = render(SelectInput, {
       props: {
@@ -89,7 +95,14 @@ describe("native control semantics", () => {
         children: createRawSnippet(() => ({ render: () => "<option>Ready</option>" })),
       },
     });
+    const textarea = render(TextareaInput, { props: { label: "Secret value", mono: true } });
+    const hidden = render(HiddenInput, { props: { name: "projectId", value: "42" } });
     assert.match(input.body, /<label for="([^"]+)"[^>]*>.*Name.*<\/label>.*<input\b[^>]*id="\1"/s);
     assert.match(select.body, /<label for="([^"]+)"[^>]*>State<\/label>.*<select\b[^>]*id="\1"/s);
+    assert.match(
+      textarea.body,
+      /<label for="([^"]+)"[^>]*>.*Secret value.*<\/label>.*<textarea\b[^>]*id="\1"/s,
+    );
+    assert.match(hidden.body, /<input\b[^>]*type="hidden"[^>]*name="projectId"[^>]*value="42"/);
   });
 });
