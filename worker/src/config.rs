@@ -283,6 +283,12 @@ impl std::fmt::Display for SecretName {
     }
 }
 
+impl std::borrow::Borrow<str> for SecretName {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 fn validate_posix_env_name(raw: &str) -> Result<(), &'static str> {
     if raw.is_empty() || raw.len() > MAX_IDENTIFIER_LEN {
         return Err("must be 1..=128 characters");

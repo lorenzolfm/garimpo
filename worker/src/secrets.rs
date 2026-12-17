@@ -105,6 +105,11 @@ impl SecretStore {
     }
 
     #[must_use]
+    pub fn contains_name(&self, name: &str) -> bool {
+        self.secrets.contains_key(name)
+    }
+
+    #[must_use]
     pub fn from_scoped_for_context(
         scoped: &[ScopedSecret],
         context: &crate::config::RunContext,
