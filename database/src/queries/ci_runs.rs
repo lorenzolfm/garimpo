@@ -1709,6 +1709,7 @@ pub enum LeaseJobOutcome {
 type JobQueuedAt = crate::queries::sql_functions::job_queued_at<
     crate::schema::jobs::run_id,
     crate::schema::jobs::depends_on,
+    crate::schema::jobs::spec_json,
     crate::schema::jobs::attempt,
     crate::schema::jobs::github_check_run_id,
     crate::schema::jobs::created_at,
@@ -1719,6 +1720,7 @@ fn job_queued_at() -> JobQueuedAt {
     crate::queries::sql_functions::job_queued_at(
         crate::schema::jobs::run_id,
         crate::schema::jobs::depends_on,
+        crate::schema::jobs::spec_json,
         crate::schema::jobs::attempt,
         crate::schema::jobs::github_check_run_id,
         crate::schema::jobs::created_at,
@@ -2150,6 +2152,7 @@ pub(super) struct JobReconcileRow {
     id: crate::types::JobId,
     name: crate::types::JobName,
     depends_on: crate::types::ci::JobDependencies,
+    spec_json: crate::types::ci::JobSpecJson,
     state: crate::types::JobState,
     github_check_run_id: Option<crate::types::PositiveBigint>,
 }
@@ -2417,6 +2420,72 @@ async fn complete_infra_failed_job(
     Ok(CompleteJobOutcome::Completed { job: Box::new(job), run: Box::new(run), cascaded })
 }
 
+fn is_ci_toml_step(spec_json: &crate::types::ci::JobSpecJson) -> bool {
+    spec_json.as_value().get("ci_toml_step").and_then(serde_json::Value::as_str).is_some()
+}
+
+async fn try_requeue_step_job(
+    connection: &mut crate::WriteConnection<'_>,
+    run_row: &RunRow,
+    worker_id: crate::types::WorkerId,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+) -> Result<Option<CompleteJobOutcome>, crate::Error> {
+    let now = connection.now();
+    let active_row: Option<JobRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+        .filter(crate::schema::jobs::lease_id.eq(lease_id))
+        .filter(crate::schema::jobs::state.eq_any([
+            crate::types::JobState::Leased,
+            crate::types::JobState::Running,
+            crate::types::JobState::Stopping,
+        ]))
+        .filter(crate::schema::jobs::lease_expires_at.gt(now))
+        .select(JobRow::as_select())
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    let Some(active_row) = active_row else {
+        return Ok(None);
+    };
+    let active = JobRecord::from_row(active_row)?;
+    if active.kind != crate::types::JobKind::Step
+        || !is_ci_toml_step(&active.spec_json)
+        || active.lifecycle.state() == crate::types::JobState::Stopping
+        || *active.attempt >= active.max_attempts.get()
+    {
+        return Ok(None);
+    }
+    let requeued: JobRow = diesel::update(
+        crate::schema::jobs::table
+            .filter(crate::schema::jobs::id.eq(job_id))
+            .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+            .filter(crate::schema::jobs::lease_id.eq(lease_id))
+            .filter(
+                crate::schema::jobs::state
+                    .eq_any([crate::types::JobState::Leased, crate::types::JobState::Running]),
+            )
+            .filter(crate::schema::jobs::lease_expires_at.gt(now)),
+    )
+    .set((
+        crate::schema::jobs::state.eq(crate::types::JobState::Queued),
+        crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+        crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::updated_at.eq(now),
+    ))
+    .returning(JobRow::as_select())
+    .get_one(connection)
+    .await?;
+    let job = JobRecord::from_row(requeued)?;
+    assert_eq!(job.id, job_id);
+    assert_eq!(job.lifecycle.state(), crate::types::JobState::Queued);
+    let run = bump_run_version_locked(connection, run_row).await?;
+    Ok(Some(CompleteJobOutcome::Requeued { job: Box::new(job), run: Box::new(run) }))
+}
+
 #[cfg(feature = "testing")]
 pub async fn complete_job(
     connection: &mut crate::WriteConnection<'_>,
@@ -2456,6 +2525,12 @@ pub async fn complete_job_with_summary(
     else {
         return Ok(CompleteJobOutcome::StaleLease);
     };
+    if matches!(completion, JobCompletion::Failed { .. } | JobCompletion::TimedOut { .. })
+        && let Some(requeued) =
+            try_requeue_step_job(connection, &run_row, worker_id, job_id, lease_id).await?
+    {
+        return Ok(requeued);
+    }
     let (target_state, exit_code, summary_markdown, allowed_states, required_kind): (
         crate::types::JobState,
         Option<i32>,
@@ -3562,6 +3637,57 @@ async fn bump_run_version_locked(
     RunRecord::from_row(updated)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobWhenStatus {
+    OnSuccess,
+    OnFailure,
+    Always,
+}
+
+fn job_when_status(spec_json: &crate::types::ci::JobSpecJson) -> JobWhenStatus {
+    match spec_json.as_value().get("when_status").and_then(serde_json::Value::as_str) {
+        Some("on_failure") => JobWhenStatus::OnFailure,
+        Some("always") => JobWhenStatus::Always,
+        _ => JobWhenStatus::OnSuccess,
+    }
+}
+
+fn job_allow_failure(spec_json: &crate::types::ci::JobSpecJson) -> bool {
+    spec_json.as_value().get("allow_failure").and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
+fn job_is_allowed_failure(
+    state: crate::types::JobState,
+    spec_json: &crate::types::ci::JobSpecJson,
+) -> bool {
+    job_allow_failure(spec_json)
+        && matches!(state, crate::types::JobState::Failed | crate::types::JobState::TimedOut)
+}
+
+fn skipped_on_failure_names(jobs: &[JobReconcileRow]) -> std::collections::BTreeSet<String> {
+    let terminal: std::collections::BTreeSet<&str> =
+        jobs.iter().filter(|job| job.state.is_terminal()).map(|job| job.name.as_str()).collect();
+    let hard_failed: std::collections::BTreeSet<&str> = jobs
+        .iter()
+        .filter(|job| {
+            job.state.ended_without_success()
+                && !job_is_allowed_failure(job.state, &job.spec_json)
+                && !(job.state == crate::types::JobState::Cancelled
+                    && job_when_status(&job.spec_json) == JobWhenStatus::OnFailure)
+        })
+        .map(|job| job.name.as_str())
+        .collect();
+    jobs.iter()
+        .filter(|job| {
+            job.state == crate::types::JobState::Cancelled
+                && job_when_status(&job.spec_json) == JobWhenStatus::OnFailure
+                && job.depends_on.as_slice().iter().all(|dep| terminal.contains(dep.as_str()))
+                && !job.depends_on.as_slice().iter().any(|dep| hard_failed.contains(dep.as_str()))
+        })
+        .map(|job| job.name.as_str().to_owned())
+        .collect()
+}
+
 pub(super) fn terminal_run_state(
     trigger_event: crate::types::RunTriggerEvent,
     jobs: &[JobReconcileRow],
@@ -3570,6 +3696,7 @@ pub(super) fn terminal_run_state(
     if jobs.iter().any(|job| !job.state.is_terminal()) {
         return None;
     }
+    let skipped_on_failure = skipped_on_failure_names(jobs);
     let partial_slot = trigger_event == crate::types::RunTriggerEvent::Schedule
         && jobs.iter().any(|job| job.state == crate::types::JobState::Incomplete)
         && jobs.iter().all(|job| {
@@ -3578,7 +3705,12 @@ pub(super) fn terminal_run_state(
     let successful = !jobs.is_empty()
         && jobs.iter().all(|job| match job.state {
             crate::types::JobState::Succeeded | crate::types::JobState::Incomplete => true,
-            crate::types::JobState::Cancelled => partial_slot,
+            crate::types::JobState::Failed | crate::types::JobState::TimedOut => {
+                job_allow_failure(&job.spec_json)
+            },
+            crate::types::JobState::Cancelled => {
+                partial_slot || skipped_on_failure.contains(job.name.as_str())
+            },
             _ => false,
         });
     Some(if successful {
@@ -3630,9 +3762,19 @@ async fn reconcile_run_state_locked(
         .load_at_most(connection, RUN_JOBS_MAX)
         .await?;
     assert!(!jobs.is_empty(), "run {} has no jobs to reconcile", *run_id);
-    let mut dead_names: std::collections::BTreeSet<String> = jobs
+    let mut skipped_names = skipped_on_failure_names(&jobs);
+    let mut all_terminal_names: std::collections::BTreeSet<String> = jobs
         .iter()
-        .filter(|job| job.state.ended_without_success())
+        .filter(|job| job.state.is_terminal())
+        .map(|job| job.name.as_str().to_owned())
+        .collect();
+    let mut hard_failed_names: std::collections::BTreeSet<String> = jobs
+        .iter()
+        .filter(|job| {
+            job.state.ended_without_success()
+                && !job_is_allowed_failure(job.state, &job.spec_json)
+                && !skipped_names.contains(job.name.as_str())
+        })
         .map(|job| job.name.as_str().to_owned())
         .collect();
     let mut blocked_ids: Vec<crate::types::JobId> = Vec::new();
@@ -3643,11 +3785,35 @@ async fn reconcile_run_state_locked(
             if job.state != crate::types::JobState::Queued {
                 continue;
             }
-            let has_dead_dep =
-                job.depends_on.as_slice().iter().any(|dep| dead_names.contains(dep.as_str()));
-            if has_dead_dep {
+            let deps = job.depends_on.as_slice();
+            let cancel_as_hard_failure = match job_when_status(&job.spec_json) {
+                JobWhenStatus::OnSuccess => {
+                    if deps.iter().any(|dep| hard_failed_names.contains(dep.as_str())) {
+                        Some(true)
+                    } else if deps.iter().any(|dep| skipped_names.contains(dep.as_str())) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                },
+                JobWhenStatus::OnFailure => {
+                    let all_deps_terminal =
+                        deps.iter().all(|dep| all_terminal_names.contains(dep.as_str()));
+                    let any_hard_failed =
+                        deps.iter().any(|dep| hard_failed_names.contains(dep.as_str()));
+                    if all_deps_terminal && !any_hard_failed { Some(false) } else { None }
+                },
+                JobWhenStatus::Always => None,
+            };
+            if let Some(is_hard_failure) = cancel_as_hard_failure {
                 job.state = crate::types::JobState::Cancelled;
-                dead_names.insert(job.name.as_str().to_owned());
+                let name = job.name.as_str().to_owned();
+                all_terminal_names.insert(name.clone());
+                if is_hard_failure {
+                    hard_failed_names.insert(name);
+                } else {
+                    skipped_names.insert(name);
+                }
                 blocked_ids.push(job.id);
                 cascade_cancelled.push(TerminatedJobRef {
                     job_id: job.id,

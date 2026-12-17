@@ -152,7 +152,10 @@ impl PipelineOutcome {
         let eval_ok = self.nix_eval_errors.is_empty();
         let builds_ok = self.nix_builds.iter().all(|b| b.status.is_success());
         let attic_ok = self.attic_push.is_ok();
-        let steps_ok = self.steps.iter().all(|s| s.status.is_success() || s.status.is_skipped());
+        let steps_ok = self
+            .steps
+            .iter()
+            .all(|s| s.status.is_success() || s.status.is_skipped() || s.allow_failure);
         eval_ok && builds_ok && attic_ok && steps_ok
     }
 
@@ -519,7 +522,8 @@ pub async fn run_pipeline(
             assert_eq!(remaining_step_deps[step_index], 0);
             let step = &config.steps[step_index];
             if let Some(skip_reason) = check_dependencies(step, &completed_targets) {
-                let outcome = crate::step::skipped_outcome(step.name.as_str(), skip_reason);
+                let mut outcome = crate::step::skipped_outcome(step.name.as_str(), skip_reason);
+                outcome.allow_failure = step.allow_failure;
                 let state = match &outcome.status {
                     crate::step::StepStatus::Skipped(
                         crate::step::StepSkipReason::DependencyFailed(_),
@@ -589,7 +593,11 @@ pub async fn run_pipeline(
                 crate::step::StepStatus::Succeeded => TargetState::Succeeded,
                 crate::step::StepStatus::Skipped(_) => TargetState::Skipped,
                 crate::step::StepStatus::Failed { .. } | crate::step::StepStatus::TimedOut => {
-                    TargetState::Failed
+                    if step.allow_failure {
+                        TargetState::Succeeded
+                    } else {
+                        TargetState::Failed
+                    }
                 },
             };
             completed_targets.insert(step.name.as_str().to_owned(), state);
@@ -616,22 +624,53 @@ fn check_dependencies(
     step: &crate::config::StepConfig,
     completed: &std::collections::BTreeMap<String, TargetState>,
 ) -> Option<crate::step::StepSkipReason> {
-    for dep in &step.needs {
-        match completed.get(dep.as_str()) {
-            Some(TargetState::Succeeded) => {},
-            Some(TargetState::Failed) => {
-                return Some(crate::step::StepSkipReason::DependencyFailed(
-                    dep.as_str().to_owned(),
-                ));
-            },
-            Some(TargetState::Skipped) | None => {
-                return Some(crate::step::StepSkipReason::DependencySkipped(
-                    dep.as_str().to_owned(),
-                ));
-            },
-        }
+    match step.when.status {
+        crate::config::StepWhenStatus::OnSuccess => {
+            for dep in &step.needs {
+                match completed.get(dep.as_str()) {
+                    Some(TargetState::Succeeded) => {},
+                    Some(TargetState::Failed) => {
+                        return Some(crate::step::StepSkipReason::DependencyFailed(
+                            dep.as_str().to_owned(),
+                        ));
+                    },
+                    Some(TargetState::Skipped) | None => {
+                        return Some(crate::step::StepSkipReason::DependencySkipped(
+                            dep.as_str().to_owned(),
+                        ));
+                    },
+                }
+            }
+            None
+        },
+        crate::config::StepWhenStatus::Always => {
+            for dep in &step.needs {
+                if !completed.contains_key(dep.as_str()) {
+                    return Some(crate::step::StepSkipReason::DependencySkipped(
+                        dep.as_str().to_owned(),
+                    ));
+                }
+            }
+            None
+        },
+        crate::config::StepWhenStatus::OnFailure => {
+            let mut any_failed = false;
+            for dep in &step.needs {
+                match completed.get(dep.as_str()) {
+                    Some(TargetState::Failed) => {
+                        any_failed = true;
+                    },
+                    Some(TargetState::Succeeded | TargetState::Skipped) => {},
+                    None => {
+                        return Some(crate::step::StepSkipReason::DependencySkipped(
+                            dep.as_str().to_owned(),
+                        ));
+                    },
+                }
+            }
+            if any_failed { None } else { Some(crate::step::StepSkipReason::ConditionNotMet) }
+        },
     }
-    None
 }
 
 #[cfg(test)]
@@ -1261,5 +1300,173 @@ command = "echo other"
             crate::pipeline::PipelineError::UnknownStep(name) if name == "missing-step"
         );
         assert!(is_unknown);
+    }
+
+    #[tokio::test]
+    async fn retries_flaky_step_and_allows_soft_failure_without_blocking_downstream() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-retry-allow").unwrap();
+        let counter = temp.path().join("flaky.count");
+        let toml = format!(
+            r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "flaky"
+max_attempts = 3
+command = "echo 1 >> '{path}'; test $(wc -l < '{path}') -ge 2"
+
+[[steps]]
+name = "advisory"
+needs = ["flaky"]
+allow_failure = true
+command = "exit 7"
+
+[[steps]]
+name = "after-advisory"
+needs = ["advisory"]
+command = "echo continued"
+"#,
+            path = counter.display(),
+        );
+        let config = crate::config::CiConfig::parse_toml(&toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            attic: None,
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.succeeded());
+        assert_eq!(outcome.steps.len(), 3);
+        assert_eq!(outcome.steps[0].status, crate::step::StepStatus::Succeeded);
+        assert_eq!(outcome.steps[0].attempts, 2);
+        assert_eq!(outcome.steps[1].status, crate::step::StepStatus::Failed { exit_code: Some(7) });
+        assert!(outcome.steps[1].allow_failure);
+        assert_eq!(outcome.steps[2].status, crate::step::StepStatus::Succeeded);
+    }
+
+    #[tokio::test]
+    async fn evaluates_when_status_on_failure_and_always_with_branch_filters() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-when-status").unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            attic: None,
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let failing_toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "test"
+command = "exit 1"
+
+[[steps]]
+name = "on-fail"
+needs = ["test"]
+when = { status = "on_failure" }
+command = "echo failed"
+
+[[steps]]
+name = "cleanup"
+needs = ["test"]
+when = { status = "always" }
+command = "echo cleanup"
+
+[[steps]]
+name = "main-only-cleanup"
+needs = ["test"]
+when = { branch = ["main"], status = "always" }
+command = "echo main-cleanup"
+"#;
+        let failing_cfg = crate::config::CiConfig::parse_toml(failing_toml).unwrap();
+        let fail_outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &failing_cfg,
+            &crate::config::RunContext::push("refs/heads/feature"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(!fail_outcome.succeeded());
+        let fail_by_name: std::collections::BTreeMap<&str, &crate::step::StepStatus> =
+            fail_outcome.steps.iter().map(|step| (step.name.as_str(), &step.status)).collect();
+        assert_eq!(fail_by_name["on-fail"], &crate::step::StepStatus::Succeeded);
+        assert_eq!(fail_by_name["cleanup"], &crate::step::StepStatus::Succeeded);
+        assert_eq!(
+            fail_by_name["main-only-cleanup"],
+            &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::ConditionNotMet),
+        );
+
+        let passing_toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "test"
+command = "echo ok"
+
+[[steps]]
+name = "on-fail"
+needs = ["test"]
+when = { status = "on_failure" }
+command = "echo should-skip"
+
+[[steps]]
+name = "cleanup"
+needs = ["test"]
+when = { status = "always" }
+command = "echo cleanup"
+"#;
+        let passing_cfg = crate::config::CiConfig::parse_toml(passing_toml).unwrap();
+        let pass_outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &passing_cfg,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(pass_outcome.succeeded());
+        let pass_by_name: std::collections::BTreeMap<&str, &crate::step::StepStatus> =
+            pass_outcome.steps.iter().map(|step| (step.name.as_str(), &step.status)).collect();
+        assert_eq!(
+            pass_by_name["on-fail"],
+            &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::ConditionNotMet),
+        );
+        assert_eq!(pass_by_name["cleanup"], &crate::step::StepStatus::Succeeded);
     }
 }

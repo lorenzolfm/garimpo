@@ -3,6 +3,8 @@ pub const FLAKE_FILE_NAME: &str = "flake.nix";
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 pub const DEFAULT_STEP_TIMEOUT_SECS: u32 = 1_800;
 pub const MAX_STEP_TIMEOUT_SECS: u32 = 14_400;
+pub const DEFAULT_STEP_MAX_ATTEMPTS: u32 = 1;
+pub const MAX_STEP_MAX_ATTEMPTS: u32 = 100;
 pub const MAX_STEPS: usize = 256;
 pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_LABEL_LEN: usize = 64;
@@ -11,6 +13,8 @@ pub const MAX_ATTR_LEN: usize = 256;
 const _: () = assert!(MAX_CONFIG_BYTES > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS <= MAX_STEP_TIMEOUT_SECS);
+const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS > 0);
+const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS <= MAX_STEP_MAX_ATTEMPTS);
 const _: () = assert!(MAX_STEPS > 0);
 const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
 const _: () = assert!(MAX_LABEL_LEN > 0);
@@ -70,6 +74,7 @@ pub enum ConfigError {
     InvalidBranchPattern { value: String, reason: &'static str },
     InvalidArch(String),
     InvalidTimeout { step: String, secs: u32, max_secs: u32 },
+    InvalidMaxAttempts { step: String, attempts: u32, max_attempts: u32 },
     InvalidAction { step: String, reason: &'static str },
     InvalidSandbox { step: String, reason: &'static str },
     SelfDependency(String),
@@ -129,6 +134,9 @@ impl std::fmt::Display for ConfigError {
             Self::InvalidArch(value) => write!(f, "unsupported arch or system: {value:?}"),
             Self::InvalidTimeout { step, secs, max_secs } => {
                 write!(f, "step {step:?} timeout_secs={secs} must be within 1..={max_secs}")
+            },
+            Self::InvalidMaxAttempts { step, attempts, max_attempts } => {
+                write!(f, "step {step:?} max_attempts={attempts} must be within 1..={max_attempts}")
             },
             Self::InvalidAction { step, reason } => {
                 write!(f, "step {step:?} has invalid action: {reason}")
@@ -648,10 +656,58 @@ impl Default for StepTimeout {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepMaxAttempts(u32);
+
+impl StepMaxAttempts {
+    pub fn from_u32(step: &str, attempts: u32) -> Result<Self, ConfigError> {
+        if attempts == 0 || attempts > MAX_STEP_MAX_ATTEMPTS {
+            return Err(ConfigError::InvalidMaxAttempts {
+                step: step.to_owned(),
+                attempts,
+                max_attempts: MAX_STEP_MAX_ATTEMPTS,
+            });
+        }
+        Ok(Self(attempts))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u32 {
+        self.0
+    }
+}
+
+impl Default for StepMaxAttempts {
+    fn default() -> Self {
+        Self(DEFAULT_STEP_MAX_ATTEMPTS)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepWhenStatus {
+    #[default]
+    OnSuccess,
+    OnFailure,
+    Always,
+}
+
+impl StepWhenStatus {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnSuccess => "on_success",
+            Self::OnFailure => "on_failure",
+            Self::Always => "always",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StepCondition {
     pub branch: Vec<BranchPattern>,
     pub event: Vec<TriggerEvent>,
+    pub status: StepWhenStatus,
 }
 
 impl StepCondition {
@@ -779,6 +835,8 @@ pub struct StepConfig {
     pub arch: Option<StepArch>,
     pub labels: Vec<Label>,
     pub timeout: StepTimeout,
+    pub max_attempts: StepMaxAttempts,
+    pub allow_failure: bool,
     pub env: std::collections::BTreeMap<EnvKey, String>,
     pub secrets: Vec<SecretName>,
     pub action: StepAction,
@@ -1099,7 +1157,7 @@ fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
             for pattern in raw_when.branch {
                 branch.push(BranchPattern::parse(&pattern)?);
             }
-            StepCondition { branch, event: raw_when.event }
+            StepCondition { branch, event: raw_when.event, status: raw_when.status }
         },
         None => StepCondition::default(),
     };
@@ -1125,6 +1183,11 @@ fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
     let timeout = match raw.timeout_secs {
         Some(secs) => StepTimeout::from_secs(name.as_str(), secs)?,
         None => StepTimeout::default(),
+    };
+
+    let max_attempts = match raw.max_attempts {
+        Some(attempts) => StepMaxAttempts::from_u32(name.as_str(), attempts)?,
+        None => StepMaxAttempts::default(),
     };
 
     let mut env = std::collections::BTreeMap::new();
@@ -1155,7 +1218,20 @@ fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
     let action = parse_step_action(name.as_str(), raw.command, raw.nix_run, raw.nix_shell)?;
     let sandbox = parse_sandbox(name.as_str(), raw.sandbox)?;
 
-    Ok(StepConfig { name, needs, when, arch, labels, timeout, env, secrets, action, sandbox })
+    Ok(StepConfig {
+        name,
+        needs,
+        when,
+        arch,
+        labels,
+        timeout,
+        max_attempts,
+        allow_failure: raw.allow_failure,
+        env,
+        secrets,
+        action,
+        sandbox,
+    })
 }
 
 fn parse_step_action(
@@ -1361,6 +1437,9 @@ struct RawStepConfig {
     #[serde(default)]
     labels: Vec<String>,
     timeout_secs: Option<u32>,
+    max_attempts: Option<u32>,
+    #[serde(default)]
+    allow_failure: bool,
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -1378,6 +1457,8 @@ struct RawStepCondition {
     branch: Vec<String>,
     #[serde(default)]
     event: Vec<TriggerEvent>,
+    #[serde(default)]
+    status: StepWhenStatus,
 }
 
 #[derive(serde::Deserialize)]
@@ -1788,5 +1869,91 @@ env = { GARIMPO_WORKER_TOKEN = "evil" }
         assert!(!crate::config::BranchPattern::parse("*").unwrap().matches(""));
         assert_eq!(crate::config::RunContext::push("").branch_name(), None);
         assert_eq!(crate::config::RunContext::push("refs/notes/commits").branch_name(), None);
+    }
+
+    #[test]
+    fn parses_step_retry_allow_failure_and_when_status_options() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "default-step"
+command = "echo ok"
+
+[[steps]]
+name = "flaky"
+max_attempts = 3
+allow_failure = true
+command = "echo flaky"
+
+[[steps]]
+name = "max-bound"
+max_attempts = 100
+command = "echo max"
+
+[[steps]]
+name = "on-fail"
+needs = ["flaky"]
+when = { status = "on_failure", branch = ["main"], event = ["push"] }
+command = "echo fail-hook"
+
+[[steps]]
+name = "cleanup"
+needs = ["flaky"]
+when = { status = "always" }
+command = "echo cleanup"
+"#;
+        let cfg = crate::config::CiConfig::parse_toml(toml).unwrap();
+        assert_eq!(cfg.steps.len(), 5);
+        assert_eq!(cfg.steps[0].max_attempts.get(), 1);
+        assert!(!cfg.steps[0].allow_failure);
+        assert_eq!(cfg.steps[0].when.status, crate::config::StepWhenStatus::OnSuccess);
+
+        assert_eq!(cfg.steps[1].max_attempts.get(), 3);
+        assert!(cfg.steps[1].allow_failure);
+        assert_eq!(cfg.steps[1].when.status, crate::config::StepWhenStatus::OnSuccess);
+
+        assert_eq!(cfg.steps[2].max_attempts.get(), 100);
+
+        assert_eq!(cfg.steps[3].when.status, crate::config::StepWhenStatus::OnFailure);
+        assert_eq!(cfg.steps[3].when.event, vec![crate::config::TriggerEvent::Push]);
+        assert!(cfg.steps[3].when.matches(&crate::config::RunContext::push("refs/heads/main")));
+        assert!(!cfg.steps[3].when.matches(&crate::config::RunContext::push("refs/heads/dev")));
+
+        assert_eq!(cfg.steps[4].when.status, crate::config::StepWhenStatus::Always);
+
+        let zero_attempts = "[[steps]]\nname = 'a'\nmax_attempts = 0\ncommand = 'true'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(zero_attempts),
+            Err(crate::config::ConfigError::InvalidMaxAttempts {
+                attempts: 0,
+                max_attempts: 100,
+                ..
+            })
+        ));
+
+        let over_attempts = "[[steps]]\nname = 'a'\nmax_attempts = 101\ncommand = 'true'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(over_attempts),
+            Err(crate::config::ConfigError::InvalidMaxAttempts {
+                attempts: 101,
+                max_attempts: 100,
+                ..
+            })
+        ));
+
+        let bad_status = "[[steps]]\nname = 'a'\nwhen = { status = 'never' }\ncommand = 'true'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(bad_status),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let unknown_when =
+            "[[steps]]\nname = 'a'\nwhen = { status = 'always', bogus = true }\ncommand = 'true'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(unknown_when),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
     }
 }

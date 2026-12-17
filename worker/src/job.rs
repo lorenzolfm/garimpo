@@ -2876,7 +2876,18 @@ fn plan_eval_jobs(
 
         let required_arch = proto_worker_arch_from_step_arch(step.arch, eval_job.required_arch)?;
         let required_labels = merge_labels(&eval_job.required_labels, &step.labels)?;
-        let spec_json = serde_json::json!({ "ci_toml_step": step_name }).to_string();
+        let mut spec = serde_json::Map::new();
+        spec.insert("ci_toml_step".to_owned(), serde_json::Value::String(step_name.to_owned()));
+        if step.allow_failure {
+            spec.insert("allow_failure".to_owned(), serde_json::Value::Bool(true));
+        }
+        if step.when.status != crate::config::StepWhenStatus::OnSuccess {
+            spec.insert(
+                "when_status".to_owned(),
+                serde_json::Value::String(step.when.status.as_str().to_owned()),
+            );
+        }
+        let spec_json = serde_json::Value::Object(spec).to_string();
         planned.push(crate::proto::NewJobInput {
             name: step_name.to_owned(),
             kind: Some(crate::proto::JobKindInput {
@@ -2886,7 +2897,7 @@ fn plan_eval_jobs(
             required_arch: Some(required_arch),
             required_labels,
             spec_json,
-            max_attempts: Some(1),
+            max_attempts: Some(step.max_attempts.get()),
         });
         included_steps.insert(step_name.to_owned());
         step_count += 1;
@@ -6095,6 +6106,46 @@ mod tests {
         assert_eq!(lint.spec_json, r#"{"ci_toml_step":"lint"}"#);
         let post_gate = planned.jobs.iter().find(|job| job.name == "post-gate").unwrap();
         assert_eq!(post_gate.depends_on, vec!["clippy".to_owned(), "lint".to_owned()]);
+        assert_eq!(post_gate.max_attempts, Some(1));
+
+        let recovery_cfg = crate::config::CiConfig::parse_toml(concat!(
+            "[nix]\n",
+            "enabled = false\n",
+            "[[steps]]\n",
+            "name = \"flaky\"\n",
+            "max_attempts = 3\n",
+            "allow_failure = true\n",
+            "command = \"echo flaky\"\n",
+            "[[steps]]\n",
+            "name = \"on-fail\"\n",
+            "needs = [\"flaky\"]\n",
+            "when = { status = \"on_failure\" }\n",
+            "command = \"echo fail\"\n",
+            "[[steps]]\n",
+            "name = \"cleanup\"\n",
+            "needs = [\"flaky\"]\n",
+            "when = { status = \"always\" }\n",
+            "command = \"echo cleanup\"\n",
+        ))
+        .unwrap();
+        let recovery_planned =
+            crate::job::plan_eval_jobs(&eval_job, &[], &recovery_cfg, &pr_ctx).unwrap();
+        let flaky = recovery_planned.jobs.iter().find(|job| job.name == "flaky").unwrap();
+        assert_eq!(flaky.max_attempts, Some(3));
+        let flaky_spec: serde_json::Value = serde_json::from_str(&flaky.spec_json).unwrap();
+        assert_eq!(flaky_spec["ci_toml_step"], "flaky");
+        assert_eq!(flaky_spec["allow_failure"], true);
+        assert!(flaky_spec.get("when_status").is_none());
+
+        let on_fail = recovery_planned.jobs.iter().find(|job| job.name == "on-fail").unwrap();
+        assert_eq!(on_fail.max_attempts, Some(1));
+        let on_fail_spec: serde_json::Value = serde_json::from_str(&on_fail.spec_json).unwrap();
+        assert_eq!(on_fail_spec["when_status"], "on_failure");
+        assert!(on_fail_spec.get("allow_failure").is_none());
+
+        let cleanup = recovery_planned.jobs.iter().find(|job| job.name == "cleanup").unwrap();
+        let cleanup_spec: serde_json::Value = serde_json::from_str(&cleanup.spec_json).unwrap();
+        assert_eq!(cleanup_spec["when_status"], "always");
     }
 
     #[tokio::test(flavor = "multi_thread")]

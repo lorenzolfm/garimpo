@@ -43,6 +43,7 @@ pub(crate) mod sql_functions {
             dependencies: diesel::sql_types::Array<
                 diesel::sql_types::Nullable<diesel::sql_types::Text>,
             >,
+            spec_json: diesel::sql_types::Jsonb,
             attempts: crate::schema::sql_types::NonNegativeSmallint,
             check_id: diesel::sql_types::Nullable<crate::schema::sql_types::PositiveBigint>,
             created: diesel::sql_types::Timestamptz,
