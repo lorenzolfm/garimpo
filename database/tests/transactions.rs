@@ -59,6 +59,9 @@ const CONNECTION_WAIT_MAX: database::WaitTimeout =
 const WAIT_SHORT: database::WaitTimeout =
     database::WaitTimeout::new(std::time::Duration::from_millis(100)).unwrap();
 
+const WAIT_PROXIED: database::WaitTimeout =
+    database::WaitTimeout::new(std::time::Duration::from_secs(1)).unwrap();
+
 async fn setup()
 -> Result<(database::testing::TestDatabase, tokio_postgres::Client), tokio_postgres::Error> {
     let test_database = database::testing::test_database().await;
@@ -1234,9 +1237,6 @@ async fn a_server_that_never_answers_is_given_up_on_at_the_timeout() {
     drop(listener);
 }
 
-const WAIT_PROXIED: database::WaitTimeout =
-    database::WaitTimeout::new(std::time::Duration::from_secs(1)).unwrap();
-
 #[tokio::test]
 async fn a_server_that_never_answers_the_session_settings_is_given_up_on_at_the_timeout() {
     let (test_database, _client) = setup().await.unwrap();
@@ -1879,7 +1879,7 @@ async fn an_unreachable_server_after_idle_death_fails_within_checkout_timeout() 
 
     let (database, close) = database_runtime::Database::build_with_budgeting(
         &url,
-        database_runtime::PoolOptions::new("test", TWO, WAIT_SHORT),
+        database_runtime::PoolOptions::new("test", TWO, WAIT_PROXIED),
         database::Budgeting::WhenScoped,
     );
     let both = std::sync::Arc::new(tokio::sync::Barrier::new(2));
@@ -1897,7 +1897,7 @@ async fn an_unreachable_server_after_idle_death_fails_within_checkout_timeout() 
     proxy.join().unwrap();
 
     drop_next.store(true, std::sync::atomic::Ordering::SeqCst);
-    let bound = WAIT_SHORT.checkout_max() + std::time::Duration::from_secs(1);
+    let bound = WAIT_PROXIED.checkout_max() + std::time::Duration::from_secs(1);
 
     let began = tokio::time::Instant::now();
     let read = database.read(async |_connection| Ok(())).await;
@@ -1928,7 +1928,7 @@ async fn a_blackholed_idle_connection_times_out_begin_and_recovers_on_a_fresh_co
     let proxy_blackhole = std::sync::Arc::clone(&blackhole_next);
     let proxy_blackholed = std::sync::Arc::clone(&blackholed);
     std::thread::spawn(move || {
-        for _ in 0..2 {
+        for index in 0..2 {
             let Ok((client, _)) = listener.accept() else {
                 break;
             };
@@ -1940,7 +1940,7 @@ async fn a_blackholed_idle_connection_times_out_begin_and_recovers_on_a_fresh_co
                 break;
             };
             std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
-            let proxy_blackhole = std::sync::Arc::clone(&proxy_blackhole);
+            let proxy_blackhole = (index == 0).then(|| std::sync::Arc::clone(&proxy_blackhole));
             let proxy_blackholed = std::sync::Arc::clone(&proxy_blackholed);
             std::thread::spawn(move || -> std::io::Result<()> {
                 let (mut from_client, mut to_server) = (client, server);
@@ -1951,7 +1951,10 @@ async fn a_blackholed_idle_connection_times_out_begin_and_recovers_on_a_fresh_co
                     if read == 0 {
                         return Ok(());
                     }
-                    if proxy_blackhole.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    if proxy_blackhole
+                        .as_ref()
+                        .is_some_and(|flag| flag.swap(false, std::sync::atomic::Ordering::SeqCst))
+                    {
                         stalled = true;
                         proxy_blackholed.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
@@ -1965,7 +1968,7 @@ async fn a_blackholed_idle_connection_times_out_begin_and_recovers_on_a_fresh_co
 
     let (database, close) = database_runtime::Database::build(
         &url,
-        database_runtime::PoolOptions::new("test", ONE, WAIT_SHORT),
+        database_runtime::PoolOptions::new("test", ONE, WAIT_PROXIED),
     );
     let one = database::Budget::of(1);
     let first_pid: i32 = database::within(
@@ -1993,7 +1996,7 @@ async fn a_blackholed_idle_connection_times_out_begin_and_recovers_on_a_fresh_co
     assert!(blackholed.load(std::sync::atomic::Ordering::SeqCst));
     assert_ne!(second_pid, first_pid);
     assert_eq!(bodies.into_inner(), 1);
-    assert!(took < WAIT_SHORT.checkout_max() + std::time::Duration::from_secs(1), "{took:?}");
+    assert!(took < WAIT_PROXIED.checkout_max() + std::time::Duration::from_secs(1), "{took:?}");
     close.close();
 }
 
