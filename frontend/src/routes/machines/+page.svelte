@@ -686,7 +686,7 @@
                         aria-invalid={activeEditErrors?.fieldErrors.maxConcurrency
                           ? "true"
                           : undefined}
-                        class="w-20"
+                        class="max-w-20"
                       />
                     </div>
                     <div class="flex items-center gap-2">
@@ -704,7 +704,7 @@
                         maxlength={LABELS_INPUT_MAX}
                         bind:value={row.labels}
                         aria-invalid={activeEditErrors?.fieldErrors.labels ? "true" : undefined}
-                        class="w-64"
+                        class="max-w-64"
                       />
                     </div>
                   </div>

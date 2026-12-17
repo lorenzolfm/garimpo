@@ -7,7 +7,7 @@ export { default as FormField } from "./FormField.svelte";
 export { default as LiveRefreshControl } from "./LiveRefreshControl.svelte";
 export { default as PageHeader } from "./PageHeader.svelte";
 export { default as SectionHeading } from "./SectionHeading.svelte";
-export { default as Select } from "./Select.svelte";
+export { default as Select } from "./SelectField.svelte";
 export { default as SelectField } from "./SelectField.svelte";
 export { default as SelectInput } from "./SelectInput.svelte";
 export { default as StatusBadge } from "./StatusBadge.svelte";

@@ -125,7 +125,7 @@
       </caption>
       <thead class={style.thead}>
         <tr>
-          {#each columns as column (column.label)}
+          {#each columns as column}
             <th
               scope="col"
               class={[style.headerCell, resolveAlignClass(column.align), column.class]}

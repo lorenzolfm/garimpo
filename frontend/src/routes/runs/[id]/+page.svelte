@@ -605,7 +605,7 @@
                bg-surface-header/60 px-5 py-3"
       >
         <div class="flex flex-wrap items-center gap-2.5">
-          <span class="font-mono text-sm font-semibold text-fg-primary">{job.name}</span>
+          <h2 class="font-mono text-sm font-semibold wrap-anywhere text-fg-primary">{job.name}</h2>
           <StatusBadge
             tone={stateTone(job.state)}
             label={jobStateLabel(job.state)}

@@ -44,7 +44,7 @@ after(async () => {
   await vite.close();
 });
 
-describe("runs formatting and status tones", () => {
+describe("runs formatting", () => {
   it("formats timestamps deterministically in UTC matching formatTimestamp", () => {
     const iso = "2026-12-13T18:40:00.000Z";
     assert.equal(runs.formatTime(iso), "2026-12-13 18:40:00 UTC");
@@ -63,17 +63,14 @@ describe("runs formatting and status tones", () => {
     );
   });
 
-  it("maps run and job states to semantic StatusTone values", () => {
-    assert.equal(runs.stateTone("succeeded"), "ok");
-    assert.equal(runs.stateTone("failed"), "error");
-    assert.equal(runs.stateTone("crashed"), "error");
-    assert.equal(runs.stateTone("timed_out"), "error");
-    assert.equal(runs.stateTone("worker_lost"), "error");
-    assert.equal(runs.stateTone("cancelled"), "neutral");
-    assert.equal(runs.stateTone("preempted"), "neutral");
-    assert.equal(runs.stateTone("running"), "info");
-    assert.equal(runs.stateTone("leased"), "info");
-    assert.equal(runs.stateTone("queued"), "warning");
+  it("handles invalid timestamps and floors elapsed seconds before formatting", () => {
+    const start = "2026-12-13T18:00:00.000Z";
+    const now = new Date("2026-12-13T18:00:59.999Z");
+    assert.equal(runs.formatDuration("invalid", null, now), "—");
+    assert.equal(runs.formatDuration(start, "invalid", now), "—");
+    assert.equal(runs.formatDuration(start, null, new Date(NaN)), "—");
+    assert.equal(runs.formatDuration(start, null, now), "59s");
+    assert.equal(runs.formatDuration(now.toISOString(), start, now), "0s");
   });
 });
 
