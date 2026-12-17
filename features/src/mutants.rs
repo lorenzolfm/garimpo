@@ -31,7 +31,7 @@ pub struct Comparison {
     pub newly_missed: std::collections::BTreeSet<artifacts::mutants::MutantKey>,
 }
 
-async fn load_report(
+pub(crate) async fn load_report(
     connection: &mut database::ReadConnection<'_>,
     job: &database::queries::runs::JobRow,
 ) -> Result<Option<artifacts::mutants::MutationReport>, database::Error> {

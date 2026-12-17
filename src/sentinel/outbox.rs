@@ -349,7 +349,7 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
 }
 
 impl crate::outbox::Prepared for features::sentinel::webhook::TriageNotification {
-    const TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const TRANSACTIONS: database::Budget = database::Budget::of(2);
     type Plan = Option<features::sentinel::CommitSweepInput>;
 
     async fn prepare(

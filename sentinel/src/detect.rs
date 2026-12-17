@@ -396,3 +396,51 @@ pub fn active_alerts_for(
     assert!(active.len() <= requested.len());
     active
 }
+
+#[must_use]
+pub fn test_signal(
+    probe: &crate::config::TestProbe,
+    repo: &crate::config::Repo,
+    signal: crate::finding::TestSignal,
+) -> crate::finding::Finding {
+    let subject = crate::finding::Subject::from_label(Some(&probe.project));
+    let mut identity = vec![("repo".to_owned(), repo.key())];
+    let (kind, severity, title) = match &signal {
+        crate::finding::TestSignal::Crash { signature, target, crash_kind, .. } => {
+            identity.push(("signature".to_owned(), signature.clone()));
+            (
+                crate::finding::ProbeKind::Crash,
+                crate::finding::Severity::Critical,
+                format!("Fuzz {crash_kind} in {target}"),
+            )
+        },
+        crate::finding::TestSignal::Mutants { file, function, .. } => {
+            identity.push(("file".to_owned(), file.clone()));
+            identity.push(("function".to_owned(), function.clone()));
+            (
+                crate::finding::ProbeKind::Mutants,
+                crate::finding::Severity::Warning,
+                format!("Surviving mutants in {function} ({file})"),
+            )
+        },
+        crate::finding::TestSignal::Failures { target, runs } => {
+            identity.push(("target".to_owned(), target.clone()));
+            (
+                crate::finding::ProbeKind::Failures,
+                crate::finding::Severity::Warning,
+                format!("{} consecutive failures in {target}", runs.len()),
+            )
+        },
+    };
+    let fingerprint = crate::fingerprint::Fingerprint::of(kind, &probe.name, &subject, &identity);
+    crate::finding::Finding::from_parts(
+        fingerprint,
+        probe.name.clone(),
+        kind,
+        subject,
+        severity,
+        &title,
+        None,
+        crate::finding::Evidence::Test { repo: repo.clone(), signal },
+    )
+}

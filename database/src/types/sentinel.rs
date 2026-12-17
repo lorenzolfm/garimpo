@@ -21,6 +21,9 @@ crate::types::ci::sql_enum! {
         Metric => "metric",
         Logs => "logs",
         Alert => "alert",
+        Failures => "failures",
+        Mutants => "mutants",
+        Crash => "crash",
     }
 }
 

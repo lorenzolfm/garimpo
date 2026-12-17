@@ -255,6 +255,19 @@ fn resolve_crash_meta(
         .or_else(|| log_fallback.and_then(|parsed| parsed.error_summary.clone()));
 
     let mut stack_lines = json_string_vec(&artifact.metadata_json, "stack_lines");
+    let signature = json_str(&artifact.metadata_json, "signature").map_or_else(
+        || {
+            artifacts::libfuzzer::crash_signature(
+                &target_name,
+                kind,
+                persisted_error_summary,
+                &stack_lines,
+                &sha256_hex,
+            )
+        },
+        str::to_owned,
+    );
+
     if stack_lines.is_empty()
         && let Some(parsed) = log_fallback
     {
@@ -269,19 +282,6 @@ fn resolve_crash_meta(
     {
         stack_lines.push(summary.clone());
     }
-
-    let signature = json_str(&artifact.metadata_json, "signature").map_or_else(
-        || {
-            artifacts::libfuzzer::crash_signature(
-                &target_name,
-                kind,
-                persisted_error_summary,
-                &[],
-                &sha256_hex,
-            )
-        },
-        str::to_owned,
-    );
 
     ResolvedCrashMeta {
         target_name,
@@ -904,95 +904,20 @@ pub async fn get_crash_report(
             });
         }
 
-        let repo_url =
-            format!("https://github.com/{}/{}", &*project.github_owner, &*project.github_repo);
         let commit_sha = run.head_sha.to_string();
-        let commit_url = format!("{repo_url}/commit/{commit_sha}");
-        let crash_path = resolve_safe_crash_path(&found.artifact.relative_path, &resolved.filename);
-        let sha256_parsed = artifacts::layout::Sha256Hex::parse(&resolved.sha256_hex)
-            .unwrap_or_else(|_| unreachable!("32-byte digest formats to 64 hex chars"));
-        let report_target =
-            if artifacts::report::format_run_command_for_path(&resolved.target_name, &crash_path)
-                .is_ok()
-            {
-                resolved.target_name.as_str()
-            } else {
-                "fuzz_target"
-            };
+        let commit_url = format!(
+            "https://github.com/{}/{}/commit/{commit_sha}",
+            &*project.github_owner, &*project.github_repo
+        );
+        let Reproduction { reproducer_command, inline_reproducer_script, regression_test } =
+            reproduce(&project, &run, &found.artifact, &resolved, found.payload.as_deref());
 
-        let bounded_summary = resolved.error_summary.as_deref().map(|summary| {
-            truncate_utf8_bytes(summary, artifacts::report::ERROR_SUMMARY_BYTES_MAX)
+        let payload_preview = found.payload.as_deref().map(|bytes| {
+            artifacts::report::format_payload_preview(
+                bytes,
+                artifacts::report::PreviewByteLimit::DEFAULT_PREVIEW,
+            )
         });
-
-        let (reproducer_command, inline_reproducer_script, regression_test, payload_preview) =
-            if let Some(bytes) = found.payload.as_deref() {
-                match artifacts::report::CrashReportInput::new(
-                    artifacts::report::CrashReportParams {
-                        project_slug: &project.slug,
-                        repo_url: &repo_url,
-                        commit_sha: &commit_sha,
-                        target: report_target,
-                        kind: resolved.kind,
-                        sha256: &sha256_parsed,
-                        crash_path: &crash_path,
-                        error_summary: bounded_summary,
-                        crash_bytes: bytes,
-                    },
-                ) {
-                    Ok(report_input) => {
-                        let cmd = artifacts::report::format_reproducer_command(&report_input);
-                        let test = artifacts::report::render_regression_test(&report_input);
-                        let preview = artifacts::report::format_payload_preview(
-                            bytes,
-                            artifacts::report::PreviewByteLimit::DEFAULT_PREVIEW,
-                        );
-                        (
-                            cmd.run_command().to_owned(),
-                            cmd.inline_script().map(str::to_owned),
-                            test,
-                            Some(preview),
-                        )
-                    },
-                    Err(error) => {
-                        tracing::warn!(%error, "falling back to path-only crash report rendering");
-                        let cmd = artifacts::report::format_run_command_for_path(
-                            report_target,
-                            &crash_path,
-                        )
-                        .unwrap_or_else(|_| {
-                            unreachable!("report_target and crash_path are pre-validated")
-                        });
-                        let test = artifacts::report::render_regression_test_for_path(
-                            report_target,
-                            resolved.kind,
-                            &sha256_parsed,
-                            &crash_path,
-                        )
-                        .unwrap_or_else(|_| {
-                            unreachable!("report_target and crash_path are pre-validated")
-                        });
-                        let preview = artifacts::report::format_payload_preview(
-                            bytes,
-                            artifacts::report::PreviewByteLimit::DEFAULT_PREVIEW,
-                        );
-                        (cmd, None, test, Some(preview))
-                    },
-                }
-            } else {
-                let cmd =
-                    artifacts::report::format_run_command_for_path(report_target, &crash_path)
-                        .unwrap_or_else(|_| {
-                            unreachable!("report_target and crash_path are pre-validated")
-                        });
-                let test = artifacts::report::render_regression_test_for_path(
-                    report_target,
-                    resolved.kind,
-                    &sha256_parsed,
-                    &crash_path,
-                )
-                .unwrap_or_else(|_| unreachable!("report_target and crash_path are pre-validated"));
-                (cmd, None, test, None)
-            };
 
         let group_acknowledged_at = if all_matching_acked {
             assert!(latest_ack.is_some());
@@ -1026,4 +951,147 @@ pub async fn get_crash_report(
         })))
     })
     .await
+}
+
+struct Reproduction {
+    reproducer_command: String,
+    inline_reproducer_script: Option<String>,
+    regression_test: String,
+}
+
+fn reproduce(
+    project: &database::queries::projects::ProjectRow,
+    run: &database::queries::runs::RunRow,
+    artifact: &database::queries::runs::JobArtifactRow,
+    resolved: &ResolvedCrashMeta,
+    payload: Option<&[u8]>,
+) -> Reproduction {
+    let repo_url =
+        format!("https://github.com/{}/{}", &*project.github_owner, &*project.github_repo);
+    let commit_sha = run.head_sha.to_string();
+
+    let crash_path = resolve_safe_crash_path(&artifact.relative_path, &resolved.filename);
+    let sha256_parsed = artifacts::layout::Sha256Hex::parse(&resolved.sha256_hex)
+        .unwrap_or_else(|_| unreachable!("32-byte digest formats to 64 hex chars"));
+    let report_target =
+        if artifacts::report::format_run_command_for_path(&resolved.target_name, &crash_path)
+            .is_ok()
+        {
+            resolved.target_name.as_str()
+        } else {
+            "fuzz_target"
+        };
+
+    let bounded_summary = resolved
+        .error_summary
+        .as_deref()
+        .map(|summary| truncate_utf8_bytes(summary, artifacts::report::ERROR_SUMMARY_BYTES_MAX));
+
+    if let Some(bytes) = payload {
+        match artifacts::report::CrashReportInput::new(artifacts::report::CrashReportParams {
+            project_slug: &project.slug,
+            repo_url: &repo_url,
+            commit_sha: &commit_sha,
+            target: report_target,
+            kind: resolved.kind,
+            sha256: &sha256_parsed,
+            crash_path: &crash_path,
+            error_summary: bounded_summary,
+            crash_bytes: bytes,
+        }) {
+            Ok(input) => {
+                let cmd = artifacts::report::format_reproducer_command(&input);
+                return Reproduction {
+                    reproducer_command: cmd.run_command().to_owned(),
+                    inline_reproducer_script: cmd.inline_script().map(str::to_owned),
+                    regression_test: artifacts::report::render_regression_test(&input),
+                };
+            },
+            Err(error) => {
+                tracing::warn!(%error, "falling back to path-only crash report rendering");
+            },
+        }
+    }
+    let reproducer_command =
+        artifacts::report::format_run_command_for_path(report_target, &crash_path)
+            .unwrap_or_else(|_| unreachable!("report_target and crash_path are pre-validated"));
+    let regression_test = artifacts::report::render_regression_test_for_path(
+        report_target,
+        resolved.kind,
+        &sha256_parsed,
+        &crash_path,
+    )
+    .unwrap_or_else(|_| unreachable!("report_target and crash_path are pre-validated"));
+    Reproduction { reproducer_command, inline_reproducer_script: None, regression_test }
+}
+
+pub(crate) struct CrashSignals {
+    pub signals: Vec<sentinel::finding::TestSignal>,
+    pub incomplete: bool,
+}
+
+pub(crate) async fn crash_signals(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::projects::ProjectRow,
+    targets: &[database::queries::projects::TargetRow],
+) -> Result<CrashSignals, database::Error> {
+    let artifacts = database::queries::fuzz::list_unacknowledged_project_crash_artifacts(
+        connection, project.id,
+    )
+    .await?;
+    let mut incomplete = artifacts.more_after().is_some();
+    let artifacts = artifacts.into_rows();
+    let targets_by_id = targets.iter().map(|row| (row.id, row.name.as_str().to_owned())).collect();
+    let ids: Vec<_> = artifacts.iter().map(|row| row.job_id).collect();
+    let jobs: std::collections::BTreeMap<_, _> =
+        database::queries::fuzz::list_jobs_by_ids(connection, &ids)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+    let ids: Vec<_> = jobs.values().map(|row| row.run_id).collect();
+    let runs: std::collections::BTreeMap<_, _> =
+        database::queries::fuzz::list_runs_by_ids(connection, &ids)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut signals = Vec::new();
+    for artifact in artifacts {
+        let Some(job) = jobs.get(&artifact.job_id) else {
+            incomplete = true;
+            continue;
+        };
+        if job.kind != database::types::JobKind::Fuzz {
+            continue;
+        }
+        let Some(run) = runs.get(&job.run_id) else {
+            incomplete = true;
+            continue;
+        };
+        let resolved = resolve_crash_meta(&artifact, job, &targets_by_id, None);
+        if !seen.insert(resolved.signature.clone()) {
+            continue;
+        }
+        let payload = if usize::try_from(*artifact.size_bytes)
+            .is_ok_and(|size| size <= artifacts::report::DEFAULT_PREVIEW_BYTES_MAX)
+        {
+            database::queries::runs::artifact_payload(connection, &artifact).await?
+        } else {
+            None
+        };
+        let report = reproduce(project, run, &artifact, &resolved, payload.as_deref());
+        signals.push(sentinel::finding::TestSignal::Crash {
+            target: resolved.target_name,
+            crash_kind: resolved.kind.as_str().to_owned(),
+            commit: run.head_sha.to_string(),
+            signature: resolved.signature,
+            reproducer: report.inline_reproducer_script.unwrap_or(report.reproducer_command),
+            regression_test: report.regression_test,
+        });
+    }
+    assert_eq!(signals.len(), seen.len());
+    assert!(signals.len() <= usize::from(database::queries::fuzz::PROJECT_CRASHES_MAX));
+    Ok(CrashSignals { signals, incomplete })
 }

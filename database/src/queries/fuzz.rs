@@ -203,9 +203,9 @@ pub async fn list_project_crash_artifacts(
 }
 
 pub async fn list_unacknowledged_project_crash_artifacts(
-    connection: &mut crate::WriteConnection<'_>,
+    connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
-) -> Result<Vec<crate::queries::runs::JobArtifactRow>, crate::Error> {
+) -> Result<crate::Page<crate::queries::runs::JobArtifactRow>, crate::Error> {
     crate::schema::job_artifacts::table
         .inner_join(crate::schema::jobs::table.inner_join(crate::schema::runs::table))
         .filter(
@@ -216,7 +216,7 @@ pub async fn list_unacknowledged_project_crash_artifacts(
         )
         .order(crate::schema::job_artifacts::id.desc())
         .select(crate::queries::runs::JobArtifactRow::as_select())
-        .load_up_to(connection, PROJECT_CRASHES_MAX_NZ)
+        .load_page(connection, PROJECT_CRASHES_MAX_NZ)
         .await
 }
 

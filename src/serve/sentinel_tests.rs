@@ -125,6 +125,15 @@ fn handle_github(state: &std::sync::Mutex<MockState>, req: &RecordedRequest) -> 
     if req.method == "GET" && req.target == "/user" {
         return (200, r#"{"login":"sentinel-bot"}"#.to_owned());
     }
+    if req.method == "POST" && req.target == "/repos/acme/default/issues" {
+        return (
+            201,
+            r#"{"number":1,"html_url":"https://github.com/acme/default/issues/1"}"#.to_owned(),
+        );
+    }
+    if req.method == "GET" && req.target.starts_with("/repos/acme/default/issues?") {
+        return (200, "[]".to_owned());
+    }
     if req.method == "GET" && req.target.starts_with("/repos/acme/ops/issues?") {
         let items: Vec<serde_json::Value> = guard
             .issues
@@ -1088,7 +1097,9 @@ min_active_minutes = 0
     send_alert(&harness.router, &sibling).await;
     wait_for_webhook_sql(
         &db,
-        "SELECT NOT EXISTS (SELECT FROM outbox WHERE address = 'sentinel-webhook-triage')",
+        "SELECT NOT EXISTS (
+            SELECT FROM outbox WHERE address IN ('sentinel-webhook-triage', 'sentinel-github-write')
+         )",
     )
     .await;
     let detail = harness
@@ -1331,5 +1342,163 @@ min_active_minutes = 0
         .filter(|req| req.method == "PATCH" && req.body.contains("open"))
         .count();
     assert_eq!(reopened, 1);
+    harness.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn target_streaks_use_the_project_ledger_and_share_the_sweep_budget() {
+    let config = r#"
+[sentinel]
+default_repo = "acme/default"
+max_opened_per_sweep = 1
+
+[[test_probe]]
+name = "tests"
+project = "sample"
+consecutive_failures = 2
+
+[[alert_probe]]
+name = "alerts"
+min_active_minutes = 0
+"#;
+    let mut harness = SentinelHarness::start(config, "[]".to_owned()).await;
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    db.batch_execute(
+        "INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
+            installation_id, default_branch, visibility, trusted_authors_only, trusted_authors,
+            allow_forks, default_labels, enabled, created_at, updated_at)
+         VALUES (uuidv7(), 'sample', 'acme', 'ops', 1001, 42, 'main', 'private', false,
+            '{}', false, '{}', true, now(), now());
+         INSERT INTO targets (public_id, project_id, name, kind, cpu_millicores, memory_mib,
+            default_duration_seconds, enabled, created_at, updated_at)
+         SELECT uuidv7(), id, 'reader', 'fuzz', 1000, 512, 300, true, now(), now() FROM projects;
+         INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
+         VALUES (decode(repeat('aa', 32), 'hex'), '{ci}', now(), now() + interval '1 hour', now());
+         INSERT INTO workers (name, paired_from_token_id, token_sha256, status, os, arch,
+            cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
+            cap_docker, cap_attic, labels, max_concurrency, paused, accepting_work,
+            created_at, last_heartbeat_at)
+         SELECT 'builder', id, decode(repeat('bb', 32), 'hex'), 'online', 'linux', 'x86_64',
+            4, 8192, 16384, true, true, true, false, false, '{ci}', 1, false, true,
+            now(), now() FROM pairing_tokens;",
+    )
+    .await
+    .unwrap();
+    for (index, state) in ["failed", "crashed", "failed", "failed", "failed"].iter().enumerate() {
+        db.execute(
+            "WITH run AS (
+                INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha,
+                    actor, state, version, created_at, started_at, finished_at, updated_at)
+                SELECT uuidv7(), id, 'schedule', 'refs/heads/main', repeat('a', 40), 'acme',
+                    'failed', 1, now(), now(), now(), now() FROM projects RETURNING id
+             )
+             INSERT INTO jobs (public_id, run_id, target_id, name, kind, depends_on,
+                required_arch, required_labels, spec_json, state, attempt, max_attempts,
+                worker_id, lease_id, summary_json, created_at, started_at, finished_at, updated_at)
+             SELECT uuidv7(), run.id, targets.id, 'fuzz:reader', 'fuzz', '{}', 'x86_64',
+                '{}', '{}', $1::text::job_state, 1, 1, workers.id, 1, '{}', now(), now(), now(),
+                now() FROM run, targets, workers",
+            &[state],
+        )
+        .await
+        .unwrap();
+        if index == 1 || index == 2 {
+            db.batch_execute(
+                "INSERT INTO jobs (public_id, run_id, target_id, name, kind, depends_on,
+                    required_arch, required_labels, spec_json, state, attempt, max_attempts,
+                    worker_id, lease_id, summary_json, created_at, started_at, finished_at,
+                    updated_at)
+                 SELECT uuidv7(), run_id, target_id, 'retry', kind, depends_on, required_arch,
+                    required_labels, spec_json, 'failed', 1, 1, worker_id, 1, '{}',
+                    now(), now(), now(), now() FROM jobs ORDER BY id DESC LIMIT 1",
+            )
+            .await
+            .unwrap();
+        }
+        if index == 2 {
+            db.batch_execute(
+                "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, size_bytes,
+                    sha256, metadata_json, created_at, acknowledged_at)
+                 SELECT uuidv7(), id, 'crash', 'crash-input', 1, decode(repeat('aa', 32), 'hex'),
+                    '{}', now(), now() FROM jobs WHERE name = 'fuzz:reader'
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .await
+            .unwrap();
+        }
+        if index == 4 {
+            harness.mocks.set_alerts(alerts_json(&[("DiskFull", "db", "critical")]));
+        }
+        let sweep =
+            harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+        assert_eq!(sweep.probe_failures, 0);
+        if index < 4 {
+            assert_eq!(sweep.findings_observed, 0);
+            continue;
+        }
+        assert_eq!(sweep.findings_observed, 2);
+        let tally = sweep.tally.unwrap();
+        assert_eq!((tally.opened, tally.held), (1, 1));
+        let held = sweep
+            .actions
+            .iter()
+            .find(|action| action.kind == i32::from(crate::proto::SentinelActionKind::Hold))
+            .unwrap();
+        let detail = harness
+            .wait_for_state(&held.fingerprint, crate::proto::SentinelFindingState::Held)
+            .await;
+        let finding = detail.finding.unwrap();
+        assert_eq!(finding.kind, i32::from(crate::proto::SentinelProbeKind::Failures));
+        assert!(finding.title.contains("fuzz:reader"));
+        harness.mocks.set_alerts("[]".to_owned());
+        let next =
+            harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+        assert_eq!(next.findings_observed, 1);
+        assert_eq!(next.tally.unwrap().opened, 1);
+        let detail = harness
+            .wait_for_state(&held.fingerprint, crate::proto::SentinelFindingState::Open)
+            .await;
+        assert_eq!(detail.finding.unwrap().issue_repo.as_deref(), Some("acme/ops"));
+    }
+    assert!(
+        harness
+            .mocks
+            .github_requests()
+            .iter()
+            .any(|request| request.target.starts_with("/repos/acme/ops/issues?"))
+    );
+    for update in [
+        "UPDATE sentinel_findings SET issue_repo = 'acme/default' WHERE kind = 'failures'",
+        "UPDATE sentinel_findings SET kind = 'mutants' WHERE kind = 'failures'",
+    ] {
+        let error = db.execute(update, &[]).await.unwrap_err();
+        assert_eq!(error.as_db_error().unwrap().constraint(), Some("sentinel_test_evidence"));
+    }
+    db.batch_execute(
+        "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch,
+            required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id,
+            summary_json, created_at, started_at, finished_at, updated_at)
+         SELECT uuidv7(), run_id, 'mutation:lost', 'mutation', '{}', required_arch, '{}', '{}',
+            'succeeded', 1, 1, worker_id, 1, '{}', now(), now(), now(), now()
+         FROM jobs ORDER BY id DESC LIMIT 1",
+    )
+    .await
+    .unwrap();
+    let partial =
+        harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+    assert_eq!(partial.probe_failures, 1);
+    assert_eq!(partial.findings_observed, 1);
+    db.execute("UPDATE targets SET enabled = false", &[]).await.unwrap();
+    let absent =
+        harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+    assert_eq!(absent.probe_failures, 1);
+    assert_eq!(absent.findings_observed, 0);
+    let row = db
+        .query_one("SELECT absent_sweeps FROM sentinel_findings WHERE kind = 'failures'", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, i32>(0), 0);
     harness.stop().await;
 }

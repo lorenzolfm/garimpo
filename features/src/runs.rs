@@ -578,6 +578,7 @@ pub async fn acknowledge_crash_with_group(
                     connection, project_id,
                 )
                 .await?;
+                let unacked = unacked.rows();
                 let mut job_ids: Vec<database::types::JobId> =
                     unacked.iter().map(|item| item.job_id).collect();
                 job_ids.sort_unstable();
