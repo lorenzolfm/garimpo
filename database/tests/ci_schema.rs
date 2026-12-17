@@ -279,10 +279,10 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
-        "succeeded run transitioning back to running",
+        "succeeded run transitioning to failed",
         "UPDATE runs SET state = 'running', started_at = created_at, version = 2;
          UPDATE runs SET state = 'succeeded', finished_at = created_at, version = 3;
-         UPDATE runs SET state = 'running', finished_at = NULL, version = 4",
+         UPDATE runs SET state = 'failed', finished_at = created_at, version = 4",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
@@ -386,14 +386,14 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
-        "succeeded job reset back to queued",
+        "succeeded job transitioning directly to running",
         "UPDATE jobs SET state = 'leased', attempt = 1, worker_id = (SELECT id FROM workers),
            lease_id = 1, lease_expires_at = created_at + INTERVAL '1 minute';
          UPDATE jobs SET state = 'running', started_at = created_at;
          UPDATE jobs SET state = 'succeeded', lease_expires_at = NULL, finished_at = created_at,
            exit_code = 0;
-         UPDATE jobs SET state = 'queued', worker_id = NULL, started_at = NULL, finished_at = NULL,
-           exit_code = NULL",
+         UPDATE jobs SET state = 'running', lease_expires_at = created_at + INTERVAL '2 minutes',
+           finished_at = NULL, exit_code = NULL",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
