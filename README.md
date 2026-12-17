@@ -44,6 +44,36 @@ branch has no previous tip.
 
 See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` reference and machine enrollment commands.
 
+## MCP access
+
+Connect to `/mcp` on `MCP_SOCKET` with a bearer token. Mint a separate token for each agent.
+Use `--scope read` for inspection or `--scope write` to include the four actions below.
+
+```sh
+garimpo admin mcp-token create --name ci-repair --scope write --ttl 7d
+garimpo admin mcp-token list
+garimpo admin mcp-token revoke --name ci-repair
+```
+
+| Tool | String arguments | Effect |
+| --- | --- | --- |
+| `trigger_run` | `project` (slug or public ID), `ref` (branch or full SHA) | Start CI |
+| `rerun_job` | `job_id` (numeric or public ID) | Requeue an eligible job |
+| `cancel_run` | `run_id` (numeric or public ID) | Cancel an active run |
+| `acknowledge_crash` | `artifact_id` (public ID from `list_crashes`) | Acknowledge one crash |
+
+Each action returns the affected `run_id`. Triggers and reruns share a rolling budget of ten
+successful calls per token per hour. Set `MCP_RUNS_PER_HOUR` to a positive integer to change it.
+The server seals the token name, tool and arguments in the admin log and records a result code.
+The run page shows the 50 most recent successful actions with the agent's name.
+
+A trigger requires an enabled project and GitHub App access. Garimpo checks the repository ID
+and ref on GitHub, pins the commit and uses the same initial job as a push. It also requires a
+signed push webhook for that commit in the project repository. For a branch, the push must match
+the branch too. The sender must still appear in both `GITHUB_TRUSTED_SENDERS` and the project's
+trusted authors. Push records start when this version is deployed, so older commits without a
+record are refused. An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
+
 ## Documents
 
 - [2026-12-12 Merged CI Audit & Architecture Findings](docs/audit-2026-12-12.md) — empirical data across active repos, root causes (merged from both Antigravity and Claude Code analyses), option comparison, and execution roadmap.

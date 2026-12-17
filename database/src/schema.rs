@@ -666,6 +666,21 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::GitCommit;
+    use super::sql_types::GitRefName;
+    use super::sql_types::GithubActor;
+
+    github_trusted_pushes (github_repo_id, head_sha, ref_name) {
+        github_repo_id -> PositiveBigint,
+        head_sha -> GitCommit,
+        ref_name -> GitRefName,
+        sender -> GithubActor,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonEmptyText;
 
     github_webhook_deliveries (delivery_id) {
@@ -823,6 +838,16 @@ diesel::table! {
         blind_index -> KeyCheckBlindIndex,
         totp -> SealedTotp,
         admin_log -> SealedAdminLog,
+    }
+}
+
+diesel::table! {
+    mcp_run_actions (admin_log_id) {
+        admin_log_id -> Int8,
+        token_id -> Int8,
+        run_id -> Int8,
+        tool -> Text,
+        at -> Timestamptz,
     }
 }
 
@@ -1262,6 +1287,9 @@ diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));
 diesel::joinable!(jobs -> targets (target_id));
 diesel::joinable!(jobs -> workers (worker_id));
+diesel::joinable!(mcp_run_actions -> admin_logs (admin_log_id));
+diesel::joinable!(mcp_run_actions -> mcp_tokens (token_id));
+diesel::joinable!(mcp_run_actions -> runs (run_id));
 diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
 diesel::joinable!(project_secrets -> projects (project_id));

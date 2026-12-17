@@ -127,6 +127,7 @@ async fn serve(
         grpc_socket,
         rest_socket,
         mcp_socket,
+        mcp_runs_per_hour,
         admin_grpc_socket,
         cache,
         webhook,
@@ -207,7 +208,18 @@ async fn serve(
             let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned;
             lister
         });
-    let mcp_state = handlers::mcp::McpState::new(databases.public.pool());
+    let mcp_state = handlers::mcp::McpState::new(databases.public.pool(), cipher.clone())
+        .with_writes(features::mcp::WriteSettings {
+            runs_per_hour: mcp_runs_per_hour,
+            github: github_client
+                .clone()
+                .map(|client| -> std::sync::Arc<dyn features::mcp::RefResolver> { client }),
+            trusted_senders: webhook
+                .as_ref()
+                .map_or_else(features::github::TrustedSenders::default_owner, |config| {
+                    config.trusted_senders.clone()
+                }),
+        });
     let cache_cipher = std::sync::Arc::clone(&cipher);
     let cache_store = match cache.as_ref() {
         Some(crate::environment::CacheSettings { dir, .. }) => {

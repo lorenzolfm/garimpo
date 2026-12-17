@@ -23,6 +23,7 @@ pub mod fuzz;
 pub mod github_webhook_deliveries;
 pub mod insights;
 pub mod key_checks;
+pub mod mcp_actions;
 pub mod mcp_read;
 pub mod mcp_tokens;
 pub mod metrics;

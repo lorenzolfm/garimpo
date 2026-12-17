@@ -2564,6 +2564,15 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     Ok(tonic::Response::new(crate::proto::GetRunResponse {
                         run: Some(proto_run(&found.run)),
                         jobs: found.jobs.iter().map(proto_job).collect(),
+                        mcp_actions: found
+                            .mcp_actions
+                            .into_iter()
+                            .map(|action| crate::proto::McpRunAction {
+                                tool: action.tool,
+                                token_name: action.name.to_string(),
+                                at: Some(crate::grpc::timestamp(action.at)),
+                            })
+                            .collect(),
                     }))
                 },
                 features::ci_runs::GetRunOutcome::NotFound => {

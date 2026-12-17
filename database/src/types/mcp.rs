@@ -44,21 +44,23 @@ impl std::error::Error for McpTokenValueError {}
 #[diesel(sql_type = crate::schema::sql_types::McpTokenScope)]
 pub enum McpTokenScope {
     Read,
+    Write,
 }
 
 impl McpTokenScope {
-    pub const ALL: &[Self] = &[Self::Read];
+    pub const ALL: &[Self] = &[Self::Read, Self::Write];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Read => "read",
+            Self::Write => "write",
         }
     }
 
     #[must_use]
     pub const fn allows(self, required: Self) -> bool {
-        matches!((self, required), (Self::Read, Self::Read))
+        matches!((self, required), (Self::Read, Self::Read) | (Self::Write, _))
     }
 }
 
@@ -74,7 +76,8 @@ impl std::str::FromStr for McpTokenScope {
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         match text {
             "read" => Ok(Self::Read),
-            _ => Err(McpTokenValueError("scope must be 'read'")),
+            "write" => Ok(Self::Write),
+            _ => Err(McpTokenValueError("scope must be 'read' or 'write'")),
         }
     }
 }
@@ -311,7 +314,7 @@ mod tests {
             "read".parse::<crate::types::mcp::McpTokenScope>(),
             Ok(crate::types::mcp::McpTokenScope::Read)
         );
-        for bad in ["", "write", "admin", "READ"] {
+        for bad in ["", "admin", "READ"] {
             assert!(bad.parse::<crate::types::mcp::McpTokenScope>().is_err(), "{bad:?}");
         }
 

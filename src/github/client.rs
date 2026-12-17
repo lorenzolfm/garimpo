@@ -2339,6 +2339,79 @@ fn truncate_snippet(bytes: &[u8], max_bytes: usize) -> String {
     text[..end].to_owned()
 }
 
+#[derive(serde::Deserialize)]
+struct GitObject {
+    sha: String,
+}
+
+#[derive(serde::Deserialize)]
+struct GitReference {
+    #[serde(rename = "ref")]
+    name: String,
+    object: GitObject,
+}
+
+impl Client {
+    async fn resolve_mcp_ref(
+        &self,
+        project: &database::queries::ci_projects::Project,
+        requested: &features::mcp::RequestedRef,
+    ) -> Result<Option<database::types::Commit>, GithubError> {
+        let (Some(installation), Some(repo_id)) = (project.installation_id, project.github_repo_id)
+        else {
+            return Ok(None);
+        };
+        let owner = &project.github_owner;
+        let repo = &project.github_repo;
+        if self.refresh_repo_id(owner, repo, installation).await? != RepoIdLookup::Found(repo_id) {
+            return Ok(None);
+        }
+        let (token, _) = self
+            .get_or_mint_repo_scoped_token(installation, repo, RepoTokenScope::ContentsRead)
+            .await?;
+        let base = format!("/repos/{}/{}/git", owner.as_str(), repo.as_str());
+        let bearer = token.bearer.as_str();
+        let object = match requested {
+            features::mcp::RequestedRef::Branch(name) => {
+                let Some(branch) = name.as_str().strip_prefix("refs/heads/") else {
+                    return Ok(None);
+                };
+                let path = format!("{base}/ref/heads/{branch}");
+                let reference: GitReference = self.send_get(&path, bearer).await?;
+                if reference.name != name.as_str() {
+                    return Ok(None);
+                }
+                reference.object
+            },
+            features::mcp::RequestedRef::Sha(sha) => {
+                self.send_get(&format!("{base}/commits/{sha}"), bearer).await?
+            },
+        };
+        Ok(object.sha.parse().ok())
+    }
+}
+
+impl features::mcp::RefResolver for Client {
+    fn resolve<'a>(
+        &'a self,
+        project: &'a database::queries::ci_projects::Project,
+        requested: &'a features::mcp::RequestedRef,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Option<database::types::Commit>> + Send + 'a>> {
+        Box::pin(async move {
+            match tokio::time::timeout(OPERATION_TIMEOUT, self.resolve_mcp_ref(project, requested))
+                .await
+            {
+                Ok(Ok(sha)) => sha,
+                Ok(Err(error)) => {
+                    tracing::warn!(reason = %error.operator_summary(), "MCP ref lookup failed");
+                    None
+                },
+                Err(_) => None,
+            }
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

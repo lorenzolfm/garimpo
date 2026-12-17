@@ -2,6 +2,7 @@ import type { FuzzJobSummaryView } from "$lib/fuzz";
 import {
   grpcCode,
   grpcProblem,
+  iso,
   jobView,
   listProjects,
   listWorkers,
@@ -61,6 +62,11 @@ export const load: PageServerLoad = async ({ params, url }) => {
       : [];
     return {
       mutations,
+      mcpActions: response.mcpActions.map((action) => ({
+        tool: action.tool,
+        name: action.tokenName,
+        at: iso(action.at),
+      })),
       pageTitle: `Run #${response.run.id}`,
       run: runView(response.run),
       jobs,

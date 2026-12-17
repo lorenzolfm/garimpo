@@ -1410,6 +1410,21 @@ type IngestedWebhook = (
     Vec<crate::metrics::TerminalJobEvent>,
 );
 
+pub(crate) fn effective_trusted<'a>(
+    project: &'a database::queries::ci_projects::Project,
+    trusted_senders: &TrustedSenders,
+) -> Vec<&'a str> {
+    match &project.trust_policy {
+        database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
+            .as_slice()
+            .iter()
+            .map(database::types::GithubActor::as_str)
+            .filter(|login| trusted_senders.contains_login(login))
+            .collect(),
+        database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
+    }
+}
+
 async fn ingest_github_webhook_inner(
     pool: &database::Pool,
     secret: &WebhookSecret,
@@ -1665,6 +1680,15 @@ async fn ingest_github_webhook_inner(
                 ));
             }
 
+            let effective_trusted = effective_trusted(&project, trusted_senders);
+            let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
+            let input = build_create_run_input(&project, event);
+            if matches!(event, project_config::WebhookEvent::Push(_))
+                && trust == project_config::TrustCheck::Trusted
+                && let Ok(input) = &input
+            {
+                database::queries::mcp_actions::remember_push(connection, repo_id, input).await?;
+            }
             if let project_config::WebhookEvent::Push(push) = event
                 && push.branch() != &*project.default_branch
             {
@@ -1687,15 +1711,6 @@ async fn ingest_github_webhook_inner(
                 ));
             }
 
-            let effective_trusted: Vec<&str> = match &project.trust_policy {
-                database::types::ci::TrustPolicy::TrustedAuthorsOnly { authors, .. } => authors
-                    .as_slice()
-                    .iter()
-                    .map(database::types::GithubActor::as_str)
-                    .filter(|login| trusted_senders.contains_login(login))
-                    .collect(),
-                database::types::ci::TrustPolicy::AnyAuthor => Vec::new(),
-            };
             if effective_trusted.is_empty() {
                 let reason = "project has no sender in the trusted allowlist".to_owned();
                 tracing::warn!(
@@ -1714,7 +1729,6 @@ async fn ingest_github_webhook_inner(
                 ));
             }
 
-            let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
             if trust != project_config::TrustCheck::Trusted {
                 let reason = trust.to_string();
                 tracing::warn!(
@@ -1734,7 +1748,7 @@ async fn ingest_github_webhook_inner(
                 ));
             }
 
-            let create_input = match build_create_run_input(&project, event) {
+            let create_input = match input {
                 Ok(input) => input,
                 Err(reason) => {
                     tracing::warn!(
@@ -1985,6 +1999,16 @@ fn build_create_run_input(
         },
     };
 
+    Ok(ci_input(project, trigger, ref_name, head_sha, actor))
+}
+
+pub(crate) fn ci_input(
+    project: &database::queries::ci_projects::Project,
+    trigger: database::queries::ci_runs::RunTrigger,
+    ref_name: database::types::GitRefName,
+    head_sha: database::types::Commit,
+    actor: database::types::GithubActor,
+) -> database::queries::ci_runs::CreateRunInput {
     let job_name = database::types::JobName::try_from(DEFAULT_JOB_NAME.to_owned())
         .unwrap_or_else(|_| unreachable!("DEFAULT_JOB_NAME is a valid JobName"));
     let depends_on = database::types::ci::JobDependencies::parse(Vec::new(), &job_name)
@@ -1993,7 +2017,7 @@ fn build_create_run_input(
         .unwrap_or_else(|_| unreachable!("empty JSON object is a valid JobSpecJson"));
     let max_attempts = database::types::ci::MaxAttempts::DEFAULT;
 
-    Ok(database::queries::ci_runs::CreateRunInput {
+    database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
         trigger,
         ref_name,
@@ -2008,7 +2032,7 @@ fn build_create_run_input(
             spec_json,
             max_attempts,
         }],
-    })
+    }
 }
 
 #[cfg(test)]

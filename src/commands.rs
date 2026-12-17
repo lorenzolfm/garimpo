@@ -10,7 +10,7 @@ commands:
   admin create            create an admin user (reads email from stdin)
   admin deactivate        deactivate an admin user (reads email from stdin)
   admin remove-passkeys   remove all passkeys for an admin user (reads email from stdin)
-  admin mcp-token create  mint an MCP token (--name <agent> --scope read --ttl <=30d)
+  admin mcp-token create  mint an MCP token (--name <agent> --scope read|write --ttl <=30d)
   admin mcp-token list    list MCP tokens
   admin mcp-token revoke  revoke an MCP token (--name <agent>)
   admin pairing-token create --machine <name> [--ttl <duration>] [--label <label>...]
@@ -290,7 +290,9 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
                     "missing value for --scope in 'admin mcp-token create'",
                 )?;
                 let parsed = raw.parse::<database::types::mcp::McpTokenScope>().map_err(|_| {
-                    UsageError::InvalidMcpTokenArguments("invalid --scope: only 'read' is allowed")
+                    UsageError::InvalidMcpTokenArguments(
+                        "invalid --scope: expected 'read' or 'write'",
+                    )
                 })?;
                 scope = Some(parsed);
             },
@@ -2304,11 +2306,11 @@ mod tests {
             )))
         );
         assert_eq!(
-            parse(&["admin", "mcp-token", "create", "--scope=read", "--name=lune"]),
+            parse(&["admin", "mcp-token", "create", "--scope=write", "--name=lune"]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
                 crate::commands::McpTokenCommand::Create {
                     name: "lune".parse().unwrap(),
-                    scope: database::types::mcp::McpTokenScope::Read,
+                    scope: database::types::mcp::McpTokenScope::Write,
                     ttl: database::types::mcp::McpTokenTtl::DEFAULT,
                 },
             )))
@@ -2330,7 +2332,7 @@ mod tests {
             &["admin", "mcp-token", "nope"],
             &["admin", "mcp-token", "create", "--name", "lune"],
             &["admin", "mcp-token", "create", "--scope", "read"],
-            &["admin", "mcp-token", "create", "--name", "lune", "--scope", "write"],
+            &["admin", "mcp-token", "create", "--name", "lune", "--scope", "admin"],
             &["admin", "mcp-token", "create", "--name", "lune", "--scope", "read", "--ttl", "31d"],
             &["admin", "mcp-token", "create", "--name", "lune", "--scope", "read", "--ttl", "0s"],
             &["admin", "mcp-token", "create", "--name", "BadName", "--scope", "read"],
