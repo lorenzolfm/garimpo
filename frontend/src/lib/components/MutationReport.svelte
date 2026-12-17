@@ -4,6 +4,7 @@
     DEFAULT_MUTANT_CLUSTER_FILTER,
     PRIORITY_TIER_FILTERS,
     filterMutationClusters,
+    firstClusterSampleDiff,
     formatClusterHeading,
     priorityTierFilterLabel,
     priorityTierLabel,
@@ -14,6 +15,7 @@
   } from "$lib/mutants";
   import { formatShardLabel } from "$lib/schedule";
   import type { MutationReportView } from "$lib/server/mutants";
+  import { untrack } from "svelte";
 
   let {
     report,
@@ -48,6 +50,19 @@
       (filtered.cosmetic.length > 0 || (!filtered.hasActiveFilter && clustered.cosmeticCount > 0)),
     ),
   );
+  const filteredCosmeticSurvivorCount = $derived(
+    filtered ? filtered.cosmetic.reduce((sum, item) => sum + item.survivorCount, 0) : 0,
+  );
+
+  let lastReportKey = untrack(() => `${report.jobId}:${report.offset}`);
+  $effect(() => {
+    const nextKey = `${report.jobId}:${report.offset}`;
+    if (nextKey !== lastReportKey) {
+      lastReportKey = nextKey;
+      priorityTierFilter = DEFAULT_MUTANT_CLUSTER_FILTER.priorityTier;
+      newlyMissedOnly = DEFAULT_MUTANT_CLUSTER_FILTER.newlyMissedOnly;
+    }
+  });
 
   function resetFilters(): void {
     priorityTierFilter = DEFAULT_MUTANT_CLUSTER_FILTER.priorityTier;
@@ -76,7 +91,7 @@
 {/snippet}
 
 {#snippet clusterCard(cluster: MutantClusterView, cosmeticBucket: boolean)}
-  {@const previewDiff = cluster.sampleDiffs.find((diff) => diff.trim().length > 0) ?? null}
+  {@const previewDiff = firstClusterSampleDiff(cluster)}
   <article
     class={cosmeticBucket
       ? "min-w-0 space-y-3 rounded-lg border border-status-warning-border bg-surface p-3.5"
@@ -179,8 +194,12 @@
         class="cursor-pointer select-none px-3 py-2 font-mono text-xs font-medium text-fg-secondary
                transition-colors hover:text-fg-primary"
       >
-        Inspect {cluster.mutants.length}
-        {cluster.mutants.length === 1 ? "mutant" : "mutants"} and exclusion snippet
+        {#if cluster.mutants.length > 0}
+          Inspect {cluster.mutants.length}
+          {cluster.mutants.length === 1 ? "mutant" : "mutants"} and exclusion snippet
+        {:else}
+          Inspect exclusion snippet
+        {/if}
       </summary>
 
       <div class="space-y-2.5 border-t border-border-subtle p-3">
@@ -370,8 +389,11 @@
           </div>
         {:else if filtered.cosmetic.length > 0}
           <p class="text-fg-secondary">
-            No actionable surviving mutants match the current filter; remaining visible survivors
-            are flagged as likely cosmetic.
+            {filtered.hasActiveFilter
+              ? "No actionable surviving mutants match the current filter; remaining visible " +
+                "survivors are flagged as likely cosmetic."
+              : "No actionable surviving mutants; all remaining survivors are flagged as likely " +
+                "cosmetic."}
           </p>
         {/if}
 
@@ -383,7 +405,9 @@
           >
             <div class="space-y-1">
               <h4 class="font-semibold text-status-warning-text">
-                Likely cosmetic / review for exclusion ({clustered.cosmeticCount})
+                Likely cosmetic / review for exclusion ({filtered.hasActiveFilter
+                  ? `${filteredCosmeticSurvivorCount} of ${clustered.cosmeticCount}`
+                  : clustered.cosmeticCount})
               </h4>
               <p class="text-xs text-fg-secondary">
                 Logging, telemetry, and Display/Debug formatting mutations — review and mute cleanly

@@ -17,5 +17,5 @@ export const load: PageServerLoad = async ({ parent, url }) => {
 
 export const actions: Actions = {
   createInsight: async ({ request, params }) =>
-    handleCreateInsightAction(request, { defaultProjectSlug: params.slug }),
+    handleCreateInsightAction(request, { pinnedProjectSlug: params.slug }),
 };

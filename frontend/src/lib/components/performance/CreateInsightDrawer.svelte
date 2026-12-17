@@ -15,6 +15,7 @@
     machineNames: readonly string[];
     initialMetric: InsightMetricName;
     initialScope: string;
+    allowedMetrics?: readonly InsightMetricName[];
     initialTitle?: string;
     initialAction?: string;
     formAction?: string;
@@ -27,6 +28,7 @@
     machineNames,
     initialMetric,
     initialScope,
+    allowedMetrics = ALL_INSIGHT_METRICS,
     initialTitle = "",
     initialAction = "",
     formAction = "?/createInsight",
@@ -48,6 +50,17 @@
   let submitting = $state(false);
   let failure = $state<CreateInsightFailure>();
   const fieldErrors = $derived(failure?.fieldErrors ?? {});
+  const metricOptions = $derived.by(() => {
+    if (allowedMetrics.length === 0) {
+      throw new Error("Invariant violation: allowedMetrics must be non-empty");
+    }
+    if (!allowedMetrics.includes(initialMetric)) {
+      throw new Error(
+        `Invariant violation: initialMetric ${initialMetric} is not in allowedMetrics`,
+      );
+    }
+    return allowedMetrics;
+  });
   const scopeOptions = $derived(buildScopeOptions(metric, projectSlug, checkNames, machineNames));
 
   type FieldName = keyof CreateInsightFailure["fieldErrors"];
@@ -190,7 +203,7 @@
           class="w-full rounded-control border border-border-default bg-canvas px-3 py-2 text-sm
                  text-fg-primary focus:border-accent"
         >
-          {#each ALL_INSIGHT_METRICS as m (m)}
+          {#each metricOptions as m (m)}
             <option value={m}>{metricLabel(m)}</option>
           {/each}
         </select>

@@ -130,7 +130,7 @@ function sampleReportView() {
           functionName: "verify_token",
           survivorCount: 2,
           newlyMissedCount: 1,
-          priorityTier: 2,
+          priorityTier: 3,
           priorityScore: 95,
           cosmetic: false,
           cosmeticReasons: [],
@@ -165,7 +165,7 @@ function sampleReportView() {
           functionName: "fmt",
           survivorCount: 1,
           newlyMissedCount: 0,
-          priorityTier: 4,
+          priorityTier: 1,
           priorityScore: 5,
           cosmetic: true,
           cosmeticReasons: ["Display/Debug"],
@@ -306,17 +306,55 @@ describe("buildClusterInsightDraft", () => {
     assert.ok(draft.title.endsWith("…"));
     assert.ok(draft.action.endsWith("…"));
   });
+
+  it("sanitizes control chars and falls back to mutant diffs when sampleDiffs is empty", () => {
+    const cluster = sampleCluster({
+      file: "auth/src/\tverify.rs",
+      functionName: "verify_\ntoken",
+      sampleDiffs: [],
+      mutants: [
+        {
+          file: "auth/src/verify.rs",
+          line: 42,
+          column: 8,
+          functionName: "verify_token",
+          replacement: "delete !",
+          diff: "-  if !ok {\r\n+  if ok {\r\x1b[31m}",
+          newlyMissed: true,
+          packageName: "auth",
+          kind: "Negation",
+          cosmeticReason: null,
+          excludeRe: "^auth/src/verify\\.rs:42:8:",
+          mutantsTomlSnippet: "exclude_re = [\n  '^auth/src/verify\\.rs:42:8:',\n]",
+        },
+      ],
+    });
+    const draft = mutantsLib.buildClusterInsightDraft(cluster, "mutants\tworkspace");
+
+    assert.doesNotMatch(draft.title, /[\u0000-\u001f\u007f]/);
+    assert.doesNotMatch(draft.action, /[\u0000-\u0008\u000b-\u001f\u007f]/);
+    assert.match(draft.action, /Sample diff:\n- {2}if !ok \{\n\+ {2}if ok \{/);
+
+    const form = new FormData();
+    form.set("projectSlug", "garimpo");
+    form.set("metric", draft.metric);
+    form.set("scope", draft.scope);
+    form.set("title", draft.title);
+    form.set("action", draft.action);
+    const parsed = insightsServer.parseCreateInsightForm(form, { pinnedProjectSlug: "garimpo" });
+    assert.equal(parsed.ok, true);
+  });
 });
 
 describe("parseCreateInsightForm", () => {
-  it("accepts mutation_cluster_survivors with project scope and defaultProjectSlug", () => {
+  it("accepts mutation_cluster_survivors with project scope and pinnedProjectSlug", () => {
     const form = new FormData();
     form.set("metric", "mutation_cluster_survivors");
     form.set("scope", "project");
     form.set("title", "Kill 2 survivors in auth/src/verify.rs::verify_token");
     form.set("action", "Add regression tests for verify_token.");
 
-    const parsed = insightsServer.parseCreateInsightForm(form, { defaultProjectSlug: "garimpo" });
+    const parsed = insightsServer.parseCreateInsightForm(form, { pinnedProjectSlug: "garimpo" });
     assert.equal(parsed.ok, true);
     if (parsed.ok) {
       assert.equal(parsed.input.projectSlug, "garimpo");
@@ -324,6 +362,40 @@ describe("parseCreateInsightForm", () => {
       assert.deepEqual(parsed.input.target.scope, { kind: "project" });
       assert.equal(parsed.input.baselineDays, 30);
       assert.equal(parsed.input.thresholdRatio, 0.1);
+    }
+  });
+
+  it("rejects projectSlug tampering when pinnedProjectSlug is set", () => {
+    const form = new FormData();
+    form.set("projectSlug", "other-project");
+    form.set("metric", "mutation_cluster_survivors");
+    form.set("scope", "project");
+    form.set("title", "Kill survivors");
+    form.set("action", "Add tests");
+
+    const parsed = insightsServer.parseCreateInsightForm(form, { pinnedProjectSlug: "garimpo" });
+    assert.equal(parsed.ok, false);
+    if (!parsed.ok) {
+      assert.equal(parsed.problem, "Submitted project does not match this page.");
+    }
+  });
+
+  it("rejects disallowed control characters in title and action", () => {
+    const form = new FormData();
+    form.set("projectSlug", "garimpo");
+    form.set("metric", "mutation_cluster_survivors");
+    form.set("scope", "project");
+    form.set("title", "Kill\tsurvivors");
+    form.set("action", "Add tests\x1b[31m");
+
+    const parsed = insightsServer.parseCreateInsightForm(form);
+    assert.equal(parsed.ok, false);
+    if (!parsed.ok) {
+      assert.equal(parsed.fieldErrors.title, "Title must not contain control characters.");
+      assert.equal(
+        parsed.fieldErrors.action,
+        "Planned action contains disallowed control characters.",
+      );
     }
   });
 
@@ -384,12 +456,13 @@ describe("MutationReport and project mutants page SSR", () => {
     assert.match(body, /Create insight/);
   });
 
-  it("prefills CreateInsightDrawer with initialTitle, initialAction, and custom formAction", () => {
+  it("prefills CreateInsightDrawer with initial values, allowedMetrics, and formAction", () => {
     const { body } = render(createInsightDrawerComponent, {
       props: {
         projectSlug: "garimpo",
         checkNames: [],
         machineNames: [],
+        allowedMetrics: ["mutation_cluster_survivors"],
         initialMetric: "mutation_cluster_survivors",
         initialScope: "project",
         initialTitle: "Kill 2 survivors in auth/src/verify.rs::verify_token",
@@ -401,6 +474,8 @@ describe("MutationReport and project mutants page SSR", () => {
     assert.match(body, /action="\?\/createInsight"/);
     assert.match(body, /Kill 2 survivors in auth\/src\/verify\.rs::verify_token/);
     assert.match(body, /Add unit tests for signature verification\./);
+    assert.match(body, /Mutation cluster survivors/);
+    assert.doesNotMatch(body, /Worker utilisation/);
   });
 
   it("renders mutation insights header link and success banner on project mutants page", () => {

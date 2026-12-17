@@ -21,6 +21,16 @@
   );
 
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
+  const createdInsightHref = $derived(
+    createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
+      ? `/insights?project=${encodeURIComponent(data.project.slug)}`
+      : mutationInsightsHref,
+  );
+  const createdInsightLinkLabel = $derived(
+    createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
+      ? "Open project insights →"
+      : "Open mutation insights →",
+  );
 
   afterNavigate(() => {
     insightDraft = null;
@@ -83,8 +93,8 @@
     {#if createdInsight}
       <AlertBanner tone="ok" title="Insight added to Stitch-Loop">
         {#snippet action()}
-          <Button href={mutationInsightsHref} variant="secondary" size="sm">
-            Open mutation insights →
+          <Button href={createdInsightHref} variant="secondary" size="sm">
+            {createdInsightLinkLabel}
           </Button>
         {/snippet}
         <p class="text-xs text-fg-secondary">
@@ -108,6 +118,7 @@
       projectSlug={data.project.slug}
       checkNames={[]}
       machineNames={[]}
+      allowedMetrics={["mutation_cluster_survivors"]}
       initialMetric={insightDraft.metric}
       initialScope={insightDraft.scope}
       initialTitle={insightDraft.title}

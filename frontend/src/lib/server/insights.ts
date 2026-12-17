@@ -39,17 +39,29 @@ function parseIntInRange(raw: string, min: number, max: number): number | null {
   return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : null;
 }
 
+const TITLE_DISALLOWED_CONTROL = /[\u0000-\u001f\u007f]/;
+const ACTION_DISALLOWED_CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f]/;
+
+export type ParseCreateInsightOptions = {
+  pinnedProjectSlug?: string;
+};
+
 export function parseCreateInsightForm(
   form: FormData,
-  options?: { defaultProjectSlug?: string },
+  options?: ParseCreateInsightOptions,
 ): ParseCreateInsightResult {
-  const projectSlug =
-    fieldText(form, "projectSlug").trim() || options?.defaultProjectSlug?.trim() || "";
+  const formProjectSlug = fieldText(form, "projectSlug").trim();
+  const pinnedProjectSlug = options?.pinnedProjectSlug?.trim() ?? "";
+  const projectSlugMismatch =
+    pinnedProjectSlug.length > 0 &&
+    formProjectSlug.length > 0 &&
+    formProjectSlug !== pinnedProjectSlug;
+  const projectSlug = pinnedProjectSlug.length > 0 ? pinnedProjectSlug : formProjectSlug;
   const values: CreateInsightFormValues = {
     metric: fieldText(form, "metric").trim(),
     scope: fieldText(form, "scope").trim(),
     title: fieldText(form, "title").trim(),
-    action: fieldText(form, "action").replace(/\r\n/g, "\n").trim(),
+    action: fieldText(form, "action").replace(/\r\n?/g, "\n").trim(),
     githubIssueNumber: fieldText(form, "githubIssueNumber").trim(),
     baselineDays: fieldText(form, "baselineDays").trim() || "30",
     thresholdPercent: fieldText(form, "thresholdPercent").trim() || "10",
@@ -75,11 +87,15 @@ export function parseCreateInsightForm(
   const titleBytes = Buffer.byteLength(values.title, "utf8");
   if (titleBytes === 0 || titleBytes > 200) {
     fieldErrors.title = "Title must be 1 to 200 bytes.";
+  } else if (TITLE_DISALLOWED_CONTROL.test(values.title)) {
+    fieldErrors.title = "Title must not contain control characters.";
   }
 
   const actionBytes = Buffer.byteLength(values.action, "utf8");
   if (actionBytes === 0 || actionBytes > 1024) {
     fieldErrors.action = "Planned action must be 1 to 1024 bytes.";
+  } else if (ACTION_DISALLOWED_CONTROL.test(values.action)) {
+    fieldErrors.action = "Planned action contains disallowed control characters.";
   }
 
   let githubIssueNumber: number | undefined;
@@ -122,6 +138,7 @@ export function parseCreateInsightForm(
   }
 
   if (
+    projectSlugMismatch ||
     projectSlug.length === 0 ||
     Object.keys(fieldErrors).length > 0 ||
     target === null ||
@@ -133,8 +150,9 @@ export function parseCreateInsightForm(
     return {
       ok: false,
       fieldErrors,
-      problem:
-        projectSlug.length === 0
+      problem: projectSlugMismatch
+        ? "Submitted project does not match this page."
+        : projectSlug.length === 0
           ? "Select a project before creating an insight."
           : "Please fix the highlighted fields.",
     };
@@ -158,7 +176,7 @@ export function parseCreateInsightForm(
 
 export async function handleCreateInsightAction(
   request: Request,
-  options?: { defaultProjectSlug?: string },
+  options?: ParseCreateInsightOptions,
 ) {
   const form = await request.formData();
   const parsed = parseCreateInsightForm(form, options);

@@ -58,7 +58,13 @@ export type ResolvedMutationClusters = {
   cosmeticCount: number;
 };
 
-export const PRIORITY_TIER_FILTERS = ["all", "configured", "security", "core", "standard"] as const;
+export const PRIORITY_TIER_FILTERS = [
+  "all",
+  "configured",
+  "security",
+  "core",
+  "standard",
+] as const satisfies readonly ("all" | PriorityTierName)[];
 
 export type PriorityTierFilter = (typeof PRIORITY_TIER_FILTERS)[number];
 
@@ -357,6 +363,20 @@ export function resolveMutationClusters(
   };
 }
 
+export function firstClusterSampleDiff(cluster: MutantClusterView): string | null {
+  for (const diff of cluster.sampleDiffs) {
+    if (diff.trim().length > 0) {
+      return diff;
+    }
+  }
+  for (const mutant of cluster.mutants) {
+    if (mutant.diff !== null && mutant.diff.trim().length > 0) {
+      return mutant.diff;
+    }
+  }
+  return null;
+}
+
 export function priorityTierFilterLabel(tier: PriorityTierFilter): string {
   return tier === "all" ? "All priorities" : priorityTierLabel(tier);
 }
@@ -386,6 +406,9 @@ export function filterMutationClusters(
   );
   const visibleClusterCount = actionable.length + cosmetic.length;
   const totalClusterCount = clustered.actionable.length + clustered.cosmetic.length;
+  if (visibleClusterCount > totalClusterCount) {
+    throw new Error("Invariant violation: visible clusters exceed total clusters");
+  }
   const hasActiveFilter = filter.priorityTier !== "all" || filter.newlyMissedOnly;
   return {
     actionable,
@@ -402,12 +425,23 @@ const INSIGHT_ACTION_MAX_BYTES = 1024;
 const ELLIPSIS = "…";
 const ELLIPSIS_BYTES = UTF8_ENCODER.encode(ELLIPSIS).length;
 
+function sanitizeSingleLine(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+}
+
+function sanitizeActionText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")
+    .trim();
+}
+
 function truncateUtf8(text: string, maxBytes: number): string {
+  if (!Number.isInteger(maxBytes) || maxBytes < ELLIPSIS_BYTES) {
+    throw new Error(`Invariant violation: invalid maxBytes ${String(maxBytes)}`);
+  }
   if (UTF8_ENCODER.encode(text).length <= maxBytes) {
     return text;
-  }
-  if (maxBytes <= ELLIPSIS_BYTES) {
-    return "";
   }
   const budget = maxBytes - ELLIPSIS_BYTES;
   let used = 0;
@@ -420,20 +454,26 @@ function truncateUtf8(text: string, maxBytes: number): string {
     out += ch;
     used += size;
   }
-  return `${out.trimEnd()}${ELLIPSIS}`;
+  const result = `${out.trimEnd()}${ELLIPSIS}`;
+  if (UTF8_ENCODER.encode(result).length > maxBytes) {
+    throw new Error("Invariant violation: truncated UTF-8 text exceeded maxBytes");
+  }
+  return result;
 }
 
 export function buildClusterInsightDraft(
   cluster: MutantClusterView,
   target?: string,
 ): MutationClusterInsightDraft {
-  const heading = formatClusterHeading(cluster.file, cluster.functionName);
+  const heading = sanitizeSingleLine(formatClusterHeading(cluster.file, cluster.functionName));
+  const safePackage = sanitizeSingleLine(cluster.packageName);
+  const safeTarget = target ? sanitizeSingleLine(target) : "";
   const survivorWord = cluster.survivorCount === 1 ? "survivor" : "survivors";
   const rawTitle = `Kill ${cluster.survivorCount} ${survivorWord} in ${heading}`;
 
   const summaryParts = [
-    `Package: ${cluster.packageName}`,
-    target && target.trim().length > 0 ? `Target: ${target.trim()}` : null,
+    `Package: ${safePackage}`,
+    safeTarget.length > 0 ? `Target: ${safeTarget}` : null,
     `Priority: ${priorityTierLabel(cluster.priorityTier)}`,
     `${cluster.survivorCount} ${survivorWord}`,
     cluster.newlyMissedCount > 0 ? `${cluster.newlyMissedCount} newly missed` : null,
@@ -445,19 +485,27 @@ export function buildClusterInsightDraft(
   ];
   if (cluster.mutantKinds.length > 0) {
     const kindsSummary = cluster.mutantKinds
-      .map((entry) => `${entry.kind} x${entry.count}`)
+      .map((entry) => `${sanitizeSingleLine(entry.kind)} x${entry.count}`)
       .join(", ");
     lines.push(`Mutant kinds: ${kindsSummary}`);
   }
-  const firstDiff = cluster.sampleDiffs.find((diff) => diff.trim().length > 0);
-  if (firstDiff) {
-    lines.push(`Sample diff:\n${firstDiff.trim()}`);
+  const firstDiff = firstClusterSampleDiff(cluster);
+  if (firstDiff !== null) {
+    const cleanDiff = sanitizeActionText(firstDiff);
+    if (cleanDiff.length > 0) {
+      lines.push(`Sample diff:\n${cleanDiff}`);
+    }
   }
 
+  const title = truncateUtf8(rawTitle, INSIGHT_TITLE_MAX_BYTES);
+  const action = truncateUtf8(sanitizeActionText(lines.join("\n")), INSIGHT_ACTION_MAX_BYTES);
+  if (title.length === 0 || action.length === 0) {
+    throw new Error("Invariant violation: cluster insight draft must be non-empty");
+  }
   return {
     metric: "mutation_cluster_survivors",
     scope: "project",
-    title: truncateUtf8(rawTitle, INSIGHT_TITLE_MAX_BYTES),
-    action: truncateUtf8(lines.join("\n"), INSIGHT_ACTION_MAX_BYTES),
+    title,
+    action,
   };
 }
