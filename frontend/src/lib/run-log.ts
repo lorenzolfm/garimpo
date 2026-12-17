@@ -1,12 +1,28 @@
 import { streamBadge, type LogChunkView, type LogStreamBadge, type LogStreamName } from "$lib/runs";
 
 export type LogSegment = { stream: LogStreamName; text: string };
+export type LogLine = {
+  readonly number: number;
+  readonly stream: LogStreamName;
+  readonly text: string;
+  readonly terminated: boolean;
+  readonly isError: boolean;
+};
+export type LogLineFragment = { readonly jobId: string; readonly line: number };
 export type JobLog = { segments: LogSegment[]; bytes: number };
 export type DecodedChunk = { jobId: string; stream: LogStreamName; text: string; bytes: number };
 
 export const SEGMENT_TEXT_MAX = 16_384;
 
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const LINE_FRAGMENT_PATTERN = /^#?job-(.+)-L([1-9][0-9]*)$/;
+const ERROR_LINE_PATTERNS = [
+  /(?:^|\s)error(?:\[[A-Za-z0-9_-]+\])?:/i,
+  /\bFAILED\b/,
+  /\bpanicked at\b/,
+  /(?:^|\s)fatal:/i,
+  /\bbuilder for ['"][^'"\r\n]+['"] failed\b/,
+];
 
 type Base64Decoder = (data: string) => Uint8Array;
 
@@ -120,4 +136,93 @@ export function groupByJob(chunks: DecodedChunk[]): Map<string, JobLog> {
     log.bytes += chunk.bytes;
   }
   return grouped;
+}
+
+export function isErrorLogLine(stream: LogStreamName, text: string): boolean {
+  if (stream === "system" || text.length === 0) {
+    return false;
+  }
+  return ERROR_LINE_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+function stripTrailingCarriageReturn(text: string): string {
+  return text.endsWith("\r") ? text.slice(0, -1) : text;
+}
+
+export function appendLogLines(
+  lines: LogLine[],
+  stream: LogStreamName,
+  text: string,
+  lineOffset = 0,
+): void {
+  if (text === "") {
+    return;
+  }
+  let cursor = 0;
+  while (cursor < text.length) {
+    const newlineIndex = text.indexOf("\n", cursor);
+    const hasNewline = newlineIndex !== -1;
+    const rawPart = hasNewline ? text.slice(cursor, newlineIndex) : text.slice(cursor);
+    const last = lines.at(-1);
+    const continues = last !== undefined && !last.terminated && last.stream === stream;
+    const index = continues ? lines.length - 1 : lines.length;
+    const combined = continues ? last.text + rawPart : rawPart;
+    const lineText = hasNewline ? stripTrailingCarriageReturn(combined) : combined;
+    lines[index] = {
+      number: lineOffset + index + 1,
+      stream,
+      text: lineText,
+      terminated: hasNewline,
+      isError: isErrorLogLine(stream, lineText),
+    };
+
+    if (!hasNewline) {
+      break;
+    }
+    cursor = newlineIndex + 1;
+  }
+}
+
+export function indexLogLines(segments: readonly LogSegment[], lineOffset = 0): LogLine[] {
+  const lines: LogLine[] = [];
+  for (const segment of segments) {
+    appendLogLines(lines, segment.stream, segment.text, lineOffset);
+  }
+  return lines;
+}
+
+export function findFirstErrorLine(lines: readonly LogLine[]): LogLine | null {
+  for (const line of lines) {
+    if (line.isError) {
+      return line;
+    }
+  }
+  return null;
+}
+
+export function formatLineFragment(jobId: string, line: number): string {
+  if (jobId.trim().length === 0) {
+    throw new Error("Invariant violation: jobId must be non-empty");
+  }
+  if (!Number.isSafeInteger(line) || line < 1) {
+    throw new Error(`Invariant violation: line must be a positive integer, got ${line}`);
+  }
+  return `#job-${jobId}-L${line}`;
+}
+
+export function parseLineFragment(hash: string): LogLineFragment | null {
+  const trimmed = hash.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const match = LINE_FRAGMENT_PATTERN.exec(trimmed);
+  if (match === null) {
+    return null;
+  }
+  const jobId = match[1];
+  const line = Number(match[2]);
+  if (jobId.trim().length === 0 || !Number.isSafeInteger(line) || line < 1) {
+    return null;
+  }
+  return { jobId, line };
 }

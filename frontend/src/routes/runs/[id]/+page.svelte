@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { afterNavigate, invalidateAll, pushState } from "$app/navigation";
+  import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
   import { onDestroy, tick } from "svelte";
   import { CargoLog, type CargoTiming } from "$lib/cargo-log";
@@ -36,20 +36,25 @@
   } from "$lib/runs";
   import {
     appendSegment,
+    formatLineFragment,
     groupByJob,
     hasJobLogOutput,
     joinJobLogText,
     LogChunkDecoder,
     type JobLog,
+    type LogLineFragment,
   } from "$lib/run-log";
   import {
     COPY_FEEDBACK_DURATION_MS,
+    buildRunEventsUrl,
+    canFollowStream,
     clearCopyFeedbackIfMatching,
     copyButtonAriaLabel,
     copyButtonText,
     copyFeedbackCopied,
     copyFeedbackFailed,
     createStreamRetryBudget,
+    matchRunDetailShortcut,
     transitionCancelFlow,
     type CancelFlowState,
     type CopyFeedback,
@@ -60,13 +65,11 @@
     filterJobs,
     isFailingJobState,
     nextJobListIndex,
-    parseJobHash,
-    parseJobQueryParam,
     reconcileSelectedJobId,
-    resolveHashChangeJobId,
     resolvePopStateJobId,
     resolveSelectedJob,
     selectInitialJobId,
+    stepVisibleJob,
     type JobListFilter,
   } from "$lib/run-job-selection";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
@@ -86,14 +89,19 @@
   const runTone = $derived(stateTone(incomplete ? "incomplete" : run.state));
   let timings = $state<Record<string, JobTestTimings>>({});
   type LiveLog = JobLog & { cargo: CargoLog; commands: CargoTiming[] };
+  type LogViewerHandle = {
+    focusSearch(): void;
+    nextMatch(): void;
+    prevMatch(): void;
+    jumpToFirstError(): void;
+  };
   let logs = $state<Record<string, LiveLog>>({});
   let connection = $state<StreamConnection>("connecting");
   let streamProblem = $state<string | null>(null);
   let now = $state(new Date());
   let paused = $state(false);
   let refreshing = false;
-  let flushed = $state(0);
-  let unfollowed = $state<Record<string, boolean>>({});
+  let pinnedPages = $state<Record<string, number | null>>({});
   let copyFeedback = $state<CopyFeedback>({ kind: "idle" });
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let copyRequestId = 0;
@@ -105,6 +113,8 @@
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
+  let lineTarget = $state<(LogLineFragment & { pending: boolean }) | null>(null);
+  let logViewer = $state<LogViewerHandle | undefined>(undefined);
   let userSelectedJobId = $state<string | null>(null);
   let jobFilter = $state<JobListFilter>("all");
   let mobileJobsOpen = $state(false);
@@ -170,7 +180,6 @@
       }
       log.bytes += delta.bytes;
     }
-    flushed += 1;
   }
 
   function enqueue(chunk: LogChunkView) {
@@ -200,7 +209,7 @@
       liveVersion += 1;
       logs = {};
       timings = {};
-      unfollowed = {};
+      pinnedPages = {};
       streamProblem = null;
       decoder.clear();
       lastSeq.clear();
@@ -208,6 +217,7 @@
       paused = false;
       connection = "connecting";
       rerunning = null;
+      lineTarget = null;
       cancelState = transitionCancelFlow(cancelState, { kind: "run_changed" });
       resetCopyFeedback();
       statusAnnouncement = "";
@@ -222,13 +232,13 @@
     if (typeof window === "undefined" || jobs.length === 0 || userSelectedJobId !== null) {
       return;
     }
-    const queryJobId = parseJobQueryParam(window.location.search);
-    const hashJobId = parseJobHash(window.location.hash);
-    userSelectedJobId = selectInitialJobId(
-      jobs,
-      queryJobId ?? data.initialJobId ?? null,
-      hashJobId,
-    );
+    const { search, hash } = window.location;
+    const resolution = resolvePopStateJobId(jobs, search, hash);
+    lineTarget = resolution.kind === "line" ? { ...resolution, pending: true } : null;
+    userSelectedJobId =
+      resolution.kind === "line" || resolution.kind === "select"
+        ? resolution.jobId
+        : selectInitialJobId(jobs, data.initialJobId, null);
   });
 
   $effect(() => {
@@ -255,14 +265,13 @@
     void streamGeneration;
     if (paused) {
       connection = "paused";
-      unfollowed = {};
       return;
     }
     connection = "connecting";
     now = new Date();
     let active = true;
-    const onStreamError = createStreamRetryBudget();
-    const source = new EventSource(`/runs/${currentRunId}/events`);
+    const retries = createStreamRetryBudget();
+    const source = new EventSource(buildRunEventsUrl(currentRunId, lastSeq));
     const timer = setInterval(() => {
       now = new Date();
     }, 1_000);
@@ -270,6 +279,7 @@
       if (!active) {
         return;
       }
+      retries.open(performance.now());
       connection = "live";
     });
     source.addEventListener("reset", () => {
@@ -279,9 +289,12 @@
       discardPending();
       logs = {};
       timings = {};
-      unfollowed = {};
+      pinnedPages = {};
       decoder.clear();
       lastSeq.clear();
+      if (lineTarget !== null) {
+        lineTarget.pending = true;
+      }
       streamProblem = null;
     });
     source.addEventListener("run", (event) => {
@@ -324,7 +337,6 @@
       }
       active = false;
       connection = "ended";
-      unfollowed = {};
       statusAnnouncement = "Stream ended.";
       source.close();
       clearInterval(timer);
@@ -336,7 +348,7 @@
       if (!active) {
         return;
       }
-      connection = onStreamError(source.readyState === EventSource.CLOSED);
+      connection = retries.error(source.readyState === EventSource.CLOSED, performance.now());
       if (connection === "disconnected") {
         if (pending.length > 0) {
           flush();
@@ -344,7 +356,6 @@
         active = false;
         source.close();
         clearInterval(timer);
-        unfollowed = {};
         statusAnnouncement = "Stream disconnected.";
       }
     });
@@ -352,7 +363,11 @@
       active = false;
       source.close();
       clearInterval(timer);
-      discardPending();
+      if (pending.length > 0) {
+        flush();
+      } else {
+        discardPending();
+      }
     };
   });
 
@@ -360,13 +375,11 @@
     if (connection === "ended" || connection === "disconnected") {
       return;
     }
-    paused = !paused;
-    if (paused) {
-      connection = "paused";
-      unfollowed = {};
-    } else {
-      connection = "connecting";
+    if (!paused && pending.length > 0) {
+      flush();
     }
+    paused = !paused;
+    connection = paused ? "paused" : "connecting";
   }
 
   async function refresh() {
@@ -389,11 +402,16 @@
     }
   }
 
-  function setUnfollowed(job: JobView, value: boolean) {
-    unfollowed[job.id] = value;
-    statusAnnouncement = value
-      ? `Auto-scroll paused for ${job.name}.`
-      : `Following live logs for ${job.name}.`;
+  function setPinnedPage(job: JobView, index: number | null) {
+    const wasPinned = pinnedPages[job.id] != null;
+    pinnedPages[job.id] = index;
+    if (!canFollowStream(connection) || wasPinned === (index !== null)) {
+      return;
+    }
+    statusAnnouncement =
+      index !== null
+        ? `Auto-scroll paused for ${job.name}.`
+        : `Following live logs for ${job.name}.`;
   }
 
   function submitRerun(getTarget: () => Rerun): SubmitFunction {
@@ -490,21 +508,28 @@
     }
   }
 
-  function syncJobUrl(jobId: string) {
-    if (typeof window === "undefined") {
+  function selectLine(jobId: string, line: number) {
+    lineTarget = { jobId, line, pending: false };
+    syncJobUrl(jobId, formatLineFragment(jobId, line));
+  }
+
+  function clearRevealedLine(jobId: string, line: number) {
+    if (lineTarget?.jobId === jobId && lineTarget.line === line) {
+      lineTarget.pending = false;
+    }
+  }
+
+  function syncJobUrl(jobId: string, fragment?: string) {
+    const url = new URL(buildJobSelectionUrl(window.location.href, jobId), window.location.href);
+    if (fragment !== undefined) {
+      url.hash = fragment;
+    }
+    if (url.href === window.location.href) {
       return;
     }
-    const nextHref = buildJobSelectionUrl(window.location.href, jobId);
-    const { pathname, search, hash } = window.location;
-    const currentHref = `${pathname}${search}${hash}`;
-    if (nextHref === currentHref) {
-      return;
-    }
-    try {
-      pushState(nextHref, page.state);
-    } catch (caught) {
-      console.error("Failed to sync selected job to URL:", caught);
-    }
+    void goto(url, { shallow: true, replace: fragment !== undefined, state: page.state }).catch(
+      (caught) => console.error("Failed to sync selected job to URL:", caught),
+    );
   }
 
   function selectJob(
@@ -513,6 +538,9 @@
   ) {
     const { syncUrl = true, closeMobile = true, announce = true } = options;
     userSelectedJobId = job.id;
+    if (syncUrl || lineTarget?.jobId !== job.id) {
+      lineTarget = null;
+    }
     if (jobFilter === "failed" && !isFailingJobState(job.state)) {
       jobFilter = "all";
     }
@@ -547,8 +575,13 @@
         : `Showing all ${count} ${count === 1 ? "job" : "jobs"}.`;
   }
 
-  function applyJobSelectionFromUrl(search: string, hash: string, options: { announce: boolean }) {
-    const resolution = resolvePopStateJobId(jobs, search, hash);
+  function applyJobSelectionFromUrl(
+    search: string,
+    hash: string,
+    options: { announce: boolean; hashOnly?: boolean },
+  ) {
+    const resolution = resolvePopStateJobId(jobs, search, hash, options.hashOnly);
+    lineTarget = resolution.kind === "line" ? { ...resolution, pending: true } : null;
     if (resolution.kind === "keep") {
       return;
     }
@@ -567,8 +600,8 @@
     selectJob(matched, { syncUrl: false, closeMobile: true, announce: options.announce });
   }
 
-  afterNavigate(({ from, to, type }) => {
-    if (type === "enter" || to === null) {
+  afterNavigate(({ from, to, type, shallow }) => {
+    if (type === "enter" || (type === "goto" && shallow) || to === null) {
       return;
     }
     if (from?.params?.id !== to.params?.id) {
@@ -585,22 +618,10 @@
   }
 
   function handleHashChange() {
-    if (typeof window === "undefined") {
-      return;
-    }
-    const nextId = resolveHashChangeJobId(jobs, window.location.hash);
-    if (nextId === null) {
-      return;
-    }
-    const matched = jobs.find((job) => job.id === nextId);
-    if (matched === undefined) {
-      return;
-    }
-    const filterConflict = jobFilter === "failed" && !isFailingJobState(matched.state);
-    if (matched.id === selectedJobEntry?.job.id && !filterConflict) {
-      return;
-    }
-    selectJob(matched, { syncUrl: false, closeMobile: true, announce: true });
+    applyJobSelectionFromUrl(window.location.search, window.location.hash, {
+      announce: true,
+      hashOnly: true,
+    });
   }
 
   function handleJobListKeydown(event: KeyboardEvent, index: number) {
@@ -630,16 +651,45 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.key !== "Escape") {
+    if (event.defaultPrevented) {
       return;
     }
-    if (cancelState === "confirming") {
-      event.preventDefault();
-      void dismissCancelConfirmation();
-    } else if (mobileJobsOpen) {
-      event.preventDefault();
-      mobileJobsOpen = false;
-      mobileSelectorTrigger?.focus();
+    if (event.key === "Escape") {
+      if (cancelState === "confirming") {
+        event.preventDefault();
+        void dismissCancelConfirmation();
+      } else if (mobileJobsOpen) {
+        event.preventDefault();
+        mobileJobsOpen = false;
+        mobileSelectorTrigger?.focus();
+      }
+      return;
+    }
+    if (cancelState !== "idle") {
+      return;
+    }
+    const shortcut = matchRunDetailShortcut(event);
+    if (shortcut === null) {
+      return;
+    }
+    if (shortcut === "next_job" || shortcut === "prev_job") {
+      const next = stepVisibleJob(visibleJobs, selectedJobId, shortcut);
+      if (next !== null) {
+        event.preventDefault();
+        selectJob(next);
+      }
+      return;
+    }
+    if (selectedJobEntry === null) {
+      return;
+    }
+    event.preventDefault();
+    if (shortcut === "focus_search") {
+      logViewer?.focusSearch();
+    } else if (shortcut === "next_match") {
+      logViewer?.nextMatch();
+    } else {
+      logViewer?.prevMatch();
     }
   }
 </script>
@@ -1117,7 +1167,7 @@
               {#if selectedJob.exitCode !== null}
                 <span class="font-mono text-xs text-fg-secondary">exit {selectedJob.exitCode}</span>
               {/if}
-              {#if unfollowed[selectedJob.id]}
+              {#if pinnedPages[selectedJob.id] != null && canFollowStream(connection)}
                 <StatusBadge tone="warning" label="Auto-scroll paused" size="sm" live={false} />
               {/if}
             </div>
@@ -1200,13 +1250,19 @@
           {/if}
           {#key selectedJob.id}
             <JobLogViewer
+              bind:this={logViewer}
               runId={run.id}
               job={selectedJob}
               {log}
-              {flushed}
               {connection}
-              unfollowed={unfollowed[selectedJob.id] === true}
-              onUnfollowedChange={(value) => setUnfollowed(selectedJob, value)}
+              pinnedPage={pinnedPages[selectedJob.id] ?? null}
+              activeLine={lineTarget?.jobId === selectedJob.id ? lineTarget.line : null}
+              pendingScrollLine={lineTarget?.jobId === selectedJob.id && lineTarget.pending
+                ? lineTarget.line
+                : null}
+              onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
+              onSelectLine={(line) => selectLine(selectedJob.id, line)}
+              onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
             />
           {/key}
         </SurfaceCard>
