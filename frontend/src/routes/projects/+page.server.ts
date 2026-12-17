@@ -1,5 +1,7 @@
 import {
   MANUAL_JOB_NAME,
+  PROJECTS_LIMIT,
+  RUNS_FETCH_MAX,
   grpcProblem,
   listProjects,
   listUndeclaredRepos,
@@ -10,12 +12,30 @@ import {
   resolveCommit,
   resolveGitHubRepoId,
   runActor,
+  runView,
   type ProjectModeName,
 } from "$lib/server/ci";
+import {
+  DEFAULT_BRANCH_PROJECTS_MAX,
+  DEFAULT_BRANCH_RUNS_MAX,
+  matchDefaultBranchRuns,
+  normalizeDefaultBranch,
+  type DefaultBranchRunSummary,
+} from "$lib/projects";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
-import { control, describeGrpcError, grpcStatusToHttp, unary } from "$lib/server/grpc";
+import type { RunView } from "$lib/runs";
+import { control, describeGrpcError, grpcStatusToHttp, invariant, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
+
+invariant(
+  PROJECTS_LIMIT <= DEFAULT_BRANCH_PROJECTS_MAX,
+  "PROJECTS_LIMIT must not exceed DEFAULT_BRANCH_PROJECTS_MAX",
+);
+invariant(
+  RUNS_FETCH_MAX <= DEFAULT_BRANCH_RUNS_MAX,
+  "RUNS_FETCH_MAX must not exceed DEFAULT_BRANCH_RUNS_MAX",
+);
 
 const SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
@@ -76,8 +96,40 @@ async function loadUndeclaredState(): Promise<UndeclaredState> {
   }
 }
 
-export const load: PageServerLoad = async ({ url }) => {
+type RecentRunsResult =
+  | { readonly ok: true; readonly runs: readonly RunView[] }
+  | { readonly ok: false; readonly problem: string };
+
+async function loadRecentRuns(): Promise<RecentRunsResult> {
+  try {
+    const client = control();
+    const response = await unary(client, client.listRuns, { limit: RUNS_FETCH_MAX });
+    invariant(
+      response.runs.length <= RUNS_FETCH_MAX,
+      `ListRuns returned ${response.runs.length} runs for limit ${RUNS_FETCH_MAX}`,
+    );
+    const seenIds = new Set<bigint>();
+    const runs: RunView[] = [];
+    for (const run of response.runs) {
+      invariant(run.id > 0n, "ListRuns returned non-positive run id");
+      invariant(run.projectId > 0n, "ListRuns returned non-positive project id");
+      invariant(!seenIds.has(run.id), `ListRuns repeated run #${run.id}`);
+      invariant(run.refName.trim().length > 0, `ListRuns run #${run.id} missing refName`);
+      invariant(run.headSha.trim().length > 0, `ListRuns run #${run.id} missing headSha`);
+      seenIds.add(run.id);
+      runs.push(runView(run));
+    }
+    return { ok: true, runs };
+  } catch (caught) {
+    console.error("ListRuns for projects overview failed:", caught);
+    return { ok: false, problem: grpcProblem(caught) };
+  }
+}
+
+export const load: PageServerLoad = async ({ depends, url }) => {
+  depends("garimpo:projects");
   const undeclaredState = loadUndeclaredState();
+  const recentRunsPromise = loadRecentRuns();
 
   let projects: {
     id: string;
@@ -95,11 +147,20 @@ export const load: PageServerLoad = async ({ url }) => {
     appInstalled: boolean;
     appVisible: boolean;
     lastRunHasX8664LinuxChecks: boolean | null;
+    defaultBranchRun: DefaultBranchRunSummary | null;
   }[] = [];
   let problem: string | null = null;
   try {
     const listed = await listProjects();
+    invariant(
+      listed.length <= PROJECTS_LIMIT,
+      `ListProjects returned ${listed.length} projects for limit ${PROJECTS_LIMIT}`,
+    );
+    const seenProjectIds = new Set<bigint>();
     projects = listed.map((project) => {
+      invariant(project.id > 0n, "ListProjects returned non-positive project id");
+      invariant(!seenProjectIds.has(project.id), `ListProjects repeated project #${project.id}`);
+      seenProjectIds.add(project.id);
       const githubRepoId =
         project.githubRepoId === undefined ? null : project.githubRepoId.toString();
       const appInstalled = project.installationId !== undefined;
@@ -108,7 +169,7 @@ export const load: PageServerLoad = async ({ url }) => {
         slug: project.slug,
         repository: `${project.githubOwner}/${project.githubRepo}`,
         githubRepoId,
-        defaultBranch: project.defaultBranch || "main",
+        defaultBranch: normalizeDefaultBranch(project.defaultBranch),
         visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
         mode: projectMode(project.mode),
         labels: project.defaultLabels,
@@ -119,6 +180,7 @@ export const load: PageServerLoad = async ({ url }) => {
         appInstalled,
         appVisible: appInstalled && githubRepoId !== null,
         lastRunHasX8664LinuxChecks: project.lastRunHasX8664LinuxChecks ?? null,
+        defaultBranchRun: null,
       };
     });
   } catch (caught) {
@@ -126,9 +188,20 @@ export const load: PageServerLoad = async ({ url }) => {
     problem = grpcProblem(caught);
   }
 
+  const recentRuns = await recentRunsPromise;
+  const runsProblem = recentRuns.ok ? null : recentRuns.problem;
+  if (projects.length > 0 && recentRuns.ok && recentRuns.runs.length > 0) {
+    const matchedRuns = matchDefaultBranchRuns(projects, recentRuns.runs);
+    projects = projects.map((project) => ({
+      ...project,
+      defaultBranchRun: matchedRuns[project.id] ?? null,
+    }));
+  }
+
   return {
     projects,
     problem,
+    runsProblem,
     undeclaredState:
       url.searchParams.get("discovery") === "wait" ? await undeclaredState : undeclaredState,
   };
