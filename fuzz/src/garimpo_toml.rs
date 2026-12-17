@@ -41,6 +41,7 @@ pub fn run(data: &[u8]) {
                 assert_ne!(target.name(), "");
                 assert!(target.name().len() <= project_config::TARGET_NAME_MAX_LEN);
                 assert!(seen_names.insert(target.name()));
+                assert_ne!(target.image(), "");
                 assert!(target.image().len() <= project_config::IMAGE_MAX_LEN);
                 assert!(target.binary().starts_with('/'));
                 assert!(target.binary().len() <= project_config::CONTAINER_PATH_MAX_LEN);
@@ -72,6 +73,7 @@ pub fn run(data: &[u8]) {
                 assert_ne!(target.name(), "");
                 assert!(target.name().len() <= project_config::TARGET_NAME_MAX_LEN);
                 assert!(seen_names.insert(target.name()));
+                assert_ne!(target.image(), "");
                 assert!(target.image().len() <= project_config::IMAGE_MAX_LEN);
                 if let Some(attr) = target.nix_flake_attr() {
                     assert!(attr.len() <= project_config::NIX_FLAKE_ATTR_MAX_LEN);

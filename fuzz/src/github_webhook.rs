@@ -3,7 +3,14 @@ use sha2::Digest as _;
 const SENDERS_MAX: usize = 8;
 const BRANCHES_MAX: usize = 4;
 const HMAC_BLOCK_BYTES: usize = 64;
-const DEDUP_CAPACITY: std::num::NonZeroUsize = std::num::NonZeroUsize::new(2).unwrap();
+const DEDUP_CAPACITY: std::num::NonZeroUsize = match std::num::NonZeroUsize::new(2) {
+    Some(value) => value,
+    None => unreachable!(),
+};
+
+const _: () = assert!(SENDERS_MAX <= features::github::TRUSTED_SENDERS_MAX);
+const _: () = assert!(BRANCHES_MAX <= project_config::TRIGGER_BRANCHES_MAX);
+const _: () = assert!(HMAC_BLOCK_BYTES == 64);
 
 #[derive(Debug, arbitrary::Arbitrary)]
 struct RoutingFlags {
@@ -62,16 +69,22 @@ fn hmac_sha256_header(secret: &[u8], payload: &[u8]) -> String {
         out.push(char::from(HEX[usize::from(byte >> 4)]));
         out.push(char::from(HEX[usize::from(byte & 0x0f)]));
     }
+    assert!(out.starts_with("sha256="));
+    assert_eq!(out.len(), 7 + 64);
     out
 }
 
 fn flip_last_hex_char(header: &str) -> String {
+    assert_ne!(header, "");
     let mut bytes = header.as_bytes().to_vec();
     if let Some(last) = bytes.last_mut() {
         *last = if *last == b'0' { b'1' } else { b'0' };
     }
-    String::from_utf8(bytes)
-        .unwrap_or_else(|error| unreachable!("flipped ASCII hex stays UTF-8: {error}"))
+    let flipped = String::from_utf8(bytes)
+        .unwrap_or_else(|error| unreachable!("flipped ASCII hex stays UTF-8: {error}"));
+    assert_eq!(flipped.len(), header.len());
+    assert_ne!(flipped, header);
+    flipped
 }
 
 fn build_config(
@@ -96,6 +109,7 @@ fn build_config(
             valid_branches.push(*branch);
         }
     }
+    assert!(valid_branches.len() <= BRANCHES_MAX);
     let branches_toml = serde_json::to_string(&valid_branches).ok()?;
     let repo_toml = serde_json::to_string(repo_url).ok()?;
     let manifest = format!(
@@ -116,7 +130,10 @@ pub fn run(data: &[u8]) {
         {
             assert!(event.repo_url().starts_with("https://"));
             assert_eq!(event.commit_sha().len(), 40);
-            drop(project_config::evaluate_webhook_trust(&event, &["lorenzolfm"], false));
+            let trust = project_config::evaluate_webhook_trust(&event, &["lorenzolfm"], false);
+            if event.sender_login().is_none() {
+                assert_eq!(trust, project_config::TrustCheck::MissingSender);
+            }
         }
     }
 
@@ -153,7 +170,13 @@ pub fn run(data: &[u8]) {
             && input.secret.len() <= features::github::WEBHOOK_SECRET_BYTES_MAX
     );
 
-    drop(input.trusted_senders_csv.parse::<features::github::TrustedSenders>());
+    if let Ok(parsed_senders) =
+        input.trusted_senders_csv.parse::<features::github::TrustedSenders>()
+    {
+        assert_ne!(parsed_senders.as_slice(), []);
+        assert!(parsed_senders.as_slice().len() <= features::github::TRUSTED_SENDERS_MAX);
+        assert!(parsed_senders.contains_login(parsed_senders.as_slice()[0].as_str()));
+    }
 
     if let Some(normalized) = project_config::normalize_repo_url(input.repo_url) {
         assert!(normalized.starts_with("https://"));
@@ -172,8 +195,9 @@ pub fn run(data: &[u8]) {
         assert_eq!(dedup.check_and_record(first.clone()), project_config::DeliveryStatus::Fresh);
         assert_eq!(dedup.check_and_record(first), project_config::DeliveryStatus::Duplicate);
         if let Ok(second) = project_config::DeliveryId::parse(input.other_delivery_id) {
+            let matches_first = second.as_str() == input.delivery_id;
             let status = dedup.check_and_record(second);
-            std::hint::black_box(&status);
+            assert_eq!(status == project_config::DeliveryStatus::Duplicate, matches_first);
         }
         assert!(dedup.len() <= DEDUP_CAPACITY.get());
     }

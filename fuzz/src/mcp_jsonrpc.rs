@@ -2,6 +2,12 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const SAMPLE_LOG: &[u8] = b"line 1\ncompiling \xc3\xa9l\xc3\xa9ment\nfinished target\n";
+const ARGS_VALUES_MAX: usize = 64;
+const RAW_LOG_BYTES_MAX: usize = 4096;
+
+const _: () = assert!(ARGS_VALUES_MAX > 0);
+const _: () = assert!(RAW_LOG_BYTES_MAX > 0);
+const _: () = assert!(RAW_LOG_BYTES_MAX <= features::mcp::JOB_LOG_BYTES_MAX);
 
 fn observe<T>(value: T) {
     std::mem::drop(std::hint::black_box(value));
@@ -81,9 +87,49 @@ fn parse_positive_bytes(value: u64) -> Option<std::num::NonZeroUsize> {
     std::num::NonZeroUsize::new(narrowed)
 }
 
-fn exercise_job_log_window(request: features::mcp::JobLogRequest) {
-    let total_bytes = u64::try_from(SAMPLE_LOG.len())
-        .unwrap_or_else(|error| unreachable!("sample log length fits in u64: {error}"));
+fn parse_optional_bool(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<bool> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Some(false),
+        Some(value) => value.as_bool(),
+    }
+}
+
+fn parse_optional_str<'map>(
+    object: &'map serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<&'map str>, ()> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_str().map(Some).ok_or(()),
+    }
+}
+
+fn parse_optional_i64(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<i64>, ()> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_i64().map(Some).ok_or(()),
+    }
+}
+
+fn parse_optional_u64(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<u64>, ()> {
+    match object.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value.as_u64().map(Some).ok_or(()),
+    }
+}
+
+fn exercise_job_log_window(log_bytes: &[u8], request: features::mcp::JobLogRequest) {
+    let total_bytes = u64::try_from(log_bytes.len())
+        .unwrap_or_else(|error| unreachable!("log length fits in u64: {error}"));
     let window = features::mcp::plan_job_log_window(total_bytes, request);
     assert!(window.start_byte <= window.end_byte);
     assert!(window.end_byte <= total_bytes);
@@ -91,7 +137,7 @@ fn exercise_job_log_window(request: features::mcp::JobLogRequest) {
         .unwrap_or_else(|error| unreachable!("window start fits in usize: {error}"));
     let end = usize::try_from(window.end_byte)
         .unwrap_or_else(|error| unreachable!("window end fits in usize: {error}"));
-    let page = features::mcp::build_job_log_page(total_bytes, window, &SAMPLE_LOG[start..end]);
+    let page = features::mcp::build_job_log_page(total_bytes, window, &log_bytes[start..end]);
     assert!(page.returned_bytes <= features::mcp::JOB_LOG_BYTES_MAX);
     assert_eq!(page.content.len(), page.returned_bytes);
     assert!(page.start_byte <= page.end_byte);
@@ -102,7 +148,48 @@ fn exercise_job_log_window(request: features::mcp::JobLogRequest) {
     assert_eq!(page.prev_range.is_some(), page.has_more_before);
 }
 
-fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value) {
+fn parse_write_tool(
+    tool_name: &str,
+    raw_arguments: &serde_json::Value,
+) -> Option<features::mcp::WriteRequest> {
+    let object = raw_arguments.as_object()?;
+    let field = |key: &str| object.get(key)?.as_str();
+    match tool_name {
+        "trigger_run" if object.len() == 2 => {
+            let project = parse_project_filter(field("project")?)?;
+            let raw_ref = field("ref")?;
+            let requested = if let Ok(sha) = raw_ref.parse::<database::types::Commit>() {
+                features::mcp::RequestedRef::Sha(sha)
+            } else {
+                let branch = parse_branch_ref(raw_ref)?;
+                if !branch.as_str().starts_with("refs/heads/") {
+                    return None;
+                }
+                assert!(branch.as_str().starts_with("refs/heads/"));
+                features::mcp::RequestedRef::Branch(branch)
+            };
+            Some(features::mcp::WriteRequest::Trigger(project, requested))
+        },
+        "rerun_job" if object.len() == 1 => {
+            Some(features::mcp::WriteRequest::Rerun(parse_job_lookup(field("job_id")?)?))
+        },
+        "cancel_run" if object.len() == 1 => {
+            Some(features::mcp::WriteRequest::Cancel(parse_run_lookup(field("run_id")?)?))
+        },
+        "acknowledge_crash" if object.len() == 1 => {
+            let artifact_id = field("artifact_id")?.parse::<database::types::Uuidv7>().ok()?;
+            Some(features::mcp::WriteRequest::Acknowledge(artifact_id))
+        },
+        _ => None,
+    }
+}
+
+fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_log: &[u8]) {
+    if matches!(tool_name, "trigger_run" | "rerun_job" | "cancel_run" | "acknowledge_crash") {
+        observe(parse_write_tool(tool_name, raw_arguments));
+        return;
+    }
+
     let empty = serde_json::Map::new();
     let arguments = match raw_arguments {
         serde_json::Value::Null => &empty,
@@ -110,11 +197,23 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value) {
         _ => return,
     };
 
-    for value in arguments.values() {
+    for value in arguments.values().take(ARGS_VALUES_MAX) {
         if let Some(text) = value.as_str() {
-            observe(text.parse::<database::types::mcp::McpTokenName>());
-            observe(text.parse::<database::types::mcp::McpTokenScope>());
-            observe(text.parse::<database::types::mcp::McpTokenTtl>());
+            if let Ok(name) = text.parse::<database::types::mcp::McpTokenName>() {
+                assert_ne!(name.as_str(), "");
+                assert!(name.as_str().len() <= database::types::mcp::MCP_TOKEN_NAME_SIZE_MAX);
+                assert_eq!(name.as_str(), text);
+            }
+            if let Ok(scope) = text.parse::<database::types::mcp::McpTokenScope>() {
+                assert_eq!(
+                    scope.as_str().parse::<database::types::mcp::McpTokenScope>(),
+                    Ok(scope)
+                );
+            }
+            if let Ok(ttl) = text.parse::<database::types::mcp::McpTokenTtl>() {
+                assert!(ttl.get() >= database::types::mcp::MCP_TOKEN_TTL_MIN);
+                assert!(ttl.get() <= database::types::mcp::MCP_TOKEN_TTL_MAX);
+            }
         }
     }
 
@@ -123,9 +222,16 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value) {
             if !check_allowed_keys(arguments, &["include_disabled", "after", "limit"]) {
                 return;
             }
-            if let Some(after) = arguments.get("after").and_then(serde_json::Value::as_i64) {
-                observe(database::types::ProjectId::try_from(after));
+            let Some(include_disabled) = parse_optional_bool(arguments, "include_disabled") else {
+                return;
+            };
+            let Ok(after) = parse_optional_i64(arguments, "after") else {
+                return;
+            };
+            if let Some(raw_after) = after {
+                observe(database::types::ProjectId::try_from(raw_after));
             }
+            observe(include_disabled);
             observe(parse_optional_page_limit(arguments));
         },
         "list_runs" => {
@@ -133,27 +239,45 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value) {
             {
                 return;
             }
-            if let Some(project) = arguments.get("project").and_then(serde_json::Value::as_str) {
+            let Ok(project) = parse_optional_str(arguments, "project") else {
+                return;
+            };
+            let Ok(branch) = parse_optional_str(arguments, "branch") else {
+                return;
+            };
+            let Ok(state) = parse_optional_str(arguments, "state") else {
+                return;
+            };
+            let Ok(before) = parse_optional_i64(arguments, "before_id") else {
+                return;
+            };
+            if let Some(project) = project {
                 observe(parse_project_filter(project));
             }
-            if let Some(branch) = arguments.get("branch").and_then(serde_json::Value::as_str) {
+            if let Some(branch) = branch {
                 observe(parse_branch_ref(branch));
             }
-            if let Some(state) = arguments.get("state").and_then(serde_json::Value::as_str) {
-                observe(state.parse::<database::types::RunState>());
+            if let Some(raw_state) = state
+                && let Ok(parsed_state) = raw_state.parse::<database::types::RunState>()
+            {
+                assert_eq!(
+                    parsed_state.as_str().parse::<database::types::RunState>(),
+                    Ok(parsed_state)
+                );
             }
-            if let Some(before) = arguments.get("before_id").and_then(serde_json::Value::as_i64) {
-                observe(database::types::RunId::try_from(before));
+            if let Some(raw_before) = before {
+                observe(database::types::RunId::try_from(raw_before));
             }
             observe(parse_optional_page_limit(arguments));
         },
-        "get_run" | "cancel_run" => {
+        "get_run" => {
             if !check_allowed_keys(arguments, &["run_id"]) {
                 return;
             }
-            if let Some(run_id) = arguments.get("run_id").and_then(serde_json::Value::as_str) {
-                observe(parse_run_lookup(run_id));
-            }
+            let Some(run_id) = arguments.get("run_id").and_then(serde_json::Value::as_str) else {
+                return;
+            };
+            observe(parse_run_lookup(run_id));
         },
         "job_log" => {
             if !check_allowed_keys(arguments, &["job_id", "start_byte", "max_bytes", "tail_bytes"])
@@ -164,9 +288,15 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value) {
                 return;
             };
             observe(parse_job_lookup(job_id));
-            let start_byte = arguments.get("start_byte").and_then(serde_json::Value::as_u64);
-            let max_bytes = arguments.get("max_bytes").and_then(serde_json::Value::as_u64);
-            let tail_bytes = arguments.get("tail_bytes").and_then(serde_json::Value::as_u64);
+            let Ok(start_byte) = parse_optional_u64(arguments, "start_byte") else {
+                return;
+            };
+            let Ok(max_bytes) = parse_optional_u64(arguments, "max_bytes") else {
+                return;
+            };
+            let Ok(tail_bytes) = parse_optional_u64(arguments, "tail_bytes") else {
+                return;
+            };
             if start_byte.is_some() && tail_bytes.is_some() {
                 return;
             }
@@ -191,7 +321,8 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value) {
                     max_bytes: features::mcp::JOB_LOG_BYTES_DEFAULT,
                 }
             };
-            exercise_job_log_window(request);
+            exercise_job_log_window(SAMPLE_LOG, request);
+            exercise_job_log_window(raw_log, request);
         },
         "list_workers" => {
             if !check_allowed_keys(
@@ -200,55 +331,44 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value) {
             ) {
                 return;
             }
-            if let Some(after) = arguments.get("after_id").and_then(serde_json::Value::as_i64) {
-                observe(database::types::WorkerId::try_from(after));
+            let Some(online_only) = parse_optional_bool(arguments, "online_only") else {
+                return;
+            };
+            let Some(include_revoked) = parse_optional_bool(arguments, "include_revoked") else {
+                return;
+            };
+            let visibility = match (online_only, include_revoked) {
+                (true, true) => return,
+                (true, false) => features::mcp::WorkerVisibility::OnlineOnly,
+                (false, false) => features::mcp::WorkerVisibility::NonRevoked,
+                (false, true) => features::mcp::WorkerVisibility::All,
+            };
+            let Ok(after) = parse_optional_i64(arguments, "after_id") else {
+                return;
+            };
+            if let Some(raw_after) = after {
+                observe(database::types::WorkerId::try_from(raw_after));
             }
+            observe(visibility);
             observe(parse_optional_page_limit(arguments));
         },
         "list_crashes" => {
             if !check_allowed_keys(arguments, &["project", "before_id", "limit"]) {
                 return;
             }
-            if let Some(project) = arguments.get("project").and_then(serde_json::Value::as_str) {
+            let Ok(project) = parse_optional_str(arguments, "project") else {
+                return;
+            };
+            let Ok(before) = parse_optional_i64(arguments, "before_id") else {
+                return;
+            };
+            if let Some(project) = project {
                 observe(parse_project_filter(project));
             }
-            if let Some(before) = arguments.get("before_id").and_then(serde_json::Value::as_i64) {
-                observe(database::types::JobArtifactId::try_from(before));
+            if let Some(raw_before) = before {
+                observe(database::types::JobArtifactId::try_from(raw_before));
             }
             observe(parse_optional_page_limit(arguments));
-        },
-        "trigger_run" => {
-            if !check_allowed_keys(arguments, &["project", "ref"]) {
-                return;
-            }
-            if let Some(project) = arguments.get("project").and_then(serde_json::Value::as_str) {
-                observe(parse_project_filter(project));
-            }
-            if let Some(git_ref) = arguments.get("ref").and_then(serde_json::Value::as_str) {
-                if let Ok(sha) = git_ref.parse::<database::types::Commit>() {
-                    observe(features::mcp::RequestedRef::Sha(sha));
-                } else if let Some(branch) = parse_branch_ref(git_ref) {
-                    observe(features::mcp::RequestedRef::Branch(branch));
-                }
-            }
-        },
-        "rerun_job" => {
-            if !check_allowed_keys(arguments, &["job_id"]) {
-                return;
-            }
-            if let Some(job_id) = arguments.get("job_id").and_then(serde_json::Value::as_str) {
-                observe(parse_job_lookup(job_id));
-            }
-        },
-        "acknowledge_crash" => {
-            if !check_allowed_keys(arguments, &["artifact_id"]) {
-                return;
-            }
-            if let Some(artifact_id) =
-                arguments.get("artifact_id").and_then(serde_json::Value::as_str)
-            {
-                observe(artifact_id.parse::<database::types::Uuidv7>());
-            }
         },
         _ => {},
     }
@@ -295,7 +415,8 @@ pub fn run(data: &[u8]) {
                 return;
             };
             let arguments = params_obj.get("arguments").unwrap_or(&serde_json::Value::Null);
-            parse_tool_arguments(tool_name, arguments);
+            let bounded_log = &data[..data.len().min(RAW_LOG_BYTES_MAX)];
+            parse_tool_arguments(tool_name, arguments, bounded_log);
         },
         _ => {},
     }

@@ -1,5 +1,9 @@
 const SIGNING_SEED: [u8; 32] = [0x42; 32];
 const NARINFO_LINES_MAX: usize = 128;
+const RAW_SIGS_COLLECT_MAX: usize = database::types::nix_cache::NIX_SIGNATURES_COUNT_MAX + 2;
+
+const _: () = assert!(NARINFO_LINES_MAX > 0);
+const _: () = assert!(RAW_SIGS_COLLECT_MAX > database::types::nix_cache::NIX_SIGNATURES_COUNT_MAX);
 
 #[derive(Debug, arbitrary::Arbitrary)]
 enum Input<'text> {
@@ -131,7 +135,7 @@ fn check_narinfo(text: &str) {
                 }
             },
             "Sig" => {
-                if raw_sigs.len() < database::types::nix_cache::NIX_SIGNATURES_COUNT_MAX {
+                if raw_sigs.len() < RAW_SIGS_COLLECT_MAX {
                     raw_sigs.push(value.to_owned());
                 }
             },
@@ -144,7 +148,13 @@ fn check_narinfo(text: &str) {
         }
     }
 
-    drop(database::types::nix_cache::NixSignatures::parse(raw_sigs.clone()));
+    let parsed_sigs = database::types::nix_cache::NixSignatures::parse(raw_sigs.clone());
+    if raw_sigs.len() > database::types::nix_cache::NIX_SIGNATURES_COUNT_MAX {
+        assert!(parsed_sigs.is_err());
+    } else if let Ok(sigs) = parsed_sigs {
+        assert!(sigs.as_slice().len() <= database::types::nix_cache::NIX_SIGNATURES_COUNT_MAX);
+        assert!(sigs.as_slice().len() <= raw_sigs.len());
+    }
 
     if let (Some(store_path), Some(nar_sha256), Some(nar_size)) = (store_path, nar_sha256, nar_size)
     {
@@ -166,6 +176,11 @@ fn check_narinfo(text: &str) {
         assert_eq!(
             features::nix_cache::verify_nix_signature(&pub_text, &fingerprint, &sig_text),
             Ok(())
+        );
+        let tampered_fingerprint = format!("{fingerprint}x");
+        assert!(
+            features::nix_cache::verify_nix_signature(&pub_text, &tampered_fingerprint, &sig_text)
+                .is_err()
         );
         for untrusted_sig in &raw_sigs {
             let outcome =
@@ -189,13 +204,38 @@ fn check_hashes(raw: &str, public_key: &str, fingerprint: &str, signature: &str)
         let b32 = database::types::nix_cache::encode_nixbase32_sha256(&digest);
         assert_eq!(database::types::nix_cache::decode_nixbase32_sha256(&b32), Ok(digest));
     }
-    drop(database::types::nix_cache::NixCacheName::parse(raw));
-    drop(database::types::nix_cache::NixStoreHash::parse(raw));
-    drop(database::types::nix_cache::NixStorePath::parse(raw));
-    drop(database::types::nix_cache::NixStoreBasename::from_store_path_or_basename(raw));
-    drop(database::types::nix_cache::NixDeriverName::from_store_path_or_basename(raw));
-    drop(database::types::nix_cache::NixSignature::parse(raw));
-    drop(database::types::nix_cache::NixCa::parse(raw));
+    if let Ok(name) = database::types::nix_cache::NixCacheName::parse(raw) {
+        assert_eq!(name.as_str(), raw);
+        assert!(name.len() <= database::types::nix_cache::NIX_CACHE_NAME_SIZE_MAX);
+    }
+    if let Ok(hash) = database::types::nix_cache::NixStoreHash::parse(raw) {
+        assert_eq!(hash.as_str(), raw);
+        assert_eq!(hash.len(), database::types::nix_cache::NIX_STORE_HASH_LEN);
+    }
+    if let Ok(path) = database::types::nix_cache::NixStorePath::parse(raw) {
+        assert!(path.as_str().starts_with(database::types::nix_cache::NIX_STORE_PREFIX));
+        assert!(path.len() <= database::types::nix_cache::NIX_STORE_PATH_SIZE_MAX);
+    }
+    if let Ok(basename) =
+        database::types::nix_cache::NixStoreBasename::from_store_path_or_basename(raw)
+    {
+        assert!(basename.len() <= database::types::nix_cache::NIX_STORE_BASENAME_SIZE_MAX);
+        assert!(basename.len() > database::types::nix_cache::NIX_STORE_HASH_LEN);
+    }
+    if let Ok(deriver) =
+        database::types::nix_cache::NixDeriverName::from_store_path_or_basename(raw)
+    {
+        assert!(deriver.as_str().as_bytes().ends_with(b".drv"));
+        assert!(deriver.len() <= database::types::nix_cache::NIX_DERIVER_NAME_SIZE_MAX);
+    }
+    if let Ok(sig) = database::types::nix_cache::NixSignature::parse(raw) {
+        assert_eq!(sig.as_str(), raw);
+        assert!(sig.as_str().len() <= database::types::nix_cache::NIX_SIGNATURE_SIZE_MAX);
+    }
+    if let Ok(ca) = database::types::nix_cache::NixCa::parse(raw) {
+        assert_eq!(ca.as_str(), raw);
+        assert!(ca.as_str().len() <= database::types::nix_cache::NIX_CA_SIZE_MAX);
+    }
     let verified = features::nix_cache::verify_nix_signature(public_key, fingerprint, signature);
     std::hint::black_box(&verified);
 }

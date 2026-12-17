@@ -18,6 +18,12 @@ let
     assert lib.assertMsg (
       garimpoMutants != null
     ) "garimpo.toml: missing mutation_targets entry named garimpo-mutants";
+    assert lib.assertMsg (
+      (garimpoMutants.tool or null) == "cargo_mutants"
+    ) "garimpo.toml: garimpo-mutants tool must be cargo_mutants";
+    assert lib.assertMsg (
+      (garimpoMutants.nix_flake_attr or null) == "mutantsImage"
+    ) "garimpo.toml: garimpo-mutants nix_flake_attr must be mutantsImage";
     (lib.optionals (garimpoMutants ? package && garimpoMutants.package != null) [
       "--package"
       garimpoMutants.package
@@ -171,6 +177,20 @@ let
         echo "mutants image missing PATH Env entry" >&2
         exit 1
       fi
+      path_env="$(
+        jq -r '.config.Env[] | select(startswith("PATH=")) | ltrimstr("PATH=")' "$config" |
+          head -n 1
+      )"
+      vendor_env="$(
+        jq -r \
+          '.config.Env[] | select(startswith("GARIMPO_CARGO_VENDOR="))
+           | ltrimstr("GARIMPO_CARGO_VENDOR=")' \
+          "$config" | head -n 1
+      )"
+      if [ -z "$vendor_env" ]; then
+        echo "mutants image missing GARIMPO_CARGO_VENDOR Env entry" >&2
+        exit 1
+      fi
 
       for expected_label in \
         'org.opencontainers.image.revision' \
@@ -209,6 +229,23 @@ let
         exit 1
       fi
 
+      IFS=':' read -r -a path_dirs <<< "$path_env"
+      for required_tool in cargo cargo-mutants cargo-nextest protoc; do
+        tool_found=0
+        for dir in "''${path_dirs[@]}"; do
+          [ -n "$dir" ] || continue
+          candidate="$(resolve_in_rootfs "$rootfs$dir/$required_tool")"
+          if [ -x "$candidate" ]; then
+            tool_found=1
+            break
+          fi
+        done
+        if [ "$tool_found" -ne 1 ]; then
+          echo "mutants image PATH missing executable tool: $required_tool" >&2
+          exit 1
+        fi
+      done
+
       if [ ! -d "$rootfs/data" ] || [ -L "$rootfs/data" ] ||
         [ ! -d "$rootfs/tmp" ] || [ -L "$rootfs/tmp" ]; then
         echo "mutants image missing /data or /tmp directories" >&2
@@ -227,6 +264,8 @@ let
       for required_file in \
         Cargo.toml \
         Cargo.lock \
+        garimpo.toml \
+        keytext/src/lib.rs \
         .cargo/config.toml \
         .cargo/mutants.toml \
         .config/nextest.toml; do
@@ -253,6 +292,13 @@ let
         echo "mutants image .cargo/config.toml missing vendored crate directory" >&2
         exit 1
       fi
+      case "$vendor_dir" in
+        "$vendor_env" | "$vendor_env"/*) ;;
+        *)
+          echo "mutants image vendor dir ($vendor_dir) is outside $vendor_env" >&2
+          exit 1
+          ;;
+      esac
       resolved_vendor="$(resolve_in_rootfs "$rootfs$vendor_dir")"
       if [ ! -d "$resolved_vendor" ]; then
         echo "mutants image missing vendored crate directory in rootfs: $vendor_dir" >&2
@@ -279,7 +325,10 @@ let
   check =
     pkgs.runCommand "garimpo-mutants-image-check"
       {
-        nativeBuildInputs = tools ++ [ pkgs.jq ];
+        nativeBuildInputs = tools ++ [
+          pkgs.diffutils
+          pkgs.jq
+        ];
       }
       ''
         set -euo pipefail
@@ -290,6 +339,11 @@ let
         work_dir="$TMPDIR/workspace"
         mkdir --parents "$data_dir" "$tmp_dir"
         cp --recursive --no-preserve=mode "${workspace}/workspace" "$work_dir"
+
+        (
+          cd "$work_dir"
+          find . -type f -print0 | LC_ALL=C sort --zero-terminated | xargs -0 sha256sum
+        ) > "$TMPDIR/work-before"
 
         cd "$work_dir"
         GARIMPO_RUN_ID="smoke-1" \
@@ -306,6 +360,15 @@ let
         NEXTEST_TEST_THREADS=2 \
           garimpo-job-run cargo mutants --package keytext --jobs 1
 
+        (
+          cd "$work_dir"
+          find . -type f -print0 | LC_ALL=C sort --zero-terminated | xargs -0 sha256sum
+        ) > "$TMPDIR/work-after"
+        if ! diff -u "$TMPDIR/work-before" "$TMPDIR/work-after"; then
+          echo "garimpo-job-run mutation smoke run modified /workspace" >&2
+          exit 1
+        fi
+
         report_dir="$data_dir/projects/garimpo/reports/smoke-1"
         if [ ! -s "$report_dir/outcomes.json" ]; then
           echo "garimpo-job-run mutation smoke run left no outcomes.json" >&2
@@ -319,6 +382,10 @@ let
           >/dev/null
         then
           echo "garimpo-job-run mutation smoke run outcomes.json has no outcomes" >&2
+          exit 1
+        fi
+        if ! jq -e 'type == "array" and length > 0' "$report_dir/mutants.json" >/dev/null; then
+          echo "garimpo-job-run mutation smoke run mutants.json has no mutants" >&2
           exit 1
         fi
 

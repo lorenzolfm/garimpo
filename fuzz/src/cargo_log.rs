@@ -1,8 +1,16 @@
-const MAX_CHARS: usize = 64 * 1024;
-const MAX_LINE: usize = 4096;
-const MAX_BUILDS: usize = 64;
-const MAX_COMMANDS: usize = 256;
+const CHARS_MAX: usize = 64 * 1024;
+const LINE_CHARS_MAX: usize = 4096;
+const BUILDS_MAX: usize = 64;
+const COMMANDS_MAX: usize = 256;
 const SEGMENTS_MAX: usize = 64;
+const CHUNKS_MAX: usize = 64;
+
+const _: () = assert!(CHARS_MAX > 0);
+const _: () = assert!(LINE_CHARS_MAX > 0);
+const _: () = assert!(BUILDS_MAX > 0);
+const _: () = assert!(COMMANDS_MAX > 0);
+const _: () = assert!(SEGMENTS_MAX > 0);
+const _: () = assert!(CHUNKS_MAX > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, arbitrary::Arbitrary)]
 enum Stream {
@@ -51,7 +59,7 @@ struct CargoLog {
 impl CargoLog {
     fn new() -> Self {
         Self {
-            remaining: MAX_CHARS,
+            remaining: CHARS_MAX,
             completed: 0,
             tails: std::collections::BTreeMap::new(),
             builds: std::collections::BTreeMap::new(),
@@ -60,7 +68,7 @@ impl CargoLog {
 
     fn append(&mut self, stream: Stream, text: &str) -> Vec<CargoTiming> {
         let mut timings = Vec::new();
-        if self.remaining == 0 || self.completed == MAX_COMMANDS {
+        if self.remaining == 0 || self.completed == COMMANDS_MAX {
             return timings;
         }
         let chunk: String = text.chars().take(self.remaining).collect();
@@ -71,13 +79,13 @@ impl CargoLog {
         buffer.push_str(&chunk);
 
         let mut start = 0_usize;
-        while start < buffer.len() && self.completed < MAX_COMMANDS {
+        while start < buffer.len() && self.completed < COMMANDS_MAX {
             let Some(rel_end) = buffer[start..].find('\n') else {
                 break;
             };
             let end = start + rel_end;
             let raw_line = &buffer[start..end];
-            if raw_line.chars().count() <= MAX_LINE {
+            if raw_line.chars().count() <= LINE_CHARS_MAX {
                 let cleaned = strip_sgr(raw_line);
                 if let Some(timing) = self.line(stream, cleaned.trim()) {
                     timings.push(timing);
@@ -86,10 +94,12 @@ impl CargoLog {
             }
             start = end + 1;
         }
-        let tail: String = buffer[start..].chars().take(MAX_LINE + 1).collect();
+        let tail: String = buffer[start..].chars().take(LINE_CHARS_MAX + 1).collect();
         if !tail.is_empty() {
             drop(self.tails.insert(stream, tail));
         }
+        assert!(self.completed <= COMMANDS_MAX);
+        assert!(self.builds.len() <= BUILDS_MAX);
         timings
     }
 
@@ -117,7 +127,7 @@ impl CargoLog {
             return None;
         }
         let has_build = self.builds.contains_key(derivation);
-        if !has_build && self.builds.len() >= MAX_BUILDS {
+        if !has_build && self.builds.len() >= BUILDS_MAX {
             return None;
         }
 
@@ -324,11 +334,11 @@ fn parse_crate_line(body: &str) -> Option<CrateSource<'_>> {
 fn parse_finished_seconds(body: &str) -> Option<f64> {
     let rest = body.strip_prefix("Finished `")?;
     let (profile, after_profile) = rest.split_once("` profile [")?;
-    if profile.is_empty() {
+    if profile.is_empty() || profile.contains('`') {
         return None;
     }
     let (flags, after_flags) = after_profile.split_once("] target(s) in ")?;
-    if flags.is_empty() {
+    if flags.is_empty() || flags.contains(']') {
         return None;
     }
     let duration = after_flags.strip_suffix('s')?;
@@ -363,7 +373,7 @@ fn parse_finished_seconds(body: &str) -> Option<f64> {
 }
 
 fn verify_timings(timings: &[CargoTiming]) {
-    assert!(timings.len() <= MAX_COMMANDS);
+    assert!(timings.len() <= COMMANDS_MAX);
     for timing in timings {
         assert!(timing.seconds.is_finite());
         assert!(timing.seconds >= 0.0);
@@ -382,10 +392,35 @@ pub fn run(data: &[u8]) {
 
         let stripped = features::github::strip_ansi(text);
         assert_eq!(features::github::strip_ansi(&stripped), stripped);
-        std::hint::black_box(features::performance::classify_job_outcome(
+        assert!(!stripped.as_bytes().contains(&0x1b));
+        assert!(!stripped.as_bytes().contains(&b'\r'));
+
+        let failed_outcome = features::performance::classify_job_outcome(
             database::types::JobState::Failed,
             Some(text),
+        );
+        assert!(matches!(
+            failed_outcome,
+            features::performance::JobOutcomeClass::CodeFailure
+                | features::performance::JobOutcomeClass::InfrastructureFailure(
+                    features::performance::InfraFailureReason::CacheError
+                        | features::performance::InfraFailureReason::HttpError,
+                )
         ));
+        assert_eq!(
+            features::performance::classify_job_outcome(
+                database::types::JobState::Succeeded,
+                Some(text),
+            ),
+            features::performance::JobOutcomeClass::Succeeded
+        );
+        assert_eq!(
+            features::performance::classify_job_outcome(
+                database::types::JobState::Cancelled,
+                Some(text),
+            ),
+            features::performance::JobOutcomeClass::Cancelled
+        );
     }
 
     let Ok(input) = <Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(
@@ -398,20 +433,23 @@ pub fn run(data: &[u8]) {
     let mut chunked = CargoLog::new();
     let mut whole_timings = Vec::new();
     let mut chunked_timings = Vec::new();
-    let step = usize::from(input.chunk_chars).max(1);
+    let requested_step = usize::from(input.chunk_chars).max(1);
     let mut combined = String::new();
 
     for segment in input.segments.iter().take(SEGMENTS_MAX) {
         whole_timings.extend(whole.append(segment.stream, segment.text));
+        let segment_chars = segment.text.chars().count();
+        let step = requested_step.max(segment_chars.div_ceil(CHUNKS_MAX)).max(1);
         let mut chars = segment.text.chars();
-        loop {
+        for _ in 0..CHUNKS_MAX {
             let piece: String = chars.by_ref().take(step).collect();
             if piece.is_empty() {
                 break;
             }
             chunked_timings.extend(chunked.append(segment.stream, &piece));
         }
-        if combined.len() < 4096 {
+        assert!(chars.next().is_none());
+        if combined.len() < LINE_CHARS_MAX {
             combined.push_str(segment.text);
         }
     }
