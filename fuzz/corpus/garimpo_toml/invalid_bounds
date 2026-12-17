@@ -1,0 +1,14 @@
+[project]
+slug = "Bad_Slug"
+repo_url = "http://insecure.example/repo"
+default_branch = "../bad"
+
+[[mutation_targets]]
+name = "bad"
+image = "no-tag"
+tool = "cargo_mutants"
+scope = ["-o", "/tmp/evil"]
+default_duration_seconds = 1
+default_overrun_policy = "allow_overrun"
+cpu_millicores = 1
+memory_mib = 1

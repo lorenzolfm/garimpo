@@ -345,22 +345,24 @@ let
         data_dir="$TMPDIR/data"
         tmp_dir="$TMPDIR/tmp"
         mkdir -p "$data_dir" "$tmp_dir"
-        GARIMPO_RUN_ID="smoke-1" \
-        GARIMPO_PROJECT="garimpo" \
-        GARIMPO_TARGET="cbor_reader" \
-        GARIMPO_KIND="fuzz" \
-        GARIMPO_COMMIT_SHA="0123456789abcdef0123456789abcdef01234567" \
-        GARIMPO_TIME_BUDGET_SECONDS="1" \
-        GARIMPO_SEED_CORPUS_DIR="${fuzzTargets}/corpus/cbor_reader" \
-        GARIMPO_DATA_DIR="$data_dir" \
-        TMPDIR="$tmp_dir" \
-        HOME="$tmp_dir" \
-          garimpo-job-run "${fuzzTargets}/targets/cbor_reader" -max_len=8192 -timeout=10
-        corpus_out="$data_dir/projects/garimpo/corpus/cbor_reader"
-        if [ -z "$(find "$corpus_out" -type f -print -quit)" ]; then
-          echo "garimpo-job-run smoke run left no corpus files" >&2
-          exit 1
-        fi
+        for smoke_target in cbor_reader garimpo_toml; do
+          GARIMPO_RUN_ID="smoke-$smoke_target" \
+          GARIMPO_PROJECT="garimpo" \
+          GARIMPO_TARGET="$smoke_target" \
+          GARIMPO_KIND="fuzz" \
+          GARIMPO_COMMIT_SHA="0123456789abcdef0123456789abcdef01234567" \
+          GARIMPO_TIME_BUDGET_SECONDS="1" \
+          GARIMPO_SEED_CORPUS_DIR="${fuzzTargets}/corpus/$smoke_target" \
+          GARIMPO_DATA_DIR="$data_dir" \
+          TMPDIR="$tmp_dir" \
+          HOME="$tmp_dir" \
+            garimpo-job-run "${fuzzTargets}/targets/$smoke_target" -max_len=8192 -timeout=10
+          corpus_out="$data_dir/projects/garimpo/corpus/$smoke_target"
+          if [ -z "$(find "$corpus_out" -type f -print -quit)" ]; then
+            echo "garimpo-job-run smoke run left no corpus files for $smoke_target" >&2
+            exit 1
+          fi
+        done
 
         touch "$out"
       '';

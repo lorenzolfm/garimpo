@@ -154,6 +154,7 @@ jobs:
             --extra-output packages.x86_64-linux.workerImage
             --extra-output packages.x86_64-linux.webImage
             --extra-output packages.x86_64-linux.fuzzImage
+            --extra-output packages.x86_64-linux.mutantsImage
           )
           if [[ -n "$ATTIC_CACHE" ]]; then
             args+=(--attic-cache "$ATTIC_CACHE")
@@ -199,6 +200,52 @@ jobs:
               echo "$name=$image@$digest" >> "$GITHUB_OUTPUT"
             fi
           done
+
+          mutants_archive="$(
+            nix build --no-update-lock-file --no-link --print-out-paths .#mutantsImage
+          )"
+          mutants_work="$(mktemp --directory)"
+          trap 'rm -rf "$mutants_work"' EXIT
+          mutants_auth="$mutants_work/auth.json"
+          mutants_policy="$mutants_work/policy.json"
+          cat > "$mutants_policy" <<'POLICY'
+          {
+            "default": [{ "type": "reject" }],
+            "transports": { "docker-archive": { "": [{ "type": "insecureAcceptAnything" }] } }
+          }
+          POLICY
+          mutants_script="$mutants_work/publish-mutants.sh"
+          cat > "$mutants_script" <<'PUBLISH'
+          archive="$1"
+          authfile="$2"
+          policy="$3"
+          digestfile="$4"
+          image="ghcr.io/lorenzolfm/garimpo-mutants"
+          format='{{index .Labels "org.opencontainers.image.revision"}}'
+          label="$(skopeo inspect --format "$format" "docker-archive:$archive")"
+          if [[ "$label" != "$GITHUB_SHA" ]]; then
+            echo "garimpo-mutants was built from revision $label, not $GITHUB_SHA" >&2
+            exit 1
+          fi
+          printf '%s' "$GH_TOKEN" | skopeo login --authfile "$authfile" \
+            --username "$GITHUB_ACTOR" --password-stdin ghcr.io >/dev/null
+          skopeo --policy "$policy" copy --quiet --authfile "$authfile" \
+            --digestfile "$digestfile" \
+            "docker-archive:$archive" "docker://$image:$GITHUB_SHA"
+          digest="$(cat "$digestfile")"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "skopeo printed no digest for $image:$GITHUB_SHA" >&2
+            exit 1
+          fi
+          printf '%s:%s@%s\n' "$image" "$GITHUB_SHA" "$digest"
+          if [[ "${GITHUB_REF:-}" == "refs/heads/main" ]]; then
+            skopeo --policy "$policy" copy --quiet --authfile "$authfile" \
+              "docker-archive:$archive" "docker://$image:main"
+          fi
+          PUBLISH
+          nix shell --no-update-lock-file --inputs-from . nixpkgs#skopeo --command \
+            bash -euo pipefail "$mutants_script" \
+            "$mutants_archive" "$mutants_auth" "$mutants_policy" "$mutants_work/mutants.digest"
 
   deploy:
     needs: publish

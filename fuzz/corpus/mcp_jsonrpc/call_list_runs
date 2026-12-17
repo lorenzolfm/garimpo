@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_runs","arguments":{"project":"garimpo","branch":"main","state":"failed","before_id":100,"limit":10}}}

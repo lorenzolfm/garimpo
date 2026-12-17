@@ -79,6 +79,19 @@
             ];
           };
 
+          mutantsSrc = pkgs.lib.fileset.toSource {
+            root = ./.;
+            fileset = pkgs.lib.fileset.unions [
+              cargoFiles
+              ./.cargo/config.toml
+              ./.cargo/mutants.toml
+              ./.config/nextest.toml
+              ./examples
+              ./fuzz/corpus
+              ./garimpo.toml
+            ];
+          };
+
           buildTools = [
             toolchain
             pkgs.coreutils
@@ -1396,6 +1409,19 @@
             runnerEntrypoint = runnerEntrypointBundle.package;
           };
 
+          mutantsImageBundle = import ./nix/mutants-image.nix {
+            inherit
+              pkgs
+              craneLib
+              toolchain
+              revision
+              ;
+            src = mutantsSrc;
+            garimpoToml = ./garimpo.toml;
+            inherit (ciServer.meta) homepage;
+            runnerEntrypoint = runnerEntrypointBundle.package;
+          };
+
           dev = import ./nix/dev {
             inherit
               pkgs
@@ -1548,6 +1574,7 @@
             inherit image webImage;
             workerImage = workerImageBundle.image;
             fuzzImage = fuzzImageBundle.image;
+            mutantsImage = mutantsImageBundle.image;
           };
 
           checks =
@@ -1579,6 +1606,7 @@
             // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
               workerImage = workerImageBundle.check;
               fuzzImage = fuzzImageBundle.check;
+              mutantsImage = mutantsImageBundle.check;
             };
 
           eloMutantsImage = import ./nix/elo-mutants-image.nix {

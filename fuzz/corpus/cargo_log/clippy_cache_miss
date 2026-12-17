@@ -1,0 +1,10 @@
+garimpo-clippy> decompressing cargo artifacts from /nix/store/gzkf48f5f0h283hbf47jmlllhr765ias-garimpo-deps-0.1.0/target.tar.zst to target
+garimpo-clippy> +++ command cargo clippy --release --locked --all-targets --workspace -- -D warnings
+garimpo-clippy>     Checking keytext v0.1.0 (/build/source/keytext)
+garimpo-clippy>    Compiling database_runtime v0.1.0 (/build/source/database_runtime)
+garimpo-clippy>     Finished `release` profile [optimized] target(s) in 21.13s
+garimpo-clippy> +++ command cargo clippy --release --locked -p fuzz --features libfuzzer --lib --bins -- -D warnings
+garimpo-clippy>     Checking zeroize v1.9.1
+garimpo-clippy>    Compiling serde_json v1.0.157
+garimpo-clippy>     Checking fuzz v0.1.0 (/build/source/fuzz)
+garimpo-clippy>     Finished `release` profile [optimized] target(s) in 19.74s

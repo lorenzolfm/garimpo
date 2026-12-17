@@ -1,0 +1,21 @@
+[project]
+slug = "demo"
+repo_url = "https://github.com/lorenzolfm/demo"
+default_branch = "main"
+
+[triggers]
+on_push = true
+on_pull_request = true
+branches = ["main", "release/*"]
+
+[[mutation_targets]]
+name = "demo-mutants"
+image = "ghcr.io/lorenzolfm/demo-mutants:main"
+nix_flake_attr = "mutantsImage"
+tool = "cargo_mutants"
+package = "demo"
+scope = ["--jobs", "2"]
+default_duration_seconds = 3600
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 2048

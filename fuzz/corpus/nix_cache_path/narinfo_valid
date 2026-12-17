@@ -1,0 +1,11 @@
+StorePath: /nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key
+URL: nar/0ihx4c2hfs2qf2x2l4df3i29rbhvnk6b1dk5gal5ncmm7djwx26r.nar.zst
+Compression: zstd
+FileHash: sha256:0ihx4c2hfs2qf2x2l4df3i29rbhvnk6b1dk5gal5ncmm7djwx26r
+FileSize: 168
+NarHash: sha256:108fp22ypinlyjzm1mf14mv5ks2h82qbwr2aqnz0v6dbqh14bcfl
+NarSize: 168
+References: 00000000000000000000000000000001-glibc-2.44-57 00000000000000000000000000000002-zstd-1.5.7
+Deriver: a0vh50w9ip1s4z2ps7vdmpsh9jks6dpi-cache-probe.drv
+Sig: main:zOXX6cBExsEDez/8KM4mttFz2mShCgjO03rfLSWaWrMlzmVZ0H7iJS9A7L4ARJ4y6DOumzFlDR9CD7r6edi7AA==
+CA: fixed:sha256:0fji0xbsfjakywwcnjihgjhq665qbfr3i2rvsjn9cgvva50br23w
