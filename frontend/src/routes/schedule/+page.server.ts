@@ -13,11 +13,13 @@ import {
   localDateKey,
   localDateTimeToUtcMs,
   parseDateKey,
+  parseScheduleQueryPrefill,
   parseTimeOfDayToMinute,
   startOfWeekDateKey,
   type BatchKindName,
   type DaysOfWeekValue,
   type RepeatMode,
+  type ScheduleQueryPrefill,
   type SelectedSlotState,
 } from "$lib/schedule";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
@@ -214,6 +216,8 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       loadSelectedSlotState(selectedSlotId),
     ]);
 
+    const queryPrefill = parseScheduleQueryPrefill(url.searchParams, projects);
+
     return {
       problem: null as string | null,
       loadedAt: now.toISOString(),
@@ -221,6 +225,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       machineFilter,
       selectedSlotId,
       selectedSlotState,
+      queryPrefill,
       projects,
       workers,
       schedules,
@@ -229,6 +234,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
   } catch (caught) {
     console.error("Loading schedule page failed:", caught);
     const { message } = scheduleProblem(caught);
+    const emptyPrefill: ScheduleQueryPrefill = { openBooking: false };
     return {
       problem: message,
       loadedAt: now.toISOString(),
@@ -236,6 +242,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       machineFilter,
       selectedSlotId,
       selectedSlotState: { kind: "none" } as SelectedSlotState,
+      queryPrefill: emptyPrefill,
       projects: [],
       workers: [],
       schedules: [],
