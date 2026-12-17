@@ -1831,6 +1831,42 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
     let second_ids: Vec<i64> = second.runs.iter().map(|run| run.id).collect();
     assert_eq!(second_ids, vec![created_ids[0]]);
     assert_eq!(second.next_before_id, None);
+
+    let matching = crate::proto::ListRunsRequest {
+        project_id: Some(project.id),
+        state: Some(crate::proto::RunState::Pending.into()),
+        ref_name: Some("main".to_owned()),
+        trigger_event: Some(crate::proto::RunTriggerEvent::Manual.into()),
+        actor: Some("lorenzolfm".to_owned()),
+        head_sha: Some("AAAA".to_owned()),
+        limit: Some(1),
+        before_id: None,
+    };
+    let filtered = control.list_runs(matching.clone()).await.unwrap().into_inner();
+    assert_eq!(filtered.runs.len(), 1);
+    assert_eq!(filtered.runs[0].id, created_ids[0]);
+    assert_eq!(filtered.next_before_id, None);
+
+    for request in [
+        crate::proto::ListRunsRequest {
+            state: Some(crate::proto::RunState::Failed.into()),
+            ..matching.clone()
+        },
+        crate::proto::ListRunsRequest {
+            ref_name: Some("refs/tags/main".to_owned()),
+            ..matching.clone()
+        },
+        crate::proto::ListRunsRequest {
+            trigger_event: Some(crate::proto::RunTriggerEvent::Push.into()),
+            ..matching.clone()
+        },
+        crate::proto::ListRunsRequest { actor: Some("other".to_owned()), ..matching.clone() },
+        crate::proto::ListRunsRequest { head_sha: Some("dddd".to_owned()), ..matching },
+    ] {
+        let empty = control.list_runs(request).await.unwrap().into_inner();
+        assert_eq!(empty.runs, []);
+        assert_eq!(empty.next_before_id, None);
+    }
 }
 
 #[tokio::test]

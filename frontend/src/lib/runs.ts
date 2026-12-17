@@ -179,8 +179,12 @@ export function normalizeBranchFilter(raw: string | null | undefined): string | 
   return trimmed.length === 0 ? null : trimmed;
 }
 
+export function runFilterRef(value: string): string {
+  return value.startsWith("refs/") ? value : `refs/heads/${value}`;
+}
+
 export function isValidBranchFilter(value: string): boolean {
-  const normalized = value.startsWith("refs/") ? value : `refs/heads/${value}`;
+  const normalized = runFilterRef(value);
   const rest = normalized.slice("refs/".length);
   if (
     rest.length === 0 ||

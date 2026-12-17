@@ -2,7 +2,8 @@ pub const COMMIT_DIGITS: usize = 40;
 pub const COMMIT_PREFIX_MIN_DIGITS: usize = 4;
 
 const _: () = assert!(COMMIT_DIGITS == 40);
-const _: () = assert!(COMMIT_PREFIX_MIN_DIGITS >= 1 && COMMIT_PREFIX_MIN_DIGITS <= COMMIT_DIGITS);
+const _: () = assert!(COMMIT_PREFIX_MIN_DIGITS >= 1);
+const _: () = assert!(COMMIT_PREFIX_MIN_DIGITS <= COMMIT_DIGITS);
 
 impl diesel::sql_types::SqlOrd for crate::schema::sql_types::GitCommit {}
 
@@ -68,18 +69,19 @@ impl CommitPrefix {
 
     #[must_use]
     pub fn exact(&self) -> Option<Commit> {
-        if self.0.len() == COMMIT_DIGITS { Commit::new(&self.0).ok() } else { None }
+        self.0.as_bytes().first_chunk::<COMMIT_DIGITS>().copied().map(Commit)
     }
 
     #[must_use]
     pub fn range(&self) -> (Commit, Commit) {
-        let pad = COMMIT_DIGITS - self.0.len();
+        let bytes = self.0.as_bytes();
+        assert!(bytes.len() >= COMMIT_PREFIX_MIN_DIGITS);
+        assert!(bytes.len() <= COMMIT_DIGITS);
         let mut lower = [b'0'; COMMIT_DIGITS];
         let mut upper = [b'f'; COMMIT_DIGITS];
-        let bytes = self.0.as_bytes();
         lower[..bytes.len()].copy_from_slice(bytes);
         upper[..bytes.len()].copy_from_slice(bytes);
-        assert!(pad <= COMMIT_DIGITS - COMMIT_PREFIX_MIN_DIGITS);
+        assert!(lower <= upper);
         (Commit(lower), Commit(upper))
     }
 }
@@ -235,9 +237,17 @@ mod tests {
         assert_eq!(lower.as_str(), "a1b2c3d000000000000000000000000000000000");
         assert_eq!(upper.as_str(), "a1b2c3dfffffffffffffffffffffffffffffffff");
 
+        let minimum = super::CommitPrefix::new("ffff").unwrap();
+        let (lower, upper) = minimum.range();
+        assert_eq!(lower.as_str(), "ffff000000000000000000000000000000000000");
+        assert_eq!(upper.as_str(), "ffffffffffffffffffffffffffffffffffffffff");
+        assert_eq!(minimum.exact(), None);
+
         let full_text = "0123456789abcdef0123456789abcdef01234567";
         let full: crate::types::commit::CommitPrefix = full_text.parse().unwrap();
-        assert_eq!(full.exact(), Some(full_text.parse().unwrap()));
+        let exact = full_text.parse().unwrap();
+        assert_eq!(full.exact(), Some(exact));
+        assert_eq!(full.range(), (exact, exact));
 
         for invalid in
             ["", "a", "a1b", "a1b2g", "A1B2C3D", "0123456789abcdef0123456789abcdef012345678"]

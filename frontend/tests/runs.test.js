@@ -283,6 +283,10 @@ describe("runs list page", () => {
         },
       },
     });
+    assert.match(body, /<form[^>]*method="get"[^>]*action="\/runs"/);
+    for (const name of ["project", "state", "trigger", "branch", "actor", "sha"]) {
+      assert.ok(body.includes(`name="${name}"`), name);
+    }
     assert.match(body, /Filter by project/);
     assert.match(body, /Filter by state/);
     assert.match(body, /Filter by trigger/);

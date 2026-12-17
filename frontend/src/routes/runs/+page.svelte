@@ -6,8 +6,10 @@
     DataTable,
     LiveRefreshControl,
     PageHeader,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
+    TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
@@ -26,8 +28,7 @@
     shortSha,
     stateTone,
     triggerFilterParam,
-    type RunStateFilter,
-    type RunTriggerFilter,
+    type RunsFilters,
   } from "$lib/runs";
   import type { PageData } from "./$types";
 
@@ -55,9 +56,7 @@
   let loadingOlder = $state(false);
   let loadOlderError = $state<string | null>(null);
   let filterError = $state<string | null>(null);
-  let projectSelect = $state<HTMLSelectElement | undefined>(undefined);
-  let stateSelect = $state<HTMLSelectElement | undefined>(undefined);
-  let triggerSelect = $state<HTMLSelectElement | undefined>(undefined);
+  let applyingFilters = $state(false);
   let sentinel: HTMLElement | undefined = $state();
 
   const projectFilter = $derived(data.filters.projectId ?? data.unknownProjectSlug ?? null);
@@ -66,6 +65,9 @@
   const triggerFilter = $derived(data.filters.trigger ?? null);
   const actorFilter = $derived(data.filters.actor ?? null);
   const shaFilter = $derived(data.filters.sha ?? null);
+  let projectInput = $derived(projectFilter ?? "");
+  let stateInput = $derived<string>(stateFilter ?? "");
+  let triggerInput = $derived(triggerFilter === null ? "" : triggerFilterParam(triggerFilter));
   let branchInput = $derived(branchFilter ?? "");
   let actorInput = $derived(actorFilter ?? "");
   let shaInput = $derived(shaFilter ?? "");
@@ -76,7 +78,15 @@
       actorFilter !== null ||
       shaFilter !== null,
   );
-  const hasActiveFilters = $derived(projectFilter !== null || hasMetadataFilters);
+  const hasActiveFilters = $derived(
+    projectFilter !== null ||
+      hasMetadataFilters ||
+      data.problem !== null ||
+      branchInput !== "" ||
+      actorInput !== "" ||
+      shaInput !== "",
+  );
+  const currentFilters = $derived({ ...data.filters, projectId: projectFilter });
   const hasUnknownProjectFilter = $derived(
     data.filters.projectId !== null &&
       !data.projects.some((project) => project.id === data.filters.projectId),
@@ -87,55 +97,26 @@
       : null,
   );
 
-  function runsUrl(next: {
-    projectId?: string | null;
-    state?: RunStateFilter | null;
-    branch?: string | null;
-    trigger?: RunTriggerFilter | null;
-    actor?: string | null;
-    sha?: string | null;
-    show?: number;
-  }): string {
-    return buildRunsUrl(
-      {
-        projectId: "projectId" in next ? (next.projectId ?? null) : projectFilter,
-        state: "state" in next ? (next.state ?? null) : stateFilter,
-        branch: "branch" in next ? (next.branch ?? null) : branchFilter,
-        trigger: "trigger" in next ? (next.trigger ?? null) : triggerFilter,
-        actor: "actor" in next ? (next.actor ?? null) : actorFilter,
-        sha: "sha" in next ? (next.sha ?? null) : shaFilter,
-      },
-      next.show,
-    );
-  }
-
-  async function applyFilters(next: {
-    projectId?: string | null;
-    state?: RunStateFilter | null;
-    branch?: string | null;
-    trigger?: RunTriggerFilter | null;
-    actor?: string | null;
-    sha?: string | null;
-  }) {
+  async function applyFilters(next: Partial<RunsFilters>) {
+    if (applyingFilters) {
+      return;
+    }
+    applyingFilters = true;
     loadOlderError = null;
     filterError = null;
     try {
-      await goto(runsUrl(next), { reset: false });
+      await goto(buildRunsUrl({ ...currentFilters, ...next }), { reset: false });
     } catch (caught) {
       console.error("Filtering runs failed:", caught);
       filterError = "Could not apply filters. Try again.";
-      if (projectSelect !== undefined) {
-        projectSelect.value = projectFilter ?? "";
-      }
-      if (stateSelect !== undefined) {
-        stateSelect.value = stateFilter ?? "";
-      }
-      if (triggerSelect !== undefined) {
-        triggerSelect.value = triggerFilter === null ? "" : triggerFilterParam(triggerFilter);
-      }
+      projectInput = projectFilter ?? "";
+      stateInput = stateFilter ?? "";
+      triggerInput = triggerFilter === null ? "" : triggerFilterParam(triggerFilter);
       branchInput = branchFilter ?? "";
       actorInput = actorFilter ?? "";
       shaInput = shaFilter ?? "";
+    } finally {
+      applyingFilters = false;
     }
   }
 
@@ -163,7 +144,7 @@
   }
 
   async function loadOlder() {
-    if (loadingOlder || data.paging?.state !== "more") {
+    if (applyingFilters || loadingOlder || data.paging?.state !== "more") {
       return;
     }
     const nextShow = data.paging.nextShow;
@@ -171,7 +152,7 @@
     loadOlderError = null;
     filterError = null;
     try {
-      await goto(runsUrl({ show: nextShow }), {
+      await goto(buildRunsUrl(currentFilters, nextShow), {
         reset: false,
         replace: true,
       });
@@ -185,7 +166,12 @@
 
   $effect(() => {
     void data.show;
-    if (sentinel === undefined || data.paging?.state !== "more" || loadOlderError !== null) {
+    if (
+      applyingFilters ||
+      sentinel === undefined ||
+      data.paging?.state !== "more" ||
+      loadOlderError !== null
+    ) {
       return;
     }
     const observer = new IntersectionObserver(
@@ -201,7 +187,7 @@
   });
 
   async function refresh() {
-    if (refreshing || loadingOlder) {
+    if (applyingFilters || refreshing || loadingOlder) {
       return;
     }
     now = new Date();
@@ -229,7 +215,10 @@
     }
     const timer = setInterval(() => {
       now = new Date();
-      if (data.runs.some((run) => !isTerminalRun(run.state))) {
+      if (
+        (hasMetadataFilters && data.problem === null && !data.unknownProjectSlug) ||
+        data.runs.some((run) => !isTerminalRun(run.state))
+      ) {
         void refresh();
       }
     }, REFRESH_MS);
@@ -267,115 +256,110 @@
   </PageHeader>
 
   <form
+    method="get"
+    action="/runs"
     onsubmit={submitTextFilters}
     class="flex flex-wrap items-end justify-between gap-3 rounded-card border border-border-subtle
            bg-surface/80 px-4 py-3"
   >
     <div class="flex flex-wrap items-end gap-3">
-      <label class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Project</span>
-        <select
-          bind:this={projectSelect}
-          aria-label="Filter by project"
-          value={projectFilter ?? ""}
-          onchange={(event) => {
-            const raw = event.currentTarget.value;
-            void applyFilters({ projectId: raw === "" ? null : raw });
-          }}
-          class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                 font-mono text-xs text-fg-primary transition-colors focus:border-accent"
-        >
-          <option value="">All projects</option>
-          {#if data.unknownProjectSlug}
-            <option value={data.unknownProjectSlug}>{data.unknownProjectSlug} (unknown)</option>
-          {:else if hasUnknownProjectFilter && data.filters.projectId !== null}
-            <option value={data.filters.projectId}>project #{data.filters.projectId}</option>
-          {/if}
-          {#each data.projects as project (project.id)}
-            <option value={project.id}>{project.slug}</option>
-          {/each}
-        </select>
-      </label>
-      <label class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">State</span>
-        <select
-          bind:this={stateSelect}
-          aria-label="Filter by state"
-          value={stateFilter ?? ""}
-          onchange={(event) =>
-            void applyFilters({ state: parseRunStateFilter(event.currentTarget.value) })}
-          class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                 font-mono text-xs text-fg-primary transition-colors focus:border-accent"
-        >
-          <option value="">All states</option>
-          {#each RUN_STATES as state (state)}
-            <option value={state}>{runStateLabel(state)}</option>
-          {/each}
-        </select>
-      </label>
-      <label class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Trigger</span>
-        <select
-          bind:this={triggerSelect}
-          aria-label="Filter by trigger"
-          value={triggerFilter === null ? "" : triggerFilterParam(triggerFilter)}
-          onchange={(event) =>
-            void applyFilters({ trigger: parseRunTriggerFilter(event.currentTarget.value) })}
-          class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                 font-mono text-xs text-fg-primary transition-colors focus:border-accent"
-        >
-          <option value="">All triggers</option>
-          {#each RUN_TRIGGERS as trigger (trigger)}
-            <option value={triggerFilterParam(trigger)}>{runTriggerLabel(trigger)}</option>
-          {/each}
-        </select>
-      </label>
-      <label class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Branch</span>
-        <input
-          type="text"
-          aria-label="Filter by branch or ref"
-          placeholder="main or refs/heads/main"
-          bind:value={branchInput}
-          class="min-h-9 w-44 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                 font-mono text-xs text-fg-primary transition-colors placeholder:text-fg-muted
-                 focus:border-accent"
-        />
-      </label>
-      <label class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Actor</span>
-        <input
-          type="text"
-          aria-label="Filter by actor"
-          placeholder="username"
-          bind:value={actorInput}
-          class="min-h-9 w-36 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                 font-mono text-xs text-fg-primary transition-colors placeholder:text-fg-muted
-                 focus:border-accent"
-        />
-      </label>
-      <label class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Commit</span>
-        <input
-          type="text"
-          aria-label="Filter by commit SHA"
-          placeholder="sha prefix"
-          bind:value={shaInput}
-          class="min-h-9 w-32 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                 font-mono text-xs text-fg-primary transition-colors placeholder:text-fg-muted
-                 focus:border-accent"
-        />
-      </label>
+      <SelectInput
+        name="project"
+        label="Project"
+        aria-label="Filter by project"
+        size="sm"
+        class="min-h-9 font-mono"
+        bind:value={projectInput}
+        disabled={applyingFilters}
+        onchange={(event) => void applyFilters({ projectId: event.currentTarget.value || null })}
+      >
+        <option value="">All projects</option>
+        {#if data.unknownProjectSlug}
+          <option value={data.unknownProjectSlug}>{data.unknownProjectSlug} (unknown)</option>
+        {:else if hasUnknownProjectFilter && data.filters.projectId !== null}
+          <option value={data.filters.projectId}>project #{data.filters.projectId}</option>
+        {/if}
+        {#each data.projects as project (project.id)}
+          <option value={project.id}>{project.slug}</option>
+        {/each}
+      </SelectInput>
+      <SelectInput
+        name="state"
+        label="State"
+        aria-label="Filter by state"
+        size="sm"
+        class="min-h-9 font-mono"
+        bind:value={stateInput}
+        disabled={applyingFilters}
+        onchange={(event) =>
+          void applyFilters({ state: parseRunStateFilter(event.currentTarget.value) })}
+      >
+        <option value="">All states</option>
+        {#each RUN_STATES as state (state)}
+          <option value={state}>{runStateLabel(state)}</option>
+        {/each}
+      </SelectInput>
+      <SelectInput
+        name="trigger"
+        label="Trigger"
+        aria-label="Filter by trigger"
+        size="sm"
+        class="min-h-9 font-mono"
+        bind:value={triggerInput}
+        disabled={applyingFilters}
+        onchange={(event) =>
+          void applyFilters({ trigger: parseRunTriggerFilter(event.currentTarget.value) })}
+      >
+        <option value="">All triggers</option>
+        {#each RUN_TRIGGERS as trigger (trigger)}
+          <option value={triggerFilterParam(trigger)}>{runTriggerLabel(trigger)}</option>
+        {/each}
+      </SelectInput>
+      <TextInput
+        name="branch"
+        label="Branch"
+        aria-label="Filter by branch or ref"
+        placeholder="main or refs/heads/main"
+        size="sm"
+        mono
+        wrapperClass="w-44"
+        class="min-h-9"
+        bind:value={branchInput}
+      />
+      <TextInput
+        name="actor"
+        label="Actor"
+        aria-label="Filter by actor"
+        placeholder="username"
+        size="sm"
+        mono
+        wrapperClass="w-36"
+        class="min-h-9"
+        bind:value={actorInput}
+      />
+      <TextInput
+        name="sha"
+        label="Commit"
+        aria-label="Filter by commit SHA"
+        placeholder="sha prefix"
+        size="sm"
+        mono
+        wrapperClass="w-32"
+        class="min-h-9"
+        bind:value={shaInput}
+      />
     </div>
     <div class="flex items-center gap-2">
-      <Button type="submit" variant="primary" size="sm" class="min-h-9">Apply</Button>
+      <Button type="submit" variant="primary" size="sm" class="min-h-9" disabled={applyingFilters}>
+        Apply
+      </Button>
       <Button
         type="button"
         variant="secondary"
         size="sm"
         class="min-h-9"
         onclick={clearAllFilters}
-        disabled={!hasActiveFilters}
+        disabled={applyingFilters || !hasActiveFilters}
       >
         Clear filters
       </Button>
@@ -475,7 +459,7 @@
           variant="secondary"
           size="sm"
           onclick={loadOlder}
-          disabled={loadingOlder}
+          disabled={applyingFilters || loadingOlder}
         >
           {loadingOlder ? "Loading older runs…" : "Load older runs"}
         </Button>

@@ -8,6 +8,7 @@ import {
   parseRunStateFilter,
   parseRunTriggerFilter,
   parseRunsShow,
+  runFilterRef,
   runsPaging,
   type RunStateFilter,
   type RunTriggerFilter,
@@ -117,35 +118,36 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   try {
     const client = control();
     const listing = listProjects();
-    if (validationProblem !== null) {
-      const listed = await listing;
-      return {
-        runs: [],
-        ...projectMetadata(listed),
-        filters,
-        show,
-        paging: null as null,
-        unknownProjectSlug: null as string | null,
-        problem: validationProblem,
-      };
-    }
     let projectId = numericProjectId;
-    if (requestedProjectSlug !== null) {
+    if (requestedProjectSlug !== null || validationProblem !== null) {
       const listed = await listing;
-      const matched = listed.find((project) => project.slug === requestedProjectSlug);
-      if (matched === undefined) {
+      if (requestedProjectSlug !== null) {
+        const matched = listed.find((project) => project.slug === requestedProjectSlug);
+        if (matched === undefined) {
+          return {
+            runs: [],
+            ...projectMetadata(listed),
+            filters,
+            show,
+            paging: runsPaging(show, false),
+            unknownProjectSlug: requestedProjectSlug,
+            problem: validationProblem,
+          };
+        }
+        projectId = matched.id;
+        filters.projectId = projectId.toString();
+      }
+      if (validationProblem !== null) {
         return {
           runs: [],
           ...projectMetadata(listed),
           filters,
           show,
-          paging: runsPaging(show, false),
-          unknownProjectSlug: requestedProjectSlug,
-          problem: null,
+          paging: null as null,
+          unknownProjectSlug: null as string | null,
+          problem: validationProblem,
         };
       }
-      projectId = matched.id;
-      filters.projectId = projectId.toString();
     }
     const baseFilter: Omit<ListRunsRequest, "limit" | "beforeId"> = {};
     if (projectId !== null) {
@@ -172,14 +174,17 @@ export const load: PageServerLoad = async ({ depends, url }) => {
       ),
       listing,
     ]);
-    if (projectId !== null) {
-      for (const run of runs) {
-        invariant(
-          run.projectId === projectId,
-          `ListRuns returned run #${run.id} for project ${run.projectId}, ` +
-            `expected ${projectId}`,
-        );
-      }
+    const expectedRef = branch === null ? null : runFilterRef(branch);
+    for (const run of runs) {
+      invariant(projectId === null || run.projectId === projectId, "ListRuns project mismatch");
+      invariant(state === null || run.state === baseFilter.state, "ListRuns state mismatch");
+      invariant(expectedRef === null || run.refName === expectedRef, "ListRuns ref mismatch");
+      invariant(
+        trigger === null || run.triggerEvent === baseFilter.triggerEvent,
+        "ListRuns trigger mismatch",
+      );
+      invariant(actor === null || run.actor === actor, "ListRuns actor mismatch");
+      invariant(sha === null || run.headSha.startsWith(sha), "ListRuns SHA mismatch");
     }
     const { projects, projectSummaries } = projectMetadata(listed);
     const paging: RunsPaging = runsPaging(show, hasOlder);
