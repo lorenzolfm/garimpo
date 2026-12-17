@@ -239,4 +239,56 @@ describe("run log viewer", () => {
     assert.match(body, /Waiting for a worker…/);
     assert.doesNotMatch(body, /\[stderr\]|\[system\]/);
   });
+
+  it("renders line numbers, #job-<id>-L<n> permalinks, and Jump to first error", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+    const { body } = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: {
+          segments: [
+            { stream: "stdout", text: "building crate\n" },
+            { stream: "stderr", text: "error[E0308]: mismatched types\n" },
+          ],
+          bytes: 46,
+        },
+        flushed: 1,
+        connection: "live",
+        unfollowed: false,
+        activeLine: 2,
+        onUnfollowedChange: () => {},
+      },
+    });
+    assert.match(body, /id="job-101-L1"/);
+    assert.match(body, /href="#job-101-L1"/);
+    assert.match(body, /id="job-101-L2"/);
+    assert.match(body, /href="#job-101-L2"/);
+    assert.match(body, /aria-current="location"/);
+    assert.match(body, /data-error-line="true"/);
+    assert.match(body, /Jump to first error/);
+    assert.match(body, /Jump to first error in build-and-test \(line 2\)/);
+  });
+
+  it("omits Jump to first error when no error lines are present", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+    const { body } = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: {
+          segments: [{ stream: "stdout", text: "all checks passed\n" }],
+          bytes: 18,
+        },
+        flushed: 1,
+        connection: "ended",
+        unfollowed: false,
+        onUnfollowedChange: () => {},
+      },
+    });
+    assert.match(body, /href="#job-101-L1"/);
+    assert.doesNotMatch(body, /Jump to first error/);
+  });
 });

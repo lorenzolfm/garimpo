@@ -144,3 +144,86 @@ describe("hasJobLogOutput and joinJobLogText", () => {
     assert.throws(() => runLog.joinJobLogText(corrupt), /non-negative integer/);
   });
 });
+
+describe("line indexing and error detection", () => {
+  it("indexes 1-based lines across split chunks, CRLF, blank lines, and stream switches", () => {
+    /** @type {import("../src/lib/run-log").LogLine[]} */
+    const lines = [];
+    runLog.appendLogLines(lines, "stdout", "hel");
+    runLog.appendLogLines(lines, "stdout", "lo\r\n\nwor");
+    runLog.appendLogLines(lines, "stdout", "ld\n");
+    runLog.appendLogLines(lines, "stderr", "error[E0308]: mismatched types\n");
+    runLog.appendLogLines(lines, "stdout", "partial");
+    runLog.appendLogLines(lines, "system", "[garimpo-worker] done\n");
+
+    assert.deepEqual(lines, [
+      { number: 1, stream: "stdout", text: "hello", terminated: true, isError: false },
+      { number: 2, stream: "stdout", text: "", terminated: true, isError: false },
+      { number: 3, stream: "stdout", text: "world", terminated: true, isError: false },
+      {
+        number: 4,
+        stream: "stderr",
+        text: "error[E0308]: mismatched types",
+        terminated: true,
+        isError: true,
+      },
+      { number: 5, stream: "stdout", text: "partial", terminated: false, isError: false },
+      {
+        number: 6,
+        stream: "system",
+        text: "[garimpo-worker] done",
+        terminated: true,
+        isError: false,
+      },
+    ]);
+
+    assert.equal(runLog.lineStreamBadge(lines, 0), null);
+    assert.deepEqual(runLog.lineStreamBadge(lines, 3), { stream: "stderr", label: "[stderr]" });
+    assert.deepEqual(runLog.lineStreamBadge(lines, 5), { stream: "system", label: "[system]" });
+  });
+
+  it("derives indexed lines from segments and detects first error line", () => {
+    const lines = runLog.indexLogLines([
+      { stream: "stdout", text: "Compiling thiserror v2.0.0\ntest ok; 0 failed\n" },
+      { stream: "stderr", text: "error: builder for '/nix/store/a.drv' failed\n" },
+      { stream: "stdout", text: "test auth::login ... FAILED\n" },
+    ]);
+    assert.equal(lines.length, 4);
+    assert.equal(lines[0].isError, false);
+    assert.equal(lines[1].isError, false);
+    assert.equal(lines[2].isError, true);
+    assert.equal(lines[3].isError, true);
+    assert.equal(runLog.findFirstErrorLine(lines)?.number, 3);
+  });
+
+  it("identifies Rust, Nix, and test failure markers without false positives", () => {
+    assert.equal(runLog.isErrorLogLine("stderr", "error: aborting due to previous error"), true);
+    assert.equal(runLog.isErrorLogLine("stderr", "error[E0599]: no method named `foo`"), true);
+    assert.equal(runLog.isErrorLogLine("stdout", "test suite::case ... FAILED"), true);
+    assert.equal(
+      runLog.isErrorLogLine("stderr", "thread 'main' panicked at src/main.rs:12:5:"),
+      true,
+    );
+    assert.equal(runLog.isErrorLogLine("stderr", "fatal: not a git repository"), true);
+    assert.equal(
+      runLog.isErrorLogLine("stderr", "builder for '/nix/store/x-check.drv' failed with exit 1"),
+      true,
+    );
+    assert.equal(runLog.isErrorLogLine("stdout", "Compiling thiserror v1.0.69"), false);
+    assert.equal(runLog.isErrorLogLine("stdout", "test result: ok. 42 passed; 0 failed"), false);
+    assert.equal(runLog.isErrorLogLine("system", "error: worker notice"), false);
+    assert.equal(runLog.isErrorLogLine("stderr", ""), false);
+  });
+
+  it("formats and parses #job-<id>-L<n> permalink fragments", () => {
+    assert.equal(runLog.formatLineFragment("101", 42), "#job-101-L42");
+    assert.deepEqual(runLog.parseLineFragment("#job-101-L42"), { jobId: "101", line: 42 });
+    assert.deepEqual(runLog.parseLineFragment("job-job-1-L7"), { jobId: "job-1", line: 7 });
+    assert.equal(runLog.parseLineFragment(""), null);
+    assert.equal(runLog.parseLineFragment("#job-101"), null);
+    assert.equal(runLog.parseLineFragment("#job-101-L0"), null);
+    assert.equal(runLog.parseLineFragment("#job-101-L-5"), null);
+    assert.throws(() => runLog.formatLineFragment(" ", 1), /jobId must be non-empty/);
+    assert.throws(() => runLog.formatLineFragment("101", 0), /positive integer/);
+  });
+});

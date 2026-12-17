@@ -756,7 +756,12 @@ export class RunBrokerRegistry {
       return new Response(": busy\n\n", { headers: EVENT_HEADERS });
     }
     const key = runId.toString();
-    const resumeCursors = parseLastEventId(request.headers.get("last-event-id"));
+    const headerLastEventId = request.headers.get("last-event-id");
+    const queryLastEventId = new URL(request.url).searchParams.get("lastEventId");
+    const resumeCursors =
+      headerLastEventId !== null && headerLastEventId.trim().length > 0
+        ? parseLastEventId(headerLastEventId)
+        : parseLastEventId(queryLastEventId);
     let broker = this.brokers.get(key);
     if (broker === undefined) {
       broker = new RunBroker(runId, client, this.options, () => {

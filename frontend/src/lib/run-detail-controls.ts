@@ -6,16 +6,129 @@ export type StreamConnection =
 
 const MAX_STREAM_RETRIES = 3;
 
-export function createStreamRetryBudget() {
+export type StreamRetryBudget = ((closed: boolean) => "retrying" | "disconnected") & {
+  reset(): void;
+};
+
+export function createStreamRetryBudget(): StreamRetryBudget {
   let remaining = MAX_STREAM_RETRIES;
-  return (closed: boolean): "retrying" | "disconnected" => {
+  const onError = ((closed: boolean): "retrying" | "disconnected" => {
     if (closed || remaining === 0) {
       remaining = 0;
       return "disconnected";
     }
     remaining -= 1;
     return "retrying";
+  }) as StreamRetryBudget;
+  onError.reset = () => {
+    remaining = MAX_STREAM_RETRIES;
   };
+  return onError;
+}
+
+export function serializeStreamCursor(lastSeq: ReadonlyMap<string, bigint>): string {
+  if (lastSeq.size === 0) {
+    return "";
+  }
+  const keys = Array.from(lastSeq.keys()).sort((a, b) => {
+    if (/^\d+$/.test(a) && /^\d+$/.test(b)) {
+      const diff = BigInt(a) - BigInt(b);
+      return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+    }
+    return a.localeCompare(b);
+  });
+  return keys.map((key) => `${key}:${lastSeq.get(key)!.toString()}`).join(",");
+}
+
+export function buildRunEventsUrl(runId: string, lastSeq: ReadonlyMap<string, bigint>): string {
+  assertNonEmptyId(runId, "runId");
+  const cursor = serializeStreamCursor(lastSeq);
+  if (cursor.length === 0) {
+    return `/runs/${runId}/events`;
+  }
+  return `/runs/${runId}/events?lastEventId=${encodeURIComponent(cursor)}`;
+}
+
+export type RunDetailShortcut =
+  "focus_search" | "next_match" | "prev_match" | "next_job" | "prev_job";
+
+export interface ShortcutTargetLike {
+  readonly tagName?: string;
+  readonly isContentEditable?: boolean;
+  getAttribute?(name: string): string | null;
+  closest?(selector: string): unknown;
+}
+
+export interface ShortcutKeyEventLike {
+  readonly key: string;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly altKey?: boolean;
+  readonly target: EventTarget | ShortcutTargetLike | null;
+}
+
+const EDITABLE_TAGS = new Set(["input", "textarea", "select"]);
+const EDITABLE_SELECTOR =
+  'input, textarea, select, [contenteditable=""], [contenteditable="true"], ' +
+  '[contenteditable="plaintext-only"]';
+
+export function isEditableEventTarget(target: EventTarget | ShortcutTargetLike | null): boolean {
+  if (target === null || typeof target !== "object") {
+    return false;
+  }
+  const element = target as ShortcutTargetLike;
+  if (typeof element.tagName === "string" && EDITABLE_TAGS.has(element.tagName.toLowerCase())) {
+    return true;
+  }
+  if (element.isContentEditable === true) {
+    return true;
+  }
+  if (typeof element.getAttribute === "function") {
+    const editable = element.getAttribute("contenteditable");
+    if (editable === "" || editable === "true" || editable === "plaintext-only") {
+      return true;
+    }
+  }
+  if (typeof element.closest === "function" && element.closest(EDITABLE_SELECTOR) !== null) {
+    return true;
+  }
+  return false;
+}
+
+export function matchRunDetailShortcut(event: ShortcutKeyEventLike): RunDetailShortcut | null {
+  if (event.ctrlKey || event.metaKey || event.altKey) {
+    return null;
+  }
+  if (isEditableEventTarget(event.target)) {
+    return null;
+  }
+  switch (event.key) {
+    case "/":
+      return "focus_search";
+    case "n":
+      return "next_match";
+    case "N":
+      return "prev_match";
+    case "j":
+      return "next_job";
+    case "k":
+      return "prev_job";
+    default:
+      return null;
+  }
+}
+
+export function stepJobIndex(currentIndex: number, count: number, step: 1 | -1): number {
+  if (!Number.isInteger(count) || count < 0) {
+    throw new Error(`Invariant violation: count must be a non-negative integer, got ${count}`);
+  }
+  if (count === 0) {
+    return -1;
+  }
+  if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= count) {
+    return step === 1 ? 0 : count - 1;
+  }
+  return (currentIndex + step + count) % count;
 }
 
 export type CancelFlowState = "idle" | "confirming" | "submitting";

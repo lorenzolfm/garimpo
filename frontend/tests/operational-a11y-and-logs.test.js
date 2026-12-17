@@ -496,4 +496,68 @@ describe("run detail live log and cancel controls state machine", () => {
       /scroll metrics must be finite/,
     );
   });
+
+  it("resets the SSE retry budget on open so isolated drops recover indefinitely", () => {
+    const { createStreamRetryBudget } = runDetailControls;
+    const onError = createStreamRetryBudget();
+    assert.equal(onError(false), "retrying");
+    assert.equal(onError(false), "retrying");
+    onError.reset();
+    assert.equal(onError(false), "retrying");
+    assert.equal(onError(false), "retrying");
+    assert.equal(onError(false), "retrying");
+    assert.equal(onError(false), "disconnected");
+    onError.reset();
+    assert.equal(onError(false), "retrying");
+  });
+
+  it("serializes lastSeq cursors into the /runs/[id]/events query string", () => {
+    const { buildRunEventsUrl, serializeStreamCursor } = runDetailControls;
+    const empty = new Map();
+    assert.equal(serializeStreamCursor(empty), "");
+    assert.equal(buildRunEventsUrl("42", empty), "/runs/42/events");
+
+    const cursors = new Map([
+      ["12", 5n],
+      ["3", 10n],
+    ]);
+    assert.equal(serializeStreamCursor(cursors), "3:10,12:5");
+    assert.equal(buildRunEventsUrl("42", cursors), "/runs/42/events?lastEventId=3%3A10%2C12%3A5");
+  });
+
+  it("matches /, n, N, j, k shortcuts only outside editable targets and modifier chords", () => {
+    const { isEditableEventTarget, matchRunDetailShortcut, stepJobIndex } = runDetailControls;
+    const divTarget = { tagName: "DIV", isContentEditable: false };
+    assert.equal(isEditableEventTarget(null), false);
+    assert.equal(isEditableEventTarget(divTarget), false);
+    assert.equal(isEditableEventTarget({ tagName: "INPUT" }), true);
+    assert.equal(isEditableEventTarget({ tagName: "textarea" }), true);
+    assert.equal(isEditableEventTarget({ tagName: "SELECT" }), true);
+    assert.equal(isEditableEventTarget({ tagName: "DIV", isContentEditable: true }), true);
+    assert.equal(
+      isEditableEventTarget({
+        tagName: "SPAN",
+        getAttribute: () => null,
+        closest: () => ({}),
+      }),
+      true,
+    );
+
+    assert.equal(matchRunDetailShortcut({ key: "/", target: divTarget }), "focus_search");
+    assert.equal(matchRunDetailShortcut({ key: "n", target: divTarget }), "next_match");
+    assert.equal(matchRunDetailShortcut({ key: "N", target: divTarget }), "prev_match");
+    assert.equal(matchRunDetailShortcut({ key: "j", target: divTarget }), "next_job");
+    assert.equal(matchRunDetailShortcut({ key: "k", target: divTarget }), "prev_job");
+    assert.equal(matchRunDetailShortcut({ key: "Escape", target: divTarget }), null);
+    assert.equal(matchRunDetailShortcut({ key: "j", ctrlKey: true, target: divTarget }), null);
+    assert.equal(matchRunDetailShortcut({ key: "n", metaKey: true, target: divTarget }), null);
+    assert.equal(matchRunDetailShortcut({ key: "/", target: { tagName: "INPUT" } }), null);
+
+    assert.equal(stepJobIndex(-1, 3, 1), 0);
+    assert.equal(stepJobIndex(-1, 3, -1), 2);
+    assert.equal(stepJobIndex(0, 3, 1), 1);
+    assert.equal(stepJobIndex(2, 3, 1), 0);
+    assert.equal(stepJobIndex(0, 3, -1), 2);
+    assert.equal(stepJobIndex(0, 0, 1), -1);
+  });
 });
