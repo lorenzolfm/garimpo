@@ -527,7 +527,11 @@ export async function listProjectMutationSchedules(
   return response.schedules.map(scheduleView).filter((schedule) => schedule.kind === "mutation");
 }
 
-async function listSlotsRange(startDate: Date, endDate: Date): Promise<SlotView[]> {
+async function listSlotsRange(
+  startDate: Date,
+  endDate: Date,
+  options: { excludeCancelled?: boolean } = {},
+): Promise<SlotView[]> {
   const startMs = startDate.getTime();
   const endMs = endDate.getTime();
   invariant(
@@ -542,7 +546,7 @@ async function listSlotsRange(startDate: Date, endDate: Date): Promise<SlotView[
   const response = await unary(client, client.listSlots, {
     rangeStart: Timestamp.fromDate(startDate),
     rangeEnd: Timestamp.fromDate(endDate),
-    excludeCancelled: false,
+    excludeCancelled: options.excludeCancelled ?? false,
     limit: SLOTS_LIMIT,
   });
   if (response.slots.length > SLOTS_LIMIT) {
@@ -551,6 +555,14 @@ async function listSlotsRange(startDate: Date, endDate: Date): Promise<SlotView[
     );
   }
   return response.slots.map(slotView);
+}
+
+export async function listUpcomingSlots(now: Date): Promise<SlotView[]> {
+  const nowMs = now.getTime();
+  invariant(Number.isFinite(nowMs), "listUpcomingSlots requires a valid Date");
+  const horizonStart = new Date(nowMs - MS_PER_DAY);
+  const horizonEnd = new Date(nowMs + (MATERIALIZE_HORIZON_DAYS + 2) * MS_PER_DAY);
+  return listSlotsRange(horizonStart, horizonEnd, { excludeCancelled: true });
 }
 
 export async function listSlotsForWeekAndHorizon(
