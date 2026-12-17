@@ -750,7 +750,7 @@ describe("mutation results UI", () => {
     );
     assert.match(
       helper.excludeRe,
-      /database\/src\/error\\\.rs:\.\*<impl Display for RowError<'a>>::fmt/,
+      /^\^database\/src\/error\\\.rs:\.\*<impl Display for RowError<'a>>::fmt$/,
     );
     assert.match(helper.mutantsTomlSnippet, /^exclude_re = \[\n  "/);
     assert.equal(helper.skipAttributeSnippet, "#[mutants::skip]");

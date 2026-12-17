@@ -399,7 +399,8 @@ fn validate_mutation_triage(
     normalized
 }
 
-fn normalize_priority_path_prefix(raw: &str) -> Option<String> {
+#[must_use]
+pub fn normalize_priority_path_prefix(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > PRIORITY_PATH_PREFIX_MAX_LEN {
         return None;
     }

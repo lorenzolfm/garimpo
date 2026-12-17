@@ -863,6 +863,12 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
         for sample in cluster.sample_survivors.iter().take(4) {
             details.push(sanitize_single_line(sample, 220));
         }
+        for diff in cluster.sample_diffs.iter().take(2) {
+            let clean_diff = sanitize_single_line(diff, 210);
+            if clean_diff != "-" {
+                details.push(format!("diff: {clean_diff}"));
+            }
+        }
         let query = match cluster.function_name.as_deref() {
             Some(fn_name) if !fn_name.trim().is_empty() => format!(
                 "package=\"{}\" file=\"{}\" function=\"{}\"",
@@ -2280,34 +2286,24 @@ async fn collect_project_inputs(
         .await?
         .as_ref()
         .map_or_default(crate::mutants::PriorityConfig::from_project_row);
-    let mutation_jobs =
-        database::queries::runs::latest_completed_mutation_jobs(connection, project.id).await?;
-    let mut missed_by_key: std::collections::BTreeMap<
-        artifacts::mutants::MutantKey,
-        artifacts::mutants::SurvivingMutant,
-    > = std::collections::BTreeMap::new();
-    let mut total_mutants: u32 = 0;
-    let mut latest_run_id: Option<database::types::RunId> = None;
-    for job in mutation_jobs.into_rows() {
-        let Some(report) = crate::mutants::load_report(connection, &job).await? else {
-            continue;
-        };
-        if report.baseline_failed {
-            continue;
-        }
-        latest_run_id = latest_run_id.or(Some(job.run_id));
-        total_mutants =
-            total_mutants.saturating_add(u32::try_from(report.total()).unwrap_or(u32::MAX));
-        for mutant in report.missed_mutants {
-            if missed_by_key.len() < artifacts::mutants::OUTCOMES_MAX {
-                missed_by_key.entry(mutant.key()).or_insert(mutant);
-            }
-        }
-    }
-    let all_missed: Vec<artifacts::mutants::SurvivingMutant> =
-        missed_by_key.into_values().collect();
+    let windowed_mutation_jobs = database::queries::runs::completed_mutation_jobs_in_window(
+        connection,
+        project.id,
+        window_start,
+        window_end,
+    )
+    .await?;
+    let mutation_jobs = if windowed_mutation_jobs.is_empty() {
+        database::queries::runs::latest_completed_mutation_jobs(connection, project.id)
+            .await?
+            .into_rows()
+    } else {
+        windowed_mutation_jobs
+    };
+    let aggregated_mutants =
+        crate::mutants::aggregate_mutation_jobs(connection, &mutation_jobs, &[]).await?;
     let clustered_mutants = crate::mutants::cluster_survivors(
-        &all_missed,
+        &aggregated_mutants.missed_mutants,
         &std::collections::BTreeSet::new(),
         &priority_config,
     );
@@ -2319,7 +2315,7 @@ async fn collect_project_inputs(
             file: cluster.file,
             function_name: cluster.function_name,
             surviving_count: cluster.survivor_count,
-            total_mutants,
+            total_mutants: aggregated_mutants.total_mutants,
             priority_tier: cluster.priority_tier,
             priority_score: cluster.priority_score,
             mutant_kinds: cluster.mutant_kinds,
@@ -2338,7 +2334,7 @@ async fn collect_project_inputs(
                 .collect(),
             sample_diffs: cluster.sample_diffs,
             exclude_re: cluster.exclusion.exclude_re,
-            run_id: latest_run_id,
+            run_id: aggregated_mutants.latest_run_id,
         })
         .collect();
 

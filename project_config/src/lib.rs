@@ -43,6 +43,7 @@ pub use crate::validate::TARGETS_MAX;
 pub use crate::validate::TIMEOUT_SECONDS_MAX;
 pub use crate::validate::TIMEOUT_SECONDS_MIN;
 pub use crate::validate::TRIGGER_BRANCHES_MAX;
+pub use crate::validate::normalize_priority_path_prefix;
 pub use crate::webhook::DELIVERY_DEDUP_CAPACITY_MAX;
 pub use crate::webhook::DeliveryDedupError;
 pub use crate::webhook::DeliveryDeduplicator;

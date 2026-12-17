@@ -78,7 +78,9 @@ export function buildClusterExclusionHelper(
   const escapedFile = escapeRegexLiteral(file);
   const trimmedFn = functionName?.trim() ?? "";
   const excludeRe =
-    trimmedFn.length > 0 ? `${escapedFile}:.*${escapeRegexLiteral(trimmedFn)}` : `^${escapedFile}:`;
+    trimmedFn.length > 0
+      ? `^${escapedFile}:.*${escapeRegexLiteral(trimmedFn)}`
+      : `^${escapedFile}:`;
   return {
     excludeRe,
     mutantsTomlSnippet: `exclude_re = [\n  ${formatTomlString(excludeRe)},\n]`,
@@ -122,6 +124,10 @@ export function priorityTierName(tier: MutationPriorityTier | undefined): Priori
       return "security";
     case MutationPriorityTier.CORE:
       return "core";
+    case MutationPriorityTier.STANDARD:
+    case MutationPriorityTier.UNSPECIFIED:
+    case undefined:
+      return "standard";
     default:
       return "standard";
   }
@@ -168,7 +174,10 @@ function mapMutant(mutant: SurvivingMutant, fallbackPackage: string): ClusteredM
     replacement: mutant.replacement,
     diff: mutant.diff ?? null,
     newlyMissed: mutant.newlyMissed,
-    packageName: inferPackageFromFile(mutant.package, mutant.file) || fallbackPackage,
+    packageName:
+      mutant.package?.trim() ||
+      fallbackPackage.trim() ||
+      inferPackageFromFile(undefined, mutant.file),
     kind: mutant.kind ?? "Other",
     cosmeticReason: mutant.cosmeticReason ?? null,
     excludeRe: mutant.excludeRe ?? fallbackExclusion.excludeRe,

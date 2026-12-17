@@ -1069,7 +1069,7 @@ pub async fn completed_mutation_jobs_in_window(
         .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Succeeded))
         .filter(crate::schema::runs::trigger_event.ne(crate::types::RunTriggerEvent::PullRequest))
-        .filter(crate::schema::jobs::finished_at.ge(window_start))
+        .filter(crate::schema::runs::created_at.ge(window_start))
         .filter(crate::schema::jobs::finished_at.le(window_end))
         .order((crate::schema::jobs::run_id.desc(), crate::schema::jobs::id.desc()))
         .select(JobRow::as_select())

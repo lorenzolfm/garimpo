@@ -22,7 +22,7 @@ CREATE OR REPLACE FUNCTION insight_metric_value_valid(
         WHEN 'infra_failure_rate' THEN val <= 1.0
         WHEN 'code_failure_rate' THEN val <= 1.0
         WHEN 'flaky_rate' THEN val <= 1.0
-        WHEN 'mutation_cluster_survivors' THEN TRUE
+        WHEN 'mutation_cluster_survivors' THEN val = trunc(val) AND val <= 4294967295.0
         ELSE FALSE
       END
     )

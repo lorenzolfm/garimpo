@@ -150,6 +150,11 @@
             </div>
           </details>
         {/each}
+        {#if cluster.mutants.length < cluster.survivorCount}
+          <p class="font-mono text-xs text-fg-secondary">
+            Showing {cluster.mutants.length} of {cluster.survivorCount} survivors in this cluster.
+          </p>
+        {/if}
         {#if !cosmeticBucket}
           {@render exclusionSnippetPanel(cluster, false)}
         {/if}
@@ -232,7 +237,7 @@
         </p>
       {/if}
 
-      {#if clustered.cosmetic.length > 0}
+      {#if clustered.cosmetic.length > 0 || clustered.cosmeticCount > 0}
         <section
           aria-label="Likely cosmetic mutants"
           class="space-y-3 rounded-lg border border-amber-500/30 bg-amber-950/15 p-4"
@@ -247,11 +252,18 @@
               <code class="font-mono">#[mutants::skip]</code>.
             </p>
           </div>
-          <div class="space-y-3">
-            {#each clustered.cosmetic as cluster (cluster.id)}
-              {@render clusterCard(cluster, true)}
-            {/each}
-          </div>
+          {#if clustered.cosmetic.length > 0}
+            <div class="space-y-3">
+              {#each clustered.cosmetic as cluster (cluster.id)}
+                {@render clusterCard(cluster, true)}
+              {/each}
+            </div>
+          {:else}
+            <p class="font-mono text-xs text-fg-secondary">
+              Cosmetic clusters omitted due to response size budget; page through flat survivors
+              below to inspect individual entries.
+            </p>
+          {/if}
         </section>
       {/if}
     {/if}

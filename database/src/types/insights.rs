@@ -155,6 +155,11 @@ impl InsightMetric {
     }
 
     #[must_use]
+    pub const fn is_count(self) -> bool {
+        matches!(self, Self::MutationClusterSurvivors)
+    }
+
+    #[must_use]
     pub const fn allows_scope_kind(self, kind: InsightScopeKind) -> bool {
         match self {
             Self::WorkerUtilisation => matches!(kind, InsightScopeKind::Machine),
@@ -1097,11 +1102,20 @@ impl MetricValue {
         if metric.is_ratio() && value > 1.0 {
             return Err(InsightValueError("ratio metric value must be in 0.0..=1.0"));
         }
+        if metric.is_count() && (value.fract() != 0.0 || value > f64::from(u32::MAX)) {
+            return Err(InsightValueError(
+                "count metric value must be a whole number within u32::MAX",
+            ));
+        }
         let normalized = if value == 0.0 { 0.0 } else { value };
         assert!(normalized.is_finite());
         assert!(normalized >= 0.0);
         if metric.is_ratio() {
             assert!(normalized <= 1.0);
+        }
+        if metric.is_count() {
+            assert_eq!(normalized.fract(), 0.0);
+            assert!(normalized <= f64::from(u32::MAX));
         }
         Ok(Self { metric, value: normalized })
     }
@@ -1423,6 +1437,27 @@ mod tests {
                 -1.0,
             )
             .is_err()
+        );
+        assert!(
+            crate::types::insights::MetricValue::try_new(
+                crate::types::insights::InsightMetric::MutationClusterSurvivors,
+                3.5,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::types::insights::MetricValue::try_new(
+                crate::types::insights::InsightMetric::MutationClusterSurvivors,
+                f64::from(u32::MAX) + 1.0,
+            )
+            .is_err()
+        );
+        assert!(
+            crate::types::insights::MetricValue::try_new(
+                crate::types::insights::InsightMetric::MutationClusterSurvivors,
+                5.0,
+            )
+            .is_ok()
         );
         assert!(crate::types::insights::ThresholdRatio::try_new(0.0).is_err());
         assert!(crate::types::insights::ThresholdRatio::try_new(1.1).is_err());

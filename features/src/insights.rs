@@ -238,7 +238,6 @@ async fn measure_mutation_cluster_on_connection(
     window_start: time::OffsetDateTime,
     window_end: time::OffsetDateTime,
 ) -> Result<crate::performance::TargetMeasurement, database::Error> {
-    type TargetKey = (Option<database::types::TargetId>, String);
     assert!(window_end >= window_start);
     let jobs = database::queries::runs::completed_mutation_jobs_in_window(
         connection,
@@ -254,89 +253,21 @@ async fn measure_mutation_cluster_on_connection(
         .await?
         .as_ref()
         .map_or_default(crate::mutants::PriorityConfig::from_project_row);
-
-    let mut by_target: std::collections::BTreeMap<
-        TargetKey,
-        Vec<&database::queries::runs::JobRow>,
-    > = std::collections::BTreeMap::new();
-    for job in &jobs {
-        let key = (job.target_id, job.name.as_str().to_owned());
-        by_target.entry(key).or_default().push(job);
-    }
-
-    let mut mutants_by_key: std::collections::BTreeMap<
-        artifacts::mutants::MutantKey,
-        artifacts::mutants::SurvivingMutant,
-    > = std::collections::BTreeMap::new();
-    let mut evaluated_reports: u32 = 0;
-    let mut complete_cycle = false;
-
-    for target_jobs in by_target.into_values() {
-        let Some(latest) = target_jobs.first() else {
-            continue;
-        };
-        if let Some(latest_shard) = crate::mutants::job_shard(latest) {
-            let shard_count = latest_shard.count().get();
-            let mut seen_shards = std::collections::BTreeSet::new();
-            let mut loaded_shards = std::collections::BTreeSet::new();
-            for job in target_jobs {
-                let Some(shard) = crate::mutants::job_shard(job) else {
-                    continue;
-                };
-                if shard.count().get() != shard_count {
-                    continue;
-                }
-                if !seen_shards.insert(shard.index().get()) {
-                    continue;
-                }
-                let Some(report) = crate::mutants::load_report(connection, job).await? else {
-                    continue;
-                };
-                if report.baseline_failed {
-                    continue;
-                }
-                evaluated_reports = evaluated_reports.saturating_add(1);
-                loaded_shards.insert(shard.index().get());
-                for mutant in report.missed_mutants {
-                    if mutants_by_key.len() < artifacts::mutants::OUTCOMES_MAX {
-                        mutants_by_key.entry(mutant.key()).or_insert(mutant);
-                    }
-                }
-            }
-            if loaded_shards.len() == usize::try_from(shard_count).unwrap_or(usize::MAX) {
-                complete_cycle = true;
-            }
-        } else {
-            for job in target_jobs {
-                if crate::mutants::job_shard(job).is_some() {
-                    continue;
-                }
-                let Some(report) = crate::mutants::load_report(connection, job).await? else {
-                    continue;
-                };
-                if report.baseline_failed {
-                    continue;
-                }
-                evaluated_reports = evaluated_reports.saturating_add(1);
-                complete_cycle = true;
-                for mutant in report.missed_mutants {
-                    if mutants_by_key.len() < artifacts::mutants::OUTCOMES_MAX {
-                        mutants_by_key.entry(mutant.key()).or_insert(mutant);
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    if evaluated_reports == 0 {
+    let required_target_ids: Vec<database::types::TargetId> =
+        database::queries::projects::list_targets_for_project(connection, project_id)
+            .await?
+            .into_iter()
+            .filter(|target| target.enabled && target.kind == database::types::JobKind::Mutation)
+            .map(|target| target.id)
+            .collect();
+    let aggregated =
+        crate::mutants::aggregate_mutation_jobs(connection, &jobs, &required_target_ids).await?;
+    if aggregated.evaluated_reports == 0 {
         return Ok(crate::performance::TargetMeasurement::NoSamples);
     }
 
-    let deduped_mutants: Vec<artifacts::mutants::SurvivingMutant> =
-        mutants_by_key.into_values().collect();
     let clustered = crate::mutants::cluster_survivors(
-        &deduped_mutants,
+        &aggregated.missed_mutants,
         &std::collections::BTreeSet::new(),
         &priority_config,
     );
@@ -345,13 +276,13 @@ async fn measure_mutation_cluster_on_connection(
         {
             found.survivor_count
         } else {
-            if !complete_cycle {
+            if !aggregated.complete_cycle {
                 return Ok(crate::performance::TargetMeasurement::NoSamples);
             }
             0
         }
     } else {
-        if !complete_cycle {
+        if !aggregated.complete_cycle {
             return Ok(crate::performance::TargetMeasurement::NoSamples);
         }
         clustered.actionable_survivor_count
@@ -362,7 +293,7 @@ async fn measure_mutation_cluster_on_connection(
     )
     .unwrap_or_else(|_| unreachable!("u32 fits non-negative finite MutationClusterSurvivors"));
     let sample_count = database::types::NonNegativeInteger::try_from(
-        i32::try_from(evaluated_reports).unwrap_or(i32::MAX),
+        i32::try_from(aggregated.evaluated_reports).unwrap_or(i32::MAX),
     )
     .unwrap_or_else(|_| unreachable!("positive capped i32 fits NonNegativeInteger"));
     Ok(crate::performance::TargetMeasurement::Measured { value, sample_count })
@@ -986,8 +917,17 @@ pub async fn reflect_once(
             )
             .await?;
             for insight in due {
-                let recent_start =
-                    (now - insight.reflect_window_days.duration()).max(insight.tracking_started_at);
+                let lookback = if insight.target.metric()
+                    == database::types::insights::InsightMetric::MutationClusterSurvivors
+                {
+                    insight
+                        .reflect_window_days
+                        .duration()
+                        .max(time::Duration::days(WEEKLY_RECHECK_DAYS))
+                } else {
+                    insight.reflect_window_days.duration()
+                };
+                let recent_start = (now - lookback).max(insight.tracking_started_at);
                 if now <= recent_start {
                     continue;
                 }

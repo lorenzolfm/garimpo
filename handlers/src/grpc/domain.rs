@@ -1220,7 +1220,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
         const PAGE_ENTRIES_MAX: usize = 100;
         const CLUSTERS_PER_BUCKET_MAX: usize = 64;
         const CLUSTER_MUTANTS_MAX: usize = 50;
-        const CLUSTER_BYTES_MAX: usize = 1024 * 1024;
+        const ACTIONABLE_CLUSTER_BYTES_MAX: usize = 768 * 1024;
+        const COSMETIC_CLUSTER_BYTES_MAX: usize = 256 * 1024;
         let req = request.into_inner();
         let job_id = database::types::JobId::try_from(req.job_id)
             .map_err(|_| tonic::Status::invalid_argument("invalid job id"))?;
@@ -1276,19 +1277,20 @@ impl crate::grpc::whole::public::RunsService for Runs {
             }
             survivors.push(entry);
         }
-        let mut cluster_budget = CLUSTER_BYTES_MAX;
         let (actionable_clusters, cosmetic_clusters) = if start == 0 {
+            let mut actionable_budget = ACTIONABLE_CLUSTER_BYTES_MAX;
             let actionable = encode_mutant_clusters(
                 &report.clusters.actionable,
                 CLUSTERS_PER_BUCKET_MAX,
                 CLUSTER_MUTANTS_MAX,
-                &mut cluster_budget,
+                &mut actionable_budget,
             );
+            let mut cosmetic_budget = COSMETIC_CLUSTER_BYTES_MAX.saturating_add(actionable_budget);
             let cosmetic = encode_mutant_clusters(
                 &report.clusters.cosmetic,
                 CLUSTERS_PER_BUCKET_MAX,
                 CLUSTER_MUTANTS_MAX,
-                &mut cluster_budget,
+                &mut cosmetic_budget,
             );
             (actionable, cosmetic)
         } else {
@@ -1512,9 +1514,9 @@ fn encode_mutant_clusters(
             newly_missed_count: cluster.newly_missed_count,
             priority_tier: proto_mutation_priority_tier(cluster.priority_tier),
             priority_score: cluster.priority_score,
-            cosmetic: cluster.cosmetic,
+            cosmetic: cluster.is_cosmetic(),
             cosmetic_reasons: cluster
-                .cosmetic_reasons
+                .cosmetic_reasons()
                 .iter()
                 .map(|reason| reason.label().to_owned())
                 .collect(),
@@ -1548,5 +1550,6 @@ fn encode_mutant_clusters(
         *budget_bytes -= size;
         encoded.push(proto_cluster);
     }
+    assert!(encoded.len() <= clusters_max);
     encoded
 }

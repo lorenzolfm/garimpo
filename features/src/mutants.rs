@@ -4,6 +4,8 @@ pub const CLUSTER_SAMPLE_DIFFS_MAX: usize = 3;
 pub const CLUSTER_SAMPLE_DIFF_BYTES_MAX: usize = 2_048;
 pub const PRIORITY_PREFIXES_MAX: usize = project_config::PRIORITY_PATH_PREFIXES_MAX;
 
+const COSMETIC_DIFF_LINES_MAX: usize = 64;
+const PRIORITY_PREFIXES_INPUT_SCAN_MAX: usize = PRIORITY_PREFIXES_MAX * 4;
 const PRIORITY_TIER_CONFIGURED_BASE: u32 = 40;
 const PRIORITY_TIER_SECURITY_BASE: u32 = 25;
 const PRIORITY_TIER_CORE_BASE: u32 = 10;
@@ -16,7 +18,9 @@ const MUTANTS_SKIP_ATTRIBUTE: &str = "#[mutants::skip]";
 
 const _: () = assert!(CLUSTER_SAMPLE_DIFFS_MAX > 0);
 const _: () = assert!(CLUSTER_SAMPLE_DIFF_BYTES_MAX > 0);
+const _: () = assert!(COSMETIC_DIFF_LINES_MAX > 0);
 const _: () = assert!(PRIORITY_PREFIXES_MAX > 0);
+const _: () = assert!(PRIORITY_PREFIXES_INPUT_SCAN_MAX >= PRIORITY_PREFIXES_MAX);
 const _: () = assert!(PRIORITY_TIER_CONFIGURED_BASE > PRIORITY_TIER_SECURITY_BASE);
 const _: () = assert!(PRIORITY_TIER_SECURITY_BASE > PRIORITY_TIER_CORE_BASE);
 const _: () = assert!(PRIORITY_TIER_CORE_BASE > PRIORITY_TIER_STANDARD_BASE);
@@ -87,6 +91,27 @@ impl CosmeticReason {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClusterDisposition {
+    Actionable,
+    Cosmetic(Vec<CosmeticReason>),
+}
+
+impl ClusterDisposition {
+    #[must_use]
+    pub const fn is_cosmetic(&self) -> bool {
+        matches!(self, Self::Cosmetic(_))
+    }
+
+    #[must_use]
+    pub fn reasons(&self) -> &[CosmeticReason] {
+        match self {
+            Self::Actionable => &[],
+            Self::Cosmetic(reasons) => reasons,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PriorityConfig {
     priority_path_prefixes: Vec<String>,
@@ -97,16 +122,15 @@ impl PriorityConfig {
     pub fn new(prefixes: impl IntoIterator<Item = String>) -> Self {
         let mut seen = std::collections::BTreeSet::new();
         let mut normalized = Vec::new();
-        for raw in prefixes {
+        for raw in prefixes.into_iter().take(PRIORITY_PREFIXES_INPUT_SCAN_MAX) {
             if normalized.len() >= PRIORITY_PREFIXES_MAX {
                 break;
             }
-            let trimmed = raw.trim().trim_matches('/');
-            if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            let Some(clean) = project_config::normalize_priority_path_prefix(raw.trim()) else {
                 continue;
-            }
-            if seen.insert(trimmed.to_owned()) {
-                normalized.push(trimmed.to_owned());
+            };
+            if seen.insert(clean.clone()) {
+                normalized.push(clean);
             }
         }
         assert!(normalized.len() <= PRIORITY_PREFIXES_MAX);
@@ -115,14 +139,22 @@ impl PriorityConfig {
 
     #[must_use]
     pub fn from_project_config(config: &project_config::ProjectConfig) -> Self {
-        Self::new(config.mutation_triage().priority_path_prefixes().iter().cloned())
+        let prefixes = config.mutation_triage().priority_path_prefixes().to_vec();
+        assert!(prefixes.len() <= PRIORITY_PREFIXES_MAX);
+        Self { priority_path_prefixes: prefixes }
     }
 
     #[must_use]
     pub fn from_toml(toml_text: &str) -> Self {
         match project_config::parse(toml_text) {
             Ok(config) => Self::from_project_config(&config),
-            Err(_) => Self::default(),
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    "stored project config failed to parse for mutation triage priority",
+                );
+                Self::default()
+            },
         }
     }
 
@@ -173,12 +205,23 @@ pub struct SurvivorCluster {
     pub newly_missed_count: u32,
     pub priority_tier: PriorityTier,
     pub priority_score: u32,
-    pub cosmetic: bool,
-    pub cosmetic_reasons: Vec<CosmeticReason>,
+    pub disposition: ClusterDisposition,
     pub mutant_kinds: Vec<MutantKindCount>,
     pub sample_diffs: Vec<String>,
     pub exclusion: ExclusionSnippets,
     pub mutants: Vec<ClusteredMutant>,
+}
+
+impl SurvivorCluster {
+    #[must_use]
+    pub const fn is_cosmetic(&self) -> bool {
+        self.disposition.is_cosmetic()
+    }
+
+    #[must_use]
+    pub fn cosmetic_reasons(&self) -> &[CosmeticReason] {
+        self.disposition.reasons()
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -203,24 +246,9 @@ pub fn infer_package(package: Option<&str>, file: &str) -> String {
     }
 }
 
-#[must_use]
-pub fn infer_mutant_kind(mutant: &artifacts::mutants::SurvivingMutant) -> String {
-    if let Some(genre) = mutant.genre.as_deref() {
-        let trimmed = genre.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    let replacement = mutant.replacement.trim();
-    if replacement.starts_with("delete match arm") {
-        return "MatchArm".to_owned();
-    }
-    if replacement == "delete !" || replacement == "delete -" || replacement.starts_with("delete !")
-    {
-        return "UnaryOperator".to_owned();
-    }
-    if matches!(
-        replacement,
+fn is_binary_operator(token: &str) -> bool {
+    matches!(
+        token,
         "+" | "-"
             | "*"
             | "/"
@@ -238,31 +266,39 @@ pub fn infer_mutant_kind(mutant: &artifacts::mutants::SurvivingMutant) -> String
             | "^"
             | "<<"
             | ">>"
-    ) {
+            | "+="
+            | "-="
+            | "*="
+            | "/="
+            | "%="
+            | "&="
+            | "|="
+            | "^="
+            | "<<="
+            | ">>="
+    )
+}
+
+#[must_use]
+pub fn infer_mutant_kind(mutant: &artifacts::mutants::SurvivingMutant) -> String {
+    if let Some(genre) = mutant.genre.as_deref() {
+        let trimmed = genre.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    let replacement = mutant.replacement.trim();
+    if replacement.starts_with("delete match arm") {
+        return "MatchArm".to_owned();
+    }
+    if replacement == "delete -" || replacement.starts_with("delete !") {
+        return "UnaryOperator".to_owned();
+    }
+    if is_binary_operator(replacement) {
         return "BinaryOperator".to_owned();
     }
     if let Some((_, rhs)) = replacement.split_once(" with ") {
-        let rhs_trimmed = rhs.trim();
-        if matches!(
-            rhs_trimmed,
-            "+" | "-"
-                | "*"
-                | "/"
-                | "%"
-                | "=="
-                | "!="
-                | "<"
-                | "<="
-                | ">"
-                | ">="
-                | "&&"
-                | "||"
-                | "&"
-                | "|"
-                | "^"
-                | "<<"
-                | ">>"
-        ) {
+        if is_binary_operator(rhs.trim()) {
             return "BinaryOperator".to_owned();
         }
         return "FnValue".to_owned();
@@ -292,24 +328,13 @@ fn is_formatting_trait_function(fn_name: &str) -> bool {
         && (fn_name.contains("fmt::") || fn_name.contains("Display") || fn_name.contains("Debug"))
 }
 
-fn extract_removed_diff_lines(diff: &str) -> Vec<&str> {
-    let mut removed = Vec::new();
-    for line in diff.lines() {
-        if let Some(rest) = line.strip_prefix('-')
-            && !line.starts_with("--- ")
-        {
-            let trimmed = rest.trim();
-            if !trimmed.is_empty()
-                && !matches!(trimmed, "{" | "}" | ");" | ")" | "};" | "}," | ";" | ",")
-            {
-                removed.push(trimmed);
-            }
-        }
-    }
-    removed
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CosmeticCallKind {
+    Logging,
+    Telemetry,
 }
 
-fn is_logging_line(line: &str) -> bool {
+fn strip_logging_macro_prefix(line: &str) -> Option<&str> {
     const PREFIXES: &[&str] = &[
         "tracing::trace!",
         "tracing::debug!",
@@ -333,17 +358,16 @@ fn is_logging_line(line: &str) -> bool {
         "println!",
         "print!",
         "dbg!",
-        "trace!(",
-        "debug!(",
-        "info!(",
-        "warn!(",
-        "error!(",
-        "#[tracing::instrument",
+        "trace!",
+        "debug!",
+        "info!",
+        "warn!",
+        "error!",
     ];
-    PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+    PREFIXES.iter().find_map(|prefix| line.strip_prefix(prefix))
 }
 
-fn is_telemetry_line(line: &str) -> bool {
+fn strip_telemetry_macro_prefix(line: &str) -> Option<&str> {
     const PREFIXES: &[&str] = &[
         "metrics::counter!",
         "metrics::gauge!",
@@ -351,9 +375,226 @@ fn is_telemetry_line(line: &str) -> bool {
         "metrics::describe_counter!",
         "metrics::describe_gauge!",
         "metrics::describe_histogram!",
-        "opentelemetry::",
     ];
-    PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+    PREFIXES.iter().find_map(|prefix| line.strip_prefix(prefix))
+}
+
+fn strip_telemetry_chain_prefix(line: &str) -> Option<&str> {
+    const METHODS: &[&str] = &[".increment", ".decrement", ".set", ".record", ".absolute"];
+    METHODS.iter().find_map(|method| line.strip_prefix(method))
+}
+
+fn is_single_opentelemetry_call(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("opentelemetry::") else {
+        return false;
+    };
+    let trimmed = rest.trim_end().strip_suffix(';').unwrap_or(rest.trim_end());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth: usize = 0;
+    let bytes = trimmed.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            let is_char_literal = index > 0
+                && index + 1 < bytes.len()
+                && bytes[index - 1] == b'\''
+                && bytes[index + 1] == b'\'';
+            if !is_char_literal {
+                in_string = true;
+            }
+            continue;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            },
+            b';' if depth == 0 => return false,
+            _ => {},
+        }
+    }
+    !in_string && depth == 0
+}
+
+enum CallScanOutcome<'a> {
+    Unbalanced,
+    Open,
+    Closed(&'a str),
+}
+
+fn scan_balanced_call_tail<'a>(
+    segment: &'a str,
+    depth: &mut usize,
+    in_string: &mut bool,
+    escaped: &mut bool,
+) -> CallScanOutcome<'a> {
+    let bytes = segment.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate() {
+        if *in_string {
+            if *escaped {
+                *escaped = false;
+            } else if byte == b'\\' {
+                *escaped = true;
+            } else if byte == b'"' {
+                *in_string = false;
+            }
+            continue;
+        }
+        if byte == b'"' {
+            let is_char_literal = index > 0
+                && index + 1 < bytes.len()
+                && bytes[index - 1] == b'\''
+                && bytes[index + 1] == b'\'';
+            if !is_char_literal {
+                *in_string = true;
+            }
+            continue;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => *depth += 1,
+            b')' | b']' | b'}' => {
+                if *depth == 0 {
+                    return CallScanOutcome::Unbalanced;
+                }
+                *depth -= 1;
+                if *depth == 0 {
+                    return CallScanOutcome::Closed(&segment[index + 1..]);
+                }
+            },
+            _ => {},
+        }
+    }
+    CallScanOutcome::Open
+}
+
+fn removed_lines_are_only_calls(diff: &str, kind: CosmeticCallKind) -> bool {
+    let mut lines_seen: usize = 0;
+    let mut saw_call = false;
+    let mut in_call = false;
+    let mut depth: usize = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for raw_line in diff.lines() {
+        let Some(rest) = raw_line.strip_prefix('-') else {
+            continue;
+        };
+        if raw_line.starts_with("--- ") {
+            continue;
+        }
+        let trimmed = rest.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        lines_seen += 1;
+        if lines_seen > COSMETIC_DIFF_LINES_MAX {
+            return false;
+        }
+        let mut cursor = if in_call {
+            trimmed
+        } else {
+            if matches!(trimmed, "{" | "}" | "};") {
+                continue;
+            }
+            if kind == CosmeticCallKind::Telemetry {
+                if saw_call && let Some(chained) = strip_telemetry_chain_prefix(trimmed) {
+                    let after_ws = chained.trim_start();
+                    if !after_ws.starts_with('(') {
+                        return false;
+                    }
+                    in_call = true;
+                    after_ws
+                } else if let Some(after_macro) = strip_telemetry_macro_prefix(trimmed) {
+                    let after_ws = after_macro.trim_start();
+                    if !matches!(after_ws.as_bytes().first(), Some(b'(' | b'[' | b'{')) {
+                        return false;
+                    }
+                    in_call = true;
+                    saw_call = true;
+                    after_ws
+                } else if is_single_opentelemetry_call(trimmed) {
+                    saw_call = true;
+                    continue;
+                } else {
+                    return false;
+                }
+            } else if let Some(after_macro) = strip_logging_macro_prefix(trimmed) {
+                let after_ws = after_macro.trim_start();
+                if !matches!(after_ws.as_bytes().first(), Some(b'(' | b'[' | b'{')) {
+                    return false;
+                }
+                in_call = true;
+                saw_call = true;
+                after_ws
+            } else {
+                return false;
+            }
+        };
+
+        loop {
+            let tail =
+                match scan_balanced_call_tail(cursor, &mut depth, &mut in_string, &mut escaped) {
+                    CallScanOutcome::Unbalanced => return false,
+                    CallScanOutcome::Open => break,
+                    CallScanOutcome::Closed(tail) => tail,
+                };
+            let tail_trimmed = tail.trim();
+            if tail_trimmed.is_empty() || matches!(tail_trimmed, ";" | ",") {
+                in_call = false;
+                break;
+            }
+            if kind == CosmeticCallKind::Telemetry
+                && let Some(chained) = strip_telemetry_chain_prefix(tail_trimmed)
+            {
+                let after_ws = chained.trim_start();
+                if !after_ws.starts_with('(') {
+                    return false;
+                }
+                cursor = after_ws;
+                continue;
+            }
+            return false;
+        }
+    }
+
+    saw_call && !in_call && !in_string && depth == 0
+}
+
+fn removed_lines_have_formatting(diff: &str) -> bool {
+    let mut lines_seen: usize = 0;
+    for raw_line in diff.lines() {
+        let Some(rest) = raw_line.strip_prefix('-') else {
+            continue;
+        };
+        if raw_line.starts_with("--- ") {
+            continue;
+        }
+        let trimmed = rest.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        lines_seen += 1;
+        if lines_seen > COSMETIC_DIFF_LINES_MAX {
+            return false;
+        }
+        if is_formatting_line(trimmed) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_formatting_line(line: &str) -> bool {
@@ -404,24 +645,16 @@ pub fn classify_cosmetic(mutant: &artifacts::mutants::SurvivingMutant) -> Option
     }
 
     if let Some(diff) = mutant.diff.as_deref() {
-        let removed = extract_removed_diff_lines(diff);
-        if !removed.is_empty() {
-            if removed.iter().all(|line| is_logging_line(line))
-                || (is_logging_line(removed[0])
-                    && !removed[1..].iter().any(|line| {
-                        line.starts_with("if ")
-                            || line.starts_with("return ")
-                            || line.starts_with("match ")
-                    }))
-            {
-                return Some(CosmeticReason::LoggingOrTracing);
-            }
-            if removed.iter().all(|line| is_telemetry_line(line)) {
-                return Some(CosmeticReason::TelemetryOrMetrics);
-            }
-            if let Some(fn_name) = mutant.function_name.as_deref()
-                && (fn_name == "fmt" || fn_name.ends_with("::fmt"))
-                && removed.iter().any(|line| is_formatting_line(line))
+        if removed_lines_are_only_calls(diff, CosmeticCallKind::Logging) {
+            return Some(CosmeticReason::LoggingOrTracing);
+        }
+        if removed_lines_are_only_calls(diff, CosmeticCallKind::Telemetry) {
+            return Some(CosmeticReason::TelemetryOrMetrics);
+        }
+        if let Some(fn_name) = mutant.function_name.as_deref() {
+            let trimmed_fn = fn_name.trim();
+            if (trimmed_fn == "fmt" || trimmed_fn.ends_with("::fmt"))
+                && removed_lines_have_formatting(diff)
             {
                 return Some(CosmeticReason::DisplayOrDebugFormatting);
             }
@@ -562,7 +795,9 @@ pub fn classify_priority_tier(package: &str, file: &str, config: &PriorityConfig
 #[must_use]
 pub fn compute_priority_score(tier: PriorityTier, survivor_count: u32) -> u32 {
     let capped = survivor_count.min(PRIORITY_SURVIVOR_COUNT_CAP);
-    tier.base_score().saturating_add(capped.saturating_mul(PRIORITY_SURVIVOR_WEIGHT))
+    let score = tier.base_score().saturating_add(capped.saturating_mul(PRIORITY_SURVIVOR_WEIGHT));
+    assert!(score >= tier.base_score());
+    score
 }
 
 fn escape_regex_literal(raw: &str) -> String {
@@ -604,10 +839,12 @@ fn format_toml_string(raw: &str) -> String {
 pub fn build_cluster_exclusions(file: &str, function_name: Option<&str>) -> ExclusionSnippets {
     let escaped_file = escape_regex_literal(file);
     let exclude_re = match function_name.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(fn_name) => format!("{escaped_file}:.*{}", escape_regex_literal(fn_name)),
+        Some(fn_name) => format!("^{escaped_file}:.*{}", escape_regex_literal(fn_name)),
         None => format!("^{escaped_file}:"),
     };
     let mutants_toml = format!("exclude_re = [\n  {},\n]", format_toml_string(&exclude_re));
+    assert_ne!(exclude_re, "");
+    assert_ne!(mutants_toml, "");
     ExclusionSnippets {
         exclude_re,
         mutants_toml,
@@ -620,6 +857,8 @@ pub fn build_mutant_exclusions(mutant: &artifacts::mutants::SurvivingMutant) -> 
     let escaped_file = escape_regex_literal(mutant.file.as_ref());
     let exclude_re = format!("^{escaped_file}:{}:{}:", mutant.line(), mutant.column());
     let mutants_toml = format!("exclude_re = [\n  {},\n]", format_toml_string(&exclude_re));
+    assert_ne!(exclude_re, "");
+    assert_ne!(mutants_toml, "");
     ExclusionSnippets {
         exclude_re,
         mutants_toml,
@@ -634,13 +873,17 @@ pub fn cluster_fingerprint(
     function_name: Option<&str>,
 ) -> database::types::insights::InsightFingerprint {
     const HEX: &[u8; 16] = b"0123456789abcdef";
+    let normalized_fn = function_name.map(str::trim).filter(|name| !name.is_empty());
     let mut hasher = sha2::Sha256::new();
     hasher.update(package.as_bytes());
     hasher.update([0_u8]);
     hasher.update(file.as_bytes());
     hasher.update([0_u8]);
-    if let Some(name) = function_name {
+    if let Some(name) = normalized_fn {
+        hasher.update([1_u8]);
         hasher.update(name.as_bytes());
+    } else {
+        hasher.update([0_u8]);
     }
     let digest = hasher.finalize();
     let mut hash_hex = String::with_capacity(CLUSTER_FINGERPRINT_HASH_BYTES * 2);
@@ -655,7 +898,7 @@ pub fn cluster_fingerprint(
         - 1
         - hash_hex.len();
     let mut body = String::with_capacity(max_body);
-    let raw_body = match function_name.map(str::trim).filter(|name| !name.is_empty()) {
+    let raw_body = match normalized_fn {
         Some(name) => format!("{file}:{name}"),
         None => file.to_owned(),
     };
@@ -708,6 +951,15 @@ impl ClusterAccumulator {
     fn into_cluster(self, config: &PriorityConfig) -> SurvivorCluster {
         let survivor_count = u32::try_from(self.mutants.len()).unwrap_or(u32::MAX);
         assert!(survivor_count > 0);
+        assert!(self.newly_missed_count <= survivor_count);
+        let disposition = if self.cosmetic {
+            let reasons: Vec<CosmeticReason> = self.cosmetic_reasons.into_iter().collect();
+            assert_ne!(reasons.len(), 0);
+            ClusterDisposition::Cosmetic(reasons)
+        } else {
+            assert_eq!(self.cosmetic_reasons.len(), 0);
+            ClusterDisposition::Actionable
+        };
         let priority_tier = classify_priority_tier(&self.package, &self.file, config);
         let priority_score = compute_priority_score(priority_tier, survivor_count);
         let mut mutant_kinds: Vec<MutantKindCount> = self
@@ -730,8 +982,7 @@ impl ClusterAccumulator {
             newly_missed_count: self.newly_missed_count,
             priority_tier,
             priority_score,
-            cosmetic: self.cosmetic,
-            cosmetic_reasons: self.cosmetic_reasons.into_iter().collect(),
+            disposition,
             mutant_kinds,
             sample_diffs: self.sample_diffs,
             exclusion,
@@ -820,7 +1071,7 @@ pub fn cluster_survivors(
     let mut cosmetic_survivor_count: u32 = 0;
     for accumulator in groups.into_values() {
         let cluster = accumulator.into_cluster(config);
-        if cluster.cosmetic {
+        if cluster.is_cosmetic() {
             cosmetic_survivor_count =
                 cosmetic_survivor_count.saturating_add(cluster.survivor_count);
             cosmetic.push(cluster);
@@ -832,12 +1083,149 @@ pub fn cluster_survivors(
     }
     sort_clusters(&mut actionable);
     sort_clusters(&mut cosmetic);
+    assert!(actionable.iter().all(|cluster| !cluster.is_cosmetic()));
+    assert!(cosmetic.iter().all(SurvivorCluster::is_cosmetic));
     assert_eq!(
         usize::try_from(actionable_survivor_count.saturating_add(cosmetic_survivor_count))
             .unwrap_or(usize::MAX),
         mutants.len()
     );
     ClusteredSurvivors { actionable, cosmetic, actionable_survivor_count, cosmetic_survivor_count }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum MutationTargetKey {
+    Target(database::types::TargetId),
+    Named(String),
+}
+
+impl MutationTargetKey {
+    fn from_job(job: &database::queries::runs::JobRow) -> Self {
+        match job.target_id {
+            Some(target_id) => Self::Target(target_id),
+            None => Self::Named(job.name.as_str().to_owned()),
+        }
+    }
+}
+
+pub(crate) struct AggregatedMutationReports {
+    pub(crate) missed_mutants: Vec<artifacts::mutants::SurvivingMutant>,
+    pub(crate) total_mutants: u32,
+    pub(crate) evaluated_reports: u32,
+    pub(crate) complete_cycle: bool,
+    pub(crate) latest_run_id: Option<database::types::RunId>,
+}
+
+pub(crate) async fn aggregate_mutation_jobs(
+    connection: &mut database::ReadConnection<'_>,
+    jobs: &[database::queries::runs::JobRow],
+    required_target_ids: &[database::types::TargetId],
+) -> Result<AggregatedMutationReports, database::Error> {
+    let mut by_target: std::collections::BTreeMap<
+        MutationTargetKey,
+        Vec<&database::queries::runs::JobRow>,
+    > = std::collections::BTreeMap::new();
+    for job in jobs {
+        by_target.entry(MutationTargetKey::from_job(job)).or_default().push(job);
+    }
+
+    let mut mutants_by_key: std::collections::BTreeMap<
+        artifacts::mutants::MutantKey,
+        artifacts::mutants::SurvivingMutant,
+    > = std::collections::BTreeMap::new();
+    let mut total_mutants: u32 = 0;
+    let mut evaluated_reports: u32 = 0;
+    let mut latest_run_id: Option<database::types::RunId> = None;
+    let mut all_observed_complete = !by_target.is_empty();
+    let mut completed_target_ids = std::collections::BTreeSet::new();
+
+    for (target_key, target_jobs) in by_target {
+        let Some(latest) = target_jobs.first() else {
+            continue;
+        };
+        let mut target_complete = false;
+        if let Some(latest_shard) = job_shard(latest) {
+            let shard_count = latest_shard.count().get();
+            let expected_shards = usize::try_from(shard_count).unwrap_or(usize::MAX);
+            let mut seen_shards = std::collections::BTreeSet::new();
+            let mut loaded_shards = std::collections::BTreeSet::new();
+            for job in target_jobs {
+                let Some(shard) = job_shard(job) else {
+                    continue;
+                };
+                if shard.count().get() != shard_count {
+                    continue;
+                }
+                if !seen_shards.insert(shard.index().get()) {
+                    continue;
+                }
+                let Some(report) = load_report(connection, job).await? else {
+                    continue;
+                };
+                if report.baseline_failed {
+                    continue;
+                }
+                evaluated_reports = evaluated_reports.saturating_add(1);
+                latest_run_id = latest_run_id.max(Some(job.run_id));
+                total_mutants =
+                    total_mutants.saturating_add(u32::try_from(report.total()).unwrap_or(u32::MAX));
+                loaded_shards.insert(shard.index().get());
+                for mutant in report.missed_mutants {
+                    if mutants_by_key.len() < artifacts::mutants::OUTCOMES_MAX {
+                        mutants_by_key.entry(mutant.key()).or_insert(mutant);
+                    }
+                }
+            }
+            if loaded_shards.len() == expected_shards {
+                target_complete = true;
+            }
+        } else {
+            for job in target_jobs {
+                if job_shard(job).is_some() {
+                    continue;
+                }
+                let Some(report) = load_report(connection, job).await? else {
+                    continue;
+                };
+                if report.baseline_failed {
+                    continue;
+                }
+                evaluated_reports = evaluated_reports.saturating_add(1);
+                latest_run_id = latest_run_id.max(Some(job.run_id));
+                total_mutants =
+                    total_mutants.saturating_add(u32::try_from(report.total()).unwrap_or(u32::MAX));
+                for mutant in report.missed_mutants {
+                    if mutants_by_key.len() < artifacts::mutants::OUTCOMES_MAX {
+                        mutants_by_key.entry(mutant.key()).or_insert(mutant);
+                    }
+                }
+                target_complete = true;
+                break;
+            }
+        }
+        if target_complete {
+            if let MutationTargetKey::Target(target_id) = target_key {
+                completed_target_ids.insert(target_id);
+            }
+        } else {
+            all_observed_complete = false;
+        }
+    }
+
+    let all_required_complete =
+        required_target_ids.iter().all(|target_id| completed_target_ids.contains(target_id));
+    let complete_cycle = evaluated_reports > 0 && all_observed_complete && all_required_complete;
+    let missed_mutants: Vec<artifacts::mutants::SurvivingMutant> =
+        mutants_by_key.into_values().collect();
+    assert!(missed_mutants.len() <= artifacts::mutants::OUTCOMES_MAX);
+
+    Ok(AggregatedMutationReports {
+        missed_mutants,
+        total_mutants,
+        evaluated_reports,
+        complete_cycle,
+        latest_run_id,
+    })
 }
 
 #[must_use]
@@ -1175,10 +1563,10 @@ mod tests {
             .find(|c| c.file == "database/src/error.rs")
             .expect("display cluster present");
         assert_eq!(
-            display_cluster.cosmetic_reasons,
-            vec![super::CosmeticReason::DisplayOrDebugFormatting]
+            display_cluster.cosmetic_reasons(),
+            &[super::CosmeticReason::DisplayOrDebugFormatting]
         );
-        assert!(display_cluster.exclusion.exclude_re.contains(r"database/src/error\.rs"));
+        assert!(display_cluster.exclusion.exclude_re.starts_with(r"^database/src/error\.rs:.*"));
         assert!(display_cluster.exclusion.exclude_re.contains("Display for Error"));
         assert!(display_cluster.exclusion.mutants_toml.contains("exclude_re = ["));
         assert_eq!(display_cluster.exclusion.skip_attribute, "#[mutants::skip]");
@@ -1188,7 +1576,94 @@ mod tests {
             .iter()
             .find(|c| c.file == "features/src/mutants.rs")
             .expect("logging cluster present");
-        assert_eq!(logging_cluster.cosmetic_reasons, vec![super::CosmeticReason::LoggingOrTracing]);
+        assert_eq!(logging_cluster.cosmetic_reasons(), &[super::CosmeticReason::LoggingOrTracing]);
+    }
+
+    #[test]
+    fn cosmetic_classifier_rejects_mixed_code_and_accepts_multiline_logging_and_telemetry() {
+        let mixed_body = mutant(
+            Some("seal"),
+            "seal/src/sessions.rs",
+            10,
+            5,
+            Some("revoke_session"),
+            "replace revoke_session with Ok(())",
+            Some("FnValue"),
+            Some(
+                "-    tracing::info!(session_id = *id, \"revoking session\");\n\
+                 -    delete_session_row(conn, id)?;\n\
+                 -    Ok(())\n\
+                 +    Ok(())",
+            ),
+        );
+        assert_eq!(super::classify_cosmetic(&mixed_body), None);
+
+        let same_line_mixed = mutant(
+            Some("seal"),
+            "seal/src/sessions.rs",
+            20,
+            5,
+            Some("revoke_fast"),
+            "replace revoke_fast with ()",
+            Some("FnValue"),
+            Some("-    tracing::info!(\"revoking\"); delete_session();\n+    ()"),
+        );
+        assert_eq!(super::classify_cosmetic(&same_line_mixed), None);
+
+        let span_in_scope = mutant(
+            Some("features"),
+            "features/src/runs.rs",
+            30,
+            5,
+            Some("run_job"),
+            "replace run_job with ()",
+            Some("FnValue"),
+            Some("-    tracing::info_span!(\"job\").in_scope(|| execute_job());\n+    ()"),
+        );
+        assert_eq!(super::classify_cosmetic(&span_in_scope), None);
+
+        let multiline_log = mutant(
+            Some("features"),
+            "features/src/mutants.rs",
+            40,
+            5,
+            Some("warn_mismatch"),
+            "replace warn_mismatch with ()",
+            Some("FnValue"),
+            Some(
+                "-    tracing::warn!(\n\
+                 -        job_id = *job.id,\n\
+                 -        \"inconsistent mutation counts\"\n\
+                 -    );\n\
+                 +    ()",
+            ),
+        );
+        assert_eq!(
+            super::classify_cosmetic(&multiline_log),
+            Some(super::CosmeticReason::LoggingOrTracing)
+        );
+
+        let multiline_metric = mutant(
+            Some("scheduler"),
+            "scheduler/src/pack.rs",
+            50,
+            5,
+            Some("record_pack"),
+            "replace record_pack with ()",
+            Some("FnValue"),
+            Some(
+                "-    metrics::histogram!(\n\
+                 -        \"pack_duration_ms\",\n\
+                 -        \"kind\" => \"mutation\"\n\
+                 -    )\n\
+                 -    .record(elapsed);\n\
+                 +    ()",
+            ),
+        );
+        assert_eq!(
+            super::classify_cosmetic(&multiline_metric),
+            Some(super::CosmeticReason::TelemetryOrMetrics)
+        );
     }
 
     #[test]
@@ -1207,9 +1682,14 @@ mod tests {
     fn cluster_fingerprint_is_deterministic_and_distinct_per_function() {
         let a = super::cluster_fingerprint("database", "database/src/a.rs", Some("fn_one"));
         let a_again = super::cluster_fingerprint("database", "database/src/a.rs", Some("fn_one"));
+        let a_padded =
+            super::cluster_fingerprint("database", "database/src/a.rs", Some("  fn_one  "));
         let b = super::cluster_fingerprint("database", "database/src/a.rs", Some("fn_two"));
         let c = super::cluster_fingerprint("database", "database/src/a.rs", None);
+        let c_blank = super::cluster_fingerprint("database", "database/src/a.rs", Some("   "));
         assert_eq!(a, a_again);
+        assert_eq!(a, a_padded);
+        assert_eq!(c, c_blank);
         assert_ne!(a, b);
         assert_ne!(a, c);
         assert!(a.as_str().starts_with("mutation:cluster:"));
@@ -1272,8 +1752,8 @@ mod tests {
         assert_eq!(clustered.actionable[0].sample_diffs.len(), super::CLUSTER_SAMPLE_DIFFS_MAX);
         assert_eq!(clustered.cosmetic.len(), 1);
         assert_eq!(
-            clustered.cosmetic[0].cosmetic_reasons,
-            vec![super::CosmeticReason::TelemetryOrMetrics]
+            clustered.cosmetic[0].cosmetic_reasons(),
+            &[super::CosmeticReason::TelemetryOrMetrics]
         );
         let module_cluster = clustered
             .actionable
