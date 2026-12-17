@@ -526,8 +526,38 @@ pub(crate) async fn enqueue_project_config_sync_if_absent(
 fn is_default_branch_push(event: &project_config::WebhookEvent, default_branch: &str) -> bool {
     matches!(
         event,
-        project_config::WebhookEvent::Push(push) if push.branch() == default_branch
+        project_config::WebhookEvent::Push(push)
+            if !push.is_tag() && push.branch() == default_branch
     )
+}
+
+fn should_accept_push_ref(
+    project: &database::queries::ci_projects::Project,
+    push: &project_config::PushEvent,
+) -> bool {
+    if push.is_tag() || push.branch() == &*project.default_branch {
+        return true;
+    }
+    let Some(raw_toml) =
+        project.config_override_toml.as_ref().or(project.synced_config_toml.as_ref())
+    else {
+        return false;
+    };
+    match project_config::parse(raw_toml) {
+        Ok(config) => config
+            .triggers()
+            .branches()
+            .iter()
+            .any(|pattern| project_config::glob_matches(pattern, push.branch())),
+        Err(error) => {
+            tracing::warn!(
+                project = project.slug.as_str(),
+                %error,
+                "stored project config failed to parse while evaluating push webhook branch"
+            );
+            false
+        },
+    }
 }
 
 #[must_use]
@@ -1740,7 +1770,7 @@ async fn ingest_github_webhook_inner(
                 database::queries::mcp_actions::remember_push(connection, repo_id, input).await?;
             }
             if let project_config::WebhookEvent::Push(push) = event
-                && push.branch() != &*project.default_branch
+                && !should_accept_push_ref(&project, push)
             {
                 tracing::info!(
                     delivery_id = delivery_id_ref.as_str(),
@@ -2018,9 +2048,8 @@ fn build_create_run_input(
 
     let (trigger, ref_name) = match event {
         project_config::WebhookEvent::Push(push) => {
-            let ref_name =
-                database::types::GitRefName::try_from(format!("refs/heads/{}", push.branch()))
-                    .map_err(|error| format!("invalid ref_name: {error}"))?;
+            let ref_name = database::types::GitRefName::try_from(push.ref_name())
+                .map_err(|error| format!("invalid ref_name: {error}"))?;
             let base_sha = match push.before_sha() {
                 Some(raw_base) => Some(
                     database::types::Commit::try_from(raw_base)
@@ -2321,6 +2350,7 @@ mod tests {
                     mode,
                     trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
                     default_labels: database::types::ci::Labels::empty(),
+                    synced_config_toml: None,
                     config_override_toml: None,
                     cache_name: None,
                     enabled: true,
@@ -2525,6 +2555,7 @@ mod tests {
             mode: database::types::ProjectMode::Gate,
             trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
             default_labels: database::types::ci::Labels::empty(),
+            synced_config_toml: None,
             config_override_toml: None,
             enabled: true,
             managed_in_git: false,
@@ -2723,6 +2754,107 @@ mod tests {
                 &serde_json::json!({ "missed": 0 }),
             ),
             Some(crate::github::CheckRunConclusion::Neutral),
+        );
+    }
+
+    #[test]
+    fn routes_tag_and_branch_glob_pushes_and_protects_default_branch_sync() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let synced_toml = "\
+[project]
+slug = \"garimpo\"
+repo_url = \"https://github.com/lorenzolfm/garimpo\"
+default_branch = \"main\"
+
+[triggers]
+on_push = true
+branches = [\"main\", \"release/*\"]
+
+[[fuzz_targets]]
+name = \"parser\"
+image = \"ghcr.io/lorenzolfm/garimpo:main\"
+binary = \"/targets/parser\"
+default_duration_seconds = 300
+cpu_millicores = 1000
+memory_mib = 512
+";
+        let project = database::queries::ci_projects::Project {
+            id: database::types::ProjectId::try_from(1).unwrap(),
+            slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+            github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+            github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
+            github_repo_id: Some(database::types::PositiveBigint::try_from(100).unwrap()),
+            installation_id: Some(database::types::PositiveBigint::try_from(200).unwrap()),
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            visibility: database::types::ProjectVisibility::Private,
+            mode: database::types::ProjectMode::Gate,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            synced_config_toml: Some(
+                database::types::ConfigToml::try_from(synced_toml.to_owned()).unwrap(),
+            ),
+            config_override_toml: None,
+            cache_name: None,
+            enabled: true,
+            managed_in_git: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let sha = "a".repeat(40);
+        let parse_push = |git_ref: &str, sender: &str| {
+            let payload = format!(
+                "{{\"ref\":{git_ref:?},\"after\":{sha:?},\"deleted\":false,\
+                 \"sender\":{{\"login\":{sender:?}}},\
+                 \"repository\":{{\"id\":100,\
+                 \"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
+            );
+            let project_config::ParsedWebhookEvent::Event(event) =
+                project_config::parse_github_webhook("push", payload.as_bytes()).unwrap()
+            else {
+                panic!("expected push event for {git_ref}");
+            };
+            event
+        };
+
+        let tag_event = parse_push("refs/tags/v1.0.0", "lorenzolfm");
+        let project_config::WebhookEvent::Push(ref tag_push) = tag_event else {
+            unreachable!();
+        };
+        assert!(crate::github::should_accept_push_ref(&project, tag_push));
+        assert!(!crate::github::is_default_branch_push(&tag_event, "main"));
+        let tag_input = crate::github::build_create_run_input(&project, &tag_event).unwrap();
+        assert_eq!(tag_input.ref_name.as_str(), "refs/tags/v1.0.0");
+
+        let main_tag_event = parse_push("refs/tags/main", "lorenzolfm");
+        let project_config::WebhookEvent::Push(ref main_tag_push) = main_tag_event else {
+            unreachable!();
+        };
+        assert!(crate::github::should_accept_push_ref(&project, main_tag_push));
+        assert!(!crate::github::is_default_branch_push(&main_tag_event, "main"));
+
+        let release_event = parse_push("refs/heads/release/1.2", "lorenzolfm");
+        let project_config::WebhookEvent::Push(ref release_push) = release_event else {
+            unreachable!();
+        };
+        assert!(crate::github::should_accept_push_ref(&project, release_push));
+        assert!(!crate::github::is_default_branch_push(&release_event, "main"));
+        let release_input =
+            crate::github::build_create_run_input(&project, &release_event).unwrap();
+        assert_eq!(release_input.ref_name.as_str(), "refs/heads/release/1.2");
+
+        let feature_event = parse_push("refs/heads/feat/unmatched", "lorenzolfm");
+        let project_config::WebhookEvent::Push(ref feature_push) = feature_event else {
+            unreachable!();
+        };
+        assert!(!crate::github::should_accept_push_ref(&project, feature_push));
+
+        let default_event = parse_push("refs/heads/main", "lorenzolfm");
+        assert!(crate::github::is_default_branch_push(&default_event, "main"));
+
+        let untrusted_tag = parse_push("refs/tags/v1.0.1", "outsider");
+        assert_eq!(
+            project_config::evaluate_webhook_trust(&untrusted_tag, &["lorenzolfm"], false),
+            project_config::TrustCheck::UntrustedSender { sender: "outsider".to_owned() },
         );
     }
 }

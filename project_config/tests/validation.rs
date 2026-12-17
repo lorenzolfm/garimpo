@@ -1178,3 +1178,35 @@ fn validates_mutation_triage_priority_path_prefixes() {
         }],
     );
 }
+
+#[test]
+fn validates_trigger_branch_globs_and_tag_patterns() {
+    let valid = format!(
+        "{}\n[triggers]\non_push = true\non_tag = true\n\
+         branches = [\"main\", \"release/*\"]\ntags = [\"v*\", \"release/*\"]\n",
+        minimal_mutation_config(),
+    );
+    let parsed = project_config::parse(&valid).unwrap();
+    assert!(parsed.triggers().on_tag());
+    assert_eq!(parsed.triggers().branches(), &["main", "release/*"]);
+    assert_eq!(parsed.triggers().tags(), &["v*", "release/*"]);
+
+    let invalid = format!(
+        "{}\n[triggers]\non_tag = true\ntags = [\"v*\", \"v*\", \"/bad\"]\n",
+        minimal_mutation_config(),
+    );
+    let error = project_config::parse(&invalid).unwrap_err();
+    assert_eq!(
+        error.into_vec(),
+        vec![
+            project_config::ValidationError::DuplicateTriggerTag {
+                path: String::from("triggers.tags[1]"),
+                tag: String::from("v*"),
+            },
+            project_config::ValidationError::InvalidTriggerTag {
+                path: String::from("triggers.tags[2]"),
+                value: String::from("/bad"),
+            },
+        ],
+    );
+}

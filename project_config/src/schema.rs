@@ -74,7 +74,9 @@ impl ProjectMetadata {
 pub struct TriggerPolicy {
     pub(crate) on_push: bool,
     pub(crate) on_pull_request: bool,
+    pub(crate) on_tag: bool,
     pub(crate) branches: Vec<String>,
+    pub(crate) tags: Vec<String>,
 }
 
 impl TriggerPolicy {
@@ -89,8 +91,18 @@ impl TriggerPolicy {
     }
 
     #[must_use]
+    pub const fn on_tag(&self) -> bool {
+        self.on_tag
+    }
+
+    #[must_use]
     pub fn branches(&self) -> &[String] {
         &self.branches
+    }
+
+    #[must_use]
+    pub fn tags(&self) -> &[String] {
+        &self.tags
     }
 }
 
@@ -327,7 +339,11 @@ pub(crate) struct RawTriggerPolicy {
     #[serde(default)]
     pub(crate) on_pull_request: bool,
     #[serde(default)]
+    pub(crate) on_tag: bool,
+    #[serde(default)]
     pub(crate) branches: Vec<String>,
+    #[serde(default)]
+    pub(crate) tags: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]

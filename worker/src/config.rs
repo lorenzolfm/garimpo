@@ -753,10 +753,21 @@ impl NixConfig {
 
     #[must_use]
     pub fn allows_attic_push(&self, context: &RunContext) -> bool {
-        if context.event != TriggerEvent::Push {
-            return false;
+        match context.event {
+            TriggerEvent::Push => {
+                self.attic_push_branches.iter().any(|pattern| pattern.matches(&context.ref_name))
+            },
+            TriggerEvent::Tag => {
+                context.ref_name.starts_with("refs/tags/")
+                    && self.attic_push_branches.iter().any(|pattern| {
+                        pattern.as_str().starts_with("refs/tags/")
+                            && pattern.matches(&context.ref_name)
+                    })
+            },
+            TriggerEvent::PullRequest | TriggerEvent::WorkflowDispatch | TriggerEvent::Schedule => {
+                false
+            },
         }
-        self.attic_push_branches.iter().any(|pattern| pattern.matches(&context.ref_name))
     }
 
     #[must_use]
@@ -1693,6 +1704,26 @@ env = { GARIMPO_WORKER_TOKEN = "evil" }
         let tag_ref = crate::config::BranchPattern::parse("refs/tags/v*").unwrap();
         assert!(tag_ref.matches("refs/tags/v1.0.0"));
         assert!(!tag_ref.matches("refs/heads/v1.0.0"));
+
+        let nix_cfg = crate::config::NixConfig {
+            attic_push_branches: vec![main, release, tag_ref],
+            ..crate::config::NixConfig::default()
+        };
+        let tag_v1 = crate::config::RunContext {
+            event: crate::config::TriggerEvent::Tag,
+            ref_name: "refs/tags/v1.0.0".to_owned(),
+        };
+        let tag_other = crate::config::RunContext {
+            event: crate::config::TriggerEvent::Tag,
+            ref_name: "refs/tags/nightly-1".to_owned(),
+        };
+        let tag_named_main = crate::config::RunContext {
+            event: crate::config::TriggerEvent::Tag,
+            ref_name: "refs/tags/main".to_owned(),
+        };
+        assert!(nix_cfg.allows_attic_push(&tag_v1));
+        assert!(!nix_cfg.allows_attic_push(&tag_other));
+        assert!(!nix_cfg.allows_attic_push(&tag_named_main));
     }
 
     #[test]

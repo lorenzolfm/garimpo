@@ -273,10 +273,18 @@ fn parses_push_events_and_ignores_tags_deletes_and_non_branch_refs() {
         "https://github.com/lorenzolfm/elo",
         "https://github.com/lorenzolfm/elo.git",
     );
-    assert_eq!(
-        project_config::parse_github_webhook("push", &tag_push),
-        Ok(project_config::ParsedWebhookEvent::Ignored(project_config::IgnoreReason::TagPush)),
-    );
+    let parsed_tag = project_config::parse_github_webhook("push", &tag_push).unwrap();
+    let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::Push(tag_event)) =
+        parsed_tag
+    else {
+        panic!("expected parsed tag push event, got {parsed_tag:?}");
+    };
+    assert_eq!(tag_event.ref_kind(), project_config::PushRefKind::Tag);
+    assert!(tag_event.is_tag());
+    assert_eq!(tag_event.tag(), Some("v0.1.0"));
+    assert_eq!(tag_event.branch(), "v0.1.0");
+    assert_eq!(tag_event.ref_name(), "refs/tags/v0.1.0");
+    assert_eq!(tag_event.commit_sha(), SAMPLE_SHA);
 
     let notes_push = push_json(
         "refs/notes/commits",
@@ -997,9 +1005,9 @@ fn formats_webhook_enums_and_errors_for_display() {
     for reason in [
         project_config::IgnoreReason::Ping,
         project_config::IgnoreReason::UnsupportedEvent,
-        project_config::IgnoreReason::TagPush,
         project_config::IgnoreReason::UnsupportedRef,
         project_config::IgnoreReason::BranchDeleted,
+        project_config::IgnoreReason::TagDeleted,
         project_config::IgnoreReason::PullRequestDraft,
         project_config::IgnoreReason::PullRequestActionIgnored,
     ] {
@@ -1009,8 +1017,10 @@ fn formats_webhook_enums_and_errors_for_display() {
     for skip in [
         project_config::SkipReason::RepositoryMismatch,
         project_config::SkipReason::PushTriggersDisabled,
+        project_config::SkipReason::TagTriggersDisabled,
         project_config::SkipReason::PullRequestTriggersDisabled,
         project_config::SkipReason::BranchNotAllowed,
+        project_config::SkipReason::TagNotAllowed,
     ] {
         assert_ne!(skip.to_string(), "");
     }
@@ -1018,6 +1028,10 @@ fn formats_webhook_enums_and_errors_for_display() {
     assert_eq!(
         project_config::TriggerReason::Push { branch: "main".to_owned() }.to_string(),
         "push to main",
+    );
+    assert_eq!(
+        project_config::TriggerReason::Tag { tag: "v1.0.0".to_owned() }.to_string(),
+        "tag v1.0.0",
     );
     assert_eq!(
         project_config::TriggerReason::PullRequest {
@@ -1323,5 +1337,124 @@ fn parses_push_before_sha_and_treats_zero_before_as_none() {
     assert_eq!(
         project_config::parse_github_webhook("push", bad_before.as_bytes()),
         Err(project_config::WebhookParseError::InvalidCommitSha { value: "not-a-sha".to_owned() }),
+    );
+}
+
+#[test]
+fn parses_tag_creation_ignores_tag_deletions_and_enforces_tag_sender_trust() {
+    let tag_create = format!(
+        "{{\"ref\":\"refs/tags/v1.2.3\",\"before\":{ZERO_SHA:?},\"after\":{SAMPLE_SHA:?},\
+         \"deleted\":false,\"sender\":{{\"login\":\"outsider\"}},\
+         \"repository\":{{\"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
+    );
+    let parsed = project_config::parse_github_webhook("push", tag_create.as_bytes()).unwrap();
+    let project_config::ParsedWebhookEvent::Event(event) = parsed else {
+        panic!("expected tag push event");
+    };
+    assert_eq!(
+        project_config::evaluate_webhook_trust(&event, &["lorenzolfm"], false),
+        project_config::TrustCheck::UntrustedSender { sender: "outsider".to_owned() },
+    );
+    assert_eq!(
+        project_config::evaluate_webhook_trust(&event, &["outsider"], false),
+        project_config::TrustCheck::Trusted,
+    );
+
+    let deleted_tag_flag = push_json(
+        "refs/tags/v1.2.3",
+        SAMPLE_SHA,
+        true,
+        "https://github.com/lorenzolfm/garimpo",
+        "https://github.com/lorenzolfm/garimpo.git",
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("push", &deleted_tag_flag),
+        Ok(project_config::ParsedWebhookEvent::Ignored(project_config::IgnoreReason::TagDeleted)),
+    );
+
+    let deleted_tag_zero = push_json(
+        "refs/tags/v1.2.3",
+        ZERO_SHA,
+        false,
+        "https://github.com/lorenzolfm/garimpo",
+        "https://github.com/lorenzolfm/garimpo.git",
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("push", &deleted_tag_zero),
+        Ok(project_config::ParsedWebhookEvent::Ignored(project_config::IgnoreReason::TagDeleted)),
+    );
+}
+
+#[test]
+fn evaluates_branch_glob_and_tag_trigger_policies() {
+    let manifest = "\
+[project]
+slug = \"sample\"
+repo_url = \"https://github.com/lorenzolfm/sample\"
+default_branch = \"main\"
+
+[triggers]
+on_push = true
+on_tag = true
+branches = [\"main\", \"release/*\"]
+tags = [\"v*\"]
+
+[[fuzz_targets]]
+name = \"parser\"
+image = \"ghcr.io/lorenzolfm/sample:main\"
+binary = \"/targets/parser\"
+default_duration_seconds = 300
+cpu_millicores = 1000
+memory_mib = 512
+";
+    let config = project_config::parse(manifest).unwrap();
+
+    let parse_push = |git_ref: &str| {
+        let bytes = push_json(
+            git_ref,
+            SAMPLE_SHA,
+            false,
+            "https://github.com/lorenzolfm/sample",
+            "https://github.com/lorenzolfm/sample.git",
+        );
+        let project_config::ParsedWebhookEvent::Event(event) =
+            project_config::parse_github_webhook("push", &bytes).unwrap()
+        else {
+            panic!("expected push event for {git_ref}");
+        };
+        event
+    };
+
+    assert_eq!(
+        project_config::evaluate_trigger(&config, &parse_push("refs/heads/release/2.0")),
+        project_config::TriggerDecision::Trigger {
+            commit_sha: SAMPLE_SHA.to_owned(),
+            ref_name: "refs/heads/release/2.0".to_owned(),
+            reason: project_config::TriggerReason::Push { branch: "release/2.0".to_owned() },
+        },
+    );
+    assert_eq!(
+        project_config::evaluate_trigger(&config, &parse_push("refs/heads/feat/unmatched")),
+        project_config::TriggerDecision::Skip(project_config::SkipReason::BranchNotAllowed),
+    );
+    assert_eq!(
+        project_config::evaluate_trigger(&config, &parse_push("refs/tags/v2.0.0")),
+        project_config::TriggerDecision::Trigger {
+            commit_sha: SAMPLE_SHA.to_owned(),
+            ref_name: "refs/tags/v2.0.0".to_owned(),
+            reason: project_config::TriggerReason::Tag { tag: "v2.0.0".to_owned() },
+        },
+    );
+    assert_eq!(
+        project_config::evaluate_trigger(&config, &parse_push("refs/tags/nightly-1")),
+        project_config::TriggerDecision::Skip(project_config::SkipReason::TagNotAllowed),
+    );
+
+    let tags_disabled =
+        config_with_triggers("https://github.com/lorenzolfm/sample", "main", true, false, &[])
+            .unwrap();
+    assert_eq!(
+        project_config::evaluate_trigger(&tags_disabled, &parse_push("refs/tags/v2.0.0")),
+        project_config::TriggerDecision::Skip(project_config::SkipReason::TagTriggersDisabled),
     );
 }

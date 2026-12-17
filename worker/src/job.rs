@@ -2646,7 +2646,13 @@ fn proto_worker_arch_from_step_arch(
 
 fn run_context_from_proto(run: &crate::proto::Run) -> Result<crate::config::RunContext, String> {
     let event = match crate::proto::RunTriggerEvent::try_from(run.trigger_event) {
-        Ok(crate::proto::RunTriggerEvent::Push) => crate::config::TriggerEvent::Push,
+        Ok(crate::proto::RunTriggerEvent::Push) => {
+            if run.ref_name.strip_prefix("refs/tags/").is_some_and(|tag| !tag.is_empty()) {
+                crate::config::TriggerEvent::Tag
+            } else {
+                crate::config::TriggerEvent::Push
+            }
+        },
         Ok(crate::proto::RunTriggerEvent::PullRequest) => crate::config::TriggerEvent::PullRequest,
         Ok(crate::proto::RunTriggerEvent::Manual) => crate::config::TriggerEvent::WorkflowDispatch,
         Ok(crate::proto::RunTriggerEvent::Schedule | crate::proto::RunTriggerEvent::Idle) => {
@@ -6298,6 +6304,42 @@ mod tests {
             root_flake_has_x86_64_linux_checks: None,
         };
         assert!(crate::job::run_context_from_proto(&bad_run).is_err());
+
+        let tag_run = crate::proto::Run {
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+            ref_name: "refs/tags/v1.2.3".to_owned(),
+            ..bad_run.clone()
+        };
+        let tag_context = crate::job::run_context_from_proto(&tag_run).unwrap();
+        assert_eq!(tag_context.event, crate::config::TriggerEvent::Tag);
+        assert_eq!(tag_context.ref_name, "refs/tags/v1.2.3");
+
+        let release_run = crate::proto::Run {
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+            ref_name: "refs/heads/release/1.2".to_owned(),
+            ..bad_run.clone()
+        };
+        let release_context = crate::job::run_context_from_proto(&release_run).unwrap();
+        assert_eq!(release_context.event, crate::config::TriggerEvent::Push);
+        assert_eq!(release_context.ref_name, "refs/heads/release/1.2");
+
+        let ci_toml = "\
+[[steps]]
+name = \"publish-tag\"
+when.event = [\"tag\"]
+command = \"true\"
+
+[[steps]]
+name = \"release-check\"
+when.event = [\"push\"]
+when.branch = [\"release/*\"]
+command = \"true\"
+";
+        let config = crate::config::CiConfig::parse_toml(ci_toml).unwrap();
+        assert!(config.steps[0].when.matches(&tag_context));
+        assert!(!config.steps[0].when.matches(&release_context));
+        assert!(!config.steps[1].when.matches(&tag_context));
+        assert!(config.steps[1].when.matches(&release_context));
         assert!(
             crate::job::proto_worker_arch_from_step_arch(
                 None,

@@ -1377,7 +1377,10 @@ pub fn evaluate_attic_push_gate<'a>(
     if !build_succeeded {
         return Err(AtticSkipReason::BuildFailed);
     }
-    if context.event != crate::config::TriggerEvent::Push {
+    if !matches!(
+        context.event,
+        crate::config::TriggerEvent::Push | crate::config::TriggerEvent::Tag
+    ) {
         return Err(AtticSkipReason::NotPushEvent);
     }
     if !nix_config.allows_attic_push(context) {
@@ -1800,6 +1803,31 @@ mod tests {
                 &crate::config::RunContext::push("refs/heads/main"),
                 &nix_cfg,
                 Some(&attic),
+                &paths,
+            )
+            .is_ok()
+        );
+
+        let tag_nix_cfg = crate::config::NixConfig {
+            attic_push_branches: vec![crate::config::BranchPattern::parse("refs/tags/v*").unwrap()],
+            ..crate::config::NixConfig::default()
+        };
+        let tag_attic = crate::nix::AtticPushConfig {
+            token_allowed_branches: vec![
+                crate::config::BranchPattern::parse("refs/tags/v*").unwrap(),
+            ],
+            ..attic
+        };
+        let tag_ctx = crate::config::RunContext {
+            event: crate::config::TriggerEvent::Tag,
+            ref_name: "refs/tags/v1.0.0".to_owned(),
+        };
+        assert!(
+            crate::nix::evaluate_attic_push_gate(
+                true,
+                &tag_ctx,
+                &tag_nix_cfg,
+                Some(&tag_attic),
                 &paths,
             )
             .is_ok()
