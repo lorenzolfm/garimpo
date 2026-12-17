@@ -1211,4 +1211,289 @@ describe("machines page", () => {
     assert.equal(badRevoke.status, 400);
     assert.equal(badRevoke.data.action, "revoke");
   });
+
+  it("resolves workerServerUrl from http:// env or falls back to request hostname:50051", () => {
+    const requestUrl = new URL("https://garimpo.tail174781.ts.net/machines");
+    assert.equal(
+      machinesLib.resolveWorkerServerUrl("http://garimpo.tail174781.ts.net:50051", requestUrl),
+      "http://garimpo.tail174781.ts.net:50051",
+    );
+    assert.equal(
+      machinesLib.resolveWorkerServerUrl("  http://garimpo.internal:50051/  ", requestUrl),
+      "http://garimpo.internal:50051",
+    );
+    assert.equal(
+      machinesLib.resolveWorkerServerUrl(undefined, requestUrl),
+      "http://garimpo.tail174781.ts.net:50051",
+    );
+    for (const invalid of [
+      "",
+      "   ",
+      "https://garimpo.tail174781.ts.net:50051",
+      "https://garimpo.example.com",
+      "http://",
+      "http://user:pass@garimpo:50051",
+      "http://garimpo:50051/extra",
+      "http://garimpo:50051?foo=bar",
+      "http://garimpo:50051?",
+      "http://garimpo:50051#",
+      "http://garimpo:50051 #comment",
+      "http://garimpo:0",
+      "http://a;id:50051",
+      "http://a$(id):50051",
+      "http://a`id`:50051",
+      "http://a&id:50051",
+      "http://a'b:50051",
+      "http://-bad:50051",
+      "garimpo:50051",
+    ]) {
+      assert.equal(
+        machinesLib.resolveWorkerServerUrl(invalid, requestUrl),
+        "http://garimpo.tail174781.ts.net:50051",
+        `expected fallback for ${JSON.stringify(invalid)}`,
+      );
+    }
+    assert.equal(
+      machinesLib.resolveWorkerServerUrl(undefined, new URL("http://[::1]:5173/machines")),
+      "http://[::1]:50051",
+    );
+    assert.equal(
+      machinesLib.resolveWorkerServerUrl(undefined, new URL("http://a$(id):5173/machines")),
+      "http://localhost:50051",
+    );
+    assert.equal(
+      machinesLib.resolveWorkerServerUrl(undefined, new URL("http://a;whoami:5173/machines")),
+      "http://localhost:50051",
+    );
+    assert.deepEqual(
+      machinesLib.resolveWorkerServerUrlWithStatus(
+        "https://garimpo.tail174781.ts.net:50051",
+        requestUrl,
+      ),
+      {
+        url: "http://garimpo.tail174781.ts.net:50051",
+        source: "fallback",
+        rejectedReason: "Worker server URL must use plain http://.",
+      },
+    );
+    assert.deepEqual(machinesLib.resolveWorkerServerUrlWithStatus(undefined, requestUrl), {
+      url: "http://garimpo.tail174781.ts.net:50051",
+      source: "fallback",
+      rejectedReason: null,
+    });
+  });
+
+  it("loads workerServerUrl with env override and https rejection", async (t) => {
+    const prior = process.env.GARIMPO_WORKER_SERVER_URL;
+    t.after(() => {
+      if (prior === undefined) {
+        delete process.env.GARIMPO_WORKER_SERVER_URL;
+      } else {
+        process.env.GARIMPO_WORKER_SERVER_URL = prior;
+      }
+    });
+
+    /**
+     * @param {string | undefined} configured
+     * @param {string} requestHref
+     */
+    const runLoad = async (configured, requestHref) => {
+      if (configured === undefined) {
+        delete process.env.GARIMPO_WORKER_SERVER_URL;
+      } else {
+        process.env.GARIMPO_WORKER_SERVER_URL = configured;
+      }
+      const server = await createServer({
+        logLevel: "error",
+        server: { middlewareMode: true, hmr: false, ws: false },
+        appType: "custom",
+      });
+      try {
+        const { control: serverControl } = await server.ssrLoadModule("/src/lib/server/grpc.ts");
+        /**
+         * @param {Control.ListWorkersRequest} _req
+         * @param {unknown} _metadata
+         * @param {unknown} _options
+         * @param {import("@grpc/grpc-js").requestCallback<Control.ListWorkersResponse>} reply
+         */
+        function listWorkers(_req, _metadata, _options, reply) {
+          reply(null, { workers: [] });
+        }
+        t.mock.method(serverControl(), "listWorkers", listWorkers);
+        const { load } = await server.ssrLoadModule("/src/routes/machines/+page.server.ts");
+        return await load({ depends: () => {}, url: new URL(requestHref) });
+      } finally {
+        await server.close();
+      }
+    };
+
+    /** @type {string[]} */
+    const warnings = [];
+    t.mock.method(console, "warn", (/** @type {unknown} */ message) => {
+      const text = String(message);
+      if (text.includes("GARIMPO_WORKER_SERVER_URL")) {
+        warnings.push(text);
+      }
+    });
+
+    const fallbackResult = await runLoad(undefined, "https://garimpo.tail174781.ts.net/machines");
+    assert.equal(fallbackResult.workerServerUrl, "http://garimpo.tail174781.ts.net:50051");
+    assert.equal(warnings.length, 0);
+
+    const configuredResult = await runLoad(
+      "http://control.tailnet.ts.net:50051/",
+      "https://garimpo.tail174781.ts.net/machines",
+    );
+    assert.equal(configuredResult.workerServerUrl, "http://control.tailnet.ts.net:50051");
+    assert.equal(warnings.length, 0);
+
+    const rejectedHttpsResult = await runLoad(
+      "https://control.tailnet.ts.net:50051",
+      "https://garimpo.tail174781.ts.net/machines",
+    );
+    assert.equal(rejectedHttpsResult.workerServerUrl, "http://garimpo.tail174781.ts.net:50051");
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /GARIMPO_WORKER_SERVER_URL/);
+    assert.match(warnings[0], /plain http:\/\//);
+  });
+
+  it("builds pre-filled CLI, NixOS, and nix-darwin snippets without unfilled placeholders", () => {
+    const serverUrl = "http://garimpo.tail174781.ts.net:50051";
+    const snippets = machinesLib.buildWorkerSetupSnippets("homelab-3", serverUrl);
+
+    assert.equal(
+      snippets.cli,
+      "garimpo-worker run --name homelab-3 --server http://garimpo.tail174781.ts.net:50051 " +
+        "--state-dir /var/lib/garimpo-worker --token-file /etc/garimpo-worker/token",
+    );
+
+    assert.match(snippets.nixos, /services\.garimpo-worker = \{/);
+    assert.match(snippets.nixos, /enable = true;/);
+    assert.match(snippets.nixos, /name = "homelab-3";/);
+    assert.match(snippets.nixos, /preset = "dedicated";/);
+    assert.match(snippets.nixos, /serverUrl = "http:\/\/garimpo\.tail174781\.ts\.net:50051";/);
+    assert.match(snippets.nixos, /tokenFile = "\/etc\/garimpo-worker\/token";/);
+
+    assert.match(snippets.darwin, /services\.garimpo-worker = \{/);
+    assert.match(snippets.darwin, /enable = true;/);
+    assert.match(snippets.darwin, /name = "homelab-3";/);
+    assert.match(snippets.darwin, /preset = "dedicated";/);
+    assert.match(snippets.darwin, /user = config\.system\.primaryUser;/);
+    assert.match(snippets.darwin, /serverUrl = "http:\/\/garimpo\.tail174781\.ts\.net:50051";/);
+    assert.match(snippets.darwin, /tokenFile = "\/etc\/garimpo-worker\/token";/);
+
+    for (const snippet of Object.values(snippets)) {
+      assert.doesNotMatch(snippet, /<url>|<absolute-directory>|<absolute-file>|<[^>]+>/);
+      assert.doesNotMatch(snippet, /https:\/\//);
+    }
+
+    const ipv6Snippets = machinesLib.buildWorkerSetupSnippets("homelab-3", "http://[::1]:50051");
+    assert.equal(
+      ipv6Snippets.cli,
+      "garimpo-worker run --name homelab-3 --server 'http://[::1]:50051' " +
+        "--state-dir /var/lib/garimpo-worker --token-file /etc/garimpo-worker/token",
+    );
+    assert.match(ipv6Snippets.nixos, /serverUrl = "http:\/\/\[::1\]:50051";/);
+
+    assert.throws(
+      () => machinesLib.buildWorkerSetupSnippets("bad;id", serverUrl),
+      /Invariant violation: machineName/,
+    );
+    assert.throws(
+      () => machinesLib.buildWorkerSetupSnippets("homelab-3", "https://garimpo:50051"),
+      /Invariant violation: workerServerUrl/,
+    );
+    assert.throws(
+      () => machinesLib.buildWorkerCliSnippet("homelab-3", "http://a$(id):50051"),
+      /Invariant violation: workerServerUrl/,
+    );
+
+    assert.equal(machinesLib.nextWorkerSetupPlatform("cli", "ArrowRight"), "nixos");
+    assert.equal(machinesLib.nextWorkerSetupPlatform("darwin", "ArrowRight"), "cli");
+    assert.equal(machinesLib.nextWorkerSetupPlatform("cli", "ArrowLeft"), "darwin");
+    assert.equal(machinesLib.nextWorkerSetupPlatform("darwin", "Home"), "cli");
+    assert.equal(machinesLib.nextWorkerSetupPlatform("cli", "End"), "darwin");
+    assert.equal(machinesLib.nextWorkerSetupPlatform("cli", "Enter"), null);
+  });
+
+  it("renders pre-filled setup command, platform tabs, and copy button on /machines", () => {
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [],
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+        },
+        form: {
+          action: "pair",
+          ok: true,
+          pairing: {
+            tokenId: "99",
+            token: "grp_pair_prefilled_token",
+            expiresAt: new Date(Date.now() + 14 * 60 * 1000).toISOString(),
+            machineName: "homelab-3",
+          },
+        },
+      },
+    });
+    assert.match(body, /role="tablist"[^>]*aria-label="Worker setup platform"/);
+    assert.match(
+      body,
+      new RegExp(
+        'role="tab"[^>]*id="setup-tab-cli"[^>]*aria-selected="true"[^>]*tabindex="0"[^>]*>CLI<',
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        'role="tab"[^>]*id="setup-tab-nixos"[^>]*aria-selected="false"' +
+          '[^>]*tabindex="-1"[^>]*>NixOS<',
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        'role="tab"[^>]*id="setup-tab-darwin"[^>]*aria-selected="false"' +
+          '[^>]*tabindex="-1"[^>]*>nix-darwin<',
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        'role="tabpanel"[^>]*id="setup-panel-cli"[^>]*aria-labelledby="setup-tab-cli"' +
+          '[^>]*tabindex="0"',
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        'role="tabpanel"[^>]*id="setup-panel-nixos"[^>]*aria-labelledby="setup-tab-nixos"' +
+          "[^>]*hidden",
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        'role="tabpanel"[^>]*id="setup-panel-darwin"[^>]*aria-labelledby="setup-tab-darwin"' +
+          "[^>]*hidden",
+      ),
+    );
+    assert.ok(
+      body.includes(
+        "garimpo-worker run --name homelab-3 " +
+          "--server http://garimpo.tail174781.ts.net:50051 " +
+          "--state-dir /var/lib/garimpo-worker " +
+          "--token-file /etc/garimpo-worker/token",
+      ),
+    );
+    assert.doesNotMatch(body, /&lt;url&gt;|&lt;absolute-directory&gt;|&lt;absolute-file&gt;/);
+    assert.doesNotMatch(body, /<url>|<absolute-directory>|<absolute-file>/);
+    assert.match(body, />Copy command</);
+    assert.match(body, />Copy token</);
+    assert.match(body, />Dismiss</);
+    assert.match(body, /availabilityGate\.enable = false;/);
+    assert.match(body, /--gate-cmd/);
+    assert.match(body, /omit[\s\S]*user[\s\S]*nix-darwin/);
+  });
 });
