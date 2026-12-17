@@ -28,7 +28,7 @@ keeps firing. Both end the same way: a tracked, deduplicated, actionable issue i
 
 ## 2. Observe: Probes
 
-Sentinel talks to exactly one system, **Grafana**, with one URL and one read-only service-account
+Sentinel reads external telemetry from **Grafana** with one URL and one read-only service-account
 token. Mimir and Loki are reached through Grafana's datasource proxy
 (`/api/datasources/proxy/uid/<uid>/...`) and alert state through Grafana's Alertmanager API, so
 adding a datasource never adds a credential.
@@ -75,6 +75,50 @@ An alert probe lists Grafana-managed alerts that are active, not silenced and no
 optionally filtered by label matchers and by `min_active_minutes` (how long the alert has been
 firing, from `startsAt`). Grafana already did the detection; Sentinel only adds the tracking.
 The fingerprint is `(probe, alertname, identity labels)`.
+
+### Project Test Probes
+
+Add one entry per project to `sentinel.toml` to include Garimpo results in a sweep.
+
+```toml
+[[test_probe]]
+name = "garimpo-tests"
+project = "garimpo"
+consecutive_failures = 3
+```
+
+The CLI reads `DATABASE_URL` when test probes are configured. The service uses its existing
+database. The project slug selects the project synced from `projects.toml` or `garimpo.toml`.
+Sentinel reads the GitHub owner and repository from the project record. Subject routes and
+`default_repo` cannot redirect these findings. Give the GitHub token access to each project
+repository. A missing project or an unreadable ledger stops the sweep before any writes.
+
+The subject is the project slug. Use it with the probe name to mute the project or mute a single
+fingerprint. Project and Grafana findings share one plan, severity floor and opening budget.
+The project repository enters the ledger lookup even when the project has no current findings.
+Owner and repository names compare case-insensitively. If the selected GitHub issue for a test
+fingerprint belongs to another repository, Sentinel holds the write. Check for a transferred
+issue or a copied marker before retrying.
+
+- **Crash** (critical). Sentinel groups the latest 500 unacknowledged crash artifacts by the
+  worker's signature, which includes the target, crash kind and normalized top frames. The
+  newest input in each group supplies the reproducer and regression test from `artifacts::report`.
+  Small inputs can appear inline in the issue. Larger or unavailable inputs use a file path.
+  Acknowledge the group in Garimpo to clear the signal.
+- **Mutants** (warning). The latest successful mutation job per target supplies the survivors.
+  Incomplete jobs leave the previous completed result in effect. Each file and function gets
+  one finding with the surviving replacements and a `cargo mutants` command for the file.
+  When the report omits a function name, the source location identifies the finding.
+  Each finding lists up to 8 KiB of whole replacements and counts any omitted ones.
+- **Failures** (warning). For each enabled target, every job for that target in its last
+  `consecutive_failures` finished runs must have state `failed`. The default is 3, with a range
+  of 1 through 100. A crash artifact on any of those jobs breaks the streak.
+
+A sweep groups up to 5,000 mutant findings from up to 32 MiB of file names, function names
+and replacement lines across all projects. If these limits or the crash or mutation query
+windows leave results unread, or a successful job lacks a usable report, Sentinel reports a
+probe failure. It still processes observed findings and skips quieting absent findings for
+that project probe until a complete sweep.
 
 ## 3. Detect: Findings and Fingerprints
 
@@ -221,9 +265,8 @@ the full homelab and routes each service to its repository (`garimpo`, `elo`, `s
   sweep can deliver the Quiet comment when that wait expires. The server reserves a serial outbox
   slot for webhook triage and checks for 73 usable Postgres connections across two pods and a
   command.
-- **Test signals.** Fuzz crashes (deduplicated by crash signature, rendered by
-  `artifacts::report`), surviving mutants per function, and repeatedly failing runs become
-  findings through the same planner, ledger and budgets.
+- **Test signals (#212, implemented).** [Project test probes](#project-test-probes) bring fuzz
+  crashes, surviving mutants and repeated failures into the same planner, ledger and budgets.
 
 ## 8. `sentinel.toml` Reference
 

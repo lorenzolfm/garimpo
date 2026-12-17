@@ -52,6 +52,9 @@ pub enum ProbeKind {
     Metric,
     Logs,
     Alert,
+    Failures,
+    Mutants,
+    Crash,
 }
 
 impl ProbeKind {
@@ -61,6 +64,9 @@ impl ProbeKind {
             Self::Metric => "metric",
             Self::Logs => "logs",
             Self::Alert => "alert",
+            Self::Failures => "failures",
+            Self::Mutants => "mutants",
+            Self::Crash => "crash",
         }
     }
 }
@@ -172,6 +178,14 @@ impl Finding {
     }
 
     #[must_use]
+    pub fn accepts_repo(&self, candidate: &crate::config::Repo) -> bool {
+        match &self.evidence {
+            Evidence::Test { repo, .. } => repo.same_repository(candidate),
+            _ => true,
+        }
+    }
+
+    #[must_use]
     pub const fn evidence(&self) -> &Evidence {
         &self.evidence
     }
@@ -183,6 +197,31 @@ pub enum Evidence {
     Metric(MetricEvidence),
     Logs(LogEvidence),
     Alert(AlertEvidence),
+    Test { repo: crate::config::Repo, signal: TestSignal },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum TestSignal {
+    Crash {
+        target: String,
+        crash_kind: String,
+        commit: String,
+        signature: String,
+        reproducer: String,
+        regression_test: String,
+    },
+    Mutants {
+        file: String,
+        function: String,
+        survivors: Vec<String>,
+        #[serde(default)]
+        omitted: u32,
+    },
+    Failures {
+        target: String,
+        runs: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]

@@ -172,6 +172,12 @@ pub(crate) struct SentinelSettings {
 }
 
 impl SentinelSettings {
+    pub(crate) fn database_url() -> Result<Secret<database_runtime::Url>, String> {
+        #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
+        let process = |key: &str| std::env::var(key);
+        Sources { files: std::collections::BTreeMap::new(), process }.secret("DATABASE_URL")
+    }
+
     pub(crate) fn read() -> Result<Self, String> {
         #[expect(clippy::disallowed_methods, reason = "this is the one reader of the environment")]
         let process = |key: &str| std::env::var(key);

@@ -1070,13 +1070,21 @@ pub(crate) async fn sentinel_sweep(
     };
     #[expect(
         clippy::disallowed_methods,
-        reason = "a sweep runs outside the database, so the wall clock is its one time"
+        reason = "the CLI sweep takes one timestamp for all probes"
     )]
     let now = time::OffsetDateTime::now_utc();
     let mut budget =
         load_model_budget(state_file.as_deref(), config.policy().max_model_calls_per_day(), now)?;
     let used_before = budget.used(now);
+    let database = if config.test_probes().is_empty() {
+        None
+    } else {
+        let url = crate::environment::SentinelSettings::database_url()?;
+        Some(database_runtime::Database::build(url.expose(), crate::databases::COMMAND))
+    };
+    let pool = database.as_ref().map(|(db, _)| db.pool());
     let clients = garimpo::sentinel::sweep::Clients {
+        pool: pool.as_ref(),
         grafana: &grafana,
         github: &github,
         login: settings.github_login.as_deref(),
@@ -1084,10 +1092,15 @@ pub(crate) async fn sentinel_sweep(
         model: model.as_ref(),
     };
     let mut out = std::io::stdout();
-    let sweep_result =
-        garimpo::sentinel::sweep::sweep(&config, &clients, &mut budget, now, options, &mut out)
-            .await
-            .map_err(|error| format!("sentinel sweep: {error}"));
+    let sweep_result = Box::pin(database::within(
+        database::Budget::of(1),
+        garimpo::sentinel::sweep::sweep(&config, &clients, &mut budget, now, options, &mut out),
+    ))
+    .await
+    .map_err(|error| format!("sentinel sweep: {error}"));
+    if let Some((_, closer)) = database {
+        closer.close();
+    }
     if let Some(path) = state_file.as_deref()
         && budget.used(now) > used_before
         && let Err(save_error) = save_model_budget(path, &budget, now)

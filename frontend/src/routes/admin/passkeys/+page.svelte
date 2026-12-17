@@ -2,12 +2,11 @@
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
   import {
-    AdminSubNav,
     AlertBanner,
     Button,
-    PageHeader,
+    FormField,
     SectionHeading,
-    SelectInput,
+    Select,
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
@@ -149,16 +148,9 @@
   }
 </script>
 
-<div class="mx-auto max-w-3xl space-y-6">
-  <PageHeader title="Passkeys">
-    Register WebAuthn passkeys for passwordless sign-in and step-up verification.
-    {#snippet status()}
-      <AdminSubNav current="/admin/passkeys" />
-    {/snippet}
-  </PageHeader>
-
+<div class="mx-auto max-w-2xl space-y-6">
   <section class="space-y-4">
-    <SectionHeading title="Registered Passkeys" />
+    <SectionHeading title="Registered Passkeys" level="h2" />
 
     {#if form?.removed}
       <AlertBanner tone="ok">Passkey removed.</AlertBanner>
@@ -171,7 +163,7 @@
     {#if !data.passkeys.ok}
       <AlertBanner tone="error">{data.passkeys.message}</AlertBanner>
     {:else if data.passkeys.items.length === 0}
-      <SurfaceCard padding="sm">
+      <SurfaceCard as="div" padding="sm">
         <p class="text-sm text-fg-secondary">No passkeys registered yet.</p>
       </SurfaceCard>
     {:else}
@@ -191,7 +183,7 @@
                 </div>
                 <Button
                   type="button"
-                  variant={isRemoveOpen ? "secondary" : "destructive"}
+                  variant={isRemoveOpen ? "secondary" : "danger"}
                   size="sm"
                   aria-expanded={isRemoveOpen}
                   aria-controls={removeFormId}
@@ -221,48 +213,63 @@
                       await update();
                     };
                   }}
-                  class="space-y-3 rounded-control border border-border-subtle
-                         bg-surface-elevated/60 p-4"
+                  class="space-y-3 rounded-control border border-border-subtle bg-surface-header/70
+                         p-4"
                 >
                   <input type="hidden" name="credentialId" value={passkey.credentialId} />
 
-                  <TextInput
-                    id={`rm-pwd-${passkey.credentialId}`}
-                    name="password"
-                    type="password"
+                  <FormField
+                    for={`rm-pwd-${passkey.credentialId}`}
                     label="Current Password"
-                    required
-                    size="sm"
-                    autocomplete="current-password"
-                  />
+                    density="sm"
+                  >
+                    <TextInput
+                      id={`rm-pwd-${passkey.credentialId}`}
+                      name="password"
+                      type="password"
+                      required
+                      size="sm"
+                      autocomplete="current-password"
+                    />
+                  </FormField>
 
                   <div class="grid gap-3 sm:grid-cols-2">
-                    <SelectInput
-                      id={`rm-sf-kind-${passkey.credentialId}`}
-                      name="secondFactorKind"
+                    <FormField
+                      for={`rm-sf-kind-${passkey.credentialId}`}
                       label="Second Factor"
-                      size="sm"
-                      bind:value={removeSecondFactorKind}
+                      density="sm"
                     >
-                      <option value="none">None</option>
-                      <option value="totp">Authenticator code (TOTP)</option>
-                      <option value="recovery">One-time recovery code</option>
-                    </SelectInput>
+                      <Select
+                        id={`rm-sf-kind-${passkey.credentialId}`}
+                        name="secondFactorKind"
+                        size="sm"
+                        bind:value={removeSecondFactorKind}
+                      >
+                        <option value="none">None</option>
+                        <option value="totp">Authenticator code (TOTP)</option>
+                        <option value="recovery">One-time recovery code</option>
+                      </Select>
+                    </FormField>
 
                     {#if removeSecondFactorKind !== "none"}
-                      <TextInput
-                        id={`rm-sf-code-${passkey.credentialId}`}
-                        name="secondFactorCode"
-                        type="text"
+                      <FormField
+                        for={`rm-sf-code-${passkey.credentialId}`}
                         label={removeSecondFactorKind === "totp" ? "TOTP code" : "Recovery code"}
-                        required
-                        size="sm"
-                        mono
-                      />
+                        density="sm"
+                      >
+                        <TextInput
+                          id={`rm-sf-code-${passkey.credentialId}`}
+                          name="secondFactorCode"
+                          type="text"
+                          required
+                          size="sm"
+                          mono
+                        />
+                      </FormField>
                     {/if}
                   </div>
 
-                  <Button type="submit" variant="destructive" size="sm" disabled={removing}>
+                  <Button type="submit" variant="danger" size="sm" disabled={removing}>
                     {removing ? "Removing..." : "Confirm removal"}
                   </Button>
                 </form>
@@ -274,10 +281,10 @@
     {/if}
   </section>
 
-  <SurfaceCard as="section" class="space-y-4">
-    <div>
-      <SectionHeading title="Add Passkey" />
-      <p class="mt-1 text-xs text-fg-secondary">
+  <SurfaceCard as="section" padding="md" class="space-y-4">
+    <div class="space-y-1">
+      <SectionHeading title="Add Passkey" level="h2" />
+      <p class="text-xs text-fg-secondary">
         Requires fresh verification with your password (and TOTP if enabled) or an existing passkey.
       </p>
     </div>
@@ -296,54 +303,60 @@
       {/if}
 
       <form onsubmit={handleAddPasskey} class="space-y-4">
-        <TextInput
-          id="passkeyName"
-          type="text"
-          label="Passkey Name"
-          required
-          maxlength={64}
-          bind:value={passkeyName}
-          placeholder="YubiKey 5C / Laptop"
-        />
+        <FormField for="passkeyName" label="Passkey Name">
+          <TextInput
+            id="passkeyName"
+            type="text"
+            required
+            maxlength={64}
+            bind:value={passkeyName}
+            placeholder="YubiKey 5C / Laptop"
+          />
+        </FormField>
 
         {#if data.passkeys.ok && data.passkeys.items.length > 0}
-          <SelectInput id="stepUpKind" label="Confirm With" bind:value={stepUpKind}>
-            <option value="password">Password (and TOTP if enabled)</option>
-            <option value="passkey">Existing passkey</option>
-          </SelectInput>
+          <FormField for="stepUpKind" label="Confirm With">
+            <Select id="stepUpKind" bind:value={stepUpKind}>
+              <option value="password">Password (and TOTP if enabled)</option>
+              <option value="passkey">Existing passkey</option>
+            </Select>
+          </FormField>
         {/if}
 
         {#if stepUpKind === "password"}
-          <TextInput
-            id="addPassword"
-            type="password"
-            label="Current Password"
-            required
-            autocomplete="current-password"
-            bind:value={addPassword}
-          />
+          <FormField for="addPassword" label="Current Password">
+            <TextInput
+              id="addPassword"
+              type="password"
+              required
+              autocomplete="current-password"
+              bind:value={addPassword}
+            />
+          </FormField>
 
           <div class="grid gap-4 sm:grid-cols-2">
-            <SelectInput
-              id="addSecondFactorKind"
-              label="Second Factor"
-              bind:value={addSecondFactorKind}
-            >
-              <option value="none">None</option>
-              <option value="totp">Authenticator code (TOTP)</option>
-              <option value="recovery">One-time recovery code</option>
-            </SelectInput>
+            <FormField for="addSecondFactorKind" label="Second Factor">
+              <Select id="addSecondFactorKind" bind:value={addSecondFactorKind}>
+                <option value="none">None</option>
+                <option value="totp">Authenticator code (TOTP)</option>
+                <option value="recovery">One-time recovery code</option>
+              </Select>
+            </FormField>
 
             {#if addSecondFactorKind !== "none"}
-              <TextInput
-                id="addSecondFactorCode"
-                type="text"
+              <FormField
+                for="addSecondFactorCode"
                 label={addSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-                required
-                mono
-                bind:value={addSecondFactorCode}
-                placeholder={addSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-              />
+              >
+                <TextInput
+                  id="addSecondFactorCode"
+                  type="text"
+                  required
+                  mono
+                  bind:value={addSecondFactorCode}
+                  placeholder={addSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
+                />
+              </FormField>
             {/if}
           </div>
         {/if}

@@ -195,6 +195,7 @@ describe("operational contrast and target sizes", () => {
     assert.doesNotMatch(body, /\btext-zinc-600\b/);
     assert.match(body, /text-fg-secondary/);
     assert.match(body, /text-fg-muted/);
+    assert.match(body, /<h2\b[^>]*>\s*nix-flake-check\s*<\/h2>/);
     assertSingleControl(body, "a", "← Runs", {
       attrs: { href: "/runs" },
       classes: ["min-h-9"],

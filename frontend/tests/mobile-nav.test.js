@@ -145,6 +145,15 @@ describe("responsive header layout", () => {
     assert.doesNotMatch(body, /Password change required/);
   });
 
+  it("marks the active admin section once for authenticated sessions", async () => {
+    const response = await fetchWithToken("/admin/password", AUTH_TOKEN);
+    const body = await response.text();
+    assert.equal(response.status, 200);
+    assert.match(body, /<h1\b[^>]*>\s*Change Password\s*<\/h1>/);
+    assert.equal(body.match(/aria-label="Admin sections"/g)?.length, 1);
+    assert.match(body, /<a[^>]*href="\/admin\/password"[^>]*aria-current="page"/);
+  });
+
   it("shows Password change required in mobile sub-bar with Sign out on top", async () => {
     const response = await fetchWithToken("/admin/password", PASSWORD_CHANGE_TOKEN);
     const body = await response.text();
@@ -179,6 +188,9 @@ describe("responsive header layout", () => {
         ].join(""),
       ),
     );
+
+    assert.doesNotMatch(body, /aria-label="Admin sections"/);
+    assert.match(body, /Change it now to unlock the control plane/);
 
     // No primary nav or mobile drawer toggle in must_change_password state
     assert.doesNotMatch(body, /aria-controls="mobile-primary-nav"/);

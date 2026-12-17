@@ -72,10 +72,15 @@ impl SentinelRuntime {
             .map_err(features::sentinel::SweepError::Database)?;
 
         let login = self.login.as_deref();
-        let (observed, ledger_result) = tokio::join!(
+        let tests = features::sentinel::signals::load(pool, &self.config, true)
+            .await
+            .map_err(features::sentinel::SweepError::Ledger)?;
+        let (mut observed, ledger_result) = tokio::join!(
             crate::sentinel::sweep::observe(&self.config, &self.grafana, now),
-            crate::sentinel::sweep::fetch_ledger(&self.config, &self.github, login),
+            crate::sentinel::sweep::fetch_ledger(&self.config, &self.github, login, tests.repos),
         );
+        observed.findings.extend(tests.findings);
+        observed.failures.extend(tests.failures);
         let (_, repo_ledgers) = ledger_result
             .map_err(|error| features::sentinel::SweepError::Ledger(error.to_string()))?;
 
@@ -118,10 +123,15 @@ impl SentinelRuntime {
         if tracked.is_empty() {
             return Ok(None);
         }
+        let tests = features::sentinel::signals::load(pool, &self.config, false).await?;
         let ledger_started_at = pool.now().get();
-        let (_, ledger) =
-            crate::sentinel::sweep::fetch_ledger(&self.config, &self.github, self.login.as_deref())
-                .await?;
+        let (_, ledger) = crate::sentinel::sweep::fetch_ledger(
+            &self.config,
+            &self.github,
+            self.login.as_deref(),
+            tests.repos,
+        )
+        .await?;
         Ok(Some(
             self.prepare_plan(
                 ledger_started_at,

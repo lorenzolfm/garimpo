@@ -1,3 +1,4 @@
+pub mod signals;
 pub mod webhook;
 
 pub const LIST_LIMIT_DEFAULT: u16 = database::queries::sentinel::LIST_LIMIT_DEFAULT;
@@ -236,6 +237,13 @@ pub const fn to_db_kind(
         },
         sentinel::finding::ProbeKind::Logs => database::types::sentinel::SentinelProbeKind::Logs,
         sentinel::finding::ProbeKind::Alert => database::types::sentinel::SentinelProbeKind::Alert,
+        sentinel::finding::ProbeKind::Failures => {
+            database::types::sentinel::SentinelProbeKind::Failures
+        },
+        sentinel::finding::ProbeKind::Mutants => {
+            database::types::sentinel::SentinelProbeKind::Mutants
+        },
+        sentinel::finding::ProbeKind::Crash => database::types::sentinel::SentinelProbeKind::Crash,
     }
 }
 
@@ -249,6 +257,13 @@ pub const fn from_db_kind(
         },
         database::types::sentinel::SentinelProbeKind::Logs => sentinel::finding::ProbeKind::Logs,
         database::types::sentinel::SentinelProbeKind::Alert => sentinel::finding::ProbeKind::Alert,
+        database::types::sentinel::SentinelProbeKind::Failures => {
+            sentinel::finding::ProbeKind::Failures
+        },
+        database::types::sentinel::SentinelProbeKind::Mutants => {
+            sentinel::finding::ProbeKind::Mutants
+        },
+        database::types::sentinel::SentinelProbeKind::Crash => sentinel::finding::ProbeKind::Crash,
     }
 }
 
@@ -693,7 +708,7 @@ pub async fn file_issue(
                 Some(existing_issue),
             )
         } else {
-            let route = config.route_for(reconstructed.subject());
+            let route = config.route_finding(&reconstructed);
             let evidence = config.evidence_for_repo(route.repo);
             let context = sentinel::render::Context {
                 grafana_url: config.policy().grafana_url(),
@@ -796,6 +811,19 @@ pub async fn commit_plan(
         else {
             continue;
         };
+        if existing.evidence_json["kind"] == "test" {
+            let repo = serde_json::from_value::<sentinel::config::Repo>(
+                existing.evidence_json["repo"].clone(),
+            );
+            if !repo.is_ok_and(|repo| repo.same_repository(entry.repo())) {
+                tracing::warn!(
+                    fingerprint = fp.as_str(),
+                    "ignoring Sentinel issue outside the project repository"
+                );
+                superseded_ledger.insert(entry.fingerprint());
+                continue;
+            }
+        }
         if existing
             .issue_updated_at
             .is_some_and(|at| at > input.ledger_started_at && at > entry.updated_at())
@@ -887,7 +915,10 @@ pub async fn commit_plan(
                 }
             },
         };
-        let ledger_entry = best_ledger.get(&item.finding.fingerprint()).copied();
+        let ledger_entry = best_ledger
+            .get(&item.finding.fingerprint())
+            .copied()
+            .filter(|entry| finding.accepts_repo(entry.repo()));
         let ledger_issue = ledger_entry.and_then(issue_link_from_ledger);
         let existing_issue =
             existing.as_ref().and_then(database::queries::sentinel::SentinelFinding::issue_link);

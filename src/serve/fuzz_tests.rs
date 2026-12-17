@@ -1267,6 +1267,35 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
     assert_eq!(summary_err.code(), tonic::Code::InvalidArgument);
 }
 
+async fn sentinel_findings(served: &crate::testing::Served) -> Vec<sentinel::finding::Finding> {
+    let (database, closer) = database_runtime::Database::build(
+        served.test_database.database_url(),
+        crate::databases::COMMAND,
+    );
+    let config = sentinel::config::parse(
+        r#"
+[sentinel]
+default_repo = "acme/ops"
+
+[[test_probe]]
+name = "tests"
+project = "fuzzdemo"
+consecutive_failures = 1
+"#,
+    )
+    .unwrap();
+    let tests = database::within(
+        database::Budget::of(1),
+        features::sentinel::signals::load(&database.pool(), &config, true),
+    )
+    .await
+    .unwrap();
+    closer.close();
+    assert_eq!(tests.failures, []);
+    assert_eq!(tests.repos, [sentinel::config::Repo::parse("lorenzolfm/fuzzdemo").unwrap()]);
+    tests.findings
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowledge() {
     let served = crate::testing::Served::start().await.unwrap();
@@ -1461,6 +1490,19 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
     assert!(report.inline_reproducer_script.is_some());
     assert!(report.regression_test.starts_with("#[test]\nfn regression_cbor_reader_panic_"));
 
+    let findings = sentinel_findings(&served).await;
+    assert_eq!(findings.len(), 1);
+    let sentinel::finding::Evidence::Test {
+        signal: sentinel::finding::TestSignal::Crash { signature, reproducer, regression_test, .. },
+        ..
+    } = findings[0].evidence()
+    else {
+        panic!("expected a crash")
+    };
+    assert_eq!(signature, &grouped.signature);
+    assert_eq!(reproducer, report.inline_reproducer_script.as_ref().unwrap());
+    assert_eq!(regression_test, &report.regression_test);
+
     let (_, downloaded) =
         read_artifact_payload(&mut runs, &admin_token, &grouped.latest_artifact_public_id).await;
     assert_eq!(downloaded, night_two_bytes);
@@ -1487,6 +1529,7 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(sentinel_findings(&served).await.len(), 0);
     assert_eq!(after_ack.unacknowledged_crashes.len(), 0);
     assert_eq!(after_ack.acknowledged_crashes.len(), 1);
     assert_eq!(after_ack.acknowledged_crashes[0].occurrence_count, 2);
@@ -1597,6 +1640,7 @@ esac
             let replacement = if partial && index == 0 { "-" } else { "*" };
             outcomes.push(serde_json::json!({
                 "scenario": {"Mutant": {"file":"src/lib.rs","replacement":replacement,
+                    "function": "add",
                     "span":{"start":{"line":1,"column":2},"end":{"line":1,"column":3}}}},
                 "summary":summary, "diff_path":"diff/add.diff",
             }));
@@ -1736,6 +1780,17 @@ esac
         assert_eq!(report.total, Some(if partial { 5 } else { 4 }));
         assert_eq!(report.previous_run_id, previous);
         assert_eq!(report.survivors[0].newly_missed, partial);
+        let findings = sentinel_findings(&served).await;
+        assert_eq!(findings.len(), 1);
+        let sentinel::finding::Evidence::Test {
+            signal: sentinel::finding::TestSignal::Mutants { function, survivors, .. },
+            ..
+        } = findings[0].evidence()
+        else {
+            panic!("expected survivors")
+        };
+        assert_eq!(function, "add");
+        assert_eq!(survivors, &["1:2 *"]);
         assert_eq!(report.survivors[0].diff.as_deref(), partial.then_some("-a+b\n+a-b\n"));
         assert_eq!(report.next_offset, None);
         previous = Some(run.id);

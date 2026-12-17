@@ -41,6 +41,7 @@
 {#snippet inputControl()}
   <input
     {id}
+    {...rest}
     {type}
     {defaultValue}
     bind:value
@@ -52,7 +53,6 @@
       mono && "font-mono",
       className,
     ]}
-    {...rest}
   />
 {/snippet}
 

@@ -263,6 +263,7 @@ async fn run(fake: &Fake, act: bool) -> (Result<crate::sentinel::sweep::Outcome,
     let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
     let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
     let clients = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana,
         github: &github,
         login: None,
@@ -528,6 +529,7 @@ async fn unreadable_alerts_fail_the_alert_probe_and_a_given_login_skips_the_user
     let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
     let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
     let clients = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana,
         github: &github,
         login: Some(LOGIN),
@@ -736,6 +738,7 @@ selector = '{namespace="default"}'
     let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
     let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
     let clients = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana,
         github: &github,
         login: Some(LOGIN),
@@ -952,6 +955,7 @@ async fn model_step_cannot_add_actions_sends_no_tools_and_sanitizes_output() {
     let mcp = crate::sentinel::mcp::Mcp::new(client(&mcp_server.url, "application/json"));
     let model = anthropic_model(&model_server.url);
     let clients = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana,
         github: &github,
         login: Some(LOGIN),
@@ -1092,6 +1096,7 @@ async fn a_finding_seen_twice_across_sweeps_makes_no_second_issue_or_model_call(
     let github = crate::sentinel::github::GitHub::new(client(&base_url, "application/json"));
     let model = anthropic_model(&model_server.url);
     let clients = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana,
         github: &github,
         login: Some(LOGIN),
@@ -1154,6 +1159,7 @@ async fn with_cap_reached_no_model_call_is_made_and_plain_body_is_used() {
     let mcp = crate::sentinel::mcp::Mcp::new(client(&mcp_server.url, "application/json"));
     let model = openai_model(&model_server.url);
     let clients = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana,
         github: &github,
         login: Some(LOGIN),
@@ -1198,6 +1204,7 @@ async fn with_cap_reached_no_model_call_is_made_and_plain_body_is_used() {
         crate::sentinel::grafana::Grafana::new(client(&backend2.url, "application/json"));
     let github2 = crate::sentinel::github::GitHub::new(client(&backend2.url, "application/json"));
     let clients2 = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana2,
         github: &github2,
         login: Some(LOGIN),
@@ -1255,6 +1262,7 @@ async fn dry_run_prints_rendered_ai_triage_bodies_and_makes_no_github_write() {
     let mcp = crate::sentinel::mcp::Mcp::new(client(&mcp_server.url, "application/json"));
     let model = anthropic_model(&model_server.url);
     let clients = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana,
         github: &github,
         login: Some(LOGIN),
@@ -1295,6 +1303,7 @@ async fn a_failing_model_falls_back_to_sentinels_plain_body_and_keeps_sweep_clea
     let github = crate::sentinel::github::GitHub::new(client(&backend.url, "application/json"));
     let model = anthropic_model(&model_server.url);
     let clients = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana,
         github: &github,
         login: Some(LOGIN),
@@ -1364,6 +1373,7 @@ async fn comment_and_reopen_actions_receive_ai_triage_without_markers() {
             crate::sentinel::grafana::Grafana::new(client(&backend.url, "application/json"));
         let github = crate::sentinel::github::GitHub::new(client(&backend.url, "application/json"));
         let clients = crate::sentinel::sweep::Clients {
+            pool: None,
             grafana: &grafana,
             github: &github,
             login: Some(LOGIN),
@@ -1705,6 +1715,7 @@ async fn sweep_parallelizes_observe_ledger_loki_lines_model_and_writes() {
     let github = crate::sentinel::github::GitHub::new(client(&base_url, "application/json"));
     let model = anthropic_model(&format!("http://{model_addr}"));
     let clients = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana,
         github: &github,
         login: Some(LOGIN),
@@ -1801,6 +1812,7 @@ selector = '{level="error"}'
     );
     let github = crate::sentinel::github::GitHub::new(client(&base_url, "application/json"));
     let clients = crate::sentinel::sweep::Clients {
+        pool: None,
         grafana: &grafana,
         github: &github,
         login: Some(LOGIN),

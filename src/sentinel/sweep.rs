@@ -19,6 +19,7 @@ pub struct Options {
 
 #[derive(Debug)]
 pub enum Error {
+    Projects(String),
     Io(std::io::Error),
     Ledger(crate::sentinel::github::Error),
     Login(crate::sentinel::github::Error),
@@ -27,6 +28,7 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Projects(error) => write!(formatter, "loading test projects: {error}"),
             Self::Io(error) => write!(formatter, "writing the report: {error}"),
             Self::Ledger(error) => write!(
                 formatter,
@@ -68,6 +70,7 @@ impl Outcome {
 }
 
 pub struct Clients<'c> {
+    pub pool: Option<&'c database::Pool>,
     pub grafana: &'c crate::sentinel::grafana::Grafana,
     pub github: &'c crate::sentinel::github::GitHub,
     pub login: Option<&'c str>,
@@ -336,13 +339,17 @@ pub(crate) async fn fetch_ledger(
     config: &sentinel::config::Config,
     github: &crate::sentinel::github::GitHub,
     configured_login: Option<&str>,
+    projects: Vec<sentinel::config::Repo>,
 ) -> Result<(String, Vec<RepoLedger>), Error> {
     let login = match configured_login {
         Some(login) => login.to_owned(),
         None => github.login().await.map_err(Error::Login)?,
     };
     let shared_login = std::sync::Arc::new(login);
-    let repos: Vec<sentinel::config::Repo> = config.repos().into_iter().cloned().collect();
+    let mut repos = projects;
+    repos.extend(config.repos().into_iter().cloned());
+    repos.sort_by_cached_key(sentinel::config::Repo::key);
+    repos.dedup_by(|a, b| a.same_repository(b));
     let repo_count = repos.len();
     assert!(repo_count > 0);
     let repo_ledgers = try_run_bounded(repos, GITHUB_LEDGER_CONCURRENCY_MAX, |repo| {
@@ -392,10 +399,21 @@ pub async fn sweep(
 ) -> Result<Outcome, Error> {
     budget.clamp_limit(config.policy().max_model_calls_per_day());
     assert!(budget.limit() <= config.policy().max_model_calls_per_day());
-    let (observed, ledger_result) = tokio::join!(
+    let tests = match clients.pool {
+        Some(pool) => {
+            features::sentinel::signals::load(pool, config, true).await.map_err(Error::Projects)?
+        },
+        None if config.test_probes().is_empty() => {
+            features::sentinel::signals::Observations::default()
+        },
+        None => return Err(Error::Projects("test probes require DATABASE_URL".to_owned())),
+    };
+    let (mut observed, ledger_result) = tokio::join!(
         observe(config, clients.grafana, now),
-        fetch_ledger(config, clients.github, clients.login),
+        fetch_ledger(config, clients.github, clients.login, tests.repos),
     );
+    observed.findings.extend(tests.findings);
+    observed.failures.extend(tests.failures);
     writeln!(
         out,
         "sentinel: {} probes, {} findings, {} probes failed",

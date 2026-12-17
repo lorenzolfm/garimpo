@@ -156,10 +156,48 @@ pub struct Config {
     pub(crate) metric_probes: Vec<MetricProbe>,
     pub(crate) log_probes: Vec<LogProbe>,
     pub(crate) alert_probes: Vec<AlertProbe>,
+    test_probes: Vec<TestProbe>,
     pub(crate) mutes: Vec<Mute>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TestProbe {
+    pub(crate) name: ProbeName,
+    pub(crate) project: String,
+    consecutive_failures: std::num::NonZeroU16,
+}
+
+impl TestProbe {
+    #[must_use]
+    pub const fn name(&self) -> &ProbeName {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    #[must_use]
+    pub const fn consecutive_failures(&self) -> std::num::NonZeroU16 {
+        self.consecutive_failures
+    }
+}
+
 impl Config {
+    #[must_use]
+    pub fn test_probes(&self) -> &[TestProbe] {
+        &self.test_probes
+    }
+
+    #[must_use]
+    pub fn route_finding<'a>(&'a self, finding: &'a crate::finding::Finding) -> ResolvedRoute<'a> {
+        if let crate::finding::Evidence::Test { repo, .. } = finding.evidence() {
+            return ResolvedRoute { repo, labels: &[], evidence: self.evidence_for_repo(repo) };
+        }
+        self.route_for(finding.subject())
+    }
+
     #[must_use]
     pub const fn policy(&self) -> &Policy {
         &self.policy
@@ -192,7 +230,10 @@ impl Config {
 
     #[must_use]
     pub fn probe_count(&self) -> usize {
-        self.metric_probes.len() + self.log_probes.len() + self.alert_probes.len()
+        self.metric_probes.len()
+            + self.log_probes.len()
+            + self.alert_probes.len()
+            + self.test_probes.len()
     }
 
     #[must_use]
@@ -217,12 +258,12 @@ impl Config {
     pub fn evidence_for_repo(&self, repo: &Repo) -> EvidencePolicy {
         let mut matched = false;
         let mut all_raw = true;
-        if &self.policy.default_repo == repo {
+        if self.policy.default_repo.same_repository(repo) {
             matched = true;
             all_raw &= self.policy.default_evidence == EvidencePolicy::Raw;
         }
         for route in &self.routes {
-            if &route.repo == repo {
+            if route.repo.same_repository(repo) {
                 matched = true;
                 all_raw &= route.evidence == EvidencePolicy::Raw;
             }
@@ -864,7 +905,29 @@ pub struct Repo {
     name: String,
 }
 
+impl<'de> serde::Deserialize<'de> for Repo {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct Parts {
+            owner: String,
+            name: String,
+        }
+        let Parts { owner, name } = Parts::deserialize(deserializer)?;
+        Self::parse(&format!("{owner}/{name}")).map_err(serde::de::Error::custom)
+    }
+}
+
 impl Repo {
+    #[must_use]
+    pub fn same_repository(&self, other: &Self) -> bool {
+        self.owner.eq_ignore_ascii_case(&other.owner) && self.name.eq_ignore_ascii_case(&other.name)
+    }
+
+    #[must_use]
+    pub fn key(&self) -> String {
+        self.to_string().to_ascii_lowercase()
+    }
+
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         let Some((owner, name)) = value.split_once('/') else {
             return Err("a repository is owner/name");
@@ -1155,7 +1218,17 @@ struct RawConfig {
     #[serde(default)]
     alert_probe: Vec<RawAlertProbe>,
     #[serde(default)]
+    test_probe: Vec<RawTestProbe>,
+    #[serde(default)]
     mute: Vec<RawMute>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTestProbe {
+    name: String,
+    project: String,
+    consecutive_failures: Option<u32>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1354,13 +1427,13 @@ impl Errors {
             .enumerate()
             .filter_map(|(index, route)| self.route(index, &route))
             .collect();
-        let mut repo_evidence: std::collections::BTreeMap<&Repo, EvidencePolicy> =
+        let mut repo_evidence: std::collections::BTreeMap<String, EvidencePolicy> =
             std::collections::BTreeMap::new();
         if let Some(ref policy) = policy {
-            repo_evidence.insert(&policy.default_repo, policy.default_evidence);
+            repo_evidence.insert(policy.default_repo.key(), policy.default_evidence);
         }
         for (index, route) in routes.iter().enumerate() {
-            if let Some(&previous) = repo_evidence.get(&route.repo) {
+            if let Some(&previous) = repo_evidence.get(&route.repo.key()) {
                 if previous != route.evidence {
                     self.list.push(ValidationError::Invalid {
                         path: format!("route[{index}].evidence"),
@@ -1368,10 +1441,13 @@ impl Errors {
                     });
                 }
             } else {
-                repo_evidence.insert(&route.repo, route.evidence);
+                repo_evidence.insert(route.repo.key(), route.evidence);
             }
         }
-        let probes = raw.metric_probe.len() + raw.log_probe.len() + raw.alert_probe.len();
+        let probes = raw.metric_probe.len()
+            + raw.log_probe.len()
+            + raw.alert_probe.len()
+            + raw.test_probe.len();
         self.count("probes", probes, PROBES_MAX);
         if probes == 0 {
             self.list.push(ValidationError::NoProbes);
@@ -1398,6 +1474,46 @@ impl Errors {
             .enumerate()
             .filter_map(|(index, probe)| self.alert_probe(index, probe, &mut declared_names))
             .collect();
+        let mut test_probes = Vec::new();
+        let mut projects = std::collections::BTreeSet::new();
+        for (index, probe) in raw.test_probe.into_iter().take(PROBES_MAX).enumerate() {
+            let path = format!("test_probe[{index}]");
+            let Some(name) = self.check(|| format!("{path}.name"), ProbeName::parse(&probe.name))
+            else {
+                continue;
+            };
+            declared_names.push(name.clone());
+            let project = probe.project;
+            if project.len() > 64
+                || project.split('-').any(|part| {
+                    part.is_empty()
+                        || !part.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                })
+            {
+                self.list.push(ValidationError::Invalid {
+                    path: format!("{path}.project"),
+                    reason: "expected a project slug",
+                });
+            }
+            if !projects.insert(project.clone()) {
+                self.list.push(ValidationError::Duplicate {
+                    path: format!("{path}.project"),
+                    value: project.clone(),
+                });
+            }
+            let consecutive_failures = self.bounded(
+                &format!("{path}.consecutive_failures"),
+                probe.consecutive_failures,
+                3,
+                1,
+                100,
+            );
+            let consecutive_failures = u16::try_from(consecutive_failures)
+                .ok()
+                .and_then(std::num::NonZeroU16::new)
+                .unwrap_or_else(|| unreachable!("failure threshold is between 1 and 100"));
+            test_probes.push(TestProbe { name, project, consecutive_failures });
+        }
         let mut seen_names: Vec<&ProbeName> = Vec::with_capacity(declared_names.len());
         for name in &declared_names {
             if seen_names.contains(&name) {
@@ -1417,7 +1533,7 @@ impl Errors {
             .filter_map(|(index, mute)| self.mute(index, mute, &declared_names))
             .collect();
         let policy = policy?;
-        Some(Config { policy, routes, metric_probes, log_probes, alert_probes, mutes })
+        Some(Config { policy, routes, metric_probes, log_probes, alert_probes, test_probes, mutes })
     }
 
     fn policy(&mut self, raw: &RawPolicy) -> Option<Policy> {

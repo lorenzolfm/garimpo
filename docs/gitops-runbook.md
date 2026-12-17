@@ -272,6 +272,9 @@ to sweep every homelab service and route findings per repository (`garimpo`, `el
 Configure non-secret runtime environment variables on the CronJob container:
 
 - **`SENTINEL_CONFIG`:** path to the mounted `sentinel.toml` ConfigMap file.
+- For [project test probes](design/007-sentinel.md#project-test-probes), supply `DATABASE_URL`
+  to the CLI from a Secret. Allow read access to the project and test results. Verify the
+  project repository and review inline crash inputs in a dry run before enabling `--act`.
 - **`GRAFANA_URL`:** in-cluster Grafana API base URL (for example `http://grafana:3000`); this is
   separate from `[sentinel].grafana_url` in `sentinel.toml`, which sets the public browser URL
   for Explore links in GitHub issues.
