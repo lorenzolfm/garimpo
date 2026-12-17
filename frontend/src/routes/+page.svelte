@@ -8,18 +8,34 @@
   } from "$lib/backend-status";
   import {
     AlertBanner,
+    LiveRefreshControl,
     PageHeader,
-    SectionHeading,
     StatusBadge,
-    SurfaceCard,
+    type LiveRefreshStatus,
   } from "$lib/components/ui";
+  import {
+    deriveBriefingViewState,
+    makeBriefingErrorState,
+    type MorningBriefing,
+  } from "$lib/morning-briefing";
+  import MorningBriefingCards from "./MorningBriefingCards.svelte";
   import type { PageData } from "./$types";
+
+  const REFRESH_MS = 10_000;
 
   let { data }: { data: PageData } = $props();
 
   let settled: { check: PageData["backend"]; status: BackendStatus } | undefined = $state.raw();
+  let settledBriefing: { load: PageData["briefing"]; value: MorningBriefing } | undefined =
+    $state.raw();
   let retrying = $state(false);
-  const checking = $derived(retrying || settled?.check !== data.backend);
+  let paused = $state(false);
+  let refreshing = $state(false);
+  let refreshFailed = $state(false);
+
+  const checking = $derived(
+    retrying || (settled?.status.state !== "connected" && settled?.check !== data.backend),
+  );
 
   $effect(() => {
     const check = data.backend;
@@ -42,23 +58,85 @@
     };
   });
 
+  $effect(() => {
+    const load = data.briefing;
+    if (load === undefined) {
+      return;
+    }
+    let current = true;
+    load.then(
+      (value) => {
+        if (current) {
+          settledBriefing = { load, value };
+          refreshFailed = false;
+        }
+      },
+      (caught) => {
+        console.error("Morning briefing stream failed:", caught);
+        if (current) {
+          refreshFailed = true;
+          settledBriefing = {
+            load,
+            value: makeBriefingErrorState(
+              "Could not load morning briefing data. Try refreshing.",
+              new Date().toISOString(),
+            ),
+          };
+        }
+      },
+    );
+    return () => {
+      current = false;
+    };
+  });
+
   const overview = $derived(deriveOverviewState(settled?.status, checking));
-  const cardClass = $derived(
-    overview.kind === "error"
-      ? "flex min-h-[168px] flex-col justify-between opacity-75"
-      : "flex min-h-[168px] flex-col justify-between",
-  );
-  const cardTextTone = $derived(
-    overview.kind === "connected" ? "text-fg-secondary" : "text-fg-muted",
+  const briefingState = $derived(deriveBriefingViewState(overview.kind, settledBriefing?.value));
+  const refreshStatus = $derived<LiveRefreshStatus>(
+    refreshFailed ? "retrying" : briefingState.kind === "ready" ? "live" : "connecting",
   );
 
+  async function refreshBriefing() {
+    if (refreshing || retrying) {
+      return;
+    }
+    refreshing = true;
+    try {
+      await invalidate("garimpo:briefing");
+      refreshFailed = false;
+    } catch (caught) {
+      console.error("Refreshing morning briefing failed:", caught);
+      refreshFailed = true;
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused) {
+      void refreshBriefing();
+    }
+  }
+
+  $effect(() => {
+    if (paused || overview.kind !== "connected") {
+      return;
+    }
+    const timer = setInterval(() => {
+      void refreshBriefing();
+    }, REFRESH_MS);
+    return () => clearInterval(timer);
+  });
+
   async function retry() {
-    if (checking) {
+    if (checking || refreshing) {
       return;
     }
     retrying = true;
     try {
       await invalidate("ci:backend-status");
+      refreshFailed = false;
     } catch (caught) {
       console.error("Control plane status retry failed:", caught);
       settled = { check: data.backend, status: makeBackendErrorStatus("unreachable") };
@@ -68,12 +146,20 @@
   }
 </script>
 
-<PageHeader title="CI & Fleet Control Plane">
-  Dispatch Nix builds, tests, fuzzing, and mutation sweeps across your connected machines.
+<PageHeader title="Morning Briefing">
+  Live fleet capacity, active runs, default-branch health, insights, sentinel alerts, and upcoming
+  scheduled windows.
   {#snippet status()}
     <div class="flex flex-wrap items-center gap-3">
       <StatusBadge {...overview.badge} />
-      {#if overview.kind === "error"}
+      {#if overview.kind === "connected"}
+        <LiveRefreshControl
+          {paused}
+          status={refreshStatus}
+          onToggle={togglePause}
+          onRefresh={() => void refreshBriefing()}
+        />
+      {:else if overview.kind === "error"}
         <button
           type="button"
           onclick={retry}
@@ -110,88 +196,8 @@
   </AlertBanner>
 {/if}
 
-<section aria-label="Fleet Overview" class="mt-6 grid grid-cols-1 gap-5 md:grid-cols-3">
-  <SurfaceCard class={cardClass}>
-    <SectionHeading title="Machines">
-      {#snippet icon()}
-        <svg
-          class="h-4 w-4"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.75"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <rect width="20" height="8" x="2" y="3" rx="2" />
-          <rect width="20" height="8" x="2" y="13" rx="2" />
-          <line x1="6" x2="6.01" y1="7" y2="7" />
-          <line x1="6" x2="6.01" y1="17" y2="17" />
-        </svg>
-      {/snippet}
-    </SectionHeading>
-    <p class={["mt-6 text-sm leading-relaxed", cardTextTone]}>
-      {#if overview.kind === "connected"}
-        No workers paired yet.
-      {:else if overview.kind === "error"}
-        Status unavailable while disconnected.
-      {:else}
-        Checking control plane status…
-      {/if}
-    </p>
-  </SurfaceCard>
-
-  <SurfaceCard class={cardClass}>
-    <SectionHeading title="Active Runs">
-      {#snippet icon()}
-        <svg
-          class="h-4 w-4"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.75"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-        </svg>
-      {/snippet}
-    </SectionHeading>
-    <p class={["mt-6 text-sm leading-relaxed", cardTextTone]}>
-      {#if overview.kind === "connected"}
-        Idle.
-      {:else if overview.kind === "error"}
-        Status unavailable while disconnected.
-      {:else}
-        Checking control plane status…
-      {/if}
-    </p>
-  </SurfaceCard>
-
-  <SurfaceCard class={cardClass}>
-    <SectionHeading title="Projects">
-      {#snippet icon()}
-        <svg
-          class="h-4 w-4"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.75"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        >
-          <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-        </svg>
-      {/snippet}
-    </SectionHeading>
-    <p class={["mt-6 text-sm leading-relaxed", cardTextTone]}>
-      {#if overview.kind === "connected"}
-        No projects registered yet.
-      {:else if overview.kind === "error"}
-        Status unavailable while disconnected.
-      {:else}
-        Checking control plane status…
-      {/if}
-    </p>
-  </SurfaceCard>
-</section>
+<MorningBriefingCards
+  state={briefingState}
+  retrying={refreshing}
+  onRetry={() => void refreshBriefing()}
+/>

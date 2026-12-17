@@ -5,6 +5,7 @@
   import {
     AlertBanner,
     Button,
+    CopyButton,
     DataTable,
     LiveRefreshControl,
     PageHeader,
@@ -16,14 +17,21 @@
   } from "$lib/components/ui";
   import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import {
+    DEFAULT_WORKER_SERVER_URL,
     PAIRING_TTL_DEFAULT,
     LABELS_INPUT_MAX,
     WORKER_NAME_SIZE_MAX,
+    WORKER_SETUP_PLATFORMS,
+    WORKER_SETUP_PLATFORM_SPECS,
+    buildWorkerSetupSnippets,
     formatExpiryCountdown,
     formatMib,
     formatRelativeTime,
+    nextWorkerSetupPlatform,
+    parseWorkerServerUrl,
     workerStatusTone,
     type PairingTokenView,
+    type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
   import { createCopyController, INITIAL_COPY_FEEDBACK, type CopyFeedback } from "$lib/projects";
@@ -117,6 +125,24 @@
       };
   let pending = $state<Pending | null>(null);
   let now = $state<Date | null>(null);
+  let setupPlatform = $state<WorkerSetupPlatform>("cli");
+  const workerServerUrl = $derived.by(() => {
+    const parsed =
+      data.workerServerUrl === undefined ? null : parseWorkerServerUrl(data.workerServerUrl);
+    return parsed?.ok ? parsed.value : DEFAULT_WORKER_SERVER_URL;
+  });
+
+  function handleSetupTabKeydown(event: KeyboardEvent, current: WorkerSetupPlatform) {
+    const next = nextWorkerSetupPlatform(current, event.key);
+    if (next === null) {
+      return;
+    }
+    event.preventDefault();
+    setupPlatform = next;
+    if (typeof document !== "undefined") {
+      document.getElementById(`setup-tab-${next}`)?.focus();
+    }
+  }
   let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
   const copy = createCopyController({
     flushTick: tick,
@@ -252,12 +278,19 @@
     return () => clearInterval(timer);
   });
 
-  function workerCommand(name: string) {
-    return (
-      `garimpo-worker run --name ${name} --server <url> ` +
-      "--state-dir <absolute-directory> --token-file <absolute-file>"
-    );
-  }
+  const activeTabClass =
+    "rounded-control border border-accent/50 bg-accent/10 px-2.5 py-1 font-mono text-[11px] " +
+    "font-medium text-accent transition-colors";
+
+  const inactiveTabClass =
+    "rounded-control border border-border-default bg-surface-subtle px-2.5 py-1 font-mono " +
+    "text-[11px] text-fg-secondary transition-colors hover:border-border-strong " +
+    "hover:bg-surface-elevated hover:text-fg-primary";
+
+  const copySnippetButtonClass =
+    "inline-flex items-center justify-center rounded-control border border-border-default " +
+    "bg-surface-subtle px-3 py-1.5 font-mono text-xs font-medium text-fg-primary " +
+    "transition-colors hover:border-border-strong hover:bg-surface-elevated";
 
   const rowButtonClass =
     "rounded border border-border-default px-2 py-1 font-mono text-[11px] text-fg-secondary " +
@@ -396,51 +429,114 @@
 
         {#if pairingToken}
           {@const issued = pairingToken}
+          {@const setupSnippets = buildWorkerSetupSnippets(issued.machineName, workerServerUrl)}
+          {@const activePlatform = WORKER_SETUP_PLATFORM_SPECS[setupPlatform]}
+          {@const activeSnippet = setupSnippets[activePlatform.id]}
           <div
             role="group"
             aria-label="Issued pairing token"
-            class="flex flex-col justify-between gap-3 rounded-lg border border-status-ok-border
-                   bg-status-ok-bg px-4 py-3 md:flex-row md:items-center"
+            class="space-y-3 rounded-lg border border-status-ok-border bg-status-ok-bg px-4 py-3"
           >
-            <div class="flex flex-wrap items-center gap-3">
-              <span class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-status-ok-dot"></span>
-              <code class="break-all font-mono text-xs font-medium text-status-ok-text">
-                {pairingToken.token}
-              </code>
-              <span
-                class="font-mono text-[11px] text-fg-secondary"
-                title={formatTime(pairingToken.expiresAt)}
-              >
-                {now ? formatExpiryCountdown(issued.expiresAt, now) : issued.expiresAt}
-              </span>
+            <div class="flex flex-col justify-between gap-3 md:flex-row md:items-center">
+              <div class="flex flex-wrap items-center gap-3">
+                <span class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-status-ok-dot"
+                ></span>
+                <code class="break-all font-mono text-xs font-medium text-status-ok-text">
+                  {issued.token}
+                </code>
+                <span
+                  class="font-mono text-[11px] text-fg-secondary"
+                  title={formatTime(issued.expiresAt)}
+                >
+                  {now ? formatExpiryCountdown(issued.expiresAt, now) : issued.expiresAt}
+                </span>
+              </div>
+              <div class="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  id="copy-token-btn"
+                  onclick={() => void copy.copy(issued.tokenId, issued.token)}
+                  class="font-mono"
+                >
+                  {copyLabel}
+                </Button>
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  size="sm"
+                  form="machine-controls"
+                  name="dismiss"
+                  class="font-mono"
+                >
+                  Dismiss
+                </Button>
+              </div>
             </div>
-            <div class="flex flex-wrap items-center gap-2">
-              <code
-                class="rounded border border-border-default bg-canvas px-2 py-1 font-mono
-                       text-[11px] text-fg-secondary"
-              >
-                {workerCommand(pairingToken.machineName)}
-              </code>
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                id="copy-token-btn"
-                onclick={() => void copy.copy(issued.tokenId, issued.token)}
-                class="font-mono"
-              >
-                {copyLabel}
-              </Button>
-              <Button
-                type="submit"
-                variant="secondary"
-                size="sm"
-                form="machine-controls"
-                name="dismiss"
-                class="font-mono"
-              >
-                Dismiss
-              </Button>
+
+            <div class="space-y-2 border-t border-status-ok-border/60 pt-3">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <div
+                  role="tablist"
+                  aria-label="Worker setup platform"
+                  class="flex flex-wrap items-center gap-1.5"
+                >
+                  {#each WORKER_SETUP_PLATFORMS as platform (platform.id)}
+                    {@const selected = activePlatform.id === platform.id}
+                    <button
+                      type="button"
+                      role="tab"
+                      id={`setup-tab-${platform.id}`}
+                      aria-selected={selected}
+                      aria-controls={`setup-panel-${platform.id}`}
+                      tabindex={selected ? 0 : -1}
+                      onclick={() => {
+                        setupPlatform = platform.id;
+                      }}
+                      onkeydown={(event) => handleSetupTabKeydown(event, platform.id)}
+                      class={selected ? activeTabClass : inactiveTabClass}
+                    >
+                      {platform.label}
+                    </button>
+                  {/each}
+                </div>
+                <CopyButton
+                  value={activeSnippet}
+                  label={activePlatform.copyLabel}
+                  statusMessage={`${activePlatform.label} setup copied to clipboard`}
+                  errorMessage={`Could not copy ${activePlatform.label} setup`}
+                  class={copySnippetButtonClass}
+                />
+              </div>
+
+              {#each WORKER_SETUP_PLATFORMS as platform (platform.id)}
+                {@const selected = activePlatform.id === platform.id}
+                <div
+                  role="tabpanel"
+                  id={`setup-panel-${platform.id}`}
+                  aria-labelledby={`setup-tab-${platform.id}`}
+                  tabindex={selected ? 0 : undefined}
+                  hidden={!selected}
+                >
+                  <pre
+                    class="overflow-x-auto rounded border border-border-default bg-canvas px-3 py-2
+                           font-mono text-[11px] leading-relaxed text-fg-primary"><code
+                      >{setupSnippets[platform.id]}</code
+                    ></pre>
+                </div>
+              {/each}
+
+              <p class="text-[11px] leading-relaxed text-fg-secondary">
+                Use a plain <code class="font-mono text-fg-primary">http://</code> gRPC endpoint
+                (garimpo-worker currently rejects
+                <code class="font-mono text-fg-primary">https://</code>). If using
+                <code class="font-mono text-fg-primary">preset = "workstation"</code> on NixOS or
+                nix-darwin, set
+                <code class="font-mono text-fg-primary">availabilityGate.enable = false;</code>
+                until <code class="font-mono text-fg-primary">--gate-cmd</code> is supported (and
+                omit <code class="font-mono text-fg-primary">user</code> on nix-darwin).
+              </p>
             </div>
           </div>
         {/if}
