@@ -511,7 +511,7 @@ impl JobState {
     }
 
     #[must_use]
-    pub(crate) const fn ended_without_success(self) -> bool {
+    pub const fn ended_without_success(self) -> bool {
         self.is_terminal() && !matches!(self, Self::Succeeded)
     }
 

@@ -942,13 +942,11 @@ async fn report_job_check_run_inner(
     let mode = check_context.project.mode;
     let (check_state, output) = match stage {
         features::github::CheckRunStage::Queued => {
-            if check_context.job.github_check_run_id.is_some()
-                || !matches!(
-                    check_context.job.lifecycle,
-                    database::queries::ci_runs::JobLifecycle::Queued { .. }
-                        | database::queries::ci_runs::JobLifecycle::Leased { .. }
-                )
-            {
+            if !matches!(
+                check_context.job.lifecycle,
+                database::queries::ci_runs::JobLifecycle::Queued { .. }
+                    | database::queries::ci_runs::JobLifecycle::Leased { .. }
+            ) {
                 return Ok(());
             }
             let (title, summary) = features::github::queued_check_run_output_header(
@@ -1015,9 +1013,6 @@ async fn report_job_check_run_inner(
         },
     };
 
-    if stage == features::github::CheckRunStage::Queued {
-        assert!(check_context.job.github_check_run_id.is_none());
-    }
     assert_shadow_check_state(mode, &check_state);
     let outcome = if let Some(check_run_id) = check_context.job.github_check_run_id {
         let request = crate::github::client::UpdateCheckRunRequest {
@@ -1151,9 +1146,7 @@ async fn report_run_check_run_inner(
 
     let outcome = match stage {
         features::github::CheckRunStage::Queued => {
-            if check_context.run.github_check_run_id.is_some()
-                || check_context.run.lifecycle != database::queries::ci_runs::RunLifecycle::Pending
-            {
+            if check_context.run.lifecycle != database::queries::ci_runs::RunLifecycle::Pending {
                 return Ok(());
             }
             let (title, summary) = features::github::queued_check_run_output_header(
@@ -1166,18 +1159,32 @@ async fn report_run_check_run_inner(
                 RawCheckRunState::Queued { created_at: check_context.run.created_at },
             );
             assert_shadow_check_state(mode, &check_state);
-            let request = crate::github::client::CreateCheckRunRequest {
-                name: check_name,
-                head_sha: check_context.run.head_sha.as_str().to_owned(),
-                external_id,
-                details_url,
-                state: check_state,
-                output: crate::github::client::CheckRunOutput { title, summary, text: None },
-            };
-            github
-                .create_check_run(installation_id, owner, repo, &request)
-                .await
-                .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
+            let output = crate::github::client::CheckRunOutput { title, summary, text: None };
+            if let Some(check_run_id) = check_context.run.github_check_run_id {
+                let request = crate::github::client::UpdateCheckRunRequest {
+                    name: check_name,
+                    details_url,
+                    state: check_state,
+                    output,
+                };
+                github
+                    .update_check_run(installation_id, owner, repo, check_run_id, &request)
+                    .await
+                    .map(|refreshed| (None, refreshed))
+            } else {
+                let request = crate::github::client::CreateCheckRunRequest {
+                    name: check_name,
+                    head_sha: check_context.run.head_sha.as_str().to_owned(),
+                    external_id,
+                    details_url,
+                    state: check_state,
+                    output,
+                };
+                github
+                    .create_check_run(installation_id, owner, repo, &request)
+                    .await
+                    .map(|created| (Some(created.check_run_id), created.refreshed_installation_id))
+            }
         },
         features::github::CheckRunStage::InProgress => {
             let database::queries::ci_runs::RunLifecycle::Running { started_at } =

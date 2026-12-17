@@ -36,6 +36,35 @@ export const WORKER_MAX_CONCURRENCY_MAX = 256;
 export const PAIRING_TTL_SECONDS_MIN = 1;
 export const PAIRING_TTL_SECONDS_MAX = 24 * 60 * 60;
 export const PAIRING_TTL_DEFAULT = "15m";
+export const DEFAULT_WORKER_GRPC_PORT = 50051;
+
+export type OnboardingPreset = "dedicated" | "workstation";
+
+export type FleetSummary = {
+  online: number;
+  draining: number;
+  paused: number;
+  offline: number;
+  totalSlots: number;
+  readySlots: number;
+};
+
+export const MACOS_ALWAYS_ON_AC_COMMANDS = [
+  "sudo pmset -c sleep 0",
+  "sudo pmset -c autorestart 1",
+].join("\n");
+
+export const MACOS_ALWAYS_ON_CLAMSHELL_COMMAND = "sudo pmset -a disablesleep 1";
+
+export const MACOS_ALWAYS_ON_VERIFY_COMMANDS = [
+  "pmset -g assertions",
+  "sudo launchctl print system/org.garimpo.worker",
+].join("\n");
+
+export const MACOS_ALWAYS_ON_ALL_COMMANDS = [
+  MACOS_ALWAYS_ON_AC_COMMANDS,
+  MACOS_ALWAYS_ON_VERIFY_COMMANDS,
+].join("\n");
 
 const WORKER_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LABEL_PATTERN = /^[a-z0-9]+([._-][a-z0-9]+)*$/;
@@ -223,7 +252,6 @@ export function formatExpiryCountdown(iso: string | null, now: Date = new Date()
   return remMinutes > 0 ? `Expires in ${hours}h ${remMinutes}m` : `Expires in ${hours}h`;
 }
 
-export const DEFAULT_WORKER_GRPC_PORT = 50051;
 export const DEFAULT_WORKER_SERVER_URL: WorkerServerUrl =
   `http://localhost:${DEFAULT_WORKER_GRPC_PORT}` as WorkerServerUrl;
 export const DEFAULT_WORKER_STATE_DIR = "/var/lib/garimpo-worker";
@@ -233,6 +261,7 @@ const WORKER_GRPC_PORT_MIN = 1;
 const WORKER_GRPC_PORT_MAX = 65535;
 const HOSTNAME_SIZE_MAX = 253;
 const IPV6_HOST_SIZE_MAX = 47;
+const FLEET_SUMMARY_WORKERS_MAX = 500;
 const HOSTNAME_PATTERN =
   /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.?$/;
 const IPV6_HOST_PATTERN = /^\[[0-9a-f:]+\]$/;
@@ -273,6 +302,20 @@ export type WorkerServerUrlResolution =
 function assertInvariant(condition: boolean, message: string): asserts condition {
   if (!condition) {
     throw new Error(`Invariant violation: ${message}`);
+  }
+}
+
+function assertNever(value: never, context: string): never {
+  throw new Error(`Invariant violation: unexpected ${context}: ${String(value)}`);
+}
+
+function assertValidOnboardingPreset(preset: OnboardingPreset): OnboardingPreset {
+  switch (preset) {
+    case "dedicated":
+    case "workstation":
+      return preset;
+    default:
+      return assertNever(preset, "OnboardingPreset");
   }
 }
 
@@ -440,45 +483,67 @@ export function buildWorkerCliSnippet(machineName: string, workerServerUrl: stri
   return snippet;
 }
 
-export function buildWorkerNixosSnippet(machineName: string, workerServerUrl: string): string {
+export function buildWorkerNixosSnippet(
+  machineName: string,
+  workerServerUrl: string,
+  preset: OnboardingPreset = "dedicated",
+): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
-  return [
+  const validPreset = assertValidOnboardingPreset(preset);
+  const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
     `  name = "${name}";`,
-    '  preset = "dedicated";',
+    `  preset = "${validPreset}";`,
     `  serverUrl = "${url}";`,
-    `  tokenFile = "${DEFAULT_WORKER_TOKEN_FILE}";`,
-    "};",
-  ].join("\n");
+    "  tokenFile = config.sops.secrets.garimpo_worker_token.path;",
+  ];
+  if (validPreset === "workstation") {
+    lines.push("  availabilityGate.enable = false;");
+  }
+  lines.push("};");
+  return lines.join("\n");
 }
 
-export function buildWorkerDarwinSnippet(machineName: string, workerServerUrl: string): string {
+export function buildWorkerDarwinSnippet(
+  machineName: string,
+  workerServerUrl: string,
+  preset: OnboardingPreset = "dedicated",
+): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
-  return [
+  const validPreset = assertValidOnboardingPreset(preset);
+  const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
     `  name = "${name}";`,
-    '  preset = "dedicated";',
-    "  user = config.system.primaryUser;",
-    `  serverUrl = "${url}";`,
-    `  tokenFile = "${DEFAULT_WORKER_TOKEN_FILE}";`,
-    "};",
-  ].join("\n");
+    `  preset = "${validPreset}";`,
+  ];
+  if (validPreset === "dedicated") {
+    lines.push("  user = config.system.primaryUser;");
+  }
+  lines.push(`  serverUrl = "${url}";`);
+  lines.push(`  tokenFile = "${DEFAULT_WORKER_TOKEN_FILE}";`);
+  if (validPreset === "workstation") {
+    lines.push("  availabilityGate.enable = false;");
+  }
+  lines.push("};");
+  return lines.join("\n");
 }
 
 export function buildWorkerSetupSnippets(
   machineName: string,
   workerServerUrl: string,
+  preset: OnboardingPreset = "dedicated",
 ): Record<WorkerSetupPlatform, string> {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
+  const validPreset = assertValidOnboardingPreset(preset);
   return {
     cli: buildWorkerCliSnippet(name, url),
-    nixos: buildWorkerNixosSnippet(name, url),
-    darwin: buildWorkerDarwinSnippet(name, url),
+    nixos: buildWorkerNixosSnippet(name, url, validPreset),
+    darwin: buildWorkerDarwinSnippet(name, url, validPreset),
   };
 }
 
@@ -501,4 +566,74 @@ export function nextWorkerSetupPlatform(
     default:
       return null;
   }
+}
+
+export function isHttpsServerUrl(value: string): boolean {
+  assertInvariant(typeof value === "string", "server URL must be a string");
+  return /^https:\/\//i.test(value.trim());
+}
+
+export function buildSopsTokenCommand(machineName: string): string {
+  const name = assertValidMachineName(machineName);
+  const command = `sops --set '["garimpo_worker_token"] "<paste-token>"' secrets/${name}.yaml`;
+  assertInvariant(!command.includes("\n"), "sops command must be a single line");
+  return command;
+}
+
+export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
+  assertInvariant(
+    workers.length <= FLEET_SUMMARY_WORKERS_MAX,
+    `workers count ${workers.length} exceeds bound ${FLEET_SUMMARY_WORKERS_MAX}`,
+  );
+  let online = 0;
+  let draining = 0;
+  let paused = 0;
+  let offline = 0;
+  let totalSlots = 0;
+  let readySlots = 0;
+
+  for (const worker of workers) {
+    assertInvariant(
+      Number.isSafeInteger(worker.maxConcurrency) && worker.maxConcurrency >= 0,
+      `worker.maxConcurrency must be a non-negative integer: ${String(worker.maxConcurrency)}`,
+    );
+    switch (worker.status) {
+      case "online":
+        online += 1;
+        if (worker.paused) {
+          paused += 1;
+        }
+        totalSlots += worker.maxConcurrency;
+        if (!worker.paused && worker.acceptingWork) {
+          readySlots += worker.maxConcurrency;
+        }
+        break;
+      case "draining":
+        draining += 1;
+        if (worker.paused) {
+          paused += 1;
+        }
+        totalSlots += worker.maxConcurrency;
+        break;
+      case "offline":
+        offline += 1;
+        if (worker.paused) {
+          paused += 1;
+        }
+        totalSlots += worker.maxConcurrency;
+        break;
+      case "revoked":
+      case "unknown":
+        break;
+      default:
+        assertNever(worker.status, "WorkerStatusName");
+    }
+  }
+
+  assertInvariant(readySlots <= totalSlots, "readySlots must not exceed totalSlots");
+  assertInvariant(
+    online + draining + offline <= workers.length,
+    "active status counts must not exceed worker count",
+  );
+  return { online, draining, paused, offline, totalSlots, readySlots };
 }
