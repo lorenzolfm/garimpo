@@ -2,8 +2,10 @@ import {
   countBySignalTab,
   countByStage,
   filterAndRankInsights,
+  matchesStageFilter,
   parseSignalFilter,
   parseStageFilter,
+  stitchStage,
   type InsightsProjectOption,
   type SignalFilterId,
   type StageFilterId,
@@ -36,16 +38,16 @@ export type InsightsPageData = {
   problem: string | null;
 };
 
-const EMPTY_TAB_COUNTS: Record<SignalFilterId, number> = {
+const EMPTY_TAB_COUNTS: Readonly<Record<SignalFilterId, number>> = Object.freeze({
   all: 0,
   fuzz: 0,
   mutation: 0,
   metrics: 0,
   logs: 0,
   traces: 0,
-};
+});
 
-const EMPTY_STAGE_COUNTS: Record<StageFilterId, number> = {
+const EMPTY_STAGE_COUNTS: Readonly<Record<StageFilterId, number>> = Object.freeze({
   all: 0,
   open: 0,
   issue_filed: 0,
@@ -53,7 +55,7 @@ const EMPTY_STAGE_COUNTS: Record<StageFilterId, number> = {
   improved: 0,
   no_change: 0,
   worse: 0,
-};
+});
 
 export type InsightsActionResult =
   | { action: "sweep"; summary: SweepInsightsResult }
@@ -132,7 +134,12 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
     const tabCounts = countBySignalTab(allInsights);
     const signalInsights = filterAndRankInsights(allInsights, selectedSignal);
     const stageCounts = countByStage(signalInsights);
-    const insights = filterAndRankInsights(allInsights, selectedSignal, selectedStage);
+    const insights =
+      selectedStage === "all"
+        ? signalInsights
+        : signalInsights.filter((insight) =>
+            matchesStageFilter(stitchStage(insight), selectedStage),
+          );
     return {
       projects,
       selectedProjectSlug: selectedProject?.slug ?? null,

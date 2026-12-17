@@ -96,6 +96,11 @@ export const STAGE_FILTER_PILLS = Object.freeze([
 
 export type StageFilterId = (typeof STAGE_FILTER_PILLS)[number]["id"];
 
+export type CardSelection =
+  | { kind: "none" }
+  | { kind: "focused"; insightId: string }
+  | { kind: "dismiss_armed"; insightId: string };
+
 export type InsightsProjectOption = {
   id: string;
   slug: string;
@@ -156,18 +161,67 @@ export function countBySignalTab(
 export function parseStageFilter(raw: string | null): StageFilterId {
   if (raw === null) return "all";
   const normalized = raw.trim().toLowerCase();
-  if (
-    normalized === "all" ||
-    normalized === "open" ||
-    normalized === "issue_filed" ||
-    normalized === "tracking" ||
-    normalized === "improved" ||
-    normalized === "no_change" ||
-    normalized === "worse"
-  ) {
-    return normalized;
+  for (const pill of STAGE_FILTER_PILLS) {
+    if (pill.id === normalized) return pill.id;
   }
   return "all";
+}
+
+export function canHandoffStage(stage: StitchStage): boolean {
+  return stage === "open";
+}
+
+export function canDismissStage(stage: StitchStage): boolean {
+  return stage === "open" || stage === "issue_filed";
+}
+
+export function reconcileCardSelection(
+  selection: CardSelection,
+  insights: readonly StitchInsightView[],
+): CardSelection {
+  if (selection.kind === "none") return selection;
+  const insight = insights.find((item) => item.id === selection.insightId);
+  if (insight === undefined) {
+    return { kind: "none" };
+  }
+  if (selection.kind === "dismiss_armed" && !canDismissStage(stitchStage(insight))) {
+    return { kind: "focused", insightId: insight.id };
+  }
+  return selection;
+}
+
+export function stepCardSelection(
+  selection: CardSelection,
+  insights: readonly StitchInsightView[],
+  direction: "next" | "prev",
+): CardSelection {
+  if (insights.length === 0) return { kind: "none" };
+  const currentIndex =
+    selection.kind === "none" ? -1 : insights.findIndex((item) => item.id === selection.insightId);
+  if (currentIndex === -1) {
+    return { kind: "focused", insightId: insights[0].id };
+  }
+  const nextIndex =
+    direction === "next"
+      ? Math.min(currentIndex + 1, insights.length - 1)
+      : Math.max(currentIndex - 1, 0);
+  if (nextIndex === currentIndex) {
+    return selection;
+  }
+  return { kind: "focused", insightId: insights[nextIndex].id };
+}
+
+export function armCardDismiss(insight: StitchInsightView): CardSelection {
+  if (!canDismissStage(stitchStage(insight))) {
+    return { kind: "focused", insightId: insight.id };
+  }
+  return { kind: "dismiss_armed", insightId: insight.id };
+}
+
+export function cancelCardDismiss(selection: CardSelection, insightId?: string): CardSelection {
+  if (selection.kind !== "dismiss_armed") return selection;
+  if (insightId !== undefined && selection.insightId !== insightId) return selection;
+  return { kind: "focused", insightId: selection.insightId };
 }
 
 export function matchesStageFilter(stage: StitchStage, filter: StageFilterId): boolean {

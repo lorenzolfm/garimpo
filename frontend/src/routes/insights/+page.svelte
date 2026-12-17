@@ -1,13 +1,21 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
   import InsightCard from "$lib/components/insights/InsightCard.svelte";
   import { AlertBanner, Button, PageHeader, SelectField, SurfaceCard } from "$lib/components/ui";
   import {
+    armCardDismiss,
+    cancelCardDismiss,
+    canDismissStage,
+    canHandoffStage,
+    reconcileCardSelection,
     safeEvidenceHref,
     SIGNAL_FILTER_TABS,
     STAGE_FILTER_PILLS,
+    stepCardSelection,
     stitchStage,
+    type CardSelection,
     type InsightsProjectOption,
     type SignalFilterId,
     type StageFilterId,
@@ -16,21 +24,8 @@
 
   let { data, form }: PageProps = $props();
   let sweeping = $state(false);
-  let focusedIndex = $state<number | null>(null);
-  let armedDismissId = $state<string | null>(null);
-
-  const selectedStage = $derived(data.selectedStage ?? "all");
-  const stageCounts = $derived(
-    data.stageCounts ?? {
-      all: data.insights.length,
-      open: 0,
-      issue_filed: 0,
-      tracking: 0,
-      improved: 0,
-      no_change: 0,
-      worse: 0,
-    },
-  );
+  let selection = $state<CardSelection>({ kind: "none" });
+  const effectiveSelection = $derived(reconcileCardSelection(selection, data.insights));
 
   const projectById = $derived(
     new Map<string, InsightsProjectOption>(data.projects.map((project) => [project.id, project])),
@@ -50,7 +45,7 @@
     const params = new URLSearchParams();
     const project = overrides.project !== undefined ? overrides.project : data.selectedProjectSlug;
     const signal = overrides.signal !== undefined ? overrides.signal : data.selectedSignal;
-    const stage = overrides.stage !== undefined ? overrides.stage : selectedStage;
+    const stage = overrides.stage !== undefined ? overrides.stage : data.selectedStage;
     const dismissed = overrides.dismissed !== undefined ? overrides.dismissed : data.showDismissed;
     if (project) params.set("project", project);
     if (signal && signal !== "all") params.set("signal", signal);
@@ -74,7 +69,7 @@
     SIGNAL_FILTER_TABS.find((t) => t.id === data.selectedSignal)?.label ?? data.selectedSignal,
   );
   const activeStageLabel = $derived(
-    STAGE_FILTER_PILLS.find((p) => p.id === selectedStage)?.label ?? selectedStage,
+    STAGE_FILTER_PILLS.find((p) => p.id === data.selectedStage)?.label ?? data.selectedStage,
   );
   const handoffBanner = $derived(
     form && form.action === "handoff" && "githubIssueNumber" in form && form.githubIssueNumber
@@ -82,35 +77,39 @@
       : null,
   );
 
-  let lastFilterKey = "";
-  let lastInsightCount = 0;
+  let lastFilterKey: string | null = null;
 
   $effect(() => {
-    const filterKey = [
-      data.selectedProjectSlug ?? "",
+    const filterKey = JSON.stringify([
+      data.selectedProjectSlug,
       data.selectedSignal,
-      selectedStage,
-      data.showDismissed ? "1" : "0",
-    ].join("|");
-    const count = data.insights.length;
-    if (filterKey !== lastFilterKey || count < lastInsightCount) {
-      focusedIndex = null;
-      armedDismissId = null;
-    } else if (focusedIndex !== null && focusedIndex >= count) {
-      focusedIndex = null;
-      armedDismissId = null;
-    } else if (armedDismissId !== null && !data.insights.some((i) => i.id === armedDismissId)) {
-      armedDismissId = null;
-    }
+      data.selectedStage,
+      data.showDismissed,
+    ]);
+    const insights = data.insights;
+    untrack(() => {
+      if (lastFilterKey !== null && filterKey !== lastFilterKey) {
+        selection = { kind: "none" };
+      } else {
+        const reconciled = reconcileCardSelection(selection, insights);
+        if (reconciled !== selection) {
+          selection = reconciled;
+        }
+      }
+    });
     lastFilterKey = filterKey;
-    lastInsightCount = count;
   });
 
   function isEditableTarget(target: EventTarget | null): boolean {
-    if (!(target instanceof HTMLElement)) return false;
+    if (!(target instanceof Element)) return false;
     const tag = target.tagName;
     if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return true;
-    return target.isContentEditable || target.closest('[contenteditable="true"]') !== null;
+    if (target instanceof HTMLElement && target.isContentEditable) return true;
+    return (
+      target.closest(
+        '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]',
+      ) !== null
+    );
   }
 
   function scrollCardIntoView(insightId: string) {
@@ -122,67 +121,64 @@
   function submitCardAction(insightId: string, action: "handoff" | "dismiss") {
     const card = document.getElementById(`insight-card-${insightId}`);
     const actionForm = card?.querySelector(`form[data-action="${action}"]`);
-    if (actionForm instanceof HTMLFormElement) {
-      actionForm.requestSubmit();
+    if (!(actionForm instanceof HTMLFormElement)) return;
+    const submitButton = actionForm.querySelector('button[type="submit"]:not(:disabled)');
+    if (submitButton instanceof HTMLButtonElement) {
+      actionForm.requestSubmit(submitButton);
     }
   }
 
   function handleKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
 
-    if (event.key === "Escape" && armedDismissId !== null) {
+    if (event.key === "Escape" && effectiveSelection.kind === "dismiss_armed") {
       event.preventDefault();
-      armedDismissId = null;
+      selection = cancelCardDismiss(effectiveSelection);
       return;
     }
 
     if (isEditableTarget(event.target)) return;
     if (data.insights.length === 0) return;
 
-    if (event.key === "j") {
+    if (event.key === "j" || event.key === "k") {
       event.preventDefault();
-      const nextIndex =
-        focusedIndex === null ? 0 : Math.min(focusedIndex + 1, data.insights.length - 1);
-      if (nextIndex !== focusedIndex) {
-        focusedIndex = nextIndex;
-        armedDismissId = null;
+      const next = stepCardSelection(
+        effectiveSelection,
+        data.insights,
+        event.key === "j" ? "next" : "prev",
+      );
+      if (next !== selection) {
+        selection = next;
       }
-      scrollCardIntoView(data.insights[nextIndex].id);
+      if (next.kind !== "none") {
+        scrollCardIntoView(next.insightId);
+      }
       return;
     }
 
-    if (event.key === "k") {
-      event.preventDefault();
-      const nextIndex = focusedIndex === null ? 0 : Math.max(focusedIndex - 1, 0);
-      if (nextIndex !== focusedIndex) {
-        focusedIndex = nextIndex;
-        armedDismissId = null;
-      }
-      scrollCardIntoView(data.insights[nextIndex].id);
-      return;
-    }
-
-    if (focusedIndex === null) return;
-    const focusedInsight = data.insights[focusedIndex];
+    if (event.repeat || effectiveSelection.kind === "none") return;
+    const focusedInsight = data.insights.find((item) => item.id === effectiveSelection.insightId);
     if (!focusedInsight) return;
 
     const stage = stitchStage(focusedInsight);
 
     if (event.key === "f") {
-      if (stage === "open") {
+      if (canHandoffStage(stage)) {
         event.preventDefault();
+        selection = cancelCardDismiss(effectiveSelection);
         submitCardAction(focusedInsight.id, "handoff");
       }
       return;
     }
 
     if (event.key === "d") {
-      if (stage === "open" || stage === "issue_filed") {
+      if (canDismissStage(stage)) {
         event.preventDefault();
-        if (armedDismissId === focusedInsight.id) {
+        if (effectiveSelection.kind === "dismiss_armed") {
           submitCardAction(focusedInsight.id, "dismiss");
         } else {
-          armedDismissId = focusedInsight.id;
+          selection = armCardDismiss(focusedInsight);
         }
       }
     }
@@ -307,7 +303,9 @@
                 class="bg-surface-elevated font-medium"
                 onchange={(event) => {
                   const value = event.currentTarget.value;
-                  void goto(hrefWith({ project: value || null }));
+                  void goto(hrefWith({ project: value || null })).catch((caught) => {
+                    console.error("Insights navigation failed:", caught);
+                  });
                 }}
               >
                 <option value="">All projects</option>
@@ -334,8 +332,8 @@
     >
       <nav aria-label="Stitch stages" class="flex flex-wrap items-center gap-1.5">
         {#each STAGE_FILTER_PILLS as pill (pill.id)}
-          {@const active = selectedStage === pill.id}
-          {@const count = stageCounts[pill.id]}
+          {@const active = data.selectedStage === pill.id}
+          {@const count = data.stageCounts[pill.id]}
           <a
             href={hrefWith({ stage: pill.id })}
             aria-current={active ? "page" : undefined}
@@ -385,21 +383,20 @@
 
   {#if data.insights.length > 0}
     <section aria-label="Ranked insights" class="space-y-4">
-      {#each data.insights as insight, index (insight.id)}
+      {#each data.insights as insight (insight.id)}
         <InsightCard
           {insight}
           project={projectById.get(insight.projectId) ?? null}
           actionQuery={currentQuery}
-          focused={focusedIndex === index}
-          dismissArmed={armedDismissId === insight.id}
+          focused={effectiveSelection.kind !== "none" &&
+            effectiveSelection.insightId === insight.id}
+          dismissArmed={effectiveSelection.kind === "dismiss_armed" &&
+            effectiveSelection.insightId === insight.id}
           onArmDismiss={() => {
-            focusedIndex = index;
-            armedDismissId = insight.id;
+            selection = armCardDismiss(insight);
           }}
           onCancelDismiss={() => {
-            if (armedDismissId === insight.id) {
-              armedDismissId = null;
-            }
+            selection = cancelCardDismiss(effectiveSelection, insight.id);
           }}
         />
       {/each}
@@ -407,7 +404,7 @@
   {:else}
     <SurfaceCard as="section" padding="lg" class="space-y-2 text-center">
       <p class="text-sm font-medium text-fg-primary">
-        {#if selectedStage !== "all"}
+        {#if data.selectedStage !== "all"}
           No {data.selectedSignal === "all" ? "" : `${activeTabLabel} `}insights in
           {activeStageLabel} stage.
         {:else if data.selectedSignal === "all"}

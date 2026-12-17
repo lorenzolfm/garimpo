@@ -2,6 +2,8 @@
   import { enhance } from "$app/forms";
   import { Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import {
+    canDismissStage,
+    canHandoffStage,
     defaultOptionIndex,
     effortLabel,
     formatConfidence,
@@ -18,15 +20,24 @@
   } from "$lib/insights";
   import { formatMetricValue, formatScope, metricLabel } from "$lib/performance";
 
-  interface Props {
+  type DismissControlProps =
+    | {
+        dismissArmed?: undefined;
+        onArmDismiss?: undefined;
+        onCancelDismiss?: undefined;
+      }
+    | {
+        dismissArmed: boolean;
+        onArmDismiss: () => void;
+        onCancelDismiss: () => void;
+      };
+
+  type Props = {
     insight: StitchInsightView;
     project?: InsightsProjectOption | null;
     actionQuery?: string;
     focused?: boolean;
-    dismissArmed?: boolean;
-    onArmDismiss?: () => void;
-    onCancelDismiss?: () => void;
-  }
+  } & DismissControlProps;
 
   let {
     insight,
@@ -42,9 +53,27 @@
   let submitting = $state<"handoff" | "dismiss" | null>(null);
   let localDismissArmed = $state(false);
 
-  const isDismissArmed = $derived(dismissArmed ?? localDismissArmed);
+  const chosenIndex = $derived(
+    selectedOptionIndex !== null && selectedOptionIndex < insight.options.length
+      ? selectedOptionIndex
+      : defaultOptionIndex(insight.options),
+  );
+  const stage = $derived(stitchStage(insight));
+  const reflectSummary = $derived(formatReflectSummary(insight));
+  const evidenceHref = $derived(safeEvidenceHref(insight.evidence.link));
+  const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
+  const canHandoff = $derived(canHandoffStage(stage));
+  const canDismiss = $derived(canDismissStage(stage));
+  const isDismissArmed = $derived(canDismiss && (dismissArmed ?? localDismissArmed));
+  const githubIssueUrl = $derived(
+    insight.githubIssueNumber !== null && project !== null
+      ? `https://github.com/${project.repository}/issues/${insight.githubIssueNumber}`
+      : null,
+  );
+  const querySuffix = $derived(actionQuery.length > 0 ? `&${actionQuery}` : "");
 
   function armDismiss() {
+    if (!canDismiss) return;
     if (onArmDismiss) {
       onArmDismiss();
     } else {
@@ -66,24 +95,6 @@
       cancelDismiss();
     }
   }
-
-  const chosenIndex = $derived(
-    selectedOptionIndex !== null && selectedOptionIndex < insight.options.length
-      ? selectedOptionIndex
-      : defaultOptionIndex(insight.options),
-  );
-  const stage = $derived(stitchStage(insight));
-  const reflectSummary = $derived(formatReflectSummary(insight));
-  const evidenceHref = $derived(safeEvidenceHref(insight.evidence.link));
-  const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
-  const canHandoff = $derived(stage === "open");
-  const canDismiss = $derived(stage === "open" || stage === "issue_filed");
-  const githubIssueUrl = $derived(
-    insight.githubIssueNumber !== null && project !== null
-      ? `https://github.com/${project.repository}/issues/${insight.githubIssueNumber}`
-      : null,
-  );
-  const querySuffix = $derived(actionQuery.length > 0 ? `&${actionQuery}` : "");
 </script>
 
 <SurfaceCard
@@ -314,8 +325,13 @@
           method="POST"
           action={`?/handoff${querySuffix}`}
           data-action="handoff"
-          use:enhance={() => {
+          use:enhance={({ cancel }) => {
+            if (submitting !== null || !canHandoff) {
+              cancel();
+              return;
+            }
             submitting = "handoff";
+            cancelDismiss();
             return async ({ update }) => {
               try {
                 await update();
@@ -340,7 +356,11 @@
           action={`?/dismiss${querySuffix}`}
           data-action="dismiss"
           class="flex flex-wrap items-center gap-2"
-          use:enhance={() => {
+          use:enhance={({ cancel }) => {
+            if (submitting !== null || !isDismissArmed) {
+              cancel();
+              return;
+            }
             submitting = "dismiss";
             return async ({ update }) => {
               try {
