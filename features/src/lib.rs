@@ -25,6 +25,7 @@ pub mod metrics;
 pub mod mutants;
 pub mod nextest;
 pub mod nix_cache;
+pub mod observability;
 pub mod outbox;
 pub mod performance;
 pub mod ping;
