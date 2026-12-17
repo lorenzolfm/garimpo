@@ -1,32 +1,38 @@
 <script lang="ts">
-  import { afterNavigate } from "$app/navigation";
+  import { afterNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
+  import { Button, TextInput } from "$lib/components/ui";
+  import {
+    createKeyboardShortcutRouter,
+    filterQuickJumpSections,
+    hasExternalOpenDialog,
+    NAV_SECTIONS,
+    trapFocusInContainer,
+    type NavSection,
+    type NavSectionHref,
+    type NavSectionIcon,
+  } from "$lib/keyboard-shortcuts";
   import { formatErrorPageTitle, resolvePageTitle } from "$lib/page-title";
+  import { onDestroy, tick } from "svelte";
   import "../app.css";
   import type { LayoutProps } from "./$types";
 
   let { data, children }: LayoutProps = $props();
 
-  type SectionIcon =
-    | "overview"
-    | "projects"
-    | "machines"
-    | "runs"
-    | "schedule"
-    | "performance"
-    | "insights"
-    | "sentinel"
-    | "admin";
   type SignOutVariant = "desktop" | "top-bar" | "mobile-drawer";
+  type ShellDialogKind = "quick-jump" | "shortcut-help";
+  type ShellOverlay =
+    | { kind: "closed" }
+    | { kind: "mobile-menu" }
+    | {
+        kind: "quick-jump";
+        query: string;
+        selectedIndex: number;
+        previousFocus: HTMLElement | null;
+      }
+    | { kind: "shortcut-help"; previousFocus: HTMLElement | null };
 
-  interface Section {
-    href: string;
-    label: string;
-    icon: SectionIcon;
-    owns: (id: string) => boolean;
-  }
-
-  const DESKTOP_MEDIA_QUERY = "(min-width: 48rem)";
+  const DESKTOP_MEDIA_QUERY = "(min-width: 64rem)";
 
   const signOutBaseClass = [
     "inline-flex items-center rounded-control border border-border-default",
@@ -49,92 +55,205 @@
 
   // The matched route, not the raw pathname: the router has already parsed the URL, and an
   // unknown path (route id null) can never be mistaken for any section.
-  const sections: Section[] = [
-    { href: "/", label: "Overview", icon: "overview", owns: (id: string) => id === "/" },
-    {
-      href: "/projects",
-      label: "Projects",
-      icon: "projects",
-      owns: (id: string) => id === "/projects" || id.startsWith("/projects/"),
-    },
-    {
-      href: "/machines",
-      label: "Machines",
-      icon: "machines",
-      owns: (id: string) => id === "/machines",
-    },
-    {
-      href: "/runs",
-      label: "Runs",
-      icon: "runs",
-      owns: (id: string) => id === "/runs" || id.startsWith("/runs/"),
-    },
-    {
-      href: "/schedule",
-      label: "Schedule",
-      icon: "schedule",
-      owns: (id: string) => id === "/schedule" || id.startsWith("/schedule/"),
-    },
-    {
-      href: "/performance",
-      label: "Performance",
-      icon: "performance",
-      owns: (id: string) => id === "/performance",
-    },
-    {
-      href: "/insights",
-      label: "Insights",
-      icon: "insights",
-      owns: (id: string) => id === "/insights" || id.startsWith("/insights/"),
-    },
-    {
-      href: "/sentinel",
-      label: "Sentinel",
-      icon: "sentinel",
-      owns: (id: string) => id === "/sentinel" || id.startsWith("/sentinel/"),
-    },
-    {
-      href: "/admin",
-      label: "Admin",
-      icon: "admin",
-      owns: (id: string) => id === "/admin" || id.startsWith("/admin/"),
-    },
-  ];
+  const sections = NAV_SECTIONS;
   const routeId = $derived(page.route.id);
   const resolvedTitle = $derived(
     page.error ? formatErrorPageTitle(page.status) : resolvePageTitle(routeId, page.data.pageTitle),
   );
   const isAuthenticated = $derived(data.admin?.status === "authenticated");
 
-  let mobileMenuOpen = $state(false);
   let headerElement = $state<HTMLElement | undefined>(undefined);
   let menuButton = $state<HTMLButtonElement | undefined>(undefined);
-  const isMobileMenuOpen = $derived(isAuthenticated && mobileMenuOpen);
+  let mobileNavElement = $state<HTMLElement | undefined>(undefined);
+  let dialogElement = $state<HTMLDivElement | undefined>(undefined);
+  let overlay = $state<ShellOverlay>({ kind: "closed" });
+  let destroyed = false;
+
+  const isMobileMenuOpen = $derived(isAuthenticated && overlay.kind === "mobile-menu");
+  const isQuickJumpOpen = $derived(isAuthenticated && overlay.kind === "quick-jump");
+  const isShortcutHelpOpen = $derived(isAuthenticated && overlay.kind === "shortcut-help");
+  const isDialogOpen = $derived(isQuickJumpOpen || isShortcutHelpOpen);
+  const quickJumpQuery = $derived(overlay.kind === "quick-jump" ? overlay.query : "");
+  const filteredSections = $derived(filterQuickJumpSections(sections, quickJumpQuery));
+  const clampedQuickJumpIndex = $derived(
+    overlay.kind !== "quick-jump" || filteredSections.length === 0
+      ? -1
+      : Math.max(0, Math.min(overlay.selectedIndex, filteredSections.length - 1)),
+  );
+  const activeQuickJumpOptionId = $derived(
+    clampedQuickJumpIndex >= 0
+      ? `quick-jump-option-${filteredSections[clampedQuickJumpIndex].chordKey}`
+      : undefined,
+  );
 
   function assertNever(value: never): never {
     throw new Error(`Unexpected variant: ${String(value)}`);
   }
 
-  function isSectionActive(section: Section): boolean {
+  function isSectionActive(section: NavSection): boolean {
     return routeId !== null && section.owns(routeId);
   }
 
+  async function openMobileMenu() {
+    if (!isAuthenticated) {
+      return;
+    }
+    overlay = { kind: "mobile-menu" };
+    await tick();
+    if (destroyed || !isMobileMenuOpen) {
+      return;
+    }
+    const firstLink = mobileNavElement?.querySelector<HTMLElement>("a[href]");
+    firstLink?.focus();
+  }
+
+  function closeMobileMenu(restoreFocus: boolean) {
+    if (overlay.kind !== "mobile-menu") {
+      return;
+    }
+    overlay = { kind: "closed" };
+    if (restoreFocus && menuButton?.isConnected) {
+      menuButton.focus();
+    }
+  }
+
+  function toggleMobileMenu() {
+    if (overlay.kind === "mobile-menu") {
+      closeMobileMenu(true);
+    } else {
+      void openMobileMenu();
+    }
+  }
+
+  async function openDialog(kind: ShellDialogKind) {
+    if (!isAuthenticated) {
+      return;
+    }
+    let previousFocus: HTMLElement | null = null;
+    if (overlay.kind === "quick-jump" || overlay.kind === "shortcut-help") {
+      previousFocus = overlay.previousFocus;
+    } else if (overlay.kind === "mobile-menu") {
+      previousFocus = menuButton ?? null;
+    } else if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
+      previousFocus = document.activeElement;
+    }
+
+    overlay =
+      kind === "quick-jump"
+        ? { kind: "quick-jump", query: "", selectedIndex: 0, previousFocus }
+        : { kind: "shortcut-help", previousFocus };
+
+    await tick();
+    if (destroyed || !isAuthenticated || overlay.kind !== kind) {
+      return;
+    }
+    if (kind === "quick-jump") {
+      const searchInput = dialogElement?.querySelector<HTMLInputElement>("input");
+      (searchInput ?? dialogElement)?.focus();
+    } else {
+      const closeBtn = dialogElement?.querySelector<HTMLElement>("button");
+      (closeBtn ?? dialogElement)?.focus();
+    }
+  }
+
+  function closeDialog(restoreFocus: boolean) {
+    if (overlay.kind !== "quick-jump" && overlay.kind !== "shortcut-help") {
+      return;
+    }
+    const target = overlay.previousFocus;
+    overlay = { kind: "closed" };
+    if (restoreFocus && target?.isConnected) {
+      target.focus();
+    }
+  }
+
+  function toggleQuickJump() {
+    if (overlay.kind === "quick-jump") {
+      closeDialog(true);
+    } else {
+      void openDialog("quick-jump");
+    }
+  }
+
+  function navigateToSection(href: NavSectionHref) {
+    overlay = { kind: "closed" };
+    void goto(href).catch((caught) => {
+      console.error("Section navigation failed:", caught);
+    });
+  }
+
+  function handleQuickJumpLinkClick(event: MouseEvent, href: NavSectionHref) {
+    if (
+      event.defaultPrevented ||
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      closeDialog(false);
+      return;
+    }
+    event.preventDefault();
+    navigateToSection(href);
+  }
+
+  function scrollSelectedQuickJumpIntoView() {
+    if (destroyed || typeof document === "undefined" || activeQuickJumpOptionId === undefined) {
+      return;
+    }
+    const optionEl = document.getElementById(activeQuickJumpOptionId);
+    if (optionEl && typeof optionEl.scrollIntoView === "function") {
+      optionEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  const shortcutRouter = createKeyboardShortcutRouter({
+    isEnabled: () =>
+      isAuthenticated &&
+      (typeof document === "undefined" || !hasExternalOpenDialog(document, dialogElement)),
+    hasOpenDialog: () => isDialogOpen,
+    onNavigate: navigateToSection,
+    onToggleQuickJump: toggleQuickJump,
+    onOpenShortcutHelp: () => {
+      void openDialog("shortcut-help");
+    },
+    onEscape: () => {
+      if (isDialogOpen) {
+        closeDialog(true);
+        return true;
+      }
+      if (isMobileMenuOpen) {
+        closeMobileMenu(true);
+        return true;
+      }
+      return false;
+    },
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    shortcutRouter.dispose();
+  });
+
   afterNavigate(() => {
-    mobileMenuOpen = false;
+    overlay = { kind: "closed" };
+    shortcutRouter.reset();
   });
 
   $effect(() => {
     if (!isAuthenticated) {
-      mobileMenuOpen = false;
+      overlay = { kind: "closed" };
+      shortcutRouter.reset();
       return;
     }
     const mediaQuery = window.matchMedia(DESKTOP_MEDIA_QUERY);
-    if (mediaQuery.matches) {
-      mobileMenuOpen = false;
+    if (mediaQuery.matches && overlay.kind === "mobile-menu") {
+      overlay = { kind: "closed" };
     }
     const handleViewportChange = (event: MediaQueryListEvent) => {
-      if (event.matches) {
-        mobileMenuOpen = false;
+      if (event.matches && overlay.kind === "mobile-menu") {
+        overlay = { kind: "closed" };
       }
     };
     mediaQuery.addEventListener("change", handleViewportChange);
@@ -144,10 +263,23 @@
   });
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (!event.defaultPrevented && event.key === "Escape" && isMobileMenuOpen) {
-      event.preventDefault();
-      mobileMenuOpen = false;
-      menuButton?.focus();
+    if (isDialogOpen) {
+      if (event.key === "Tab") {
+        trapFocusInContainer(event, dialogElement, document.activeElement);
+      } else {
+        shortcutRouter.handleKeydown(event);
+      }
+      event.stopImmediatePropagation();
+      return;
+    }
+    if (isMobileMenuOpen && event.key === "Tab") {
+      trapFocusInContainer(event, mobileNavElement, document.activeElement);
+      event.stopImmediatePropagation();
+      return;
+    }
+    const handled = shortcutRouter.handleKeydown(event);
+    if (handled && event.defaultPrevented) {
+      event.stopImmediatePropagation();
     }
   }
 
@@ -156,7 +288,33 @@
       return;
     }
     if (!event.composedPath().includes(headerElement)) {
-      mobileMenuOpen = false;
+      closeMobileMenu(false);
+    }
+  }
+
+  function handleQuickJumpInputKeydown(event: KeyboardEvent) {
+    if (event.isComposing || overlay.kind !== "quick-jump") {
+      return;
+    }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (filteredSections.length > 0) {
+        overlay.selectedIndex = (clampedQuickJumpIndex + 1) % filteredSections.length;
+        void tick().then(scrollSelectedQuickJumpIntoView);
+      }
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (filteredSections.length > 0) {
+        overlay.selectedIndex =
+          (clampedQuickJumpIndex - 1 + filteredSections.length) % filteredSections.length;
+        void tick().then(scrollSelectedQuickJumpIntoView);
+      }
+    } else if (event.key === "Enter") {
+      const selected = filteredSections[clampedQuickJumpIndex];
+      if (selected) {
+        event.preventDefault();
+        navigateToSection(selected.href);
+      }
     }
   }
 </script>
@@ -174,7 +332,7 @@
   </form>
 {/snippet}
 
-{#snippet sectionIcon(icon: SectionIcon, active: boolean)}
+{#snippet sectionIcon(icon: NavSectionIcon, active: boolean)}
   <svg
     class={`h-4 w-4 shrink-0 ${active ? "text-accent" : "text-current"}`}
     viewBox="0 0 24 24"
@@ -244,7 +402,7 @@
       <div class="flex min-w-0 items-center gap-3">
         <a
           href="/"
-          onclick={() => (mobileMenuOpen = false)}
+          onclick={() => closeMobileMenu(false)}
           class="inline-flex min-h-11 items-center rounded-sm font-mono text-lg font-semibold
                  tracking-tight text-accent transition-colors hover:text-accent-hover"
         >
@@ -253,30 +411,56 @@
         <span
           class="hidden rounded-control border border-border-default bg-surface-subtle px-2.5 py-0.5
                  font-mono text-xs font-medium whitespace-nowrap text-fg-secondary sm:inline-flex
-                 md:hidden lg:inline-flex"
+                 lg:hidden xl:inline-flex"
         >
           control plane
         </span>
       </div>
 
       {#if data.admin?.status === "authenticated"}
-        <div class="hidden items-center gap-4 md:flex lg:gap-6">
-          <nav aria-label="Primary" class="flex items-center gap-4 text-sm font-medium lg:gap-6">
+        <div class="hidden items-center gap-3 lg:flex xl:gap-5">
+          <nav aria-label="Primary" class="flex items-center gap-3 text-sm font-medium xl:gap-5">
             {#each sections as section (section.href)}
               <a
                 href={section.href}
                 aria-current={isSectionActive(section) ? "page" : undefined}
-                class="relative -mx-3 inline-flex h-16 items-center rounded-sm px-3
-                       text-fg-secondary transition-colors hover:text-fg-primary
+                class="relative -mx-2 inline-flex h-16 items-center rounded-sm px-2
+                       whitespace-nowrap text-fg-secondary transition-colors hover:text-fg-primary
                        focus-visible:-outline-offset-2 aria-[current=page]:text-fg-primary
-                       aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-2
+                       aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-1.5
                        aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
-                       aria-[current=page]:after:rounded-full aria-[current=page]:after:bg-accent"
+                       aria-[current=page]:after:rounded-full aria-[current=page]:after:bg-accent
+                       xl:-mx-2.5 xl:px-2.5"
               >
                 {section.label}
               </a>
             {/each}
           </nav>
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-label="Quick jump to section"
+            aria-keyshortcuts="Control+K Meta+K"
+            aria-haspopup="dialog"
+            aria-expanded={isQuickJumpOpen}
+            onclick={() => void openDialog("quick-jump")}
+            class="min-h-9 gap-1.5 px-2.5 whitespace-nowrap text-fg-secondary hover:text-fg-primary"
+          >
+            <svg
+              class="h-3.5 w-3.5 shrink-0"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="11" cy="11" r="8" />
+              <line x1="21" x2="16.65" y1="21" y2="16.65" />
+            </svg>
+            <kbd class="font-mono text-[11px] text-fg-muted">⌘K</kbd>
+          </Button>
           {@render signOut("desktop")}
         </div>
 
@@ -286,10 +470,10 @@
           aria-expanded={isMobileMenuOpen}
           aria-controls="mobile-primary-nav"
           aria-label={isMobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
-          onclick={() => (mobileMenuOpen = !mobileMenuOpen)}
+          onclick={toggleMobileMenu}
           class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-control border
                  border-border-default bg-surface-subtle text-fg-primary transition-colors
-                 hover:border-border-strong hover:bg-surface-elevated md:hidden"
+                 hover:border-border-strong hover:bg-surface-elevated lg:hidden"
         >
           <svg
             class="h-5 w-5"
@@ -329,10 +513,11 @@
     {#if data.admin?.status === "authenticated"}
       {#if isMobileMenuOpen}
         <nav
+          bind:this={mobileNavElement}
           id="mobile-primary-nav"
           aria-label="Mobile primary"
           class="max-h-[calc(100dvh-4rem)] overflow-y-auto border-t border-border-subtle bg-surface
-                 px-4 py-3 md:hidden"
+                 px-4 py-3 lg:hidden"
         >
           <div class="flex flex-col gap-1">
             {#each sections as section (section.href)}
@@ -340,7 +525,7 @@
               <a
                 href={section.href}
                 aria-current={active ? "page" : undefined}
-                onclick={() => (mobileMenuOpen = false)}
+                onclick={() => closeMobileMenu(false)}
                 class="flex min-h-12 items-center gap-3 rounded-control border-l-2
                        border-transparent px-3 text-sm font-medium text-fg-secondary
                        transition-colors hover:bg-surface-subtle hover:text-fg-primary
@@ -372,4 +557,197 @@
   >
     {@render children()}
   </main>
+
+  {#if isQuickJumpOpen && overlay.kind === "quick-jump"}
+    <div
+      class="fixed inset-0 z-50 flex items-start justify-center bg-surface-overlay p-4 pt-20
+             backdrop-blur-xs"
+      role="presentation"
+      onclick={(event) => {
+        if (event.target === event.currentTarget) {
+          closeDialog(true);
+        }
+      }}
+    >
+      <div
+        bind:this={dialogElement}
+        id="quick-jump-dialog"
+        tabindex="-1"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="quick-jump-title"
+        class="w-full max-w-lg rounded-card border border-border-default bg-surface p-4 shadow-2xl"
+      >
+        <div class="flex items-center justify-between gap-3 border-b border-border-subtle pb-3">
+          <h2 id="quick-jump-title" class="text-sm font-semibold text-fg-primary">Quick jump</h2>
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-label="Close quick jump"
+            onclick={() => closeDialog(true)}
+          >
+            Esc
+          </Button>
+        </div>
+
+        <div class="mt-3">
+          <TextInput
+            type="search"
+            bind:value={overlay.query}
+            oninput={() => {
+              if (overlay.kind === "quick-jump") {
+                overlay.selectedIndex = 0;
+              }
+            }}
+            onkeydown={handleQuickJumpInputKeydown}
+            placeholder="Filter sections by name, route, or shortcut…"
+            aria-label="Filter console sections"
+            role="combobox"
+            aria-expanded={filteredSections.length > 0}
+            aria-controls={filteredSections.length > 0 ? "quick-jump-listbox" : undefined}
+            aria-autocomplete="list"
+            aria-activedescendant={activeQuickJumpOptionId}
+            autocomplete="off"
+          />
+        </div>
+
+        <div class="mt-3 max-h-72 overflow-y-auto">
+          {#if filteredSections.length === 0}
+            <p class="px-3 py-6 text-center text-sm text-fg-muted">No matching sections.</p>
+          {:else}
+            <ul id="quick-jump-listbox" role="listbox" aria-label="Matching sections">
+              {#each filteredSections as section, index (section.href)}
+                {@const active = isSectionActive(section)}
+                {@const selected = index === clampedQuickJumpIndex}
+                <li role="none">
+                  <a
+                    id={`quick-jump-option-${section.chordKey}`}
+                    role="option"
+                    aria-selected={selected}
+                    href={section.href}
+                    data-selected={selected ? "true" : undefined}
+                    onclick={(event) => handleQuickJumpLinkClick(event, section.href)}
+                    onmouseenter={() => {
+                      if (overlay.kind === "quick-jump") {
+                        overlay.selectedIndex = index;
+                      }
+                    }}
+                    class={[
+                      "flex items-center justify-between gap-3 rounded-control px-3 py-2.5 text-sm",
+                      "transition-colors",
+                      selected
+                        ? "bg-surface-elevated text-fg-primary"
+                        : "text-fg-secondary hover:bg-surface-subtle hover:text-fg-primary",
+                    ]}
+                  >
+                    <span class="flex items-center gap-2.5 font-medium">
+                      {@render sectionIcon(section.icon, active || selected)}
+                      <span>{section.label}</span>
+                      <span class="font-mono text-xs text-fg-muted">{section.href}</span>
+                    </span>
+                    <kbd
+                      class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5
+                             font-mono text-[11px] text-fg-muted"
+                    >
+                      g {section.chordKey}
+                    </kbd>
+                  </a>
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      </div>
+    </div>
+  {:else if isShortcutHelpOpen}
+    <div
+      class="fixed inset-0 z-50 flex items-center justify-center bg-surface-overlay p-4
+             backdrop-blur-xs"
+      role="presentation"
+      onclick={(event) => {
+        if (event.target === event.currentTarget) {
+          closeDialog(true);
+        }
+      }}
+    >
+      <div
+        bind:this={dialogElement}
+        id="shortcut-help-dialog"
+        tabindex="-1"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="shortcut-help-title"
+        class="max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-card border
+               border-border-default bg-surface p-5 shadow-2xl"
+      >
+        <div class="flex items-center justify-between gap-3 border-b border-border-subtle pb-3">
+          <h2 id="shortcut-help-title" class="text-base font-semibold text-fg-primary">
+            Keyboard shortcuts
+          </h2>
+          <Button
+            variant="secondary"
+            size="sm"
+            aria-label="Close keyboard shortcuts"
+            onclick={() => closeDialog(true)}
+          >
+            Close
+          </Button>
+        </div>
+
+        <div class="mt-4 space-y-4">
+          <div class="space-y-2">
+            <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
+              Global
+            </h3>
+            <dl class="space-y-1.5 text-sm">
+              <div class="flex items-center justify-between gap-4">
+                <dt class="text-fg-secondary">Quick jump to section</dt>
+                <dd class="font-mono text-xs text-fg-primary">
+                  <kbd class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5">
+                    Cmd/Ctrl+K
+                  </kbd>
+                </dd>
+              </div>
+              <div class="flex items-center justify-between gap-4">
+                <dt class="text-fg-secondary">Open shortcut help</dt>
+                <dd class="font-mono text-xs text-fg-primary">
+                  <kbd class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5">
+                    ?
+                  </kbd>
+                </dd>
+              </div>
+              <div class="flex items-center justify-between gap-4">
+                <dt class="text-fg-secondary">Close dialog or mobile menu</dt>
+                <dd class="font-mono text-xs text-fg-primary">
+                  <kbd class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5">
+                    Esc
+                  </kbd>
+                </dd>
+              </div>
+            </dl>
+          </div>
+
+          <div class="space-y-2 border-t border-border-subtle pt-4">
+            <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
+              Navigation chords
+            </h3>
+            <dl class="grid grid-cols-1 gap-x-6 gap-y-1.5 text-sm sm:grid-cols-2">
+              {#each sections as section (section.href)}
+                <div class="flex items-center justify-between gap-3">
+                  <dt class="text-fg-secondary">{section.label}</dt>
+                  <dd class="font-mono text-xs text-fg-primary">
+                    <kbd
+                      class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5"
+                    >
+                      g {section.chordKey}
+                    </kbd>
+                  </dd>
+                </div>
+              {/each}
+            </dl>
+          </div>
+        </div>
+      </div>
+    </div>
+  {/if}
 </div>
