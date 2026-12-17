@@ -2,6 +2,7 @@ pub mod batch;
 pub mod config;
 pub mod logging;
 pub mod logs;
+pub mod mutation_diff;
 pub mod nix;
 pub mod pipeline;
 pub mod secrets;

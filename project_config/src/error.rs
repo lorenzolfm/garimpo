@@ -65,6 +65,7 @@ pub enum ValidationError {
     InvalidScopeArg { path: String, value: String },
     TooManyScopeArgs { path: String, count: usize, max: usize },
     OutOfBounds { path: String, value: u32, min: u32, max: u32 },
+    UnknownMutationDiffTarget { path: String, value: String },
 }
 
 const ERROR_VALUE_PREVIEW_BYTES_MAX: usize = 64;
@@ -168,6 +169,11 @@ impl std::fmt::Display for ValidationError {
             Self::OutOfBounds { path, value, min, max } => {
                 write!(formatter, "{path} value {value} is outside allowed range {min}..={max}")
             },
+            Self::UnknownMutationDiffTarget { path, value } => write!(
+                formatter,
+                "{path} {:?} must reference a declared mutation_targets entry",
+                preview_value(value),
+            ),
         }
     }
 }

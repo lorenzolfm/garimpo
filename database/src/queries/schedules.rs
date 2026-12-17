@@ -50,6 +50,34 @@ pub struct ScheduleRow {
     pub enabled: bool,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+    pub shard_count: Option<crate::types::MutationShardCount>,
+    pub next_shard: Option<crate::types::MutationShardIndex>,
+}
+
+impl ScheduleRow {
+    #[must_use]
+    pub fn mutation_shard(&self) -> Option<crate::types::MutationShard> {
+        match self.kind {
+            crate::types::BatchKind::Fuzz => {
+                assert!(self.shard_count.is_none());
+                assert!(self.next_shard.is_none());
+                None
+            },
+            crate::types::BatchKind::Mutation => {
+                let (Some(next_shard), Some(shard_count)) = (self.next_shard, self.shard_count)
+                else {
+                    unreachable!("schedules_mutation_sharding requires shard_count and next_shard");
+                };
+                let shard = crate::types::MutationShard::new(next_shard, shard_count)
+                    .unwrap_or_else(|_| {
+                        unreachable!(
+                            "schedules_mutation_sharding guarantees next_shard < shard_count"
+                        )
+                    });
+                Some(shard)
+            },
+        }
+    }
 }
 
 #[derive(
@@ -70,12 +98,64 @@ pub struct SlotRow {
     pub run_id: Option<crate::types::RunId>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+    pub shard_index: Option<crate::types::MutationShardIndex>,
+    pub shard_count: Option<crate::types::MutationShardCount>,
+}
+
+impl SlotRow {
+    #[must_use]
+    pub fn mutation_shard(&self) -> Option<crate::types::MutationShard> {
+        match (self.shard_index, self.shard_count) {
+            (None, None) => None,
+            (Some(index), Some(count)) => {
+                assert_eq!(self.kind, crate::types::BatchKind::Mutation);
+                assert!(self.run_id.is_some());
+                let shard = crate::types::MutationShard::new(index, count).unwrap_or_else(|_| {
+                    unreachable!("slots_shard_consistent guarantees shard_index < shard_count")
+                });
+                Some(shard)
+            },
+            _ => unreachable!("slots_shard_consistent requires shard_index and shard_count pair"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleBatch {
+    Fuzz,
+    Mutation(crate::types::MutationShard),
+}
+
+impl ScheduleBatch {
+    #[must_use]
+    pub const fn kind(self) -> crate::types::BatchKind {
+        match self {
+            Self::Fuzz => crate::types::BatchKind::Fuzz,
+            Self::Mutation(_) => crate::types::BatchKind::Mutation,
+        }
+    }
+
+    #[must_use]
+    pub const fn shard_count(self) -> Option<crate::types::MutationShardCount> {
+        match self {
+            Self::Fuzz => None,
+            Self::Mutation(shard) => Some(shard.count()),
+        }
+    }
+
+    #[must_use]
+    pub const fn next_shard(self) -> Option<crate::types::MutationShardIndex> {
+        match self {
+            Self::Fuzz => None,
+            Self::Mutation(shard) => Some(shard.index()),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct NewSchedule {
     pub project_id: crate::types::ProjectId,
-    pub kind: crate::types::BatchKind,
+    pub batch: ScheduleBatch,
     pub capacity_unit: crate::types::CapacityUnitId,
     pub days_of_week: crate::types::DaysOfWeekMask,
     pub start_minute_of_day: crate::types::MinuteOfDay,
@@ -86,7 +166,7 @@ pub struct NewSchedule {
 
 #[derive(Debug, Clone)]
 pub struct UpdateScheduleInput {
-    pub kind: crate::types::BatchKind,
+    pub batch: ScheduleBatch,
     pub capacity_unit: crate::types::CapacityUnitId,
     pub days_of_week: crate::types::DaysOfWeekMask,
     pub start_minute_of_day: crate::types::MinuteOfDay,
@@ -194,11 +274,11 @@ pub async fn insert_schedule(
 ) -> Result<ScheduleRow, crate::Error> {
     let now = connection.now();
     let public_id = crate::types::Uuidv7::new(now);
-    diesel::insert_into(crate::schema::schedules::table)
+    let row = diesel::insert_into(crate::schema::schedules::table)
         .values((
             crate::schema::schedules::public_id.eq(public_id),
             crate::schema::schedules::project_id.eq(input.project_id),
-            crate::schema::schedules::kind.eq(input.kind),
+            crate::schema::schedules::kind.eq(input.batch.kind()),
             crate::schema::schedules::capacity_unit.eq(&input.capacity_unit),
             crate::schema::schedules::days_of_week.eq(input.days_of_week),
             crate::schema::schedules::start_minute_of_day.eq(input.start_minute_of_day),
@@ -207,10 +287,16 @@ pub async fn insert_schedule(
             crate::schema::schedules::enabled.eq(input.enabled),
             crate::schema::schedules::created_at.eq(now),
             crate::schema::schedules::updated_at.eq(now),
+            crate::schema::schedules::shard_count.eq(input.batch.shard_count()),
+            crate::schema::schedules::next_shard.eq(input.batch.next_shard()),
         ))
         .returning(ScheduleRow::as_returning())
         .get_one(connection)
-        .await
+        .await?;
+    assert_eq!(row.kind, input.batch.kind());
+    assert_eq!(row.shard_count, input.batch.shard_count());
+    assert_eq!(row.next_shard, input.batch.next_shard());
+    Ok(row)
 }
 
 pub async fn update_schedule(
@@ -219,9 +305,9 @@ pub async fn update_schedule(
     input: &UpdateScheduleInput,
 ) -> Result<ScheduleRow, crate::Error> {
     let now = connection.now();
-    diesel::update(crate::schema::schedules::table.find(schedule_id))
+    let row = diesel::update(crate::schema::schedules::table.find(schedule_id))
         .set((
-            crate::schema::schedules::kind.eq(input.kind),
+            crate::schema::schedules::kind.eq(input.batch.kind()),
             crate::schema::schedules::capacity_unit.eq(&input.capacity_unit),
             crate::schema::schedules::days_of_week.eq(input.days_of_week),
             crate::schema::schedules::start_minute_of_day.eq(input.start_minute_of_day),
@@ -229,10 +315,44 @@ pub async fn update_schedule(
             crate::schema::schedules::duration_seconds.eq(input.duration_seconds),
             crate::schema::schedules::enabled.eq(input.enabled),
             crate::schema::schedules::updated_at.eq(now),
+            crate::schema::schedules::shard_count.eq(input.batch.shard_count()),
+            crate::schema::schedules::next_shard.eq(input.batch.next_shard()),
         ))
         .returning(ScheduleRow::as_returning())
         .get_one(connection)
-        .await
+        .await?;
+    assert_eq!(row.kind, input.batch.kind());
+    assert_eq!(row.shard_count, input.batch.shard_count());
+    assert_eq!(row.next_shard, input.batch.next_shard());
+    Ok(row)
+}
+
+pub async fn advance_schedule_next_shard(
+    connection: &mut crate::WriteConnection<'_>,
+    schedule_id: crate::types::ScheduleId,
+    current: crate::types::MutationShard,
+) -> Result<ScheduleRow, crate::Error> {
+    let now = connection.now();
+    let next_shard = current.next_index();
+    let row = diesel::update(
+        crate::schema::schedules::table.filter(
+            crate::schema::schedules::id
+                .eq(schedule_id)
+                .and(crate::schema::schedules::kind.eq(crate::types::BatchKind::Mutation))
+                .and(crate::schema::schedules::shard_count.eq(Some(current.count())))
+                .and(crate::schema::schedules::next_shard.eq(Some(current.index()))),
+        ),
+    )
+    .set((
+        crate::schema::schedules::next_shard.eq(Some(next_shard)),
+        crate::schema::schedules::updated_at.eq(now),
+    ))
+    .returning(ScheduleRow::as_returning())
+    .get_one(connection)
+    .await?;
+    assert_eq!(row.shard_count, Some(current.count()));
+    assert_eq!(row.next_shard, Some(next_shard));
+    Ok(row)
 }
 
 pub async fn set_schedule_enabled(
@@ -327,6 +447,58 @@ pub async fn list_schedules_by_ids(
         .await
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::schedules, check_for_backend(diesel::pg::Pg))]
+struct ScheduleRecentShardsRow {
+    id: crate::types::ScheduleId,
+    #[diesel(
+        select_expression = crate::queries::sql_functions::recent_schedule_shards(
+            crate::schema::schedules::id,
+            crate::schema::schedules::shard_count,
+        )
+    )]
+    recent_shards: Vec<i16>,
+}
+
+pub async fn list_recent_shards_for_schedules(
+    connection: &mut crate::ReadConnection<'_>,
+    ids: &[crate::types::ScheduleId],
+) -> Result<
+    std::collections::BTreeMap<crate::types::ScheduleId, Vec<crate::types::MutationShardIndex>>,
+    crate::Error,
+> {
+    if ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    assert!(ids.len() <= usize::from(SCHEDULES_LIMIT_MAX));
+    let count =
+        u16::try_from(ids.len()).unwrap_or_else(|_| unreachable!("bounded by SCHEDULES_LIMIT_MAX"));
+    let rows: Vec<ScheduleRecentShardsRow> = crate::schema::schedules::table
+        .filter(
+            crate::schema::schedules::id
+                .eq_any(ids)
+                .and(crate::schema::schedules::shard_count.is_not_null()),
+        )
+        .select(ScheduleRecentShardsRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    let max_recent = usize::try_from(crate::types::MUTATION_SHARD_COUNT_MAX)
+        .unwrap_or_else(|_| unreachable!("MUTATION_SHARD_COUNT_MAX is positive"));
+    let mut result = std::collections::BTreeMap::new();
+    for row in rows {
+        assert!(row.recent_shards.len() <= max_recent);
+        let mut shards = Vec::with_capacity(row.recent_shards.len());
+        for raw in row.recent_shards {
+            let shard = crate::types::MutationShardIndex::new(raw)
+                .unwrap_or_else(|_| unreachable!("stored shard_index satisfies domain bounds"));
+            shards.push(shard);
+        }
+        result.insert(row.id, shards);
+    }
+    assert!(result.len() <= ids.len());
+    Ok(result)
+}
+
 pub async fn delete_untouched_future_schedule_slots(
     connection: &mut crate::WriteConnection<'_>,
     schedule_id: crate::types::ScheduleId,
@@ -384,6 +556,8 @@ pub async fn insert_slot(
             crate::schema::slots::run_id.eq(Option::<crate::types::RunId>::None),
             crate::schema::slots::created_at.eq(now),
             crate::schema::slots::updated_at.eq(now),
+            crate::schema::slots::shard_index.eq(Option::<crate::types::MutationShardIndex>::None),
+            crate::schema::slots::shard_count.eq(Option::<crate::types::MutationShardCount>::None),
         ))
         .returning(SlotRow::as_returning())
         .get_one(connection)
@@ -645,10 +819,13 @@ pub async fn activate_slot(
     run_id: crate::types::RunId,
     starts_at: time::OffsetDateTime,
     ends_at: time::OffsetDateTime,
+    shard: Option<crate::types::MutationShard>,
 ) -> Result<SlotRow, crate::Error> {
     assert!(ends_at > starts_at);
     let now = connection.now();
-    diesel::update(
+    let shard_index = shard.map(crate::types::MutationShard::index);
+    let shard_count = shard.map(crate::types::MutationShard::count);
+    let row = diesel::update(
         crate::schema::slots::table.filter(
             crate::schema::slots::id
                 .eq(slot_id)
@@ -661,10 +838,16 @@ pub async fn activate_slot(
         crate::schema::slots::status.eq(crate::types::SlotStatus::Active),
         crate::schema::slots::run_id.eq(Some(run_id)),
         crate::schema::slots::updated_at.eq(now),
+        crate::schema::slots::shard_index.eq(shard_index),
+        crate::schema::slots::shard_count.eq(shard_count),
     ))
     .returning(SlotRow::as_returning())
     .get_one(connection)
-    .await
+    .await?;
+    assert_eq!(row.status, crate::types::SlotStatus::Active);
+    assert_eq!(row.run_id, Some(run_id));
+    assert_eq!(row.mutation_shard(), shard);
+    Ok(row)
 }
 
 pub async fn complete_slot(

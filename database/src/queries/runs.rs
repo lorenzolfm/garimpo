@@ -1068,6 +1068,7 @@ async fn mutation_jobs_by_state(
         .filter(crate::schema::runs::project_id.eq(project_id))
         .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
         .filter(crate::schema::jobs::state.eq_any(states))
+        .filter(crate::schema::runs::trigger_event.ne(crate::types::RunTriggerEvent::PullRequest))
         .distinct_on((crate::schema::jobs::target_id, fallback_name))
         .order((
             crate::schema::jobs::target_id.asc(),
@@ -1102,6 +1103,39 @@ pub async fn previous_mutation_job(
         None => query
             .filter(crate::schema::jobs::target_id.is_null())
             .filter(crate::schema::jobs::name.eq(&job.name)),
+    };
+    let shard = crate::types::MutationShard::from_spec_json(&job.spec_json);
+    let query = match shard {
+        Some(shard) => query
+            .filter(
+                crate::queries::sql_functions::jsonb_extract_path_text(
+                    crate::schema::jobs::spec_json,
+                    "shard_index",
+                )
+                .eq(Some(shard.index().get().to_string())),
+            )
+            .filter(
+                crate::queries::sql_functions::jsonb_extract_path_text(
+                    crate::schema::jobs::spec_json,
+                    "shard_count",
+                )
+                .eq(Some(shard.count().get().to_string())),
+            ),
+        None => query
+            .filter(
+                crate::queries::sql_functions::jsonb_extract_path_text(
+                    crate::schema::jobs::spec_json,
+                    "shard_index",
+                )
+                .is_null(),
+            )
+            .filter(
+                crate::queries::sql_functions::jsonb_extract_path_text(
+                    crate::schema::jobs::spec_json,
+                    "shard_count",
+                )
+                .is_null(),
+            ),
     };
     Ok(query.load_up_to(connection, nonzero_u16(1)).await?.pop())
 }

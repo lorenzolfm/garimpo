@@ -11,10 +11,19 @@ const _: () =
     assert!(MATERIALIZE_HORIZON_DAYS + 2 <= database::queries::schedules::MATERIALIZE_DATES_MAX);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardCycleCoverage {
+    pub shard_count: database::types::MutationShardCount,
+    pub next_shard: database::types::MutationShardIndex,
+    pub recent_slots_count: u16,
+    pub covered_shards: Vec<database::types::MutationShardIndex>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleView {
     pub schedule: database::queries::schedules::ScheduleRow,
     pub project_public_id: database::types::Uuidv7,
     pub project_slug: database::types::ProjectSlug,
+    pub shard_coverage: Option<Box<ShardCycleCoverage>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,10 +122,16 @@ impl std::fmt::Display for SlotConflict {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleKindRequest {
+    Fuzz,
+    Mutation { shard_count: Option<database::types::MutationShardCount> },
+}
+
 #[derive(Debug, Clone)]
 pub struct CreateScheduleRequest {
     pub project_public_id: database::types::Uuidv7,
-    pub kind: database::types::BatchKind,
+    pub kind: ScheduleKindRequest,
     pub capacity_unit: database::types::CapacityUnitId,
     pub days_of_week: database::types::DaysOfWeekMask,
     pub start_minute_of_day: database::types::MinuteOfDay,
@@ -138,7 +153,7 @@ pub enum CreateScheduleOutcome {
 #[derive(Debug, Clone)]
 pub struct UpdateScheduleRequest {
     pub public_id: database::types::Uuidv7,
-    pub kind: database::types::BatchKind,
+    pub kind: ScheduleKindRequest,
     pub capacity_unit: database::types::CapacityUnitId,
     pub days_of_week: database::types::DaysOfWeekMask,
     pub start_minute_of_day: database::types::MinuteOfDay,
@@ -526,6 +541,37 @@ async fn enrich_slot_views(
     Ok(views)
 }
 
+fn build_shard_coverage(
+    schedule: &database::queries::schedules::ScheduleRow,
+    recent_shards: &[database::types::MutationShardIndex],
+) -> Option<Box<ShardCycleCoverage>> {
+    let shard = schedule.mutation_shard()?;
+    let shard_count = shard.count();
+    let next_shard = shard.index();
+    let max_slots = usize::try_from(shard_count.get())
+        .unwrap_or_else(|_| unreachable!("MutationShardCount is positive"));
+    assert!(recent_shards.len() <= max_slots);
+    for &index in recent_shards {
+        assert!(index.get() < shard_count.get());
+    }
+    let recent_slots_count = u16::try_from(recent_shards.len())
+        .unwrap_or_else(|_| unreachable!("bounded by MUTATION_SHARD_COUNT_MAX"));
+    let covered_shards: Vec<database::types::MutationShardIndex> = recent_shards
+        .iter()
+        .copied()
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert!(covered_shards.len() <= usize::from(recent_slots_count));
+    assert!(usize::from(recent_slots_count) <= max_slots);
+    Some(Box::new(ShardCycleCoverage {
+        shard_count,
+        next_shard,
+        recent_slots_count,
+        covered_shards,
+    }))
+}
+
 async fn enrich_schedule_views(
     connection: &mut database::ReadConnection<'_>,
     schedules: Vec<database::queries::schedules::ScheduleRow>,
@@ -547,15 +593,28 @@ async fn enrich_schedule_views(
         .into_iter()
         .map(|row| (row.id, row))
         .collect();
+    let mutation_schedule_ids: Vec<database::types::ScheduleId> = schedules
+        .iter()
+        .filter(|item| item.mutation_shard().is_some())
+        .map(|item| item.id)
+        .collect();
+    let recent_by_schedule = database::queries::schedules::list_recent_shards_for_schedules(
+        connection,
+        &mutation_schedule_ids,
+    )
+    .await?;
     let mut views = Vec::with_capacity(schedules.len());
     for schedule in schedules {
         let Some(project) = projects.get(&schedule.project_id) else {
             unreachable!("schedules.project_id references an existing project");
         };
+        let recent = recent_by_schedule.get(&schedule.id).map_or(&[][..], Vec::as_slice);
+        let shard_coverage = build_shard_coverage(&schedule, recent);
         views.push(ScheduleView {
             schedule,
             project_public_id: project.public_id,
             project_slug: project.slug.clone(),
+            shard_coverage,
         });
     }
     Ok(views)
@@ -613,6 +672,15 @@ pub(crate) async fn create_schedule_in_tx(
     connection: &mut database::WriteConnection<'_>,
     request: &CreateScheduleRequest,
 ) -> Result<CreateScheduleOutcome, database::Error> {
+    let batch = match request.kind {
+        ScheduleKindRequest::Fuzz => database::queries::schedules::ScheduleBatch::Fuzz,
+        ScheduleKindRequest::Mutation { shard_count } => {
+            let count = shard_count.unwrap_or(database::types::MutationShardCount::DEFAULT);
+            database::queries::schedules::ScheduleBatch::Mutation(
+                database::types::MutationShard::initial(count),
+            )
+        },
+    };
     let now = connection.now().get();
     let Some(project) =
         database::queries::projects::get_by_public_id(connection, request.project_public_id)
@@ -660,7 +728,7 @@ pub(crate) async fn create_schedule_in_tx(
 
     let new_schedule = database::queries::schedules::NewSchedule {
         project_id: project.id,
-        kind: request.kind,
+        batch,
         capacity_unit: request.capacity_unit.clone(),
         days_of_week: request.days_of_week,
         start_minute_of_day: request.start_minute_of_day,
@@ -689,11 +757,13 @@ pub(crate) async fn create_schedule_in_tx(
         materialized.push(slot);
     }
     let materialized_slots = enrich_slot_views(connection, materialized).await?;
+    let shard_coverage = build_shard_coverage(&schedule, &[]);
     Ok(CreateScheduleOutcome::Created {
         schedule: ScheduleView {
             schedule,
             project_public_id: project.public_id,
             project_slug: project.slug,
+            shard_coverage,
         },
         materialized_slots,
     })
@@ -800,11 +870,28 @@ pub async fn update_schedule(
                 "removed untouched future schedule slots before schedule update",
             );
 
+            let batch = match request.kind {
+                ScheduleKindRequest::Fuzz => database::queries::schedules::ScheduleBatch::Fuzz,
+                ScheduleKindRequest::Mutation { shard_count } => {
+                    let existing_shard = existing_schedule.mutation_shard();
+                    let next_state = match (existing_shard, shard_count) {
+                        (Some(existing), None) => existing,
+                        (Some(existing), Some(requested)) if existing.count() == requested => {
+                            existing
+                        },
+                        (_, requested) => database::types::MutationShard::initial(
+                            requested.unwrap_or(database::types::MutationShardCount::DEFAULT),
+                        ),
+                    };
+                    database::queries::schedules::ScheduleBatch::Mutation(next_state)
+                },
+            };
+
             let updated_schedule = database::queries::schedules::update_schedule(
                 connection,
                 existing_schedule.id,
                 &database::queries::schedules::UpdateScheduleInput {
-                    kind: request.kind,
+                    batch,
                     capacity_unit: request.capacity_unit.clone(),
                     days_of_week: request.days_of_week,
                     start_minute_of_day: request.start_minute_of_day,
@@ -835,14 +922,12 @@ pub async fn update_schedule(
                 materialized.push(slot);
             }
             let materialized_slots = enrich_slot_views(connection, materialized).await?;
-            Ok(UpdateScheduleOutcome::Updated {
-                schedule: ScheduleView {
-                    schedule: updated_schedule,
-                    project_public_id: project.public_id,
-                    project_slug: project.slug,
-                },
-                materialized_slots,
-            })
+            let mut schedule_views =
+                enrich_schedule_views(connection, vec![updated_schedule]).await?;
+            let schedule = schedule_views
+                .pop()
+                .unwrap_or_else(|| unreachable!("one schedule row produces one view"));
+            Ok(UpdateScheduleOutcome::Updated { schedule, materialized_slots })
         })
         .await;
     match result {
@@ -955,11 +1040,11 @@ pub async fn set_schedule_enabled(
                     .await?,
                 );
             }
-            Ok(SetScheduleEnabledOutcome::Updated(ScheduleView {
-                schedule: updated,
-                project_public_id: project.public_id,
-                project_slug: project.slug,
-            }))
+            let mut schedule_views = enrich_schedule_views(connection, vec![updated]).await?;
+            let view = schedule_views
+                .pop()
+                .unwrap_or_else(|| unreachable!("one schedule row produces one view"));
+            Ok(SetScheduleEnabledOutcome::Updated(view))
         })
         .await;
     match result {
@@ -1336,6 +1421,27 @@ fn resolve_ref_name(
     })
 }
 
+fn scope_has_shard_flag(scope: &[String]) -> bool {
+    scope
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--shard" || arg.starts_with("--shard="))
+}
+
+fn target_scope_has_shard_flag(
+    target: &database::queries::projects::TargetRow,
+    project: Option<&project_config::ProjectConfig>,
+) -> bool {
+    let Some(project) = project else {
+        return false;
+    };
+    project
+        .mutation_targets()
+        .iter()
+        .find(|item| item.name() == &*target.name)
+        .is_some_and(|config| scope_has_shard_flag(config.scope()))
+}
+
 enum StartSlotTxOutcome {
     Started {
         slot: Box<database::queries::schedules::SlotRow>,
@@ -1425,6 +1531,31 @@ async fn start_slot_run_in_tx(
     let max_attempts = database::types::PositiveSmallint::try_from(1_i16)
         .unwrap_or_else(|_| unreachable!("1 is positive"));
 
+    let assigned_shard = if slot.kind == database::types::BatchKind::Mutation
+        && let Some(schedule_id) = slot.schedule_id
+    {
+        let Some(schedule) =
+            database::queries::schedules::get_schedule_by_id(connection, schedule_id).await?
+        else {
+            unreachable!("slots.schedule_id references an existing schedule");
+        };
+        if let Some(shard) = schedule.mutation_shard() {
+            let advanced = database::queries::schedules::advance_schedule_next_shard(
+                connection,
+                schedule.id,
+                shard,
+            )
+            .await?;
+            assert_eq!(advanced.next_shard, Some(shard.next_index()));
+            assert_eq!(advanced.shard_count, Some(shard.count()));
+            Some(shard)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let run = database::queries::runs::insert_run(
         connection,
         &database::queries::runs::NewRun {
@@ -1449,7 +1580,13 @@ async fn start_slot_run_in_tx(
         let name = raw_name
             .parse::<database::types::JobName>()
             .unwrap_or_else(|_| unreachable!("kind:target_name is always a valid job_name"));
-        let base = serde_json::json!({ "duration_seconds": duration_seconds });
+        let mut base = serde_json::json!({ "duration_seconds": duration_seconds });
+        if let Some(shard) = assigned_shard
+            && !target_scope_has_shard_flag(target, parsed_config.as_ref())
+        {
+            base["shard_index"] = serde_json::json!(shard.index().get());
+            base["shard_count"] = serde_json::json!(shard.count().get());
+        }
         let spec_json = crate::runs::enrich_batch_spec(&base, target, parsed_config.as_ref());
         new_jobs.push(database::queries::runs::NewJob {
             run_id: run.id,
@@ -1466,7 +1603,12 @@ async fn start_slot_run_in_tx(
 
     let jobs = database::queries::runs::insert_jobs(connection, &new_jobs).await?;
     let active_slot = database::queries::schedules::activate_slot(
-        connection, slot.id, run.id, starts_at, ends_at,
+        connection,
+        slot.id,
+        run.id,
+        starts_at,
+        ends_at,
+        assigned_shard,
     )
     .await?;
     database::queries::schedules::notify_run_changed(connection, run.id).await?;
@@ -2027,7 +2169,7 @@ memory_mib = 1024
             &harness.pool,
             crate::schedules::CreateScheduleRequest {
                 project_public_id: harness.project_public_id,
-                kind: database::types::BatchKind::Fuzz,
+                kind: crate::schedules::ScheduleKindRequest::Fuzz,
                 capacity_unit: "worker-sp".parse().unwrap(),
                 days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
                 start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(1, 0).unwrap(),
@@ -2252,7 +2394,7 @@ memory_mib = 1024
             &harness.pool,
             crate::schedules::CreateScheduleRequest {
                 project_public_id: harness.project_public_id,
-                kind: database::types::BatchKind::Fuzz,
+                kind: crate::schedules::ScheduleKindRequest::Fuzz,
                 capacity_unit: "unit-cancel".parse().unwrap(),
                 days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
                 start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(1, 0).unwrap(),
@@ -2695,7 +2837,7 @@ memory_mib = 4096
             &harness.pool,
             crate::schedules::CreateScheduleRequest {
                 project_public_id: harness.project_public_id,
-                kind: database::types::BatchKind::Mutation,
+                kind: crate::schedules::ScheduleKindRequest::Mutation { shard_count: None },
                 capacity_unit: "unit-mut".parse().unwrap(),
                 days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
                 start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(3, 0).unwrap(),
@@ -2719,7 +2861,7 @@ memory_mib = 4096
             &harness.pool,
             crate::schedules::UpdateScheduleRequest {
                 public_id: schedule.schedule.public_id,
-                kind: database::types::BatchKind::Mutation,
+                kind: crate::schedules::ScheduleKindRequest::Mutation { shard_count: None },
                 capacity_unit: "unit-mut".parse().unwrap(),
                 days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
                 start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(4, 0).unwrap(),
@@ -2762,7 +2904,7 @@ memory_mib = 4096
             &harness.pool,
             crate::schedules::CreateScheduleRequest {
                 project_public_id: harness.project_public_id,
-                kind: database::types::BatchKind::Fuzz,
+                kind: crate::schedules::ScheduleKindRequest::Fuzz,
                 capacity_unit: "unit-disabled".parse().unwrap(),
                 days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
                 start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(5, 0).unwrap(),
@@ -2805,7 +2947,7 @@ memory_mib = 4096
             &harness.pool,
             crate::schedules::UpdateScheduleRequest {
                 public_id: schedule.schedule.public_id,
-                kind: database::types::BatchKind::Fuzz,
+                kind: crate::schedules::ScheduleKindRequest::Fuzz,
                 capacity_unit: "unit-disabled".parse().unwrap(),
                 days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
                 start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(6, 0).unwrap(),
@@ -2822,5 +2964,585 @@ memory_mib = 4096
         harness.set_now(utc(2026, time::Month::December, 20, 2, 0, 0));
         let ticked = harness.tick().await;
         assert_eq!(ticked.materialized, 0);
+    }
+
+    async fn sync_mutation_config(harness: &Harness) {
+        let toml = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "alpha"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/usr/local/bin/fuzz_alpha"
+default_duration_seconds = 60
+cpu_millicores = 1000
+memory_mib = 1024
+
+[[mutation_targets]]
+name = "mut-core"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+tool = "cargo_mutants"
+package = "core"
+scope = ["--jobs", "2"]
+default_duration_seconds = 3600
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 4096
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), toml)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+    }
+
+    #[tokio::test]
+    async fn mutation_schedule_rotates_shards_across_full_cycle_and_wraps_cleanly() {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
+        sync_mutation_config(&harness).await;
+
+        let created = crate::schedules::create_schedule(
+            &harness.pool,
+            crate::schedules::CreateScheduleRequest {
+                project_public_id: harness.project_public_id,
+                kind: crate::schedules::ScheduleKindRequest::Mutation { shard_count: None },
+                capacity_unit: "unit-shard-cycle".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(2, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(7200).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::CreateScheduleOutcome::Created { schedule, materialized_slots } =
+            created
+        else {
+            panic!("expected mutation schedule created, got {created:?}");
+        };
+        assert_eq!(
+            schedule.schedule.shard_count,
+            Some(database::types::MutationShardCount::DEFAULT),
+        );
+        assert_eq!(schedule.schedule.next_shard, Some(database::types::MutationShardIndex::ZERO));
+        let initial_coverage = schedule.shard_coverage.expect("mutation schedule has coverage");
+        assert_eq!(initial_coverage.shard_count.get(), 7);
+        assert_eq!(initial_coverage.next_shard.get(), 0);
+        assert_eq!(initial_coverage.recent_slots_count, 0);
+        assert_eq!(initial_coverage.covered_shards, Vec::new());
+        assert!(materialized_slots.len() >= 8);
+        assert!(
+            materialized_slots
+                .iter()
+                .all(|slot| slot.slot.shard_index.is_none() && slot.slot.shard_count.is_none())
+        );
+
+        let mut observed_shards = Vec::new();
+        for night in 0_i16..8_i16 {
+            let slot_public_id = materialized_slots[usize::try_from(night).unwrap()].slot.public_id;
+            let day = u8::try_from(17 + night).unwrap();
+            harness.set_now(utc(2026, time::Month::December, day, 2, 0, 0));
+            let started = harness.tick().await;
+            assert_eq!(started.slots_started, 1);
+
+            let detail =
+                match crate::schedules::get_slot(&harness.pool, slot_public_id).await.unwrap() {
+                    crate::schedules::GetSlotOutcome::Found(detail) => detail,
+                    crate::schedules::GetSlotOutcome::NotFound => panic!("slot missing"),
+                };
+            let expected_shard = night % 7;
+            assert_eq!(
+                detail.slot.slot.shard_index.map(database::types::MutationShardIndex::get),
+                Some(expected_shard),
+            );
+            assert_eq!(
+                detail.slot.slot.shard_count.map(database::types::MutationShardCount::get),
+                Some(7),
+            );
+            assert_eq!(detail.jobs.len(), 1);
+            assert_eq!(detail.jobs[0].spec_json["shard_index"], expected_shard);
+            assert_eq!(detail.jobs[0].spec_json["shard_count"], 7);
+            observed_shards.push(expected_shard);
+
+            let expected_next = (expected_shard + 1) % 7;
+            let current =
+                match crate::schedules::get_schedule(&harness.pool, schedule.schedule.public_id)
+                    .await
+                    .unwrap()
+                {
+                    crate::schedules::GetScheduleOutcome::Found(view) => view,
+                    crate::schedules::GetScheduleOutcome::NotFound => panic!("schedule missing"),
+                };
+            assert_eq!(
+                current.schedule.next_shard.map(database::types::MutationShardIndex::get),
+                Some(expected_next),
+            );
+            let coverage = current.shard_coverage.expect("mutation schedule coverage");
+            let expected_recent = u16::try_from((night + 1).min(7)).unwrap();
+            assert_eq!(coverage.recent_slots_count, expected_recent);
+            assert_eq!(coverage.covered_shards.len(), usize::from(expected_recent));
+
+            harness.set_now(utc(2026, time::Month::December, day, 4, 0, 0));
+            let ended = harness.tick().await;
+            assert_eq!(ended.slots_completed, 1);
+        }
+
+        assert_eq!(observed_shards, vec![0, 1, 2, 3, 4, 5, 6, 0]);
+        let final_schedule =
+            match crate::schedules::get_schedule(&harness.pool, schedule.schedule.public_id)
+                .await
+                .unwrap()
+            {
+                crate::schedules::GetScheduleOutcome::Found(view) => view,
+                crate::schedules::GetScheduleOutcome::NotFound => panic!("schedule missing"),
+            };
+        let final_coverage = final_schedule.shard_coverage.expect("final coverage");
+        let covered: Vec<i16> = final_coverage
+            .covered_shards
+            .iter()
+            .copied()
+            .map(database::types::MutationShardIndex::get)
+            .collect();
+        assert_eq!(covered, vec![0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(final_coverage.next_shard.get(), 1);
+    }
+
+    #[tokio::test]
+    async fn mutation_sharding_handles_kill_at_end_cancel_edits_and_leaves_fuzz_unaffected() {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
+        sync_mutation_config(&harness).await;
+
+        let fuzz_ok = crate::schedules::create_schedule(
+            &harness.pool,
+            crate::schedules::CreateScheduleRequest {
+                project_public_id: harness.project_public_id,
+                kind: crate::schedules::ScheduleKindRequest::Fuzz,
+                capacity_unit: "unit-fuzz-noshard".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(2, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3600).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::CreateScheduleOutcome::Created {
+            schedule: fuzz_sched,
+            materialized_slots: fuzz_slots,
+        } = fuzz_ok
+        else {
+            panic!("expected fuzz schedule created");
+        };
+        assert!(fuzz_sched.schedule.shard_count.is_none());
+        assert!(fuzz_sched.schedule.next_shard.is_none());
+        assert!(fuzz_sched.shard_coverage.is_none());
+
+        let mut_created = crate::schedules::create_schedule(
+            &harness.pool,
+            crate::schedules::CreateScheduleRequest {
+                project_public_id: harness.project_public_id,
+                kind: crate::schedules::ScheduleKindRequest::Mutation {
+                    shard_count: Some(database::types::MutationShardCount::new(3).unwrap()),
+                },
+                capacity_unit: "unit-mut-edge".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(2, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3600).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::CreateScheduleOutcome::Created {
+            schedule: mut_sched,
+            materialized_slots: mut_slots,
+        } = mut_created
+        else {
+            panic!("expected mutation schedule created");
+        };
+
+        let cancelled_night2 =
+            crate::schedules::cancel_slot(&harness.pool, mut_slots[1].slot.public_id)
+                .await
+                .unwrap();
+        assert!(matches!(cancelled_night2, crate::schedules::CancelSlotOutcome::Cancelled(_)));
+
+        harness.set_now(utc(2026, time::Month::December, 17, 2, 0, 0));
+        let ticked = harness.tick().await;
+        assert_eq!(ticked.slots_started, 2);
+
+        let fuzz_detail =
+            match crate::schedules::get_slot(&harness.pool, fuzz_slots[0].slot.public_id)
+                .await
+                .unwrap()
+            {
+                crate::schedules::GetSlotOutcome::Found(detail) => detail,
+                crate::schedules::GetSlotOutcome::NotFound => panic!("fuzz slot missing"),
+            };
+        assert!(fuzz_detail.slot.slot.shard_index.is_none());
+        assert!(fuzz_detail.slot.slot.shard_count.is_none());
+        assert!(fuzz_detail.jobs[0].spec_json.get("shard_index").is_none());
+        assert!(fuzz_detail.jobs[0].spec_json.get("shard_count").is_none());
+
+        let mut_detail =
+            match crate::schedules::get_slot(&harness.pool, mut_slots[0].slot.public_id)
+                .await
+                .unwrap()
+            {
+                crate::schedules::GetSlotOutcome::Found(detail) => detail,
+                crate::schedules::GetSlotOutcome::NotFound => panic!("mut slot missing"),
+            };
+        assert_eq!(
+            mut_detail.slot.slot.shard_index.map(database::types::MutationShardIndex::get),
+            Some(0),
+        );
+        assert_eq!(
+            mut_detail.slot.slot.shard_count.map(database::types::MutationShardCount::get),
+            Some(3),
+        );
+
+        harness.set_now(utc(2026, time::Month::December, 17, 3, 0, 0));
+        let ended = harness.tick().await;
+        assert_eq!(ended.slots_completed, 2);
+
+        let kept_cursor = crate::schedules::update_schedule(
+            &harness.pool,
+            crate::schedules::UpdateScheduleRequest {
+                public_id: mut_sched.schedule.public_id,
+                kind: crate::schedules::ScheduleKindRequest::Mutation {
+                    shard_count: Some(database::types::MutationShardCount::new(3).unwrap()),
+                },
+                capacity_unit: "unit-mut-edge".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(5, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3600).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::UpdateScheduleOutcome::Updated {
+            schedule: after_time_edit,
+            materialized_slots: next_slots,
+        } = kept_cursor
+        else {
+            panic!("expected schedule updated");
+        };
+        assert_eq!(
+            after_time_edit.schedule.next_shard.map(database::types::MutationShardIndex::get),
+            Some(1),
+        );
+
+        let night3 = next_slots
+            .iter()
+            .find(|slot| {
+                slot.slot.schedule_date
+                    == Some(
+                        time::Date::from_calendar_date(2026, time::Month::December, 19).unwrap(),
+                    )
+            })
+            .expect("night 3 slot present");
+        harness.set_now(utc(2026, time::Month::December, 19, 5, 0, 0));
+        let started_night3 =
+            crate::schedules::start_slot_now(&harness.pool, night3.slot.public_id).await.unwrap();
+        let crate::schedules::StartSlotNowOutcome::Started { slot: started_slot, .. } =
+            started_night3
+        else {
+            panic!("expected night 3 started");
+        };
+        assert_eq!(
+            started_slot.slot.shard_index.map(database::types::MutationShardIndex::get),
+            Some(1),
+        );
+        assert_eq!(
+            started_slot.slot.shard_count.map(database::types::MutationShardCount::get),
+            Some(3),
+        );
+
+        let changed_count = crate::schedules::update_schedule(
+            &harness.pool,
+            crate::schedules::UpdateScheduleRequest {
+                public_id: mut_sched.schedule.public_id,
+                kind: crate::schedules::ScheduleKindRequest::Mutation {
+                    shard_count: Some(database::types::MutationShardCount::new(5).unwrap()),
+                },
+                capacity_unit: "unit-mut-edge".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(5, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3600).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::UpdateScheduleOutcome::Updated { schedule: resized, .. } =
+            changed_count
+        else {
+            panic!("expected resized schedule");
+        };
+        assert_eq!(
+            resized.schedule.shard_count.map(database::types::MutationShardCount::get),
+            Some(5),
+        );
+        assert_eq!(
+            resized.schedule.next_shard.map(database::types::MutationShardIndex::get),
+            Some(0),
+        );
+
+        let ad_hoc = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Mutation,
+                capacity_unit: "unit-adhoc-mut".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 19, 5, 0, 0),
+                ends_at: utc(2026, time::Month::December, 19, 6, 0, 0),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::BookSlotOutcome::Booked(ad_hoc_slot) = ad_hoc else {
+            panic!("expected ad-hoc slot booked");
+        };
+        let ad_hoc_started =
+            crate::schedules::start_slot_now(&harness.pool, ad_hoc_slot.slot.public_id)
+                .await
+                .unwrap();
+        let crate::schedules::StartSlotNowOutcome::Started { slot: ad_hoc_active, jobs, .. } =
+            ad_hoc_started
+        else {
+            panic!("expected ad-hoc slot started");
+        };
+        assert!(ad_hoc_active.slot.shard_index.is_none());
+        assert!(ad_hoc_active.slot.shard_count.is_none());
+        assert!(jobs[0].spec_json.get("shard_index").is_none());
+    }
+
+    #[tokio::test]
+    async fn explicit_scope_shard_omits_metadata_and_previous_job_isolates_shards() {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
+        harness
+            .client
+            .batch_execute(
+                "INSERT INTO pairing_tokens (
+                   token_sha256, labels, created_at, expires_at, consumed_at
+                 ) VALUES (
+                   decode(repeat('44', 32), 'hex'),
+                   ARRAY[]::text[],
+                   '2026-12-16 00:00:00+00',
+                   '2026-12-16 01:00:00+00',
+                   '2026-12-16 00:05:00+00'
+                 );
+                 INSERT INTO workers (
+                   name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
+                   memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
+                   cap_docker, cap_attic, labels, max_concurrency, paused, accepting_work,
+                   created_at, last_heartbeat_at, revoked_at
+                 )
+                 SELECT
+                   'worker-shard-test', id, decode(repeat('55', 32), 'hex'), 'online', 'linux',
+                   'x86_64', 8, 16384, 102400, TRUE, TRUE, TRUE, FALSE, TRUE, ARRAY[]::text[],
+                   4, FALSE, TRUE, '2026-12-16 00:05:00+00', '2026-12-16 00:05:00+00', NULL
+                 FROM pairing_tokens WHERE consumed_at IS NOT NULL;",
+            )
+            .await
+            .unwrap();
+        let toml = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "mut-rotated"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+tool = "cargo_mutants"
+package = "core"
+scope = ["--jobs", "2"]
+default_duration_seconds = 3600
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 4096
+
+[[mutation_targets]]
+name = "mut-pinned"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+tool = "cargo_mutants"
+package = "pinned"
+scope = ["--shard", "1/4", "--jobs", "2"]
+default_duration_seconds = 3600
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 4096
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), toml)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+
+        let created = crate::schedules::create_schedule(
+            &harness.pool,
+            crate::schedules::CreateScheduleRequest {
+                project_public_id: harness.project_public_id,
+                kind: crate::schedules::ScheduleKindRequest::Mutation {
+                    shard_count: Some(database::types::MutationShardCount::new(2).unwrap()),
+                },
+                capacity_unit: "unit-explicit-scope".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(2, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3600).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::CreateScheduleOutcome::Created { materialized_slots, .. } = created
+        else {
+            panic!("expected schedule created");
+        };
+
+        let mut rotated_jobs = Vec::new();
+        for (night, materialized) in materialized_slots.iter().enumerate().take(3) {
+            let slot_id = materialized.slot.public_id;
+            let day = u8::try_from(17 + night).unwrap();
+            harness.set_now(utc(2026, time::Month::December, day, 2, 0, 0));
+            let started = harness.tick().await;
+            assert_eq!(started.slots_started, 1);
+
+            let detail = match crate::schedules::get_slot(&harness.pool, slot_id).await.unwrap() {
+                crate::schedules::GetSlotOutcome::Found(detail) => detail,
+                crate::schedules::GetSlotOutcome::NotFound => panic!("slot missing"),
+            };
+            let rotated = detail
+                .jobs
+                .iter()
+                .find(|job| &*job.name == "mutation:mut-rotated")
+                .expect("mut-rotated job present")
+                .clone();
+            let pinned = detail
+                .jobs
+                .iter()
+                .find(|job| &*job.name == "mutation:mut-pinned")
+                .expect("mut-pinned job present");
+            assert_eq!(rotated.spec_json["shard_index"], night % 2);
+            assert_eq!(rotated.spec_json["shard_count"], 2);
+            assert!(pinned.spec_json.get("shard_index").is_none());
+            assert!(pinned.spec_json.get("shard_count").is_none());
+            rotated_jobs.push(rotated);
+
+            let run_id = *detail.run.unwrap().id;
+            harness
+                .client
+                .batch_execute(&format!(
+                    "UPDATE jobs
+                     SET state = 'leased',
+                         attempt = 1,
+                         worker_id = (SELECT id FROM workers WHERE name = 'worker-shard-test'),
+                         lease_id = 1,
+                         lease_expires_at = '2026-12-{day:02} 02:05:00+00',
+                         updated_at = '2026-12-{day:02} 02:01:00+00'
+                     WHERE run_id = {run_id};
+                     UPDATE jobs
+                     SET state = 'running',
+                         started_at = '2026-12-{day:02} 02:02:00+00',
+                         updated_at = '2026-12-{day:02} 02:02:00+00'
+                     WHERE run_id = {run_id};
+                     UPDATE jobs
+                     SET state = 'succeeded',
+                         lease_expires_at = NULL,
+                         finished_at = '2026-12-{day:02} 02:30:00+00',
+                         exit_code = 0,
+                         updated_at = '2026-12-{day:02} 02:30:00+00'
+                     WHERE run_id = {run_id};",
+                ))
+                .await
+                .unwrap();
+            harness.set_now(utc(2026, time::Month::December, day, 3, 0, 0));
+            let ended = harness.tick().await;
+            assert_eq!(ended.slots_completed, 1);
+        }
+
+        let ad_hoc = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Mutation,
+                capacity_unit: "unit-explicit-scope".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 20, 4, 0, 0),
+                ends_at: utc(2026, time::Month::December, 20, 5, 0, 0),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::BookSlotOutcome::Booked(ad_hoc_slot) = ad_hoc else {
+            panic!("expected ad-hoc slot booked");
+        };
+        harness.set_now(utc(2026, time::Month::December, 20, 4, 0, 0));
+        let ad_hoc_started =
+            crate::schedules::start_slot_now(&harness.pool, ad_hoc_slot.slot.public_id)
+                .await
+                .unwrap();
+        let crate::schedules::StartSlotNowOutcome::Started { jobs: ad_hoc_jobs, .. } =
+            ad_hoc_started
+        else {
+            panic!("expected ad-hoc slot started");
+        };
+        let ad_hoc_rotated = ad_hoc_jobs
+            .into_iter()
+            .find(|job| &*job.name == "mutation:mut-rotated")
+            .expect("ad-hoc mut-rotated job");
+
+        let project_id = rotated_jobs[0].id;
+        assert!(*project_id > 0);
+        let project_row = harness
+            .pool
+            .read(async move |connection| {
+                database::queries::projects::get_by_public_id(connection, harness.project_public_id)
+                    .await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let job_0 = rotated_jobs[0].clone();
+        let job_1 = rotated_jobs[1].clone();
+        let job_2 = rotated_jobs[2].clone();
+        let (prev_for_1, prev_for_2, prev_for_ad_hoc) = harness
+            .pool
+            .read(async move |connection| {
+                let p1 = database::queries::runs::previous_mutation_job(
+                    connection,
+                    project_row.id,
+                    &job_1,
+                )
+                .await?;
+                let p2 = database::queries::runs::previous_mutation_job(
+                    connection,
+                    project_row.id,
+                    &job_2,
+                )
+                .await?;
+                let p_adhoc = database::queries::runs::previous_mutation_job(
+                    connection,
+                    project_row.id,
+                    &ad_hoc_rotated,
+                )
+                .await?;
+                Ok((p1, p2, p_adhoc))
+            })
+            .await
+            .unwrap();
+        assert_eq!(prev_for_1, None);
+        assert_eq!(prev_for_2.map(|row| row.id), Some(job_0.id));
+        assert_eq!(prev_for_ad_hoc, None);
     }
 }

@@ -6,6 +6,11 @@ pub const MINUTE_OF_DAY_MIN: i16 = 0;
 pub const MINUTE_OF_DAY_MAX: i16 = 1_439;
 pub const SCHEDULE_DURATION_SECONDS_MIN: i32 = 1;
 pub const SCHEDULE_DURATION_SECONDS_MAX: i32 = 86_400;
+pub const MUTATION_SHARD_COUNT_MIN: i16 = 1;
+pub const MUTATION_SHARD_COUNT_MAX: i16 = 31;
+pub const MUTATION_SHARD_COUNT_DEFAULT: i16 = 7;
+pub const MUTATION_SHARD_INDEX_MIN: i16 = 0;
+pub const MUTATION_SHARD_INDEX_MAX: i16 = MUTATION_SHARD_COUNT_MAX - 1;
 
 const _: () = assert!(CAPACITY_UNIT_ID_BYTES_MAX > 0);
 const _: () = assert!(IANA_TIME_ZONE_BYTES_MAX > 0);
@@ -15,6 +20,12 @@ const _: () = assert!(MINUTE_OF_DAY_MIN == 0);
 const _: () = assert!(MINUTE_OF_DAY_MAX == 24 * 60 - 1);
 const _: () = assert!(SCHEDULE_DURATION_SECONDS_MIN == 1);
 const _: () = assert!(SCHEDULE_DURATION_SECONDS_MAX == 24 * 60 * 60);
+const _: () = assert!(MUTATION_SHARD_COUNT_MIN == 1);
+const _: () = assert!(MUTATION_SHARD_COUNT_MAX == 31);
+const _: () = assert!(MUTATION_SHARD_COUNT_DEFAULT >= MUTATION_SHARD_COUNT_MIN);
+const _: () = assert!(MUTATION_SHARD_COUNT_DEFAULT <= MUTATION_SHARD_COUNT_MAX);
+const _: () = assert!(MUTATION_SHARD_INDEX_MIN == 0);
+const _: () = assert!(MUTATION_SHARD_INDEX_MAX == 30);
 
 #[derive(
     Debug,
@@ -620,5 +631,197 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::ScheduleDurationSeco
                 bytes,
             )?;
         Self::try_from(raw).map_err(Into::into)
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::MutationShardCount)]
+pub struct MutationShardCount(i16);
+
+impl MutationShardCount {
+    pub const DEFAULT: Self = Self(MUTATION_SHARD_COUNT_DEFAULT);
+
+    pub const fn new(count: i16) -> Result<Self, ScheduleValueError> {
+        if count < MUTATION_SHARD_COUNT_MIN || count > MUTATION_SHARD_COUNT_MAX {
+            return Err(ScheduleValueError("shard_count must be within 1..=31"));
+        }
+        Ok(Self(count))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> i16 {
+        self.0
+    }
+}
+
+impl TryFrom<i16> for MutationShardCount {
+    type Error = ScheduleValueError;
+
+    fn try_from(value: i16) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::MutationShardCount, diesel::pg::Pg>
+    for MutationShardCount
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
+            &self.0,
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::MutationShardCount, diesel::pg::Pg>
+    for MutationShardCount
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let raw: i16 =
+            diesel::deserialize::FromSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        Self::try_from(raw).map_err(Into::into)
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::MutationShardIndex)]
+pub struct MutationShardIndex(i16);
+
+impl MutationShardIndex {
+    pub const ZERO: Self = Self(0);
+
+    pub const fn new(index: i16) -> Result<Self, ScheduleValueError> {
+        if index < MUTATION_SHARD_INDEX_MIN || index > MUTATION_SHARD_INDEX_MAX {
+            return Err(ScheduleValueError("shard_index must be within 0..=30"));
+        }
+        Ok(Self(index))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> i16 {
+        self.0
+    }
+
+    #[must_use]
+    pub const fn next_wrapping(self, count: MutationShardCount) -> Self {
+        assert!(count.0 >= MUTATION_SHARD_COUNT_MIN);
+        assert!(count.0 <= MUTATION_SHARD_COUNT_MAX);
+        assert!(self.0 >= MUTATION_SHARD_INDEX_MIN);
+        assert!(self.0 < count.0);
+        let next = self.0 + 1;
+        let result = if next >= count.0 { Self(0) } else { Self(next) };
+        assert!(result.0 >= MUTATION_SHARD_INDEX_MIN);
+        assert!(result.0 < count.0);
+        result
+    }
+}
+
+impl TryFrom<i16> for MutationShardIndex {
+    type Error = ScheduleValueError;
+
+    fn try_from(value: i16) -> Result<Self, Self::Error> {
+        Self::new(value)
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::MutationShardIndex, diesel::pg::Pg>
+    for MutationShardIndex
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::to_sql(
+            &self.0,
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::MutationShardIndex, diesel::pg::Pg>
+    for MutationShardIndex
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let raw: i16 =
+            diesel::deserialize::FromSql::<diesel::sql_types::SmallInt, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        Self::try_from(raw).map_err(Into::into)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MutationShard {
+    index: MutationShardIndex,
+    count: MutationShardCount,
+}
+
+impl MutationShard {
+    pub const fn new(
+        index: MutationShardIndex,
+        count: MutationShardCount,
+    ) -> Result<Self, ScheduleValueError> {
+        if index.get() >= count.get() {
+            return Err(ScheduleValueError("shard_index must be strictly less than shard_count"));
+        }
+        Ok(Self { index, count })
+    }
+
+    #[must_use]
+    pub const fn initial(count: MutationShardCount) -> Self {
+        assert!(count.0 >= MUTATION_SHARD_COUNT_MIN);
+        assert!(count.0 <= MUTATION_SHARD_COUNT_MAX);
+        Self { index: MutationShardIndex::ZERO, count }
+    }
+
+    #[must_use]
+    pub fn from_spec_json(spec_json: &serde_json::Value) -> Option<Self> {
+        let raw_index = i16::try_from(spec_json["shard_index"].as_u64()?).ok()?;
+        let raw_count = i16::try_from(spec_json["shard_count"].as_u64()?).ok()?;
+        let index = MutationShardIndex::new(raw_index).ok()?;
+        let count = MutationShardCount::new(raw_count).ok()?;
+        Self::new(index, count).ok()
+    }
+
+    #[must_use]
+    pub const fn index(self) -> MutationShardIndex {
+        self.index
+    }
+
+    #[must_use]
+    pub const fn count(self) -> MutationShardCount {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn next_index(self) -> MutationShardIndex {
+        self.index.next_wrapping(self.count)
     }
 }

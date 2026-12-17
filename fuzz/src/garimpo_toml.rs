@@ -95,6 +95,18 @@ pub fn run(data: &[u8]) {
                 assert!(target.memory_mib() <= project_config::MEMORY_MIB_MAX);
             }
 
+            if let Some(diff) = config.mutation_diff() {
+                assert!(
+                    config.mutation_targets().iter().any(|target| target.name() == diff.target())
+                );
+                assert!(
+                    diff.timeout_seconds() >= project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MIN
+                );
+                assert!(
+                    diff.timeout_seconds() <= project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX
+                );
+            }
+
             assert_eq!(seen_names.len(), total);
             let encoded = serde_json::to_string(&config)
                 .unwrap_or_else(|error| unreachable!("ProjectConfig always serializes: {error}"));

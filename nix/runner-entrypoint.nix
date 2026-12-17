@@ -656,6 +656,29 @@ let
       mutants_out="$run_tmp/mutants-out"
       mkdir --parents -- "$mutants_out"
 
+      if [ -L "$report_dir/changes.diff" ]; then
+        die 1 "refusing symlink mutation diff file: $report_dir/changes.diff"
+      fi
+      if [ -L "$report_dir/src" ]; then
+        die 1 "refusing symlink mutation source directory: $report_dir/src"
+      fi
+      if [ -d "$report_dir/src" ]; then
+        if find -P "$report_dir/src" \( -type l -o \( ! -type f -a ! -type d \) \) \
+          -print -quit | grep --quiet .; then
+          die 1 "refusing symlink or special file inside mutation source directory: $report_dir/src"
+        fi
+        staged_src="$run_tmp/src"
+        cp --recursive --no-dereference --no-preserve=ownership -- "$report_dir/src" "$staged_src"
+        chmod --recursive u+rwX,go-rwx -- "$staged_src"
+        if [ -f "$PWD/.cargo/config.toml" ] && [ ! -L "$PWD/.cargo/config.toml" ]; then
+          cargo_home="$run_tmp/cargo-home"
+          mkdir --parents -- "$cargo_home"
+          cp --no-dereference -- "$PWD/.cargo/config.toml" "$cargo_home/config.toml"
+          export CARGO_HOME="$cargo_home"
+        fi
+        cd "$staged_src"
+      fi
+
       if is_cargo_mutants_cmd "$@"; then
         cargo_bin="$1"
         shift 2
@@ -803,7 +826,12 @@ let
     done
 
     if [ -n "''${MOCK_ARGS_LOG:-}" ]; then
-      printf 'out=%s\nargs=%s\n' "$out_dir" "$args_seen" > "$MOCK_ARGS_LOG"
+      exec_ok="no"
+      if [ -n "''${MOCK_CHECK_EXEC:-}" ] && [ -x "$MOCK_CHECK_EXEC" ]; then
+        exec_ok="yes"
+      fi
+      printf 'out=%s\nargs=%s\npwd=%s\ncargo_home=%s\nexec_ok=%s\n' \
+        "$out_dir" "$args_seen" "$PWD" "''${CARGO_HOME:-}" "$exec_ok" > "$MOCK_ARGS_LOG"
     fi
 
     case "''${MOCK_MODE:-nested}" in
@@ -1202,6 +1230,92 @@ let
             fail "partial outcomes.json not copied on SIGTERM"
         }
 
+        test_mutation_staged_source_and_cargo_home() {
+          local root data tmp img_ws args_log status=0
+          root="$(mktemp --directory "$NIX_BUILD_TOP/mutants-staged.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          img_ws="$root/image-workspace"
+          args_log="$root/args.log"
+          mkdir --parents "$data/projects/elo/reports/mut-diff-1/src/src" \
+            "$data/projects/elo/reports/mut-diff-1/src/scripts" \
+            "$tmp" "$img_ws/.cargo"
+          printf '[source.crates-io]\nreplace-with = "vendored-sources"\n' \
+            > "$img_ws/.cargo/config.toml"
+          printf 'pub fn pr_code() -> u32 { 42 }\n' \
+            > "$data/projects/elo/reports/mut-diff-1/src/src/lib.rs"
+          printf 'exit 0\n' \
+            > "$data/projects/elo/reports/mut-diff-1/src/scripts/helper.sh"
+          chmod 755 "$data/projects/elo/reports/mut-diff-1/src/scripts/helper.sh"
+          printf -- '--- a/src/lib.rs\n+++ b/src/lib.rs\n' \
+            > "$data/projects/elo/reports/mut-diff-1/changes.diff"
+
+          (
+            cd "$img_ws"
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="mut-diff-1" \
+            GARIMPO_PROJECT="elo" \
+            GARIMPO_TARGET="elo-mutants" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+            MOCK_MODE="flat" \
+            MOCK_ARGS_LOG="$args_log" \
+            MOCK_CHECK_EXEC="scripts/helper.sh" \
+              garimpo-job-run ${mockMutants} \
+                --in-diff "$data/projects/elo/reports/mut-diff-1/changes.diff"
+          ) || status=$?
+
+          assert_eq "$status" "0" "staged mutation diff exit code"
+          grep --quiet --extended-regexp "^pwd=$tmp/garimpo-run\.[^/]+/src$" "$args_log" ||
+            fail "staged mutation did not cd into isolated src copy"
+          grep --quiet --extended-regexp "^cargo_home=$tmp/garimpo-run\.[^/]+/cargo-home$" \
+            "$args_log" || fail "staged mutation did not propagate CARGO_HOME"
+          grep --quiet --fixed-strings -- "exec_ok=yes" "$args_log" ||
+            fail "staged mutation did not preserve executable bit on scripts/helper.sh"
+          grep --quiet --fixed-strings -- \
+            "--in-diff $data/projects/elo/reports/mut-diff-1/changes.diff" "$args_log" ||
+            fail "staged mutation did not forward --in-diff"
+          [ -f "$data/projects/elo/reports/mut-diff-1/outcomes.json" ] ||
+            fail "missing outcomes.json for staged mutation diff"
+
+          mkdir --parents "$data/projects/elo/reports/mut-diff-link/src"
+          ln -s "$img_ws/.cargo/config.toml" \
+            "$data/projects/elo/reports/mut-diff-link/src/escape"
+          status=0
+          (
+            cd "$img_ws"
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="mut-diff-link" \
+            GARIMPO_PROJECT="elo" \
+            GARIMPO_TARGET="elo-mutants" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+            MOCK_MODE="flat" \
+              garimpo-job-run ${mockMutants} > /dev/null 2>&1
+          ) || status=$?
+          assert_eq "$status" "1" "symlink inside staged src should fail with exit 1"
+
+          mkdir --parents "$data/projects/elo/reports/mut-diff-difflink"
+          ln -s "$img_ws/.cargo/config.toml" \
+            "$data/projects/elo/reports/mut-diff-difflink/changes.diff"
+          status=0
+          (
+            cd "$img_ws"
+            TMPDIR="$tmp" \
+            GARIMPO_RUN_ID="mut-diff-difflink" \
+            GARIMPO_PROJECT="elo" \
+            GARIMPO_TARGET="elo-mutants" \
+            GARIMPO_KIND="mutation" \
+            GARIMPO_COMMIT_SHA="a1b2c3d" \
+            GARIMPO_DATA_DIR="$data" \
+            MOCK_MODE="flat" \
+              garimpo-job-run ${mockMutants} > /dev/null 2>&1
+          ) || status=$?
+          assert_eq "$status" "1" "symlink changes.diff should fail with exit 1"
+        }
+
         test_invalid_inputs_never_touch_data() {
           local root data tmp long_target
           root="$(mktemp --directory "$NIX_BUILD_TOP/invalid.XXXXXX")"
@@ -1276,6 +1390,7 @@ let
         test_fuzz_sigterm_forwarding
         test_mutation_outputs_and_cargo_subcommand
         test_mutation_sigterm_forwarding
+        test_mutation_staged_source_and_cargo_home
         test_invalid_inputs_never_touch_data
 
         touch "$out"

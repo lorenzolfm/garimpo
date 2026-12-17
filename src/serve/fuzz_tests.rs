@@ -1816,7 +1816,7 @@ esac
     let manual = runs
         .trigger_run(bearer_request(
             crate::proto::RunsServiceTriggerRunRequest {
-                project_public_id: project.public_id,
+                project_public_id: project.public_id.clone(),
                 trigger_event: Some(crate::proto::RunTriggerEventChoice {
                     event: Some(crate::proto::run_trigger_event_choice::Event::Manual(())),
                 }),
@@ -1866,6 +1866,611 @@ esac
             .into_inner();
         assert_eq!(report.previous_run_id, if job.name == "renamed" { previous } else { None });
     }
+
+    std::fs::write(temp.path().join("partial"), "").unwrap();
+    std::fs::write(temp.path().join("inventory"), "[{},{},{},{},{}]").unwrap();
+    drop(std::fs::remove_file(temp.path().join("ready")));
+    drop(std::fs::remove_file(temp.path().join("stopped")));
+    let sharded_sched = schedules
+        .create_schedule(bearer_request(
+            crate::proto::CreateScheduleRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(crate::proto::BatchKindChoice {
+                    kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
+                }),
+                capacity_unit: "mutants-sharded".to_owned(),
+                days_of_week: Some(crate::proto::DaysOfWeek {
+                    monday: true,
+                    tuesday: true,
+                    wednesday: true,
+                    thursday: true,
+                    friday: true,
+                    saturday: true,
+                    sunday: true,
+                }),
+                start_minute_of_day: 60,
+                time_zone: "UTC".to_owned(),
+                duration_seconds: 3600,
+                enabled: true,
+                shard_count: Some(7),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let sched_public_id = sharded_sched.schedule.unwrap().public_id;
+    let first_slot = sharded_sched.materialized_slots[0].public_id.clone();
+    let sharded_started = schedules
+        .start_slot_now(bearer_request(
+            crate::proto::StartSlotNowRequest { public_id: first_slot },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let sharded_slot = sharded_started.slot.unwrap();
+    assert_eq!(sharded_slot.shard_index, Some(0));
+    assert_eq!(sharded_slot.shard_count, Some(7));
+    let sharded_run = sharded_started.run.unwrap();
+    let sharded_job_id = sharded_started.jobs[0].id;
+    wait_for_file(&temp.path().join("ready"), std::time::Duration::from_secs(10)).await;
+    let sharded_run_id = database::types::RunId::try_from(sharded_run.id).unwrap();
+    let sharded_stopped = db
+        .pool()
+        .write(async move |connection| {
+            database::queries::schedules::request_graceful_stop_for_run(
+                connection,
+                sharded_run_id,
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(sharded_stopped.moved_to_stopping, 1);
+    let sharded_done = wait_for_run_terminal(
+        &mut runs,
+        &admin_token,
+        &sharded_run.public_id,
+        std::time::Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(sharded_done.jobs[0].state, i32::from(crate::proto::JobState::Incomplete));
+    let sharded_args = std::fs::read_to_string(temp.path().join("args")).unwrap();
+    assert!(
+        sharded_args.contains("elo-mutants:main cargo mutants --package elo --shard 0/7 --jobs 2"),
+        "{sharded_args}",
+    );
+    let sharded_listed = runs
+        .list_mutation_jobs(bearer_request(
+            crate::proto::ListMutationJobsRequest {
+                scope: Some(crate::proto::list_mutation_jobs_request::Scope::RunId(sharded_run.id)),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    assert_eq!(sharded_listed[0].job_id, sharded_job_id);
+    assert_eq!(sharded_listed[0].shard_index, Some(0));
+    assert_eq!(sharded_listed[0].shard_count, Some(7));
+    let sharded_report = runs
+        .get_mutation_report(bearer_request(
+            crate::proto::GetMutationReportRequest { job_id: sharded_job_id, offset: 0 },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(sharded_report.previous_run_id, None);
+    assert_eq!(sharded_report.survivors[0].diff.as_deref(), Some("-a+b\n+a-b\n"));
+    let updated_sched = schedules
+        .get_schedule(crate::proto::GetScheduleRequest { public_id: sched_public_id })
+        .await
+        .unwrap()
+        .into_inner()
+        .schedule
+        .unwrap();
+    assert_eq!(updated_sched.next_shard, Some(1));
+    let updated_coverage = updated_sched.shard_coverage.unwrap();
+    assert_eq!(updated_coverage.recent_slots_count, 1);
+    assert_eq!(updated_coverage.covered_shards, vec![0]);
+
     shutdown.cancel();
     task.await.unwrap().unwrap();
+}
+
+async fn trigger_mutation_diff_pr(
+    runs: &mut RunsClient,
+    admin_token: &str,
+    project_public_id: &str,
+    base_sha: &str,
+    pr_num: u32,
+    head: &str,
+) -> crate::proto::DomainRun {
+    runs.trigger_run(bearer_request(
+        crate::proto::RunsServiceTriggerRunRequest {
+            project_public_id: project_public_id.to_owned(),
+            trigger_event: Some(crate::proto::RunTriggerEventChoice {
+                event: Some(crate::proto::run_trigger_event_choice::Event::PullRequest(())),
+            }),
+            ref_name: format!("refs/pull/{pr_num}/head"),
+            head_sha: head.to_owned(),
+            base_sha: Some(base_sha.to_owned()),
+            pr_number: Some(pr_num),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::TriggerJobInput {
+                name: "nix-eval".to_owned(),
+                kind: Some(crate::proto::JobKindChoice {
+                    kind: Some(crate::proto::job_kind_choice::Kind::NixEval(())),
+                }),
+                required_arch: Some(crate::proto::WorkerArchChoice {
+                    arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab".to_owned()],
+                spec_json: "{}".to_owned(),
+                ..Default::default()
+            }],
+        },
+        admin_token,
+    ))
+    .await
+    .unwrap()
+    .into_inner()
+    .run
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mutation_diff_runs_end_to_end_across_skip_advisory_blocking_and_timeout() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, mut projects, mut runs, admin_token) = connect_control_plane(&served).await;
+    let (project, _) = setup_fuzz_project(&mut projects, &admin_token).await;
+
+    let temp = TempDir::new("mutation-diff-e2e");
+    let git_root = temp.path().join("git");
+    let author = git_root.join("author");
+    let bare = git_root.join("lorenzolfm").join("fuzzdemo.git");
+    std::fs::create_dir_all(author.join("src")).unwrap();
+    std::fs::create_dir_all(git_root.join("lorenzolfm")).unwrap();
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> String {
+        let output = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    };
+    let make_garimpo_toml = |fail_on_survivor: bool, timeout_seconds: u32| {
+        format!(
+            r#"
+[project]
+slug = "fuzzdemo"
+repo_url = "https://github.com/lorenzolfm/fuzzdemo"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "demo-mutants"
+image = "ghcr.io/lorenzolfm/fuzzdemo-mutants:main"
+tool = "cargo_mutants"
+package = "fuzzdemo"
+scope = ["--jobs", "1"]
+default_duration_seconds = 600
+default_overrun_policy = "allow_overrun"
+cpu_millicores = 1000
+memory_mib = 1024
+
+[mutation_diff]
+enabled = true
+target = "demo-mutants"
+timeout_seconds = {timeout_seconds}
+fail_on_survivor = {fail_on_survivor}
+"#
+        )
+    };
+    run_git(&author, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(
+        author.join("Cargo.toml"),
+        "[package]\nname = \"fuzzdemo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    std::fs::write(author.join("ci.toml"), "[nix]\nenabled = false\n").unwrap();
+    std::fs::write(author.join("garimpo.toml"), make_garimpo_toml(false, 60)).unwrap();
+    std::fs::write(author.join("README.md"), "base\n").unwrap();
+    std::fs::write(author.join("src/lib.rs"), "pub fn add(a: i32, b: i32) -> i32 { a + b }\n")
+        .unwrap();
+    run_git(&author, &["add", "."]);
+    run_git(&author, &["commit", "--quiet", "-m", "base"]);
+    let base_sha = run_git(&author, &["rev-parse", "HEAD"]);
+
+    std::fs::write(author.join("README.md"), "docs update\n").unwrap();
+    run_git(&author, &["add", "README.md"]);
+    run_git(&author, &["commit", "--quiet", "-m", "docs only"]);
+    let docs_sha = run_git(&author, &["rev-parse", "HEAD"]);
+
+    std::fs::write(
+        author.join("src/lib.rs"),
+        "pub fn add(a: i32, b: i32) -> i32 { a.saturating_add(b) }\n",
+    )
+    .unwrap();
+    run_git(&author, &["add", "src/lib.rs"]);
+    run_git(&author, &["commit", "--quiet", "-m", "rust advisory"]);
+    let advisory_sha = run_git(&author, &["rev-parse", "HEAD"]);
+
+    std::fs::write(author.join("garimpo.toml"), make_garimpo_toml(true, 60)).unwrap();
+    run_git(&author, &["add", "garimpo.toml"]);
+    run_git(&author, &["commit", "--quiet", "-m", "rust blocking"]);
+    let blocking_sha = run_git(&author, &["rev-parse", "HEAD"]);
+
+    run_git(
+        &git_root,
+        &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+    );
+    run_git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    let nix_eval_stub = temp.path().join("nix-eval-jobs");
+    write_executable(&nix_eval_stub, "#!/bin/sh\nexit 0\n");
+
+    let podman = temp.path().join("podman");
+    write_executable(
+        &podman,
+        r#"#!/bin/sh
+set -eu
+root=$(dirname "$0")
+case "$1" in
+  run)
+    printf '%s\n' "$*" > "$root/args"
+    touch "$root/podman_called"
+    for arg in "$@"; do
+      case "$arg" in GARIMPO_RUN_ID=*) id=${arg#*=} ;; esac
+    done
+    dir="$root/data/projects/fuzzdemo/reports/$id"
+    test -s "$dir/changes.diff"
+    test -f "$dir/src/src/lib.rs"
+    cp "$dir/changes.diff" "$root/seen.diff"
+    mkdir -p "$dir/diff"
+    printf '%s\n' '-a.saturating_add(b)' '+0' > "$dir/diff/add.diff"
+    cp "$root/inventory" "$dir/mutants.json"
+    cp "$root/results" "$dir/outcomes.json"
+    ;;
+  inspect)
+    if test -f "$root/hang"; then echo 'running|0|false'; else echo 'exited|2|false'; fi
+    ;;
+  stop)
+    touch "$root/stopped"
+    ;;
+esac
+"#,
+    );
+
+    let results = serde_json::json!({
+        "outcomes": [
+            {"scenario": "Baseline", "summary": "Success"},
+            {
+                "scenario": {
+                    "Mutant": {
+                        "package": "fuzzdemo",
+                        "file": "src/lib.rs",
+                        "function": "add",
+                        "replacement": "0",
+                        "span": {
+                            "start": {"line": 1, "column": 37},
+                            "end": {"line": 1, "column": 56}
+                        }
+                    }
+                },
+                "summary": "MissedMutant",
+                "diff_path": "diff/add.diff"
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(temp.path().join("results"), &results).unwrap();
+    std::fs::write(temp.path().join("inventory"), "[{}]").unwrap();
+
+    let pairing = control
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: vec!["homelab".to_owned()],
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: Some("mut-diff-worker".to_owned()),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let state_dir = temp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let token_file = state_dir.join("pairing-token");
+    std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
+    let options = garimpo_worker::options::RunOptions {
+        server: served.grpc_url.clone(),
+        name: "mut-diff-worker".to_owned(),
+        state_dir,
+        token_file: Some(token_file),
+        github_token_file: None,
+        max_concurrency: std::num::NonZeroU16::MIN,
+        labels: Vec::new(),
+        command: vec!["true".to_owned()],
+        git_base_url: format!("file://{}", git_root.display()),
+        lease_ttl: std::time::Duration::from_secs(6),
+        job_timeout: std::time::Duration::from_secs(60),
+        nix_binary: nix_eval_stub.to_string_lossy().into_owned(),
+        nix_eval_jobs_binary: nix_eval_stub.to_string_lossy().into_owned(),
+        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        batch: Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Podman { binary: podman },
+            data_dir: temp.path().join("data"),
+        }),
+    };
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        options,
+        garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        std::time::Duration::from_millis(50),
+        shutdown.clone(),
+    ));
+    let (db, _close) = database_runtime::Database::build_with_budgeting(
+        served.test_database.database_url(),
+        crate::databases::COMMAND,
+        database::Budgeting::WhenScoped,
+    );
+
+    let docs_run = trigger_mutation_diff_pr(
+        &mut runs,
+        &admin_token,
+        &project.public_id,
+        &base_sha,
+        10,
+        &docs_sha,
+    )
+    .await;
+    let docs_done = wait_for_run_terminal(
+        &mut runs,
+        &admin_token,
+        &docs_run.public_id,
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(docs_done.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    let docs_mut = docs_done.jobs.iter().find(|job| job.name == "mutation-diff").unwrap();
+    assert_eq!(docs_mut.state, i32::from(crate::proto::JobState::Succeeded));
+    assert!(!temp.path().join("podman_called").exists(), "non-Rust diff must not invoke podman");
+    let docs_report = runs
+        .get_mutation_report(bearer_request(
+            crate::proto::GetMutationReportRequest { job_id: docs_mut.id, offset: 0 },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((docs_report.caught, docs_report.missed, docs_report.total), (0, 0, Some(0)));
+
+    let adv_run = trigger_mutation_diff_pr(
+        &mut runs,
+        &admin_token,
+        &project.public_id,
+        &base_sha,
+        11,
+        &advisory_sha,
+    )
+    .await;
+    let adv_done = wait_for_run_terminal(
+        &mut runs,
+        &admin_token,
+        &adv_run.public_id,
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(adv_done.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    let adv_mut = adv_done.jobs.iter().find(|job| job.name == "mutation-diff").unwrap();
+    assert_eq!(adv_mut.state, i32::from(crate::proto::JobState::Succeeded));
+    assert!(temp.path().join("podman_called").exists());
+    let args = std::fs::read_to_string(temp.path().join("args")).unwrap();
+    assert!(args.contains("--in-diff /data/projects/fuzzdemo/reports/"), "{args}");
+    let seen_diff = std::fs::read_to_string(temp.path().join("seen.diff")).unwrap();
+    assert!(seen_diff.contains("saturating_add"), "{seen_diff}");
+    let adv_report = runs
+        .get_mutation_report(bearer_request(
+            crate::proto::GetMutationReportRequest { job_id: adv_mut.id, offset: 0 },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((adv_report.caught, adv_report.missed, adv_report.total), (0, 1, Some(1)));
+    assert_eq!(adv_report.survivors[0].file, "src/lib.rs");
+    assert_eq!(adv_report.survivors[0].diff.as_deref(), Some("-a.saturating_add(b)\n+0\n"));
+    let adv_job_id = database::types::JobId::try_from(adv_mut.id).unwrap();
+    let adv_ctx = db
+        .pool()
+        .read(async move |conn| {
+            database::queries::ci_runs::get_job_check_context(conn, adv_job_id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        features::github::conclusion_for_job(
+            adv_ctx.project.mode,
+            &adv_ctx.job,
+            &adv_ctx.summary_json
+        ),
+        Some(features::github::CheckRunConclusion::Neutral),
+    );
+    let (_, adv_summary) = features::github::check_run_output_header(&adv_ctx);
+    assert!(adv_summary.contains("src/lib.rs:1:37"), "{adv_summary}");
+    assert_eq!(sentinel_findings(&served).await.len(), 0);
+    let project_mutations = runs
+        .list_mutation_jobs(bearer_request(
+            crate::proto::ListMutationJobsRequest {
+                scope: Some(crate::proto::list_mutation_jobs_request::Scope::ProjectId(project.id)),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    assert!(project_mutations.is_empty(), "PR mutation-diff must not leak into project mutants");
+    let run_mutations = runs
+        .list_mutation_jobs(bearer_request(
+            crate::proto::ListMutationJobsRequest {
+                scope: Some(crate::proto::list_mutation_jobs_request::Scope::RunId(adv_run.id)),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    assert_eq!(run_mutations.len(), 1);
+    assert_eq!(run_mutations[0].job_id, adv_mut.id);
+
+    let blk_run = trigger_mutation_diff_pr(
+        &mut runs,
+        &admin_token,
+        &project.public_id,
+        &base_sha,
+        12,
+        &blocking_sha,
+    )
+    .await;
+    let blk_done = wait_for_run_terminal(
+        &mut runs,
+        &admin_token,
+        &blk_run.public_id,
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(blk_done.run.as_ref().unwrap().state, i32::from(crate::proto::RunState::Failed));
+    let blk_mut = blk_done.jobs.iter().find(|job| job.name == "mutation-diff").unwrap();
+    assert_eq!(blk_mut.state, i32::from(crate::proto::JobState::Failed));
+    let blk_report = runs
+        .get_mutation_report(bearer_request(
+            crate::proto::GetMutationReportRequest { job_id: blk_mut.id, offset: 0 },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(blk_report.missed, 1);
+    let blk_job_id = database::types::JobId::try_from(blk_mut.id).unwrap();
+    let blk_ctx = db
+        .pool()
+        .read(async move |conn| {
+            database::queries::ci_runs::get_job_check_context(conn, blk_job_id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        features::github::conclusion_for_job(
+            blk_ctx.project.mode,
+            &blk_ctx.job,
+            &blk_ctx.summary_json
+        ),
+        Some(features::github::CheckRunConclusion::Failure),
+    );
+
+    std::fs::write(temp.path().join("hang"), "").unwrap();
+    std::fs::write(temp.path().join("inventory"), "[{},{}]").unwrap();
+    let timeout_run = runs
+        .trigger_run(bearer_request(
+            crate::proto::RunsServiceTriggerRunRequest {
+                project_public_id: project.public_id.clone(),
+                trigger_event: Some(crate::proto::RunTriggerEventChoice {
+                    event: Some(crate::proto::run_trigger_event_choice::Event::PullRequest(())),
+                }),
+                ref_name: "refs/pull/13/head".to_owned(),
+                head_sha: advisory_sha.clone(),
+                base_sha: Some(base_sha.clone()),
+                pr_number: Some(13),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::TriggerJobInput {
+                    name: "mutation-diff".to_owned(),
+                    kind: Some(crate::proto::JobKindChoice {
+                        kind: Some(crate::proto::job_kind_choice::Kind::Mutation(())),
+                    }),
+                    required_arch: Some(crate::proto::WorkerArchChoice {
+                        arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab".to_owned()],
+                    spec_json: serde_json::json!({
+                        "mode": "diff",
+                        "target": "demo-mutants",
+                        "image": "ghcr.io/lorenzolfm/fuzzdemo-mutants:main",
+                        "package": "fuzzdemo",
+                        "duration_seconds": 1,
+                        "fail_on_survivor": false,
+                        "base_sha": base_sha,
+                    })
+                    .to_string(),
+                    ..Default::default()
+                }],
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+    let timeout_done = wait_for_run_terminal(
+        &mut runs,
+        &admin_token,
+        &timeout_run.public_id,
+        std::time::Duration::from_secs(20),
+    )
+    .await;
+    assert_eq!(
+        timeout_done.run.as_ref().unwrap().state,
+        i32::from(crate::proto::RunState::Succeeded)
+    );
+    let timeout_mut = &timeout_done.jobs[0];
+    assert_eq!(timeout_mut.state, i32::from(crate::proto::JobState::Incomplete));
+    assert!(temp.path().join("stopped").exists(), "timeout must stop the container");
+    let timeout_report = runs
+        .get_mutation_report(bearer_request(
+            crate::proto::GetMutationReportRequest { job_id: timeout_mut.id, offset: 0 },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((timeout_report.missed, timeout_report.total), (1, Some(2)));
+    let timeout_job_id = database::types::JobId::try_from(timeout_mut.id).unwrap();
+    let timeout_ctx = db
+        .pool()
+        .read(async move |conn| {
+            database::queries::ci_runs::get_job_check_context(conn, timeout_job_id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        features::github::conclusion_for_job(
+            timeout_ctx.project.mode,
+            &timeout_ctx.job,
+            &timeout_ctx.summary_json,
+        ),
+        Some(features::github::CheckRunConclusion::Neutral),
+    );
+
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
 }
