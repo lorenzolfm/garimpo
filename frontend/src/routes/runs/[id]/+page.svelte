@@ -69,7 +69,7 @@
     selectInitialJobId,
     type JobListFilter,
   } from "$lib/run-job-selection";
-  import type { ActionData, PageData } from "./$types";
+  import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const PENDING_CHUNKS_MAX = 256;
   const DESKTOP_LAYOUT_MEDIA_QUERY = "(min-width: 64rem)";
@@ -100,9 +100,8 @@
   let destroyed = false;
   let statusAnnouncement = $state("");
   let streamGeneration = $state(0);
-  let rerunningJobId = $state<string | null>(null);
-  let rerunningRunMode = $state<"failed_only" | "all" | null>(null);
-  const rerunInFlight = $derived(rerunningJobId !== null || rerunningRunMode !== null);
+  type Rerun = { kind: "job"; id: string; name: string } | { kind: "failed_only" | "all" };
+  let rerunning = $state.raw<Rerun | null>(null);
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -208,8 +207,7 @@
       discardPending();
       paused = false;
       connection = "connecting";
-      rerunningJobId = null;
-      rerunningRunMode = null;
+      rerunning = null;
       cancelState = transitionCancelFlow(cancelState, { kind: "run_changed" });
       resetCopyFeedback();
       statusAnnouncement = "";
@@ -398,25 +396,36 @@
       : `Following live logs for ${job.name}.`;
   }
 
-  function onRerunSucceeded(jobName: string, versionBeforeRerun: number) {
-    if (liveVersion === versionBeforeRerun) {
-      live = null;
-    }
-    paused = false;
-    streamGeneration += 1;
-    statusAnnouncement = `Rerunning ${jobName}.`;
-  }
-
-  function onRunRerunSucceeded(mode: "failed_only" | "all", versionBeforeRerun: number) {
-    if (liveVersion === versionBeforeRerun) {
-      live = null;
-    }
-    paused = false;
-    streamGeneration += 1;
-    statusAnnouncement =
-      mode === "failed_only"
-        ? `Rerunning failed jobs for run #${run.id}.`
-        : `Rerunning all jobs for run #${run.id}.`;
+  function submitRerun(getTarget: () => Rerun): SubmitFunction {
+    return ({ cancel }) => {
+      if (rerunning !== null) {
+        cancel();
+        return;
+      }
+      const target = getTarget();
+      const submittedRunId = runId;
+      const versionBeforeRerun = liveVersion;
+      rerunning = target;
+      return async ({ result, update }) => {
+        try {
+          if (destroyed || rerunning !== target || runId !== submittedRunId) return;
+          await update({ reset: false });
+          if (destroyed || rerunning !== target || runId !== submittedRunId) return;
+          if (result.type !== "success") return;
+          if (liveVersion === versionBeforeRerun) {
+            live = null;
+          }
+          paused = false;
+          streamGeneration += 1;
+          statusAnnouncement =
+            target.kind === "job"
+              ? `Rerunning ${target.name}.`
+              : `Rerunning ${target.kind === "all" ? "all" : "failed"} jobs for run #${runId}.`;
+        } finally {
+          if (rerunning === target) rerunning = null;
+        }
+      };
+    };
   }
 
   function scheduleCopyFeedbackReset(jobId: string, announcement: string) {
@@ -826,71 +835,35 @@
               <form
                 method="POST"
                 action="?/rerunRun"
-                use:enhance={() => {
-                  const submittedRunId = data.run.id;
-                  const versionBeforeRerun = liveVersion;
-                  rerunningRunMode = "failed_only";
-                  return async ({ result, update }) => {
-                    try {
-                      await update({ reset: false });
-                      if (
-                        !destroyed &&
-                        result.type === "success" &&
-                        data.run.id === submittedRunId
-                      ) {
-                        onRunRerunSucceeded("failed_only", versionBeforeRerun);
-                      }
-                    } finally {
-                      if (data.run.id === submittedRunId && rerunningRunMode === "failed_only") {
-                        rerunningRunMode = null;
-                      }
-                    }
-                  };
-                }}
+                use:enhance={submitRerun(() => ({ kind: "failed_only" }))}
               >
                 <HiddenInput name="mode" value="failed_only" />
                 <Button
                   type="submit"
                   variant="secondary"
                   size="sm"
-                  disabled={rerunInFlight}
+                  disabled={rerunning !== null}
                   class="min-h-9 border-status-warning-border bg-status-warning-bg
                          text-status-warning-text hover:border-accent hover:bg-surface-elevated"
                 >
-                  {rerunningRunMode === "failed_only" ? "Rerunning failed…" : "Rerun failed jobs"}
+                  {rerunning?.kind === "failed_only" ? "Rerunning failed…" : "Rerun failed jobs"}
                 </Button>
               </form>
             {/if}
             <form
               method="POST"
               action="?/rerunRun"
-              use:enhance={() => {
-                const submittedRunId = data.run.id;
-                const versionBeforeRerun = liveVersion;
-                rerunningRunMode = "all";
-                return async ({ result, update }) => {
-                  try {
-                    await update({ reset: false });
-                    if (!destroyed && result.type === "success" && data.run.id === submittedRunId) {
-                      onRunRerunSucceeded("all", versionBeforeRerun);
-                    }
-                  } finally {
-                    if (data.run.id === submittedRunId && rerunningRunMode === "all") {
-                      rerunningRunMode = null;
-                    }
-                  }
-                };
-              }}
+              use:enhance={submitRerun(() => ({ kind: "all" }))}
             >
               <HiddenInput name="mode" value="all" />
               <Button
                 type="submit"
                 variant="secondary"
                 size="sm"
-                disabled={rerunInFlight}
+                disabled={rerunning !== null}
                 class="min-h-9 bg-surface-elevated hover:bg-surface"
               >
-                {rerunningRunMode === "all" ? "Rerunning all…" : "Rerun all jobs"}
+                {rerunning?.kind === "all" ? "Rerunning all…" : "Rerun all jobs"}
               </Button>
             </form>
           </div>
@@ -1185,34 +1158,16 @@
                 <form
                   method="POST"
                   action="?/rerun"
-                  use:enhance={() => {
-                    const submittedRunId = data.run.id;
-                    const submittedJobId = selectedJob.id;
-                    const submittedJobName = selectedJob.name;
-                    const versionBeforeRerun = liveVersion;
-                    rerunningJobId = submittedJobId;
-                    return async ({ result, update }) => {
-                      try {
-                        await update({ reset: false });
-                        if (
-                          !destroyed &&
-                          result.type === "success" &&
-                          data.run.id === submittedRunId
-                        ) {
-                          onRerunSucceeded(submittedJobName, versionBeforeRerun);
-                        }
-                      } finally {
-                        if (data.run.id === submittedRunId && rerunningJobId === submittedJobId) {
-                          rerunningJobId = null;
-                        }
-                      }
-                    };
-                  }}
+                  use:enhance={submitRerun(() => ({
+                    kind: "job",
+                    id: selectedJob.id,
+                    name: selectedJob.name,
+                  }))}
                 >
                   <input type="hidden" name="jobId" value={selectedJob.id} />
                   <button
                     type="submit"
-                    disabled={rerunInFlight}
+                    disabled={rerunning !== null}
                     aria-label={`Rerun job ${selectedJob.name}`}
                     class="inline-flex min-h-9 items-center rounded-control border
                            border-status-warning-border bg-status-warning-bg px-3 text-xs
@@ -1220,7 +1175,9 @@
                            hover:border-accent hover:bg-surface-elevated
                            disabled:cursor-not-allowed disabled:opacity-50"
                   >
-                    {rerunningJobId === selectedJob.id ? "Rerunning…" : "Rerun job"}
+                    {rerunning?.kind === "job" && rerunning.id === selectedJob.id
+                      ? "Rerunning…"
+                      : "Rerun job"}
                   </button>
                 </form>
               {/if}

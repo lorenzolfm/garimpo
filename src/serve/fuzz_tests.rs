@@ -515,6 +515,26 @@ async fn fuzz_target_planted_crash_reads_back_and_second_run_reuses_corpus() {
     let corpus_meta2: serde_json::Value = serde_json::from_str(&listed2[0].metadata_json).unwrap();
     assert_eq!(corpus_meta2["files"], 2);
 
+    std::fs::write(data_dir.join("projects/fuzzdemo/corpus/cbor_reader/third.bin"), b"new input")
+        .unwrap();
+    let rerun = control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id: second_run.id,
+            mode: i32::from(crate::proto::RerunRunMode::All),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rerun.jobs[0].id, second_run_final.jobs[0].id);
+    let retried =
+        wait_for_run_terminal(&mut runs, &second_run.public_id, std::time::Duration::from_secs(20))
+            .await;
+    assert_eq!(retried.jobs[0].state, i32::from(crate::proto::JobState::Succeeded), "{retried:?}");
+    let summary: serde_json::Value = serde_json::from_str(&retried.jobs[0].summary_json).unwrap();
+    assert_eq!(summary["corpus_files"], 3);
+    assert_eq!(retried.artifacts.len(), 2);
+    assert_ne!(retried.artifacts[0].relative_path, retried.artifacts[1].relative_path);
+
     shutdown.cancel();
     worker_task.await.unwrap().unwrap();
 }

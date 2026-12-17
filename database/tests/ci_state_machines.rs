@@ -1386,7 +1386,7 @@ async fn concurrent_pairing_with_same_worker_name_yields_name_taken_not_error() 
 }
 
 #[tokio::test]
-async fn rerun_job_refuses_dead_dependency_and_succeeds_after_dependency_is_requeued() {
+async fn rerun_job_refuses_dead_dependency_then_cascades_from_parent() {
     let setup = Setup::new().await;
     let project = create_sample_project(&setup.database).await.unwrap();
     let (worker, _) =
@@ -5900,4 +5900,204 @@ async fn rerun_run_failed_only_and_all_reopen_runs_and_enforce_guards() {
         .unwrap();
     assert_eq!(unchanged.run.lifecycle.state(), database::types::RunState::Failed);
     assert_eq!(unchanged.jobs[1].lifecycle.state(), database::types::JobState::Failed);
+
+    let (run, retried) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_eligible_jobs(connection, capped_run.run.id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.lifecycle.state(), database::types::RunState::Running);
+    assert_eq!(retried.len(), 1);
+    assert_eq!(retried[0].id, capped_run.jobs[1].id);
+    assert_eq!(retried[0].lifecycle.state(), database::types::JobState::Queued);
+}
+
+#[tokio::test]
+async fn rerun_checks_every_target_before_reopening_a_cancelled_run() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (run_id, root_id, target) = setup
+        .database
+        .write(async |connection| {
+            let run = database::queries::runs::insert_run(
+                connection,
+                &database::queries::runs::NewRun {
+                    project_id: project.id,
+                    trigger_event: database::types::RunTriggerEvent::Manual,
+                    ref_name: "refs/heads/main".parse().unwrap(),
+                    head_sha: "1".repeat(40).parse().unwrap(),
+                    base_sha: None,
+                    pr_number: None,
+                    actor: "lorenzolfm".parse().unwrap(),
+                },
+            )
+            .await?;
+            let target = database::queries::projects::upsert_target(
+                connection,
+                &database::queries::projects::UpsertTarget {
+                    project_id: project.id,
+                    name: "reader".parse().unwrap(),
+                    kind: database::types::JobKind::Fuzz,
+                    image: None,
+                    cpu_millicores: database::types::PositiveInteger::try_from(1000).unwrap(),
+                    memory_mib: database::types::PositiveInteger::try_from(1024).unwrap(),
+                    default_duration_seconds: database::types::PositiveInteger::try_from(60)
+                        .unwrap(),
+                    enabled: true,
+                },
+            )
+            .await?;
+            let root = database::queries::runs::NewJob {
+                run_id: run.id,
+                target_id: None,
+                name: "root".parse().unwrap(),
+                kind: database::types::JobKind::Step,
+                depends_on: Vec::new(),
+                required_arch: database::types::WorkerArch::X86_64,
+                required_labels: Vec::new(),
+                spec_json: serde_json::json!({}),
+                max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+            };
+            let child = database::queries::runs::NewJob {
+                target_id: Some(target.id),
+                name: "child".parse().unwrap(),
+                kind: database::types::JobKind::Fuzz,
+                depends_on: vec!["root".to_owned()],
+                ..root.clone()
+            };
+            let jobs = database::queries::runs::insert_jobs(connection, &[child, root]).await?;
+            let cancelled = database::queries::ci_runs::cancel_run(
+                connection,
+                run.id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await?;
+            assert!(matches!(
+                cancelled,
+                database::queries::ci_runs::CancelRunOutcome::Cancelled(_)
+            ));
+            database::queries::projects::set_target_enabled(connection, target.public_id, false)
+                .await?
+                .unwrap();
+            Ok((run.id, jobs[1].id, target.public_id))
+        })
+        .await
+        .unwrap();
+
+    let refused = setup
+        .database
+        .write(async |connection| database::queries::ci_runs::rerun_job(connection, root_id).await)
+        .await
+        .unwrap();
+    assert_eq!(refused, database::queries::ci_runs::RerunJobOutcome::Disabled);
+    let retry = async || {
+        setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::rerun_run(
+                    connection,
+                    run_id,
+                    database::queries::ci_runs::RerunRunMode::FailedOnly,
+                )
+                .await
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(retry().await, database::queries::ci_runs::RerunRunOutcome::Disabled);
+    setup
+        .database
+        .write(async |connection| {
+            let unchanged = database::queries::ci_runs::get_run(connection, run_id).await?.unwrap();
+            assert_eq!(*unchanged.run.version, 2);
+            assert_eq!(unchanged.run.lifecycle.state(), database::types::RunState::Cancelled);
+            for job in unchanged.jobs {
+                assert_eq!(job.lifecycle.state(), database::types::JobState::Cancelled);
+            }
+            database::queries::projects::set_target_enabled(connection, target, true)
+                .await?
+                .unwrap();
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+    let (a, b) = tokio::join!(retry(), retry());
+    let reopened = match (a, b) {
+        (
+            database::queries::ci_runs::RerunRunOutcome::RunActive,
+            database::queries::ci_runs::RerunRunOutcome::Requeued(run),
+        )
+        | (
+            database::queries::ci_runs::RerunRunOutcome::Requeued(run),
+            database::queries::ci_runs::RerunRunOutcome::RunActive,
+        ) => run,
+        outcomes => panic!("expected exactly one successful rerun, got {outcomes:?}"),
+    };
+    assert_eq!(reopened.run.lifecycle, database::queries::ci_runs::RunLifecycle::Pending);
+    assert_eq!(*reopened.run.version, 3);
+    assert_eq!(reopened.jobs[1].id, root_id);
+    for job in reopened.jobs {
+        assert_eq!(job.lifecycle.state(), database::types::JobState::Queued);
+        assert_eq!(*job.attempt, 0);
+    }
+}
+
+#[tokio::test]
+async fn rerun_refuses_to_reopen_unleasable_dependency_graphs() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    for parent in ["missing", "child"] {
+        let run = create_run_with_jobs(
+            &setup.database,
+            project.id,
+            1,
+            vec![job_spec("ready", database::types::JobKind::Step, vec![], 1).unwrap()],
+        )
+        .await
+        .unwrap();
+        let job = |name: &str, dependency: &str| database::queries::runs::NewJob {
+            run_id: run.run.id,
+            target_id: None,
+            name: name.parse().unwrap(),
+            kind: database::types::JobKind::Step,
+            depends_on: vec![dependency.to_owned()],
+            required_arch: database::types::WorkerArch::X86_64,
+            required_labels: Vec::new(),
+            spec_json: serde_json::json!({}),
+            max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+        };
+        setup
+            .database
+            .write(async |connection| {
+                let jobs = [job("parent", parent), job("child", "parent")];
+                database::queries::runs::insert_jobs(connection, &jobs).await?;
+                let cancelled = database::queries::ci_runs::cancel_run(
+                    connection,
+                    run.run.id,
+                    database::types::RunCancelReason::UserRequested,
+                )
+                .await?;
+                assert!(matches!(
+                    cancelled,
+                    database::queries::ci_runs::CancelRunOutcome::Cancelled(_)
+                ));
+                let outcome = database::queries::ci_runs::rerun_run(
+                    connection,
+                    run.run.id,
+                    database::queries::ci_runs::RerunRunMode::All,
+                )
+                .await?;
+                assert_eq!(outcome, database::queries::ci_runs::RerunRunOutcome::InvalidDag);
+                let stored =
+                    database::queries::ci_runs::get_run(connection, run.run.id).await?.unwrap();
+                assert_eq!(stored.run.lifecycle.state(), database::types::RunState::Cancelled);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
 }

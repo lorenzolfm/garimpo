@@ -2203,14 +2203,11 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .unwrap_err();
     assert_eq!(bad_id.code(), tonic::Code::InvalidArgument);
 
-    let bad_mode = control
-        .rerun_run(crate::proto::RerunRunRequest {
-            run_id,
-            mode: i32::from(crate::proto::RerunRunMode::Unspecified),
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(bad_mode.code(), tonic::Code::InvalidArgument);
+    for mode in [i32::from(crate::proto::RerunRunMode::Unspecified), 999] {
+        let bad_mode =
+            control.rerun_run(crate::proto::RerunRunRequest { run_id, mode }).await.unwrap_err();
+        assert_eq!(bad_mode.code(), tonic::Code::InvalidArgument);
+    }
 
     let missing = control
         .rerun_run(crate::proto::RerunRunRequest {
@@ -2259,8 +2256,23 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
     let (pg_client, pg_conn) =
         tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(pg_conn);
-    let outbox_before: i64 =
-        pg_client.query_one("SELECT count(*) FROM outbox", &[]).await.unwrap().get(0);
+    let assert_reports = async || {
+        let reports: Vec<features::github::ReportCheckRun> = pg_client
+            .query("SELECT payload::text FROM outbox", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| serde_json::from_str(row.get(0)).unwrap())
+            .collect();
+        assert_eq!(reports.len(), 3, "{reports:?}");
+        for job in &triggered.jobs {
+            let id = database::types::JobId::try_from(job.id).unwrap();
+            assert!(reports.contains(&features::github::ReportCheckRun::queued(id)));
+        }
+        let id = database::types::RunId::try_from(run_id).unwrap();
+        assert!(reports.contains(&features::github::ReportCheckRun::run_in_progress(id)));
+    };
+    pg_client.execute("DELETE FROM outbox", &[]).await.unwrap();
 
     let reopened = control
         .rerun_run(crate::proto::RerunRunRequest {
@@ -2276,12 +2288,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         assert_eq!(job.state, i32::from(crate::proto::JobState::Queued));
     }
 
-    let outbox_after_failed_only: i64 =
-        pg_client.query_one("SELECT count(*) FROM outbox", &[]).await.unwrap().get(0);
-    assert!(
-        outbox_after_failed_only > outbox_before,
-        "expected GitHub check run update enqueued after FailedOnly rerun",
-    );
+    assert_reports().await;
 
     for _ in 0..2 {
         let leased = worker_client
@@ -2334,8 +2341,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .unwrap_err();
     assert_eq!(no_failed.code(), tonic::Code::FailedPrecondition);
 
-    let outbox_before_all: i64 =
-        pg_client.query_one("SELECT count(*) FROM outbox", &[]).await.unwrap().get(0);
+    pg_client.execute("DELETE FROM outbox", &[]).await.unwrap();
 
     let reopened_all = control
         .rerun_run(crate::proto::RerunRunRequest {
@@ -2350,10 +2356,21 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         assert_eq!(job.state, i32::from(crate::proto::JobState::Queued));
     }
 
-    let outbox_after_all: i64 =
-        pg_client.query_one("SELECT count(*) FROM outbox", &[]).await.unwrap().get(0);
-    assert!(
-        outbox_after_all > outbox_before_all,
-        "expected GitHub check run update enqueued after All rerun",
-    );
+    assert_reports().await;
+
+    control
+        .cancel_run(crate::proto::CancelRunRequest {
+            run_id,
+            reason: Some(crate::proto::cancel_run_request::Reason::UserRequested(())),
+        })
+        .await
+        .unwrap();
+    pg_client.execute("DELETE FROM outbox", &[]).await.unwrap();
+    let rerun = control
+        .rerun_job(crate::proto::RerunJobRequest { job_id: eval_job.id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rerun.job.unwrap().id, eval_job.id);
+    assert_reports().await;
 }

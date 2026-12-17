@@ -1,29 +1,9 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
-use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pair_not_equal!(crate::schema::mcp_run_actions::table, crate::schema::mcp_tokens::table);
-
-pair_not_equal!(crate::schema::jobs::table, crate::schema::targets::table);
-pair_not_equal!(crate::schema::runs::table, crate::schema::targets::table);
-pair_not_equal!(crate::schema::projects::table, crate::schema::targets::table);
-
-pub async fn rerun_enabled(
-    connection: &mut crate::ReadConnection<'_>,
-    job: crate::types::JobId,
-) -> Result<bool, crate::Error> {
-    let eligible = crate::schema::jobs::table
-        .inner_join(crate::schema::runs::table.inner_join(crate::schema::projects::table))
-        .left_join(crate::schema::targets::table)
-        .filter(crate::schema::jobs::id.eq(job))
-        .filter(crate::schema::projects::enabled.eq(true))
-        .filter(
-            crate::schema::jobs::target_id.is_null().or(crate::schema::targets::enabled.eq(true)),
-        );
-    diesel::select(diesel::dsl::exists(eligible)).load_one(connection).await
-}
 
 pub async fn active_writer(
     connection: &mut crate::ReadConnection<'_>,

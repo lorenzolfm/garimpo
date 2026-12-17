@@ -220,7 +220,11 @@ pub(crate) async fn rerun_run_in_tx(
 > {
     let outcome = database::queries::ci_runs::rerun_run(connection, run_id, mode).await?;
     if let database::queries::ci_runs::RerunRunOutcome::Requeued(ref requeued) = outcome {
-        crate::github::enqueue_reopened_run_check_run_report(connection, &requeued.run).await?;
+        assert_eq!(requeued.run.id, run_id);
+        let queued = requeued.jobs.iter().filter(|job| {
+            matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Queued { .. })
+        });
+        crate::github::enqueue_rerun_reports(connection, &requeued.run, queued).await?;
         let slug =
             database::queries::metrics::get_project_slug(connection, requeued.run.project_id)
                 .await?;
@@ -250,16 +254,16 @@ pub(crate) async fn rerun_job_in_tx(
     database::Error,
 > {
     let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
-    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome {
-        crate::github::enqueue_reopened_run_check_run_report(connection, run).await?;
+    if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, requeued_dependents, run } =
+        &outcome
+    {
+        assert_eq!(job.id, job_id);
+        let queued = std::iter::once(job.as_ref()).chain(requeued_dependents);
+        crate::github::enqueue_rerun_reports(connection, run, queued).await?;
+        let slug = database::queries::metrics::get_project_slug(connection, run.project_id).await?;
+        return Ok((outcome, Some(slug)));
     }
-    let project_slug =
-        if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome {
-            Some(database::queries::metrics::get_project_slug(connection, run.project_id).await?)
-        } else {
-            None
-        };
-    Ok((outcome, project_slug))
+    Ok((outcome, None))
 }
 
 pub async fn rerun_job(

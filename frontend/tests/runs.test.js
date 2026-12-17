@@ -355,6 +355,43 @@ describe("run detail page", () => {
     assert.match(body, /Download/);
   });
 
+  it("submits exactly one rerun mode and requires the requested run back", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/runs/[id]/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { RerunRunMode } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
+    let omitRun = false;
+    /** @param {unknown[]} args */
+    function respond(...args) {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      reply(null, omitRun ? {} : { run: { id: 142n } });
+    }
+    const rpc = t.mock.method(control(), "rerunRun", respond);
+    /** @param {string} body */
+    const submit = (body) =>
+      actions.rerunRun({
+        params: { id: "142" },
+        request: new Request("http://localhost/runs/142?/rerunRun", {
+          method: "POST",
+          body: new URLSearchParams(body),
+        }),
+      });
+    for (const body of ["", "mode=invalid", "mode=all&mode=failed_only"]) {
+      assert.equal((await submit(body)).status, 400);
+    }
+    assert.equal(rpc.mock.callCount(), 0);
+    assert.equal((await submit("mode=failed_only")).rerunMode, "failed_only");
+    assert.equal((await submit("mode=all")).rerunMode, "all");
+    assert.deepEqual(rpc.mock.calls[0].arguments[0], {
+      runId: 142n,
+      mode: RerunRunMode.FAILED_ONLY,
+    });
+    assert.deepEqual(rpc.mock.calls[1].arguments[0], { runId: 142n, mode: RerunRunMode.ALL });
+    t.mock.method(console, "error", () => {});
+    omitRun = true;
+    assert.equal((await submit("mode=all")).status, 502);
+  });
+
   it("renders Rerun failed jobs and Rerun all jobs for cancelled runs", () => {
     const { body } = render(runDetailPage, {
       props: {

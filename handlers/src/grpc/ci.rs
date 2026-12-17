@@ -2881,8 +2881,14 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 database::queries::ci_runs::RerunRunOutcome::RunActive => {
                     Err(tonic::Status::failed_precondition("cannot rerun an active run"))
                 },
+                database::queries::ci_runs::RerunRunOutcome::InvalidDag => {
+                    Err(tonic::Status::failed_precondition("invalid job dependency graph"))
+                },
                 database::queries::ci_runs::RerunRunOutcome::NoFailedJobs => {
                     Err(tonic::Status::failed_precondition("run has no failed jobs to rerun"))
+                },
+                database::queries::ci_runs::RerunRunOutcome::Disabled => {
+                    Err(tonic::Status::failed_precondition("project or target disabled"))
                 },
                 database::queries::ci_runs::RerunRunOutcome::MaxAttemptsReached => {
                     Err(tonic::Status::failed_precondition("job reached maximum attempt limit"))
@@ -2926,8 +2932,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 },
                 database::queries::ci_runs::RerunJobOutcome::BlockedByDependency => {
                     Err(tonic::Status::failed_precondition(
-                        "cannot rerun job while a dependency is failed or cancelled",
+                        "cannot rerun job with blocked or invalid dependencies",
                     ))
+                },
+                database::queries::ci_runs::RerunJobOutcome::Disabled => {
+                    Err(tonic::Status::failed_precondition("project or target disabled"))
                 },
                 database::queries::ci_runs::RerunJobOutcome::MaxAttemptsReached => {
                     Err(tonic::Status::failed_precondition("job reached maximum attempt limit"))

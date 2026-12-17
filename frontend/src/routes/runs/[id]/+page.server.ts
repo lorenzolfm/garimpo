@@ -124,31 +124,19 @@ export const actions: Actions = {
       return fail(404, { problem: "No such run." });
     }
     const formData = await request.formData();
-    const rawMode = formData.get("mode");
-    const protoMode =
-      rawMode === "failed_only"
-        ? RerunRunMode.FAILED_ONLY
-        : rawMode === "all"
-          ? RerunRunMode.ALL
-          : null;
-    if (protoMode === null || typeof rawMode !== "string") {
+    const modes = formData.getAll("mode");
+    const mode = modes[0];
+    if (modes.length !== 1 || (mode !== "failed_only" && mode !== "all")) {
       return fail(400, { problem: "Invalid rerun mode." });
     }
     try {
       const client = control();
-      const response = await unary(client, client.rerunRun, { runId, mode: protoMode });
-      if (response.run !== undefined) {
-        invariant(
-          response.run.id === runId,
-          `RerunRun returned run #${response.run.id}, expected #${runId}`,
-        );
-      }
-      return {
-        rerunRun: true,
-        rerunMode: rawMode,
-        run: response.run === undefined ? null : runView(response.run),
-        jobs: response.jobs.map(jobView),
-      };
+      const response = await unary(client, client.rerunRun, {
+        runId,
+        mode: mode === "failed_only" ? RerunRunMode.FAILED_ONLY : RerunRunMode.ALL,
+      });
+      invariant(response.run?.id === runId, `RerunRun did not return run #${runId}`);
+      return { rerunRun: true, rerunMode: mode };
     } catch (caught) {
       const code = grpcCode(caught);
       if (code === GrpcStatus.FAILED_PRECONDITION) {

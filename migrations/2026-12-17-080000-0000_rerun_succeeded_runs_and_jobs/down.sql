@@ -1,3 +1,6 @@
+DROP TRIGGER jobs_check_reopened_run ON jobs;
+DROP FUNCTION jobs_check_reopened_run();
+
 CREATE OR REPLACE FUNCTION runs_state_transition() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.id <> OLD.id

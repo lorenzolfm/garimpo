@@ -72,8 +72,8 @@ BEGIN
   END IF;
   IF (OLD.state = 'pending' AND NEW.state IN ('running', 'cancelled'))
      OR (OLD.state = 'running' AND NEW.state IN ('succeeded', 'failed', 'cancelled'))
-     OR (OLD.state = 'succeeded' AND OLD.started_at IS NULL AND NEW.state = 'pending')
-     OR (OLD.state = 'succeeded' AND OLD.started_at IS NOT NULL AND NEW.state = 'running')
+     OR (OLD.state = 'succeeded' AND NEW.state = 'running'
+         AND EXISTS (SELECT FROM jobs WHERE run_id = OLD.id AND state = 'queued'))
      OR (OLD.state = 'failed' AND NEW.state = 'running')
      OR (OLD.state = 'cancelled' AND OLD.started_at IS NULL AND NEW.state = 'pending')
      OR (OLD.state = 'cancelled' AND OLD.started_at IS NOT NULL AND NEW.state = 'running') THEN
@@ -229,6 +229,10 @@ BEGIN
        'preempted'
      )
      AND NEW.state = 'queued' THEN
+    IF NEW.summary_json <> '{}'::jsonb THEN
+      RAISE EXCEPTION 'rerunning a job must clear its previous summary'
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
+    END IF;
     IF NEW.lease_id <> OLD.lease_id OR NEW.attempt <> OLD.attempt THEN
       RAISE EXCEPTION 'rerunning a job keeps lease_id and attempt'
         USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
@@ -261,3 +265,22 @@ BEGIN
     USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
 END
 $$;
+
+CREATE FUNCTION jobs_check_reopened_run() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF EXISTS (
+    SELECT FROM jobs JOIN runs ON runs.id = jobs.run_id
+    WHERE jobs.id = NEW.id AND jobs.state = 'queued'
+      AND runs.state IN ('succeeded', 'failed', 'cancelled')
+  ) THEN
+    RAISE EXCEPTION 'a rerun cannot leave a queued job in a terminal run'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_check_reopened_run';
+  END IF;
+  RETURN NULL;
+END
+$$;
+
+CREATE CONSTRAINT TRIGGER jobs_check_reopened_run
+  AFTER UPDATE OF state ON jobs DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW WHEN (OLD.state = 'succeeded' AND NEW.state = 'queued')
+  EXECUTE FUNCTION jobs_check_reopened_run();
