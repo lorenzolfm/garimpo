@@ -840,6 +840,17 @@ pub async fn find_project_by_slug(
     row.map(Project::from_row).transpose()
 }
 
+pub async fn get_synced_config(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Option<crate::types::ConfigToml>, crate::Error> {
+    crate::schema::projects::table
+        .find(project_id)
+        .select(crate::schema::projects::synced_config_toml)
+        .load_one(connection)
+        .await
+}
+
 pub async fn find_project_by_github_repo_id(
     connection: &mut crate::ReadConnection<'_>,
     github_repo_id: crate::types::PositiveBigint,

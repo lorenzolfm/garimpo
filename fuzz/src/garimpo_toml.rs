@@ -29,11 +29,13 @@ pub fn run(data: &[u8]) {
             }
 
             let triggers = config.triggers();
-            assert!(triggers.branches().len() <= project_config::TRIGGER_BRANCHES_MAX);
-            let mut seen_branches = std::collections::BTreeSet::new();
-            for branch in triggers.branches() {
-                assert!(branch.len() <= project_config::BRANCH_MAX_LEN);
-                assert!(seen_branches.insert(branch.as_str()));
+            for patterns in [triggers.branches(), triggers.tags()] {
+                assert!(patterns.len() <= project_config::TRIGGER_BRANCHES_MAX);
+                let mut seen = std::collections::BTreeSet::new();
+                for pattern in patterns {
+                    assert!(pattern.len() <= project_config::BRANCH_MAX_LEN);
+                    assert!(seen.insert(pattern.as_str()));
+                }
             }
 
             let mut seen_names = std::collections::BTreeSet::new();

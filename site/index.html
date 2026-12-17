@@ -32,10 +32,17 @@
         <a class="brand" href="#top" aria-label="Garimpo home">
           <img src="favicon.svg" width="40" height="40" alt="" />garimpo
         </a>
-        <nav aria-label="Primary">
-          <a href="#features">Features</a>
-          <a href="#how">How it works</a>
-          <a href="#roadmap">Roadmap</a>
+        <nav class="site-links" aria-label="Primary">
+          <div>
+            <a href="#features">Features</a>
+            <a href="#how">How it works</a>
+            <a href="#roadmap">Roadmap</a>
+          </div>
+          <div>
+            <a href="/docs/">Docs</a>
+            <a href="https://github.com/lorenzolfm/garimpo"
+              aria-label="Garimpo on GitHub (private)">GitHub (private)</a>
+          </div>
         </nav>
         <a class="button dark" href="#config">
           <svg aria-hidden="true"><use href="#brackets" /></svg>View config
@@ -191,6 +198,9 @@ Missed mutations   1 → 0
               choose targets for the scheduler.</p>
             <p>For agent workflows, Garimpo’s MCP server lets you inspect runs and crashes
               with a read token. A write token also lets an agent retry failed jobs.</p>
+            <a class="button gold" href="/docs/">Read the docs
+              <svg aria-hidden="true"><use href="#arrow" /></svg>
+            </a>
           </div>
           <div class="files">
             <details open>
@@ -280,6 +290,8 @@ memory_mib = 4096</code></pre>
         <a class="brand" href="#top">
           <img src="favicon.svg" width="34" height="34" alt="" />garimpo
         </a>
+        <a href="https://github.com/lorenzolfm/garimpo"
+          aria-label="Garimpo on GitHub (private)">GitHub (private)</a>
         <a href="#top">Back to top ↑</a>
       </div>
     </footer>

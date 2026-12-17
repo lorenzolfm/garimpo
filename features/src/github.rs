@@ -523,11 +523,40 @@ pub(crate) async fn enqueue_project_config_sync_if_absent(
     enqueue_project_config_sync(connection, project_id, ConfigSyncDedup::AnyLive).await
 }
 
-fn is_default_branch_push(event: &project_config::WebhookEvent, default_branch: &str) -> bool {
-    matches!(
-        event,
-        project_config::WebhookEvent::Push(push) if push.branch() == default_branch
-    )
+async fn accepts_additional_push(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+    push: &project_config::PushEvent,
+) -> Result<bool, database::Error> {
+    assert_ne!(push.branch(), Some(&*project.default_branch));
+    let config = match project.config_override_toml.as_deref() {
+        Some(raw) => project_config::parse_project_override(raw),
+        None => Ok(None),
+    };
+    let config = match config {
+        Ok(None) => {
+            let Some(raw) =
+                database::queries::ci_projects::get_synced_config(connection, project.id).await?
+            else {
+                return Ok(push.is_tag());
+            };
+            project_config::parse(&raw)
+        },
+        Ok(Some(config)) => Ok(config),
+        Err(error) => Err(error),
+    };
+    let Ok(config) = config else {
+        tracing::warn!(project = project.slug.as_str(), "invalid project config for push triggers");
+        return Ok(false);
+    };
+    if !config.project().matches_github_project(project.slug.as_str(), push.repo_url()) {
+        tracing::warn!(
+            project = project.slug.as_str(),
+            "push trigger config belongs to another project"
+        );
+        return Ok(false);
+    }
+    Ok(push.matches_ci_triggers(config.triggers()))
 }
 
 #[must_use]
@@ -1751,33 +1780,42 @@ async fn ingest_github_webhook_inner(
                 .map(database::types::GithubActor::as_str)
                 .collect();
             let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
-            if let project_config::WebhookEvent::Push(push) = event {
-                if trust == project_config::TrustCheck::Trusted
+            let sync_config = if let project_config::WebhookEvent::Push(push) = event {
+                let branch = push.branch();
+                if branch.is_some()
+                    && trust == project_config::TrustCheck::Trusted
                     && let Ok(input) = build_push_run_input(&project, push)
                 {
                     database::queries::mcp_actions::remember_push(connection, repo_id, &input)
                         .await?;
                 }
-                if push.branch() != &*project.default_branch {
+                let is_default = branch == Some(&*project.default_branch);
+                if !is_default && !accepts_additional_push(connection, &project, push).await? {
+                    let reason = if push.is_tag() {
+                        "tag excluded by push triggers"
+                    } else {
+                        "push to a branch other than the default branch"
+                    };
                     tracing::info!(
                         delivery_id = delivery_id_ref.as_str(),
-                        event = event_name_ref.as_str(),
                         project = project.slug.as_str(),
-                        project_id = *project.id,
-                        branch = push.branch(),
-                        default_branch = &*project.default_branch,
-                        "ignored push webhook to a branch other than the default branch"
+                        ref_name = push.ref_name(),
+                        reason,
+                        "ignored GitHub push"
                     );
                     return Ok((
                         IngestWebhookOutcome::Ignored {
                             delivery_id: delivery_id_ref.as_str().to_owned(),
-                            reason: "push to a branch other than the default branch".to_owned(),
+                            reason: reason.to_owned(),
                         },
                         project_slug,
                         Vec::new(),
                     ));
                 }
-            }
+                is_default
+            } else {
+                false
+            };
 
             if effective_trusted.is_empty() {
                 let reason = "project has no sender in the trusted allowlist".to_owned();
@@ -1871,7 +1909,7 @@ async fn ingest_github_webhook_inner(
                     "deduplicated GitHub webhook with matching trigger, ref, head and base"
                 );
                 requeue_superseded_run(connection, existing_run_id).await?;
-                if is_default_branch_push(event, &project.default_branch) {
+                if sync_config {
                     enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
                 }
                 let superseded_events =
@@ -1914,7 +1952,7 @@ async fn ingest_github_webhook_inner(
             enqueue_run_check_run_report(connection, run_with_jobs.run.id, CheckRunStage::Queued)
                 .await?;
             enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
-            if is_default_branch_push(event, &project.default_branch) {
+            if sync_config {
                 enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
             }
             let superseded_events = observe_webhook_ref(
@@ -2333,7 +2371,7 @@ fn build_push_run_input(
 ) -> Result<database::queries::ci_runs::CreateRunInput, String> {
     let (actor, head_sha) =
         parse_webhook_actor_and_head_sha(push.sender_login(), push.commit_sha())?;
-    let ref_name = database::types::GitRefName::try_from(format!("refs/heads/{}", push.branch()))
+    let ref_name = database::types::GitRefName::try_from(push.ref_name())
         .map_err(|error| format!("invalid ref_name: {error}"))?;
     let base_sha = match push.before_sha() {
         Some(raw_base) => Some(
@@ -3042,6 +3080,180 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn routes_tag_and_branch_glob_pushes_and_protects_default_branch_sync() {
+        const SECRET: &str = "webhook-secret";
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+        let project = setup_webhook_project(&pool, "garimpo", "garimpo", 100, None).await;
+        clear_outbox(test_db.url()).await;
+        let secret = SECRET.parse().unwrap();
+        let trusted = crate::github::TrustedSenders::default_owner();
+        let deliver = async |delivery: &str, git_ref: &str, sender: &str| {
+            let payload = serde_json::to_vec(&serde_json::json!({
+                "ref": git_ref,
+                "after": "a".repeat(40),
+                "sender": { "login": sender },
+                "repository": { "id": 100, "html_url": "https://github.com/lorenzolfm/garimpo" }
+            }))
+            .unwrap();
+            let signature = sign_test_webhook(SECRET, &payload);
+            crate::github::ingest_github_webhook(
+                &pool,
+                &secret,
+                &trusted,
+                Some(delivery),
+                Some("push"),
+                Some(&signature),
+                &payload,
+            )
+            .await
+            .unwrap()
+        };
+        let sync_pending = async || {
+            pool.read(async |connection| {
+                database::queries::outbox::has_waiting_with_field(
+                    connection,
+                    <crate::github::SyncProjectConfig as crate::outbox::Message>::ADDRESS,
+                    "project_id",
+                    &project.id.to_string(),
+                )
+                .await
+            })
+            .await
+            .unwrap()
+        };
+        let accepted = async |delivery: &str, git_ref: &str| {
+            let outcome = deliver(delivery, git_ref, "lorenzolfm").await;
+            let crate::github::IngestWebhookOutcome::Accepted(run) = outcome else {
+                panic!("expected accepted push for {git_ref}, got {outcome:?}");
+            };
+            let crate::ci_runs::GetRunOutcome::Found(detail) =
+                crate::ci_runs::get_run(&pool, run.run_id).await.unwrap()
+            else {
+                panic!("missing push run");
+            };
+            assert_eq!(detail.run.ref_name.as_str(), git_ref);
+            assert_eq!(detail.run.trigger.event(), database::types::RunTriggerEvent::Push);
+            run.run_id
+        };
+
+        let tag_id = accepted("main-tag", "refs/tags/main").await;
+        assert!(matches!(
+            deliver("repeat-tag", "refs/tags/main", "lorenzolfm").await,
+            crate::github::IngestWebhookOutcome::Deduplicated { run_id, .. } if run_id == tag_id
+        ));
+        assert!(!sync_pending().await);
+        let trusted_push = async || {
+            pool.read(async |connection| {
+                database::queries::mcp_actions::has_trusted_push(
+                    connection,
+                    project.github_repo_id.unwrap(),
+                    "a".repeat(40).parse().unwrap(),
+                    None,
+                    &[&"lorenzolfm".parse().unwrap()],
+                )
+                .await
+            })
+            .await
+            .unwrap()
+        };
+        assert!(matches!(
+            deliver("untrusted-unmatched", "refs/heads/topic", "outsider").await,
+            crate::github::IngestWebhookOutcome::Ignored { .. }
+        ));
+        assert!(!trusted_push().await);
+        assert!(matches!(
+            deliver("untrusted-tag", "refs/tags/v2", "outsider").await,
+            crate::github::IngestWebhookOutcome::Rejected { .. }
+        ));
+        assert!(matches!(
+            deliver("ignored-branch", "refs/heads/topic", "lorenzolfm").await,
+            crate::github::IngestWebhookOutcome::Ignored { .. }
+        ));
+        assert!(trusted_push().await);
+
+        let synced_toml = "\
+[project]
+slug = \"garimpo\"
+repo_url = \"https://github.com/lorenzolfm/garimpo\"
+default_branch = \"main\"
+
+[triggers]
+on_push = true
+on_tag = true
+tags = [\"v*\"]
+branches = [\"main\", \"release/*\"]
+
+[[fuzz_targets]]
+name = \"parser\"
+image = \"ghcr.io/lorenzolfm/garimpo:main\"
+binary = \"/targets/parser\"
+default_duration_seconds = 300
+cpu_millicores = 1000
+memory_mib = 512
+";
+        let save_config = async |raw: &str| {
+            let config = database::types::ConfigToml::try_from(raw).unwrap();
+            pool.write(async |connection| {
+                database::queries::projects::save_synced_config(connection, project.id, &config)
+                    .await
+            })
+            .await
+            .unwrap();
+        };
+        save_config(synced_toml).await;
+        accepted("release-tag", "refs/tags/v1").await;
+        assert!(matches!(
+            deliver("untrusted-release", "refs/heads/release/1.2", "outsider").await,
+            crate::github::IngestWebhookOutcome::Rejected { .. }
+        ));
+        accepted("release-branch", "refs/heads/release/1.2").await;
+        assert!(matches!(
+            deliver("unmatched-tag", "refs/tags/nightly", "lorenzolfm").await,
+            crate::github::IngestWebhookOutcome::Ignored { .. }
+        ));
+        assert!(matches!(
+            deliver("unmatched-branch", "refs/heads/feature", "lorenzolfm").await,
+            crate::github::IngestWebhookOutcome::Ignored { .. }
+        ));
+        save_config(&synced_toml.replace("= true", "= false")).await;
+        for (delivery, git_ref) in
+            [("disabled-tag", "refs/tags/v2"), ("disabled-branch", "refs/heads/release/2")]
+        {
+            assert!(matches!(
+                deliver(delivery, git_ref, "lorenzolfm").await,
+                crate::github::IngestWebhookOutcome::Ignored { .. }
+            ));
+        }
+        let ci_override = "[[steps]]\nname = 'check'\ncommand = 'true'\n";
+        save_config(synced_toml).await;
+        setup_webhook_project(&pool, "garimpo", "garimpo", 100, Some(ci_override)).await;
+        accepted("ci-override", "refs/heads/release/3").await;
+        let restricted = synced_toml.replace("release/*", "staging/*");
+        setup_webhook_project(&pool, "garimpo", "garimpo", 100, Some(&restricted)).await;
+        assert!(matches!(
+            deliver("override-denied", "refs/heads/release/4", "lorenzolfm").await,
+            crate::github::IngestWebhookOutcome::Ignored { .. }
+        ));
+        accepted("override-allowed", "refs/heads/staging/4").await;
+        for (delivery, config) in
+            [("invalid", "[triggers"), ("foreign", &synced_toml.replace("lorenzolfm/", "someone/"))]
+        {
+            setup_webhook_project(&pool, "garimpo", "garimpo", 100, Some(config)).await;
+            assert!(matches!(
+                deliver(delivery, "refs/tags/v2", "lorenzolfm").await,
+                crate::github::IngestWebhookOutcome::Ignored { .. }
+            ));
+        }
+        assert!(!sync_pending().await);
+        assert_ne!(accepted("default-branch", "refs/heads/main").await, tag_id);
+        assert!(sync_pending().await);
+    }
+
     fn sign_test_webhook(secret: &str, payload: &[u8]) -> String {
         use sha2::Digest as _;
         const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -3081,11 +3293,12 @@ mod tests {
         header
     }
 
-    async fn setup_check_rerun_project(
+    async fn setup_webhook_project(
         pool: &database::Pool,
         slug: &str,
         repo: &str,
         repo_id: i64,
+        config_override: Option<&str>,
     ) -> database::queries::ci_projects::Project {
         let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
             crate::ci_projects::upsert_project(
@@ -3108,7 +3321,7 @@ mod tests {
                         allow_forks: false,
                     },
                     default_labels: database::types::ci::Labels::empty(),
-                    config_override_toml: None,
+                    config_override_toml: config_override.map(|raw| raw.parse().unwrap()),
                     cache_name: None,
                     enabled: true,
                 },
@@ -3212,7 +3425,7 @@ mod tests {
         let pool =
             database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
                 .unwrap();
-        let project = setup_check_rerun_project(&pool, "garimpo", "garimpo", 5001).await;
+        let project = setup_webhook_project(&pool, "garimpo", "garimpo", 5001, None).await;
         let worker_id = setup_check_rerun_worker(&pool).await;
         let lease_ttl =
             database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
@@ -3371,7 +3584,7 @@ mod tests {
         let pool =
             database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
                 .unwrap();
-        let project = setup_check_rerun_project(&pool, "garimpo", "garimpo", 5002).await;
+        let project = setup_webhook_project(&pool, "garimpo", "garimpo", 5002, None).await;
         let worker_id = setup_check_rerun_worker(&pool).await;
         let lease_ttl =
             database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
@@ -3658,8 +3871,8 @@ mod tests {
         let pool =
             database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
                 .unwrap();
-        let project = setup_check_rerun_project(&pool, "garimpo", "garimpo", 5003).await;
-        let other_project = setup_check_rerun_project(&pool, "other", "other", 5004).await;
+        let project = setup_webhook_project(&pool, "garimpo", "garimpo", 5003, None).await;
+        let other_project = setup_webhook_project(&pool, "other", "other", 5004, None).await;
         let worker_id = setup_check_rerun_worker(&pool).await;
         let lease_ttl =
             database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
