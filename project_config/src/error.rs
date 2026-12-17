@@ -19,6 +19,12 @@ impl ParseError {
     }
 }
 
+impl From<ValidationError> for ParseError {
+    fn from(error: ValidationError) -> Self {
+        Self::single(error)
+    }
+}
+
 impl std::ops::Deref for ParseError {
     type Target = [ValidationError];
 

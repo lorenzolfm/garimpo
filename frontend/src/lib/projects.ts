@@ -1,5 +1,32 @@
 import type { ButtonVariant, StatusTone } from "$lib/components/ui";
 
+export const GITHUB_APP_SETTINGS_URL = "https://github.com/settings/installations";
+export const DEFAULT_BRANCH_PROJECTS_MAX = 200;
+export const DEFAULT_BRANCH_RUNS_MAX = 250;
+
+export type DefaultBranchRunSummary = {
+  readonly id: string;
+  readonly state: string;
+  readonly headSha: string;
+  readonly createdAt: string | null;
+};
+
+export type DefaultBranchRunCandidate = {
+  readonly id: string;
+  readonly projectId: string;
+  readonly refName: string;
+  readonly state: string;
+  readonly headSha: string;
+  readonly createdAt: string | null;
+};
+
+export type ProjectBranchRef = {
+  readonly id: string;
+  readonly defaultBranch: string;
+};
+
+export type CopyButtonIdleVariant = "primary" | "secondary";
+
 export type ProjectStatusKind =
   "disabled" | "app_access_needed" | "no_linux_checks" | "ready" | "unchecked";
 
@@ -85,6 +112,105 @@ export function projectStatus(project: ProjectStatusInput): ProjectStatus {
     return PROJECT_STATUSES.ready;
   }
   return PROJECT_STATUSES.unchecked;
+}
+
+const POSITIVE_INT64_PATTERN = /^[1-9][0-9]{0,18}$/;
+const INT64_MAX = 9_223_372_036_854_775_807n;
+
+function parsePositiveInt64(value: string, fieldName: string): bigint {
+  assertString(value, fieldName);
+  if (!POSITIVE_INT64_PATTERN.test(value)) {
+    throw new Error(`Invariant violation: ${fieldName} must be a positive int64 string`);
+  }
+  const parsed = BigInt(value);
+  if (parsed > INT64_MAX) {
+    throw new Error(`Invariant violation: ${fieldName} exceeds int64 max`);
+  }
+  return parsed;
+}
+
+export function normalizeDefaultBranch(defaultBranch: string): string {
+  assertString(defaultBranch, "defaultBranch");
+  const trimmed = defaultBranch.trim();
+  return trimmed.length > 0 ? trimmed : "main";
+}
+
+export function matchDefaultBranchRuns(
+  projects: readonly ProjectBranchRef[],
+  runs: readonly DefaultBranchRunCandidate[],
+): Record<string, DefaultBranchRunSummary | null> {
+  if (!Array.isArray(projects)) {
+    throw new Error("Invariant violation: projects must be an array");
+  }
+  if (!Array.isArray(runs)) {
+    throw new Error("Invariant violation: runs must be an array");
+  }
+  if (projects.length > DEFAULT_BRANCH_PROJECTS_MAX) {
+    throw new Error(
+      `Invariant violation: projects length ${projects.length} exceeds ` +
+        `${DEFAULT_BRANCH_PROJECTS_MAX}`,
+    );
+  }
+  if (runs.length > DEFAULT_BRANCH_RUNS_MAX) {
+    throw new Error(
+      `Invariant violation: runs length ${runs.length} exceeds ${DEFAULT_BRANCH_RUNS_MAX}`,
+    );
+  }
+
+  const expectedRefByProject = new Map<string, string>();
+  const matchedByProject = new Map<
+    string,
+    { readonly orderId: bigint; readonly summary: DefaultBranchRunSummary } | null
+  >();
+
+  for (const project of projects) {
+    parsePositiveInt64(project.id, "project.id");
+    if (expectedRefByProject.has(project.id)) {
+      throw new Error(`Invariant violation: duplicate project.id ${project.id}`);
+    }
+    const branch = normalizeDefaultBranch(project.defaultBranch);
+    expectedRefByProject.set(project.id, `refs/heads/${branch}`);
+    matchedByProject.set(project.id, null);
+  }
+
+  const seenRunIds = new Set<string>();
+  for (const run of runs) {
+    const runOrderId = parsePositiveInt64(run.id, "run.id");
+    parsePositiveInt64(run.projectId, "run.projectId");
+    assertNonEmptyString(run.refName, "run.refName");
+    assertNonEmptyString(run.state, "run.state");
+    assertNonEmptyString(run.headSha, "run.headSha");
+    if (run.createdAt !== null) {
+      assertNonEmptyString(run.createdAt, "run.createdAt");
+    }
+    if (seenRunIds.has(run.id)) {
+      throw new Error(`Invariant violation: duplicate run.id ${run.id}`);
+    }
+    seenRunIds.add(run.id);
+
+    const expectedRef = expectedRefByProject.get(run.projectId);
+    if (expectedRef === undefined || run.refName !== expectedRef) {
+      continue;
+    }
+    const existing = matchedByProject.get(run.projectId) ?? null;
+    if (existing === null || runOrderId > existing.orderId) {
+      matchedByProject.set(run.projectId, {
+        orderId: runOrderId,
+        summary: {
+          id: run.id,
+          state: run.state,
+          headSha: run.headSha,
+          createdAt: run.createdAt,
+        },
+      });
+    }
+  }
+
+  const matched: Record<string, DefaultBranchRunSummary | null> = {};
+  for (const [projectId, entry] of matchedByProject) {
+    matched[projectId] = entry === null ? null : entry.summary;
+  }
+  return matched;
 }
 
 export type CopyFeedback =
@@ -315,17 +441,27 @@ export function copyButtonAriaLabel(state: CopyFeedback, repository: string): st
   }
 }
 
-export function copyButtonVariant(state: CopyFeedback, repository: string): ButtonVariant {
+export function copyButtonVariant(
+  state: CopyFeedback,
+  repository: string,
+  idleVariant: CopyButtonIdleVariant = "secondary",
+): ButtonVariant {
   assertNonEmptyString(repository, "repository");
+  if (idleVariant !== "primary" && idleVariant !== "secondary") {
+    throw new Error(
+      "Invariant violation: idleVariant must be 'primary' or 'secondary', " +
+        `got ${String(idleVariant)}`,
+    );
+  }
   switch (state.kind) {
     case "idle":
-      return "secondary";
+      return idleVariant;
     case "copied":
       assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? "success" : "secondary";
+      return state.repository === repository ? "success" : idleVariant;
     case "failed":
       assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? "destructive" : "secondary";
+      return state.repository === repository ? "destructive" : idleVariant;
     default:
       return assertNever(state);
   }

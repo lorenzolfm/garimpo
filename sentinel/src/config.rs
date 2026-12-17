@@ -192,7 +192,7 @@ impl Config {
 
     #[must_use]
     pub fn route_finding<'a>(&'a self, finding: &'a crate::finding::Finding) -> ResolvedRoute<'a> {
-        if let crate::finding::Evidence::Test { repo, .. } = finding.evidence() {
+        if let Some(repo) = finding.project_repo() {
             return ResolvedRoute { repo, labels: &[], evidence: self.evidence_for_repo(repo) };
         }
         self.route_for(finding.subject())
@@ -531,6 +531,41 @@ pub struct LogProbe {
 
 impl LogProbe {
     #[must_use]
+    pub fn for_project(
+        name: ProbeName,
+        datasource_uid: DatasourceUid,
+        selector: StreamSelector,
+        window_minutes: u32,
+        severity: crate::finding::Severity,
+    ) -> Self {
+        let clamped_window = window_minutes.clamp(WINDOW_MINUTES_MIN, WINDOW_MINUTES_MAX);
+        let levels = DEFAULT_LEVELS
+            .into_iter()
+            .map(|level| {
+                LogLevel::parse(level)
+                    .unwrap_or_else(|_| unreachable!("DEFAULT_LEVELS entries are valid"))
+            })
+            .collect();
+        let subject_label = LabelName::parse(DEFAULT_SUBJECT_LABEL)
+            .unwrap_or_else(|_| unreachable!("DEFAULT_SUBJECT_LABEL is valid"));
+        Self {
+            name,
+            datasource_uid,
+            selector,
+            levels,
+            subject_label,
+            window_minutes: clamped_window,
+            baseline_offset_hours: DEFAULT_BASELINE_OFFSET_HOURS,
+            min_count: DEFAULT_MIN_COUNT,
+            spike_ratio: DEFAULT_SPIKE_RATIO,
+            sample_lines: DEFAULT_SAMPLE_LINES,
+            templates: DEFAULT_LOG_TEMPLATES,
+            severity,
+            runbook: None,
+        }
+    }
+
+    #[must_use]
     pub const fn name(&self) -> &ProbeName {
         &self.name
     }
@@ -738,7 +773,7 @@ impl std::fmt::Display for ProbeName {
 pub struct DatasourceUid(String);
 
 impl DatasourceUid {
-    fn parse(value: &str) -> Result<Self, &'static str> {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
         if value.is_empty() || value.len() > DATASOURCE_UID_MAX_LEN {
             return Err("a datasource UID is 1..=40 characters");
         }
@@ -759,7 +794,7 @@ impl DatasourceUid {
 pub struct LabelName(String);
 
 impl LabelName {
-    fn parse(value: &str) -> Result<Self, &'static str> {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
         let bytes = value.as_bytes();
         if bytes.is_empty() || bytes.len() > LABEL_NAME_MAX_LEN {
             return Err("a label name is 1..=128 characters");
@@ -784,7 +819,7 @@ impl LabelName {
 pub struct Query(String);
 
 impl Query {
-    fn parse(value: &str) -> Result<Self, &'static str> {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
         let trimmed = value.trim();
         if trimmed.is_empty() || trimmed.len() > QUERY_MAX_LEN {
             return Err("a query is 1..=4096 bytes");
@@ -806,7 +841,7 @@ impl Query {
 pub struct StreamSelector(String);
 
 impl StreamSelector {
-    fn parse(value: &str) -> Result<Self, &'static str> {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
         let trimmed = value.trim();
         if trimmed.len() < 3 || trimmed.len() > QUERY_MAX_LEN {
             return Err("a stream selector is 3..=4096 bytes");

@@ -1,6 +1,7 @@
 pub mod admin;
 mod ci;
 mod domain;
+mod observability;
 mod schedules;
 mod sentinel;
 mod whole;
@@ -49,8 +50,9 @@ fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
 pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let worker = crate::grpc::ci::WorkerGrpc::new(state.clone(), state.test_timings.clone());
     let schedules = crate::grpc::schedules::Schedules { state: state.clone() };
-    let sentinel = crate::grpc::sentinel::Sentinel { state };
-    crate::grpc::whole::public::routes(Ci, worker, schedules, sentinel)
+    let sentinel = crate::grpc::sentinel::Sentinel { state: state.clone() };
+    let observability = crate::grpc::observability::Observability { state };
+    crate::grpc::whole::public::routes(Ci, worker, schedules, sentinel, observability)
 }
 
 #[cfg(test)]

@@ -28,6 +28,9 @@ fn proto_probe_kind(kind: database::types::sentinel::SentinelProbeKind) -> i32 {
         database::types::sentinel::SentinelProbeKind::Crash => {
             crate::proto::SentinelProbeKind::Crash.into()
         },
+        database::types::sentinel::SentinelProbeKind::Traces => {
+            crate::proto::SentinelProbeKind::Traces.into()
+        },
     }
 }
 

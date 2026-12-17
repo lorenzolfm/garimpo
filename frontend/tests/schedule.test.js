@@ -888,6 +888,185 @@ describe("schedule pure logic", () => {
       "0/7 shards run yet",
     );
   });
+
+  it("calculates grid cell times, keyboard moves, and grid-click booking prefill", () => {
+    assert.equal(scheduleLib.CALENDAR_HOURS.length, 24);
+    assert.equal(scheduleLib.gridCellStartMinute(0), 0);
+    assert.equal(scheduleLib.gridCellStartMinute(14), 840);
+    assert.equal(scheduleLib.gridCellStartMinute(23), 1380);
+    assert.equal(scheduleLib.gridCellStartMinute(-5), 0);
+    assert.equal(scheduleLib.gridCellStartMinute(99), 1380);
+
+    assert.deepEqual(scheduleLib.nextGridCell(2, 5, "ArrowUp"), { dayIndex: 2, hourIndex: 4 });
+    assert.deepEqual(scheduleLib.nextGridCell(2, 0, "ArrowUp"), { dayIndex: 2, hourIndex: 0 });
+    assert.deepEqual(scheduleLib.nextGridCell(2, 23, "ArrowDown"), { dayIndex: 2, hourIndex: 23 });
+    assert.deepEqual(scheduleLib.nextGridCell(0, 5, "ArrowLeft"), { dayIndex: 0, hourIndex: 5 });
+    assert.deepEqual(scheduleLib.nextGridCell(6, 5, "ArrowRight"), { dayIndex: 6, hourIndex: 5 });
+    assert.deepEqual(scheduleLib.nextGridCell(3, 8, "Home"), { dayIndex: 0, hourIndex: 8 });
+    assert.deepEqual(scheduleLib.nextGridCell(3, 8, "End"), { dayIndex: 6, hourIndex: 8 });
+    assert.equal(scheduleLib.nextGridCell(3, 8, "Tab"), null);
+    assert.equal(scheduleLib.nextGridCell(Number.NaN, 8, "ArrowDown"), null);
+    assert.equal(scheduleLib.nextGridCell(3, 8, "ArrowDown", Number.NaN, 24), null);
+    assert.equal(scheduleLib.nextGridCell(3, 8, "ArrowDown", 0.5, 24), null);
+
+    assert.deepEqual(
+      scheduleLib.buildGridBookingPrefill("2026-12-17", 180, "America/Sao_Paulo", "homelab-1"),
+      {
+        repeat: "once",
+        startDate: "2026-12-17",
+        startTime: "03:00",
+        timeZone: "America/Sao_Paulo",
+        capacityUnit: "homelab-1",
+      },
+    );
+    assert.deepEqual(scheduleLib.buildGridBookingPrefill("2026-12-17", 60, "UTC", null), {
+      repeat: "once",
+      startDate: "2026-12-17",
+      startTime: "01:00",
+      timeZone: "UTC",
+    });
+    assert.throws(() => scheduleLib.buildGridBookingPrefill("not-a-date", 60, "UTC", null));
+    assert.throws(() => scheduleLib.buildGridBookingPrefill("2026-12-17", 1440, "UTC", null));
+    assert.throws(() => scheduleLib.buildGridBookingPrefill("2026-12-17", 60, "Not/A_Zone", null));
+  });
+
+  it("parses schedule query prefill by slug or UUID and ignores invalid values", () => {
+    const projects = [
+      {
+        publicId: ELO_PROJECT_ID,
+        slug: "elo",
+        enabled: true,
+        config: /** @type {const} */ ({ status: "not_synced" }),
+      },
+      {
+        publicId: OTHER_PROJECT_ID,
+        slug: "garimpo",
+        enabled: true,
+        config: /** @type {const} */ ({ status: "not_synced" }),
+      },
+    ];
+
+    assert.deepEqual(
+      scheduleLib.parseScheduleQueryPrefill(
+        new URLSearchParams("project=garimpo&kind=mutation"),
+        projects,
+      ),
+      { openBooking: true, projectPublicId: OTHER_PROJECT_ID, kind: "mutation" },
+    );
+    assert.deepEqual(
+      scheduleLib.parseScheduleQueryPrefill(
+        new URLSearchParams(`project=${ELO_PROJECT_ID.toUpperCase()}&kind=FUZZ`),
+        projects,
+      ),
+      { openBooking: true, projectPublicId: ELO_PROJECT_ID, kind: "fuzz" },
+    );
+    assert.deepEqual(
+      scheduleLib.parseScheduleQueryPrefill(new URLSearchParams("book=1"), projects),
+      { openBooking: true, projectPublicId: null, kind: null },
+    );
+    assert.deepEqual(
+      scheduleLib.parseScheduleQueryPrefill(
+        new URLSearchParams("project=garimpo&book=0"),
+        projects,
+      ),
+      { openBooking: false },
+    );
+    assert.deepEqual(
+      scheduleLib.parseScheduleQueryPrefill(
+        new URLSearchParams("project=unknown&kind=invalid"),
+        projects,
+      ),
+      { openBooking: false },
+    );
+  });
+
+  it("formats worker metadata labels, badges, and booking warnings", () => {
+    const onlineFuzz = /** @type {const} */ ({
+      name: "homelab-1",
+      status: "online",
+      arch: "x86_64",
+      fuzzCapable: true,
+      paused: false,
+    });
+    const pausedNoFuzz = /** @type {const} */ ({
+      name: "arm-box",
+      status: "draining",
+      arch: "aarch64",
+      fuzzCapable: false,
+      paused: true,
+    });
+    const offlineRevoked = /** @type {const} */ ({
+      name: "old-box",
+      status: "offline",
+      arch: "x86_64",
+      fuzzCapable: true,
+      paused: false,
+    });
+
+    const choices = scheduleLib.buildMachineChoices([onlineFuzz, pausedNoFuzz], ["legacy-1"]);
+    assert.equal(choices.length, 3);
+    assert.equal(choices[0].kind, "paired");
+    assert.equal(choices[2].kind, "unpaired");
+    assert.equal(scheduleLib.findWorkerByName([onlineFuzz], "  homelab-1  "), onlineFuzz);
+    assert.equal(scheduleLib.findWorkerByName([onlineFuzz], "   "), null);
+    assert.equal(
+      scheduleLib.formatWorkerOptionLabel(choices[0]),
+      "homelab-1 · online · x86-64 · fuzz",
+    );
+    assert.equal(
+      scheduleLib.formatWorkerOptionLabel(choices[1]),
+      "arm-box · draining · ARM64 · no fuzz · paused",
+    );
+    assert.equal(scheduleLib.formatWorkerOptionLabel(choices[2]), "legacy-1 · unpaired");
+
+    assert.deepEqual(scheduleLib.workerMetadataBadges(onlineFuzz), [
+      { tone: "ok", label: "online" },
+      { tone: "neutral", label: "x86-64" },
+      { tone: "info", label: "fuzz capable" },
+    ]);
+    assert.deepEqual(scheduleLib.workerMetadataBadges(pausedNoFuzz), [
+      { tone: "warning", label: "draining" },
+      { tone: "neutral", label: "ARM64" },
+      { tone: "neutral", label: "no fuzz" },
+      { tone: "warning", label: "paused" },
+    ]);
+    assert.deepEqual(scheduleLib.workerMetadataBadges(null), [
+      { tone: "neutral", label: "unpaired" },
+    ]);
+
+    assert.equal(scheduleLib.workerBookingWarning(onlineFuzz, "fuzz"), null);
+    assert.equal(scheduleLib.workerBookingWarning(onlineFuzz, "mutation"), null);
+    assert.match(
+      scheduleLib.workerBookingWarning(pausedNoFuzz, "fuzz") ?? "",
+      /arm-box is draining, is paused, and is not fuzz-capable/,
+    );
+    assert.match(
+      scheduleLib.workerBookingWarning(pausedNoFuzz, "mutation") ?? "",
+      /arm-box is draining and is paused/,
+    );
+    assert.match(
+      scheduleLib.workerBookingWarning(offlineRevoked, "fuzz") ?? "",
+      /old-box is offline/,
+    );
+    assert.equal(
+      scheduleLib.workerBookingWarning(
+        { ...pausedNoFuzz, status: "online", paused: false },
+        "mutation",
+      ),
+      null,
+    );
+    assert.match(
+      scheduleLib.workerBookingWarning(
+        { ...pausedNoFuzz, status: "online", paused: false },
+        "fuzz",
+      ) ?? "",
+      /not fuzz-capable/,
+    );
+    assert.match(
+      scheduleLib.workerBookingWarning({ ...onlineFuzz, status: "unknown" }, "mutation") ?? "",
+      /has unknown status/,
+    );
+  });
 });
 
 describe("schedule SSR and accessibility", () => {
@@ -1158,6 +1337,7 @@ describe("schedule SSR and accessibility", () => {
           weekStart: "2026-12-14",
           machineFilter: null,
           selectedSlotId: SLOT_ID,
+          queryPrefill: { openBooking: false },
           selectedSlotState: {
             kind: "loaded",
             detail: {
@@ -1267,6 +1447,7 @@ describe("schedule SSR and accessibility", () => {
           weekStart: "2026-12-14",
           machineFilter: null,
           selectedSlotId: SLOT_ID,
+          queryPrefill: { openBooking: false },
           selectedSlotState: {
             kind: "loaded",
             detail: {
@@ -1315,6 +1496,106 @@ describe("schedule SSR and accessibility", () => {
     assert.match(body, /shard 3\/7/);
     assert.match(body, /5\/7 shards in last 5 slots/);
     assert.match(body, /next shard 4\/7/);
+  });
+
+  it("renders worker metadata badges and warning banner in SlotBookingForm", () => {
+    const { body } = render(bookingFormComponent, {
+      props: {
+        mode: { kind: "new" },
+        projects: [
+          {
+            publicId: ELO_PROJECT_ID,
+            slug: "elo",
+            enabled: true,
+            config: { status: "not_synced" },
+          },
+        ],
+        workers: [
+          {
+            name: "arm-box",
+            status: "offline",
+            arch: "aarch64",
+            fuzzCapable: false,
+            paused: true,
+          },
+        ],
+        existingSlots: [],
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-16T12:00:00.000Z"),
+        serverProblem: null,
+        initialValues: {
+          projectPublicId: ELO_PROJECT_ID,
+          kind: "fuzz",
+          capacityUnit: "arm-box",
+        },
+        onClose: () => {},
+        onSuccess: () => {},
+      },
+    });
+
+    assert.match(body, /arm-box · offline · ARM64 · no fuzz · paused/);
+    assert.match(body, /aria-label="Machine metadata"/);
+    assert.match(body, />offline</);
+    assert.match(body, />ARM64</);
+    assert.match(body, />no fuzz</);
+    assert.match(body, />paused</);
+    assert.match(body, /Worker arm-box is offline, is paused, and is not fuzz-capable/);
+  });
+
+  it("renders grid cells, mobile quick-book, filter badges, and dialog drawers", () => {
+    const { body } = render(schedulePage, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          loadedAt: "2026-12-17T04:30:00.000Z",
+          weekStart: "2026-12-14",
+          machineFilter: "homelab-1",
+          selectedSlotId: null,
+          selectedSlotState: { kind: "none" },
+          queryPrefill: {
+            openBooking: true,
+            projectPublicId: OTHER_PROJECT_ID,
+            kind: "mutation",
+          },
+          projects: [
+            {
+              publicId: ELO_PROJECT_ID,
+              slug: "elo",
+              enabled: true,
+              config: { status: "not_synced" },
+            },
+            {
+              publicId: OTHER_PROJECT_ID,
+              slug: "garimpo",
+              enabled: true,
+              config: { status: "not_synced" },
+            },
+          ],
+          workers: [
+            {
+              name: "homelab-1",
+              status: "online",
+              arch: "x86_64",
+              fuzzCapable: true,
+              paused: false,
+            },
+          ],
+          schedules: [],
+          slots: [],
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /<dialog[^>]*aria-labelledby="booking-form-heading"/);
+    assert.doesNotMatch(body, /<dialog[^>]*aria-labelledby="slot-detail-heading"/);
+    assert.match(body, /tabindex="0"[^>]*data-date="2026-12-14"[^>]*data-hour="0"/);
+    assert.match(body, /tabindex="-1"[^>]*data-date="2026-12-14"[^>]*data-hour="1"/);
+    assert.match(body, /aria-label="Book slot on Monday, Dec 14 at 00:00"/);
+    assert.match(body, /aria-label="Book slot on Monday, Dec 14"[^>]*>\s*\+ Book/);
+    assert.match(body, /aria-label="Selected machine status"/);
+    assert.match(body, /homelab-1 · online · x86-64 · fuzz/);
   });
 });
 
@@ -1575,5 +1856,30 @@ describe("schedule end-to-end HTTP flow", () => {
     };
     assert.throws(() => serverSchedule.slotView({ ...baseSlotProto, kind: 1 }));
     assert.throws(() => serverSchedule.slotView({ ...baseSlotProto, status: 1, runId: undefined }));
+  });
+
+  it("prefills booking drawer from query params and ignores invalid ones", async () => {
+    const validRes = await fetch(`${origin}/schedule?project=garimpo&kind=mutation`, {
+      headers: { cookie: COOKIE },
+    });
+    const validHtml = await validRes.text();
+    assert.equal(validRes.status, 200);
+    assert.match(validHtml, /<dialog[^>]*aria-labelledby="booking-form-heading"/);
+    assert.match(validHtml, new RegExp(`value="${OTHER_PROJECT_ID}"[^>]*selected`));
+    assert.match(validHtml, /name="kind"[^>]*value="mutation"[^>]*checked/);
+
+    const invalidRes = await fetch(`${origin}/schedule?project=does-not-exist&kind=bogus`, {
+      headers: { cookie: COOKIE },
+    });
+    const invalidHtml = await invalidRes.text();
+    assert.equal(invalidRes.status, 200);
+    assert.doesNotMatch(invalidHtml, /<dialog[^>]*aria-labelledby="booking-form-heading"/);
+
+    const disabledRes = await fetch(`${origin}/schedule?project=garimpo&kind=mutation&book=0`, {
+      headers: { cookie: COOKIE },
+    });
+    const disabledHtml = await disabledRes.text();
+    assert.equal(disabledRes.status, 200);
+    assert.doesNotMatch(disabledHtml, /<dialog[^>]*aria-labelledby="booking-form-heading"/);
   });
 });

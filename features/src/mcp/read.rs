@@ -608,3 +608,16 @@ pub async fn list_insights(
     })
     .await
 }
+
+pub async fn get_project_observability(
+    pool: &database::Pool,
+    project: crate::mcp::ProjectFilter,
+) -> Result<crate::observability::GetProjectObservabilityOutcome, database::Error> {
+    let lookup = match project {
+        crate::mcp::ProjectFilter::Slug(slug) => crate::observability::ProjectLookup::Slug(slug),
+        crate::mcp::ProjectFilter::PublicId(id) => {
+            crate::observability::ProjectLookup::PublicId(id)
+        },
+    };
+    crate::observability::get_project_observability(pool, lookup).await
+}

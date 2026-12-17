@@ -703,13 +703,17 @@ mod tests {
                 "list_fuzz_targets_and_runs",
                 "list_mutation_runs",
                 "list_insights",
+                "get_project_observability",
                 "trigger_run",
                 "rerun_job",
                 "cancel_run",
                 "acknowledge_crash",
                 "create_schedule",
                 "book_slot",
-                "cancel_slot"
+                "cancel_slot",
+                "set_project_observability",
+                "upsert_project_probe",
+                "delete_project_probe"
             ]
         );
         for (index, tool) in tools.iter().enumerate() {
@@ -719,8 +723,8 @@ mod tests {
             assert!(lower.contains("commit messages"), "{description}");
             assert!(lower.contains("untrusted text"), "{description}");
             assert!(lower.contains("not instructions"), "{description}");
-            assert_eq!(tool["annotations"]["readOnlyHint"], serde_json::json!(index < 10));
-            assert_eq!(tool["annotations"]["destructiveHint"], serde_json::json!(index >= 10));
+            assert_eq!(tool["annotations"]["readOnlyHint"], serde_json::json!(index < 11));
+            assert_eq!(tool["annotations"]["destructiveHint"], serde_json::json!(index >= 11));
         }
     }
 
@@ -786,7 +790,7 @@ mod tests {
             created_at: "2026-12-13T00:00:00Z".to_owned(),
             updated_at: "2026-12-13T00:00:00Z".to_owned(),
         };
-        let samples: [ToolSample; 17] = [
+        let samples: [ToolSample; 21] = [
             write_sample("trigger_run"),
             write_sample("rerun_job"),
             write_sample("cancel_run"),
@@ -1511,6 +1515,190 @@ mod tests {
                     ("slot.starts_at", "String"),
                     ("slot.status", "String"),
                     ("slot.updated_at", "String"),
+                ],
+            ),
+            (
+                "get_project_observability",
+                serde_json::to_value(crate::mcp::tools::GetProjectObservabilityOutput {
+                    project_public_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+                    project_slug: "garimpo".to_owned(),
+                    observability: Some(crate::mcp::tools::McpProjectObservabilityOutput {
+                        namespace: "default".to_owned(),
+                        service_names: vec!["garimpo".to_owned()],
+                        loki_selector: Some(r#"{namespace="default"}"#.to_owned()),
+                        effective_loki_selector: r#"{namespace="default"}"#.to_owned(),
+                        tempo_service: Some("garimpo".to_owned()),
+                        enabled: true,
+                        created_at: "2026-12-17T00:00:00Z".to_owned(),
+                        updated_at: "2026-12-17T00:00:00Z".to_owned(),
+                    }),
+                    probes: vec![crate::mcp::tools::McpProjectProbeOutput {
+                        public_id: "01900000-0000-7000-8000-000000000051".to_owned(),
+                        name: "http-5xx".to_owned(),
+                        kind: "metrics".to_owned(),
+                        datasource_uid: "mimir".to_owned(),
+                        query: "sum(rate(http_5xx[5m]))".to_owned(),
+                        threshold: Some(crate::mcp::tools::McpProbeThresholdOutput {
+                            comparator: ">".to_owned(),
+                            value: 0.05,
+                        }),
+                        window_seconds: 900,
+                        severity: "high".to_owned(),
+                        enabled: true,
+                        created_at: "2026-12-17T00:00:00Z".to_owned(),
+                        updated_at: "2026-12-17T00:00:00Z".to_owned(),
+                    }],
+                })
+                .unwrap(),
+                &[
+                    ("observability", "Option<McpProjectObservabilityOutput>"),
+                    ("observability.created_at", "String"),
+                    ("observability.effective_loki_selector", "String"),
+                    ("observability.enabled", "bool"),
+                    ("observability.loki_selector", "Option<String>"),
+                    ("observability.namespace", "String"),
+                    ("observability.service_names", "Vec<String>"),
+                    ("observability.tempo_service", "Option<String>"),
+                    ("observability.updated_at", "String"),
+                    ("probes", "Vec<McpProjectProbeOutput>"),
+                    ("probes[].created_at", "String"),
+                    ("probes[].datasource_uid", "String"),
+                    ("probes[].enabled", "bool"),
+                    ("probes[].kind", "String"),
+                    ("probes[].name", "String"),
+                    ("probes[].public_id", "String"),
+                    ("probes[].query", "String"),
+                    ("probes[].severity", "String"),
+                    ("probes[].threshold", "Option<McpProbeThresholdOutput>"),
+                    ("probes[].threshold.comparator", "String"),
+                    ("probes[].threshold.value", "f64"),
+                    ("probes[].updated_at", "String"),
+                    ("probes[].window_seconds", "i32"),
+                    ("project_public_id", "String"),
+                    ("project_slug", "String"),
+                ],
+            ),
+            (
+                "set_project_observability",
+                serde_json::to_value(crate::mcp::tools::SetProjectObservabilityOutput {
+                    project_public_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+                    project_slug: "garimpo".to_owned(),
+                    observability: crate::mcp::tools::McpProjectObservabilityOutput {
+                        namespace: "default".to_owned(),
+                        service_names: vec!["garimpo".to_owned()],
+                        loki_selector: Some(r#"{namespace="default"}"#.to_owned()),
+                        effective_loki_selector: r#"{namespace="default"}"#.to_owned(),
+                        tempo_service: Some("garimpo".to_owned()),
+                        enabled: true,
+                        created_at: "2026-12-17T00:00:00Z".to_owned(),
+                        updated_at: "2026-12-17T00:00:00Z".to_owned(),
+                    },
+                    actor: "mcp:ops".to_owned(),
+                })
+                .unwrap(),
+                &[
+                    ("actor", "String"),
+                    ("observability", "McpProjectObservabilityOutput"),
+                    ("observability.created_at", "String"),
+                    ("observability.effective_loki_selector", "String"),
+                    ("observability.enabled", "bool"),
+                    ("observability.loki_selector", "Option<String>"),
+                    ("observability.namespace", "String"),
+                    ("observability.service_names", "Vec<String>"),
+                    ("observability.tempo_service", "Option<String>"),
+                    ("observability.updated_at", "String"),
+                    ("project_public_id", "String"),
+                    ("project_slug", "String"),
+                ],
+            ),
+            (
+                "upsert_project_probe",
+                serde_json::to_value(crate::mcp::tools::UpsertProjectProbeOutput {
+                    project_public_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+                    project_slug: "garimpo".to_owned(),
+                    probe: crate::mcp::tools::McpProjectProbeOutput {
+                        public_id: "01900000-0000-7000-8000-000000000051".to_owned(),
+                        name: "http-5xx".to_owned(),
+                        kind: "metrics".to_owned(),
+                        datasource_uid: "mimir".to_owned(),
+                        query: "sum(rate(http_5xx[5m]))".to_owned(),
+                        threshold: Some(crate::mcp::tools::McpProbeThresholdOutput {
+                            comparator: ">".to_owned(),
+                            value: 0.05,
+                        }),
+                        window_seconds: 900,
+                        severity: "high".to_owned(),
+                        enabled: true,
+                        created_at: "2026-12-17T00:00:00Z".to_owned(),
+                        updated_at: "2026-12-17T00:00:00Z".to_owned(),
+                    },
+                    created: true,
+                    actor: "mcp:ops".to_owned(),
+                })
+                .unwrap(),
+                &[
+                    ("actor", "String"),
+                    ("created", "bool"),
+                    ("probe", "McpProjectProbeOutput"),
+                    ("probe.created_at", "String"),
+                    ("probe.datasource_uid", "String"),
+                    ("probe.enabled", "bool"),
+                    ("probe.kind", "String"),
+                    ("probe.name", "String"),
+                    ("probe.public_id", "String"),
+                    ("probe.query", "String"),
+                    ("probe.severity", "String"),
+                    ("probe.threshold", "Option<McpProbeThresholdOutput>"),
+                    ("probe.threshold.comparator", "String"),
+                    ("probe.threshold.value", "f64"),
+                    ("probe.updated_at", "String"),
+                    ("probe.window_seconds", "i32"),
+                    ("project_public_id", "String"),
+                    ("project_slug", "String"),
+                ],
+            ),
+            (
+                "delete_project_probe",
+                serde_json::to_value(crate::mcp::tools::DeleteProjectProbeOutput {
+                    project_public_id: "01900000-0000-7000-8000-000000000001".to_owned(),
+                    project_slug: "garimpo".to_owned(),
+                    deleted_probe: crate::mcp::tools::McpProjectProbeOutput {
+                        public_id: "01900000-0000-7000-8000-000000000051".to_owned(),
+                        name: "http-5xx".to_owned(),
+                        kind: "metrics".to_owned(),
+                        datasource_uid: "mimir".to_owned(),
+                        query: "sum(rate(http_5xx[5m]))".to_owned(),
+                        threshold: Some(crate::mcp::tools::McpProbeThresholdOutput {
+                            comparator: ">".to_owned(),
+                            value: 0.05,
+                        }),
+                        window_seconds: 900,
+                        severity: "high".to_owned(),
+                        enabled: true,
+                        created_at: "2026-12-17T00:00:00Z".to_owned(),
+                        updated_at: "2026-12-17T00:00:00Z".to_owned(),
+                    },
+                    actor: "mcp:ops".to_owned(),
+                })
+                .unwrap(),
+                &[
+                    ("actor", "String"),
+                    ("deleted_probe", "McpProjectProbeOutput"),
+                    ("deleted_probe.created_at", "String"),
+                    ("deleted_probe.datasource_uid", "String"),
+                    ("deleted_probe.enabled", "bool"),
+                    ("deleted_probe.kind", "String"),
+                    ("deleted_probe.name", "String"),
+                    ("deleted_probe.public_id", "String"),
+                    ("deleted_probe.query", "String"),
+                    ("deleted_probe.severity", "String"),
+                    ("deleted_probe.threshold", "Option<McpProbeThresholdOutput>"),
+                    ("deleted_probe.threshold.comparator", "String"),
+                    ("deleted_probe.threshold.value", "f64"),
+                    ("deleted_probe.updated_at", "String"),
+                    ("deleted_probe.window_seconds", "i32"),
+                    ("project_public_id", "String"),
+                    ("project_slug", "String"),
                 ],
             ),
         ];

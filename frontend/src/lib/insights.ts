@@ -81,6 +81,26 @@ export type StitchInsightView = {
 export type StitchStage =
   "open" | "issue_filed" | "tracking" | "improved" | "no_change" | "worse" | "dismissed";
 
+export const STAGE_FILTER_PILLS = Object.freeze([
+  { id: "all", label: "All stages" },
+  { id: "open", label: "Open" },
+  { id: "issue_filed", label: "Issue filed" },
+  { id: "tracking", label: "Tracking" },
+  { id: "improved", label: "Improved" },
+  { id: "no_change", label: "No change" },
+  { id: "worse", label: "Worse" },
+] as const satisfies ReadonlyArray<{
+  id: "all" | Exclude<StitchStage, "dismissed">;
+  label: string;
+}>);
+
+export type StageFilterId = (typeof STAGE_FILTER_PILLS)[number]["id"];
+
+export type CardSelection =
+  | { kind: "none" }
+  | { kind: "focused"; insightId: string }
+  | { kind: "dismiss_armed"; insightId: string };
+
 export type InsightsProjectOption = {
   id: string;
   slug: string;
@@ -138,6 +158,98 @@ export function countBySignalTab(
   return counts;
 }
 
+export function parseStageFilter(raw: string | null): StageFilterId {
+  if (raw === null) return "all";
+  const normalized = raw.trim().toLowerCase();
+  for (const pill of STAGE_FILTER_PILLS) {
+    if (pill.id === normalized) return pill.id;
+  }
+  return "all";
+}
+
+export function canHandoffStage(stage: StitchStage): boolean {
+  return stage === "open";
+}
+
+export function canDismissStage(stage: StitchStage): boolean {
+  return stage === "open" || stage === "issue_filed";
+}
+
+export function reconcileCardSelection(
+  selection: CardSelection,
+  insights: readonly StitchInsightView[],
+): CardSelection {
+  if (selection.kind === "none") return selection;
+  const insight = insights.find((item) => item.id === selection.insightId);
+  if (insight === undefined) {
+    return { kind: "none" };
+  }
+  if (selection.kind === "dismiss_armed" && !canDismissStage(stitchStage(insight))) {
+    return { kind: "focused", insightId: insight.id };
+  }
+  return selection;
+}
+
+export function stepCardSelection(
+  selection: CardSelection,
+  insights: readonly StitchInsightView[],
+  direction: "next" | "prev",
+): CardSelection {
+  if (insights.length === 0) return { kind: "none" };
+  const currentIndex =
+    selection.kind === "none" ? -1 : insights.findIndex((item) => item.id === selection.insightId);
+  if (currentIndex === -1) {
+    return { kind: "focused", insightId: insights[0].id };
+  }
+  const nextIndex =
+    direction === "next"
+      ? Math.min(currentIndex + 1, insights.length - 1)
+      : Math.max(currentIndex - 1, 0);
+  if (nextIndex === currentIndex) {
+    return selection;
+  }
+  return { kind: "focused", insightId: insights[nextIndex].id };
+}
+
+export function armCardDismiss(insight: StitchInsightView): CardSelection {
+  if (!canDismissStage(stitchStage(insight))) {
+    return { kind: "focused", insightId: insight.id };
+  }
+  return { kind: "dismiss_armed", insightId: insight.id };
+}
+
+export function cancelCardDismiss(selection: CardSelection, insightId?: string): CardSelection {
+  if (selection.kind !== "dismiss_armed") return selection;
+  if (insightId !== undefined && selection.insightId !== insightId) return selection;
+  return { kind: "focused", insightId: selection.insightId };
+}
+
+export function matchesStageFilter(stage: StitchStage, filter: StageFilterId): boolean {
+  if (filter === "all") return true;
+  return stage === filter;
+}
+
+export function countByStage(
+  insights: readonly StitchInsightView[],
+): Record<StageFilterId, number> {
+  const counts: Record<StageFilterId, number> = {
+    all: insights.length,
+    open: 0,
+    issue_filed: 0,
+    tracking: 0,
+    improved: 0,
+    no_change: 0,
+    worse: 0,
+  };
+  for (const insight of insights) {
+    const stage = stitchStage(insight);
+    if (stage !== "dismissed") {
+      counts[stage] += 1;
+    }
+  }
+  return counts;
+}
+
 function compareInsightIdsDesc(left: string, right: string): number {
   if (/^[0-9]+$/.test(left) && /^[0-9]+$/.test(right)) {
     const leftId = BigInt(left);
@@ -152,9 +264,14 @@ function compareInsightIdsDesc(left: string, right: string): number {
 export function filterAndRankInsights(
   insights: readonly StitchInsightView[],
   filter: SignalFilterId,
+  stageFilter: StageFilterId = "all",
 ): StitchInsightView[] {
   return insights
-    .filter((insight) => matchesSignalFilter(insight.signalKind, filter))
+    .filter(
+      (insight) =>
+        matchesSignalFilter(insight.signalKind, filter) &&
+        matchesStageFilter(stitchStage(insight), stageFilter),
+    )
     .sort((left, right) => {
       if (right.rankScore !== left.rankScore) {
         return right.rankScore - left.rankScore;

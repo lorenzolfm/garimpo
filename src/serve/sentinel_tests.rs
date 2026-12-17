@@ -21,6 +21,8 @@ struct MockGithubIssue {
 
 struct MockState {
     alerts_json: String,
+    mimir_json: String,
+    tempo_json: String,
     issues: Vec<MockGithubIssue>,
     next_issue_number: u64,
     github_requests: Vec<RecordedRequest>,
@@ -46,6 +48,9 @@ impl MockServers {
     async fn start(initial_alerts: String) -> Self {
         let state = std::sync::Arc::new(std::sync::Mutex::new(MockState {
             alerts_json: initial_alerts,
+            mimir_json: r#"{"status":"success","data":{"resultType":"vector","result":[]}}"#
+                .to_owned(),
+            tempo_json: r#"{"traces":[]}"#.to_owned(),
             issues: Vec::new(),
             next_issue_number: 1,
             github_requests: Vec::new(),
@@ -63,12 +68,18 @@ impl MockServers {
                 let state = std::sync::Arc::clone(&grafana_state);
                 tokio::spawn(async move {
                     let req = read_http(&mut stream).await;
-                    let (status, body) =
-                        if req.target.contains("/api/alertmanager/grafana/api/v2/alerts") {
-                            (200_u16, state.lock().unwrap().alerts_json.clone())
-                        } else {
-                            (404_u16, "{}".to_owned())
-                        };
+                    let (status, body) = if req
+                        .target
+                        .contains("/api/alertmanager/grafana/api/v2/alerts")
+                    {
+                        (200_u16, state.lock().unwrap().alerts_json.clone())
+                    } else if req.target.contains("/api/datasources/proxy/uid/mimir/api/v1/query") {
+                        (200_u16, state.lock().unwrap().mimir_json.clone())
+                    } else if req.target.contains("/api/datasources/proxy/uid/tempo/api/search") {
+                        (200_u16, state.lock().unwrap().tempo_json.clone())
+                    } else {
+                        (404_u16, "{}".to_owned())
+                    };
                     write_http(&mut stream, status, &body).await;
                 });
             }
@@ -101,6 +112,14 @@ impl MockServers {
 
     fn set_alerts(&self, alerts_json: String) {
         self.state.lock().unwrap().alerts_json = alerts_json;
+    }
+
+    fn set_mimir(&self, mimir_json: String) {
+        self.state.lock().unwrap().mimir_json = mimir_json;
+    }
+
+    fn set_tempo(&self, tempo_json: String) {
+        self.state.lock().unwrap().tempo_json = tempo_json;
     }
 
     fn set_issue_state(&self, number: u64, state: &str, state_reason: Option<&str>) {
@@ -238,6 +257,9 @@ async fn write_http(stream: &mut tokio::net::TcpStream, status: u16, body: &str)
 struct SentinelHarness {
     router: axum::Router,
     client: crate::proto::sentinel_service_client::SentinelServiceClient<tonic::transport::Channel>,
+    observability_client: crate::proto::observability_service_client::ObservabilityServiceClient<
+        tonic::transport::Channel,
+    >,
     mocks: MockServers,
     test_db: database::testing::TestDatabase,
     pool: database::Pool,
@@ -334,12 +356,16 @@ impl SentinelHarness {
             .connect()
             .await
             .unwrap();
-        let client = crate::proto::sentinel_service_client::SentinelServiceClient::new(channel);
+        let client =
+            crate::proto::sentinel_service_client::SentinelServiceClient::new(channel.clone());
+        let observability_client =
+            crate::proto::observability_service_client::ObservabilityServiceClient::new(channel);
         let pool = public_db.pool();
 
         Self {
             router,
             client,
+            observability_client,
             mocks,
             test_db,
             pool,
@@ -1502,5 +1528,355 @@ min_active_minutes = 0
         .await
         .unwrap();
     assert_eq!(row.get::<_, i32>(0), 0);
+    harness.stop().await;
+}
+
+fn with_admin_bearer<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    let header = format!("{}{token}", handlers::grpc::admin::BEARER).parse().unwrap();
+    request.metadata_mut().insert("authorization", header);
+    request
+}
+
+async fn mint_full_admin_token(pool: &database::Pool) -> String {
+    let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
+    let cipher = seal::testing::cipher();
+    let indexes = blind_index::testing::indexes();
+    let email = features::admins::Email::try_from("obs-admin@example.com".to_owned()).unwrap();
+    let features::admins::PrepareOutcome::Prepared(prepared) = database::within(
+        database::Budget::of(1),
+        features::admins::prepare(pool, &hasher, &cipher, &indexes, &email),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected prepared admin");
+    };
+    let issued_text = prepared.password().expose().to_owned();
+    let host = database::queries::admin_users::Host::try_from("sentinel-test".to_owned()).unwrap();
+    let created =
+        database::within(database::Budget::of(1), features::admins::create(pool, prepared, &host))
+            .await
+            .unwrap();
+    assert!(matches!(created, features::admins::CreateOutcome::Created(_)));
+
+    let client_address = database::queries::admin_user_auth_attempts::ClientAddress::from(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+    );
+    let issued_pw = password::Password::try_from(issued_text.clone()).unwrap();
+    let features::admin_sessions::SignInOutcome::SignedIn(signed_in) = database::within(
+        database::Budget::of(2),
+        features::admin_sessions::sign_in(
+            pool,
+            &hasher,
+            &cipher,
+            &indexes,
+            &email,
+            issued_pw,
+            features::admin_totp::Offered::Nothing,
+            client_address,
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected sign-in");
+    };
+    let chosen =
+        password::Password::chosen("correct horse battery staple observability".to_owned())
+            .unwrap();
+    let current = password::Password::try_from(issued_text).unwrap();
+    let changed = database::within(
+        database::Budget::of(2),
+        features::admin_sessions::change_password(
+            pool,
+            &hasher,
+            &cipher,
+            &indexes,
+            &signed_in.token,
+            current,
+            features::admin_totp::Offered::Nothing,
+            chosen,
+            client_address,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(changed, features::admin_sessions::ChangePasswordOutcome::Changed));
+    signed_in.token.to_text().to_string()
+}
+
+#[tokio::test]
+async fn db_project_observability_probes_sweep_and_audit_grpc_writes() {
+    let config = r#"
+[sentinel]
+default_repo = "acme/default"
+grafana_url = "https://grafana.example"
+max_opened_per_sweep = 4
+max_opened_per_day = 10
+
+[[alert_probe]]
+name = "alerts"
+min_active_minutes = 0
+"#;
+    let mut harness = SentinelHarness::start(config, "[]".to_owned()).await;
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+
+    database::within(
+        database::Budget::of(1),
+        harness.pool.write(async |conn| {
+            let outcome = database::queries::projects::upsert_project(
+                conn,
+                &database::queries::projects::UpsertProject {
+                    slug: "ops".parse().unwrap(),
+                    github_owner: "acme".parse().unwrap(),
+                    github_repo: "ops".parse().unwrap(),
+                    github_repo_id: database::types::PositiveBigint::try_from(4201).unwrap(),
+                    installation_id: database::types::PositiveBigint::try_from(9001).unwrap(),
+                    default_branch: database::types::NonEmptyText::try_from("main".to_owned())
+                        .unwrap(),
+                    visibility: database::types::ProjectVisibility::Public,
+                    trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+                    default_labels: Vec::new(),
+                    config_override_toml: None,
+                    enabled: true,
+                },
+            )
+            .await?;
+            assert!(matches!(
+                outcome,
+                database::queries::projects::UpsertProjectOutcome::Upserted(_)
+            ));
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+
+    let unauth = harness
+        .observability_client
+        .set_observability(crate::proto::SetObservabilityRequest {
+            lookup: Some(crate::proto::set_observability_request::Lookup::ProjectSlug(
+                "ops".to_owned(),
+            )),
+            namespace: "ops-prod".to_owned(),
+            service_names: vec!["ops-api".to_owned()],
+            loki_selector: None,
+            tempo_service: Some("ops-api".to_owned()),
+            enabled: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unauth.code(), tonic::Code::Unauthenticated);
+
+    let admin_token = mint_full_admin_token(&harness.pool).await;
+
+    let scope_reply = harness
+        .observability_client
+        .set_observability(with_admin_bearer(
+            crate::proto::SetObservabilityRequest {
+                lookup: Some(crate::proto::set_observability_request::Lookup::ProjectSlug(
+                    "ops".to_owned(),
+                )),
+                namespace: "ops-prod".to_owned(),
+                service_names: vec!["ops-api".to_owned()],
+                loki_selector: None,
+                tempo_service: Some("ops-api".to_owned()),
+                enabled: true,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .observability
+        .unwrap();
+    assert_eq!(
+        scope_reply.effective_loki_selector,
+        r#"{namespace="ops-prod", service_name="ops-api"}"#
+    );
+
+    let metric_probe = harness
+        .observability_client
+        .upsert_probe(with_admin_bearer(
+            crate::proto::UpsertProbeRequest {
+                lookup: Some(crate::proto::upsert_probe_request::Lookup::ProjectSlug(
+                    "ops".to_owned(),
+                )),
+                probe_public_id: None,
+                name: "ops-5xx".to_owned(),
+                kind: i32::from(crate::proto::ProjectProbeKind::Metrics),
+                datasource_uid: i32::from(crate::proto::ObservabilityDatasourceUid::Mimir),
+                query: "sum(rate(http_5xx[5m]))".to_owned(),
+                threshold: Some(crate::proto::ProbeThreshold {
+                    comparator: i32::from(crate::proto::ProbeThresholdComparator::Gt),
+                    value: 0.05,
+                }),
+                window_seconds: 900,
+                severity: i32::from(crate::proto::ProjectProbeSeverity::High),
+                enabled: true,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .probe
+        .unwrap();
+
+    let trace_probe = harness
+        .observability_client
+        .upsert_probe(with_admin_bearer(
+            crate::proto::UpsertProbeRequest {
+                lookup: Some(crate::proto::upsert_probe_request::Lookup::ProjectSlug(
+                    "ops".to_owned(),
+                )),
+                probe_public_id: None,
+                name: "ops-trace-errors".to_owned(),
+                kind: i32::from(crate::proto::ProjectProbeKind::Traces),
+                datasource_uid: i32::from(crate::proto::ObservabilityDatasourceUid::Tempo),
+                query: "{ status = error }".to_owned(),
+                threshold: Some(crate::proto::ProbeThreshold {
+                    comparator: i32::from(crate::proto::ProbeThresholdComparator::Gte),
+                    value: 1.0,
+                }),
+                window_seconds: 900,
+                severity: i32::from(crate::proto::ProjectProbeSeverity::Critical),
+                enabled: true,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .probe
+        .unwrap();
+
+    let fetched = harness
+        .observability_client
+        .get_observability(crate::proto::GetObservabilityRequest {
+            lookup: Some(crate::proto::get_observability_request::Lookup::ProjectSlug(
+                "ops".to_owned(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(fetched.observability.is_some());
+    assert_eq!(fetched.probes.len(), 2);
+
+    let audit_count: i64 = db
+        .query_one(
+            "SELECT count(*) FROM admin_logs \
+             WHERE method LIKE '/garimpo.v1.ObservabilityService/%'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(audit_count, 4);
+
+    harness.mocks.set_mimir(
+        serde_json::json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [
+                    {
+                        "metric": { "service_name": "ops-api" },
+                        "value": [1_765_000_000, "0.42"]
+                    }
+                ]
+            }
+        })
+        .to_string(),
+    );
+    harness.mocks.set_tempo(
+        serde_json::json!({
+            "traces": [
+                {
+                    "traceID": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "rootServiceName": "ops-api",
+                    "rootTraceName": "POST /orders",
+                    "durationMs": 420
+                },
+                {
+                    "traceID": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    "rootServiceName": "ops-api",
+                    "rootTraceName": "POST /orders",
+                    "durationMs": 610
+                }
+            ]
+        })
+        .to_string(),
+    );
+
+    let sweep =
+        harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
+    assert_eq!(sweep.probe_failures, 0);
+    assert_eq!(sweep.findings_observed, 2);
+    assert_eq!(sweep.tally.unwrap().opened, 2);
+
+    let mut seen_kinds = std::collections::BTreeSet::new();
+    for action in &sweep.actions {
+        let detail = harness
+            .wait_for_state(&action.fingerprint, crate::proto::SentinelFindingState::Open)
+            .await;
+        let finding = detail.finding.unwrap();
+        assert_eq!(finding.issue_repo.as_deref(), Some("acme/ops"));
+        seen_kinds.insert(finding.kind);
+    }
+    assert!(seen_kinds.contains(&i32::from(crate::proto::SentinelProbeKind::Metric)));
+    assert!(seen_kinds.contains(&i32::from(crate::proto::SentinelProbeKind::Traces)));
+    assert!(
+        !harness
+            .mocks
+            .github_requests()
+            .iter()
+            .any(|req| req.method == "POST" && req.target == "/repos/acme/default/issues")
+    );
+
+    let toggled = harness
+        .observability_client
+        .set_probe_enabled(with_admin_bearer(
+            crate::proto::SetProbeEnabledRequest {
+                probe_public_id: metric_probe.public_id.clone(),
+                switch: Some(crate::proto::set_probe_enabled_request::Switch::Off(())),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .probe
+        .unwrap();
+    assert!(!toggled.enabled);
+
+    let deleted = harness
+        .observability_client
+        .delete_probe(with_admin_bearer(
+            crate::proto::DeleteProbeRequest { probe_public_id: trace_probe.public_id.clone() },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .probe
+        .unwrap();
+    assert_eq!(deleted.public_id, trace_probe.public_id);
+
+    let after = harness
+        .observability_client
+        .get_observability(crate::proto::GetObservabilityRequest {
+            lookup: Some(crate::proto::get_observability_request::Lookup::ProjectSlug(
+                "ops".to_owned(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after.probes.len(), 1);
+    assert!(!after.probes[0].enabled);
+
     harness.stop().await;
 }

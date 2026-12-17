@@ -1,0 +1,679 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { Server, ServerCredentials, status as grpcStatus } from "@grpc/grpc-js";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("../src/lib/projects").GITHUB_APP_SETTINGS_URL} */
+let GITHUB_APP_SETTINGS_URL;
+/** @type {typeof import("../src/lib/projects").DEFAULT_BRANCH_PROJECTS_MAX} */
+let DEFAULT_BRANCH_PROJECTS_MAX;
+/** @type {typeof import("../src/lib/projects").DEFAULT_BRANCH_RUNS_MAX} */
+let DEFAULT_BRANCH_RUNS_MAX;
+/** @type {typeof import("../src/lib/projects").matchDefaultBranchRuns} */
+let matchDefaultBranchRuns;
+/** @type {typeof import("../src/lib/projects").normalizeDefaultBranch} */
+let normalizeDefaultBranch;
+/** @type {typeof import("../src/lib/projects").projectStatus} */
+let projectStatus;
+/** @type {typeof import("../src/lib/projects").copyButtonVariant} */
+let copyButtonVariant;
+/** @type {import("svelte").Component<any>} */
+let projectsPage;
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({
+    GITHUB_APP_SETTINGS_URL,
+    DEFAULT_BRANCH_PROJECTS_MAX,
+    DEFAULT_BRANCH_RUNS_MAX,
+    matchDefaultBranchRuns,
+    normalizeDefaultBranch,
+    projectStatus,
+    copyButtonVariant,
+  } = await vite.ssrLoadModule("/src/lib/projects.ts"));
+  projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
+});
+
+after(async () => {
+  await vite.close();
+});
+
+describe("matchDefaultBranchRuns and project status helpers", () => {
+  it("matches newest default-branch run per project and ignores other refs", () => {
+    const matched = matchDefaultBranchRuns(
+      [
+        { id: "1", defaultBranch: "main" },
+        { id: "2", defaultBranch: "trunk" },
+        { id: "3", defaultBranch: "" },
+        { id: "4", defaultBranch: "main" },
+      ],
+      [
+        {
+          id: "50",
+          projectId: "1",
+          refName: "refs/heads/main",
+          state: "succeeded",
+          headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          createdAt: "2026-12-16T10:00:00.000Z",
+        },
+        {
+          id: "55",
+          projectId: "1",
+          refName: "refs/pull/12/head",
+          state: "failed",
+          headSha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          createdAt: "2026-12-16T11:00:00.000Z",
+        },
+        {
+          id: "52",
+          projectId: "1",
+          refName: "refs/heads/main",
+          state: "failed",
+          headSha: "cccccccccccccccccccccccccccccccccccccccc",
+          createdAt: "2026-12-16T10:30:00.000Z",
+        },
+        {
+          id: "60",
+          projectId: "2",
+          refName: "refs/heads/main",
+          state: "succeeded",
+          headSha: "dddddddddddddddddddddddddddddddddddddddd",
+          createdAt: "2026-12-16T09:00:00.000Z",
+        },
+        {
+          id: "61",
+          projectId: "2",
+          refName: "refs/heads/trunk",
+          state: "running",
+          headSha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          createdAt: "2026-12-16T12:00:00.000Z",
+        },
+        {
+          id: "70",
+          projectId: "3",
+          refName: "refs/heads/main",
+          state: "succeeded",
+          headSha: "ffffffffffffffffffffffffffffffffffffffff",
+          createdAt: null,
+        },
+        {
+          id: "80",
+          projectId: "999",
+          refName: "refs/heads/main",
+          state: "failed",
+          headSha: "1111111111111111111111111111111111111111",
+          createdAt: "2026-12-16T12:00:00.000Z",
+        },
+      ],
+    );
+
+    assert.deepEqual(matched, {
+      1: {
+        id: "52",
+        state: "failed",
+        headSha: "cccccccccccccccccccccccccccccccccccccccc",
+        createdAt: "2026-12-16T10:30:00.000Z",
+      },
+      2: {
+        id: "61",
+        state: "running",
+        headSha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        createdAt: "2026-12-16T12:00:00.000Z",
+      },
+      3: {
+        id: "70",
+        state: "succeeded",
+        headSha: "ffffffffffffffffffffffffffffffffffffffff",
+        createdAt: null,
+      },
+      4: null,
+    });
+  });
+
+  it("keeps flake check readiness distinct from default-branch run state", () => {
+    assert.deepEqual(
+      projectStatus({
+        enabled: true,
+        appVisible: true,
+        lastRunHasX8664LinuxChecks: true,
+      }),
+      { kind: "ready", label: "Ready", tone: "ok" },
+    );
+    assert.equal(copyButtonVariant({ kind: "idle" }, "lorenzolfm/garimpo", "primary"), "primary");
+    assert.equal(
+      copyButtonVariant(
+        { kind: "copied", repository: "lorenzolfm/garimpo" },
+        "lorenzolfm/garimpo",
+        "primary",
+      ),
+      "success",
+    );
+    assert.equal(
+      copyButtonVariant(
+        { kind: "copied", repository: "lorenzolfm/other" },
+        "lorenzolfm/garimpo",
+        "primary",
+      ),
+      "primary",
+    );
+    assert.equal(normalizeDefaultBranch("  trunk  "), "trunk");
+    assert.equal(normalizeDefaultBranch("   "), "main");
+  });
+
+  it("rejects duplicate IDs, corrupt inputs, oversized slices, and invalid idle variants", () => {
+    const validRun = {
+      id: "10",
+      projectId: "1",
+      refName: "refs/heads/main",
+      state: "succeeded",
+      headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      createdAt: "2026-12-16T10:00:00.000Z",
+    };
+
+    assert.throws(
+      () =>
+        matchDefaultBranchRuns(
+          [
+            { id: "1", defaultBranch: "main" },
+            { id: "1", defaultBranch: "trunk" },
+          ],
+          [],
+        ),
+      /duplicate project\.id/,
+    );
+    assert.throws(
+      () => matchDefaultBranchRuns([{ id: "__proto__", defaultBranch: "main" }], []),
+      /project\.id must be a positive int64 string/,
+    );
+    assert.throws(
+      () => matchDefaultBranchRuns([{ id: "9223372036854775808", defaultBranch: "main" }], []),
+      /project\.id exceeds int64 max/,
+    );
+    assert.throws(
+      () =>
+        matchDefaultBranchRuns(
+          [{ id: "1", defaultBranch: "main" }],
+          [validRun, { ...validRun, state: "failed" }],
+        ),
+      /duplicate run\.id/,
+    );
+    assert.throws(
+      () =>
+        matchDefaultBranchRuns([{ id: "1", defaultBranch: "main" }], [{ ...validRun, id: "0" }]),
+      /run\.id must be a positive int64 string/,
+    );
+    assert.throws(
+      () =>
+        matchDefaultBranchRuns(
+          [{ id: "1", defaultBranch: "main" }],
+          [{ ...validRun, headSha: "   " }],
+        ),
+      /run\.headSha must be non-empty/,
+    );
+    const tooManyProjects = Array.from({ length: DEFAULT_BRANCH_PROJECTS_MAX + 1 }, (_, i) => ({
+      id: String(i + 1),
+      defaultBranch: "main",
+    }));
+    assert.throws(() => matchDefaultBranchRuns(tooManyProjects, []), /projects length/);
+
+    const tooManyRuns = Array.from({ length: DEFAULT_BRANCH_RUNS_MAX + 1 }, (_, i) => ({
+      ...validRun,
+      id: String(i + 1),
+    }));
+    assert.throws(
+      () => matchDefaultBranchRuns([{ id: "1", defaultBranch: "main" }], tooManyRuns),
+      /runs length/,
+    );
+
+    assert.throws(
+      () =>
+        copyButtonVariant({ kind: "idle" }, "lorenzolfm/garimpo", /** @type {any} */ ("success")),
+      /idleVariant must be 'primary' or 'secondary'/,
+    );
+  });
+});
+
+describe("projects page server loader with ListRuns", () => {
+  /** @type {Server} */
+  let controlService;
+  /** @type {import("vite").ViteDevServer} */
+  let loaderVite;
+  /** @type {string | undefined} */
+  let previousGrpcUrl;
+  /**
+   * @type {(event: { depends?: (dep: string) => void; locals: unknown; url: URL }) => Promise<any>}
+   */
+  let loadProjectsPage;
+  /** @type {(req: { limit: number }, cb: import("@grpc/grpc-js").sendUnaryData<Buffer>) => void} */
+  let handleListRuns = (_req, cb) => cb({ code: grpcStatus.UNIMPLEMENTED, details: "unset" });
+  /** @type {typeof import("../src/lib/proto/garimpo/v1/control").ListRunsResponse} */
+  let ListRunsResponse;
+  /** @type {typeof import("../src/lib/proto/garimpo/v1/types").RunPriority} */
+  let RunPriority;
+  /** @type {typeof import("../src/lib/proto/garimpo/v1/types").RunState} */
+  let RunState;
+  /** @type {typeof import("../src/lib/proto/garimpo/v1/types").RunTriggerEvent} */
+  let RunTriggerEvent;
+  /** @type {typeof import("../src/lib/server/ci").RUNS_FETCH_MAX} */
+  let RUNS_FETCH_MAX;
+
+  before(async () => {
+    const controlProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
+    const typesProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    ({ RUNS_FETCH_MAX } = await vite.ssrLoadModule("/src/lib/server/ci.ts"));
+    const { ListProjectsResponse, ListRunsRequest, ListUndeclaredReposResponse } = controlProto;
+    ({ ListRunsResponse } = controlProto);
+    const { ProjectMode, ProjectVisibility } = typesProto;
+    ({ RunPriority, RunState, RunTriggerEvent } = typesProto);
+
+    const emptyUndeclared = Buffer.from(
+      ListUndeclaredReposResponse.toBinary({
+        outcome: { oneofKind: "listed", listed: { repos: [] } },
+      }),
+    );
+
+    controlService = new Server();
+    controlService.addService(
+      {
+        listProjects: {
+          path: "/garimpo.v1.ControlService/ListProjects",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+        listUndeclaredRepos: {
+          path: "/garimpo.v1.ControlService/ListUndeclaredRepos",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+        listRuns: {
+          path: "/garimpo.v1.ControlService/ListRuns",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+      },
+      {
+        listProjects: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          const payload = ListProjectsResponse.toBinary({
+            projects: [
+              {
+                id: 1n,
+                slug: "garimpo",
+                githubOwner: "lorenzolfm",
+                githubRepo: "garimpo",
+                githubRepoId: 1001n,
+                installationId: 42n,
+                defaultBranch: "main",
+                visibility: ProjectVisibility.PUBLIC,
+                mode: ProjectMode.GATE,
+                defaultLabels: ["nix"],
+                enabled: true,
+                managedInGit: true,
+                lastRunHasX8664LinuxChecks: true,
+              },
+              {
+                id: 2n,
+                slug: "elo",
+                githubOwner: "lorenzolfm",
+                githubRepo: "elo",
+                githubRepoId: 1002n,
+                installationId: 42n,
+                defaultBranch: "trunk",
+                visibility: ProjectVisibility.PRIVATE,
+                mode: ProjectMode.GATE,
+                defaultLabels: ["nix"],
+                enabled: true,
+                managedInGit: true,
+                lastRunHasX8664LinuxChecks: true,
+              },
+            ],
+          });
+          callback(null, Buffer.from(payload));
+        },
+        listUndeclaredRepos: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          callback(null, emptyUndeclared);
+        },
+        listRuns: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          const decoded = ListRunsRequest.fromBinary(call.request);
+          handleListRuns({ limit: decoded.limit }, callback);
+        },
+      },
+    );
+
+    const port = await new Promise((resolve, reject) =>
+      controlService.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, bound) =>
+        error ? reject(error) : resolve(bound),
+      ),
+    );
+    previousGrpcUrl = process.env.GARIMPO_ADMIN_GRPC_URL;
+    process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
+
+    loaderVite = await createServer({
+      logLevel: "error",
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: "custom",
+    });
+    ({ load: loadProjectsPage } = await loaderVite.ssrLoadModule(
+      "/src/routes/projects/+page.server.ts",
+    ));
+  });
+
+  after(async () => {
+    if (previousGrpcUrl === undefined) {
+      delete process.env.GARIMPO_ADMIN_GRPC_URL;
+    } else {
+      process.env.GARIMPO_ADMIN_GRPC_URL = previousGrpcUrl;
+    }
+    await loaderVite.close();
+    controlService.forceShutdown();
+  });
+
+  it("registers garimpo:projects dependency and matches newest default-branch runs", async () => {
+    /** @type {string[]} */
+    const registeredDeps = [];
+    let requestedLimit = 0;
+
+    handleListRuns = (req, callback) => {
+      requestedLimit = req.limit;
+      const payload = ListRunsResponse.toBinary({
+        runs: [
+          {
+            id: 205n,
+            projectId: 1n,
+            version: 1n,
+            priority: RunPriority.NORMAL,
+            triggerEvent: RunTriggerEvent.PULL_REQUEST,
+            refName: "refs/pull/88/head",
+            headSha: "1111111111111111111111111111111111111111",
+            actor: "lorenzolfm",
+            state: RunState.SUCCEEDED,
+            createdAt: { seconds: 1_765_880_000n, nanos: 0 },
+          },
+          {
+            id: 204n,
+            projectId: 1n,
+            version: 1n,
+            priority: RunPriority.NORMAL,
+            triggerEvent: RunTriggerEvent.PUSH,
+            refName: "refs/heads/main",
+            headSha: "deadbeef1234567890abcdef1234567890abcdef",
+            actor: "lorenzolfm",
+            state: RunState.FAILED,
+            createdAt: { seconds: 1_765_879_000n, nanos: 0 },
+          },
+          {
+            id: 199n,
+            projectId: 1n,
+            version: 1n,
+            priority: RunPriority.NORMAL,
+            triggerEvent: RunTriggerEvent.PUSH,
+            refName: "refs/heads/main",
+            headSha: "0000000000000000000000000000000000000000",
+            actor: "lorenzolfm",
+            state: RunState.SUCCEEDED,
+            createdAt: { seconds: 1_765_870_000n, nanos: 0 },
+          },
+          {
+            id: 198n,
+            projectId: 2n,
+            version: 1n,
+            priority: RunPriority.NORMAL,
+            triggerEvent: RunTriggerEvent.PUSH,
+            refName: "refs/heads/trunk",
+            headSha: "cafebabe1234567890abcdef1234567890abcdef",
+            actor: "lorenzolfm",
+            state: RunState.SUCCEEDED,
+            createdAt: { seconds: 1_765_869_000n, nanos: 0 },
+          },
+        ],
+      });
+      callback(null, Buffer.from(payload));
+    };
+
+    const authLocals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "admin-1",
+      },
+    };
+    const data = await loadProjectsPage({
+      depends: (dep) => {
+        registeredDeps.push(dep);
+      },
+      locals: authLocals,
+      url: new URL("http://localhost/projects"),
+    });
+    await data.undeclaredState;
+
+    assert.deepEqual(registeredDeps, ["garimpo:projects"]);
+    assert.equal(requestedLimit, RUNS_FETCH_MAX);
+    assert.equal(data.problem, null);
+    assert.equal(data.runsProblem, null);
+    assert.equal(data.projects.length, 2);
+    assert.deepEqual(data.projects[0].defaultBranchRun, {
+      id: "204",
+      state: "failed",
+      headSha: "deadbeef1234567890abcdef1234567890abcdef",
+      createdAt: "2025-12-16T09:56:40.000Z",
+    });
+    assert.deepEqual(data.projects[1].defaultBranchRun, {
+      id: "198",
+      state: "succeeded",
+      headSha: "cafebabe1234567890abcdef1234567890abcdef",
+      createdAt: "2025-12-16T07:10:00.000Z",
+    });
+  });
+
+  it("degrades gracefully when ListRuns fails while still returning projects", async () => {
+    handleListRuns = (_req, callback) => {
+      callback({ code: grpcStatus.UNAVAILABLE, details: "runs backend down" });
+    };
+
+    const data = await loadProjectsPage({
+      depends: () => {},
+      locals: {
+        session: {
+          status: "authenticated",
+          token: "test-session-token",
+          publicId: "admin-1",
+        },
+      },
+      url: new URL("http://localhost/projects"),
+    });
+    await data.undeclaredState;
+
+    assert.equal(data.problem, null);
+    assert.ok(data.runsProblem, "expected non-null runsProblem warning");
+    assert.equal(data.projects.length, 2);
+    assert.equal(data.projects[0].defaultBranchRun, null);
+    assert.equal(data.projects[1].defaultBranchRun, null);
+  });
+
+  it("degrades to runsProblem when ListRuns violates response invariants", async () => {
+    handleListRuns = (_req, callback) => {
+      const payload = ListRunsResponse.toBinary({
+        runs: [
+          {
+            id: 0n,
+            projectId: 1n,
+            version: 1n,
+            priority: RunPriority.NORMAL,
+            triggerEvent: RunTriggerEvent.PUSH,
+            refName: "refs/heads/main",
+            headSha: "deadbeef1234567890abcdef1234567890abcdef",
+            actor: "lorenzolfm",
+            state: RunState.FAILED,
+          },
+        ],
+      });
+      callback(null, Buffer.from(payload));
+    };
+
+    const data = await loadProjectsPage({
+      depends: () => {},
+      locals: {
+        session: {
+          status: "authenticated",
+          token: "test-session-token",
+          publicId: "admin-1",
+        },
+      },
+      url: new URL("http://localhost/projects"),
+    });
+    await data.undeclaredState;
+
+    assert.equal(data.problem, null);
+    assert.ok(data.runsProblem, "expected runsProblem when ListRuns returns invalid run id");
+    assert.equal(data.projects.length, 2);
+    assert.equal(data.projects[0].defaultBranchRun, null);
+  });
+});
+
+describe("projects page default-branch health and GitOps sync UI", () => {
+  it("renders default-branch run badge, live refresh, App links, and GitOps checklist", () => {
+    const { body } = render(projectsPage, {
+      props: {
+        data: {
+          pageTitle: "Projects",
+          problem: null,
+          runsProblem: "Control plane temporarily unavailable.",
+          projects: [
+            {
+              id: "1",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
+              githubRepoId: "1001",
+              defaultBranch: "main",
+              visibility: "public",
+              mode: "gate",
+              labels: ["nix"],
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+              appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: true,
+              defaultBranchRun: {
+                id: "204",
+                state: "failed",
+                headSha: "deadbeef1234567890abcdef1234567890abcdef",
+                createdAt: "2026-12-16T10:30:00.000Z",
+              },
+            },
+            {
+              id: "2",
+              slug: "hohoyou",
+              repository: "lorenzolfm/hohoyou",
+              githubRepoId: null,
+              defaultBranch: "main",
+              visibility: "private",
+              mode: "gate",
+              labels: [],
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+              appInstalled: false,
+              appVisible: false,
+              lastRunHasX8664LinuxChecks: null,
+              defaultBranchRun: null,
+            },
+          ],
+          undeclaredState: {
+            kind: "listed",
+            repos: [
+              {
+                repository: "lorenzolfm/serialmint",
+                githubOwner: "lorenzolfm",
+                githubRepo: "serialmint",
+                githubRepoId: "9001",
+                installationId: "519203",
+                visibility: "private",
+                defaultBranch: "trunk",
+                archived: false,
+                suggestedSlug: "serialmint",
+                projectsTomlSnippet:
+                  '[[projects]]\nslug = "serialmint"\nrepo = "lorenzolfm/serialmint"',
+              },
+              {
+                repository: "lorenzolfm/lune",
+                githubOwner: "lorenzolfm",
+                githubRepo: "lune",
+                githubRepoId: "9002",
+                installationId: "519203",
+                visibility: "public",
+                defaultBranch: "main",
+                archived: false,
+                suggestedSlug: "lune",
+                projectsTomlSnippet: '[[projects]]\nslug = "lune"\nrepo = "lorenzolfm/lune"',
+              },
+            ],
+          },
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /Pause updates/);
+    assert.match(body, /Refresh now/);
+    assert.match(body, /Could not load default-branch run status:/);
+    assert.match(body, />Ready</);
+    assert.match(body, /href="\/runs\/204"/);
+    assert.match(body, /bg-status-error-bg/);
+    assert.match(body, />main: Failed</);
+    assert.match(body, /deadbeef1234/);
+    assert.match(body, /2026-12-16 10:30:00 UTC/);
+
+    const escapedSettingsUrl = GITHUB_APP_SETTINGS_URL.replace(/\//g, "\\/");
+    const settingsMatches = body.match(
+      new RegExp(`href="${escapedSettingsUrl}"[^>]*rel="noreferrer"[^>]*target="_blank"`, "g"),
+    );
+    assert.ok(
+      settingsMatches && settingsMatches.length >= 3,
+      "expected GitHub App settings link in top alert, per-project error, and GitOps checklist",
+    );
+
+    assert.match(body, /GitOps onboarding checklist/);
+    assert.match(body, /Argo CD/);
+    assert.match(body, /aria-label="Use lorenzolfm\/serialmint in local form"/);
+    assert.match(body, /aria-label="Use lorenzolfm\/lune in local form"/);
+    const primaryCopyPattern = new RegExp(
+      'aria-label="Copy TOML snippet for lorenzolfm/serialmint"' +
+        "[^>]*bg-accent[^>]*>(?:<!--.*?-->)*Copy TOML",
+    );
+    assert.match(body, primaryCopyPattern);
+    assert.match(body, /local development \/ non-GitOps only/);
+    assert.match(body, /bypass[\s\S]*projects\.toml/);
+  });
+});

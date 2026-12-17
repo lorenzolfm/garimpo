@@ -104,4 +104,26 @@ impl Grafana {
         let response = self.client.get(ALERTS).await?;
         Ok(sentinel::sources::parse_alerts(&response.body)?)
     }
+
+    pub async fn tempo_search(
+        &self,
+        uid: &sentinel::config::DatasourceUid,
+        traceql: &str,
+        start: time::OffsetDateTime,
+        end: time::OffsetDateTime,
+        limit: u32,
+    ) -> Result<Vec<sentinel::sources::TraceSummary>, Error> {
+        let start_epoch = start.unix_timestamp().to_string();
+        let end_epoch = end.unix_timestamp().to_string();
+        let limit_text = limit.to_string();
+        let query = crate::sentinel::http::query(&[
+            ("q", traceql),
+            ("start", &start_epoch),
+            ("end", &end_epoch),
+            ("limit", &limit_text),
+        ]);
+        let path = format!("{}?{query}", proxy(uid, "/api/search"));
+        let response = self.client.get(&path).await?;
+        Ok(sentinel::sources::parse_tempo_search(&response.body)?)
+    }
 }

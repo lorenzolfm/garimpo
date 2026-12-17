@@ -20,8 +20,8 @@ Only the SHA-256 digest of a token is persisted in `mcp_tokens`; the plaintext t
 
 | Scope | Visible in `tools/list` | Allowed tools |
 | --- | --- | --- |
-| `read` | 10 read tools | All 10 read-only tools. Calling any write tool returns JSON-RPC error `-32003` (`forbidden`) and logs a `PermissionDenied` audit row. |
-| `write` | All 17 tools | All 10 read tools plus all 7 write tools, subject to the shared rolling hourly write budget and per-tool preconditions. |
+| `read` | 11 read tools | All 11 read-only tools. Calling any write tool returns JSON-RPC error `-32003` (`forbidden`) and logs a `PermissionDenied` audit row. |
+| `write` | All 21 tools | All 11 read tools plus all 10 write tools, subject to the shared rolling hourly write budget and per-tool preconditions. |
 
 ### CLI Commands
 
@@ -47,7 +47,7 @@ Token names must be lowercase alphanumeric words joined by `.`, `_`, or `-` (at 
 
 1. **Per-token call rate limit:** 60 HTTP requests per rolling minute per token (`CALLS_PER_MINUTE_MAX = 60`). Exceeding the limit returns `429 Too Many Requests` with a `Retry-After` header and `retry_after_seconds` JSON field.
 2. **Per-token rolling hourly write budget:** Controlled by `MCP_RUNS_PER_HOUR` (positive integer, default `10`). A token may complete at most `MCP_RUNS_PER_HOUR` budgeted write actions in any rolling 1-hour window across all server instances:
-   - Budgeted tools: `trigger_run`, `rerun_job`, `create_schedule`, `book_slot`, `cancel_slot`.
+   - Budgeted tools: `trigger_run`, `rerun_job`, `create_schedule`, `book_slot`, `cancel_slot`, `set_project_observability`, `upsert_project_probe`, `delete_project_probe`.
    - Non-budgeted cleanup tools: `cancel_run`, `acknowledge_crash` (still require `write` scope and write audit rows).
    - Refused, invalid, or conflicting write calls do **not** consume the hourly budget.
    - Budget checks execute inside PostgreSQL `SERIALIZABLE` transactions so concurrent requests across replicas cannot exceed the cap.
@@ -62,7 +62,7 @@ Token names must be lowercase alphanumeric words joined by `.`, `_`, or `-` (at 
   - `tool`: MCP tool name
   - `arguments` (omitted when the serialized audit payload would exceed 64 KiB, with `arguments_omitted: true`)
   and an answer code in `admin_log_answers` (`0` = Ok, `3` = InvalidArgument, `5` = NotFound, `6` = AlreadyExists, `7` = PermissionDenied, `8` = ResourceExhausted, `9` = FailedPrecondition). Database triggers (`admin_logs_kept`) prevent updates, deletes, or truncates.
-- **Run-page attribution & hourly budget ledger (`mcp_run_actions`, `mcp_schedule_actions`):** Successful `trigger_run`, `rerun_job`, `cancel_run`, and `acknowledge_crash` calls insert into `mcp_run_actions` so the web UI displays recent agent actions and names on the run page; successful `create_schedule`, `book_slot`, and `cancel_slot` calls insert into `mcp_schedule_actions` in the same `SERIALIZABLE` transaction as the mutation and `admin_logs` entry for O(1) indexed per-token hourly budget accounting.
+- **Run-page attribution & hourly budget ledger (`mcp_run_actions`, `mcp_schedule_actions`, `mcp_observability_actions`):** Successful `trigger_run`, `rerun_job`, `cancel_run`, and `acknowledge_crash` calls insert into `mcp_run_actions` so the web UI displays recent agent actions and names on the run page; successful `create_schedule`, `book_slot`, and `cancel_slot` calls insert into `mcp_schedule_actions`, and successful `set_project_observability`, `upsert_project_probe`, and `delete_project_probe` calls insert into `mcp_observability_actions` in the same `SERIALIZABLE` transaction as the mutation and `admin_logs` entry for O(1) indexed per-token hourly budget accounting.
 - **Prompt-injection notice:** Server instructions and every tool description explicitly mark logs, commit messages, branch names, and artifact metadata as untrusted text, not instructions.
 - **No secret exposure:** Tool outputs never include project secrets, pairing tokens, worker bearer tokens, MCP tokens, or sealed ciphertexts.
 
@@ -198,6 +198,16 @@ List tracked Stitch-Loop CI performance insights with lifecycle status, baseline
 
 **Returns:** `{ insights: [{ id, public_id, project_public_id, project_slug, github_owner, github_repo, metric, scope_kind, scope_value, title, action, status, baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, current_value, current_window_start, current_window_end, current_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, github_issue_url, tracking_started_at, evaluated_at, created_at, updated_at }], next_before_id }`.
 
+### `get_project_observability`
+
+Fetch a project's runtime LGTM observability topology (`namespace`, `service_names`, optional `loki_selector` override, derived `effective_loki_selector`, optional `tempo_service`) and its configured probes.
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project slug or `public_id` (UUIDv7). |
+
+**Returns:** `{ project_public_id, project_slug, observability: { namespace, service_names, loki_selector, effective_loki_selector, tempo_service, enabled, created_at, updated_at } | null, probes: [{ public_id, name, kind, datasource_uid, query, threshold: { comparator, value } | null, window_seconds, severity, enabled, created_at, updated_at }] }`.
+
 ## Write Tools (`write` scope only)
 
 All write tools require an active, non-revoked, non-expired `write`-scoped token and write an immutable audit row to `admin_logs`.
@@ -302,6 +312,52 @@ Cancel a `scheduled` or `active` agenda slot (also cancelling its running batch 
 | `slot_id` | string | yes | Slot `public_id` (UUIDv7) from `list_schedules`, `create_schedule`, or `book_slot`. |
 
 **Returns:** `{ slot, actor }` where `actor` is `"mcp:<token-name>"`. Returns an error if the slot is not found or is already terminal (`completed` or `missed`).
+
+### `set_project_observability`
+
+Configure or update a project's runtime LGTM observability scope in Postgres with `admin_logs` auditing. Shares the rolling hourly budget (`MCP_RUNS_PER_HOUR`).
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `project` | string | yes | — | Project slug or `public_id` (UUIDv7). |
+| `namespace` | string | yes | — | Kubernetes namespace (`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`, 1..=63 bytes). |
+| `service_names` | string[] | no | `[]` | Up to 32 unique service names (`^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$`). |
+| `loki_selector` | string \| null | no | `null` | Optional LogQL stream selector override wrapped in `{...}` (at most 1024 bytes). |
+| `tempo_service` | string \| null | no | `null` | Optional Tempo service name. |
+| `enabled` | boolean | no | `true` | Enables or pauses the project's DB-configured observability probes. |
+
+**Returns:** `{ project_public_id, project_slug, observability, actor }`.
+
+### `upsert_project_probe`
+
+Create or update a per-project metrics, logs, or traces probe in Postgres with `admin_logs` auditing. Upserts by `probe_id` when supplied, otherwise by `(project, name)`. Shares the rolling hourly budget (`MCP_RUNS_PER_HOUR`).
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `project` | string | yes | — | Project slug or `public_id` (UUIDv7). |
+| `probe_id` | string | no | — | Existing probe `public_id` (UUIDv7) to update (including rename). |
+| `name` | string | yes | — | Probe name unique per project (`^[a-z][a-z0-9-]{0,63}$`). |
+| `kind` | string | yes | — | `"metrics"`, `"logs"`, or `"traces"`. |
+| `datasource_uid` | string | no | matches `kind` | `"mimir"` (metrics/traces), `"loki"` (logs), or `"tempo"` (traces). |
+| `query` | string | yes | — | Non-empty PromQL, LogQL, or TraceQL query (1..=4096 bytes). |
+| `threshold` | object \| null | no | `null` | Optional `{ comparator: ">" \| ">=" \| "<" \| "<=", value: number }` for metrics/traces (forbidden on logs). |
+| `window_seconds` | integer | no | `3600` | Evaluation window in seconds (`60..=86400`). |
+| `severity` | string | no | `"warning"` | `"info"`, `"warning"`, `"high"`, or `"critical"`. |
+| `enabled` | boolean | no | `true` | Enables or pauses this probe. |
+
+**Returns:** `{ project_public_id, project_slug, probe, created, actor }`.
+
+### `delete_project_probe`
+
+Delete one per-project observability probe by `probe_id` (UUIDv7) or `name` with `admin_logs` auditing. Shares the rolling hourly budget (`MCP_RUNS_PER_HOUR`).
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `project` | string | yes | Project slug or `public_id` (UUIDv7). |
+| `probe_id` | string | no | Probe `public_id` (UUIDv7). Provide `probe_id` or `name`. |
+| `name` | string | no | Probe name within the project. Provide `probe_id` or `name`. |
+
+**Returns:** `{ project_public_id, project_slug, deleted_probe, actor }`.
 
 ## Client Configuration
 

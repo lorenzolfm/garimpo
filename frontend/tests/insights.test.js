@@ -10,6 +10,8 @@ let render;
 let insightsLib;
 /** @type {import("svelte").Component<any>} */
 let insightsPage;
+/** @type {import("svelte").Component<any>} */
+let insightCard;
 
 before(async () => {
   vite = await createServer({
@@ -22,6 +24,8 @@ before(async () => {
     await vite.ssrLoadModule("/src/lib/insights.ts")
   );
   insightsPage = (await vite.ssrLoadModule("/src/routes/insights/+page.svelte")).default;
+  insightCard = (await vite.ssrLoadModule("/src/lib/components/insights/InsightCard.svelte"))
+    .default;
 });
 
 after(async () => {
@@ -350,6 +354,131 @@ describe("insights domain helpers", () => {
     assert.equal(insightsLib.safeEvidenceHref("javascript:alert(1)"), null);
     assert.equal(insightsLib.safeEvidenceHref("//evil.example/path"), null);
   });
+
+  it("parses, counts, and filters insights by Stitch stage while preserving ranking", () => {
+    const base = sampleInsights();
+    const issueFiled = { ...base[0], id: "106", rankScore: 90, githubIssueNumber: 55 };
+    const noChange = /** @type {import("../src/lib/insights").StitchInsightView} */ ({
+      ...base[2],
+      id: "107",
+      rankScore: 70,
+      state: "no_change",
+    });
+    const worse = /** @type {import("../src/lib/insights").StitchInsightView} */ ({
+      ...base[2],
+      id: "108",
+      rankScore: 65,
+      state: "worse",
+    });
+    const items = [...base, issueFiled, noChange, worse];
+
+    assert.equal(insightsLib.parseStageFilter(null), "all");
+    assert.equal(insightsLib.parseStageFilter("  ISSUE_FILED "), "issue_filed");
+    assert.equal(insightsLib.parseStageFilter("no_change"), "no_change");
+    assert.equal(insightsLib.parseStageFilter("worse"), "worse");
+    assert.equal(insightsLib.parseStageFilter("dismissed"), "all");
+    assert.equal(insightsLib.parseStageFilter("unknown"), "all");
+
+    assert.equal(insightsLib.matchesStageFilter("dismissed", "all"), true);
+    assert.equal(insightsLib.matchesStageFilter("dismissed", "open"), false);
+    assert.equal(insightsLib.matchesStageFilter("issue_filed", "issue_filed"), true);
+
+    assert.deepEqual(insightsLib.countByStage(items), {
+      all: 8,
+      open: 2,
+      issue_filed: 1,
+      tracking: 1,
+      improved: 1,
+      no_change: 1,
+      worse: 1,
+    });
+
+    assert.deepEqual(
+      insightsLib.filterAndRankInsights(items, "all", "open").map((item) => item.id),
+      ["101", "104"],
+    );
+    assert.deepEqual(
+      insightsLib.filterAndRankInsights(items, "all", "issue_filed").map((item) => item.id),
+      ["106"],
+    );
+    assert.deepEqual(
+      insightsLib.filterAndRankInsights(items, "fuzz", "issue_filed").map((item) => item.id),
+      ["106"],
+    );
+    assert.equal(
+      insightsLib
+        .filterAndRankInsights(items, "all", "open")
+        .some((item) => item.state === "dismissed"),
+      false,
+    );
+  });
+
+  it("enforces stage action predicates and CardSelection invariants across transitions", () => {
+    const [openCard, trackingCard, improvedCard, secondOpenCard, dismissedCard] = sampleInsights();
+    const issueFiledCard = { ...openCard, id: "106", githubIssueNumber: 77 };
+    const list = [openCard, issueFiledCard, trackingCard, secondOpenCard];
+
+    assert.equal(insightsLib.canHandoffStage("open"), true);
+    assert.equal(insightsLib.canHandoffStage("issue_filed"), false);
+    assert.equal(insightsLib.canHandoffStage("tracking"), false);
+    assert.equal(insightsLib.canHandoffStage("dismissed"), false);
+
+    assert.equal(insightsLib.canDismissStage("open"), true);
+    assert.equal(insightsLib.canDismissStage("issue_filed"), true);
+    assert.equal(insightsLib.canDismissStage("tracking"), false);
+    assert.equal(insightsLib.canDismissStage("improved"), false);
+    assert.equal(insightsLib.canDismissStage("no_change"), false);
+    assert.equal(insightsLib.canDismissStage("worse"), false);
+    assert.equal(insightsLib.canDismissStage("dismissed"), false);
+
+    assert.deepEqual(insightsLib.stepCardSelection({ kind: "none" }, [], "next"), { kind: "none" });
+    const first = insightsLib.stepCardSelection({ kind: "none" }, list, "next");
+    assert.deepEqual(first, { kind: "focused", insightId: "101" });
+
+    const armed = insightsLib.armCardDismiss(openCard);
+    assert.deepEqual(armed, { kind: "dismiss_armed", insightId: "101" });
+
+    assert.deepEqual(insightsLib.stepCardSelection(armed, list, "prev"), armed);
+    assert.deepEqual(insightsLib.stepCardSelection(armed, list, "next"), {
+      kind: "focused",
+      insightId: "106",
+    });
+
+    assert.deepEqual(insightsLib.armCardDismiss(trackingCard), {
+      kind: "focused",
+      insightId: "102",
+    });
+    assert.deepEqual(insightsLib.armCardDismiss(improvedCard), {
+      kind: "focused",
+      insightId: "103",
+    });
+    assert.deepEqual(insightsLib.armCardDismiss(dismissedCard), {
+      kind: "focused",
+      insightId: "105",
+    });
+
+    assert.deepEqual(insightsLib.cancelCardDismiss(armed, "999"), armed);
+    assert.deepEqual(insightsLib.cancelCardDismiss(armed, "101"), {
+      kind: "focused",
+      insightId: "101",
+    });
+
+    const reordered = [secondOpenCard, openCard, issueFiledCard];
+    assert.deepEqual(insightsLib.reconcileCardSelection(armed, reordered), armed);
+    assert.deepEqual(insightsLib.reconcileCardSelection(armed, [secondOpenCard]), {
+      kind: "none",
+    });
+
+    const dismissedSameId = /** @type {import("../src/lib/insights").StitchInsightView} */ ({
+      ...openCard,
+      state: "dismissed",
+      githubIssueNumber: null,
+    });
+    assert.deepEqual(insightsLib.reconcileCardSelection(armed, [dismissedSameId]), {
+      kind: "focused",
+      insightId: "101",
+    });
+  });
 });
 
 describe("/insights Stitch-Loop page rendering", () => {
@@ -361,8 +490,10 @@ describe("/insights Stitch-Loop page rendering", () => {
           projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
           selectedProjectSlug: "garimpo",
           selectedSignal: "all",
+          selectedStage: "all",
           showDismissed: true,
           tabCounts: insightsLib.countBySignalTab(items),
+          stageCounts: insightsLib.countByStage(items),
           insights: items,
           problem: null,
         },
@@ -395,8 +526,10 @@ describe("/insights Stitch-Loop page rendering", () => {
           projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
           selectedProjectSlug: "garimpo",
           selectedSignal: "metrics",
+          selectedStage: "all",
           showDismissed: false,
           tabCounts: { all: 0, fuzz: 0, mutation: 0, metrics: 0, logs: 0, traces: 0 },
+          stageCounts: insightsLib.countByStage([]),
           insights: [],
           problem: null,
         },
@@ -430,8 +563,10 @@ describe("/insights Stitch-Loop page rendering", () => {
           projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
           selectedProjectSlug: "garimpo",
           selectedSignal: "all",
+          selectedStage: "all",
           showDismissed: false,
           tabCounts: insightsLib.countBySignalTab([cardWithSecondRecommended]),
+          stageCounts: insightsLib.countByStage([cardWithSecondRecommended]),
           insights: [cardWithSecondRecommended],
           problem: null,
         },
@@ -447,5 +582,99 @@ describe("/insights Stitch-Loop page rendering", () => {
     assert.match(body, /name="optionIndex"[^>]*value="1"/);
     assert.doesNotMatch(body, /javascript:alert/);
     assert.match(body, /#789/);
+  });
+
+  it("renders SelectField without Apply button, stage pills with counts, and project links", () => {
+    const items = sampleInsights();
+    const { body } = render(insightsPage, {
+      props: {
+        data: {
+          projects: [
+            { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+            { id: "2", slug: "sentinel", repository: "lorenzolfm/sentinel" },
+          ],
+          selectedProjectSlug: "garimpo",
+          selectedSignal: "all",
+          selectedStage: "open",
+          showDismissed: false,
+          tabCounts: insightsLib.countBySignalTab(items),
+          stageCounts: insightsLib.countByStage(items),
+          insights: insightsLib.filterAndRankInsights(items, "all", "open"),
+          problem: null,
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /<select[^>]*id="insights-project"/);
+    assert.doesNotMatch(body, />Apply</);
+    assert.match(body, /aria-label="Stitch stages"/);
+    for (const stageLabel of [
+      "All stages",
+      "Open",
+      "Issue filed",
+      "Tracking",
+      "Improved",
+      "No change",
+      "Worse",
+    ]) {
+      assert.match(body, new RegExp(stageLabel));
+    }
+    assert.match(body, /href="\/insights\?project=garimpo&amp;stage=tracking"/);
+    assert.match(body, /href="\/projects\/garimpo"[^>]*>\s*garimpo\s*<\/a>/);
+    assert.match(body, /action="\?\/dismiss&amp;project=garimpo&amp;stage=open"/);
+  });
+
+  it("renders two-step inline dismiss confirmation on InsightCard", () => {
+    const [openCard, trackingCard] = sampleInsights();
+    const project = { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" };
+    const noop = () => {};
+
+    const disarmed = render(insightCard, {
+      props: {
+        insight: openCard,
+        project,
+        focused: false,
+        dismissArmed: false,
+        onArmDismiss: noop,
+        onCancelDismiss: noop,
+      },
+    });
+    assert.match(
+      disarmed.body,
+      /type="button"[^>]*>(?:<!---->|\s)*Dismiss(?:<!---->|\s)*<\/button>/,
+    );
+    assert.doesNotMatch(disarmed.body, /Confirm dismiss/);
+    assert.doesNotMatch(disarmed.body, />(?:<!---->|\s)*Cancel(?:<!---->|\s)*</);
+
+    const armed = render(insightCard, {
+      props: {
+        insight: openCard,
+        project,
+        focused: true,
+        dismissArmed: true,
+        onArmDismiss: noop,
+        onCancelDismiss: noop,
+      },
+    });
+    assert.match(armed.body, /border-accent/);
+    assert.match(
+      armed.body,
+      /type="submit"[^>]*>(?:<!---->|\s)*Confirm dismiss(?:<!---->|\s)*<\/button>/,
+    );
+    assert.match(armed.body, /type="button"[^>]*>(?:<!---->|\s)*Cancel(?:<!---->|\s)*<\/button>/);
+
+    const nonDismissable = render(insightCard, {
+      props: {
+        insight: trackingCard,
+        project,
+        focused: true,
+        dismissArmed: true,
+        onArmDismiss: noop,
+        onCancelDismiss: noop,
+      },
+    });
+    assert.doesNotMatch(nonDismissable.body, /Confirm dismiss/);
+    assert.doesNotMatch(nonDismissable.body, /data-action="dismiss"/);
   });
 });

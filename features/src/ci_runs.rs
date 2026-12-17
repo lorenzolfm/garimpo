@@ -218,31 +218,8 @@ pub(crate) async fn rerun_job_in_tx(
     database::Error,
 > {
     let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
-    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome
-        && (crate::github::is_github_triggered(run.trigger.event())
-            || run.github_check_run_id.is_some())
-    {
-        match run.lifecycle {
-            database::queries::ci_runs::RunLifecycle::Running { .. } => {
-                crate::github::enqueue_run_check_run_report(
-                    connection,
-                    run.id,
-                    crate::github::CheckRunStage::InProgress,
-                )
-                .await?;
-            },
-            database::queries::ci_runs::RunLifecycle::Pending => {
-                crate::github::enqueue_run_check_run_report(
-                    connection,
-                    run.id,
-                    crate::github::CheckRunStage::Queued,
-                )
-                .await?;
-            },
-            database::queries::ci_runs::RunLifecycle::Succeeded { .. }
-            | database::queries::ci_runs::RunLifecycle::Failed { .. }
-            | database::queries::ci_runs::RunLifecycle::Cancelled { .. } => {},
-        }
+    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome {
+        crate::github::enqueue_reopened_run_check_run_report(connection, run).await?;
     }
     let project_slug =
         if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref run, .. } = outcome {
