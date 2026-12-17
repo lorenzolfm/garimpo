@@ -701,8 +701,9 @@ function insightSignalKindName(kind: InsightSignalKind): InsightSignalKindName {
     case InsightSignalKind.TRACES:
       return "traces";
     case InsightSignalKind.CI:
-    case InsightSignalKind.UNSPECIFIED:
       return "ci";
+    default:
+      throw new Error(`unexpected InsightSignalKind enum value: ${String(kind)}`);
   }
 }
 
@@ -710,11 +711,12 @@ function insightOptionEffortName(effort: InsightOptionEffort): OptionEffortName 
   switch (effort) {
     case InsightOptionEffort.LOW:
       return "low";
+    case InsightOptionEffort.MEDIUM:
+      return "medium";
     case InsightOptionEffort.HIGH:
       return "high";
-    case InsightOptionEffort.MEDIUM:
-    case InsightOptionEffort.UNSPECIFIED:
-      return "medium";
+    default:
+      throw new Error(`unexpected InsightOptionEffort enum value: ${String(effort)}`);
   }
 }
 

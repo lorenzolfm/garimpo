@@ -1,5 +1,5 @@
-DROP INDEX insights_by_project_signal_confidence;
-DROP INDEX insights_open_fingerprint_unique;
+DROP INDEX insights_by_project_signal_rank;
+DROP INDEX insights_active_fingerprint_unique;
 
 DELETE FROM insights WHERE state = 'dismissed';
 
@@ -52,6 +52,8 @@ END
 $$;
 
 ALTER TABLE insights
+  DROP CONSTRAINT insights_chosen_option_requires_issue,
+  DROP CONSTRAINT insights_rank_score_valid,
   DROP CONSTRAINT insights_confidence_valid,
   DROP CONSTRAINT insights_options_is_bounded_array,
   DROP CONSTRAINT insights_evidence_is_object,
@@ -132,6 +134,8 @@ CREATE INDEX insights_evaluated
   ON insights (evaluated_at, id) WHERE state IN ('improved', 'no_change', 'worse');
 
 ALTER TABLE insights
+  DROP COLUMN chosen_option,
+  DROP COLUMN rank_score,
   DROP COLUMN confidence,
   DROP COLUMN expected_impact,
   DROP COLUMN options_json,

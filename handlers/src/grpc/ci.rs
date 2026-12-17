@@ -3030,7 +3030,10 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             Some(crate::proto::InsightSignalKind::Ci) => {
                 Some(database::types::insights::InsightSignalKind::Ci)
             },
-            Some(crate::proto::InsightSignalKind::Unspecified) | None => None,
+            Some(crate::proto::InsightSignalKind::Unspecified) => {
+                return Err(tonic::Status::invalid_argument("signal_kind must not be unspecified"));
+            },
+            None => None,
         };
         let include_dismissed = request.include_dismissed.unwrap_or(false);
         let insights = features::insights::list_insights_filtered(
@@ -3505,23 +3508,23 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         }),
     };
     let evidence = crate::proto::InsightEvidence {
-        summary: insight.evidence.summary.clone(),
-        metric_name: insight.evidence.metric_name.clone(),
-        query: insight.evidence.query.clone(),
-        link: insight.evidence.link.clone(),
-        link_label: insight.evidence.link_label.clone(),
-        sample_count: insight.evidence.sample_count,
-        details: insight.evidence.details.clone(),
+        summary: insight.evidence.summary().to_owned(),
+        metric_name: insight.evidence.metric_name().map(str::to_owned),
+        query: insight.evidence.query().map(str::to_owned),
+        link: insight.evidence.link().map(str::to_owned),
+        link_label: insight.evidence.link_label().map(str::to_owned),
+        sample_count: insight.evidence.sample_count(),
+        details: insight.evidence.details().to_vec(),
     };
     let options = insight
         .options
         .as_slice()
         .iter()
         .map(|option| crate::proto::InsightOption {
-            title: option.title.clone(),
-            tradeoffs: option.tradeoffs.clone(),
-            effort: proto_insight_option_effort(option.effort),
-            recommended: option.recommended,
+            title: option.title().to_owned(),
+            tradeoffs: option.tradeoffs().to_owned(),
+            effort: proto_insight_option_effort(option.effort()),
+            recommended: option.recommended(),
         })
         .collect();
     crate::proto::Insight {

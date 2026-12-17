@@ -694,76 +694,100 @@ async fn postgres_rejects_illegal_insight_states_and_transitions() {
     let bad_inserts = [
         format!(
             "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
-             scope_value, title, action, evidence_json, options_json, confidence, baseline_value, \
-             baseline_window_start, baseline_window_end, baseline_sample_count, threshold_ratio, \
-             reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
              tracking_started_at, created_at, updated_at) \
              VALUES ('01945000-0000-7000-8000-000000000001', {}, 'ci', 'job_duration_p95', \
-             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 10.0, \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
              '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, 'tracking', \
              '2026-12-11T00:00:00Z', '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
             *project_id
         ),
         format!(
             "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
-             scope_value, title, action, evidence_json, options_json, confidence, baseline_value, \
-             baseline_window_start, baseline_window_end, baseline_sample_count, threshold_ratio, \
-             reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
              tracking_started_at, created_at, updated_at) \
              VALUES ('01945000-0000-7000-8000-000000000002', {}, 'ci', 'job_duration_p95', \
-             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 10.0, \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
              '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, 42, 'tracking', \
              NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
             *project_id
         ),
         format!(
             "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
-             scope_value, title, action, evidence_json, options_json, confidence, baseline_value, \
-             baseline_window_start, baseline_window_end, baseline_sample_count, threshold_ratio, \
-             reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
              tracking_started_at, result_value, created_at, updated_at) \
              VALUES ('01945000-0000-7000-8000-000000000003', {}, 'ci', 'job_duration_p95', \
-             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 10.0, \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
              '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, 42, 'improved', \
              '2026-12-11T00:00:00Z', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
             *project_id
         ),
         format!(
             "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
-             scope_value, title, action, evidence_json, options_json, confidence, baseline_value, \
-             baseline_window_start, baseline_window_end, baseline_sample_count, threshold_ratio, \
-             reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
              tracking_started_at, created_at, updated_at) \
              VALUES ('01945000-0000-7000-8000-000000000004', {}, 'ci', 'worker_utilisation', \
-             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.5, \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 0.5, \
              '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, 'open', NULL, \
              '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
             *project_id
         ),
         format!(
             "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
-             scope_value, title, action, evidence_json, options_json, confidence, baseline_value, \
-             baseline_window_start, baseline_window_end, baseline_sample_count, threshold_ratio, \
-             reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
              tracking_started_at, created_at, updated_at) \
              VALUES ('01945000-0000-7000-8000-000000000005', {}, 'ci', 'job_duration_p95', \
-             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 10.0, \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
              '2026-12-01T00:00:00Z', '2026-12-11T00:00:00Z', 5, 0.1, 7, 50, NULL, 'open', NULL, \
              '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
             *project_id
         ),
         format!(
             "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
-             scope_value, title, action, evidence_json, options_json, confidence, baseline_value, \
-             baseline_window_start, baseline_window_end, baseline_sample_count, threshold_ratio, \
-             reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
              tracking_started_at, result_value, result_window_start, result_window_end, \
              result_sample_count, evaluated_at, created_at, updated_at) \
              VALUES ('01945000-0000-7000-8000-000000000006', {}, 'ci', 'job_duration_p95', \
-             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 10.0, \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
              '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, 42, 'improved', \
              '2026-12-11T00:00:00Z', 5.0, '2026-12-11T00:00:00Z', '2026-12-18T00:00:00Z', 10, \
              '2026-12-17T00:00:00Z', '2026-12-10T00:00:00Z', '2026-12-17T00:00:00Z')",
+            *project_id
+        ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000008', {}, 'ci', 'job_duration_p95', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, -1.0, 10.0, \
+             '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, 'open', NULL, \
+             '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ),
+        format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             chosen_option, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             github_issue_number, state, tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000009', {}, 'ci', 'job_duration_p95', \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 'opt', 10.0, \
+             '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, 'open', NULL, \
+             '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
             *project_id
         ),
     ];
@@ -777,13 +801,13 @@ async fn postgres_rejects_illegal_insight_states_and_transitions() {
     client
         .batch_execute(&format!(
             "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
-             scope_value, title, action, evidence_json, options_json, confidence, baseline_value, \
-             baseline_window_start, baseline_window_end, baseline_sample_count, threshold_ratio, \
-             reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
              tracking_started_at, result_value, result_window_start, result_window_end, \
              result_sample_count, evaluated_at, created_at, updated_at) \
              VALUES ('01945000-0000-7000-8000-000000000007', {}, 'ci', 'job_duration_p95', \
-             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 10.0, \
+             'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, 0.0, 10.0, \
              '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, 42, 'improved', \
              '2026-12-11T00:00:00Z', 5.0, '2026-12-11T00:00:00Z', '2026-12-18T00:00:00Z', 10, \
              '2026-12-18T00:00:00Z', '2026-12-10T00:00:00Z', '2026-12-18T00:00:00Z')",
@@ -800,6 +824,52 @@ async fn postgres_rejects_illegal_insight_states_and_transitions() {
         .unwrap_err();
     assert_eq!(
         bad_transition.as_db_error().unwrap().code(),
+        &tokio_postgres::error::SqlState::CHECK_VIOLATION
+    );
+
+    client
+        .batch_execute(&format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             github_issue_number, state, tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000010', {}, 'ci', 'fp:active-check', \
+             'job_duration_p95', 'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, \
+             10.0, 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, \
+             'dismissed', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ))
+        .await
+        .unwrap();
+    let duplicate_active = client
+        .batch_execute(&format!(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             github_issue_number, state, tracking_started_at, created_at, updated_at) \
+             VALUES ('01945000-0000-7000-8000-000000000011', {}, 'ci', 'fp:active-check', \
+             'job_duration_p95', 'check', 'clippy', 't', 'a', '{{}}'::jsonb, '[]'::jsonb, 0.5, \
+             10.0, 10.0, '2026-12-01T00:00:00Z', '2026-12-10T00:00:00Z', 5, 0.1, 7, 50, NULL, \
+             'open', NULL, '2026-12-10T00:00:00Z', '2026-12-10T00:00:00Z')",
+            *project_id
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        duplicate_active.as_db_error().unwrap().code(),
+        &tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+    );
+    let update_dismissed = client
+        .batch_execute(
+            "UPDATE insights SET updated_at = '2026-12-19T00:00:00Z' \
+             WHERE public_id = '01945000-0000-7000-8000-000000000010'",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        update_dismissed.as_db_error().unwrap().code(),
         &tokio_postgres::error::SqlState::CHECK_VIOLATION
     );
 
@@ -1653,8 +1723,20 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     assert!(kinds.contains(&database::types::insights::InsightSignalKind::Traces));
     for insight in &all_insights {
         assert!((2..=3).contains(&insight.options.as_slice().len()));
-        assert_ne!(insight.evidence.summary, "");
+        assert_ne!(insight.evidence.summary(), "");
     }
+    let top_one = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(
+            &pool,
+            Some(project_id),
+            std::num::NonZeroU16::new(1).unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(top_one.len(), 1);
+    assert_eq!(top_one[0].id, all_insights[0].id);
 
     let slowest_insight = all_insights
         .iter()
@@ -1693,7 +1775,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     assert_eq!(filed.lifecycle.github_issue_number(), Some(issue_number));
     assert_eq!(
         filed.chosen_option.as_ref().map(database::types::insights::InsightTitle::as_str),
-        Some(slowest_insight.options.as_slice()[0].title.as_str())
+        Some(slowest_insight.options.as_slice()[0].title())
     );
     {
         let recorded = opener.opened.lock().unwrap();
@@ -1703,6 +1785,8 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
         assert!(recorded[0].1.contains("## Evidence"));
         assert!(recorded[0].1.contains("## Chosen Option"));
         assert!(recorded[0].1.contains("## Acceptance"));
+        assert!(!recorded[0].1.contains("](/performance"));
+        assert!(recorded[0].1.contains("`/performance?project=garimpo&check=nix-flake-check`"));
         assert!(recorded[0].2.contains(&"garimpo-insight".to_owned()));
         assert!(recorded[0].2.contains(&"signal:metrics".to_owned()));
     }

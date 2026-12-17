@@ -1601,6 +1601,16 @@ impl Client {
                 response.number
             ))
         })?;
+        let url_valid = !response.html_url.is_empty()
+            && response.html_url.len() <= 2048
+            && (response.html_url.starts_with("https://")
+                || response.html_url.starts_with("http://"))
+            && !response.html_url.bytes().any(|byte| byte <= 0x20 || byte == 0x7f);
+        if !url_valid {
+            return Err(GithubError::InvalidResponse(
+                "GitHub issue html_url must be a valid http(s) URL".to_owned(),
+            ));
+        }
         Ok(features::insights::OpenedIssue { number, url: response.html_url })
     }
 
@@ -2310,6 +2320,10 @@ impl features::insights::IssueStatusFetcher for Client {
 }
 
 impl features::insights::IssueOpener for Client {
+    fn details_base_url(&self) -> Option<&str> {
+        Some(self.details_base_url.as_str())
+    }
+
     fn open_issue<'a>(
         &'a self,
         owner: &'a database::types::GithubLogin,

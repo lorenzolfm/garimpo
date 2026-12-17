@@ -34,7 +34,9 @@ ALTER TABLE insights
   ADD COLUMN evidence_json JSONB,
   ADD COLUMN options_json JSONB,
   ADD COLUMN expected_impact insight_expected_impact,
-  ADD COLUMN confidence DOUBLE PRECISION;
+  ADD COLUMN confidence DOUBLE PRECISION,
+  ADD COLUMN rank_score DOUBLE PRECISION,
+  ADD COLUMN chosen_option insight_title;
 
 ALTER TABLE insights DISABLE TRIGGER insights_state_transition;
 
@@ -43,7 +45,8 @@ SET
   signal_kind = 'ci',
   evidence_json = '{}'::jsonb,
   options_json = '[]'::jsonb,
-  confidence = 0.5;
+  confidence = 0.5,
+  rank_score = 0.0;
 
 ALTER TABLE insights ENABLE TRIGGER insights_state_transition;
 
@@ -51,7 +54,8 @@ ALTER TABLE insights
   ALTER COLUMN signal_kind SET NOT NULL,
   ALTER COLUMN evidence_json SET NOT NULL,
   ALTER COLUMN options_json SET NOT NULL,
-  ALTER COLUMN confidence SET NOT NULL;
+  ALTER COLUMN confidence SET NOT NULL,
+  ALTER COLUMN rank_score SET NOT NULL;
 
 ALTER TABLE insights
   DROP CONSTRAINT insights_state_fields,
@@ -119,6 +123,15 @@ ALTER TABLE insights
     AND confidence <> '-Infinity'::float8
     AND confidence >= 0.0
     AND confidence <= 1.0
+  ),
+  ADD CONSTRAINT insights_rank_score_valid CHECK (
+    rank_score <> 'NaN'::float8
+    AND rank_score <> 'Infinity'::float8
+    AND rank_score <> '-Infinity'::float8
+    AND rank_score >= 0.0
+  ),
+  ADD CONSTRAINT insights_chosen_option_requires_issue CHECK (
+    chosen_option IS NULL OR github_issue_number IS NOT NULL
   );
 
 CREATE OR REPLACE FUNCTION insights_state_transition() RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -147,8 +160,25 @@ BEGIN
       USING ERRCODE = 'check_violation', CONSTRAINT = 'insights_state_transition';
   END IF;
   IF OLD.github_issue_number IS NOT NULL
-     AND NEW.github_issue_number IS DISTINCT FROM OLD.github_issue_number THEN
-    RAISE EXCEPTION 'linked github_issue_number is immutable once set'
+     AND (
+       NEW.github_issue_number IS DISTINCT FROM OLD.github_issue_number
+       OR NEW.chosen_option IS DISTINCT FROM OLD.chosen_option
+     ) THEN
+    RAISE EXCEPTION 'linked github_issue_number and chosen_option are immutable once set'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'insights_state_transition';
+  END IF;
+  IF (OLD.state <> 'open' OR OLD.github_issue_number IS NOT NULL)
+     AND (
+       NEW.title <> OLD.title
+       OR NEW.summary IS DISTINCT FROM OLD.summary
+       OR NEW.action <> OLD.action
+       OR NEW.evidence_json <> OLD.evidence_json
+       OR NEW.options_json <> OLD.options_json
+       OR NEW.expected_impact IS DISTINCT FROM OLD.expected_impact
+       OR NEW.confidence <> OLD.confidence
+       OR NEW.rank_score <> OLD.rank_score
+     ) THEN
+    RAISE EXCEPTION 'insight content is immutable once filed, dismissed, or tracking'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'insights_state_transition';
   END IF;
   IF OLD.tracking_started_at IS NOT NULL
@@ -165,7 +195,6 @@ BEGIN
       USING ERRCODE = 'check_violation', CONSTRAINT = 'insights_state_transition';
   END IF;
   IF (OLD.state = 'open' AND NEW.state IN ('open', 'tracking', 'dismissed'))
-     OR (OLD.state = 'dismissed' AND NEW.state = 'dismissed')
      OR (OLD.state = 'tracking' AND NEW.state IN ('improved', 'no_change', 'worse'))
      OR (OLD.state = 'improved' AND NEW.state IN ('improved', 'worse'))
      OR (OLD.state = 'no_change' AND NEW.state IN ('no_change', 'worse'))
@@ -177,8 +206,9 @@ BEGIN
 END
 $$;
 
-CREATE UNIQUE INDEX insights_open_fingerprint_unique
-  ON insights (project_id, fingerprint) WHERE fingerprint IS NOT NULL AND state = 'open';
+CREATE UNIQUE INDEX insights_active_fingerprint_unique
+  ON insights (project_id, fingerprint)
+  WHERE fingerprint IS NOT NULL AND state NOT IN ('improved', 'no_change', 'worse');
 
-CREATE INDEX insights_by_project_signal_confidence
-  ON insights (project_id, signal_kind, confidence DESC, id DESC);
+CREATE INDEX insights_by_project_signal_rank
+  ON insights (project_id, signal_kind, rank_score DESC, confidence DESC, id DESC);

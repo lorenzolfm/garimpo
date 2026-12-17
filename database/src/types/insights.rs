@@ -480,13 +480,50 @@ impl std::fmt::Display for OptionEffort {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsightOption {
-    pub title: String,
-    pub tradeoffs: String,
-    pub effort: OptionEffort,
-    pub recommended: bool,
+    title: String,
+    tradeoffs: String,
+    effort: OptionEffort,
+    recommended: bool,
 }
 
 impl InsightOption {
+    pub fn try_new(
+        title: String,
+        tradeoffs: String,
+        effort: OptionEffort,
+        recommended: bool,
+    ) -> Result<Self, InsightValueError> {
+        let option = Self { title, tradeoffs, effort, recommended };
+        option.validate()?;
+        Ok(option)
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    #[must_use]
+    pub fn tradeoffs(&self) -> &str {
+        &self.tradeoffs
+    }
+
+    #[must_use]
+    pub const fn effort(&self) -> OptionEffort {
+        self.effort
+    }
+
+    #[must_use]
+    pub const fn recommended(&self) -> bool {
+        self.recommended
+    }
+
+    #[must_use]
+    pub fn as_insight_title(&self) -> InsightTitle {
+        InsightTitle::parse(self.title.clone())
+            .unwrap_or_else(|_| unreachable!("InsightOption title satisfies InsightTitle bounds"))
+    }
+
     pub fn validate(&self) -> Result<(), InsightValueError> {
         if self.title.is_empty() || self.title.len() > INSIGHT_OPTION_TITLE_BYTES_MAX {
             return Err(InsightValueError("option title must be 1..=160 bytes"));
@@ -523,11 +560,12 @@ impl InsightOption {
             .and_then(serde_json::Value::as_str)
             .ok_or(InsightValueError("insight option missing string effort"))?;
         let effort = OptionEffort::parse(effort_raw)?;
-        let recommended =
-            object.get("recommended").and_then(serde_json::Value::as_bool).unwrap_or(false);
-        let option = Self { title, tradeoffs, effort, recommended };
-        option.validate()?;
-        Ok(option)
+        let recommended = match object.get("recommended") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(flag)) => *flag,
+            Some(_) => return Err(InsightValueError("insight option recommended must be a bool")),
+        };
+        Self::try_new(title, tradeoffs, effort, recommended)
     }
 
     fn to_json(&self) -> serde_json::Value {
@@ -583,8 +621,8 @@ impl InsightOptions {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct InsightEvidence {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InsightEvidenceInput {
     pub summary: String,
     pub metric_name: Option<String>,
     pub query: Option<String>,
@@ -592,11 +630,21 @@ pub struct InsightEvidence {
     pub link_label: Option<String>,
     pub sample_count: u32,
     pub details: Vec<String>,
-    pub rank_score: f64,
-    pub chosen_option: Option<String>,
 }
 
-fn is_safe_evidence_link(link: &str) -> bool {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InsightEvidence {
+    summary: String,
+    metric_name: Option<String>,
+    query: Option<String>,
+    link: Option<String>,
+    link_label: Option<String>,
+    sample_count: u32,
+    details: Vec<String>,
+}
+
+#[must_use]
+pub fn is_safe_evidence_link(link: &str) -> bool {
     if link.is_empty()
         || link.len() > INSIGHT_EVIDENCE_LINK_BYTES_MAX
         || link.bytes().any(|byte| byte <= 0x20 || byte == 0x7f)
@@ -621,6 +669,55 @@ fn optional_json_string(
 }
 
 impl InsightEvidence {
+    pub fn try_new(input: InsightEvidenceInput) -> Result<Self, InsightValueError> {
+        let evidence = Self {
+            summary: input.summary,
+            metric_name: input.metric_name,
+            query: input.query,
+            link: input.link,
+            link_label: input.link_label,
+            sample_count: input.sample_count,
+            details: input.details,
+        };
+        evidence.validate()?;
+        Ok(evidence)
+    }
+
+    #[must_use]
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+
+    #[must_use]
+    pub fn metric_name(&self) -> Option<&str> {
+        self.metric_name.as_deref()
+    }
+
+    #[must_use]
+    pub fn query(&self) -> Option<&str> {
+        self.query.as_deref()
+    }
+
+    #[must_use]
+    pub fn link(&self) -> Option<&str> {
+        self.link.as_deref()
+    }
+
+    #[must_use]
+    pub fn link_label(&self) -> Option<&str> {
+        self.link_label.as_deref()
+    }
+
+    #[must_use]
+    pub const fn sample_count(&self) -> u32 {
+        self.sample_count
+    }
+
+    #[must_use]
+    pub fn details(&self) -> &[String] {
+        &self.details
+    }
+
     pub fn validate(&self) -> Result<(), InsightValueError> {
         if self.summary.len() > INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX {
             return Err(InsightValueError("evidence summary exceeds 512 bytes"));
@@ -665,16 +762,6 @@ impl InsightEvidence {
                 return Err(InsightValueError("invalid evidence detail entry"));
             }
         }
-        if !self.rank_score.is_finite() || self.rank_score < 0.0 {
-            return Err(InsightValueError("evidence rank_score must be finite and non-negative"));
-        }
-        if let Some(chosen) = self.chosen_option.as_deref()
-            && (chosen.is_empty()
-                || chosen.len() > INSIGHT_TITLE_BYTES_MAX
-                || chosen.bytes().any(|byte| byte <= 0x1f || byte == 0x7f))
-        {
-            return Err(InsightValueError("invalid evidence chosen_option"));
-        }
         Ok(())
     }
 
@@ -686,19 +773,12 @@ impl InsightEvidence {
         let query = optional_json_string(map, "query")?;
         let link = optional_json_string(map, "link")?;
         let link_label = optional_json_string(map, "link_label")?;
-        let chosen_option = optional_json_string(map, "chosen_option")?;
         let sample_count = match map.get("sample_count") {
             None | Some(serde_json::Value::Null) => 0,
             Some(raw) => raw
                 .as_u64()
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or(InsightValueError("evidence sample_count must fit u32"))?,
-        };
-        let rank_score = match map.get("rank_score") {
-            None | Some(serde_json::Value::Null) => 0.0,
-            Some(raw) => {
-                raw.as_f64().ok_or(InsightValueError("evidence rank_score must be a number"))?
-            },
         };
         let details = match map.get("details") {
             None | Some(serde_json::Value::Null) => Vec::new(),
@@ -717,7 +797,7 @@ impl InsightEvidence {
             },
             Some(_) => return Err(InsightValueError("evidence details must be an array")),
         };
-        let parsed = Self {
+        Self::try_new(InsightEvidenceInput {
             summary,
             metric_name,
             query,
@@ -725,15 +805,12 @@ impl InsightEvidence {
             link_label,
             sample_count,
             details,
-            rank_score,
-            chosen_option,
-        };
-        parsed.validate()?;
-        Ok(parsed)
+        })
     }
 
     #[must_use]
     pub fn to_json(&self) -> serde_json::Value {
+        assert!(self.validate().is_ok());
         let mut map = serde_json::Map::new();
         if !self.summary.is_empty() {
             map.insert("summary".to_owned(), serde_json::Value::String(self.summary.clone()));
@@ -762,17 +839,6 @@ impl InsightEvidence {
                 serde_json::Value::Array(
                     self.details.iter().cloned().map(serde_json::Value::String).collect(),
                 ),
-            );
-        }
-        if self.rank_score > 0.0
-            && let Some(number) = serde_json::Number::from_f64(self.rank_score)
-        {
-            map.insert("rank_score".to_owned(), serde_json::Value::Number(number));
-        }
-        if let Some(chosen_option) = self.chosen_option.as_ref() {
-            map.insert(
-                "chosen_option".to_owned(),
-                serde_json::Value::String(chosen_option.clone()),
             );
         }
         serde_json::Value::Object(map)
@@ -1360,5 +1426,43 @@ mod tests {
         assert!(crate::types::insights::ThresholdRatio::try_new(0.0).is_err());
         assert!(crate::types::insights::ThresholdRatio::try_new(1.1).is_err());
         assert!(crate::types::insights::ThresholdRatio::try_new(0.10).is_ok());
+    }
+
+    #[test]
+    fn option_and_evidence_reject_corrupt_fields() {
+        let bad_recommended = serde_json::json!([{
+            "title": "Fix it",
+            "tradeoffs": "Fast",
+            "effort": "low",
+            "recommended": "yes"
+        }]);
+        assert!(crate::types::insights::InsightOptions::from_json(&bad_recommended).is_err());
+
+        let valid_option = crate::types::insights::InsightOption::try_new(
+            "Fix root cause".to_owned(),
+            "Permanent fix".to_owned(),
+            crate::types::insights::OptionEffort::Low,
+            true,
+        )
+        .unwrap();
+        assert_eq!(valid_option.as_insight_title().as_str(), "Fix root cause");
+
+        let bad_link = crate::types::insights::InsightEvidence::try_new(
+            crate::types::insights::InsightEvidenceInput {
+                summary: "ok".to_owned(),
+                link: Some("javascript:alert(1)".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert!(bad_link.is_err());
+
+        let bad_query = crate::types::insights::InsightEvidence::try_new(
+            crate::types::insights::InsightEvidenceInput {
+                summary: "ok".to_owned(),
+                query: Some("cargo\rclippy".to_owned()),
+                ..Default::default()
+            },
+        );
+        assert!(bad_query.is_err());
     }
 }

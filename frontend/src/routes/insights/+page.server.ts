@@ -83,6 +83,18 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
       ? rawProjects.find((project) => project.slug === requestedSlug)
       : undefined;
 
+  if (requestedSlug !== null && selectedProject === undefined) {
+    return {
+      projects,
+      selectedProjectSlug: null,
+      selectedSignal,
+      showDismissed,
+      tabCounts: { all: 0, fuzz: 0, mutation: 0, metrics: 0, logs: 0, traces: 0 },
+      insights: [],
+      problem: `Project "${requestedSlug}" was not found.`,
+    };
+  }
+
   try {
     const allInsights = await listInsights({
       projectId: selectedProject?.id,
@@ -146,7 +158,11 @@ export const actions: Actions = {
       if (!/^[0-9]+$/.test(rawOptionIndex)) {
         return fail(400, { action: "handoff" as const, problem: "Invalid option index." });
       }
-      optionIndex = Number.parseInt(rawOptionIndex, 10);
+      const parsed = Number.parseInt(rawOptionIndex, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 0xffff_ffff) {
+        return fail(400, { action: "handoff" as const, problem: "Invalid option index." });
+      }
+      optionIndex = parsed;
     }
     try {
       const result = await handoffInsight({ insightId, optionIndex });

@@ -99,6 +99,10 @@ impl std::fmt::Display for IssueOpenError {
 impl std::error::Error for IssueOpenError {}
 
 pub trait IssueOpener: Send + Sync + 'static {
+    fn details_base_url(&self) -> Option<&str> {
+        None
+    }
+
     fn open_issue<'a>(
         &'a self,
         owner: &'a database::types::GithubLogin,
@@ -398,13 +402,43 @@ pub async fn list_insights_filtered(
     .await
 }
 
+fn escape_markdown_link_label(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for ch in label.chars() {
+        if matches!(ch, '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_evidence_reference(link: &str, label: &str, details_base_url: Option<&str>) -> String {
+    let resolved = if link.starts_with('/') {
+        let Some(base) = details_base_url.map(|raw| raw.trim_end_matches('/')) else {
+            return format!("- Reference: `{link}`");
+        };
+        if !base.starts_with("https://") && !base.starts_with("http://") {
+            return format!("- Reference: `{link}`");
+        }
+        format!("{base}{link}")
+    } else {
+        link.to_owned()
+    };
+    let safe_label = escape_markdown_link_label(label);
+    let safe_url = resolved.replace('(', "%28").replace(')', "%29");
+    format!("- Reference: [{safe_label}]({safe_url})")
+}
+
 #[must_use]
 pub fn render_handoff_issue(
     insight: &database::queries::insights::Insight,
     project_slug: &database::types::ProjectSlug,
     chosen_option: Option<&database::types::insights::InsightOption>,
+    details_base_url: Option<&str>,
 ) -> (String, String, Vec<String>) {
     let title = insight.title.as_str().to_owned();
+    assert_ne!(title, "");
     let mut lines: Vec<String> = Vec::new();
     lines.push("## Why".to_owned());
     lines.push(String::new());
@@ -436,23 +470,23 @@ pub fn render_handoff_issue(
     lines.push(String::new());
     lines.push("## Evidence".to_owned());
     lines.push(String::new());
-    if !insight.evidence.summary.is_empty() {
-        lines.push(insight.evidence.summary.clone());
+    if !insight.evidence.summary().is_empty() {
+        lines.push(insight.evidence.summary().to_owned());
     }
-    if let Some(metric_name) = insight.evidence.metric_name.as_deref() {
+    if let Some(metric_name) = insight.evidence.metric_name() {
         lines.push(format!("- Metric: `{metric_name}`"));
     }
-    if let Some(query) = insight.evidence.query.as_deref() {
+    if let Some(query) = insight.evidence.query() {
         lines.push(format!("- Query: `{query}`"));
     }
-    if let Some(link) = insight.evidence.link.as_deref() {
-        let label = insight.evidence.link_label.as_deref().unwrap_or("Evidence link");
-        lines.push(format!("- Reference: [{label}]({link})"));
+    if let Some(link) = insight.evidence.link() {
+        let label = insight.evidence.link_label().unwrap_or("Evidence link");
+        lines.push(format_evidence_reference(link, label, details_base_url));
     }
-    if insight.evidence.sample_count > 0 {
-        lines.push(format!("- Sample count: {}", insight.evidence.sample_count));
+    if insight.evidence.sample_count() > 0 {
+        lines.push(format!("- Sample count: {}", insight.evidence.sample_count()));
     }
-    for detail in &insight.evidence.details {
+    for detail in insight.evidence.details() {
         lines.push(format!("- {detail}"));
     }
 
@@ -460,10 +494,14 @@ pub fn render_handoff_issue(
     lines.push("## Chosen Option".to_owned());
     lines.push(String::new());
     if let Some(option) = chosen_option {
-        let rec_tag = if option.recommended { " (recommended)" } else { "" };
-        lines.push(format!("**{}**{rec_tag} — effort: `{}`", option.title, option.effort.as_str()));
+        let rec_tag = if option.recommended() { " (recommended)" } else { "" };
+        lines.push(format!(
+            "**{}**{rec_tag} — effort: `{}`",
+            option.title(),
+            option.effort().as_str()
+        ));
         lines.push(String::new());
-        lines.push(format!("Tradeoffs: {}", option.tradeoffs));
+        lines.push(format!("Tradeoffs: {}", option.tradeoffs()));
     } else {
         lines.push(insight.action.as_str().to_owned());
     }
@@ -472,7 +510,7 @@ pub fn render_handoff_issue(
         .options
         .as_slice()
         .iter()
-        .filter(|opt| chosen_option.is_none_or(|chosen| chosen.title != opt.title))
+        .filter(|opt| chosen_option.is_none_or(|chosen| !std::ptr::eq(chosen, *opt)))
         .collect();
     if !alternatives.is_empty() {
         lines.push(String::new());
@@ -480,9 +518,9 @@ pub fn render_handoff_issue(
         for alt in alternatives {
             lines.push(format!(
                 "- {} (effort: `{}`): {}",
-                alt.title,
-                alt.effort.as_str(),
-                alt.tradeoffs,
+                alt.title(),
+                alt.effort().as_str(),
+                alt.tradeoffs(),
             ));
         }
     }
@@ -505,6 +543,8 @@ pub fn render_handoff_issue(
     let body = format!("{}\n", lines.join("\n"));
     let labels =
         vec!["garimpo-insight".to_owned(), format!("signal:{}", insight.signal_kind.as_str())];
+    assert_ne!(body, "");
+    assert_eq!(labels.len(), 2);
     (title, body, labels)
 }
 
@@ -540,10 +580,15 @@ pub async fn handoff_insight_to_github(
             };
             Some(opt)
         },
-        None => options.iter().find(|opt| opt.recommended).or_else(|| options.first()),
+        None => options.iter().find(|opt| opt.recommended()).or_else(|| options.first()),
     };
 
-    let (title, body, labels) = render_handoff_issue(&loaded.insight, &loaded.project_slug, chosen);
+    let (title, body, labels) = render_handoff_issue(
+        &loaded.insight,
+        &loaded.project_slug,
+        chosen,
+        opener.details_base_url(),
+    );
 
     let created = match opener
         .open_issue(
@@ -560,8 +605,7 @@ pub async fn handoff_insight_to_github(
         Err(error) => return Ok(HandoffInsightOutcome::GithubError(error.to_string())),
     };
 
-    let chosen_title = chosen
-        .and_then(|opt| database::types::insights::InsightTitle::parse(opt.title.clone()).ok());
+    let chosen_title = chosen.map(database::types::insights::InsightOption::as_insight_title);
     let issue_number = created.number;
     let linked = pool
         .write(async move |connection| {
@@ -576,6 +620,7 @@ pub async fn handoff_insight_to_github(
         .await?;
     match linked {
         database::queries::insights::LinkIssueOutcome::Linked(insight) => {
+            assert_eq!(insight.lifecycle.github_issue_number(), Some(issue_number));
             Ok(HandoffInsightOutcome::Filed { insight, issue_number, issue_url: created.url })
         },
         database::queries::insights::LinkIssueOutcome::NotOpenOrAlreadyLinked => {

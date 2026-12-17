@@ -1423,6 +1423,17 @@ async fn control_grpc_returns_project_performance_and_insights() {
         .unwrap()
         .into_inner();
     assert!(listed_with_dismissed.insights.iter().any(|item| item.id == created.id));
+
+    let bad_signal = control
+        .list_insights(crate::proto::ListInsightsRequest {
+            project_id: Some(project.id),
+            limit: Some(50),
+            signal_kind: Some(i32::from(crate::proto::InsightSignalKind::Unspecified)),
+            include_dismissed: Some(false),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_signal.code(), tonic::Code::InvalidArgument);
 }
 #[tokio::test]
 async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {

@@ -3,6 +3,7 @@
   import InsightCard from "$lib/components/insights/InsightCard.svelte";
   import { AlertBanner, Button, PageHeader, SurfaceCard } from "$lib/components/ui";
   import {
+    safeEvidenceHref,
     SIGNAL_FILTER_TABS,
     type InsightsProjectOption,
     type SignalFilterId,
@@ -51,7 +52,7 @@
   );
   const handoffBanner = $derived(
     form && form.action === "handoff" && "githubIssueNumber" in form && form.githubIssueNumber
-      ? { number: form.githubIssueNumber, url: form.issueUrl }
+      ? { number: form.githubIssueNumber, url: safeEvidenceHref(form.issueUrl) }
       : null,
   );
 </script>
@@ -104,14 +105,18 @@
   {:else if handoffBanner}
     <AlertBanner tone="ok">
       Filed GitHub issue
-      <a
-        href={handoffBanner.url}
-        target="_blank"
-        rel="noopener noreferrer"
-        class="font-mono underline underline-offset-2"
-      >
-        #{handoffBanner.number}
-      </a>
+      {#if handoffBanner.url}
+        <a
+          href={handoffBanner.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          class="font-mono underline underline-offset-2"
+        >
+          #{handoffBanner.number}
+        </a>
+      {:else}
+        <span class="font-mono">#{handoffBanner.number}</span>
+      {/if}
       and linked it for automatic Reflect tracking.
     </AlertBanner>
   {:else if form && form.action === "dismiss" && "insightId" in form && form.insightId}

@@ -220,6 +220,8 @@ struct InsightRow {
     options_json: serde_json::Value,
     expected_impact: Option<crate::types::insights::InsightExpectedImpact>,
     confidence: f64,
+    rank_score: f64,
+    chosen_option: Option<crate::types::insights::InsightTitle>,
     baseline_value: f64,
     baseline_window_start: time::OffsetDateTime,
     baseline_window_end: time::OffsetDateTime,
@@ -279,6 +281,8 @@ impl Insight {
             options_json,
             expected_impact,
             confidence,
+            rank_score,
+            chosen_option,
             baseline_value,
             baseline_window_start,
             baseline_window_end,
@@ -319,15 +323,8 @@ impl Insight {
             .map_err(|error| corrupt_insight(id, &error.to_string()))?;
         let confidence = crate::types::insights::InsightConfidence::try_new(confidence)
             .map_err(|error| corrupt_insight(id, &error.to_string()))?;
-        let rank_score = crate::types::insights::InsightRankScore::try_new(evidence.rank_score)
+        let rank_score = crate::types::insights::InsightRankScore::try_new(rank_score)
             .map_err(|error| corrupt_insight(id, &error.to_string()))?;
-        let chosen_option = match evidence.chosen_option.as_deref() {
-            Some(raw) => Some(
-                crate::types::insights::InsightTitle::parse(raw.to_owned())
-                    .map_err(|error| corrupt_insight(id, &error.to_string()))?,
-            ),
-            None => None,
-        };
         if chosen_option.is_some() && github_issue_number.is_none() {
             return Err(corrupt_insight(id, "chosen_option set without github_issue_number"));
         }
@@ -516,12 +513,10 @@ pub async fn create_insight(
     assert!(input.baseline_window_end > input.baseline_window_start);
     assert!(input.baseline_window_end <= now.get());
     assert_eq!(input.baseline_value.metric(), input.target.metric());
+    assert!(input.evidence.validate().is_ok());
     let public_id = crate::types::Uuidv7::new(now);
     let scope_value = input.target.scope().scope_value();
-    let mut stored_evidence = input.evidence.clone();
-    stored_evidence.rank_score = input.rank_score.get();
-    stored_evidence.chosen_option = None;
-    let evidence_json = stored_evidence.to_json();
+    let evidence_json = input.evidence.to_json();
     let options_json = input.options.to_json();
     let row: InsightRow = diesel::insert_into(crate::schema::insights::table)
         .values((
@@ -540,6 +535,9 @@ pub async fn create_insight(
                 crate::schema::insights::options_json.eq(options_json),
                 crate::schema::insights::expected_impact.eq(&input.expected_impact),
                 crate::schema::insights::confidence.eq(input.confidence.get()),
+                crate::schema::insights::rank_score.eq(input.rank_score.get()),
+                crate::schema::insights::chosen_option
+                    .eq(None::<crate::types::insights::InsightTitle>),
             ),
             (
                 crate::schema::insights::baseline_value.eq(input.baseline_value.get()),
@@ -574,6 +572,11 @@ pub async fn upsert_suggested_insight(
     connection: &mut crate::WriteConnection<'_>,
     input: &NewInsight,
 ) -> Result<UpsertSuggestedOutcome, crate::Error> {
+    let now = connection.now();
+    assert!(input.baseline_window_end > input.baseline_window_start);
+    assert!(input.baseline_window_end <= now.get());
+    assert_eq!(input.baseline_value.metric(), input.target.metric());
+    assert!(input.evidence.validate().is_ok());
     let Some(fingerprint) = input.fingerprint.as_ref() else {
         let created = create_insight(connection, input).await?;
         return Ok(UpsertSuggestedOutcome::Created(Box::new(created)));
@@ -598,30 +601,101 @@ pub async fn upsert_suggested_insight(
         if row.state == crate::types::insights::InsightState::Open
             && row.github_issue_number.is_none()
         {
-            let now = connection.now();
-            let mut stored_evidence = input.evidence.clone();
-            stored_evidence.rank_score = input.rank_score.get();
-            stored_evidence.chosen_option = None;
-            let updated: InsightRow = diesel::update(crate::schema::insights::table.find(row.id))
-                .set((
-                    crate::schema::insights::title.eq(&input.title),
-                    crate::schema::insights::summary.eq(&input.summary),
-                    crate::schema::insights::action.eq(&input.action),
-                    crate::schema::insights::evidence_json.eq(stored_evidence.to_json()),
-                    crate::schema::insights::options_json.eq(input.options.to_json()),
-                    crate::schema::insights::expected_impact.eq(&input.expected_impact),
-                    crate::schema::insights::confidence.eq(input.confidence.get()),
-                    crate::schema::insights::updated_at.eq(now),
-                ))
-                .returning(InsightRow::as_select())
-                .get_one(connection)
-                .await?;
-            return Ok(UpsertSuggestedOutcome::Updated(Box::new(Insight::from_row(updated)?)));
+            let updated: Option<InsightRow> = diesel::update(
+                crate::schema::insights::table.filter(
+                    crate::schema::insights::id
+                        .eq(row.id)
+                        .and(
+                            crate::schema::insights::state
+                                .eq(crate::types::insights::InsightState::Open),
+                        )
+                        .and(crate::schema::insights::github_issue_number.is_null()),
+                ),
+            )
+            .set((
+                crate::schema::insights::title.eq(&input.title),
+                crate::schema::insights::summary.eq(&input.summary),
+                crate::schema::insights::action.eq(&input.action),
+                crate::schema::insights::evidence_json.eq(input.evidence.to_json()),
+                crate::schema::insights::options_json.eq(input.options.to_json()),
+                crate::schema::insights::expected_impact.eq(&input.expected_impact),
+                crate::schema::insights::confidence.eq(input.confidence.get()),
+                crate::schema::insights::rank_score.eq(input.rank_score.get()),
+                crate::schema::insights::updated_at.eq(now),
+            ))
+            .returning(InsightRow::as_select())
+            .get_at_most_one(connection)
+            .await?;
+            return match updated {
+                Some(updated_row) => {
+                    let parsed = Insight::from_row(updated_row)?;
+                    assert_eq!(
+                        parsed.lifecycle.state(),
+                        crate::types::insights::InsightState::Open
+                    );
+                    Ok(UpsertSuggestedOutcome::Updated(Box::new(parsed)))
+                },
+                None => Ok(UpsertSuggestedOutcome::AlreadyTrackedOrDismissed),
+            };
         }
         return Ok(UpsertSuggestedOutcome::AlreadyTrackedOrDismissed);
     }
-    let created = create_insight(connection, input).await?;
-    Ok(UpsertSuggestedOutcome::Created(Box::new(created)))
+    let public_id = crate::types::Uuidv7::new(now);
+    let scope_value = input.target.scope().scope_value();
+    let inserted: Option<InsightRow> = diesel::insert_into(crate::schema::insights::table)
+        .values((
+            (
+                crate::schema::insights::public_id.eq(public_id),
+                crate::schema::insights::project_id.eq(input.project_id),
+                crate::schema::insights::signal_kind.eq(input.signal_kind),
+                crate::schema::insights::fingerprint.eq(&input.fingerprint),
+                crate::schema::insights::metric.eq(input.target.metric()),
+                crate::schema::insights::scope_kind.eq(input.target.scope().kind()),
+                crate::schema::insights::scope_value.eq(scope_value),
+                crate::schema::insights::title.eq(&input.title),
+                crate::schema::insights::summary.eq(&input.summary),
+                crate::schema::insights::action.eq(&input.action),
+                crate::schema::insights::evidence_json.eq(input.evidence.to_json()),
+                crate::schema::insights::options_json.eq(input.options.to_json()),
+                crate::schema::insights::expected_impact.eq(&input.expected_impact),
+                crate::schema::insights::confidence.eq(input.confidence.get()),
+                crate::schema::insights::rank_score.eq(input.rank_score.get()),
+                crate::schema::insights::chosen_option
+                    .eq(None::<crate::types::insights::InsightTitle>),
+            ),
+            (
+                crate::schema::insights::baseline_value.eq(input.baseline_value.get()),
+                crate::schema::insights::baseline_window_start.eq(input.baseline_window_start),
+                crate::schema::insights::baseline_window_end.eq(input.baseline_window_end),
+                crate::schema::insights::baseline_sample_count.eq(input.baseline_sample_count),
+                crate::schema::insights::threshold_ratio.eq(input.threshold_ratio.get()),
+                crate::schema::insights::reflect_window_days.eq(input.reflect_window_days.as_sql()),
+                crate::schema::insights::reflect_min_runs.eq(input.reflect_min_runs.as_sql()),
+                crate::schema::insights::github_issue_number.eq(input.github_issue_number),
+                crate::schema::insights::state.eq(crate::types::insights::InsightState::Open),
+                crate::schema::insights::tracking_started_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::insights::result_value.eq(None::<f64>),
+                crate::schema::insights::result_window_start.eq(None::<time::OffsetDateTime>),
+                crate::schema::insights::result_window_end.eq(None::<time::OffsetDateTime>),
+                crate::schema::insights::result_sample_count
+                    .eq(None::<crate::types::NonNegativeInteger>),
+                crate::schema::insights::evaluated_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::insights::created_at.eq(now),
+                crate::schema::insights::updated_at.eq(now),
+            ),
+        ))
+        .on_conflict_do_nothing()
+        .returning(InsightRow::as_select())
+        .get_at_most_one(connection)
+        .await?;
+    match inserted {
+        Some(row) => {
+            let created = Insight::from_row(row)?;
+            assert_eq!(created.lifecycle.state(), crate::types::insights::InsightState::Open);
+            Ok(UpsertSuggestedOutcome::Created(Box::new(created)))
+        },
+        None => Ok(UpsertSuggestedOutcome::AlreadyTrackedOrDismissed),
+    }
 }
 
 pub async fn get_insight_with_project(
@@ -657,22 +731,6 @@ pub async fn link_insight_issue(
     github_issue_number: crate::types::PositiveInteger,
     chosen_option: Option<&crate::types::insights::InsightTitle>,
 ) -> Result<LinkIssueOutcome, crate::Error> {
-    let Some(existing) = crate::schema::insights::table
-        .filter(
-            crate::schema::insights::id
-                .eq(insight_id)
-                .and(crate::schema::insights::state.eq(crate::types::insights::InsightState::Open))
-                .and(crate::schema::insights::github_issue_number.is_null()),
-        )
-        .select(InsightRow::as_select())
-        .load_at_most_one(connection)
-        .await?
-    else {
-        return Ok(LinkIssueOutcome::NotOpenOrAlreadyLinked);
-    };
-    let mut evidence = crate::types::insights::InsightEvidence::from_json(&existing.evidence_json)
-        .map_err(|error| corrupt_insight(insight_id, &error.to_string()))?;
-    evidence.chosen_option = chosen_option.map(|title| title.as_str().to_owned());
     let now = connection.now();
     let updated: Option<InsightRow> = diesel::update(
         crate::schema::insights::table.filter(
@@ -684,14 +742,19 @@ pub async fn link_insight_issue(
     )
     .set((
         crate::schema::insights::github_issue_number.eq(Some(github_issue_number)),
-        crate::schema::insights::evidence_json.eq(evidence.to_json()),
+        crate::schema::insights::chosen_option.eq(chosen_option),
         crate::schema::insights::updated_at.eq(now),
     ))
     .returning(InsightRow::as_select())
     .get_at_most_one(connection)
     .await?;
     match updated {
-        Some(row) => Ok(LinkIssueOutcome::Linked(Box::new(Insight::from_row(row)?))),
+        Some(row) => {
+            let linked = Insight::from_row(row)?;
+            assert_eq!(linked.lifecycle.github_issue_number(), Some(github_issue_number));
+            assert_eq!(linked.chosen_option.as_ref(), chosen_option);
+            Ok(LinkIssueOutcome::Linked(Box::new(linked)))
+        },
         None => Ok(LinkIssueOutcome::NotOpenOrAlreadyLinked),
     }
 }
@@ -757,6 +820,7 @@ pub async fn list_insights_filtered(
     }
     let rows: Vec<InsightRow> = query
         .order((
+            crate::schema::insights::rank_score.desc(),
             crate::schema::insights::confidence.desc(),
             crate::schema::insights::created_at.desc(),
             crate::schema::insights::id.desc(),
@@ -764,17 +828,9 @@ pub async fn list_insights_filtered(
         .select(InsightRow::as_select())
         .load_up_to(connection, limit)
         .await?;
-    let mut insights: Vec<Insight> =
+    let insights: Vec<Insight> =
         rows.into_iter().map(Insight::from_row).collect::<Result<Vec<_>, _>>()?;
-    insights.sort_by(|left, right| {
-        right
-            .rank_score
-            .get()
-            .total_cmp(&left.rank_score.get())
-            .then_with(|| right.confidence.get().total_cmp(&left.confidence.get()))
-            .then_with(|| right.created_at.cmp(&left.created_at))
-            .then_with(|| right.id.cmp(&left.id))
-    });
+    assert!(insights.len() <= usize::from(limit.get()));
     Ok(insights)
 }
 

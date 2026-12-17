@@ -312,6 +312,15 @@ describe("insights domain helpers", () => {
     assert.equal(insightsLib.filterAndRankInsights(items, "all")[0].id, "101");
     assert.equal(insightsLib.parseSignalFilter("TRACES"), "traces");
     assert.equal(insightsLib.parseSignalFilter("invalid"), "all");
+
+    const tied = [
+      { ...items[0], id: "99", rankScore: 50, confidence: 0.8 },
+      { ...items[0], id: "100", rankScore: 50, confidence: 0.8 },
+    ];
+    assert.deepEqual(
+      insightsLib.filterAndRankInsights(tied, "all").map((item) => item.id),
+      ["100", "99"],
+    );
   });
 
   it("derives stitch stages, default recommended options, reflect pills, and safe links", () => {
@@ -404,5 +413,39 @@ describe("/insights Stitch-Loop page rendering", () => {
     assert.match(body, /#456/);
     assert.match(body, /https:\/\/github\.com\/lorenzolfm\/garimpo\/issues\/456/);
     assert.match(body, /No Metrics insights found\./);
+  });
+
+  it("renders non-zero recommended option index during SSR and drops unsafe banner URLs", () => {
+    const items = sampleInsights();
+    const cardWithSecondRecommended = {
+      ...items[0],
+      options: [
+        { ...items[0].options[0], recommended: false },
+        { ...items[0].options[1], recommended: true },
+      ],
+    };
+    const { body } = render(insightsPage, {
+      props: {
+        data: {
+          projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+          selectedProjectSlug: "garimpo",
+          selectedSignal: "all",
+          showDismissed: false,
+          tabCounts: insightsLib.countBySignalTab([cardWithSecondRecommended]),
+          insights: [cardWithSecondRecommended],
+          problem: null,
+        },
+        form: {
+          action: "handoff",
+          insightId: "101",
+          githubIssueNumber: 789,
+          issueUrl: "javascript:alert(1)",
+        },
+      },
+    });
+
+    assert.match(body, /name="optionIndex"[^>]*value="1"/);
+    assert.doesNotMatch(body, /javascript:alert/);
+    assert.match(body, /#789/);
   });
 });

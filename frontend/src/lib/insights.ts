@@ -138,6 +138,17 @@ export function countBySignalTab(
   return counts;
 }
 
+function compareInsightIdsDesc(left: string, right: string): number {
+  if (/^[0-9]+$/.test(left) && /^[0-9]+$/.test(right)) {
+    const leftId = BigInt(left);
+    const rightId = BigInt(right);
+    if (rightId > leftId) return 1;
+    if (rightId < leftId) return -1;
+    return 0;
+  }
+  return right.localeCompare(left);
+}
+
 export function filterAndRankInsights(
   insights: readonly StitchInsightView[],
   filter: SignalFilterId,
@@ -151,7 +162,7 @@ export function filterAndRankInsights(
       if (right.confidence !== left.confidence) {
         return right.confidence - left.confidence;
       }
-      return right.id.localeCompare(left.id);
+      return compareInsightIdsDesc(left.id, right.id);
     });
 }
 
@@ -285,4 +296,8 @@ export function safeEvidenceHref(link: string | null): string | null {
     return trimmed;
   }
   return null;
+}
+
+export function isExternalHref(href: string): boolean {
+  return href.startsWith("https://") || href.startsWith("http://");
 }

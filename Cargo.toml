@@ -152,7 +152,7 @@ database = { path = "database" }
 database_runtime = { path = "database_runtime" }
 deadpool = { version = "0.13.1", features = ["rt_tokio_1"], default-features = false }
 diesel = { version = "2.3.14", features = [
-  "32-column-tables",
+  "64-column-tables",
   "postgres_backend",
   "serde_json",
   "time",

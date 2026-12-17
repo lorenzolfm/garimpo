@@ -6,6 +6,7 @@
     effortLabel,
     formatConfidence,
     formatReflectSummary,
+    isExternalHref,
     safeEvidenceHref,
     signalKindLabel,
     signalKindTone,
@@ -25,16 +26,18 @@
 
   let { insight, project = null, actionQuery = "" }: Props = $props();
 
-  let chosenIndex = $state(0);
+  let selectedOptionIndex = $state<number | null>(null);
   let submitting = $state<"handoff" | "dismiss" | null>(null);
 
-  $effect(() => {
-    chosenIndex = defaultOptionIndex(insight.options);
-  });
-
+  const chosenIndex = $derived(
+    selectedOptionIndex !== null && selectedOptionIndex < insight.options.length
+      ? selectedOptionIndex
+      : defaultOptionIndex(insight.options),
+  );
   const stage = $derived(stitchStage(insight));
   const reflectSummary = $derived(formatReflectSummary(insight));
   const evidenceHref = $derived(safeEvidenceHref(insight.evidence.link));
+  const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
   const canHandoff = $derived(stage === "open");
   const canDismiss = $derived(stage === "open" || stage === "issue_filed");
   const githubIssueUrl = $derived(
@@ -158,6 +161,8 @@
         {#if evidenceHref}
           <a
             href={evidenceHref}
+            target={evidenceExternal ? "_blank" : undefined}
+            rel={evidenceExternal ? "noopener noreferrer" : undefined}
             class="text-accent underline underline-offset-2 hover:text-accent-hover"
           >
             {insight.evidence.linkLabel ?? "View evidence"}
@@ -211,7 +216,7 @@
                   value={index}
                   checked={selected}
                   disabled={!canHandoff}
-                  onchange={() => (chosenIndex = index)}
+                  onchange={() => (selectedOptionIndex = index)}
                   class="mt-1 accent-accent"
                 />
                 <div class="min-w-0 flex-1 space-y-1">

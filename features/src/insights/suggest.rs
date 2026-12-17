@@ -20,6 +20,8 @@ const FUZZ_STAGNANT_MIN_RUNS: u32 = 3;
 const FUZZ_STAGNANT_MIN_EXECS: u64 = 10_000;
 const MUTATION_CLUSTER_MIN_SURVIVORS: u32 = 3;
 const MUTATION_CLUSTER_TOP_MAX: usize = 5;
+const SUGGESTIONS_PER_PROJECT_MAX: usize = 64;
+const SENTINEL_LABELS_SCAN_MAX: usize = 64;
 const PROJECTS_SWEEP_MAX: u16 = 64;
 const PROJECTS_SWEEP_MAX_NZ: std::num::NonZeroU16 =
     match std::num::NonZeroU16::new(PROJECTS_SWEEP_MAX) {
@@ -31,6 +33,8 @@ const _: () = assert!(SUGGEST_WINDOW_DAYS_DEFAULT >= 1);
 const _: () = assert!(CARGO_CACHE_SCAN_JOBS_MAX > 0);
 const _: () = assert!(CARGO_LOG_SCAN_BYTES_MAX > 0);
 const _: () = assert!(MUTATION_CLUSTER_TOP_MAX > 0);
+const _: () = assert!(SUGGESTIONS_PER_PROJECT_MAX > 0);
+const _: () = assert!(SENTINEL_LABELS_SCAN_MAX > 0);
 const _: () = assert!(PROJECTS_SWEEP_MAX > 0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,7 +248,7 @@ fn make_rank(
     >,
 ) -> database::types::insights::InsightRankScore {
     let multiplier = history.get(&signal_kind).map_or(1.0, |counts| {
-        let total = counts.improved + counts.no_change + counts.worse;
+        let total = counts.improved.saturating_add(counts.no_change).saturating_add(counts.worse);
         if total == 0 {
             1.0
         } else {
@@ -252,9 +256,17 @@ fn make_rank(
             (0.7 + 0.5 * positive).clamp(0.7, 1.2)
         }
     });
-    let raw = (base_score.max(0.0) * confidence.get() * multiplier).max(0.0);
-    database::types::insights::InsightRankScore::try_new(if raw.is_finite() { raw } else { 0.0 })
-        .unwrap_or_else(|_| unreachable!("non-negative finite rank score is valid"))
+    let safe_base = if base_score.is_finite() { base_score.max(0.0) } else { 0.0 };
+    let raw = (safe_base * confidence.get() * multiplier).max(0.0);
+    let score = database::types::insights::InsightRankScore::try_new(if raw.is_finite() {
+        raw
+    } else {
+        0.0
+    })
+    .unwrap_or_else(|_| unreachable!("non-negative finite rank score is valid"));
+    assert!(score.get().is_finite());
+    assert!(score.get() >= 0.0);
+    score
 }
 
 fn make_option(
@@ -263,27 +275,67 @@ fn make_option(
     effort: database::types::insights::OptionEffort,
     recommended: bool,
 ) -> database::types::insights::InsightOption {
-    let option = database::types::insights::InsightOption {
-        title: sanitize_single_line(
-            title,
-            database::types::insights::INSIGHT_OPTION_TITLE_BYTES_MAX,
-        ),
-        tradeoffs: sanitize_single_line(
+    database::types::insights::InsightOption::try_new(
+        sanitize_single_line(title, database::types::insights::INSIGHT_OPTION_TITLE_BYTES_MAX),
+        sanitize_single_line(
             tradeoffs,
             database::types::insights::INSIGHT_OPTION_TRADEOFFS_BYTES_MAX,
         ),
         effort,
         recommended,
-    };
-    assert!(option.validate().is_ok());
-    option
+    )
+    .unwrap_or_else(|_| unreachable!("sanitized option satisfies InsightOption bounds"))
+}
+
+fn make_evidence(
+    summary: &str,
+    metric_name: Option<&str>,
+    query: Option<&str>,
+    link: Option<&str>,
+    link_label: Option<&str>,
+    sample_count: u32,
+    details: Vec<String>,
+) -> database::types::insights::InsightEvidence {
+    let clean_summary = sanitize_single_line(
+        summary,
+        database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+    );
+    let clean_metric = metric_name.map(|raw| sanitize_single_line(raw, 128));
+    let clean_query = query.map(|raw| {
+        sanitize_single_line(raw, database::types::insights::INSIGHT_EVIDENCE_QUERY_BYTES_MAX)
+    });
+    let clean_link =
+        link.filter(|raw| database::types::insights::is_safe_evidence_link(raw)).map(str::to_owned);
+    let clean_label = link_label.map(|raw| sanitize_single_line(raw, 128));
+    let clean_details: Vec<String> = details
+        .into_iter()
+        .take(database::types::insights::INSIGHT_EVIDENCE_DETAILS_MAX)
+        .map(|entry| {
+            sanitize_single_line(
+                &entry,
+                database::types::insights::INSIGHT_EVIDENCE_DETAIL_BYTES_MAX,
+            )
+        })
+        .collect();
+    database::types::insights::InsightEvidence::try_new(
+        database::types::insights::InsightEvidenceInput {
+            summary: clean_summary,
+            metric_name: clean_metric,
+            query: clean_query,
+            link: clean_link,
+            link_label: clean_label,
+            sample_count,
+            details: clean_details,
+        },
+    )
+    .unwrap_or_else(|_| unreachable!("sanitized evidence satisfies InsightEvidence bounds"))
 }
 
 fn make_options(
     options: Vec<database::types::insights::InsightOption>,
 ) -> database::types::insights::InsightOptions {
     assert!((2..=3).contains(&options.len()));
-    assert_eq!(options.iter().filter(|opt| opt.recommended).count(), 1);
+    assert_eq!(options.iter().filter(|opt| opt.recommended()).count(), 1);
     database::types::insights::InsightOptions::try_new(options)
         .unwrap_or_else(|_| unreachable!("sanitized options are valid"))
 }
@@ -382,26 +434,20 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
         if let Some(err) = crash.error_summary.as_deref() {
             details.push(sanitize_single_line(err, 220));
         }
-        let evidence = database::types::insights::InsightEvidence {
-            summary: sanitize_single_line(
-                &format!(
-                    "Unacknowledged {} crash in fuzz target {} ({} occurrence(s), signature {}).",
-                    crash.kind, crash.target_name, crash.occurrence_count, crash.signature
-                ),
-                database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+        let query =
+            format!("fuzz_target=\"{}\" signature=\"{}\"", crash.target_name, crash.signature);
+        let evidence = make_evidence(
+            &format!(
+                "Unacknowledged {} crash in fuzz target {} ({} occurrence(s), signature {}).",
+                crash.kind, crash.target_name, crash.occurrence_count, crash.signature
             ),
-            metric_name: Some("fuzz_unacknowledged_crashes".to_owned()),
-            query: Some(format!(
-                "fuzz_target=\"{}\" signature=\"{}\"",
-                crash.target_name, crash.signature
-            )),
-            link: Some(link),
-            link_label: Some("Inspect crash report".to_owned()),
-            sample_count: crash.occurrence_count.max(1),
+            Some("fuzz_unacknowledged_crashes"),
+            Some(&query),
+            Some(&link),
+            Some("Inspect crash report"),
+            crash.occurrence_count.max(1),
             details,
-            rank_score: rank_score.get(),
-            chosen_option: None,
-        };
+        );
         let options = make_options(vec![
             make_option(
                 "Fix root cause and lock reproducer as a regression test",
@@ -470,29 +516,26 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                     make_confidence(0.65 + (f64::from(target_stats.total_runs.min(10)) * 0.025));
                 let rank_score =
                     make_rank(75.0 + crash_rate * 30.0, confidence, kind, &inputs.outcome_history);
-                let evidence = database::types::insights::InsightEvidence {
-                    summary: sanitize_single_line(
-                        &format!(
-                            "Fuzz target {} crashed in {}/{} recent runs ({:.0}% crash rate).",
-                            target_stats.target_name,
-                            target_stats.crashed_runs,
-                            target_stats.total_runs,
-                            crash_rate * 100.0
-                        ),
-                        database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+                let query = format!("fuzz_target=\"{}\"", target_stats.target_name);
+                let link = format!("/projects/{}/fuzzing", inputs.project_slug);
+                let evidence = make_evidence(
+                    &format!(
+                        "Fuzz target {} crashed in {}/{} recent runs ({:.0}% crash rate).",
+                        target_stats.target_name,
+                        target_stats.crashed_runs,
+                        target_stats.total_runs,
+                        crash_rate * 100.0
                     ),
-                    metric_name: Some("fuzz_crash_rate".to_owned()),
-                    query: Some(format!("fuzz_target=\"{}\"", target_stats.target_name)),
-                    link: Some(format!("/projects/{}/fuzzing", inputs.project_slug)),
-                    link_label: Some("View fuzzing targets".to_owned()),
-                    sample_count: target_stats.total_runs,
-                    details: vec![format!(
+                    Some("fuzz_crash_rate"),
+                    Some(&query),
+                    Some(&link),
+                    Some("View fuzzing targets"),
+                    target_stats.total_runs,
+                    vec![format!(
                         "crashed runs: {}/{}",
                         target_stats.crashed_runs, target_stats.total_runs
                     )],
-                    rank_score: rank_score.get(),
-                    chosen_option: None,
-                };
+                );
                 let options = make_options(vec![
                     make_option(
                         "Triage and fix the highest-frequency crash signature",
@@ -570,29 +613,26 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                 let confidence = make_confidence(0.72);
                 let rank_score =
                     make_rank(62.0 + drop_ratio * 25.0, confidence, kind, &inputs.outcome_history);
-                let evidence = database::types::insights::InsightEvidence {
-                    summary: sanitize_single_line(
-                        &format!(
-                            "Fuzz target {} exec rate dropped {:.0}% ({} -> {} exec/s).",
-                            target_stats.target_name,
-                            drop_ratio * 100.0,
-                            previous,
-                            latest
-                        ),
-                        database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+                let query = format!("fuzz_target=\"{}\"", target_stats.target_name);
+                let link = format!("/projects/{}/fuzzing", inputs.project_slug);
+                let evidence = make_evidence(
+                    &format!(
+                        "Fuzz target {} exec rate dropped {:.0}% ({} -> {} exec/s).",
+                        target_stats.target_name,
+                        drop_ratio * 100.0,
+                        previous,
+                        latest
                     ),
-                    metric_name: Some("fuzz_execs_per_sec".to_owned()),
-                    query: Some(format!("fuzz_target=\"{}\"", target_stats.target_name)),
-                    link: Some(format!("/projects/{}/fuzzing", inputs.project_slug)),
-                    link_label: Some("View fuzzing telemetry".to_owned()),
-                    sample_count: target_stats.total_runs.max(2),
-                    details: vec![
+                    Some("fuzz_execs_per_sec"),
+                    Some(&query),
+                    Some(&link),
+                    Some("View fuzzing telemetry"),
+                    target_stats.total_runs.max(2),
+                    vec![
                         format!("previous exec/s: {previous}"),
                         format!("latest exec/s: {latest}"),
                     ],
-                    rank_score: rank_score.get(),
-                    chosen_option: None,
-                };
+                );
                 let options = make_options(vec![
                     make_option(
                         "Profile hot allocations or quadratic loops introduced in harness",
@@ -662,28 +702,25 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
             let edges = target_stats.latest_coverage_edges.unwrap_or(0);
             let files = target_stats.latest_corpus_files.unwrap_or(0);
             let execs = target_stats.latest_executions.unwrap_or(0);
-            let evidence = database::types::insights::InsightEvidence {
-                summary: sanitize_single_line(
-                    &format!(
-                        "Fuzz target {} had no coverage edge growth across {} consecutive runs \
-                         ({} edges, {} corpus files, {} execs).",
-                        target_stats.target_name, target_stats.stagnant_runs, edges, files, execs
-                    ),
-                    database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+            let query = format!("fuzz_target=\"{}\"", target_stats.target_name);
+            let link = format!("/projects/{}/fuzzing", inputs.project_slug);
+            let evidence = make_evidence(
+                &format!(
+                    "Fuzz target {} had no coverage edge growth across {} consecutive runs \
+                     ({} edges, {} corpus files, {} execs).",
+                    target_stats.target_name, target_stats.stagnant_runs, edges, files, execs
                 ),
-                metric_name: Some("fuzz_coverage_edges".to_owned()),
-                query: Some(format!("fuzz_target=\"{}\"", target_stats.target_name)),
-                link: Some(format!("/projects/{}/fuzzing", inputs.project_slug)),
-                link_label: Some("Inspect fuzz corpus".to_owned()),
-                sample_count: target_stats.stagnant_runs,
-                details: vec![
+                Some("fuzz_coverage_edges"),
+                Some(&query),
+                Some(&link),
+                Some("Inspect fuzz corpus"),
+                target_stats.stagnant_runs,
+                vec![
                     format!("stagnant runs: {}", target_stats.stagnant_runs),
                     format!("coverage edges: {edges}"),
                     format!("corpus files: {files}"),
                 ],
-                rank_score: rank_score.get(),
-                chosen_option: None,
-            };
+            );
             let options = make_options(vec![
                 make_option(
                     "Add realistic seed inputs and a libFuzzer dictionary",
@@ -783,26 +820,23 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
             .map(|item| sanitize_single_line(item, 220))
             .collect();
         details.insert(0, format!("package: {}", cluster.package));
-        let evidence = database::types::insights::InsightEvidence {
-            summary: sanitize_single_line(
-                &format!(
-                    "{} surviving mutants clustered in {} (package {}, {:.0}% survival rate).",
-                    cluster.surviving_count,
-                    cluster.file,
-                    cluster.package,
-                    survival_ratio * 100.0
-                ),
-                database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+        let query = format!("file=\"{}\" package=\"{}\"", cluster.file, cluster.package);
+        let link = format!("/projects/{}/mutants", inputs.project_slug);
+        let evidence = make_evidence(
+            &format!(
+                "{} surviving mutants clustered in {} (package {}, {:.0}% survival rate).",
+                cluster.surviving_count,
+                cluster.file,
+                cluster.package,
+                survival_ratio * 100.0
             ),
-            metric_name: Some("surviving_mutants".to_owned()),
-            query: Some(format!("file=\"{}\" package=\"{}\"", cluster.file, cluster.package)),
-            link: Some(format!("/projects/{}/mutants", inputs.project_slug)),
-            link_label: Some("Inspect surviving mutants".to_owned()),
-            sample_count: cluster.total_mutants.max(cluster.surviving_count),
+            Some("surviving_mutants"),
+            Some(&query),
+            Some(&link),
+            Some("Inspect surviving mutants"),
+            cluster.total_mutants.max(cluster.surviving_count),
             details,
-            rank_score: rank_score.get(),
-            chosen_option: None,
-        };
+        );
         let options = make_options(vec![
             make_option(
                 &format!("Add targeted unit tests for surviving mutants in {}", cluster.file),
@@ -866,7 +900,9 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         .iter()
         .filter(|check| {
             check.sample_count >= SLOWEST_CHECK_MIN_SAMPLES
-                && check.p95_seconds.is_some_and(|p95| p95 >= SLOWEST_CHECK_P95_MIN_SECONDS)
+                && check
+                    .p95_seconds
+                    .is_some_and(|p95| p95.is_finite() && p95 >= SLOWEST_CHECK_P95_MIN_SECONDS)
         })
         .max_by(|left, right| {
             left.p95_seconds
@@ -876,7 +912,7 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         })
     {
         let p95 = slowest.p95_seconds.unwrap_or(0.0);
-        let p50 = slowest.p50_seconds.unwrap_or(p95);
+        let p50 = slowest.p50_seconds.filter(|v| v.is_finite()).unwrap_or(p95);
         let fp = sanitize_fingerprint("metrics:slowest-check", &slowest.check_name);
         let metric = database::types::insights::InsightMetric::JobDurationP95;
         let scope = check_or_project_scope(&slowest.check_name);
@@ -888,35 +924,27 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         let rank_score =
             make_rank(65.0 + (p95 / 60.0).min(40.0), confidence, kind, &inputs.outcome_history);
         let saved_min = (p95 * 0.35 / 60.0).max(1.0);
-        let evidence = database::types::insights::InsightEvidence {
-            summary: sanitize_single_line(
-                &format!(
-                    "Check {} has p95 duration {} (p50 {}) across {} runs.",
-                    slowest.check_name,
-                    format_duration_brief(p95),
-                    format_duration_brief(p50),
-                    slowest.sample_count
-                ),
-                database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+        let query = format!("project=\"{}\" check=\"{}\"", inputs.project_slug, slowest.check_name);
+        let link =
+            format!("/performance?project={}&check={}", inputs.project_slug, slowest.check_name);
+        let evidence = make_evidence(
+            &format!(
+                "Check {} has p95 duration {} (p50 {}) across {} runs.",
+                slowest.check_name,
+                format_duration_brief(p95),
+                format_duration_brief(p50),
+                slowest.sample_count
             ),
-            metric_name: Some("job_duration_p95".to_owned()),
-            query: Some(format!(
-                "project=\"{}\" check=\"{}\"",
-                inputs.project_slug, slowest.check_name
-            )),
-            link: Some(format!(
-                "/performance?project={}&check={}",
-                inputs.project_slug, slowest.check_name
-            )),
-            link_label: Some("View check duration trend".to_owned()),
-            sample_count: slowest.sample_count,
-            details: vec![
+            Some("job_duration_p95"),
+            Some(&query),
+            Some(&link),
+            Some("View check duration trend"),
+            slowest.sample_count,
+            vec![
                 format!("p95: {}", format_duration_brief(p95)),
                 format!("p50: {}", format_duration_brief(p50)),
             ],
-            rank_score: rank_score.get(),
-            chosen_option: None,
-        };
+        );
         let options = make_options(vec![
             make_option(
                 &format!("Split {} into parallel per-target CI jobs", slowest.check_name),
@@ -977,7 +1005,9 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         .filter(|check| {
             check.flaky_commits >= 1
                 && check.evaluated_commits >= FLAKY_CHECK_MIN_COMMITS
+                && check.flaky_rate.is_finite()
                 && check.flaky_rate >= FLAKY_CHECK_MIN_RATE
+                && check.flaky_rate <= 1.0
         })
         .take(3)
     {
@@ -993,35 +1023,24 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
             make_confidence(0.65 + (f64::from(flaky.evaluated_commits.min(20)) * 0.015));
         let rank_score =
             make_rank(72.0 + flaky.flaky_rate * 40.0, confidence, kind, &inputs.outcome_history);
-        let evidence = database::types::insights::InsightEvidence {
-            summary: sanitize_single_line(
-                &format!(
-                    "Check {} flaked on {}/{} commits ({:.1}% flaky rate).",
-                    flaky.check_name,
-                    flaky.flaky_commits,
-                    flaky.evaluated_commits,
-                    flaky.flaky_rate * 100.0
-                ),
-                database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+        let query = format!("project=\"{}\" check=\"{}\"", inputs.project_slug, flaky.check_name);
+        let link =
+            format!("/performance?project={}&check={}", inputs.project_slug, flaky.check_name);
+        let evidence = make_evidence(
+            &format!(
+                "Check {} flaked on {}/{} commits ({:.1}% flaky rate).",
+                flaky.check_name,
+                flaky.flaky_commits,
+                flaky.evaluated_commits,
+                flaky.flaky_rate * 100.0
             ),
-            metric_name: Some("flaky_rate".to_owned()),
-            query: Some(format!(
-                "project=\"{}\" check=\"{}\"",
-                inputs.project_slug, flaky.check_name
-            )),
-            link: Some(format!(
-                "/performance?project={}&check={}",
-                inputs.project_slug, flaky.check_name
-            )),
-            link_label: Some("View flaky check history".to_owned()),
-            sample_count: flaky.evaluated_commits,
-            details: vec![format!(
-                "flaky commits: {}/{}",
-                flaky.flaky_commits, flaky.evaluated_commits
-            )],
-            rank_score: rank_score.get(),
-            chosen_option: None,
-        };
+            Some("flaky_rate"),
+            Some(&query),
+            Some(&link),
+            Some("View flaky check history"),
+            flaky.evaluated_commits,
+            vec![format!("flaky commits: {}/{}", flaky.flaky_commits, flaky.evaluated_commits)],
+        );
         let options = make_options(vec![
             make_option(
                 &format!("Remove nondeterminism or timing race in {}", flaky.check_name),
@@ -1075,6 +1094,7 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
 
     if inputs.summary.total_runs >= QUEUE_WAIT_MIN_RUNS
         && let Some(queue_p95) = inputs.summary.queue_wait_p95_seconds
+        && queue_p95.is_finite()
         && queue_p95 >= QUEUE_WAIT_P95_MIN_SECONDS
     {
         let fp = sanitize_fingerprint("metrics:queue-wait", "project");
@@ -1094,25 +1114,27 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
             kind,
             &inputs.outcome_history,
         );
-        let evidence = database::types::insights::InsightEvidence {
-            summary: sanitize_single_line(
-                &format!(
-                    "Queue wait p95 reached {} across {} runs (p50 {}).",
-                    format_duration_brief(queue_p95),
-                    inputs.summary.total_runs,
-                    format_duration_brief(inputs.summary.queue_wait_p50_seconds.unwrap_or(0.0))
-                ),
-                database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+        let queue_p50 = inputs
+            .summary
+            .queue_wait_p50_seconds
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(0.0);
+        let query = format!("project=\"{}\" metric=\"queue_wait_p95\"", inputs.project_slug);
+        let link = format!("/performance?project={}", inputs.project_slug);
+        let evidence = make_evidence(
+            &format!(
+                "Queue wait p95 reached {} across {} runs (p50 {}).",
+                format_duration_brief(queue_p95),
+                inputs.summary.total_runs,
+                format_duration_brief(queue_p50)
             ),
-            metric_name: Some("queue_wait_p95".to_owned()),
-            query: Some(format!("project=\"{}\" metric=\"queue_wait_p95\"", inputs.project_slug)),
-            link: Some(format!("/performance?project={}", inputs.project_slug)),
-            link_label: Some("View queue wait chart".to_owned()),
-            sample_count: inputs.summary.total_runs,
-            details: vec![format!("queue wait p95: {}", format_duration_brief(queue_p95))],
-            rank_score: rank_score.get(),
-            chosen_option: None,
-        };
+            Some("queue_wait_p95"),
+            Some(&query),
+            Some(&link),
+            Some("View queue wait chart"),
+            inputs.summary.total_runs,
+            vec![format!("queue wait p95: {}", format_duration_brief(queue_p95))],
+        );
         let options = make_options(vec![
             make_option(
                 "Raise worker max_concurrency or pair an additional worker",
@@ -1168,45 +1190,45 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         if miss.external_crates < CARGO_CACHE_MISS_MIN_EXTERNAL_CRATES {
             continue;
         }
+        let rebuild_seconds =
+            if miss.rebuild_seconds.is_finite() { miss.rebuild_seconds.max(0.0) } else { 0.0 };
         let fp = sanitize_fingerprint("metrics:cargo-cache-miss", &miss.check_name);
         let metric = database::types::insights::InsightMetric::JobDurationP95;
         let scope = check_or_project_scope(&miss.check_name);
         let target = database::types::insights::InsightTarget::try_new(metric, scope)
             .unwrap_or_else(|_| unreachable!("JobDurationP95 accepts check/project"));
         let baseline_value =
-            database::types::insights::MetricValue::try_new(metric, miss.rebuild_seconds.max(0.0))
+            database::types::insights::MetricValue::try_new(metric, rebuild_seconds)
                 .unwrap_or_else(|_| unreachable!("non-negative finite duration is valid"));
         let confidence = make_confidence(0.82);
         let rank_score = make_rank(
-            74.0 + (miss.rebuild_seconds / 20.0).min(25.0),
+            74.0 + (rebuild_seconds / 20.0).min(25.0),
             confidence,
             kind,
             &inputs.outcome_history,
         );
-        let evidence = database::types::insights::InsightEvidence {
-            summary: sanitize_single_line(
-                &format!(
-                    "Check {} rebuilt {} external crates in {} \
-                     after restoring cargo artifacts (`{}`).",
-                    miss.check_name,
-                    miss.external_crates,
-                    format_duration_brief(miss.rebuild_seconds),
-                    miss.command
-                ),
-                database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+        let query = format!("check=\"{}\" command=\"{}\"", miss.check_name, miss.command);
+        let link = format!("/runs/{}", *miss.run_id);
+        let link_label = format!("Inspect run #{}", *miss.run_id);
+        let evidence = make_evidence(
+            &format!(
+                "Check {} rebuilt {} external crates in {} \
+                 after restoring cargo artifacts (`{}`).",
+                miss.check_name,
+                miss.external_crates,
+                format_duration_brief(rebuild_seconds),
+                miss.command
             ),
-            metric_name: Some("cargo_dependency_cache_miss".to_owned()),
-            query: Some(format!("check=\"{}\" command=\"{}\"", miss.check_name, miss.command)),
-            link: Some(format!("/runs/{}", *miss.run_id)),
-            link_label: Some(format!("Inspect run #{}", *miss.run_id)),
-            sample_count: miss.external_crates,
-            details: vec![
+            Some("cargo_dependency_cache_miss"),
+            Some(&query),
+            Some(&link),
+            Some(&link_label),
+            miss.external_crates,
+            vec![
                 format!("external crates rebuilt: {}", miss.external_crates),
-                format!("rebuild time: {}", format_duration_brief(miss.rebuild_seconds)),
+                format!("rebuild time: {}", format_duration_brief(rebuild_seconds)),
             ],
-            rank_score: rank_score.get(),
-            chosen_option: None,
-        };
+        );
         let options = make_options(vec![
             make_option(
                 "Align cargo flags, features, and RUSTFLAGS with the deps derivation",
@@ -1242,20 +1264,20 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
                 "{} restored cargoArtifacts but still rebuilt {} external crates ({}).",
                 miss.check_name,
                 miss.external_crates,
-                format_duration_brief(miss.rebuild_seconds)
+                format_duration_brief(rebuild_seconds)
             )),
             action: make_action(&format!(
                 "Align dependency derivation flags for {} \
                  to avoid rebuilding {} external crates ({}).",
                 miss.check_name,
                 miss.external_crates,
-                format_duration_brief(miss.rebuild_seconds)
+                format_duration_brief(rebuild_seconds)
             )),
             evidence,
             options,
             expected_impact: make_impact(&format!(
                 "Save ~{} per run on {}",
-                format_duration_brief(miss.rebuild_seconds),
+                format_duration_brief(rebuild_seconds),
                 miss.check_name
             )),
             confidence,
@@ -1292,30 +1314,22 @@ fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIn
             };
             let confidence = make_confidence(0.75);
             let rank_score = make_rank(severity_boost, confidence, kind, &inputs.outcome_history);
-            let query =
-                finding.evidence_json["query"].as_str().map(|raw| sanitize_single_line(raw, 512));
+            let query = finding.evidence_json["query"].as_str();
             let span_name =
                 finding.evidence_json["span_name"].as_str().unwrap_or(finding.subject.as_str());
-            let evidence = database::types::insights::InsightEvidence {
-                summary: sanitize_single_line(
-                    &format!(
-                        "Trace anomaly on {} ({}): {}.",
-                        span_name, finding.probe, finding.title
-                    ),
-                    database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
-                ),
-                metric_name: Some("trace_span_anomaly".to_owned()),
+            let link = format!("/sentinel/{}", finding.fingerprint);
+            let evidence = make_evidence(
+                &format!("Trace anomaly on {} ({}): {}.", span_name, finding.probe, finding.title),
+                Some("trace_span_anomaly"),
                 query,
-                link: Some(format!("/sentinel/{}", finding.fingerprint)),
-                link_label: Some("Inspect trace finding".to_owned()),
-                sample_count: finding.sighting_count.max(1),
-                details: vec![
+                Some(&link),
+                Some("Inspect trace finding"),
+                finding.sighting_count.max(1),
+                vec![
                     format!("probe: {}", finding.probe),
                     format!("severity: {}", severity_label(finding.severity)),
                 ],
-                rank_score: rank_score.get(),
-                chosen_option: None,
-            };
+            );
             let options = make_options(vec![
                 make_option(
                     &format!("Optimize or cache slow/failing span on {span_name}"),
@@ -1396,8 +1410,7 @@ fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIn
                     make_rank(severity_boost, confidence, kind, &inputs.outcome_history);
                 let query = finding.evidence_json["lines_query"]
                     .as_str()
-                    .or_else(|| finding.evidence_json["volume_query"].as_str())
-                    .map(|raw| sanitize_single_line(raw, 512));
+                    .or_else(|| finding.evidence_json["volume_query"].as_str());
                 let mut details = vec![
                     format!("subject: {}", finding.subject),
                     format!("current volume: {current:.0} vs baseline {baseline:.0}"),
@@ -1410,23 +1423,19 @@ fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIn
                         }
                     }
                 }
-                let evidence = database::types::insights::InsightEvidence {
-                    summary: sanitize_single_line(
-                        &format!(
-                            "Log error burst on {}: {} (current {:.0} vs baseline {:.0}).",
-                            finding.subject, finding.title, current, baseline
-                        ),
-                        database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+                let link = format!("/sentinel/{}", finding.fingerprint);
+                let evidence = make_evidence(
+                    &format!(
+                        "Log error burst on {}: {} (current {:.0} vs baseline {:.0}).",
+                        finding.subject, finding.title, current, baseline
                     ),
-                    metric_name: Some("loki_error_log_burst".to_owned()),
+                    Some("loki_error_log_burst"),
                     query,
-                    link: Some(format!("/sentinel/{}", finding.fingerprint)),
-                    link_label: Some("Inspect Loki finding".to_owned()),
-                    sample_count: sampled.max(1),
+                    Some(&link),
+                    Some("Inspect Loki finding"),
+                    sampled.max(1),
                     details,
-                    rank_score: rank_score.get(),
-                    chosen_option: None,
-                };
+                );
                 let options = make_options(vec![
                     make_option(
                         &format!("Fix root cause of repeated error pattern in {}", finding.subject),
@@ -1499,33 +1508,27 @@ fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIn
                 let confidence = make_confidence(0.80);
                 let rank_score =
                     make_rank(severity_boost, confidence, kind, &inputs.outcome_history);
-                let query = finding.evidence_json["query"]
-                    .as_str()
-                    .map(|raw| sanitize_single_line(raw, 512));
-                let evidence = database::types::insights::InsightEvidence {
-                    summary: sanitize_single_line(
-                        &format!(
-                            "Sentinel {} finding on {}: {} (value {:.3}, threshold {:.3}).",
-                            probe_kind_label(finding.kind),
-                            finding.subject,
-                            finding.title,
-                            value,
-                            threshold
-                        ),
-                        database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+                let query = finding.evidence_json["query"].as_str();
+                let link = format!("/sentinel/{}", finding.fingerprint);
+                let evidence = make_evidence(
+                    &format!(
+                        "Sentinel {} finding on {}: {} (value {:.3}, threshold {:.3}).",
+                        probe_kind_label(finding.kind),
+                        finding.subject,
+                        finding.title,
+                        value,
+                        threshold
                     ),
-                    metric_name: Some(finding.probe.clone()),
+                    Some(finding.probe.as_str()),
                     query,
-                    link: Some(format!("/sentinel/{}", finding.fingerprint)),
-                    link_label: Some("Inspect Sentinel finding".to_owned()),
-                    sample_count: finding.sighting_count.max(1),
-                    details: vec![
+                    Some(&link),
+                    Some("Inspect Sentinel finding"),
+                    finding.sighting_count.max(1),
+                    vec![
                         format!("probe: {}", finding.probe),
                         format!("severity: {}", severity_label(finding.severity)),
                     ],
-                    rank_score: rank_score.get(),
-                    chosen_option: None,
-                };
+                );
                 let options = make_options(vec![
                     make_option(
                         &format!("Investigate regression on {} and fix hot path", finding.subject),
@@ -1584,6 +1587,12 @@ fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIn
 fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
     let kind = database::types::insights::InsightSignalKind::Traces;
     for anomaly in &inputs.trace_anomalies {
+        if !anomaly.p95_ms.is_finite() {
+            continue;
+        }
+        let p95_ms = anomaly.p95_ms.max(0.0);
+        let error_rate =
+            if anomaly.error_rate.is_finite() { anomaly.error_rate.clamp(0.0, 1.0) } else { 0.0 };
         let fp = sanitize_fingerprint("traces:anomaly", &anomaly.fingerprint);
         let metric = database::types::insights::InsightMetric::RunDurationP95;
         let target = database::types::insights::InsightTarget::try_new(
@@ -1591,45 +1600,36 @@ fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIns
             database::types::insights::InsightScope::Project,
         )
         .unwrap_or_else(|_| unreachable!("RunDurationP95 accepts Project scope"));
-        let p95_secs = (anomaly.p95_ms.max(0.0)) / 1000.0;
+        let p95_secs = p95_ms / 1000.0;
         let baseline_value = database::types::insights::MetricValue::try_new(metric, p95_secs)
             .unwrap_or_else(|_| unreachable!("non-negative finite value is valid"));
         let confidence = make_confidence(0.70 + (f64::from(anomaly.sample_count.min(20)) * 0.012));
         let rank_score = make_rank(
-            70.0 + (anomaly.error_rate.clamp(0.0, 1.0) * 30.0) + (p95_secs * 2.0).min(20.0),
+            70.0 + (error_rate * 30.0) + (p95_secs * 2.0).min(20.0),
             confidence,
             kind,
             &inputs.outcome_history,
         );
-        let evidence = database::types::insights::InsightEvidence {
-            summary: sanitize_single_line(
-                &format!(
-                    "Span {} in {} has p95 {:.0}ms and {:.1}% error rate across {} traces.",
-                    anomaly.span_name,
-                    anomaly.service,
-                    anomaly.p95_ms,
-                    anomaly.error_rate * 100.0,
-                    anomaly.sample_count
-                ),
-                database::types::insights::INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX,
+        let evidence = make_evidence(
+            &format!(
+                "Span {} in {} has p95 {:.0}ms and {:.1}% error rate across {} traces.",
+                anomaly.span_name,
+                anomaly.service,
+                p95_ms,
+                error_rate * 100.0,
+                anomaly.sample_count
             ),
-            metric_name: Some("tempo_span_p95_ms".to_owned()),
-            query: anomaly.query.clone(),
-            link: anomaly.link.clone(),
-            link_label: Some("Open trace query".to_owned()),
-            sample_count: anomaly.sample_count.max(1),
-            details: vec![
+            Some("tempo_span_p95_ms"),
+            anomaly.query.as_deref(),
+            anomaly.link.as_deref(),
+            Some("Open trace query"),
+            anomaly.sample_count.max(1),
+            vec![
                 format!("service: {}", anomaly.service),
                 format!("span: {}", anomaly.span_name),
-                format!(
-                    "p95: {:.0}ms, error rate: {:.1}%",
-                    anomaly.p95_ms,
-                    anomaly.error_rate * 100.0
-                ),
+                format!("p95: {:.0}ms, error rate: {:.1}%", p95_ms, error_rate * 100.0),
             ],
-            rank_score: rank_score.get(),
-            chosen_option: None,
-        };
+        );
         let options = make_options(vec![
             make_option(
                 &format!(
@@ -1659,25 +1659,25 @@ fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIns
             target,
             title: make_title(&format!(
                 "Fix slow/failing span {} in {} ({:.0}ms p95)",
-                anomaly.span_name, anomaly.service, anomaly.p95_ms
+                anomaly.span_name, anomaly.service, p95_ms
             )),
             summary: make_summary(&format!(
                 "Tempo traces show {} in {} running at {:.0}ms p95 with {:.1}% errors.",
                 anomaly.span_name,
                 anomaly.service,
-                anomaly.p95_ms,
-                anomaly.error_rate * 100.0
+                p95_ms,
+                error_rate * 100.0
             )),
             action: make_action(&format!(
                 "Optimize or bound span {} in {} to cut p95 latency from {:.0}ms.",
-                anomaly.span_name, anomaly.service, anomaly.p95_ms
+                anomaly.span_name, anomaly.service, p95_ms
             )),
             evidence,
             options,
             expected_impact: make_impact(&format!(
                 "Cut {} p95 latency below {:.0}ms",
                 anomaly.span_name,
-                (anomaly.p95_ms * 0.5).max(50.0)
+                (p95_ms * 0.5).max(50.0)
             )),
             confidence,
             rank_score,
@@ -1706,12 +1706,16 @@ pub fn synthesize_suggestions(inputs: &SuggestionInputs) -> Vec<SuggestedInsight
     });
 
     let mut seen = std::collections::BTreeSet::new();
-    let mut deduped = Vec::with_capacity(raw.len());
+    let mut deduped = Vec::with_capacity(raw.len().min(SUGGESTIONS_PER_PROJECT_MAX));
     for suggestion in raw {
+        if deduped.len() >= SUGGESTIONS_PER_PROJECT_MAX {
+            break;
+        }
         if seen.insert(suggestion.fingerprint.clone()) {
             deduped.push(suggestion);
         }
     }
+    assert!(deduped.len() <= SUGGESTIONS_PER_PROJECT_MAX);
     deduped
 }
 
@@ -1726,8 +1730,9 @@ fn strip_ansi_codes(raw: &str) -> String {
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\x1b' && chars.peek() == Some(&'[') {
+            assert_eq!(chars.next(), Some('['));
             for code in chars.by_ref() {
-                if code == 'm' {
+                if ('\x40'..='\x7e').contains(&code) {
                     break;
                 }
             }
@@ -1805,10 +1810,112 @@ fn parse_finished_seconds(body: &str) -> Option<f64> {
         let mins: f64 = mins_str.parse().ok()?;
         let secs: f64 = secs_str.parse().ok()?;
         let total = mins * 60.0 + secs;
-        total.is_finite().then_some(total)
+        (mins.is_finite() && secs.is_finite() && mins >= 0.0 && secs >= 0.0 && total.is_finite())
+            .then_some(total)
     } else {
         let secs: f64 = trimmed.parse().ok()?;
-        secs.is_finite().then_some(secs)
+        (secs.is_finite() && secs >= 0.0).then_some(secs)
+    }
+}
+
+fn process_cargo_log_line(
+    stream: database::types::JobLogStream,
+    raw_line: &str,
+    builds: &mut std::collections::BTreeMap<String, CargoBuildState>,
+    completed_commands: &mut usize,
+    worst: &mut Option<CargoCacheMissHit>,
+) {
+    if raw_line.len() > CARGO_LOG_LINE_BYTES_MAX || *completed_commands >= CARGO_LOG_COMMANDS_MAX {
+        return;
+    }
+    let cleaned = strip_ansi_codes(raw_line);
+    let line = cleaned.trim();
+    if stream == database::types::JobLogStream::System {
+        if line.starts_with("[garimpo-worker] running `")
+            || line.starts_with("[garimpo-worker] building derivation `")
+            || line.starts_with("[garimpo-worker] fetching ")
+        {
+            builds.clear();
+            if let Some(cmd) =
+                line.strip_prefix("[garimpo-worker] running `").and_then(|s| s.strip_suffix('`'))
+                && cmd.starts_with("cargo ")
+            {
+                builds.insert(
+                    String::new(),
+                    CargoBuildState { restored: false, command: cmd.to_owned(), external: 0 },
+                );
+            }
+        }
+        return;
+    }
+    let (derivation, body) = split_derivation_prefix(line);
+    if body.starts_with("cargoArtifacts not set") || body == "Running phase: unpackPhase" {
+        builds.remove(derivation);
+        return;
+    }
+    if !builds.contains_key(derivation) && builds.len() >= CARGO_LOG_BUILDS_MAX {
+        return;
+    }
+    if body.starts_with("decompressing cargo artifacts from ")
+        || body.starts_with("copying cargo artifacts from ")
+    {
+        builds.insert(
+            derivation.to_owned(),
+            CargoBuildState {
+                restored: !is_deps_derivation(derivation),
+                command: "cargo".to_owned(),
+                external: 0,
+            },
+        );
+    } else if let Some(cmd) = parse_cargo_command(body) {
+        let restored = builds.get(derivation).is_some_and(|b| b.restored);
+        builds.insert(
+            derivation.to_owned(),
+            CargoBuildState { restored, command: cmd.to_owned(), external: 0 },
+        );
+    } else if is_external_crate_line(body) {
+        if let Some(entry) = builds.get_mut(derivation) {
+            entry.external = entry.external.saturating_add(1);
+        } else {
+            builds.insert(
+                derivation.to_owned(),
+                CargoBuildState { restored: false, command: "cargo".to_owned(), external: 1 },
+            );
+        }
+    } else if let Some(seconds) = parse_finished_seconds(body) {
+        *completed_commands += 1;
+        let previous = builds.remove(derivation);
+        if let Some(state) = previous
+            && state.restored
+        {
+            builds.insert(
+                derivation.to_owned(),
+                CargoBuildState { restored: true, command: state.command.clone(), external: 0 },
+            );
+            if state.external > 0 {
+                let hit = CargoCacheMissHit {
+                    external_crates: state.external,
+                    rebuild_seconds: seconds,
+                    command: state.command,
+                };
+                let replace = worst.as_ref().is_none_or(|cur| {
+                    hit.external_crates > cur.external_crates
+                        || (hit.external_crates == cur.external_crates
+                            && hit.rebuild_seconds > cur.rebuild_seconds)
+                });
+                if replace {
+                    *worst = Some(hit);
+                }
+            }
+        }
+    } else if body.starts_with("error: could not compile ")
+        && let Some(entry) = builds.get_mut(derivation)
+    {
+        if entry.restored {
+            entry.external = 0;
+        } else {
+            builds.remove(derivation);
+        }
     }
 }
 
@@ -1844,110 +1951,13 @@ pub fn scan_cargo_log_for_cache_misses(
                 break;
             };
             let end = start + rel_end;
-            if end - start <= CARGO_LOG_LINE_BYTES_MAX {
-                let cleaned = strip_ansi_codes(&buffer[start..end]);
-                let line = cleaned.trim();
-                if chunk.stream == database::types::JobLogStream::System {
-                    if line.starts_with("[garimpo-worker] running `")
-                        || line.starts_with("[garimpo-worker] building derivation `")
-                        || line.starts_with("[garimpo-worker] fetching ")
-                    {
-                        builds.clear();
-                        if let Some(cmd) = line
-                            .strip_prefix("[garimpo-worker] running `")
-                            .and_then(|s| s.strip_suffix('`'))
-                            && cmd.starts_with("cargo ")
-                        {
-                            builds.insert(
-                                String::new(),
-                                CargoBuildState {
-                                    restored: false,
-                                    command: cmd.to_owned(),
-                                    external: 0,
-                                },
-                            );
-                        }
-                    }
-                } else {
-                    let (derivation, body) = split_derivation_prefix(line);
-                    if body.starts_with("cargoArtifacts not set")
-                        || body == "Running phase: unpackPhase"
-                    {
-                        builds.remove(derivation);
-                    } else if builds.contains_key(derivation) || builds.len() < CARGO_LOG_BUILDS_MAX
-                    {
-                        if body.starts_with("decompressing cargo artifacts from ")
-                            || body.starts_with("copying cargo artifacts from ")
-                        {
-                            builds.insert(
-                                derivation.to_owned(),
-                                CargoBuildState {
-                                    restored: !is_deps_derivation(derivation),
-                                    command: "cargo".to_owned(),
-                                    external: 0,
-                                },
-                            );
-                        } else if let Some(cmd) = parse_cargo_command(body) {
-                            let restored = builds.get(derivation).is_some_and(|b| b.restored);
-                            builds.insert(
-                                derivation.to_owned(),
-                                CargoBuildState { restored, command: cmd.to_owned(), external: 0 },
-                            );
-                        } else if is_external_crate_line(body) {
-                            if let Some(entry) = builds.get_mut(derivation) {
-                                entry.external = entry.external.saturating_add(1);
-                            } else {
-                                builds.insert(
-                                    derivation.to_owned(),
-                                    CargoBuildState {
-                                        restored: false,
-                                        command: "cargo".to_owned(),
-                                        external: 1,
-                                    },
-                                );
-                            }
-                        } else if let Some(seconds) = parse_finished_seconds(body) {
-                            completed_commands += 1;
-                            let previous = builds.remove(derivation);
-                            if let Some(state) = previous
-                                && state.restored
-                            {
-                                builds.insert(
-                                    derivation.to_owned(),
-                                    CargoBuildState {
-                                        restored: true,
-                                        command: state.command.clone(),
-                                        external: 0,
-                                    },
-                                );
-                                if state.external > 0 {
-                                    let hit = CargoCacheMissHit {
-                                        external_crates: state.external,
-                                        rebuild_seconds: seconds,
-                                        command: state.command,
-                                    };
-                                    let replace = worst.as_ref().is_none_or(|cur| {
-                                        hit.external_crates > cur.external_crates
-                                            || (hit.external_crates == cur.external_crates
-                                                && hit.rebuild_seconds > cur.rebuild_seconds)
-                                    });
-                                    if replace {
-                                        worst = Some(hit);
-                                    }
-                                }
-                            }
-                        } else if body.starts_with("error: could not compile ")
-                            && let Some(entry) = builds.get_mut(derivation)
-                        {
-                            if entry.restored {
-                                entry.external = 0;
-                            } else {
-                                builds.remove(derivation);
-                            }
-                        }
-                    }
-                }
-            }
+            process_cargo_log_line(
+                chunk.stream,
+                &buffer[start..end],
+                &mut builds,
+                &mut completed_commands,
+                &mut worst,
+            );
             start = end + 1;
         }
         let remainder = &buffer[start..];
@@ -1958,6 +1968,12 @@ pub fn scan_cargo_log_for_cache_misses(
         }
         tails.insert(chunk.stream, remainder[..keep_cut].to_owned());
     }
+    for (stream, tail) in tails {
+        if !tail.is_empty() {
+            process_cargo_log_line(stream, &tail, &mut builds, &mut completed_commands, &mut worst);
+        }
+    }
+    assert!(builds.len() <= CARGO_LOG_BUILDS_MAX);
     worst
 }
 
@@ -1968,27 +1984,31 @@ fn package_from_file(path: &str) -> String {
     }
 }
 
+fn subject_matches_identifier(subject: &str, identifier: &str) -> bool {
+    if subject.eq_ignore_ascii_case(identifier) {
+        return true;
+    }
+    subject
+        .split(['/', ':', '.', ' ', '\t', ',', ';'])
+        .any(|segment| segment.eq_ignore_ascii_case(identifier))
+}
+
 fn finding_matches_project(
     finding: &database::queries::sentinel::SentinelFinding,
     project: &database::queries::ci_projects::Project,
 ) -> bool {
     let repo_full = format!("{}/{}", project.github_owner.as_str(), project.github_repo.as_str());
-    if let Some(issue_repo) = finding.issue_repo.as_ref()
-        && issue_repo.as_str().eq_ignore_ascii_case(&repo_full)
-    {
-        return true;
+    if let Some(issue_repo) = finding.issue_repo.as_ref() {
+        return issue_repo.as_str().eq_ignore_ascii_case(&repo_full);
     }
     let slug = project.slug.as_str();
     let repo = project.github_repo.as_str();
     let subject = finding.subject.as_str();
-    if subject.eq_ignore_ascii_case(slug)
-        || subject.eq_ignore_ascii_case(repo)
-        || subject.to_ascii_lowercase().contains(&slug.to_ascii_lowercase())
-    {
+    if subject_matches_identifier(subject, slug) || subject_matches_identifier(subject, repo) {
         return true;
     }
     if let Some(labels) = finding.evidence_json["labels"].as_array() {
-        for pair in labels {
+        for pair in labels.iter().take(SENTINEL_LABELS_SCAN_MAX) {
             if let Some(arr) = pair.as_array()
                 && arr.len() == 2
                 && let Some(val) = arr[1].as_str()
@@ -2001,12 +2021,45 @@ fn finding_matches_project(
     false
 }
 
+struct SharedSweepContext {
+    workers: Vec<database::queries::performance::PerformanceWorker>,
+    sentinel_findings: Vec<database::queries::sentinel::SentinelFinding>,
+}
+
+async fn load_shared_sweep_context(
+    connection: &mut database::ReadConnection<'_>,
+) -> Result<SharedSweepContext, database::Error> {
+    let workers = database::queries::performance::list_workers_for_performance(connection).await?;
+    let mut sentinel_findings = Vec::new();
+    let finding_limit = std::num::NonZeroU16::new(database::queries::sentinel::LIST_LIMIT_DEFAULT)
+        .unwrap_or_else(|| unreachable!("LIST_LIMIT_DEFAULT is positive"));
+    for state in [
+        database::types::sentinel::SentinelFindingState::Open,
+        database::types::sentinel::SentinelFindingState::Held,
+    ] {
+        let page = database::queries::sentinel::list_findings(
+            connection,
+            &database::queries::sentinel::ListFindingsFilter {
+                state: Some(state),
+                min_severity: None,
+                after: None,
+            },
+            finding_limit,
+        )
+        .await?;
+        sentinel_findings.extend(page.findings);
+    }
+    Ok(SharedSweepContext { workers, sentinel_findings })
+}
+
 async fn collect_project_inputs(
     connection: &mut database::ReadConnection<'_>,
     project: &database::queries::ci_projects::Project,
+    shared: &SharedSweepContext,
     window_start: time::OffsetDateTime,
     window_end: time::OffsetDateTime,
 ) -> Result<SuggestionInputs, database::Error> {
+    assert!(window_end > window_start);
     let runs = database::queries::performance::list_project_runs_in_window(
         connection,
         project.id,
@@ -2021,12 +2074,11 @@ async fn collect_project_inputs(
         window_end,
     )
     .await?;
-    let workers = database::queries::performance::list_workers_for_performance(connection).await?;
     let perf = crate::performance::compute_project_performance(
         project.clone(),
         &runs,
         &jobs,
-        &workers,
+        &shared.workers,
         &[],
         Vec::new(),
         window_start,
@@ -2035,11 +2087,10 @@ async fn collect_project_inputs(
 
     let mut cargo_cache_misses = Vec::new();
     let mut seen_checks = std::collections::BTreeSet::new();
-    for job in jobs
-        .iter()
-        .filter(|job| job.state == database::types::JobState::Succeeded)
-        .take(CARGO_CACHE_SCAN_JOBS_MAX)
-    {
+    for job in jobs.iter().filter(|job| job.state == database::types::JobState::Succeeded) {
+        if seen_checks.len() >= CARGO_CACHE_SCAN_JOBS_MAX {
+            break;
+        }
         if !seen_checks.insert(job.name.as_str().to_owned()) {
             continue;
         }
@@ -2062,8 +2113,11 @@ async fn collect_project_inputs(
         targets.iter().map(|t| (t.id, t.name.clone().into_string())).collect();
     let fuzz_jobs =
         database::queries::fuzz::list_fuzz_jobs_for_project(connection, project.id).await?;
-    let crash_artifacts =
-        database::queries::fuzz::list_project_crash_artifacts(connection, project.id).await?;
+    let crash_artifacts = database::queries::fuzz::list_unacknowledged_project_crash_artifacts(
+        connection, project.id,
+    )
+    .await?
+    .into_rows();
     let jobs_by_id: std::collections::BTreeMap<
         database::types::JobId,
         &database::queries::runs::JobRow,
@@ -2071,7 +2125,7 @@ async fn collect_project_inputs(
 
     let mut crash_groups: std::collections::BTreeMap<String, FuzzCrashSignal> =
         std::collections::BTreeMap::new();
-    for artifact in crash_artifacts.iter().filter(|art| art.acknowledged_at.is_none()) {
+    for artifact in &crash_artifacts {
         let Some(job) = jobs_by_id.get(&artifact.job_id) else {
             continue;
         };
@@ -2106,9 +2160,15 @@ async fn collect_project_inputs(
         let matching: Vec<&database::queries::runs::JobRow> = fuzz_jobs
             .iter()
             .filter(|job| {
-                job.target_id == Some(target.id)
+                matches!(
+                    job.state,
+                    database::types::JobState::Succeeded
+                        | database::types::JobState::Crashed
+                        | database::types::JobState::TimedOut
+                        | database::types::JobState::Failed
+                ) && (job.target_id == Some(target.id)
                     || job.name.as_str().strip_prefix("fuzz:").unwrap_or(&job.name)
-                        == target.name.as_str()
+                        == target.name.as_str())
             })
             .take(10)
             .collect();
@@ -2182,6 +2242,10 @@ async fn collect_project_inputs(
                     sample_survivors: Vec::new(),
                     run_id: Some(job.run_id),
                 });
+            if entry.run_id != Some(job.run_id) {
+                entry.total_mutants = entry.total_mutants.saturating_add(total);
+                entry.run_id = Some(job.run_id);
+            }
             entry.surviving_count = entry.surviving_count.saturating_add(1);
             if entry.sample_survivors.len() < 5 {
                 entry.sample_survivors.push(format!(
@@ -2196,37 +2260,20 @@ async fn collect_project_inputs(
     let mutation_clusters: Vec<MutationClusterSignal> = mutation_by_file.into_values().collect();
 
     let mut sentinel_findings = Vec::new();
-    let finding_limit = std::num::NonZeroU16::new(database::queries::sentinel::LIST_LIMIT_DEFAULT)
-        .unwrap_or_else(|| unreachable!("LIST_LIMIT_DEFAULT is positive"));
-    for state in [
-        database::types::sentinel::SentinelFindingState::Open,
-        database::types::sentinel::SentinelFindingState::Held,
-    ] {
-        let page = database::queries::sentinel::list_findings(
-            connection,
-            &database::queries::sentinel::ListFindingsFilter {
-                state: Some(state),
-                min_severity: None,
-                after: None,
-            },
-            finding_limit,
-        )
-        .await?;
-        for finding in page.findings {
-            if !finding_matches_project(&finding, project) {
-                continue;
-            }
-            sentinel_findings.push(SentinelFindingSignal {
-                fingerprint: finding.fingerprint.as_str().to_owned(),
-                probe: finding.probe.as_str().to_owned(),
-                kind: finding.kind,
-                subject: finding.subject.as_str().to_owned(),
-                severity: finding.severity,
-                title: finding.title.as_str().to_owned(),
-                evidence_json: finding.evidence_json,
-                sighting_count: 1,
-            });
+    for finding in &shared.sentinel_findings {
+        if !finding_matches_project(finding, project) {
+            continue;
         }
+        sentinel_findings.push(SentinelFindingSignal {
+            fingerprint: finding.fingerprint.as_str().to_owned(),
+            probe: finding.probe.as_str().to_owned(),
+            kind: finding.kind,
+            subject: finding.subject.as_str().to_owned(),
+            severity: finding.severity,
+            title: finding.title.as_str().to_owned(),
+            evidence_json: finding.evidence_json.clone(),
+            sighting_count: 1,
+        });
     }
 
     let outcome_history =
@@ -2250,11 +2297,13 @@ async fn collect_project_inputs(
 async fn sweep_project_on_connection(
     connection: &mut database::WriteConnection<'_>,
     project: &database::queries::ci_projects::Project,
+    shared: &SharedSweepContext,
     window_days: crate::insights::BaselineDays,
 ) -> Result<SweepSummary, database::Error> {
     let window_end = connection.now().get();
     let window_start = window_end - time::Duration::days(i64::from(window_days.days()));
-    let inputs = collect_project_inputs(connection, project, window_start, window_end).await?;
+    let inputs =
+        collect_project_inputs(connection, project, shared, window_start, window_end).await?;
     let suggestions = synthesize_suggestions(&inputs);
     let mut summary = SweepSummary {
         projects_scanned: 1,
@@ -2314,7 +2363,9 @@ pub async fn sweep_project_suggestions(
         else {
             return Ok(SweepProjectOutcome::ProjectNotFound);
         };
-        let summary = sweep_project_on_connection(connection, &project, window_days).await?;
+        let shared = load_shared_sweep_context(connection).await?;
+        let summary =
+            sweep_project_on_connection(connection, &project, &shared, window_days).await?;
         Ok(SweepProjectOutcome::Swept(summary))
     })
     .await
@@ -2328,10 +2379,17 @@ pub async fn sweep_all_projects(
         let projects =
             database::queries::ci_projects::list_projects(connection, PROJECTS_SWEEP_MAX_NZ)
                 .await?;
+        let enabled: Vec<_> =
+            projects.into_iter().filter(|listed| listed.project.enabled).collect();
+        if enabled.is_empty() {
+            return Ok(SweepSummary::default());
+        }
+        let shared = load_shared_sweep_context(connection).await?;
         let mut total = SweepSummary::default();
-        for listed in projects.into_iter().filter(|listed| listed.project.enabled) {
+        for listed in enabled {
             let single =
-                sweep_project_on_connection(connection, &listed.project, window_days).await?;
+                sweep_project_on_connection(connection, &listed.project, &shared, window_days)
+                    .await?;
             total.projects_scanned = total.projects_scanned.saturating_add(single.projects_scanned);
             total.suggestions_generated =
                 total.suggestions_generated.saturating_add(single.suggestions_generated);
@@ -2491,8 +2549,8 @@ mod tests {
         for item in &suggestions {
             assert!(seen_fp.insert(item.fingerprint.clone()));
             assert!((2..=3).contains(&item.options.as_slice().len()));
-            assert_eq!(item.options.as_slice().iter().filter(|o| o.recommended).count(), 1);
-            assert_ne!(item.evidence.summary, "");
+            assert_eq!(item.options.as_slice().iter().filter(|o| o.recommended()).count(), 1);
+            assert_ne!(item.evidence.summary(), "");
         }
     }
 
@@ -2533,6 +2591,120 @@ mod tests {
             )])
             .is_none()
         );
+
+        let ansi_and_eof_log = concat!(
+            "garimpo-test> copying cargo artifacts from /nix/store/abc-deps\n",
+            "garimpo-test> \x1b[2K+ cargo nextest run\n",
+            "garimpo-test> \x1b[1;32m   Compiling\x1b[0m serde v1.0.230\n",
+            "garimpo-test>     Finished `test` profile [unoptimized] target(s) in 12.5s",
+        );
+        let eof_hit = super::scan_cargo_log_for_cache_misses(&[make_chunk(
+            database::types::JobLogStream::Stderr,
+            ansi_and_eof_log,
+        )])
+        .expect("should detect cache miss across CSI 2K and EOF without trailing newline");
+        assert_eq!(eof_hit.external_crates, 1);
+        assert_eq!(eof_hit.command, "cargo nextest run");
+        assert!((eof_hit.rebuild_seconds - 12.5).abs() < 1e-6);
+
+        assert!(
+            super::parse_finished_seconds("Finished `dev` profile target(s) in -1.0s").is_none()
+        );
+    }
+
+    #[test]
+    fn synthesizes_valid_evidence_for_extreme_and_non_finite_inputs() {
+        let long_cmd = format!("cargo clippy --features {}\r--all-targets", "a".repeat(2048));
+        let long_subject = "é".repeat(120);
+        let inputs = super::SuggestionInputs {
+            project_slug: "garimpo".to_owned(),
+            summary: crate::performance::PerformanceSummary {
+                total_runs: 10,
+                run_p50_seconds: Some(f64::NAN),
+                run_p95_seconds: Some(f64::INFINITY),
+                queue_wait_p50_seconds: Some(f64::NAN),
+                queue_wait_p95_seconds: Some(f64::INFINITY),
+                total_terminal_jobs: 10,
+                infra_failures: 0,
+                code_failures: 0,
+                infra_failure_rate: 0.0,
+                code_failure_rate: 0.0,
+                flaky_pairs: 0,
+                evaluated_pairs: 0,
+                flaky_rate: 0.0,
+            },
+            check_duration_series: vec![crate::performance::CheckDurationSeries {
+                check_name: "slow".to_owned(),
+                sample_count: 10,
+                p50_seconds: Some(f64::NAN),
+                p95_seconds: Some(f64::INFINITY),
+                infra_failures: 0,
+                code_failures: 0,
+                evaluated_commits: 0,
+                flaky_commits: 0,
+                daily: Vec::new(),
+            }],
+            flaky_checks: vec![crate::performance::FlakyCheckSummary {
+                check_name: "bad-flake".to_owned(),
+                evaluated_commits: 10,
+                flaky_commits: 2,
+                flaky_rate: f64::NAN,
+            }],
+            fuzz_crashes: vec![super::FuzzCrashSignal {
+                signature: "sig".repeat(120),
+                target_name: "target".to_owned(),
+                kind: format!("crash\x07{}", "x".repeat(300)),
+                occurrence_count: 2,
+                artifact_public_id: None,
+                error_summary: Some("boom\x00line".to_owned()),
+            }],
+            fuzz_targets: Vec::new(),
+            mutation_clusters: Vec::new(),
+            cargo_cache_misses: vec![super::CargoCacheMissSignal {
+                check_name: "clippy".to_owned(),
+                run_id: database::types::RunId::try_from(7_i64).unwrap(),
+                external_crates: 10,
+                rebuild_seconds: f64::INFINITY,
+                command: long_cmd,
+            }],
+            sentinel_findings: vec![super::SentinelFindingSignal {
+                fingerprint: "abcd1234abcd1234".to_owned(),
+                probe: "loki-errors".to_owned(),
+                kind: database::types::sentinel::SentinelProbeKind::Logs,
+                subject: long_subject,
+                severity: database::types::sentinel::SentinelSeverity::Warning,
+                title: "Long multibyte subject".to_owned(),
+                evidence_json: serde_json::json!({ "current": 10.0, "baseline": 1.0 }),
+                sighting_count: 1,
+            }],
+            trace_anomalies: vec![super::TraceAnomalySignal {
+                fingerprint: "trace-bad".to_owned(),
+                service: "svc".to_owned(),
+                span_name: "op".to_owned(),
+                p95_ms: f64::INFINITY,
+                error_rate: f64::NAN,
+                sample_count: 5,
+                query: Some("q".repeat(2000)),
+                link: Some("javascript:alert(1)".to_owned()),
+            }],
+            outcome_history: std::collections::BTreeMap::new(),
+        };
+
+        let suggestions = super::synthesize_suggestions(&inputs);
+        assert!(suggestions.len() >= 3);
+        for item in &suggestions {
+            assert!(item.evidence.validate().is_ok());
+            let json = item.evidence.to_json();
+            assert!(database::types::insights::InsightEvidence::from_json(&json).is_ok());
+        }
+    }
+
+    #[test]
+    fn subject_matching_avoids_cross_project_substring_leakage() {
+        assert!(super::subject_matches_identifier("garimpo", "garimpo"));
+        assert!(super::subject_matches_identifier("prod/garimpo:api", "garimpo"));
+        assert!(!super::subject_matches_identifier("service", "ci"));
+        assert!(!super::subject_matches_identifier("api-gateway", "api"));
     }
 
     #[test]

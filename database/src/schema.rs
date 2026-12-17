@@ -756,6 +756,8 @@ diesel::table! {
         options_json -> Jsonb,
         expected_impact -> Nullable<InsightExpectedImpact>,
         confidence -> Float8,
+        rank_score -> Float8,
+        chosen_option -> Nullable<InsightTitle>,
     }
 }
 
