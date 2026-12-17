@@ -29,7 +29,7 @@ const TAILWIND_PALETTE_CLASS_PATTERN = new RegExp(
   "g",
 );
 
-const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>])/g;
+const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
 
 /**
  * Per-file baseline ratchet for hardcoded Tailwind palette classes.
@@ -184,6 +184,28 @@ function findMatchesByLine(relativePath, content, pattern) {
   return matches;
 }
 
+/**
+ * @param {Readonly<Record<string, number>>} baseline
+ * @param {ReadonlySet<string>} scannedPaths
+ * @param {string} baselineName
+ */
+function assertValidBaseline(baseline, scannedPaths, baselineName) {
+  for (const [relativePath, allowed] of Object.entries(baseline)) {
+    assert.ok(
+      scannedPaths.has(relativePath),
+      `${baselineName} entry ${relativePath} does not match any scanned file`,
+    );
+    assert.ok(
+      Number.isInteger(allowed),
+      `${baselineName} entry ${relativePath} must be an integer, got ${allowed}`,
+    );
+    assert.ok(
+      allowed > 0,
+      `${baselineName} entry ${relativePath} must be positive (remove 0 entries), got ${allowed}`,
+    );
+  }
+}
+
 describe("design system token and primitive guard", () => {
   it("catches hardcoded Tailwind palette classes and allows semantic tokens", () => {
     const sample = [
@@ -211,6 +233,19 @@ describe("design system token and primitive guard", () => {
       '<input type="text" />',
       '<select name="x"></select>',
       "<textarea></textarea>",
+      "<button",
+      '  type="button"',
+      ">Multiline</button>",
+      "<input",
+      '  type="search"',
+      "/>",
+      "<select",
+      '  name="y"',
+      "></select>",
+      "<textarea",
+      '  rows="2"',
+      "></textarea>",
+      "<button-group></button-group>",
       '<Button variant="secondary">Shared</Button>',
       '<TextInput label="Query" />',
       '<SelectInput name="y" />',
@@ -222,6 +257,10 @@ describe("design system token and primitive guard", () => {
       "sample.svelte:2: input",
       "sample.svelte:3: select",
       "sample.svelte:4: textarea",
+      "sample.svelte:5: button",
+      "sample.svelte:8: input",
+      "sample.svelte:11: select",
+      "sample.svelte:14: textarea",
     ]);
   });
 
@@ -244,6 +283,10 @@ describe("design system token and primitive guard", () => {
 
   it("blocks new hardcoded Tailwind palette classes beyond the per-file baseline", async () => {
     const files = await listSourceFiles(SRC_DIR);
+    const scannedPaths = new Set(
+      files.map((file) => path.relative(SRC_DIR, file).split(path.sep).join("/")),
+    );
+    assertValidBaseline(PALETTE_CLASS_BASELINE, scannedPaths, "PALETTE_CLASS_BASELINE");
     /** @type {string[]} */
     const regressions = [];
 
@@ -281,6 +324,18 @@ describe("design system token and primitive guard", () => {
 
   it("blocks new raw HTML controls outside src/lib/components/ui/ beyond baseline", async () => {
     const files = await listSourceFiles(SRC_DIR);
+    const scannedControlPaths = new Set(
+      files
+        .map((file) => path.relative(SRC_DIR, file).split(path.sep).join("/"))
+        .filter(
+          (relative) => relative.endsWith(".svelte") && !relative.startsWith(UI_PRIMITIVES_PREFIX),
+        ),
+    );
+    assertValidBaseline(
+      RAW_HTML_CONTROL_BASELINE,
+      scannedControlPaths,
+      "RAW_HTML_CONTROL_BASELINE",
+    );
     /** @type {string[]} */
     const regressions = [];
 

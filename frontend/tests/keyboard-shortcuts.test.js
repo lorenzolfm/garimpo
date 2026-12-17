@@ -283,5 +283,140 @@ describe("keyboard shortcut router", () => {
     assert.equal(tabOnMiddle.prevented, false);
 
     assert.deepEqual(focused, ["first", "last"]);
+
+    const singleContainer = { querySelectorAll: () => [first] };
+    const tabOnSingle = createKeyEvent("Tab");
+    assert.equal(shortcuts.trapFocusInContainer(tabOnSingle, singleContainer, first), true);
+    assert.equal(tabOnSingle.prevented, true);
+
+    const shiftTabOnSingle = createKeyEvent("Tab", { shiftKey: true });
+    assert.equal(shortcuts.trapFocusInContainer(shiftTabOnSingle, singleContainer, first), true);
+    assert.equal(shiftTabOnSingle.prevented, true);
+
+    const tabFromOutside = createKeyEvent("Tab");
+    assert.equal(shortcuts.trapFocusInContainer(tabFromOutside, container, null), true);
+    assert.equal(tabFromOutside.prevented, true);
+    assert.deepEqual(focused, ["first", "last", "first", "first", "first"]);
+  });
+
+  it("excludes hidden inputs and tabindex=-1 elements in FOCUSABLE_SELECTOR", () => {
+    assert.match(
+      shortcuts.FOCUSABLE_SELECTOR,
+      /input:not\(\[disabled\]\):not\(\[type="hidden"\]\)/,
+    );
+    assert.match(shortcuts.FOCUSABLE_SELECTOR, /a\[href\]:not\(\[tabindex="-1"\]\)/);
+    assert.match(
+      shortcuts.FOCUSABLE_SELECTOR,
+      /button:not\(\[disabled\]\):not\(\[tabindex="-1"\]\)/,
+    );
+  });
+
+  it("detects external open modal dialogs while ignoring the shell's own dialog", () => {
+    const ownDialog = { id: "quick-jump-dialog" };
+    const stepUpModal = { id: "step-up-modal" };
+
+    assert.equal(shortcuts.hasExternalOpenDialog(null, ownDialog), false);
+    assert.equal(shortcuts.hasExternalOpenDialog({ querySelectorAll: () => [] }, ownDialog), false);
+    assert.equal(
+      shortcuts.hasExternalOpenDialog({ querySelectorAll: () => [ownDialog] }, ownDialog),
+      false,
+    );
+    assert.equal(
+      shortcuts.hasExternalOpenDialog({ querySelectorAll: () => [stepUpModal] }, ownDialog),
+      true,
+    );
+    assert.equal(
+      shortcuts.hasExternalOpenDialog(
+        { querySelectorAll: () => [ownDialog, stepUpModal] },
+        ownDialog,
+      ),
+      true,
+    );
+  });
+
+  it("handles repeated g, disabled transitions, stale timers, dispose, and invalid options", () => {
+    let enabled = true;
+    /** @type {string[]} */
+    const navigated = [];
+    const timers = createFakeTimers();
+    const router = shortcuts.createKeyboardShortcutRouter({
+      isEnabled: () => enabled,
+      hasOpenDialog: () => false,
+      onNavigate: (href) => navigated.push(href),
+      onToggleQuickJump: () => assert.fail("unexpected quick-jump toggle"),
+      onOpenShortcutHelp: () => assert.fail("unexpected shortcut-help open"),
+      scheduleTimeout: timers.scheduleTimeout,
+      clearScheduledTimeout: timers.clearScheduledTimeout,
+    });
+
+    assert.equal(router.handleKeydown(createKeyEvent("g")), true);
+    assert.equal(router.handleKeydown(createKeyEvent("g", { repeat: true })), false);
+    assert.equal(router.isChordPending(), true);
+    assert.equal(router.handleKeydown(createKeyEvent("r")), true);
+    assert.deepEqual(navigated, ["/runs"]);
+
+    assert.equal(router.handleKeydown(createKeyEvent("g")), true);
+    enabled = false;
+    assert.equal(router.handleKeydown(createKeyEvent("p")), false);
+    assert.equal(router.isChordPending(), false);
+    assert.equal(timers.scheduled.size, 0);
+
+    enabled = true;
+    assert.equal(router.handleKeydown(createKeyEvent("g")), true);
+    router.dispose();
+    assert.equal(router.isChordPending(), false);
+    assert.equal(timers.scheduled.size, 0);
+    assert.equal(router.handleKeydown(createKeyEvent("k", { metaKey: true })), false);
+
+    assert.throws(
+      () =>
+        shortcuts.createKeyboardShortcutRouter({
+          isEnabled: () => true,
+          hasOpenDialog: () => false,
+          onNavigate: () => {},
+          onToggleQuickJump: () => {},
+          onOpenShortcutHelp: () => {},
+          chordTimeoutMs: 0,
+        }),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () =>
+        shortcuts.createKeyboardShortcutRouter({
+          isEnabled: () => true,
+          hasOpenDialog: () => false,
+          onNavigate: () => {},
+          onToggleQuickJump: () => {},
+          onOpenShortcutHelp: () => {},
+          scheduleTimeout: timers.scheduleTimeout,
+        }),
+      /Invariant violation/,
+    );
+  });
+
+  it("handles option tags, undefined closest results, and non-editable islands safely", () => {
+    assert.equal(shortcuts.isEditableTarget({ tagName: "OPTION" }), true);
+    assert.equal(
+      shortcuts.isEditableTarget({
+        tagName: "DIV",
+        isContentEditable: false,
+        closest: () => undefined,
+      }),
+      false,
+    );
+    /** @type {string[]} */
+    const selectorsQueried = [];
+    assert.equal(
+      shortcuts.isEditableTarget({
+        tagName: "BUTTON",
+        isContentEditable: false,
+        closest: (selector) => {
+          selectorsQueried.push(selector);
+          return null;
+        },
+      }),
+      false,
+    );
+    assert.deepEqual(selectorsQueried, ["input, textarea, select"]);
   });
 });

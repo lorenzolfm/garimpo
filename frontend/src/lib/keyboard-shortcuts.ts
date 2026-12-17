@@ -9,16 +9,40 @@ export type NavSectionIcon =
   | "sentinel"
   | "admin";
 
+export type NavSectionHref =
+  | "/"
+  | "/projects"
+  | "/machines"
+  | "/runs"
+  | "/schedule"
+  | "/performance"
+  | "/insights"
+  | "/sentinel"
+  | "/admin";
+
+export type NavChordKey = "o" | "p" | "m" | "r" | "s" | "f" | "i" | "n" | "a";
+
 export interface NavSection {
-  href: string;
+  href: NavSectionHref;
   label: string;
   icon: NavSectionIcon;
-  chordKey: string;
+  chordKey: NavChordKey;
   keywords: readonly string[];
   owns: (id: string) => boolean;
 }
 
 export const CHORD_TIMEOUT_MS = 1000;
+export const CHORD_TIMEOUT_MS_MAX = 10_000;
+export const NAV_SECTIONS_MAX = 32;
+export const EXTERNAL_MODAL_ELEMENTS_MAX = 64;
+
+const LOWERCASE_CHORD_KEY_PATTERN = /^[a-z]$/;
+
+function assertInvariant(condition: boolean, message: string): asserts condition {
+  if (!condition) {
+    throw new Error(`Invariant violation: ${message}`);
+  }
+}
 
 export const NAV_SECTIONS: readonly NavSection[] = [
   {
@@ -95,14 +119,41 @@ export const NAV_SECTIONS: readonly NavSection[] = [
   },
 ];
 
-const CHORD_ROUTES = new Map<string, string>(
-  NAV_SECTIONS.map((section) => [section.chordKey, section.href]),
-);
+function buildChordRouteMap(sections: readonly NavSection[]): ReadonlyMap<string, NavSectionHref> {
+  assertInvariant(sections.length > 0, "NAV_SECTIONS must not be empty");
+  assertInvariant(
+    sections.length <= NAV_SECTIONS_MAX,
+    `NAV_SECTIONS length ${sections.length} exceeds ${NAV_SECTIONS_MAX}`,
+  );
+  const seenHrefs = new Set<string>();
+  const routes = new Map<string, NavSectionHref>();
+  for (const section of sections) {
+    assertInvariant(section.label.trim().length > 0, `empty label for ${section.href}`);
+    assertInvariant(
+      section.href.startsWith("/"),
+      `section href must start with /: ${section.href}`,
+    );
+    assertInvariant(!seenHrefs.has(section.href), `duplicate section href: ${section.href}`);
+    assertInvariant(
+      LOWERCASE_CHORD_KEY_PATTERN.test(section.chordKey),
+      `invalid chordKey for ${section.href}: ${section.chordKey}`,
+    );
+    assertInvariant(!routes.has(section.chordKey), `duplicate chordKey: ${section.chordKey}`);
+    seenHrefs.add(section.href);
+    routes.set(section.chordKey, section.href);
+  }
+  assertInvariant(routes.size === sections.length, "chord route count must match NAV_SECTIONS");
+  return routes;
+}
 
-const EDITABLE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT"]);
+const CHORD_ROUTES = buildChordRouteMap(NAV_SECTIONS);
+
+const EDITABLE_TAGS = new Set(["INPUT", "TEXTAREA", "SELECT", "OPTION"]);
+const FORM_CONTROL_ANCESTOR_SELECTOR = "input, textarea, select";
 const EDITABLE_ANCESTOR_SELECTOR =
   "input, textarea, select, [contenteditable=''], [contenteditable='true'], " +
   "[contenteditable='plaintext-only']";
+export const EXTERNAL_MODAL_SELECTOR = 'dialog[open], [aria-modal="true"]';
 
 export interface EventTargetLike {
   tagName?: unknown;
@@ -124,6 +175,27 @@ export interface KeyboardEventLike {
   preventDefault(): void;
 }
 
+export interface ModalQueryRootLike {
+  querySelectorAll(selector: string): Iterable<unknown> | ArrayLike<unknown>;
+}
+
+export function hasExternalOpenDialog(
+  root: ModalQueryRootLike | null | undefined,
+  ownDialog: unknown,
+): boolean {
+  if (!root) {
+    return false;
+  }
+  const modals = Array.from(root.querySelectorAll(EXTERNAL_MODAL_SELECTOR));
+  const limit = Math.min(modals.length, EXTERNAL_MODAL_ELEMENTS_MAX);
+  for (let index = 0; index < limit; index += 1) {
+    if (modals[index] !== ownDialog) {
+      return true;
+    }
+  }
+  return modals.length > EXTERNAL_MODAL_ELEMENTS_MAX;
+}
+
 export function isEditableTarget(target: EventTargetLike | EventTarget | null): boolean {
   if (!target || typeof target !== "object") {
     return false;
@@ -143,8 +215,12 @@ export function isEditableTarget(target: EventTargetLike | EventTarget | null): 
   ) {
     return true;
   }
-  if (typeof el.closest === "function" && el.closest(EDITABLE_ANCESTOR_SELECTOR) !== null) {
-    return true;
+  if (typeof el.closest === "function") {
+    const selector =
+      el.isContentEditable === false ? FORM_CONTROL_ANCESTOR_SELECTOR : EDITABLE_ANCESTOR_SELECTOR;
+    if (el.closest(selector) != null) {
+      return true;
+    }
   }
   return false;
 }
@@ -153,6 +229,12 @@ export function filterQuickJumpSections(
   sections: readonly NavSection[],
   query: string,
 ): NavSection[] {
+  assertInvariant(
+    sections.length <= NAV_SECTIONS_MAX,
+    `sections length ${sections.length} exceeds ${NAV_SECTIONS_MAX}`,
+  );
+  assertInvariant(typeof query === "string", "query must be a string");
+
   const normalized = query.trim().toLowerCase();
   if (normalized.length === 0) {
     return [...sections];
@@ -174,7 +256,7 @@ export function filterQuickJumpSections(
 export interface KeyboardShortcutRouterOptions<TimerId = ReturnType<typeof setTimeout>> {
   isEnabled: () => boolean;
   hasOpenDialog: () => boolean;
-  onNavigate: (href: string) => void;
+  onNavigate: (href: NavSectionHref) => void;
   onToggleQuickJump: () => void;
   onOpenShortcutHelp: () => void;
   onEscape?: () => boolean;
@@ -190,10 +272,29 @@ export interface KeyboardShortcutRouter {
   dispose: () => void;
 }
 
+type ChordRouterState<TimerId> =
+  | { kind: "idle" }
+  | { kind: "chord-g"; generation: number; timerId: TimerId }
+  | { kind: "disposed" };
+
 export function createKeyboardShortcutRouter<TimerId = ReturnType<typeof setTimeout>>(
   options: KeyboardShortcutRouterOptions<TimerId>,
 ): KeyboardShortcutRouter {
   const chordTimeoutMs = options.chordTimeoutMs ?? CHORD_TIMEOUT_MS;
+  assertInvariant(
+    Number.isFinite(chordTimeoutMs),
+    `chordTimeoutMs must be finite: ${chordTimeoutMs}`,
+  );
+  assertInvariant(chordTimeoutMs > 0, `chordTimeoutMs must be positive: ${chordTimeoutMs}`);
+  assertInvariant(
+    chordTimeoutMs <= CHORD_TIMEOUT_MS_MAX,
+    `chordTimeoutMs ${chordTimeoutMs} exceeds ${CHORD_TIMEOUT_MS_MAX}`,
+  );
+  assertInvariant(
+    (options.scheduleTimeout === undefined) === (options.clearScheduledTimeout === undefined),
+    "scheduleTimeout and clearScheduledTimeout must both be provided or both omitted",
+  );
+
   const scheduleTimeout =
     options.scheduleTimeout ??
     ((callback: () => void, delayMs: number) => setTimeout(callback, delayMs) as TimerId);
@@ -203,20 +304,23 @@ export function createKeyboardShortcutRouter<TimerId = ReturnType<typeof setTime
       clearTimeout(id as ReturnType<typeof setTimeout>);
     });
 
-  let pendingChord: "g" | null = null;
-  let chordTimer: TimerId | undefined;
-  let disposed = false;
+  let state: ChordRouterState<TimerId> = { kind: "idle" };
+  let nextGeneration = 1;
 
   function clearChord() {
-    pendingChord = null;
-    if (chordTimer !== undefined) {
-      clearScheduledTimeout(chordTimer);
-      chordTimer = undefined;
+    if (state.kind === "chord-g") {
+      const timerId = state.timerId;
+      state = { kind: "idle" };
+      clearScheduledTimeout(timerId);
     }
   }
 
   function handleKeydown(event: KeyboardEventLike): boolean {
-    if (disposed || event.defaultPrevented || event.isComposing || !options.isEnabled()) {
+    if (state.kind === "disposed" || event.defaultPrevented || event.isComposing) {
+      return false;
+    }
+    if (!options.isEnabled()) {
+      clearChord();
       return false;
     }
 
@@ -238,7 +342,7 @@ export function createKeyboardShortcutRouter<TimerId = ReturnType<typeof setTime
         event.preventDefault();
         return true;
       }
-      if (pendingChord !== null) {
+      if (state.kind === "chord-g") {
         clearChord();
         event.preventDefault();
         return true;
@@ -271,7 +375,10 @@ export function createKeyboardShortcutRouter<TimerId = ReturnType<typeof setTime
       return false;
     }
 
-    if (pendingChord === "g") {
+    if (state.kind === "chord-g") {
+      if (event.repeat && lowerKey === "g") {
+        return false;
+      }
       const targetHref = CHORD_ROUTES.get(lowerKey);
       clearChord();
       if (targetHref !== undefined) {
@@ -286,11 +393,18 @@ export function createKeyboardShortcutRouter<TimerId = ReturnType<typeof setTime
       if (event.repeat) {
         return false;
       }
-      pendingChord = "g";
-      chordTimer = scheduleTimeout(() => {
-        pendingChord = null;
-        chordTimer = undefined;
+      const generation = nextGeneration;
+      nextGeneration += 1;
+      let firedSynchronously = false;
+      const timerId = scheduleTimeout(() => {
+        firedSynchronously = true;
+        if (state.kind === "chord-g" && state.generation === generation) {
+          state = { kind: "idle" };
+        }
       }, chordTimeoutMs);
+      if (!firedSynchronously && state.kind === "idle") {
+        state = { kind: "chord-g", generation, timerId };
+      }
       return true;
     }
 
@@ -299,22 +413,22 @@ export function createKeyboardShortcutRouter<TimerId = ReturnType<typeof setTime
 
   return {
     handleKeydown,
-    isChordPending: () => pendingChord !== null,
+    isChordPending: () => state.kind === "chord-g",
     reset: clearChord,
     dispose: () => {
-      disposed = true;
       clearChord();
+      state = { kind: "disposed" };
     },
   };
 }
 
 export const FOCUSABLE_SELECTOR = [
-  "a[href]",
-  "button:not([disabled])",
-  "input:not([disabled])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  '[tabindex]:not([tabindex="-1"])',
+  'a[href]:not([tabindex="-1"]):not([hidden])',
+  'button:not([disabled]):not([tabindex="-1"]):not([hidden])',
+  'input:not([disabled]):not([type="hidden"]):not([tabindex="-1"]):not([hidden])',
+  'select:not([disabled]):not([tabindex="-1"]):not([hidden])',
+  'textarea:not([disabled]):not([tabindex="-1"]):not([hidden])',
+  '[tabindex]:not([tabindex="-1"]):not([hidden])',
 ].join(", ");
 
 export interface FocusableElementLike {
@@ -348,7 +462,14 @@ export function trapFocusInContainer<T extends FocusableElementLike>(
   }
   const first = focusables[0];
   const last = focusables[focusables.length - 1];
+  assertInvariant(first !== undefined, "non-empty focusables must have a first element");
+  assertInvariant(last !== undefined, "non-empty focusables must have a last element");
   const currentIndex = focusables.indexOf(activeElement as T);
+  assertInvariant(currentIndex >= -1, `focus index must be >= -1, got ${currentIndex}`);
+  assertInvariant(
+    currentIndex < focusables.length,
+    `focus index ${currentIndex} out of bounds for ${focusables.length}`,
+  );
 
   if (event.shiftKey) {
     if (currentIndex <= 0) {
