@@ -720,6 +720,12 @@ struct IssueStatusResponse {
 }
 
 #[derive(serde::Deserialize)]
+struct CreatedIssueResponse {
+    number: i64,
+    html_url: String,
+}
+
+#[derive(serde::Deserialize)]
 struct AppInstallationSummary {
     id: i64,
     #[serde(default)]
@@ -947,6 +953,7 @@ impl InstallationTokenScope {
 enum RepoTokenScope {
     ContentsRead,
     IssuesRead,
+    IssuesWrite,
 }
 
 impl RepoTokenScope {
@@ -954,6 +961,7 @@ impl RepoTokenScope {
         match self {
             Self::ContentsRead => ("contents", "read"),
             Self::IssuesRead => ("issues", "read"),
+            Self::IssuesWrite => ("issues", "write"),
         }
     }
 }
@@ -1017,6 +1025,7 @@ pub struct Client {
     metadata_tokens:
         std::sync::Arc<tokio::sync::Mutex<std::collections::BTreeMap<i64, CachedToken>>>,
     issue_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
+    issue_write_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     contents_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     installation_ids: std::sync::Arc<tokio::sync::Mutex<RepoLookupCache>>,
     check_run_locks: std::sync::Arc<
@@ -1062,6 +1071,7 @@ impl Client {
                 std::collections::BTreeMap::new(),
             )),
             issue_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
+            issue_write_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             contents_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(BoundedRepoCache::new())),
             check_run_locks: std::sync::Arc::new(std::sync::Mutex::new(
@@ -1532,7 +1542,98 @@ impl Client {
         match scope {
             RepoTokenScope::ContentsRead => &self.contents_tokens,
             RepoTokenScope::IssuesRead => &self.issue_tokens,
+            RepoTokenScope::IssuesWrite => &self.issue_write_tokens,
         }
+    }
+
+    pub async fn open_issue(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<features::insights::OpenedIssue, GithubError> {
+        tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            self.open_issue_inner(owner, repo, hint_installation_id, title, body, labels),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
+    }
+
+    async fn open_issue_inner(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        title: &str,
+        body: &str,
+        labels: &[String],
+    ) -> Result<features::insights::OpenedIssue, GithubError> {
+        let path = format!("/repos/{}/{}/issues", owner.as_str(), repo.as_str());
+        let payload = serde_json::json!({
+            "title": title,
+            "body": body,
+            "labels": labels,
+        });
+        let (response, _) = self
+            .with_installation_refresh(
+                owner,
+                repo,
+                hint_installation_id,
+                TokenInvalidation::OnInstallationChange,
+                |installation_id| {
+                    self.post_issue_with_token(installation_id, repo, &path, &payload)
+                },
+            )
+            .await?;
+        let issue_i32 = i32::try_from(response.number).map_err(|_| {
+            GithubError::InvalidResponse(format!(
+                "GitHub issue number {} out of range",
+                response.number
+            ))
+        })?;
+        let number = database::types::PositiveInteger::try_from(issue_i32).map_err(|_| {
+            GithubError::InvalidResponse(format!(
+                "GitHub issue number {} must be positive",
+                response.number
+            ))
+        })?;
+        Ok(features::insights::OpenedIssue { number, url: response.html_url })
+    }
+
+    async fn post_issue_with_token(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        repository: &database::types::GithubRepoName,
+        path: &str,
+        payload: &serde_json::Value,
+    ) -> Result<CreatedIssueResponse, GithubError> {
+        let (mut token, origin) = self
+            .get_or_mint_repo_scoped_token(installation_id, repository, RepoTokenScope::IssuesWrite)
+            .await?;
+        let mut response =
+            self.send_json(http::Method::POST, path, token.bearer.as_str(), payload).await;
+        if origin == TokenOrigin::Cached
+            && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
+        {
+            self.issue_write_tokens.lock().await.remove_rejected(&token);
+            (token, _) = self
+                .get_or_mint_repo_scoped_token(
+                    installation_id,
+                    repository,
+                    RepoTokenScope::IssuesWrite,
+                )
+                .await?;
+            response =
+                self.send_json(http::Method::POST, path, token.bearer.as_str(), payload).await;
+        }
+        if matches!(response, Err(GithubError::HttpStatus { status: 401 | 404, .. })) {
+            self.issue_write_tokens.lock().await.remove_rejected(&token);
+        }
+        response
     }
 
     async fn get_or_mint_repo_scoped_token(
@@ -1835,6 +1936,11 @@ impl Client {
         self.evict_token_for_scope(installation_id, InstallationTokenScope::ChecksWrite).await;
         self.evict_token_for_scope(installation_id, InstallationTokenScope::MetadataRead).await;
         self.issue_tokens
+            .lock()
+            .await
+            .entries
+            .retain(|key, _| key.installation_id != installation_id);
+        self.issue_write_tokens
             .lock()
             .await
             .entries
@@ -2199,6 +2305,34 @@ impl features::insights::IssueStatusFetcher for Client {
             self.fetch_issue_state(owner, repo, installation_id, issue_number)
                 .await
                 .map_err(|error| features::insights::IssueFetchError::new(error.to_string()))
+        })
+    }
+}
+
+impl features::insights::IssueOpener for Client {
+    fn open_issue<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        features::insights::OpenedIssue,
+                        features::insights::IssueOpenError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.open_issue(owner, repo, installation_id, title, body, labels)
+                .await
+                .map_err(|error| features::insights::IssueOpenError::new(error.operator_summary()))
         })
     }
 }
@@ -2628,6 +2762,22 @@ mod tests {
                             }),
                         )
                     }
+                } else if method == http::Method::POST && path.ends_with("/issues") {
+                    let bearer = auth.strip_prefix("Bearer ").unwrap();
+                    if state.revoked_tokens.lock().unwrap().contains(bearer) {
+                        (
+                            http::StatusCode::UNAUTHORIZED,
+                            serde_json::json!({ "message": "Bad credentials" }),
+                        )
+                    } else {
+                        (
+                            http::StatusCode::CREATED,
+                            serde_json::json!({
+                                "number": 321,
+                                "html_url": "https://github.com/lorenzolfm/garimpo/issues/321"
+                            }),
+                        )
+                    }
                 } else {
                     (http::StatusCode::NOT_FOUND, serde_json::json!({ "message": "not found" }))
                 };
@@ -2653,6 +2803,49 @@ mod tests {
         )
         .unwrap();
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn open_issue_mints_issues_write_token_and_returns_created_issue() {
+        let state = MockIssueGithubState::new();
+        let (client, server) = spawn_mock_issue_github(std::sync::Arc::clone(&state)).await;
+        *client.cached_jwt.lock().await = Some(super::CachedToken {
+            token: zeroize::Zeroizing::new("cached-app-jwt".to_owned()),
+            expires_at: tokio::time::Instant::now() + super::JWT_CACHE_TTL,
+        });
+        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+        let repo = database::types::GithubRepoName::try_from("garimpo").unwrap();
+        let installation_id = Some(database::types::PositiveBigint::try_from(7001).unwrap());
+        let labels = vec!["garimpo-insight".to_owned(), "signal:metrics".to_owned()];
+
+        let opened = client
+            .open_issue(
+                &owner,
+                &repo,
+                installation_id,
+                "Speed up slowest check",
+                "## Why\nSlow check",
+                &labels,
+            )
+            .await
+            .unwrap();
+        assert_eq!(*opened.number, 321);
+        assert_eq!(opened.url, "https://github.com/lorenzolfm/garimpo/issues/321");
+
+        let requests = state.recorded();
+        let token_req =
+            requests.iter().find(|r| r.path.ends_with("/access_tokens")).expect("minted token");
+        assert_eq!(token_req.body["permissions"]["issues"], "write");
+        let post_req = requests
+            .iter()
+            .find(|r| r.method == "POST" && r.path == "/repos/lorenzolfm/garimpo/issues")
+            .expect("posted issue");
+        assert_eq!(post_req.body["title"], "Speed up slowest check");
+        assert_eq!(
+            post_req.body["labels"],
+            serde_json::json!(["garimpo-insight", "signal:metrics"])
+        );
+        server.abort();
     }
 
     #[tokio::test]

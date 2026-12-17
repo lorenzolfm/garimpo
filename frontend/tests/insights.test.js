@@ -1,0 +1,408 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("../src/lib/insights")} */
+let insightsLib;
+/** @type {import("svelte").Component<any>} */
+let insightsPage;
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  insightsLib = /** @type {typeof insightsLib} */ (
+    await vite.ssrLoadModule("/src/lib/insights.ts")
+  );
+  insightsPage = (await vite.ssrLoadModule("/src/routes/insights/+page.svelte")).default;
+});
+
+after(async () => {
+  await vite.close();
+});
+
+/** @returns {import("../src/lib/insights").StitchInsightView[]} */
+function sampleInsights() {
+  return [
+    {
+      id: "101",
+      projectId: "1",
+      signalKind: "fuzz",
+      fingerprint: "fuzz:crash:cbor:oob",
+      metric: "failure_rate",
+      scope: { kind: "check", name: "fuzz:cbor_reader" },
+      title: "Fix crash in fuzz target cbor_reader",
+      summary: "Fuzzing found 4 unacknowledged crash occurrences in cbor_reader.",
+      action: "Reproduce and fix crash cbor:oob in cbor_reader and commit a regression test.",
+      evidence: {
+        summary: "Unacknowledged crash in fuzz target cbor_reader (4 occurrences).",
+        metricName: "fuzz_unacknowledged_crashes",
+        query: 'fuzz_target="cbor_reader"',
+        link: "/projects/garimpo/crashes/01945000-0000-7000-8000-000000000001",
+        linkLabel: "Inspect crash report",
+        sampleCount: 4,
+        details: ["target: cbor_reader", "occurrences: 4"],
+      },
+      options: [
+        {
+          title: "Fix root cause and lock reproducer as a regression test",
+          tradeoffs: "Eliminates the crash permanently; requires debugging and review.",
+          effort: "medium",
+          recommended: true,
+        },
+        {
+          title: "Add strict input boundary guard",
+          tradeoffs: "Fast mitigation, but may mask deeper invariant violations.",
+          effort: "low",
+          recommended: false,
+        },
+        {
+          title: "Minimize crash input into corpus",
+          tradeoffs: "Speeds local reproduction, does not resolve crash alone.",
+          effort: "low",
+          recommended: false,
+        },
+      ],
+      expectedImpact: "Eliminate 4 recurring fuzz crashes",
+      confidence: 0.85,
+      rankScore: 98.0,
+      chosenOption: null,
+      baselineValue: 1.0,
+      baselineWindowStart: "2026-11-17T00:00:00.000Z",
+      baselineWindowEnd: "2026-12-17T00:00:00.000Z",
+      baselineSampleCount: 4,
+      thresholdRatio: 0.1,
+      reflectWindowDays: 7,
+      reflectMinRuns: 50,
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+      state: "open",
+      githubIssueNumber: null,
+    },
+    {
+      id: "102",
+      projectId: "1",
+      signalKind: "mutation",
+      fingerprint: "mutation:cluster:database/src/queries/insights.rs",
+      metric: "code_failure_rate",
+      scope: { kind: "project" },
+      title: "Kill 6 surviving mutants in database/src/queries/insights.rs",
+      summary: "Offline mutation testing found 6 surviving mutants.",
+      action: "Add behavioural tests covering surviving mutants in database.",
+      evidence: {
+        summary: "6 surviving mutants clustered in database/src/queries/insights.rs.",
+        metricName: "surviving_mutants",
+        query: 'file="database/src/queries/insights.rs"',
+        link: "/projects/garimpo/mutants",
+        linkLabel: "Inspect surviving mutants",
+        sampleCount: 18,
+        details: ["package: database"],
+      },
+      options: [
+        {
+          title: "Add targeted unit tests",
+          tradeoffs: "Directly kills weak assertions with minimal production risk.",
+          effort: "medium",
+          recommended: true,
+        },
+        {
+          title: "Exclude equivalent mutants in mutants.toml",
+          tradeoffs: "Fast noise cleanup; must review carefully.",
+          effort: "low",
+          recommended: false,
+        },
+      ],
+      expectedImpact: "Kill 6 surviving mutants in database",
+      confidence: 0.82,
+      rankScore: 84.0,
+      chosenOption: "Add targeted unit tests",
+      baselineValue: 0.33,
+      baselineWindowStart: "2026-11-17T00:00:00.000Z",
+      baselineWindowEnd: "2026-12-17T00:00:00.000Z",
+      baselineSampleCount: 18,
+      thresholdRatio: 0.1,
+      reflectWindowDays: 7,
+      reflectMinRuns: 50,
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+      state: "tracking",
+      githubIssueNumber: 412,
+      trackingStartedAt: "2026-12-17T01:00:00.000Z",
+    },
+    {
+      id: "103",
+      projectId: "1",
+      signalKind: "metrics",
+      fingerprint: "metrics:slowest-check:nix-flake-check",
+      metric: "job_duration_p95",
+      scope: { kind: "check", name: "nix-flake-check" },
+      title: "Speed up slowest check nix-flake-check (p95 15.0m)",
+      summary: "nix-flake-check dominates CI latency.",
+      action: "Split nix-flake-check into per-check parallel jobs.",
+      evidence: {
+        summary: "Check nix-flake-check has p95 duration 15.0m across 12 runs.",
+        metricName: "job_duration_p95",
+        query: 'project="garimpo" check="nix-flake-check"',
+        link: "/performance?project=garimpo&check=nix-flake-check",
+        linkLabel: "View check duration trend",
+        sampleCount: 12,
+        details: ["p95: 15.0m"],
+      },
+      options: [
+        {
+          title: "Split nix-flake-check into parallel jobs",
+          tradeoffs: "Cuts wall-clock critical path immediately; uses more worker slots.",
+          effort: "medium",
+          recommended: true,
+        },
+        {
+          title: "Cache shared build intermediates",
+          tradeoffs: "Keeps job graph unchanged; needs cache key hygiene.",
+          effort: "medium",
+          recommended: false,
+        },
+      ],
+      expectedImpact: "Save ~5.3 min/run",
+      confidence: 0.8,
+      rankScore: 78.0,
+      chosenOption: "Split nix-flake-check into parallel jobs",
+      baselineValue: 900,
+      baselineWindowStart: "2026-11-17T00:00:00.000Z",
+      baselineWindowEnd: "2026-12-17T00:00:00.000Z",
+      baselineSampleCount: 12,
+      thresholdRatio: 0.1,
+      reflectWindowDays: 7,
+      reflectMinRuns: 50,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+      state: "improved",
+      githubIssueNumber: 401,
+      trackingStartedAt: "2026-12-11T00:00:00.000Z",
+      evaluation: {
+        resultValue: 450,
+        windowStart: "2026-12-11T00:00:00.000Z",
+        windowEnd: "2026-12-17T00:00:00.000Z",
+        sampleCount: 60,
+        evaluatedAt: "2026-12-17T00:00:00.000Z",
+      },
+    },
+    {
+      id: "104",
+      projectId: "1",
+      signalKind: "logs",
+      fingerprint: "logs:sentinel:a1b2c3d4e5f60708",
+      metric: "failure_rate",
+      scope: { kind: "project" },
+      title: "Address log burst: DB pool timeout burst",
+      summary: "Loki detected a warning error log pattern on garimpo.",
+      action: "Eliminate repeated error log burst on garimpo.",
+      evidence: {
+        summary: "Log error burst on garimpo (current 120 vs baseline 4).",
+        metricName: "loki_error_log_burst",
+        query: '{service="garimpo"} |= "ERROR"',
+        link: "/sentinel/a1b2c3d4e5f60708",
+        linkLabel: "Inspect Loki finding",
+        sampleCount: 50,
+        details: ["(42x) pool timed out"],
+      },
+      options: [
+        {
+          title: "Fix root cause of repeated error pattern",
+          tradeoffs: "Eliminates underlying error burst; requires code fix.",
+          effort: "medium",
+          recommended: true,
+        },
+        {
+          title: "Add bounded backoff for transient errors",
+          tradeoffs: "Prevents log storms; does not fix upstream faults.",
+          effort: "low",
+          recommended: false,
+        },
+      ],
+      expectedImpact: "Return garimpo error logs to baseline (4)",
+      confidence: 0.76,
+      rankScore: 66.0,
+      chosenOption: null,
+      baselineValue: 0.96,
+      baselineWindowStart: "2026-11-17T00:00:00.000Z",
+      baselineWindowEnd: "2026-12-17T00:00:00.000Z",
+      baselineSampleCount: 50,
+      thresholdRatio: 0.1,
+      reflectWindowDays: 7,
+      reflectMinRuns: 50,
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+      state: "open",
+      githubIssueNumber: null,
+    },
+    {
+      id: "105",
+      projectId: "1",
+      signalKind: "traces",
+      fingerprint: "traces:sentinel:99aabbccddeeff00",
+      metric: "run_duration_p95",
+      scope: { kind: "project" },
+      title: "Resolve trace anomaly: Slow gRPC GetRun span",
+      summary: "Tempo reported a slow span anomaly on ControlService/GetRun.",
+      action: "Optimize slow span ControlService/GetRun.",
+      evidence: {
+        summary: "Trace anomaly on ControlService/GetRun (1450ms p95).",
+        metricName: "trace_span_anomaly",
+        query: "traces_spanmetrics_latency_bucket",
+        link: "/sentinel/99aabbccddeeff00",
+        linkLabel: "Inspect trace finding",
+        sampleCount: 5,
+        details: ["probe: tempo-slow-spans"],
+      },
+      options: [
+        {
+          title: "Optimize or cache slow span",
+          tradeoffs: "Directly reduces tail latency; requires profiling.",
+          effort: "medium",
+          recommended: true,
+        },
+        {
+          title: "Add bounded timeout at span boundary",
+          tradeoffs: "Contains cascading latency spikes quickly.",
+          effort: "low",
+          recommended: false,
+        },
+      ],
+      expectedImpact: "Eliminate tail latency on ControlService/GetRun",
+      confidence: 0.75,
+      rankScore: 60.0,
+      chosenOption: null,
+      baselineValue: 1.45,
+      baselineWindowStart: "2026-11-17T00:00:00.000Z",
+      baselineWindowEnd: "2026-12-17T00:00:00.000Z",
+      baselineSampleCount: 5,
+      thresholdRatio: 0.1,
+      reflectWindowDays: 7,
+      reflectMinRuns: 50,
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+      state: "dismissed",
+      githubIssueNumber: null,
+    },
+  ];
+}
+
+describe("insights domain helpers", () => {
+  it("counts and filters insights across All, Fuzzing, Mutation, Metrics, Logs, and Traces", () => {
+    const items = sampleInsights();
+    const counts = insightsLib.countBySignalTab(items);
+    assert.deepEqual(counts, {
+      all: 5,
+      fuzz: 1,
+      mutation: 1,
+      metrics: 1,
+      logs: 1,
+      traces: 1,
+    });
+
+    assert.equal(insightsLib.matchesSignalFilter("ci", "metrics"), true);
+    assert.equal(insightsLib.filterAndRankInsights(items, "fuzz").length, 1);
+    assert.equal(insightsLib.filterAndRankInsights(items, "all")[0].id, "101");
+    assert.equal(insightsLib.parseSignalFilter("TRACES"), "traces");
+    assert.equal(insightsLib.parseSignalFilter("invalid"), "all");
+  });
+
+  it("derives stitch stages, default recommended options, reflect pills, and safe links", () => {
+    const [openCard, trackingCard, improvedCard, , dismissedCard] = sampleInsights();
+    assert.equal(insightsLib.stitchStage(openCard), "open");
+    assert.equal(insightsLib.stitchStage({ ...openCard, githubIssueNumber: 77 }), "issue_filed");
+    assert.equal(insightsLib.stitchStage(trackingCard), "tracking");
+    assert.equal(insightsLib.stitchStage(improvedCard), "improved");
+    assert.equal(insightsLib.stitchStage(dismissedCard), "dismissed");
+
+    assert.equal(insightsLib.defaultOptionIndex(openCard.options), 0);
+    assert.match(
+      insightsLib.formatReflectSummary(improvedCard) ?? "",
+      /Improved: 15m 00s → 7m 30s \(-50\.0%\)/,
+    );
+    assert.match(insightsLib.formatReflectSummary(trackingCard) ?? "", /Tracking baseline 33\.0%/);
+    assert.equal(insightsLib.formatReflectSummary(openCard), null);
+
+    assert.equal(
+      insightsLib.safeEvidenceHref("/performance?project=garimpo"),
+      "/performance?project=garimpo",
+    );
+    assert.equal(
+      insightsLib.safeEvidenceHref("https://grafana.local/explore"),
+      "https://grafana.local/explore",
+    );
+    assert.equal(insightsLib.safeEvidenceHref("javascript:alert(1)"), null);
+    assert.equal(insightsLib.safeEvidenceHref("//evil.example/path"), null);
+  });
+});
+
+describe("/insights Stitch-Loop page rendering", () => {
+  it("renders signal filter tabs, cards, options, hand-off, dismiss, and Reflect outcomes", () => {
+    const items = sampleInsights();
+    const { body } = render(insightsPage, {
+      props: {
+        data: {
+          projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+          selectedProjectSlug: "garimpo",
+          selectedSignal: "all",
+          showDismissed: true,
+          tabCounts: insightsLib.countBySignalTab(items),
+          insights: items,
+          problem: null,
+        },
+        form: null,
+      },
+    });
+
+    for (const tabLabel of ["All", "Fuzzing", "Mutation", "Metrics", "Logs", "Traces"]) {
+      assert.match(body, new RegExp(tabLabel));
+    }
+    assert.match(body, /aria-current="page"/);
+    assert.match(body, /Fix crash in fuzz target cbor_reader/);
+    assert.match(body, /Inspect crash report/);
+    assert.match(body, /Fix root cause and lock reproducer as a regression test/);
+    assert.match(body, /Recommended/);
+    assert.match(body, /action="\?\/handoff/);
+    assert.match(body, /action="\?\/dismiss/);
+    assert.match(body, /File Issue/);
+    assert.match(body, /Dismiss/);
+    assert.match(body, /Improved: 15m 00s → 7m 30s \(-50\.0%\)/);
+    assert.match(body, /Issue #401/);
+    assert.match(body, /Tracking baseline 33\.0%/);
+    assert.match(body, /garimpo never edits code or\s+opens PRs/);
+  });
+
+  it("renders hand-off confirmation banner with filed GitHub issue link", () => {
+    const { body } = render(insightsPage, {
+      props: {
+        data: {
+          projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+          selectedProjectSlug: "garimpo",
+          selectedSignal: "metrics",
+          showDismissed: false,
+          tabCounts: { all: 0, fuzz: 0, mutation: 0, metrics: 0, logs: 0, traces: 0 },
+          insights: [],
+          problem: null,
+        },
+        form: {
+          action: "handoff",
+          insightId: "101",
+          githubIssueNumber: 456,
+          issueUrl: "https://github.com/lorenzolfm/garimpo/issues/456",
+        },
+      },
+    });
+
+    assert.match(body, /Filed GitHub issue/);
+    assert.match(body, /#456/);
+    assert.match(body, /https:\/\/github\.com\/lorenzolfm\/garimpo\/issues\/456/);
+    assert.match(body, /No Metrics insights found\./);
+  });
+});

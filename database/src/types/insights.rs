@@ -2,6 +2,18 @@ use std::io::Write as _;
 
 pub const INSIGHT_TITLE_BYTES_MAX: usize = 200;
 pub const INSIGHT_ACTION_BYTES_MAX: usize = 1024;
+pub const INSIGHT_FINGERPRINT_BYTES_MAX: usize = 128;
+pub const INSIGHT_SUMMARY_BYTES_MAX: usize = 512;
+pub const INSIGHT_EXPECTED_IMPACT_BYTES_MAX: usize = 256;
+pub const INSIGHT_OPTIONS_MAX: usize = 8;
+pub const INSIGHT_OPTION_TITLE_BYTES_MAX: usize = 160;
+pub const INSIGHT_OPTION_TRADEOFFS_BYTES_MAX: usize = 512;
+pub const INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX: usize = 512;
+pub const INSIGHT_EVIDENCE_QUERY_BYTES_MAX: usize = 1024;
+pub const INSIGHT_EVIDENCE_LINK_BYTES_MAX: usize = 512;
+pub const INSIGHT_EVIDENCE_DETAILS_MAX: usize = 12;
+pub const INSIGHT_EVIDENCE_DETAIL_BYTES_MAX: usize = 256;
+pub const INSIGHT_CONFIDENCE_DEFAULT: f64 = 0.5;
 pub const REFLECT_WINDOW_DAYS_DEFAULT: i16 = 7;
 pub const REFLECT_WINDOW_DAYS_MAX: i16 = 365;
 pub const REFLECT_MIN_RUNS_DEFAULT: i32 = 50;
@@ -10,6 +22,12 @@ pub const THRESHOLD_RATIO_DEFAULT: f64 = 0.10;
 
 const _: () = assert!(INSIGHT_TITLE_BYTES_MAX > 0);
 const _: () = assert!(INSIGHT_ACTION_BYTES_MAX > 0);
+const _: () = assert!(INSIGHT_FINGERPRINT_BYTES_MAX > 0);
+const _: () = assert!(INSIGHT_SUMMARY_BYTES_MAX > 0);
+const _: () = assert!(INSIGHT_EXPECTED_IMPACT_BYTES_MAX > 0);
+const _: () = assert!(INSIGHT_OPTIONS_MAX == 8);
+const _: () = assert!(INSIGHT_OPTION_TITLE_BYTES_MAX <= INSIGHT_TITLE_BYTES_MAX);
+const _: () = assert!(INSIGHT_CONFIDENCE_DEFAULT >= 0.0 && INSIGHT_CONFIDENCE_DEFAULT <= 1.0);
 const _: () = assert!(REFLECT_WINDOW_DAYS_DEFAULT >= 1);
 const _: () = assert!(REFLECT_WINDOW_DAYS_DEFAULT <= REFLECT_WINDOW_DAYS_MAX);
 const _: () = assert!(REFLECT_MIN_RUNS_DEFAULT >= 1);
@@ -163,12 +181,601 @@ insight_sql_enum! {
 }
 
 insight_sql_enum! {
+    InsightSignalKind as crate::schema::sql_types::InsightSignalKind, "insight_signal_kind" {
+        Fuzz => "fuzz",
+        Mutation => "mutation",
+        Logs => "logs",
+        Metrics => "metrics",
+        Traces => "traces",
+        Ci => "ci",
+    }
+}
+
+insight_sql_enum! {
     InsightState as crate::schema::sql_types::InsightState, "insight_state" {
         Open => "open",
         Tracking => "tracking",
         Improved => "improved",
         NoChange => "no_change",
         Worse => "worse",
+        Dismissed => "dismissed",
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::InsightFingerprint)]
+pub struct InsightFingerprint(String);
+
+impl InsightFingerprint {
+    pub fn parse(raw: String) -> Result<Self, InsightValueError> {
+        if raw.is_empty() || raw.len() > INSIGHT_FINGERPRINT_BYTES_MAX {
+            return Err(InsightValueError("insight fingerprint must be 1..=128 bytes"));
+        }
+        let bytes = raw.as_bytes();
+        if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+            return Err(InsightValueError(
+                "insight fingerprint must start with a lowercase letter or digit",
+            ));
+        }
+        if !bytes.iter().all(
+            |byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b':' | b'/' | b'-'),
+        ) {
+            return Err(InsightValueError("insight fingerprint contains disallowed characters"));
+        }
+        Ok(Self(raw))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for InsightFingerprint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::InsightFingerprint, diesel::pg::Pg>
+    for InsightFingerprint
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
+            self.0.as_str(),
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::InsightFingerprint, diesel::pg::Pg>
+    for InsightFingerprint
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let text: String =
+            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        Self::parse(text).map_err(Into::into)
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::InsightSummary)]
+pub struct InsightSummary(String);
+
+impl InsightSummary {
+    pub fn parse(raw: String) -> Result<Self, InsightValueError> {
+        if raw.is_empty() || raw.len() > INSIGHT_SUMMARY_BYTES_MAX {
+            return Err(InsightValueError("insight summary must be 1..=512 bytes"));
+        }
+        if raw.bytes().any(|byte| matches!(byte, 0x00..=0x08 | 0x0b..=0x1f | 0x7f)) {
+            return Err(InsightValueError(
+                "insight summary contains disallowed control characters",
+            ));
+        }
+        Ok(Self(raw))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for InsightSummary {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::InsightSummary, diesel::pg::Pg>
+    for InsightSummary
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
+            self.0.as_str(),
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::InsightSummary, diesel::pg::Pg>
+    for InsightSummary
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let text: String =
+            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        Self::parse(text).map_err(Into::into)
+    }
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::InsightExpectedImpact)]
+pub struct InsightExpectedImpact(String);
+
+impl InsightExpectedImpact {
+    pub fn parse(raw: String) -> Result<Self, InsightValueError> {
+        if raw.is_empty() || raw.len() > INSIGHT_EXPECTED_IMPACT_BYTES_MAX {
+            return Err(InsightValueError("expected impact must be 1..=256 bytes"));
+        }
+        if raw.bytes().any(|byte| byte <= 0x1f || byte == 0x7f) {
+            return Err(InsightValueError("expected impact must not contain control characters"));
+        }
+        Ok(Self(raw))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for InsightExpectedImpact {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::InsightExpectedImpact, diesel::pg::Pg>
+    for InsightExpectedImpact
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
+            self.0.as_str(),
+            &mut out.reborrow(),
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::InsightExpectedImpact, diesel::pg::Pg>
+    for InsightExpectedImpact
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let text: String =
+            diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
+                bytes,
+            )?;
+        Self::parse(text).map_err(Into::into)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InsightConfidence(f64);
+
+impl Eq for InsightConfidence {}
+
+impl InsightConfidence {
+    pub const DEFAULT: Self = Self(INSIGHT_CONFIDENCE_DEFAULT);
+
+    pub fn try_new(value: f64) -> Result<Self, InsightValueError> {
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            return Err(InsightValueError("insight confidence must be finite and in 0.0..=1.0"));
+        }
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        Ok(Self(normalized))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InsightRankScore(f64);
+
+impl Eq for InsightRankScore {}
+
+impl InsightRankScore {
+    pub const ZERO: Self = Self(0.0);
+
+    pub fn try_new(value: f64) -> Result<Self, InsightValueError> {
+        if !value.is_finite() || value < 0.0 {
+            return Err(InsightValueError("insight rank score must be finite and non-negative"));
+        }
+        let normalized = if value == 0.0 { 0.0 } else { value };
+        Ok(Self(normalized))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OptionEffort {
+    Low,
+    Medium,
+    High,
+}
+
+impl OptionEffort {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, InsightValueError> {
+        match raw {
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
+            _ => Err(InsightValueError("option effort must be low, medium, or high")),
+        }
+    }
+}
+
+impl std::fmt::Display for OptionEffort {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InsightOption {
+    pub title: String,
+    pub tradeoffs: String,
+    pub effort: OptionEffort,
+    pub recommended: bool,
+}
+
+impl InsightOption {
+    pub fn validate(&self) -> Result<(), InsightValueError> {
+        if self.title.is_empty() || self.title.len() > INSIGHT_OPTION_TITLE_BYTES_MAX {
+            return Err(InsightValueError("option title must be 1..=160 bytes"));
+        }
+        if self.title.bytes().any(|byte| byte <= 0x1f || byte == 0x7f) {
+            return Err(InsightValueError("option title must not contain control characters"));
+        }
+        if self.tradeoffs.is_empty() || self.tradeoffs.len() > INSIGHT_OPTION_TRADEOFFS_BYTES_MAX {
+            return Err(InsightValueError("option tradeoffs must be 1..=512 bytes"));
+        }
+        if self.tradeoffs.bytes().any(|byte| matches!(byte, 0x00..=0x08 | 0x0b..=0x1f | 0x7f)) {
+            return Err(InsightValueError(
+                "option tradeoffs contain disallowed control characters",
+            ));
+        }
+        Ok(())
+    }
+
+    fn from_json(value: &serde_json::Value) -> Result<Self, InsightValueError> {
+        let object =
+            value.as_object().ok_or(InsightValueError("insight option must be a JSON object"))?;
+        let title = object
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(InsightValueError("insight option missing string title"))?
+            .to_owned();
+        let tradeoffs = object
+            .get("tradeoffs")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(InsightValueError("insight option missing string tradeoffs"))?
+            .to_owned();
+        let effort_raw = object
+            .get("effort")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(InsightValueError("insight option missing string effort"))?;
+        let effort = OptionEffort::parse(effort_raw)?;
+        let recommended =
+            object.get("recommended").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        let option = Self { title, tradeoffs, effort, recommended };
+        option.validate()?;
+        Ok(option)
+    }
+
+    fn to_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::with_capacity(4);
+        map.insert("title".to_owned(), serde_json::Value::String(self.title.clone()));
+        map.insert("tradeoffs".to_owned(), serde_json::Value::String(self.tradeoffs.clone()));
+        map.insert("effort".to_owned(), serde_json::Value::String(self.effort.as_str().to_owned()));
+        map.insert("recommended".to_owned(), serde_json::Value::Bool(self.recommended));
+        serde_json::Value::Object(map)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InsightOptions(Vec<InsightOption>);
+
+impl InsightOptions {
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn try_new(options: Vec<InsightOption>) -> Result<Self, InsightValueError> {
+        if options.len() > INSIGHT_OPTIONS_MAX {
+            return Err(InsightValueError("at most 8 solution options are allowed"));
+        }
+        for option in &options {
+            option.validate()?;
+        }
+        Ok(Self(options))
+    }
+
+    pub fn from_json(value: &serde_json::Value) -> Result<Self, InsightValueError> {
+        let items =
+            value.as_array().ok_or(InsightValueError("insight options must be a JSON array"))?;
+        if items.len() > INSIGHT_OPTIONS_MAX {
+            return Err(InsightValueError("at most 8 solution options are allowed"));
+        }
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            out.push(InsightOption::from_json(item)?);
+        }
+        Ok(Self(out))
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::Value::Array(self.0.iter().map(InsightOption::to_json).collect())
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[InsightOption] {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct InsightEvidence {
+    pub summary: String,
+    pub metric_name: Option<String>,
+    pub query: Option<String>,
+    pub link: Option<String>,
+    pub link_label: Option<String>,
+    pub sample_count: u32,
+    pub details: Vec<String>,
+    pub rank_score: f64,
+    pub chosen_option: Option<String>,
+}
+
+fn is_safe_evidence_link(link: &str) -> bool {
+    if link.is_empty()
+        || link.len() > INSIGHT_EVIDENCE_LINK_BYTES_MAX
+        || link.bytes().any(|byte| byte <= 0x20 || byte == 0x7f)
+    {
+        return false;
+    }
+    if link.starts_with('/') {
+        return !link.starts_with("//");
+    }
+    link.starts_with("https://") || link.starts_with("http://")
+}
+
+fn optional_json_string(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<String>, InsightValueError> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => Err(InsightValueError("evidence field must be a string")),
+    }
+}
+
+impl InsightEvidence {
+    pub fn validate(&self) -> Result<(), InsightValueError> {
+        if self.summary.len() > INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX {
+            return Err(InsightValueError("evidence summary exceeds 512 bytes"));
+        }
+        if self.summary.bytes().any(|byte| matches!(byte, 0x00..=0x08 | 0x0b..=0x1f | 0x7f)) {
+            return Err(InsightValueError("evidence summary contains disallowed characters"));
+        }
+        if let Some(metric_name) = self.metric_name.as_deref()
+            && (metric_name.is_empty()
+                || metric_name.len() > 128
+                || metric_name.bytes().any(|byte| byte <= 0x1f || byte == 0x7f))
+        {
+            return Err(InsightValueError("invalid evidence metric_name"));
+        }
+        if let Some(query) = self.query.as_deref()
+            && (query.is_empty()
+                || query.len() > INSIGHT_EVIDENCE_QUERY_BYTES_MAX
+                || query.bytes().any(|byte| matches!(byte, 0x00..=0x08 | 0x0b..=0x1f | 0x7f)))
+        {
+            return Err(InsightValueError("invalid evidence query"));
+        }
+        if let Some(link) = self.link.as_deref()
+            && !is_safe_evidence_link(link)
+        {
+            return Err(InsightValueError("evidence link must be a safe relative or http(s) URL"));
+        }
+        if let Some(label) = self.link_label.as_deref()
+            && (label.is_empty()
+                || label.len() > 128
+                || label.bytes().any(|byte| byte <= 0x1f || byte == 0x7f))
+        {
+            return Err(InsightValueError("invalid evidence link_label"));
+        }
+        if self.details.len() > INSIGHT_EVIDENCE_DETAILS_MAX {
+            return Err(InsightValueError("evidence details exceed maximum count"));
+        }
+        for detail in &self.details {
+            if detail.is_empty()
+                || detail.len() > INSIGHT_EVIDENCE_DETAIL_BYTES_MAX
+                || detail.bytes().any(|byte| matches!(byte, 0x00..=0x08 | 0x0b..=0x1f | 0x7f))
+            {
+                return Err(InsightValueError("invalid evidence detail entry"));
+            }
+        }
+        if !self.rank_score.is_finite() || self.rank_score < 0.0 {
+            return Err(InsightValueError("evidence rank_score must be finite and non-negative"));
+        }
+        if let Some(chosen) = self.chosen_option.as_deref()
+            && (chosen.is_empty()
+                || chosen.len() > INSIGHT_TITLE_BYTES_MAX
+                || chosen.bytes().any(|byte| byte <= 0x1f || byte == 0x7f))
+        {
+            return Err(InsightValueError("invalid evidence chosen_option"));
+        }
+        Ok(())
+    }
+
+    pub fn from_json(value: &serde_json::Value) -> Result<Self, InsightValueError> {
+        let map =
+            value.as_object().ok_or(InsightValueError("insight evidence must be a JSON object"))?;
+        let summary = optional_json_string(map, "summary")?.unwrap_or_default();
+        let metric_name = optional_json_string(map, "metric_name")?;
+        let query = optional_json_string(map, "query")?;
+        let link = optional_json_string(map, "link")?;
+        let link_label = optional_json_string(map, "link_label")?;
+        let chosen_option = optional_json_string(map, "chosen_option")?;
+        let sample_count = match map.get("sample_count") {
+            None | Some(serde_json::Value::Null) => 0,
+            Some(raw) => raw
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or(InsightValueError("evidence sample_count must fit u32"))?,
+        };
+        let rank_score = match map.get("rank_score") {
+            None | Some(serde_json::Value::Null) => 0.0,
+            Some(raw) => {
+                raw.as_f64().ok_or(InsightValueError("evidence rank_score must be a number"))?
+            },
+        };
+        let details = match map.get("details") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(items)) => {
+                if items.len() > INSIGHT_EVIDENCE_DETAILS_MAX {
+                    return Err(InsightValueError("evidence details exceed maximum count"));
+                }
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let text = item
+                        .as_str()
+                        .ok_or(InsightValueError("evidence detail must be a string"))?;
+                    out.push(text.to_owned());
+                }
+                out
+            },
+            Some(_) => return Err(InsightValueError("evidence details must be an array")),
+        };
+        let parsed = Self {
+            summary,
+            metric_name,
+            query,
+            link,
+            link_label,
+            sample_count,
+            details,
+            rank_score,
+            chosen_option,
+        };
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    #[must_use]
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        if !self.summary.is_empty() {
+            map.insert("summary".to_owned(), serde_json::Value::String(self.summary.clone()));
+        }
+        if let Some(metric_name) = self.metric_name.as_ref() {
+            map.insert("metric_name".to_owned(), serde_json::Value::String(metric_name.clone()));
+        }
+        if let Some(query) = self.query.as_ref() {
+            map.insert("query".to_owned(), serde_json::Value::String(query.clone()));
+        }
+        if let Some(link) = self.link.as_ref() {
+            map.insert("link".to_owned(), serde_json::Value::String(link.clone()));
+        }
+        if let Some(link_label) = self.link_label.as_ref() {
+            map.insert("link_label".to_owned(), serde_json::Value::String(link_label.clone()));
+        }
+        if self.sample_count > 0 {
+            map.insert(
+                "sample_count".to_owned(),
+                serde_json::Value::Number(serde_json::Number::from(self.sample_count)),
+            );
+        }
+        if !self.details.is_empty() {
+            map.insert(
+                "details".to_owned(),
+                serde_json::Value::Array(
+                    self.details.iter().cloned().map(serde_json::Value::String).collect(),
+                ),
+            );
+        }
+        if self.rank_score > 0.0
+            && let Some(number) = serde_json::Number::from_f64(self.rank_score)
+        {
+            map.insert("rank_score".to_owned(), serde_json::Value::Number(number));
+        }
+        if let Some(chosen_option) = self.chosen_option.as_ref() {
+            map.insert(
+                "chosen_option".to_owned(),
+                serde_json::Value::String(chosen_option.clone()),
+            );
+        }
+        serde_json::Value::Object(map)
     }
 }
 
@@ -613,6 +1220,9 @@ pub enum InsightLifecycle {
     Open {
         github_issue_number: Option<crate::types::PositiveInteger>,
     },
+    Dismissed {
+        github_issue_number: Option<crate::types::PositiveInteger>,
+    },
     Tracking {
         github_issue_number: crate::types::PositiveInteger,
         tracking_started_at: time::OffsetDateTime,
@@ -639,6 +1249,7 @@ impl InsightLifecycle {
     pub const fn state(&self) -> InsightState {
         match self {
             Self::Open { .. } => InsightState::Open,
+            Self::Dismissed { .. } => InsightState::Dismissed,
             Self::Tracking { .. } => InsightState::Tracking,
             Self::Improved { .. } => InsightState::Improved,
             Self::NoChange { .. } => InsightState::NoChange,
@@ -649,7 +1260,9 @@ impl InsightLifecycle {
     #[must_use]
     pub const fn github_issue_number(&self) -> Option<crate::types::PositiveInteger> {
         match *self {
-            Self::Open { github_issue_number } => github_issue_number,
+            Self::Open { github_issue_number } | Self::Dismissed { github_issue_number } => {
+                github_issue_number
+            },
             Self::Tracking { github_issue_number, .. }
             | Self::Improved { github_issue_number, .. }
             | Self::NoChange { github_issue_number, .. }
@@ -660,7 +1273,7 @@ impl InsightLifecycle {
     #[must_use]
     pub const fn tracking_started_at(&self) -> Option<time::OffsetDateTime> {
         match *self {
-            Self::Open { .. } => None,
+            Self::Open { .. } | Self::Dismissed { .. } => None,
             Self::Tracking { tracking_started_at, .. }
             | Self::Improved { tracking_started_at, .. }
             | Self::NoChange { tracking_started_at, .. }
@@ -671,7 +1284,7 @@ impl InsightLifecycle {
     #[must_use]
     pub const fn evaluation(&self) -> Option<&InsightEvaluation> {
         match self {
-            Self::Open { .. } | Self::Tracking { .. } => None,
+            Self::Open { .. } | Self::Dismissed { .. } | Self::Tracking { .. } => None,
             Self::Improved { evaluation, .. }
             | Self::NoChange { evaluation, .. }
             | Self::Worse { evaluation, .. } => Some(evaluation),

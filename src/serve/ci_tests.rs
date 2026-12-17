@@ -1258,6 +1258,8 @@ async fn control_grpc_returns_project_performance_and_insights() {
         .list_insights(crate::proto::ListInsightsRequest {
             project_id: Some(project.id),
             limit: Some(50),
+            signal_kind: None,
+            include_dismissed: None,
         })
         .await
         .unwrap()
@@ -1299,6 +1301,8 @@ async fn control_grpc_returns_project_performance_and_insights() {
         .list_insights(crate::proto::ListInsightsRequest {
             project_id: Some(project.id),
             limit: Some(50),
+            signal_kind: None,
+            include_dismissed: None,
         })
         .await
         .unwrap()
@@ -1367,6 +1371,58 @@ async fn control_grpc_returns_project_performance_and_insights() {
         .await
         .unwrap_err();
     assert_eq!(bad_window.code(), tonic::Code::InvalidArgument);
+
+    let swept = control
+        .sweep_insights(crate::proto::SweepInsightsRequest {
+            project_id: Some(project.id),
+            window_days: Some(30),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(swept.projects_scanned, 1);
+
+    let handoff_unconfigured = control
+        .handoff_insight(crate::proto::HandoffInsightRequest {
+            insight_id: created.id,
+            option_index: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(handoff_unconfigured.code(), tonic::Code::FailedPrecondition);
+
+    let dismissed = control
+        .dismiss_insight(crate::proto::DismissInsightRequest { insight_id: created.id })
+        .await
+        .unwrap()
+        .into_inner()
+        .insight
+        .unwrap();
+    assert!(matches!(dismissed.lifecycle, Some(crate::proto::insight::Lifecycle::Dismissed(_))));
+
+    let listed_default = control
+        .list_insights(crate::proto::ListInsightsRequest {
+            project_id: Some(project.id),
+            limit: Some(50),
+            signal_kind: None,
+            include_dismissed: Some(false),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(listed_default.insights.iter().all(|item| item.id != created.id));
+
+    let listed_with_dismissed = control
+        .list_insights(crate::proto::ListInsightsRequest {
+            project_id: Some(project.id),
+            limit: Some(50),
+            signal_kind: Some(i32::from(crate::proto::InsightSignalKind::Ci)),
+            include_dismissed: Some(true),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(listed_with_dismissed.insights.iter().any(|item| item.id == created.id));
 }
 #[tokio::test]
 async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {

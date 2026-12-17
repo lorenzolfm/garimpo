@@ -124,6 +124,23 @@ enum InsightMetric {
   INSIGHT_METRIC_FLAKY_RATE = 11;
 }
 
+enum InsightSignalKind {
+  INSIGHT_SIGNAL_KIND_UNSPECIFIED = 0;
+  INSIGHT_SIGNAL_KIND_FUZZ = 1;
+  INSIGHT_SIGNAL_KIND_MUTATION = 2;
+  INSIGHT_SIGNAL_KIND_LOGS = 3;
+  INSIGHT_SIGNAL_KIND_METRICS = 4;
+  INSIGHT_SIGNAL_KIND_TRACES = 5;
+  INSIGHT_SIGNAL_KIND_CI = 6;
+}
+
+enum InsightOptionEffort {
+  INSIGHT_OPTION_EFFORT_UNSPECIFIED = 0;
+  INSIGHT_OPTION_EFFORT_LOW = 1;
+  INSIGHT_OPTION_EFFORT_MEDIUM = 2;
+  INSIGHT_OPTION_EFFORT_HIGH = 3;
+}
+
 message WorkerCapabilities {
   bool nix = 1;
   bool nix_eval_jobs = 2;
@@ -326,6 +343,10 @@ message InsightOpenState {
   optional uint32 github_issue_number = 1;
 }
 
+message InsightDismissedState {
+  optional uint32 github_issue_number = 1;
+}
+
 message InsightTrackingState {
   uint32 github_issue_number = 1;
   google.protobuf.Timestamp tracking_started_at = 2;
@@ -335,6 +356,23 @@ message InsightResolvedState {
   uint32 github_issue_number = 1;
   google.protobuf.Timestamp tracking_started_at = 2;
   InsightEvaluation evaluation = 3;
+}
+
+message InsightEvidence {
+  string summary = 1;
+  optional string metric_name = 2;
+  optional string query = 3;
+  optional string link = 4;
+  optional string link_label = 5;
+  uint32 sample_count = 6;
+  repeated string details = 7;
+}
+
+message InsightOption {
+  string title = 1;
+  string tradeoffs = 2;
+  InsightOptionEffort effort = 3;
+  bool recommended = 4;
 }
 
 message Insight {
@@ -357,9 +395,19 @@ message Insight {
     InsightResolvedState improved = 16;
     InsightResolvedState no_change = 17;
     InsightResolvedState worse = 18;
+    InsightDismissedState dismissed = 21;
   }
   google.protobuf.Timestamp created_at = 19;
   google.protobuf.Timestamp updated_at = 20;
+  InsightSignalKind signal_kind = 22;
+  optional string fingerprint = 23;
+  optional string summary = 24;
+  InsightEvidence evidence = 25;
+  repeated InsightOption options = 26;
+  optional string expected_impact = 27;
+  double confidence = 28;
+  double rank_score = 29;
+  optional string chosen_option = 30;
 }
 
 message DailyDurationPoint {

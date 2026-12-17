@@ -1,3 +1,5 @@
+pub mod suggest;
+
 pub const BASELINE_DAYS_DEFAULT: u16 = 30;
 pub const BASELINE_DAYS_MAX: u16 = 365;
 pub const WEEKLY_RECHECK_DAYS: i64 = 7;
@@ -70,6 +72,64 @@ pub trait IssueStatusFetcher: Send + Sync + 'static {
         installation_id: Option<database::types::PositiveBigint>,
         issue_number: database::types::PositiveInteger,
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<IssueState, IssueFetchError>> + Send + 'a>>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenedIssue {
+    pub number: database::types::PositiveInteger,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueOpenError(String);
+
+impl IssueOpenError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for IssueOpenError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IssueOpenError {}
+
+pub trait IssueOpener: Send + Sync + 'static {
+    fn open_issue<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        title: &'a str,
+        body: &'a str,
+        labels: &'a [String],
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<OpenedIssue, IssueOpenError>> + Send + 'a>>;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum HandoffInsightOutcome {
+    Filed {
+        insight: Box<database::queries::insights::Insight>,
+        issue_number: database::types::PositiveInteger,
+        issue_url: String,
+    },
+    NotFound,
+    NotOpenOrAlreadyFiled,
+    InvalidOptionIndex,
+    GithubNotConfigured,
+    GithubError(String),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum DismissInsightOutcome {
+    Dismissed(Box<database::queries::insights::Insight>),
+    NotOpen,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -281,9 +341,17 @@ pub async fn create_insight_for_project(
         };
         let new_insight = database::queries::insights::NewInsight {
             project_id: project.id,
+            signal_kind: database::types::insights::InsightSignalKind::Ci,
+            fingerprint: None,
             target: cloned.target.clone(),
             title: cloned.title.clone(),
+            summary: None,
             action: cloned.action.clone(),
+            evidence: database::types::insights::InsightEvidence::default(),
+            options: database::types::insights::InsightOptions::empty(),
+            expected_impact: None,
+            confidence: database::types::insights::InsightConfidence::DEFAULT,
+            rank_score: database::types::insights::InsightRankScore::ZERO,
             baseline_value,
             baseline_window_start: window_start,
             baseline_window_end: window_end,
@@ -308,6 +376,231 @@ pub async fn list_insights(
         database::queries::insights::list_insights(connection, project_id, limit).await
     })
     .await
+}
+
+pub async fn list_insights_filtered(
+    pool: &database::Pool,
+    project_id: Option<database::types::ProjectId>,
+    signal_kind: Option<database::types::insights::InsightSignalKind>,
+    include_dismissed: bool,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<database::queries::insights::Insight>, database::Error> {
+    pool.read(async move |connection| {
+        database::queries::insights::list_insights_filtered(
+            connection,
+            project_id,
+            signal_kind,
+            include_dismissed,
+            limit,
+        )
+        .await
+    })
+    .await
+}
+
+#[must_use]
+pub fn render_handoff_issue(
+    insight: &database::queries::insights::Insight,
+    project_slug: &database::types::ProjectSlug,
+    chosen_option: Option<&database::types::insights::InsightOption>,
+) -> (String, String, Vec<String>) {
+    let title = insight.title.as_str().to_owned();
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("## Why".to_owned());
+    lines.push(String::new());
+    if let Some(summary) = insight.summary.as_ref() {
+        lines.push(summary.as_str().to_owned());
+    } else {
+        lines.push(insight.action.as_str().to_owned());
+    }
+    lines.push(String::new());
+    lines.push(format!("- Signal source: `{}`", insight.signal_kind.as_str()));
+    if let Some(impact) = insight.expected_impact.as_ref() {
+        lines.push(format!("- Expected impact: {}", impact.as_str()));
+    }
+    lines.push(format!("- Confidence: {:.0}%", insight.confidence.get() * 100.0));
+
+    lines.push(String::new());
+    lines.push("## Scope".to_owned());
+    lines.push(String::new());
+    lines.push(format!("- Project: `{}`", project_slug.as_str()));
+    lines.push(format!("- Action: {}", insight.action.as_str()));
+    lines.push(format!(
+        "- Target metric: `{}` on `{}` (baseline `{:.4}`, {} samples)",
+        insight.target.metric(),
+        insight.target.scope(),
+        insight.baseline_value.get(),
+        *insight.baseline_sample_count,
+    ));
+
+    lines.push(String::new());
+    lines.push("## Evidence".to_owned());
+    lines.push(String::new());
+    if !insight.evidence.summary.is_empty() {
+        lines.push(insight.evidence.summary.clone());
+    }
+    if let Some(metric_name) = insight.evidence.metric_name.as_deref() {
+        lines.push(format!("- Metric: `{metric_name}`"));
+    }
+    if let Some(query) = insight.evidence.query.as_deref() {
+        lines.push(format!("- Query: `{query}`"));
+    }
+    if let Some(link) = insight.evidence.link.as_deref() {
+        let label = insight.evidence.link_label.as_deref().unwrap_or("Evidence link");
+        lines.push(format!("- Reference: [{label}]({link})"));
+    }
+    if insight.evidence.sample_count > 0 {
+        lines.push(format!("- Sample count: {}", insight.evidence.sample_count));
+    }
+    for detail in &insight.evidence.details {
+        lines.push(format!("- {detail}"));
+    }
+
+    lines.push(String::new());
+    lines.push("## Chosen Option".to_owned());
+    lines.push(String::new());
+    if let Some(option) = chosen_option {
+        let rec_tag = if option.recommended { " (recommended)" } else { "" };
+        lines.push(format!("**{}**{rec_tag} — effort: `{}`", option.title, option.effort.as_str()));
+        lines.push(String::new());
+        lines.push(format!("Tradeoffs: {}", option.tradeoffs));
+    } else {
+        lines.push(insight.action.as_str().to_owned());
+    }
+
+    let alternatives: Vec<&database::types::insights::InsightOption> = insight
+        .options
+        .as_slice()
+        .iter()
+        .filter(|opt| chosen_option.is_none_or(|chosen| chosen.title != opt.title))
+        .collect();
+    if !alternatives.is_empty() {
+        lines.push(String::new());
+        lines.push("Alternatives considered:".to_owned());
+        for alt in alternatives {
+            lines.push(format!(
+                "- {} (effort: `{}`): {}",
+                alt.title,
+                alt.effort.as_str(),
+                alt.tradeoffs,
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push("## Acceptance".to_owned());
+    lines.push(String::new());
+    lines.push("- [ ] Implement the chosen option without regressions.".to_owned());
+    lines.push(format!(
+        "- [ ] After this issue closes, garimpo Reflect tracks `{}` on `{}` for at least {} day(s) \
+         and {} completed run(s), expecting at least {:.0}% improvement from baseline `{:.4}`.",
+        insight.target.metric(),
+        insight.target.scope(),
+        insight.reflect_window_days.days(),
+        insight.reflect_min_runs.runs(),
+        insight.threshold_ratio.get() * 100.0,
+        insight.baseline_value.get(),
+    ));
+
+    let body = format!("{}\n", lines.join("\n"));
+    let labels =
+        vec!["garimpo-insight".to_owned(), format!("signal:{}", insight.signal_kind.as_str())];
+    (title, body, labels)
+}
+
+pub async fn handoff_insight_to_github(
+    pool: &database::Pool,
+    issue_opener: Option<&dyn IssueOpener>,
+    insight_id: database::types::InsightId,
+    option_index: Option<usize>,
+) -> Result<HandoffInsightOutcome, database::Error> {
+    let Some(opener) = issue_opener else {
+        return Ok(HandoffInsightOutcome::GithubNotConfigured);
+    };
+    let Some(loaded) = pool
+        .read(async move |connection| {
+            database::queries::insights::get_insight_with_project(connection, insight_id).await
+        })
+        .await?
+    else {
+        return Ok(HandoffInsightOutcome::NotFound);
+    };
+    if !matches!(
+        loaded.insight.lifecycle,
+        database::types::insights::InsightLifecycle::Open { github_issue_number: None }
+    ) {
+        return Ok(HandoffInsightOutcome::NotOpenOrAlreadyFiled);
+    }
+
+    let options = loaded.insight.options.as_slice();
+    let chosen = match option_index {
+        Some(idx) => {
+            let Some(opt) = options.get(idx) else {
+                return Ok(HandoffInsightOutcome::InvalidOptionIndex);
+            };
+            Some(opt)
+        },
+        None => options.iter().find(|opt| opt.recommended).or_else(|| options.first()),
+    };
+
+    let (title, body, labels) = render_handoff_issue(&loaded.insight, &loaded.project_slug, chosen);
+
+    let created = match opener
+        .open_issue(
+            &loaded.github_owner,
+            &loaded.github_repo,
+            loaded.installation_id,
+            &title,
+            &body,
+            &labels,
+        )
+        .await
+    {
+        Ok(issue) => issue,
+        Err(error) => return Ok(HandoffInsightOutcome::GithubError(error.to_string())),
+    };
+
+    let chosen_title = chosen
+        .and_then(|opt| database::types::insights::InsightTitle::parse(opt.title.clone()).ok());
+    let issue_number = created.number;
+    let linked = pool
+        .write(async move |connection| {
+            database::queries::insights::link_insight_issue(
+                connection,
+                insight_id,
+                issue_number,
+                chosen_title.as_ref(),
+            )
+            .await
+        })
+        .await?;
+    match linked {
+        database::queries::insights::LinkIssueOutcome::Linked(insight) => {
+            Ok(HandoffInsightOutcome::Filed { insight, issue_number, issue_url: created.url })
+        },
+        database::queries::insights::LinkIssueOutcome::NotOpenOrAlreadyLinked => {
+            Ok(HandoffInsightOutcome::NotOpenOrAlreadyFiled)
+        },
+    }
+}
+
+pub async fn dismiss_insight(
+    pool: &database::Pool,
+    insight_id: database::types::InsightId,
+) -> Result<DismissInsightOutcome, database::Error> {
+    let outcome = pool
+        .write(async move |connection| {
+            database::queries::insights::dismiss_insight(connection, insight_id).await
+        })
+        .await?;
+    match outcome {
+        database::queries::insights::DismissInsightOutcome::Dismissed(insight) => {
+            Ok(DismissInsightOutcome::Dismissed(insight))
+        },
+        database::queries::insights::DismissInsightOutcome::NotOpen => {
+            Ok(DismissInsightOutcome::NotOpen)
+        },
+    }
 }
 
 pub async fn list_insights_for_project_slug(

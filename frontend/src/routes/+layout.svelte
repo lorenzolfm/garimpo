@@ -14,6 +14,7 @@
     | "runs"
     | "schedule"
     | "performance"
+    | "insights"
     | "sentinel"
     | "admin";
   type SignOutVariant = "desktop" | "top-bar" | "mobile-drawer";
@@ -79,6 +80,12 @@
       label: "Performance",
       icon: "performance",
       owns: (id: string) => id === "/performance",
+    },
+    {
+      href: "/insights",
+      label: "Insights",
+      icon: "insights",
+      owns: (id: string) => id === "/insights" || id.startsWith("/insights/"),
     },
     {
       href: "/sentinel",
@@ -200,6 +207,10 @@
       <line x1="3" x2="21" y1="10" y2="10" />
     {:else if icon === "performance"}
       <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+    {:else if icon === "insights"}
+      <path d="M9 18h6" />
+      <path d="M10 22h4" />
+      <path d="M12 2a7 7 0 0 0-4 12.7V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-1.3A7 7 0 0 0 12 2z" />
     {:else if icon === "sentinel"}
       <path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" />
       <circle cx="12" cy="12" r="3" />

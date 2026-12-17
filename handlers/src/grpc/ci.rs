@@ -2123,6 +2123,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CREATE_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const SWEEP_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const HANDOFF_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const DISMISS_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     type WatchRunStream = ChannelStream<crate::proto::WatchRunResponse>;
     type StreamJobLogsStream = ChannelStream<crate::proto::StreamJobLogsResponse>;
@@ -3008,9 +3011,37 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             database::queries::insights::LIST_LIMIT_MAX,
             database::queries::insights::LIST_LIMIT_MAX,
         )?;
-        let insights = features::insights::list_insights(&self.state.database, project_id, limit)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
+        let signal_kind = match request.signal_kind {
+            Some(crate::proto::InsightSignalKind::Fuzz) => {
+                Some(database::types::insights::InsightSignalKind::Fuzz)
+            },
+            Some(crate::proto::InsightSignalKind::Mutation) => {
+                Some(database::types::insights::InsightSignalKind::Mutation)
+            },
+            Some(crate::proto::InsightSignalKind::Logs) => {
+                Some(database::types::insights::InsightSignalKind::Logs)
+            },
+            Some(crate::proto::InsightSignalKind::Metrics) => {
+                Some(database::types::insights::InsightSignalKind::Metrics)
+            },
+            Some(crate::proto::InsightSignalKind::Traces) => {
+                Some(database::types::insights::InsightSignalKind::Traces)
+            },
+            Some(crate::proto::InsightSignalKind::Ci) => {
+                Some(database::types::insights::InsightSignalKind::Ci)
+            },
+            Some(crate::proto::InsightSignalKind::Unspecified) | None => None,
+        };
+        let include_dismissed = request.include_dismissed.unwrap_or(false);
+        let insights = features::insights::list_insights_filtered(
+            &self.state.database,
+            project_id,
+            signal_kind,
+            include_dismissed,
+            limit,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::ListInsightsResponse {
             insights: insights.iter().map(proto_insight).collect(),
         }))
@@ -3112,6 +3143,141 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             },
             features::insights::CreateInsightOutcome::ProjectNotFound => {
                 Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn sweep_insights(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::SweepInsightsRequest>,
+    ) -> Result<tonic::Response<crate::proto::SweepInsightsResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = request
+            .project_id
+            .map(|raw| {
+                database::types::ProjectId::try_from(raw)
+                    .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))
+            })
+            .transpose()?;
+        let window_days = match request.window_days {
+            None => features::insights::BaselineDays::DEFAULT,
+            Some(raw) => {
+                let parsed = u16::try_from(raw).map_err(|_| {
+                    tonic::Status::invalid_argument(format!(
+                        "window_days must be in 1..={}",
+                        features::insights::BASELINE_DAYS_MAX
+                    ))
+                })?;
+                features::insights::BaselineDays::try_new(parsed)
+                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?
+            },
+        };
+        let summary = match project_id {
+            Some(project_id) => {
+                match features::insights::suggest::sweep_project_suggestions(
+                    &self.state.database,
+                    project_id,
+                    window_days,
+                )
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+                {
+                    features::insights::suggest::SweepProjectOutcome::Swept(summary) => summary,
+                    features::insights::suggest::SweepProjectOutcome::ProjectNotFound => {
+                        return Err(tonic::Status::not_found("project not found"));
+                    },
+                }
+            },
+            None => {
+                features::insights::suggest::sweep_all_projects(&self.state.database, window_days)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?
+            },
+        };
+        Ok(tonic::Response::new(crate::proto::SweepInsightsResponse {
+            projects_scanned: summary.projects_scanned,
+            suggestions_generated: summary.suggestions_generated,
+            created: summary.created,
+            updated: summary.updated,
+            skipped: summary.skipped,
+        }))
+    }
+
+    async fn handoff_insight(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::HandoffInsightRequest>,
+    ) -> Result<tonic::Response<crate::proto::HandoffInsightResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let insight_id = database::types::InsightId::try_from(request.insight_id)
+            .map_err(|_| tonic::Status::invalid_argument("insight_id must be positive"))?;
+        let option_index = request
+            .option_index
+            .map(|raw| {
+                usize::try_from(raw)
+                    .map_err(|_| tonic::Status::invalid_argument("option_index out of range"))
+            })
+            .transpose()?;
+        let opener: Option<&dyn features::insights::IssueOpener> =
+            self.state.issue_opener.as_deref();
+        match features::insights::handoff_insight_to_github(
+            &self.state.database,
+            opener,
+            insight_id,
+            option_index,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::insights::HandoffInsightOutcome::Filed {
+                insight,
+                issue_number,
+                issue_url,
+            } => Ok(tonic::Response::new(crate::proto::HandoffInsightResponse {
+                insight: Some(proto_insight(&insight)),
+                github_issue_number: u32::try_from(*issue_number)
+                    .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+                issue_url,
+            })),
+            features::insights::HandoffInsightOutcome::NotFound => {
+                Err(tonic::Status::not_found("insight not found"))
+            },
+            features::insights::HandoffInsightOutcome::NotOpenOrAlreadyFiled => {
+                Err(tonic::Status::failed_precondition(
+                    "insight is not open or already has a linked GitHub issue",
+                ))
+            },
+            features::insights::HandoffInsightOutcome::InvalidOptionIndex => {
+                Err(tonic::Status::invalid_argument("option_index is out of range"))
+            },
+            features::insights::HandoffInsightOutcome::GithubNotConfigured => {
+                Err(tonic::Status::failed_precondition(
+                    "GitHub App is not configured for issue hand-off",
+                ))
+            },
+            features::insights::HandoffInsightOutcome::GithubError(message) => {
+                Err(tonic::Status::unavailable(message))
+            },
+        }
+    }
+
+    async fn dismiss_insight(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::DismissInsightRequest>,
+    ) -> Result<tonic::Response<crate::proto::DismissInsightResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let insight_id = database::types::InsightId::try_from(request.insight_id)
+            .map_err(|_| tonic::Status::invalid_argument("insight_id must be positive"))?;
+        match features::insights::dismiss_insight(&self.state.database, insight_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::insights::DismissInsightOutcome::Dismissed(insight) => {
+                Ok(tonic::Response::new(crate::proto::DismissInsightResponse {
+                    insight: Some(proto_insight(&insight)),
+                }))
+            },
+            features::insights::DismissInsightOutcome::NotOpen => {
+                Err(tonic::Status::failed_precondition("insight is not open"))
             },
         }
     }
@@ -3252,10 +3418,47 @@ fn proto_insight_evaluation(
     }
 }
 
+fn proto_insight_signal_kind(kind: database::types::insights::InsightSignalKind) -> i32 {
+    let value = match kind {
+        database::types::insights::InsightSignalKind::Fuzz => crate::proto::InsightSignalKind::Fuzz,
+        database::types::insights::InsightSignalKind::Mutation => {
+            crate::proto::InsightSignalKind::Mutation
+        },
+        database::types::insights::InsightSignalKind::Logs => crate::proto::InsightSignalKind::Logs,
+        database::types::insights::InsightSignalKind::Metrics => {
+            crate::proto::InsightSignalKind::Metrics
+        },
+        database::types::insights::InsightSignalKind::Traces => {
+            crate::proto::InsightSignalKind::Traces
+        },
+        database::types::insights::InsightSignalKind::Ci => crate::proto::InsightSignalKind::Ci,
+    };
+    value.into()
+}
+
+fn proto_insight_option_effort(effort: database::types::insights::OptionEffort) -> i32 {
+    let value = match effort {
+        database::types::insights::OptionEffort::Low => crate::proto::InsightOptionEffort::Low,
+        database::types::insights::OptionEffort::Medium => {
+            crate::proto::InsightOptionEffort::Medium
+        },
+        database::types::insights::OptionEffort::High => crate::proto::InsightOptionEffort::High,
+    };
+    value.into()
+}
+
 fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto::Insight {
     let lifecycle = match &insight.lifecycle {
         database::types::insights::InsightLifecycle::Open { github_issue_number } => {
             crate::proto::insight::Lifecycle::Open(crate::proto::InsightOpenState {
+                github_issue_number: github_issue_number.map(|number| {
+                    u32::try_from(*number)
+                        .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"))
+                }),
+            })
+        },
+        database::types::insights::InsightLifecycle::Dismissed { github_issue_number } => {
+            crate::proto::insight::Lifecycle::Dismissed(crate::proto::InsightDismissedState {
                 github_issue_number: github_issue_number.map(|number| {
                     u32::try_from(*number)
                         .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"))
@@ -3301,6 +3504,26 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
             evaluation: Some(proto_insight_evaluation(evaluation)),
         }),
     };
+    let evidence = crate::proto::InsightEvidence {
+        summary: insight.evidence.summary.clone(),
+        metric_name: insight.evidence.metric_name.clone(),
+        query: insight.evidence.query.clone(),
+        link: insight.evidence.link.clone(),
+        link_label: insight.evidence.link_label.clone(),
+        sample_count: insight.evidence.sample_count,
+        details: insight.evidence.details.clone(),
+    };
+    let options = insight
+        .options
+        .as_slice()
+        .iter()
+        .map(|option| crate::proto::InsightOption {
+            title: option.title.clone(),
+            tradeoffs: option.tradeoffs.clone(),
+            effort: proto_insight_option_effort(option.effort),
+            recommended: option.recommended,
+        })
+        .collect();
     crate::proto::Insight {
         id: *insight.id,
         project_id: *insight.project_id,
@@ -3320,6 +3543,15 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         lifecycle: Some(lifecycle),
         created_at: Some(crate::grpc::timestamp(insight.created_at)),
         updated_at: Some(crate::grpc::timestamp(insight.updated_at)),
+        signal_kind: proto_insight_signal_kind(insight.signal_kind),
+        fingerprint: insight.fingerprint.as_ref().map(|fp| fp.as_str().to_owned()),
+        summary: insight.summary.as_ref().map(|s| s.as_str().to_owned()),
+        evidence: Some(evidence),
+        options,
+        expected_impact: insight.expected_impact.as_ref().map(|i| i.as_str().to_owned()),
+        confidence: insight.confidence.get(),
+        rank_score: insight.rank_score.get(),
+        chosen_option: insight.chosen_option.as_ref().map(|c| c.as_str().to_owned()),
     }
 }
 
