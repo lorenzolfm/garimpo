@@ -35,6 +35,7 @@
     unit,
     annotations = [],
     maxOverride = null,
+    onTrack,
   }: {
     title: string;
     subtitle: string;
@@ -43,6 +44,7 @@
     unit: "seconds" | "percent";
     annotations?: ChartAnnotation[];
     maxOverride?: number | null;
+    onTrack?: () => void;
   } = $props();
 
   const uid = $props.id();
@@ -434,6 +436,19 @@
           }`}
         >
           Table
+        </button>
+      {/if}
+
+      {#if onTrack}
+        <button
+          type="button"
+          onclick={onTrack}
+          aria-label={`Track insight for ${title}`}
+          class="min-h-6 rounded-control border border-border-default bg-surface-elevated px-2.5
+                 py-1 font-mono text-[11px] text-fg-secondary transition-colors
+                 hover:border-border-strong hover:text-fg-primary"
+        >
+          Track
         </button>
       {/if}
     </div>

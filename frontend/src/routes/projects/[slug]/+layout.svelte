@@ -80,6 +80,14 @@
         >
           Schedule
         </a>
+        <a
+          href={`/insights?project=${encodeURIComponent(slug)}`}
+          class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900 px-3
+                 font-medium text-fg-secondary transition-colors hover:border-zinc-600
+                 hover:text-fg-primary"
+        >
+          Insights
+        </a>
       </div>
     </div>
 
