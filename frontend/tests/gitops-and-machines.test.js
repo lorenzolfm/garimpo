@@ -1016,23 +1016,72 @@ describe("machines page", () => {
       },
     });
     assert.match(body, /Pair machine/);
+    assert.match(body, /aria-label="Fleet capacity summary"/);
     assert.match(body, /action="\?\/togglePause"/);
-    assert.match(body, /action="\?\/drain"/);
+    assert.match(body, /name="drain"/);
+    assert.match(body, /action="\?\/undrain"/);
+    assert.doesNotMatch(body, /action="\?\/drain"/);
     assert.match(body, />Pause</);
     assert.match(body, />Resume</);
     assert.match(body, />Drain</);
+    assert.match(body, />Undrain</);
     assert.match(body, />Edit</);
     assert.match(body, />Revoke</);
+    assert.match(body, />not accepting work</);
     const oldMiniRow = body.slice(body.indexOf("old-mini"));
     assert.match(oldMiniRow, />Revoked</);
     assert.doesNotMatch(oldMiniRow, /action="\?\/togglePause"/);
     assert.doesNotMatch(oldMiniRow, /action="\?\/drain"/);
+    assert.doesNotMatch(oldMiniRow, /action="\?\/undrain"/);
+    assert.doesNotMatch(oldMiniRow, />not accepting work</);
   });
 
-  it("displays the one-time pairing token reveal banner when pair action succeeds", () => {
+  it("requires inline confirmation before submitting drain", () => {
     const { body } = render(machinesPage, {
       props: {
-        data: { pageTitle: "Machines", problem: null, workers: [] },
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: false, edit: null, drain: "1", revoke: null },
+          workers: [
+            {
+              id: "1",
+              name: "homelab-2",
+              status: "online",
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 16,
+              memoryMib: 65536,
+              diskFreeMib: "422400",
+              capabilities: ["nix"],
+              labels: ["homelab"],
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: true,
+              lastHeartbeatAt: "2026-12-13T15:00:00.000Z",
+              revokedAt: null,
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /Drain homelab-2\?/);
+    assert.match(body, /action="\?\/drain"/);
+    assert.match(body, /id="confirm-drain-1"/);
+    assert.match(body, />Confirm drain</);
+    assert.match(body, /aria-label="Cancel drain homelab-2"/);
+  });
+
+  it("displays guided NixOS, macOS, and Linux CLI onboarding when pair action succeeds", () => {
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          defaultServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workers: [],
+        },
         form: {
           action: "pair",
           ok: true,
@@ -1047,10 +1096,199 @@ describe("machines page", () => {
     });
     assert.match(body, /Create pairing token/);
     assert.match(body, /grp_pair_test_token_12345/);
+    assert.match(body, /role="tablist"/);
+    assert.match(body, />NixOS</);
+    assert.match(body, />macOS</);
+    assert.match(body, />Linux CLI</);
+    assert.match(body, /value="http:\/\/garimpo\.tail174781\.ts\.net:50051"/);
+    assert.match(body, /nixosModules\.garimpo-worker/);
+    assert.match(body, /darwinModules\.garimpo-worker/);
+    assert.match(body, /sops --set/);
+    assert.match(body, /availabilityGate\.enable = false/);
+    assert.match(body, /Always-on MacBook checklist/);
+    assert.match(body, /sudo pmset -c sleep 0/);
+    assert.match(body, /sudo pmset -c autorestart 1/);
+    assert.match(body, /sudo pmset -a disablesleep 1/);
+    assert.match(body, /pmset -g assertions/);
+    assert.match(body, /sudo launchctl print system\/org\.garimpo\.worker/);
     assert.match(body, /garimpo-worker run --name homelab-3/);
     assert.match(body, /--token-file/);
     assert.match(body, /Copy token/);
+    assert.match(body, /Copy NixOS config/);
+    assert.match(body, /Copy macOS config/);
+    assert.match(body, /Copy CLI command/);
+    assert.match(body, /role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
     assert.match(body, /Dismiss/);
+  });
+
+  it("derives http:// server URLs, builds platform presets, and summarizes fleet capacity", () => {
+    assert.equal(
+      machinesLib.deriveWorkerServerUrl(
+        new URL("https://garimpo.tail174781.ts.net/machines"),
+        "127.0.0.1:50051",
+      ),
+      "http://garimpo.tail174781.ts.net:50051",
+    );
+    assert.equal(
+      machinesLib.deriveWorkerServerUrl(
+        new URL("https://garimpo.tail174781.ts.net/machines"),
+        "garimpo:60051",
+      ),
+      "http://garimpo.tail174781.ts.net:60051",
+    );
+    assert.equal(
+      machinesLib.deriveWorkerServerUrl(
+        new URL("http://localhost:5173/machines"),
+        "garimpo.tail174781.ts.net:50051",
+      ),
+      "http://garimpo.tail174781.ts.net:50051",
+    );
+    assert.equal(
+      machinesLib.deriveWorkerServerUrl(new URL("http://localhost:5173/machines"), undefined),
+      "http://127.0.0.1:50051",
+    );
+    assert.equal(machinesLib.isHttpsServerUrl("https://garimpo.example.com:50051"), true);
+    assert.equal(machinesLib.isHttpsServerUrl("http://garimpo.example.com:50051"), false);
+
+    const nixDedicated = machinesLib.buildNixosSnippet({
+      machineName: "homelab-3",
+      serverUrl: "http://garimpo.tail174781.ts.net:50051",
+      preset: "dedicated",
+    });
+    assert.match(nixDedicated, /preset = "dedicated";/);
+    assert.match(nixDedicated, /config\.sops\.secrets\.garimpo_worker_token\.path/);
+    assert.doesNotMatch(nixDedicated, /availabilityGate\.enable = false;/);
+
+    const nixWorkstation = machinesLib.buildNixosSnippet({
+      machineName: "nixos-desk",
+      serverUrl: "http://garimpo.tail174781.ts.net:50051",
+      preset: "workstation",
+    });
+    assert.match(nixWorkstation, /preset = "workstation";/);
+    assert.match(nixWorkstation, /availabilityGate\.enable = false;/);
+
+    const macDedicated = machinesLib.buildMacosSnippet({
+      machineName: "macbook-m3",
+      serverUrl: "http://garimpo.tail174781.ts.net:50051",
+      preset: "dedicated",
+    });
+    assert.match(macDedicated, /preset = "dedicated";/);
+    assert.match(macDedicated, /user = "<macos-user>";/);
+
+    const macWorkstation = machinesLib.buildMacosSnippet({
+      machineName: "macbook-air",
+      serverUrl: "http://garimpo.tail174781.ts.net:50051",
+      preset: "workstation",
+    });
+    assert.match(macWorkstation, /preset = "workstation";/);
+    assert.match(macWorkstation, /availabilityGate\.enable = false;/);
+    assert.doesNotMatch(macWorkstation, /user =/);
+
+    const baseWorker = {
+      id: "1",
+      name: "w",
+      os: "linux",
+      arch: "x86_64",
+      cpuCores: 8,
+      memoryMib: 16384,
+      diskFreeMib: "100000",
+      capabilities: ["nix"],
+      labels: [],
+      lastHeartbeatAt: null,
+      revokedAt: null,
+    };
+    const summary = machinesLib.summarizeFleet([
+      {
+        ...baseWorker,
+        id: "1",
+        status: "online",
+        paused: false,
+        acceptingWork: true,
+        maxConcurrency: 4,
+      },
+      {
+        ...baseWorker,
+        id: "2",
+        status: "online",
+        paused: true,
+        acceptingWork: true,
+        maxConcurrency: 2,
+      },
+      {
+        ...baseWorker,
+        id: "3",
+        status: "online",
+        paused: false,
+        acceptingWork: false,
+        maxConcurrency: 3,
+      },
+      {
+        ...baseWorker,
+        id: "4",
+        status: "draining",
+        paused: false,
+        acceptingWork: false,
+        maxConcurrency: 2,
+      },
+      {
+        ...baseWorker,
+        id: "5",
+        status: "offline",
+        paused: false,
+        acceptingWork: false,
+        maxConcurrency: 1,
+      },
+      {
+        ...baseWorker,
+        id: "6",
+        status: "revoked",
+        paused: true,
+        acceptingWork: false,
+        maxConcurrency: 8,
+      },
+    ]);
+    assert.deepEqual(summary, {
+      online: 3,
+      draining: 1,
+      paused: 1,
+      offline: 1,
+      totalSlots: 12,
+      readySlots: 4,
+    });
+  });
+
+  it("clears draining state through UpdateWorker when undrain action succeeds", async (t) => {
+    const { Worker } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    /**
+     * @param {Control.UpdateWorkerRequest} request
+     * @param {unknown} _metadata
+     * @param {unknown} _options
+     * @param {import("@grpc/grpc-js").requestCallback<Control.UpdateWorkerResponse>} reply
+     */
+    function update(request, _metadata, _options, reply) {
+      reply(null, { worker: Worker.create({ id: request.workerId }) });
+    }
+    const rpc = t.mock.method(control(), "updateWorker", update);
+
+    const formData = new FormData();
+    formData.set("workerId", "9");
+    const result = await machinesActions.undrain({
+      request: new Request("http://localhost/machines", { method: "POST", body: formData }),
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.action, "undrain");
+    assert.equal(rpc.mock.callCount(), 1);
+    assert.equal(rpc.mock.calls[0].arguments[0].workerId, 9n);
+    assert.equal(rpc.mock.calls[0].arguments[0].drain, false);
+
+    const invalid = new FormData();
+    invalid.set("workerId", "not-an-id");
+    const badResult = await machinesActions.undrain({
+      request: new Request("http://localhost/machines", { method: "POST", body: invalid }),
+    });
+    assert.equal(badResult.status, 400);
+    assert.equal(badResult.data.action, "undrain");
+    assert.equal(badResult.data.ok, false);
   });
 
   it("patches only edited worker settings and distinguishes clearing from omission", async (t) => {

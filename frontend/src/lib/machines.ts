@@ -36,6 +36,43 @@ export const WORKER_MAX_CONCURRENCY_MAX = 256;
 export const PAIRING_TTL_SECONDS_MIN = 1;
 export const PAIRING_TTL_SECONDS_MAX = 24 * 60 * 60;
 export const PAIRING_TTL_DEFAULT = "15m";
+export const DEFAULT_GRPC_PORT = 50051;
+export const DEFAULT_WORKER_SERVER_URL = `http://127.0.0.1:${DEFAULT_GRPC_PORT}`;
+
+export type OnboardingPlatform = "nixos" | "macos" | "cli";
+export type OnboardingPreset = "dedicated" | "workstation";
+
+export type FleetSummary = {
+  online: number;
+  draining: number;
+  paused: number;
+  offline: number;
+  totalSlots: number;
+  readySlots: number;
+};
+
+export type OnboardingSnippetInput = {
+  machineName: string;
+  serverUrl: string;
+  preset: OnboardingPreset;
+};
+
+export const MACOS_ALWAYS_ON_AC_COMMANDS = [
+  "sudo pmset -c sleep 0",
+  "sudo pmset -c autorestart 1",
+].join("\n");
+
+export const MACOS_ALWAYS_ON_CLAMSHELL_COMMAND = "sudo pmset -a disablesleep 1";
+
+export const MACOS_ALWAYS_ON_VERIFY_COMMANDS = [
+  "pmset -g assertions",
+  "sudo launchctl print system/org.garimpo.worker",
+].join("\n");
+
+export const MACOS_ALWAYS_ON_ALL_COMMANDS = [
+  MACOS_ALWAYS_ON_AC_COMMANDS,
+  MACOS_ALWAYS_ON_VERIFY_COMMANDS,
+].join("\n");
 
 const WORKER_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LABEL_PATTERN = /^[a-z0-9]+([._-][a-z0-9]+)*$/;
@@ -221,4 +258,144 @@ export function formatExpiryCountdown(iso: string | null, now: Date = new Date()
   const hours = Math.floor(minutes / 60);
   const remMinutes = minutes % 60;
   return remMinutes > 0 ? `Expires in ${hours}h ${remMinutes}m` : `Expires in ${hours}h`;
+}
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function formatHostForUrl(hostname: string): string {
+  if (hostname.includes(":") && !hostname.startsWith("[")) {
+    return `[${hostname}]`;
+  }
+  return hostname;
+}
+
+function parseGrpcTarget(raw: string | undefined): { host: string; port: number } | null {
+  if (raw === undefined) {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || /\s/.test(trimmed) || /^https?:\/\//i.test(trimmed)) {
+    return null;
+  }
+  const lastColon = trimmed.lastIndexOf(":");
+  if (lastColon <= 0 || lastColon === trimmed.length - 1) {
+    return null;
+  }
+  const host = trimmed.slice(0, lastColon);
+  const portText = trimmed.slice(lastColon + 1);
+  if (!/^[0-9]+$/.test(portText)) {
+    return null;
+  }
+  const port = Number(portText);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    return null;
+  }
+  return { host, port };
+}
+
+export function deriveWorkerServerUrl(requestUrl: URL, grpcTarget?: string): string {
+  const parsedTarget = parseGrpcTarget(grpcTarget);
+  const port = parsedTarget?.port ?? DEFAULT_GRPC_PORT;
+  const requestHost = requestUrl.hostname.trim().toLowerCase();
+  if (requestHost.length > 0 && !LOOPBACK_HOSTS.has(requestHost)) {
+    return `http://${formatHostForUrl(requestUrl.hostname)}:${port}`;
+  }
+  if (parsedTarget !== null) {
+    return `http://${formatHostForUrl(parsedTarget.host)}:${parsedTarget.port}`;
+  }
+  return DEFAULT_WORKER_SERVER_URL;
+}
+
+export function isHttpsServerUrl(value: string): boolean {
+  return /^https:\/\//i.test(value.trim());
+}
+
+function escapeNixString(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("${", "\\${");
+}
+
+function normalizedServerUrl(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : DEFAULT_WORKER_SERVER_URL;
+}
+
+export function buildSopsTokenCommand(machineName: string): string {
+  return `sops --set '["garimpo_worker_token"] "<paste-token>"' secrets/${machineName}.yaml`;
+}
+
+export function buildNixosSnippet(input: OnboardingSnippetInput): string {
+  const name = escapeNixString(input.machineName);
+  const serverUrl = escapeNixString(normalizedServerUrl(input.serverUrl));
+  const lines = [
+    "services.garimpo-worker = {",
+    "  enable = true;",
+    `  name = "${name}";`,
+    `  preset = "${input.preset}";`,
+    `  serverUrl = "${serverUrl}";`,
+    "  tokenFile = config.sops.secrets.garimpo_worker_token.path;",
+  ];
+  if (input.preset === "workstation") {
+    lines.push("  availabilityGate.enable = false;");
+  }
+  lines.push("};");
+  return lines.join("\n");
+}
+
+export function buildMacosSnippet(input: OnboardingSnippetInput): string {
+  const name = escapeNixString(input.machineName);
+  const serverUrl = escapeNixString(normalizedServerUrl(input.serverUrl));
+  const lines = [
+    "services.garimpo-worker = {",
+    "  enable = true;",
+    `  name = "${name}";`,
+    `  preset = "${input.preset}";`,
+  ];
+  if (input.preset === "dedicated") {
+    lines.push('  user = "<macos-user>";');
+  }
+  lines.push(`  serverUrl = "${serverUrl}";`);
+  lines.push('  tokenFile = "/etc/garimpo-worker/token";');
+  if (input.preset === "workstation") {
+    lines.push("  availabilityGate.enable = false;");
+  }
+  lines.push("};");
+  return lines.join("\n");
+}
+
+export function buildLinuxCliCommand(input: { machineName: string; serverUrl: string }): string {
+  const serverUrl = normalizedServerUrl(input.serverUrl);
+  return [
+    `garimpo-worker run --name ${input.machineName} --server ${serverUrl}`,
+    "  --state-dir /var/lib/garimpo-worker --token-file /etc/garimpo-worker/token",
+  ].join(" \\\n");
+}
+
+export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
+  let online = 0;
+  let draining = 0;
+  let paused = 0;
+  let offline = 0;
+  let totalSlots = 0;
+  let readySlots = 0;
+
+  for (const worker of workers) {
+    if (worker.status === "online") {
+      online += 1;
+    } else if (worker.status === "draining") {
+      draining += 1;
+    } else if (worker.status === "offline") {
+      offline += 1;
+    }
+    if (worker.status !== "revoked") {
+      if (worker.paused) {
+        paused += 1;
+      }
+      totalSlots += worker.maxConcurrency;
+      if (worker.status === "online" && !worker.paused && worker.acceptingWork === true) {
+        readySlots += worker.maxConcurrency;
+      }
+    }
+  }
+
+  return { online, draining, paused, offline, totalSlots, readySlots };
 }

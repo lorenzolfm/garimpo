@@ -490,6 +490,79 @@ describe("machines route accessibility", () => {
       "Heartbeat",
       { label: "Actions", align: "right" },
     ]);
+    assertSingleButton(tables[0], { "aria-label": "Pause homelab-2" }, "Pause");
+    assertSingleButton(tables[0], { "aria-label": "Drain homelab-2" }, "Drain");
+    assertSingleButton(
+      tables[0],
+      { "aria-label": "Edit homelab-2", "aria-expanded": "false" },
+      "Edit",
+    );
+    assertSingleButton(tables[0], { "aria-label": "Revoke homelab-2" }, "Revoke");
+  });
+
+  it("exposes machine-specific labels for Undrain, Drain confirm, and Revoke confirm", () => {
+    const worker = {
+      id: "7",
+      name: "homelab-3",
+      status: "online",
+      os: "linux",
+      arch: "x86_64",
+      cpuCores: 16,
+      memoryMib: 32768,
+      diskFreeMib: "204800",
+      capabilities: ["nix"],
+      labels: ["homelab"],
+      maxConcurrency: 4,
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: "2026-12-13T15:00:00.000Z",
+      revokedAt: null,
+    };
+
+    const drainingHtml = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [{ ...worker, status: "draining", acceptingWork: false }],
+        },
+      },
+    }).body;
+    assertSingleButton(drainingHtml, { "aria-label": "Undrain homelab-3" }, "Undrain");
+
+    const confirmDrainHtml = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: false, edit: null, drain: "7", revoke: null },
+          workers: [worker],
+        },
+      },
+    }).body;
+    assertSingleButton(
+      confirmDrainHtml,
+      { id: "confirm-drain-7", "aria-label": "Confirm drain homelab-3" },
+      "Confirm drain",
+    );
+    assertSingleButton(confirmDrainHtml, { "aria-label": "Cancel drain homelab-3" }, "Cancel");
+
+    const confirmRevokeHtml = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: false, edit: null, drain: null, revoke: "7" },
+          workers: [worker],
+        },
+      },
+    }).body;
+    assertSingleButton(
+      confirmRevokeHtml,
+      { id: "confirm-revoke-7", "aria-label": "Confirm revoke homelab-3" },
+      "Confirm revoke",
+    );
+    assertSingleButton(confirmRevokeHtml, { "aria-label": "Cancel revoke homelab-3" }, "Cancel");
   });
 });
 
