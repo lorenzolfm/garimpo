@@ -104,3 +104,15 @@ pub fn parse(input: &str) -> Result<crate::schema::ProjectConfig, crate::error::
     }
     result
 }
+
+pub fn parse_project_override(
+    input: &str,
+) -> Result<Option<crate::schema::ProjectConfig>, crate::error::ParseError> {
+    if input.len() <= crate::validate::CONFIG_BYTES_MAX
+        && toml::from_str::<toml::Table>(input)
+            .is_ok_and(|table| table.keys().all(|key| matches!(key.as_str(), "nix" | "steps")))
+    {
+        return Ok(None);
+    }
+    parse(input).map(Some)
+}

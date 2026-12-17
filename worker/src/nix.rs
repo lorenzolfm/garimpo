@@ -1386,7 +1386,7 @@ pub fn evaluate_attic_push_gate<'a>(
     if !nix_config.allows_attic_push(context) {
         return Err(AtticSkipReason::BranchNotAllowedByConfig);
     }
-    if !attic.token_allowed_branches.iter().any(|pattern| pattern.matches(&context.ref_name)) {
+    if !context.matches_attic_scope(&attic.token_allowed_branches) {
         return Err(AtticSkipReason::BranchNotAllowedByToken);
     }
     if store_paths.is_empty() {
@@ -1812,15 +1812,26 @@ mod tests {
             attic_push_branches: vec![crate::config::BranchPattern::parse("refs/tags/v*").unwrap()],
             ..crate::config::NixConfig::default()
         };
+        let tag_ctx = crate::config::RunContext::push("refs/tags/v1.0.0");
+        assert_eq!(tag_ctx.event, crate::config::TriggerEvent::Tag);
+        let mut attic = attic;
+        attic.token_allowed_branches = vec![crate::config::BranchPattern::parse("refs/*").unwrap()];
+        assert_eq!(
+            crate::nix::evaluate_attic_push_gate(
+                true,
+                &tag_ctx,
+                &tag_nix_cfg,
+                Some(&attic),
+                &paths,
+            )
+            .err(),
+            Some(crate::nix::AtticSkipReason::BranchNotAllowedByToken)
+        );
         let tag_attic = crate::nix::AtticPushConfig {
             token_allowed_branches: vec![
                 crate::config::BranchPattern::parse("refs/tags/v*").unwrap(),
             ],
             ..attic
-        };
-        let tag_ctx = crate::config::RunContext {
-            event: crate::config::TriggerEvent::Tag,
-            ref_name: "refs/tags/v1.0.0".to_owned(),
         };
         assert!(
             crate::nix::evaluate_attic_push_gate(

@@ -39,6 +39,8 @@ fn defaults_apply_when_optional_sections_and_fields_are_omitted() {
 
     assert_eq!(config.project().description(), None);
     assert!(!config.triggers().on_push());
+    assert!(!config.triggers().on_tag());
+    assert_eq!(config.triggers().tags(), Vec::<String>::new());
     assert!(!config.triggers().on_pull_request());
     assert_eq!(config.triggers().branches(), Vec::<String>::new());
     assert_eq!(config.fuzz_targets().len(), 1);
@@ -1208,5 +1210,26 @@ fn validates_trigger_branch_globs_and_tag_patterns() {
                 value: String::from("/bad"),
             },
         ],
+    );
+}
+
+#[test]
+fn trigger_patterns_are_bounded_and_the_default_branch_is_concrete() {
+    let max = project_config::TRIGGER_BRANCHES_MAX;
+    let manifest = |count| {
+        let tags: Vec<_> = (0..count).map(|index| format!("v{index}.*")).collect();
+        format!("{}\n[triggers]\ntags = {tags:?}\n", minimal_mutation_config())
+    };
+    assert_eq!(project_config::parse(&manifest(max)).unwrap().triggers().tags().len(), max);
+    assert_eq!(
+        project_config::parse(&manifest(max + 1)).unwrap_err().into_vec(),
+        vec![project_config::ValidationError::TooManyTriggerTags { count: max + 1, max }]
+    );
+    let wildcard = minimal_mutation_config().replace("\"main\"", "\"release/*\"");
+    assert_eq!(
+        project_config::parse(&wildcard).unwrap_err().into_vec(),
+        vec![project_config::ValidationError::InvalidDefaultBranch {
+            value: "release/*".to_owned()
+        }]
     );
 }

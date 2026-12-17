@@ -215,7 +215,7 @@ fn validate_triggers(
     let mut seen = std::collections::BTreeSet::new();
     for (index, branch) in triggers.branches.iter().enumerate().take(TRIGGER_BRANCHES_MAX) {
         assert!(index < TRIGGER_BRANCHES_MAX);
-        if !is_valid_branch_pattern(branch) {
+        if !is_valid_ref_pattern(branch) {
             errors.push(crate::error::ValidationError::InvalidTriggerBranch {
                 path: format!("triggers.branches[{index}]"),
                 value: branch.clone(),
@@ -238,7 +238,7 @@ fn validate_triggers(
     let mut seen_tags = std::collections::BTreeSet::new();
     for (index, tag) in triggers.tags.iter().enumerate().take(TRIGGER_BRANCHES_MAX) {
         assert!(index < TRIGGER_BRANCHES_MAX);
-        if !is_valid_branch_pattern(tag) {
+        if !is_valid_ref_pattern(tag) {
             errors.push(crate::error::ValidationError::InvalidTriggerTag {
                 path: format!("triggers.tags[{index}]"),
                 value: tag.clone(),
@@ -638,10 +638,10 @@ const fn is_valid_url_path_byte(byte: u8) -> bool {
 }
 
 pub(crate) fn is_valid_branch(value: &str) -> bool {
-    !value.contains('*') && is_valid_branch_pattern(value)
+    !value.contains('*') && is_valid_ref_pattern(value)
 }
 
-pub(crate) fn is_valid_branch_pattern(value: &str) -> bool {
+fn is_valid_ref_pattern(value: &str) -> bool {
     if value.len() > BRANCH_MAX_LEN {
         return false;
     }

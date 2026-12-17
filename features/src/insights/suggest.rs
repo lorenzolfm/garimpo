@@ -3011,7 +3011,6 @@ mod tests {
             mode: database::types::ProjectMode::Gate,
             trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
             default_labels: database::types::ci::Labels::empty(),
-            synced_config_toml: None,
             config_override_toml: None,
             cache_name: None,
             enabled: true,

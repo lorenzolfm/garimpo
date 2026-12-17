@@ -60,6 +60,13 @@ impl ProjectMetadata {
     }
 
     #[must_use]
+    pub fn matches_github_project(&self, slug: &str, repo_url: &str) -> bool {
+        self.slug == slug
+            && crate::normalize_repo_url(&self.repo_url)
+                .is_some_and(|url| url.eq_ignore_ascii_case(repo_url))
+    }
+
+    #[must_use]
     pub fn default_branch(&self) -> &str {
         &self.default_branch
     }
@@ -72,9 +79,11 @@ impl ProjectMetadata {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct TriggerPolicy {
-    pub(crate) on_push: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) on_push: Option<bool>,
     pub(crate) on_pull_request: bool,
-    pub(crate) on_tag: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) on_tag: Option<bool>,
     pub(crate) branches: Vec<String>,
     pub(crate) tags: Vec<String>,
 }
@@ -82,7 +91,7 @@ pub struct TriggerPolicy {
 impl TriggerPolicy {
     #[must_use]
     pub const fn on_push(&self) -> bool {
-        self.on_push
+        matches!(self.on_push, Some(true))
     }
 
     #[must_use]
@@ -92,7 +101,7 @@ impl TriggerPolicy {
 
     #[must_use]
     pub const fn on_tag(&self) -> bool {
-        self.on_tag
+        matches!(self.on_tag, Some(true))
     }
 
     #[must_use]
@@ -335,11 +344,11 @@ pub(crate) struct RawProjectMetadata {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawTriggerPolicy {
     #[serde(default)]
-    pub(crate) on_push: bool,
+    pub(crate) on_push: Option<bool>,
     #[serde(default)]
     pub(crate) on_pull_request: bool,
     #[serde(default)]
-    pub(crate) on_tag: bool,
+    pub(crate) on_tag: Option<bool>,
     #[serde(default)]
     pub(crate) branches: Vec<String>,
     #[serde(default)]

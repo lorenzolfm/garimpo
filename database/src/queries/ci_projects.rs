@@ -26,7 +26,6 @@ pub struct Project {
     pub mode: crate::types::ProjectMode,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
-    pub synced_config_toml: Option<crate::types::ConfigToml>,
     pub config_override_toml: Option<crate::types::ConfigToml>,
     pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub enabled: bool,
@@ -67,7 +66,6 @@ struct ProjectRow {
     trusted_authors: Vec<Option<String>>,
     allow_forks: bool,
     default_labels: crate::types::ci::Labels,
-    synced_config_toml: Option<crate::types::ConfigToml>,
     config_override_toml: Option<crate::types::ConfigToml>,
     cache_name: Option<crate::types::nix_cache::NixCacheName>,
     enabled: bool,
@@ -92,7 +90,6 @@ impl Project {
             trusted_authors,
             allow_forks,
             default_labels,
-            synced_config_toml,
             config_override_toml,
             cache_name,
             enabled,
@@ -122,7 +119,6 @@ impl Project {
             mode: crate::types::ProjectMode::from_stored(mode),
             trust_policy,
             default_labels,
-            synced_config_toml,
             config_override_toml,
             cache_name,
             enabled,
@@ -842,6 +838,17 @@ pub async fn find_project_by_slug(
         .load_at_most_one(connection)
         .await?;
     row.map(Project::from_row).transpose()
+}
+
+pub async fn get_synced_config(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Option<crate::types::ConfigToml>, crate::Error> {
+    crate::schema::projects::table
+        .find(project_id)
+        .select(crate::schema::projects::synced_config_toml)
+        .load_one(connection)
+        .await
 }
 
 pub async fn find_project_by_github_repo_id(

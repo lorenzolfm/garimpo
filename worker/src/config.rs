@@ -431,7 +431,7 @@ impl BranchPattern {
                 reason: "pull request refs are not valid branch patterns",
             });
         }
-        if raw == "refs/" || raw == "refs/heads/" {
+        if matches!(raw, "refs/" | "refs/heads/" | "refs/tags/") {
             return Err(ConfigError::InvalidBranchPattern {
                 value: raw.to_owned(),
                 reason: "ref prefix must include a pattern",
@@ -451,15 +451,15 @@ impl BranchPattern {
             return false;
         }
         if self.0.starts_with("refs/") {
-            return glob_matches(&self.0, ref_name);
+            return project_config::glob_matches(&self.0, ref_name);
         }
         if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
-            return !branch.is_empty() && glob_matches(&self.0, branch);
+            return !branch.is_empty() && project_config::glob_matches(&self.0, branch);
         }
         if ref_name.starts_with("refs/") {
             return false;
         }
-        glob_matches(&self.0, ref_name)
+        project_config::glob_matches(&self.0, ref_name)
     }
 }
 
@@ -469,38 +469,7 @@ impl std::fmt::Display for BranchPattern {
     }
 }
 
-#[must_use]
-pub fn glob_matches(pattern: &str, text: &str) -> bool {
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
-    let mut pi = 0usize;
-    let mut ti = 0usize;
-    let mut star_pat_idx: Option<usize> = None;
-    let mut star_text_idx = 0usize;
-
-    while ti < t.len() {
-        if pi < p.len() && p[pi] == t[ti] {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == b'*' {
-            star_pat_idx = Some(pi);
-            pi += 1;
-            star_text_idx = ti;
-        } else if let Some(saved_pi) = star_pat_idx {
-            pi = saved_pi + 1;
-            star_text_idx += 1;
-            ti = star_text_idx;
-        } else {
-            return false;
-        }
-    }
-
-    while pi < p.len() && p[pi] == b'*' {
-        pi += 1;
-    }
-
-    pi == p.len()
-}
+pub use project_config::glob_matches;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -552,12 +521,37 @@ pub struct RunContext {
 impl RunContext {
     #[must_use]
     pub fn push(ref_name: impl Into<String>) -> Self {
-        Self { event: TriggerEvent::Push, ref_name: ref_name.into() }
+        let ref_name = ref_name.into();
+        let event =
+            if ref_name.starts_with("refs/tags/") { TriggerEvent::Tag } else { TriggerEvent::Push };
+        Self { event, ref_name }
     }
 
     #[must_use]
     pub fn pull_request(ref_name: impl Into<String>) -> Self {
         Self { event: TriggerEvent::PullRequest, ref_name: ref_name.into() }
+    }
+
+    pub(crate) fn matches_attic_scope(&self, patterns: &[BranchPattern]) -> bool {
+        match self.event {
+            TriggerEvent::Push => {
+                self.branch_name().is_some()
+                    && patterns.iter().any(|pattern| pattern.matches(&self.ref_name))
+            },
+            TriggerEvent::Tag => {
+                let Some(tag) = self.ref_name.strip_prefix("refs/tags/") else {
+                    return false;
+                };
+                !tag.is_empty()
+                    && patterns.iter().any(|pattern| {
+                        pattern.as_str().starts_with("refs/tags/")
+                            && pattern.matches(&self.ref_name)
+                    })
+            },
+            TriggerEvent::PullRequest | TriggerEvent::WorkflowDispatch | TriggerEvent::Schedule => {
+                false
+            },
+        }
     }
 
     #[must_use]
@@ -759,21 +753,7 @@ impl NixConfig {
 
     #[must_use]
     pub fn allows_attic_push(&self, context: &RunContext) -> bool {
-        match context.event {
-            TriggerEvent::Push => {
-                self.attic_push_branches.iter().any(|pattern| pattern.matches(&context.ref_name))
-            },
-            TriggerEvent::Tag => {
-                context.ref_name.starts_with("refs/tags/")
-                    && self.attic_push_branches.iter().any(|pattern| {
-                        pattern.as_str().starts_with("refs/tags/")
-                            && pattern.matches(&context.ref_name)
-                    })
-            },
-            TriggerEvent::PullRequest | TriggerEvent::WorkflowDispatch | TriggerEvent::Schedule => {
-                false
-            },
-        }
+        context.matches_attic_scope(&self.attic_push_branches)
     }
 
     #[must_use]
