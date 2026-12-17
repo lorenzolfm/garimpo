@@ -46,6 +46,27 @@ describe("observability client validation and previews", () => {
     assert.equal(obs.isValidLokiSelector("{}"), false);
     assert.equal(obs.isValidLokiSelector('namespace="default"'), false);
 
+    const normalizedMultiline = obs.normalizeProbeQueryInput(
+      "  sum(\r\n  rate(http_5xx[5m])\r\n)\r\n",
+    );
+    assert.equal(normalizedMultiline, "sum(\n  rate(http_5xx[5m])\n)");
+    assert.equal(obs.isValidProbeQuery(normalizedMultiline), true);
+    assert.equal(obs.isValidProbeQuery("sum(\r\n  rate(http_5xx[5m])\r\n)"), false);
+
+    const defaultThresholdProbe = obs.validateProbeDraft({
+      name: "http-5xx-rate",
+      kind: "metrics",
+      datasourceUid: "mimir",
+      query: "sum(rate(http_5xx[5m]))",
+      thresholdComparator: "",
+      thresholdValue: "",
+      windowSeconds: "900",
+      severity: "warning",
+      enabled: true,
+    });
+    assert.equal(defaultThresholdProbe.valid, true);
+    assert.match(defaultThresholdProbe.summary, /default \(> 0\)/);
+
     assert.equal(
       obs.buildEffectiveLokiSelector("prod", ["api.v1", "worker"], null),
       '{namespace="prod", service_name=~"api\\.v1|worker"}',
@@ -156,9 +177,13 @@ describe("/projects/[slug]/observability SSR rendering", () => {
 
     assert.match(body, /Runtime LGTM Scope/);
     assert.match(body, /Effective Loki Selector Preview/);
+    assert.match(body, /value="prod-ci"/);
+    assert.match(body, /value="garimpo, garimpo-web"/);
+    assert.match(body, /service_name=~.*garimpo\|garimpo-web/);
     assert.match(body, /outbox-dead/);
     assert.match(body, /garimpo_outbox/);
     assert.match(body, /Probe Preview/);
+    assert.doesNotMatch(body, /Set both threshold comparator and numeric value/);
     const thTags = body.match(/<th\b[^>]*>/g) ?? [];
     assert.ok(thTags.length >= 6, "expected table headers");
     for (const tag of thTags) {

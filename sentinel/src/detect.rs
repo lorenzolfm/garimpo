@@ -490,6 +490,7 @@ pub fn project_metric(
     spec: &ProjectProbeContext,
     samples: &[crate::sources::Sample],
 ) -> Vec<crate::finding::Finding> {
+    assert!(spec.threshold.is_finite());
     let mut findings = Vec::new();
     for sample in samples {
         if !spec.comparison.breaches(sample.value, spec.threshold) {
@@ -566,7 +567,9 @@ pub fn project_log_metric(
     spec: &ProjectProbeContext,
     samples: &[crate::sources::Sample],
 ) -> Vec<crate::finding::Finding> {
-    let window_minutes = (spec.window_seconds / 60).max(1);
+    assert!(spec.threshold.is_finite());
+    assert!(spec.window_seconds >= 60);
+    let window_minutes = spec.window_seconds / 60;
     let mut findings = Vec::new();
     for sample in samples {
         if !spec.comparison.breaches(sample.value, spec.threshold) {
@@ -623,6 +626,8 @@ pub fn project_tempo_traces(
     spec: &ProjectProbeContext,
     traces: &[crate::sources::TraceSummary],
 ) -> Vec<crate::finding::Finding> {
+    assert!(spec.threshold.is_finite());
+    assert!(traces.len() <= crate::sources::TRACES_MAX);
     let count = u32::try_from(traces.len()).unwrap_or(u32::MAX);
     let value = f64::from(count);
     if !spec.comparison.breaches(value, spec.threshold) {
@@ -692,6 +697,7 @@ pub fn project_mimir_traces(
     spec: &ProjectProbeContext,
     samples: &[crate::sources::Sample],
 ) -> Vec<crate::finding::Finding> {
+    assert!(spec.threshold.is_finite());
     let mut findings = Vec::new();
     for sample in samples {
         if !spec.comparison.breaches(sample.value, spec.threshold) {

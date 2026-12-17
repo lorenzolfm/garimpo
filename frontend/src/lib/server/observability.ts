@@ -9,6 +9,7 @@ import {
 } from "$lib/proto/garimpo/v1/observability";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import {
+  OBSERVABILITY_SERVICE_NAMES_MAX,
   OBSERVABILITY_WINDOW_SECONDS_MAX,
   OBSERVABILITY_WINDOW_SECONDS_MIN,
   PROJECT_PROBES_MAX,
@@ -188,14 +189,25 @@ export function probeView(raw: ProjectProbe): ProjectProbeView {
   ) {
     throw new InvalidResponseError(`ProjectProbe ${raw.publicId} has invalid window_seconds`);
   }
+  const kind = probeKindFromProto(raw.kind);
+  const datasourceUid = datasourceFromProto(raw.datasourceUid);
+  if (!isAllowedDatasource(kind, datasourceUid)) {
+    throw new InvalidResponseError(
+      `ProjectProbe ${raw.publicId} has incompatible datasource ${datasourceUid} for ${kind}`,
+    );
+  }
+  const threshold = thresholdFromProto(raw.threshold);
+  if (kind === "logs" && threshold !== null) {
+    throw new InvalidResponseError(`ProjectProbe ${raw.publicId} logs probe has a threshold`);
+  }
   return {
     publicId: raw.publicId,
     projectPublicId: raw.projectPublicId,
     name: raw.name,
-    kind: probeKindFromProto(raw.kind),
-    datasourceUid: datasourceFromProto(raw.datasourceUid),
+    kind,
+    datasourceUid,
     query: raw.query,
-    threshold: thresholdFromProto(raw.threshold),
+    threshold,
     windowSeconds: raw.windowSeconds,
     severity: severityFromProto(raw.severity),
     enabled: raw.enabled,
@@ -241,8 +253,15 @@ export async function setProjectObservability(
     isValidKubernetesNamespace(input.namespace),
     "setProjectObservability requires a valid Kubernetes namespace",
   );
+  invariant(
+    input.serviceNames.length <= OBSERVABILITY_SERVICE_NAMES_MAX,
+    "setProjectObservability exceeds maximum service_names",
+  );
+  const seenServices = new Set<string>();
   for (const name of input.serviceNames) {
     invariant(isValidServiceName(name), `invalid service name ${name}`);
+    invariant(!seenServices.has(name), `duplicate service name ${name}`);
+    seenServices.add(name);
   }
   if (input.lokiSelector !== null) {
     invariant(isValidLokiSelector(input.lokiSelector), "invalid loki_selector override");

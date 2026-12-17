@@ -10,13 +10,18 @@ pub enum ProbeLookup {
     Name(database::types::sentinel::SentinelProbeName),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredProjectObservability {
+    pub row: database::queries::observability::ProjectObservabilityRow,
+    pub effective_loki_selector: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectObservabilityView {
     pub project_id: database::types::ProjectId,
     pub project_public_id: database::types::Uuidv7,
     pub project_slug: database::types::ProjectSlug,
-    pub observability: Option<database::queries::observability::ProjectObservabilityRow>,
-    pub effective_loki_selector: Option<String>,
+    pub observability: Option<ConfiguredProjectObservability>,
     pub probes: Vec<database::queries::observability::ProjectProbeRow>,
 }
 
@@ -189,8 +194,12 @@ pub async fn get_project_observability_in_tx(
         return Ok(GetProjectObservabilityOutcome::ProjectNotFound);
     };
     let observability =
-        database::queries::observability::get_project_observability(connection, project.id).await?;
-    let effective = observability.as_ref().map(effective_loki_selector);
+        database::queries::observability::get_project_observability(connection, project.id)
+            .await?
+            .map(|row| {
+                let effective_loki_selector = effective_loki_selector(&row);
+                ConfiguredProjectObservability { row, effective_loki_selector }
+            });
     let probes =
         database::queries::observability::list_project_probes(connection, project.id).await?;
     Ok(GetProjectObservabilityOutcome::Found(Box::new(ProjectObservabilityView {
@@ -198,7 +207,6 @@ pub async fn get_project_observability_in_tx(
         project_public_id: project.public_id,
         project_slug: project.slug,
         observability,
-        effective_loki_selector: effective,
         probes,
     })))
 }
@@ -254,6 +262,10 @@ pub async fn upsert_project_probe_in_tx(
     project_id: database::types::ProjectId,
     request: &UpsertProjectProbeRequest,
 ) -> Result<UpsertProbeTxOutcome, database::Error> {
+    let locked =
+        database::queries::observability::lock_project_for_probe_write(connection, project_id)
+            .await?;
+    assert!(locked, "caller resolved project before upsert_project_probe_in_tx");
     let params = database::queries::observability::UpsertProjectProbeParams {
         name: request.name.clone(),
         spec: request.spec.clone(),
@@ -374,26 +386,24 @@ pub async fn delete_project_probe_in_tx(
     project_id: database::types::ProjectId,
     probe_lookup: &ProbeLookup,
 ) -> Result<DeleteProbeTxOutcome, database::Error> {
-    let existing = match probe_lookup {
+    let deleted = match probe_lookup {
         ProbeLookup::PublicId(public_id) => {
-            database::queries::observability::get_project_probe_by_public_id(connection, *public_id)
-                .await?
-                .filter(|row| row.project_id == project_id)
+            database::queries::observability::delete_project_probe_by_project_and_public_id(
+                connection, project_id, *public_id,
+            )
+            .await?
         },
         ProbeLookup::Name(name) => {
-            database::queries::observability::get_project_probe_by_name(
+            database::queries::observability::delete_project_probe_by_project_and_name(
                 connection, project_id, name,
             )
             .await?
         },
     };
-    let Some(existing) = existing else {
-        return Ok(DeleteProbeTxOutcome::NotFound);
-    };
-    let deleted =
-        database::queries::observability::delete_project_probe_by_id(connection, existing.id)
-            .await?;
-    Ok(DeleteProbeTxOutcome::Deleted(deleted))
+    Ok(match deleted {
+        Some(probe) => DeleteProbeTxOutcome::Deleted(probe),
+        None => DeleteProbeTxOutcome::NotFound,
+    })
 }
 
 pub async fn delete_project_probe(
@@ -422,7 +432,7 @@ pub async fn delete_project_probe_by_public_id(
     probe_public_id: database::types::Uuidv7,
 ) -> Result<DeleteProbeByIdOutcome, database::Error> {
     pool.write(async move |connection| {
-        let Some(existing) = database::queries::observability::get_project_probe_by_public_id(
+        let Some(deleted) = database::queries::observability::delete_project_probe_by_public_id(
             connection,
             probe_public_id,
         )
@@ -430,9 +440,6 @@ pub async fn delete_project_probe_by_public_id(
         else {
             return Ok(DeleteProbeByIdOutcome::NotFound);
         };
-        let deleted =
-            database::queries::observability::delete_project_probe_by_id(connection, existing.id)
-                .await?;
         let project =
             database::queries::mcp_read::get_project_ref_by_id(connection, deleted.project_id)
                 .await?;

@@ -619,12 +619,22 @@ async fn apply(
             else {
                 return Ok(WriteOutcome::NotFound("project not found"));
             };
-            let outcome = crate::observability::upsert_project_probe_in_tx(
+            let outcome = match crate::observability::upsert_project_probe_in_tx(
                 connection,
                 project.id,
                 &req.request,
             )
-            .await?;
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) if database::queries::observability::is_probe_name_conflict(&error) => {
+                    crate::observability::UpsertProbeTxOutcome::NameConflict
+                },
+                Err(error) if database::queries::observability::is_probe_limit_exceeded(&error) => {
+                    crate::observability::UpsertProbeTxOutcome::TooManyProbes
+                },
+                Err(error) => return Err(error),
+            };
             Ok(match outcome {
                 crate::observability::UpsertProbeTxOutcome::Saved { probe, created } => {
                     WriteOutcome::ProbeUpserted {

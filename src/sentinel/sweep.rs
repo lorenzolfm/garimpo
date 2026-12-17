@@ -193,26 +193,43 @@ async fn observe_log_probe(
     }
 }
 
+fn tempo_search_limit(threshold: f64) -> u32 {
+    assert!(threshold.is_finite());
+    let max_traces = u32::try_from(sentinel::sources::TRACES_MAX)
+        .unwrap_or_else(|_| unreachable!("TRACES_MAX fits in u32"));
+    assert!(TEMPO_SEARCH_LIMIT <= max_traces);
+    if threshold < f64::from(TEMPO_SEARCH_LIMIT) { TEMPO_SEARCH_LIMIT } else { max_traces }
+}
+
 async fn observe_project_probe(
     target: features::sentinel::observability::ProjectProbeTarget,
     grafana: crate::sentinel::grafana::Grafana,
     limit: std::sync::Arc<tokio::sync::Semaphore>,
     now: time::OffsetDateTime,
 ) -> Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)> {
-    let context = sentinel::detect::ProjectProbeContext {
-        project_slug: target.project_slug.clone(),
-        project_repo: target.project_repo.clone(),
-        probe_name: target.probe_name.clone(),
-        datasource_uid: target.datasource_uid.clone(),
-        query: target.query.clone(),
-        comparison: target.comparison,
-        threshold: target.threshold,
-        window_seconds: target.window_seconds,
-        severity: target.severity,
-        default_subject: target.default_subject.clone(),
+    let window_seconds = u32::try_from(target.window_seconds.get())
+        .unwrap_or_else(|_| unreachable!("ObservabilityWindowSeconds is positive"));
+    let window_minutes = target.window_seconds.window_minutes();
+    let make_context = |comparison: sentinel::config::Comparison, threshold: f64| {
+        sentinel::detect::ProjectProbeContext {
+            project_slug: target.project_slug.clone(),
+            project_repo: target.project_repo.clone(),
+            probe_name: target.probe_name.clone(),
+            datasource_uid: target.datasource_uid.clone(),
+            query: target.query.clone(),
+            comparison,
+            threshold,
+            window_seconds,
+            severity: target.severity,
+            default_subject: target.default_subject.clone(),
+        }
     };
-    match target.kind {
-        database::types::observability::ProjectProbeKind::Metrics => {
+    match target.dispatch {
+        features::sentinel::observability::ProjectProbeDispatch::Metrics {
+            comparison,
+            threshold,
+        } => {
+            let context = make_context(comparison, threshold);
             let permit = acquire_permit(&limit).await;
             let result =
                 grafana.prometheus_instant(&target.datasource_uid, &target.query, now).await;
@@ -222,9 +239,8 @@ async fn observe_project_probe(
                 Err(error) => Err((target.probe_name, error.to_string())),
             }
         },
-        database::types::observability::ProjectProbeKind::Logs => {
+        features::sentinel::observability::ProjectProbeDispatch::Logs => {
             if let Ok(selector) = sentinel::config::StreamSelector::parse(&target.query) {
-                let window_minutes = (target.window_seconds / 60).max(1);
                 let log_probe = sentinel::config::LogProbe::for_project(
                     target.probe_name.clone(),
                     target.datasource_uid,
@@ -246,8 +262,8 @@ async fn observe_project_probe(
                     Err(error) => Err((target.probe_name, error.to_string())),
                 }
             } else {
+                let context = make_context(sentinel::config::Comparison::Above, 0.0);
                 let query = if target.query.starts_with('{') {
-                    let window_minutes = (target.window_seconds / 60).max(1);
                     format!(
                         "sum by (service_name) (count_over_time({} [{window_minutes}m]))",
                         target.query
@@ -264,33 +280,40 @@ async fn observe_project_probe(
                 }
             }
         },
-        database::types::observability::ProjectProbeKind::Traces => {
-            if target.datasource_uid.as_str() == "tempo" {
-                let start = now - time::Duration::seconds(i64::from(target.window_seconds));
-                let permit = acquire_permit(&limit).await;
-                let result = grafana
-                    .tempo_search(
-                        &target.datasource_uid,
-                        &target.query,
-                        start,
-                        now,
-                        TEMPO_SEARCH_LIMIT,
-                    )
-                    .await;
-                drop(permit);
-                match result {
-                    Ok(traces) => Ok(sentinel::detect::project_tempo_traces(&context, &traces)),
-                    Err(error) => Err((target.probe_name, error.to_string())),
-                }
-            } else {
-                let permit = acquire_permit(&limit).await;
-                let result =
-                    grafana.prometheus_instant(&target.datasource_uid, &target.query, now).await;
-                drop(permit);
-                match result {
-                    Ok(samples) => Ok(sentinel::detect::project_mimir_traces(&context, &samples)),
-                    Err(error) => Err((target.probe_name, error.to_string())),
-                }
+        features::sentinel::observability::ProjectProbeDispatch::TracesTempo {
+            comparison,
+            threshold,
+        } => {
+            let context = make_context(comparison, threshold);
+            let start = now - time::Duration::seconds(i64::from(window_seconds));
+            let permit = acquire_permit(&limit).await;
+            let result = grafana
+                .tempo_search(
+                    &target.datasource_uid,
+                    &target.query,
+                    start,
+                    now,
+                    tempo_search_limit(threshold),
+                )
+                .await;
+            drop(permit);
+            match result {
+                Ok(traces) => Ok(sentinel::detect::project_tempo_traces(&context, &traces)),
+                Err(error) => Err((target.probe_name, error.to_string())),
+            }
+        },
+        features::sentinel::observability::ProjectProbeDispatch::TracesMimir {
+            comparison,
+            threshold,
+        } => {
+            let context = make_context(comparison, threshold);
+            let permit = acquire_permit(&limit).await;
+            let result =
+                grafana.prometheus_instant(&target.datasource_uid, &target.query, now).await;
+            drop(permit);
+            match result {
+                Ok(samples) => Ok(sentinel::detect::project_mimir_traces(&context, &samples)),
+                Err(error) => Err((target.probe_name, error.to_string())),
             }
         },
     }
@@ -587,33 +610,23 @@ pub async fn sweep(
 ) -> Result<Outcome, Error> {
     budget.clamp_limit(config.policy().max_model_calls_per_day());
     assert!(budget.limit() <= config.policy().max_model_calls_per_day());
-    let (tests, db_probes) = match clients.pool {
+    let tests = match clients.pool {
         Some(pool) => {
-            let tests = features::sentinel::signals::load(pool, config, true)
-                .await
-                .map_err(Error::Projects)?;
-            let db_probes = features::sentinel::observability::load_active_probes(pool)
-                .await
-                .map_err(Error::Projects)?;
-            (tests, db_probes)
+            features::sentinel::signals::load(pool, config, true).await.map_err(Error::Projects)?
         },
-        None if config.test_probes().is_empty() => (
-            features::sentinel::signals::Observations::default(),
-            features::sentinel::observability::LoadedProjectProbes::default(),
-        ),
+        None if config.test_probes().is_empty() => {
+            features::sentinel::signals::Observations::default()
+        },
         None => return Err(Error::Projects("test probes require DATABASE_URL".to_owned())),
     };
-    let project_probe_count = db_probes.probes.len();
-    let mut project_repos = tests.repos;
-    project_repos.extend(db_probes.repos);
+    let project_probe_count = tests.project_probes.len();
     let (mut observed, project_observed, ledger_result) = tokio::join!(
         observe(config, clients.grafana, now),
-        observe_project_probes(db_probes.probes, clients.grafana, now),
-        fetch_ledger(config, clients.github, clients.login, project_repos),
+        observe_project_probes(tests.project_probes, clients.grafana, now),
+        fetch_ledger(config, clients.github, clients.login, tests.repos),
     );
     observed.findings.extend(project_observed.findings);
     observed.failures.extend(project_observed.failures);
-    observed.failures.extend(db_probes.failures);
     observed.findings.extend(tests.findings);
     observed.failures.extend(tests.failures);
     writeln!(

@@ -450,8 +450,10 @@ impl ObservabilityWindowSeconds {
 
     #[must_use]
     pub const fn window_minutes(self) -> u32 {
+        assert!(self.0 >= OBSERVABILITY_WINDOW_SECONDS_MIN);
         let minutes = self.0 / 60;
-        if minutes < 1 { 1 } else { minutes.cast_unsigned() }
+        assert!(minutes >= 1);
+        minutes.cast_unsigned()
     }
 }
 
@@ -514,12 +516,92 @@ impl ProbeThreshold {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceProbeDatasource {
+    Tempo,
+    Mimir,
+}
+
+impl TraceProbeDatasource {
+    #[must_use]
+    pub const fn as_datasource_uid(self) -> ObservabilityDatasourceUid {
+        match self {
+            Self::Tempo => ObservabilityDatasourceUid::Tempo,
+            Self::Mimir => ObservabilityDatasourceUid::Mimir,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProbeExecutionSpec {
+    Metrics { threshold: Option<ProbeThreshold> },
+    Logs,
+    Traces { datasource: TraceProbeDatasource, threshold: Option<ProbeThreshold> },
+}
+
+impl ProbeExecutionSpec {
+    pub const fn try_new(
+        kind: ProjectProbeKind,
+        datasource_uid: ObservabilityDatasourceUid,
+        threshold: Option<ProbeThreshold>,
+    ) -> Result<Self, ObservabilityValueError> {
+        match (kind, datasource_uid, threshold) {
+            (ProjectProbeKind::Metrics, ObservabilityDatasourceUid::Mimir, threshold) => {
+                Ok(Self::Metrics { threshold })
+            },
+            (ProjectProbeKind::Metrics, _, _) => {
+                Err(ObservabilityValueError("metrics probes require datasource_uid 'mimir'"))
+            },
+            (ProjectProbeKind::Logs, ObservabilityDatasourceUid::Loki, None) => Ok(Self::Logs),
+            (ProjectProbeKind::Logs, ObservabilityDatasourceUid::Loki, Some(_)) => {
+                Err(ObservabilityValueError("logs probes do not accept a numeric threshold"))
+            },
+            (ProjectProbeKind::Logs, _, _) => {
+                Err(ObservabilityValueError("logs probes require datasource_uid 'loki'"))
+            },
+            (ProjectProbeKind::Traces, ObservabilityDatasourceUid::Tempo, threshold) => {
+                Ok(Self::Traces { datasource: TraceProbeDatasource::Tempo, threshold })
+            },
+            (ProjectProbeKind::Traces, ObservabilityDatasourceUid::Mimir, threshold) => {
+                Ok(Self::Traces { datasource: TraceProbeDatasource::Mimir, threshold })
+            },
+            (ProjectProbeKind::Traces, ObservabilityDatasourceUid::Loki, _) => Err(
+                ObservabilityValueError("traces probes require datasource_uid 'tempo' or 'mimir'"),
+            ),
+        }
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> ProjectProbeKind {
+        match self {
+            Self::Metrics { .. } => ProjectProbeKind::Metrics,
+            Self::Logs => ProjectProbeKind::Logs,
+            Self::Traces { .. } => ProjectProbeKind::Traces,
+        }
+    }
+
+    #[must_use]
+    pub const fn datasource_uid(self) -> ObservabilityDatasourceUid {
+        match self {
+            Self::Metrics { .. } => ObservabilityDatasourceUid::Mimir,
+            Self::Logs => ObservabilityDatasourceUid::Loki,
+            Self::Traces { datasource, .. } => datasource.as_datasource_uid(),
+        }
+    }
+
+    #[must_use]
+    pub const fn threshold(self) -> Option<ProbeThreshold> {
+        match self {
+            Self::Metrics { threshold } | Self::Traces { threshold, .. } => threshold,
+            Self::Logs => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ValidatedProbeSpec {
-    kind: ProjectProbeKind,
-    datasource_uid: ObservabilityDatasourceUid,
+    execution: ProbeExecutionSpec,
     query: ObservabilityProbeQuery,
-    threshold: Option<ProbeThreshold>,
     window_seconds: ObservabilityWindowSeconds,
     severity: ProjectProbeSeverity,
 }
@@ -533,29 +615,23 @@ impl ValidatedProbeSpec {
         window_seconds: ObservabilityWindowSeconds,
         severity: ProjectProbeSeverity,
     ) -> Result<Self, ObservabilityValueError> {
-        if !kind.allows_datasource(datasource_uid) {
-            return Err(ObservabilityValueError(match kind {
-                ProjectProbeKind::Metrics => "metrics probes require datasource_uid 'mimir'",
-                ProjectProbeKind::Logs => "logs probes require datasource_uid 'loki'",
-                ProjectProbeKind::Traces => {
-                    "traces probes require datasource_uid 'tempo' or 'mimir'"
-                },
-            }));
-        }
-        if threshold.is_some() && !kind.allows_threshold() {
-            return Err(ObservabilityValueError("logs probes do not accept a numeric threshold"));
-        }
-        Ok(Self { kind, datasource_uid, query, threshold, window_seconds, severity })
+        let execution = ProbeExecutionSpec::try_new(kind, datasource_uid, threshold)?;
+        Ok(Self { execution, query, window_seconds, severity })
+    }
+
+    #[must_use]
+    pub const fn execution(&self) -> ProbeExecutionSpec {
+        self.execution
     }
 
     #[must_use]
     pub const fn kind(&self) -> ProjectProbeKind {
-        self.kind
+        self.execution.kind()
     }
 
     #[must_use]
     pub const fn datasource_uid(&self) -> ObservabilityDatasourceUid {
-        self.datasource_uid
+        self.execution.datasource_uid()
     }
 
     #[must_use]
@@ -565,7 +641,7 @@ impl ValidatedProbeSpec {
 
     #[must_use]
     pub const fn threshold(&self) -> Option<ProbeThreshold> {
-        self.threshold
+        self.execution.threshold()
     }
 
     #[must_use]

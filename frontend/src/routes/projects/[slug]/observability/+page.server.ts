@@ -13,6 +13,7 @@ import {
   isValidProbeQuery,
   isValidServiceName,
   isValidUuid,
+  normalizeProbeQueryInput,
   parseServiceNamesInput,
   type ObservabilityDatasourceUidName,
   type ProbeThresholdComparatorName,
@@ -167,7 +168,7 @@ export const actions: Actions = {
     const name = readFormString(form, "name").trim();
     const kindRaw = readFormString(form, "kind").trim();
     const datasourceRaw = readFormString(form, "datasourceUid").trim();
-    const query = readFormString(form, "query").trim();
+    const query = normalizeProbeQueryInput(readFormString(form, "query"));
     const comparatorRaw = readFormString(form, "thresholdComparator").trim();
     const thresholdValueRaw = readFormString(form, "thresholdValue").trim();
     const windowRaw = readFormString(form, "windowSeconds").trim();
@@ -292,6 +293,10 @@ export const actions: Actions = {
 
   toggleProbe: async (event) => {
     const session = requireAuthenticatedSession(event.locals);
+    const slug = event.params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { probeListError: "Unknown project." });
+    }
     const form = await event.request.formData();
     const probePublicId = readFormString(form, "probePublicId").trim();
     const enabledRaw = readFormString(form, "enabled").trim();
@@ -299,6 +304,10 @@ export const actions: Actions = {
       return fail(400, { probeListError: "Invalid toggle request." });
     }
     try {
+      const current = await getProjectObservabilityBySlug(slug);
+      if (!current.probes.some((probe) => probe.publicId === probePublicId)) {
+        return fail(404, { probeListError: "Probe not found in this project." });
+      }
       const updated = await setProjectProbeEnabled(
         session.token,
         probePublicId,
@@ -317,12 +326,20 @@ export const actions: Actions = {
 
   deleteProbe: async (event) => {
     const session = requireAuthenticatedSession(event.locals);
+    const slug = event.params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { probeListError: "Unknown project." });
+    }
     const form = await event.request.formData();
     const probePublicId = readFormString(form, "probePublicId").trim();
     if (!isValidUuid(probePublicId)) {
       return fail(400, { probeListError: "Invalid probe identifier." });
     }
     try {
+      const current = await getProjectObservabilityBySlug(slug);
+      if (!current.probes.some((probe) => probe.publicId === probePublicId)) {
+        return fail(404, { probeListError: "Probe not found in this project." });
+      }
       const deleted = await deleteProjectProbe(session.token, probePublicId);
       return {
         probeListMessage: `Deleted probe "${deleted.name}".`,

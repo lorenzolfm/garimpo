@@ -329,12 +329,13 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
                 .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
             features::observability::GetProjectObservabilityOutcome::Found(view) => {
-                let observability = view.observability.as_ref().map(|row| {
-                    let effective = view
-                        .effective_loki_selector
-                        .clone()
-                        .unwrap_or_else(|| features::observability::effective_loki_selector(row));
-                    proto_observability(view.project_public_id, &view.project_slug, row, effective)
+                let observability = view.observability.as_ref().map(|configured| {
+                    proto_observability(
+                        view.project_public_id,
+                        &view.project_slug,
+                        &configured.row,
+                        configured.effective_loki_selector.clone(),
+                    )
                 });
                 let probes = view
                     .probes
@@ -405,8 +406,6 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             let loki_selector = req
                 .loki_selector
                 .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
                 .map(database::types::observability::ObservabilityLokiSelector::parse_trimmed)
                 .transpose()
                 .map_err(|error| {
@@ -415,9 +414,9 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             let tempo_service = req
                 .tempo_service
                 .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::parse::<database::types::observability::ObservabilityServiceName>)
+                .map(|raw| {
+                    raw.trim().parse::<database::types::observability::ObservabilityServiceName>()
+                })
                 .transpose()
                 .map_err(|error| {
                     tonic::Status::invalid_argument(format!("tempo_service: {error}"))
@@ -505,9 +504,7 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             let probe_public_id = req
                 .probe_public_id
                 .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(|raw| crate::grpc::domain::parse_uuid("probe_public_id", raw))
+                .map(|raw| crate::grpc::domain::parse_uuid("probe_public_id", raw.trim()))
                 .transpose()?;
             let name = req
                 .name
@@ -555,6 +552,11 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             .map_err(|error| {
                 if database::queries::observability::is_probe_name_conflict(&error) {
                     tonic::Status::already_exists("a probe with that name already exists")
+                } else if database::queries::observability::is_probe_limit_exceeded(&error) {
+                    tonic::Status::resource_exhausted(format!(
+                        "project reached maximum of {} observability probes",
+                        database::types::observability::PROJECT_PROBES_MAX
+                    ))
                 } else {
                     crate::grpc::database_status(&error)
                 }

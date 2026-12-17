@@ -152,6 +152,10 @@ export function isValidLokiSelector(value: string): boolean {
   return trimmed.slice(1, -1).trim().length > 0;
 }
 
+export function normalizeProbeQueryInput(value: string): string {
+  return value.replaceAll("\r\n", "\n").trim();
+}
+
 export function isValidProbeQuery(value: string): boolean {
   const trimmed = value.trim();
   if (trimmed.length === 0 || utf8ByteLength(trimmed) > OBSERVABILITY_PROBE_QUERY_MAX_BYTES) {

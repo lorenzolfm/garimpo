@@ -2350,11 +2350,11 @@ pub(crate) async fn execute(
                     Err(ToolCallError::NotFound("project not found".to_owned()))
                 },
                 features::observability::GetProjectObservabilityOutcome::Found(view) => {
-                    let observability = view.observability.as_ref().map(|row| {
-                        let effective = view.effective_loki_selector.clone().unwrap_or_else(|| {
-                            features::observability::effective_loki_selector(row)
-                        });
-                        map_observability_row(row, effective)
+                    let observability = view.observability.as_ref().map(|configured| {
+                        map_observability_row(
+                            &configured.row,
+                            configured.effective_loki_selector.clone(),
+                        )
                     });
                     let probes = view.probes.iter().map(map_probe_row).collect();
                     let output = GetProjectObservabilityOutput {
@@ -2479,17 +2479,15 @@ fn parse_write(
             let loki_selector = args
                 .loki_selector
                 .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
                 .map(database::types::observability::ObservabilityLokiSelector::parse_trimmed)
                 .transpose()
                 .map_err(|error| Some(format!("loki_selector: {error}")))?;
             let tempo_service = args
                 .tempo_service
                 .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::parse::<database::types::observability::ObservabilityServiceName>)
+                .map(|raw| {
+                    raw.trim().parse::<database::types::observability::ObservabilityServiceName>()
+                })
                 .transpose()
                 .map_err(|error| Some(format!("tempo_service: {error}")))?;
             Ok(features::mcp::WriteRequest::SetProjectObservability(Box::new(
@@ -2515,10 +2513,9 @@ fn parse_write(
             let probe_public_id = args
                 .probe_id
                 .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
                 .map(|raw| {
-                    raw.parse::<database::types::Uuidv7>()
+                    raw.trim()
+                        .parse::<database::types::Uuidv7>()
                         .map_err(|error| Some(format!("probe_id must be a UUIDv7: {error}")))
                 })
                 .transpose()?;
@@ -2532,11 +2529,12 @@ fn parse_write(
                 .trim()
                 .parse::<database::types::observability::ProjectProbeKind>()
                 .map_err(|error| Some(format!("kind: {error}")))?;
-            let datasource_uid = match args.datasource_uid.as_deref().map(str::trim) {
-                Some(raw) if !raw.is_empty() => raw
+            let datasource_uid = match args.datasource_uid.as_deref() {
+                Some(raw) => raw
+                    .trim()
                     .parse::<database::types::observability::ObservabilityDatasourceUid>()
                     .map_err(|error| Some(format!("datasource_uid: {error}")))?,
-                _ => kind.default_datasource_uid(),
+                None => kind.default_datasource_uid(),
             };
             let query =
                 database::types::observability::ObservabilityProbeQuery::parse_trimmed(&args.query)
@@ -2558,11 +2556,12 @@ fn parse_write(
                     .map_err(|error| Some(format!("window_seconds: {error}")))?,
                 None => database::types::observability::ObservabilityWindowSeconds::DEFAULT,
             };
-            let severity = match args.severity.as_deref().map(str::trim) {
-                Some(raw) if !raw.is_empty() => raw
+            let severity = match args.severity.as_deref() {
+                Some(raw) => raw
+                    .trim()
                     .parse::<database::types::observability::ProjectProbeSeverity>()
                     .map_err(|error| Some(format!("severity: {error}")))?,
-                _ => database::types::observability::ProjectProbeSeverity::Warning,
+                None => database::types::observability::ProjectProbeSeverity::Warning,
             };
             let spec = database::types::observability::ValidatedProbeSpec::try_new(
                 kind,
@@ -2592,17 +2591,16 @@ fn parse_write(
                 ToolCallError::InvalidArguments(message) => Some(message),
                 _ => None,
             })?;
-            let probe = match (
-                args.probe_id.as_deref().map(str::trim).filter(|value| !value.is_empty()),
-                args.name.as_deref().map(str::trim).filter(|value| !value.is_empty()),
-            ) {
+            let probe = match (args.probe_id.as_deref(), args.name.as_deref()) {
                 (Some(raw_id), None) => features::observability::ProbeLookup::PublicId(
                     raw_id
+                        .trim()
                         .parse::<database::types::Uuidv7>()
                         .map_err(|error| Some(format!("probe_id must be a UUIDv7: {error}")))?,
                 ),
                 (None, Some(raw_name)) => features::observability::ProbeLookup::Name(
                     raw_name
+                        .trim()
                         .parse::<database::types::sentinel::SentinelProbeName>()
                         .map_err(|error| Some(format!("name: {error}")))?,
                 ),

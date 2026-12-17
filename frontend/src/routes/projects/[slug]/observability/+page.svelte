@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { untrack } from "svelte";
   import {
     AlertBanner,
     Button,
@@ -69,11 +70,23 @@
     return form.probeValues as ProbeFormValues;
   });
 
-  let scopeNamespace = $state("default");
-  let scopeServiceNames = $state("");
-  let scopeLokiSelector = $state("");
-  let scopeTempoService = $state("");
-  let scopeEnabled = $state(true);
+  let scopeNamespace = $state(
+    untrack(() => formScopeValues?.namespace ?? data.observability?.namespace ?? "default"),
+  );
+  let scopeServiceNames = $state(
+    untrack(
+      () => formScopeValues?.serviceNames ?? (data.observability?.serviceNames ?? []).join(", "),
+    ),
+  );
+  let scopeLokiSelector = $state(
+    untrack(() => formScopeValues?.lokiSelector ?? data.observability?.lokiSelector ?? ""),
+  );
+  let scopeTempoService = $state(
+    untrack(() => formScopeValues?.tempoService ?? data.observability?.tempoService ?? ""),
+  );
+  let scopeEnabled = $state(
+    untrack(() => formScopeValues?.enabled ?? data.observability?.enabled ?? true),
+  );
 
   $effect(() => {
     scopeNamespace = formScopeValues?.namespace ?? data.observability?.namespace ?? "default";
@@ -93,18 +106,33 @@
     ),
   );
 
-  let editingProbeId = $state("");
-  let probeName = $state("");
-  let probeKind = $state<ProjectProbeKindName>("metrics");
-  let probeDatasource = $state<ObservabilityDatasourceUidName>("mimir");
-  let probeQuery = $state("");
-  let probeComparator = $state("gt");
-  let probeThresholdValue = $state("");
-  let probeWindowSeconds = $state(String(OBSERVABILITY_WINDOW_SECONDS_DEFAULT));
-  let probeSeverity = $state<ProjectProbeSeverityName>("warning");
-  let probeEnabled = $state(true);
+  let editingProbeId = $state(untrack(() => formProbeValues?.probePublicId ?? ""));
+  let probeName = $state(untrack(() => formProbeValues?.name ?? ""));
+  let probeKind = $state<ProjectProbeKindName>(
+    untrack(() => (formProbeValues?.kind as ProjectProbeKindName | undefined) ?? "metrics"),
+  );
+  let probeDatasource = $state<ObservabilityDatasourceUidName>(
+    untrack(
+      () =>
+        (formProbeValues?.datasourceUid as ObservabilityDatasourceUidName | undefined) ?? "mimir",
+    ),
+  );
+  let probeQuery = $state(untrack(() => formProbeValues?.query ?? ""));
+  let probeComparator = $state(untrack(() => formProbeValues?.thresholdComparator ?? ""));
+  let probeThresholdValue = $state(untrack(() => formProbeValues?.thresholdValue ?? ""));
+  let probeWindowSeconds = $state(
+    untrack(() => formProbeValues?.windowSeconds ?? String(OBSERVABILITY_WINDOW_SECONDS_DEFAULT)),
+  );
+  let probeSeverity = $state<ProjectProbeSeverityName>(
+    untrack(() => (formProbeValues?.severity as ProjectProbeSeverityName | undefined) ?? "warning"),
+  );
+  let probeEnabled = $state(untrack(() => formProbeValues?.enabled ?? true));
 
   $effect(() => {
+    if (form && "probeSaved" in form && form.probeSaved) {
+      resetProbeForm();
+      return;
+    }
     if (!formProbeValues) {
       return;
     }
@@ -143,8 +171,6 @@
     if (probeKind === "logs") {
       probeComparator = "";
       probeThresholdValue = "";
-    } else if (probeComparator === "") {
-      probeComparator = "gt";
     }
   }
 
@@ -167,7 +193,7 @@
     probeKind = "metrics";
     probeDatasource = "mimir";
     probeQuery = "";
-    probeComparator = "gt";
+    probeComparator = "";
     probeThresholdValue = "";
     probeWindowSeconds = String(OBSERVABILITY_WINDOW_SECONDS_DEFAULT);
     probeSeverity = "warning";

@@ -1,19 +1,20 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
+use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pair_not_equal!(crate::schema::project_probes::table, crate::schema::projects::table);
+pair_not_equal!(crate::schema::project_observability::table, crate::schema::projects::table);
+pair_not_equal!(crate::schema::project_probes::table, crate::schema::project_observability::table);
 
 pub const PROBES_PER_PROJECT_LIMIT: u16 = 64;
 pub const ACTIVE_PROBES_SCAN_MAX: u16 = 512;
-pub const OBSERVABILITIES_BATCH_MAX: u16 = 256;
 
 const _: () = assert!(
     PROBES_PER_PROJECT_LIMIT == 64 && crate::types::observability::PROJECT_PROBES_MAX == 64
 );
 const _: () = assert!(ACTIVE_PROBES_SCAN_MAX > 0);
-const _: () = assert!(OBSERVABILITIES_BATCH_MAX > 0);
 
 const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -24,7 +25,6 @@ const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
 
 const PROBES_PER_PROJECT_LIMIT_NZ: std::num::NonZeroU16 = nonzero_u16(PROBES_PER_PROJECT_LIMIT);
 const ACTIVE_PROBES_SCAN_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(ACTIVE_PROBES_SCAN_MAX);
-const OBSERVABILITIES_BATCH_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(OBSERVABILITIES_BATCH_MAX);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
@@ -44,10 +44,16 @@ pub struct ProjectObservabilityRow {
 impl ProjectObservabilityRow {
     #[must_use]
     pub fn service_names_list(&self) -> Vec<crate::types::observability::ObservabilityServiceName> {
+        assert!(
+            self.service_names.len()
+                <= crate::types::observability::OBSERVABILITY_SERVICE_NAMES_MAX
+        );
         self.service_names
             .iter()
-            .filter_map(|item| item.as_deref())
-            .map(|raw| {
+            .map(|item| {
+                let Some(raw) = item.as_deref() else {
+                    unreachable!("project_observability_service_names_valid forbids NULL elements");
+                };
                 raw.parse::<crate::types::observability::ObservabilityServiceName>().unwrap_or_else(
                     |error| {
                         unreachable!(
@@ -98,6 +104,21 @@ impl ProjectProbeRow {
             _ => unreachable!("project_probes_threshold_consistent pairs comparator and value"),
         }
     }
+
+    #[must_use]
+    pub fn execution(&self) -> crate::types::observability::ProbeExecutionSpec {
+        crate::types::observability::ProbeExecutionSpec::try_new(
+            self.kind,
+            self.datasource_uid,
+            self.threshold(),
+        )
+        .unwrap_or_else(|error| {
+            unreachable!(
+                "project_probes_kind_datasource_valid and project_probes_threshold_consistent \
+                 guarantee a valid execution spec: {error}"
+            )
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -128,6 +149,8 @@ struct JoinedActiveProbe {
     probe: ProjectProbeRow,
     #[diesel(embed)]
     project: ProjectRepoRef,
+    #[diesel(embed)]
+    observability: Option<ProjectObservabilityRow>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,6 +180,30 @@ pub fn is_probe_name_conflict(error: &crate::Error) -> bool {
     }
 }
 
+#[must_use]
+pub fn is_probe_limit_exceeded(error: &crate::Error) -> bool {
+    match error {
+        crate::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::CheckViolation,
+            info,
+        )) => info.constraint_name() == Some("project_probes_per_project_limit"),
+        _ => false,
+    }
+}
+
+pub async fn lock_project_for_probe_write(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<bool, crate::Error> {
+    let locked: Option<crate::types::ProjectId> = crate::schema::projects::table
+        .find(project_id)
+        .select(crate::schema::projects::id)
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    Ok(locked.is_some())
+}
+
 pub async fn get_project_observability(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
@@ -165,22 +212,6 @@ pub async fn get_project_observability(
         .find(project_id)
         .select(ProjectObservabilityRow::as_select())
         .load_at_most_one(connection)
-        .await
-}
-
-pub async fn list_project_observabilities_by_ids(
-    connection: &mut crate::ReadConnection<'_>,
-    project_ids: &[crate::types::ProjectId],
-) -> Result<Vec<ProjectObservabilityRow>, crate::Error> {
-    if project_ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    assert!(project_ids.len() <= usize::from(OBSERVABILITIES_BATCH_MAX));
-    crate::schema::project_observability::table
-        .filter(crate::schema::project_observability::project_id.eq_any(project_ids))
-        .order(crate::schema::project_observability::project_id.asc())
-        .select(ProjectObservabilityRow::as_select())
-        .load_up_to(connection, OBSERVABILITIES_BATCH_MAX_NZ)
         .await
 }
 
@@ -360,23 +391,63 @@ pub async fn set_project_probe_enabled(
     .await
 }
 
-pub async fn delete_project_probe_by_id(
+pub async fn delete_project_probe_by_public_id(
     connection: &mut crate::WriteConnection<'_>,
-    probe_id: crate::types::ProjectProbeId,
-) -> Result<ProjectProbeRow, crate::Error> {
-    diesel::delete(crate::schema::project_probes::table.find(probe_id))
-        .returning(ProjectProbeRow::as_select())
-        .get_one(connection)
-        .await
+    public_id: crate::types::Uuidv7,
+) -> Result<Option<ProjectProbeRow>, crate::Error> {
+    diesel::delete(
+        crate::schema::project_probes::table
+            .filter(crate::schema::project_probes::public_id.eq(public_id)),
+    )
+    .returning(ProjectProbeRow::as_select())
+    .get_at_most_one(connection)
+    .await
+}
+
+pub async fn delete_project_probe_by_project_and_public_id(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    public_id: crate::types::Uuidv7,
+) -> Result<Option<ProjectProbeRow>, crate::Error> {
+    diesel::delete(
+        crate::schema::project_probes::table
+            .filter(crate::schema::project_probes::project_id.eq(project_id))
+            .filter(crate::schema::project_probes::public_id.eq(public_id)),
+    )
+    .returning(ProjectProbeRow::as_select())
+    .get_at_most_one(connection)
+    .await
+}
+
+pub async fn delete_project_probe_by_project_and_name(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    name: &crate::types::sentinel::SentinelProbeName,
+) -> Result<Option<ProjectProbeRow>, crate::Error> {
+    diesel::delete(
+        crate::schema::project_probes::table
+            .filter(crate::schema::project_probes::project_id.eq(project_id))
+            .filter(crate::schema::project_probes::name.eq(name)),
+    )
+    .returning(ProjectProbeRow::as_select())
+    .get_at_most_one(connection)
+    .await
 }
 
 pub async fn list_active_project_probes(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<ActiveProjectProbeRow>, crate::Error> {
     let rows: Vec<JoinedActiveProbe> = crate::schema::project_probes::table
-        .inner_join(crate::schema::projects::table)
+        .inner_join(
+            crate::schema::projects::table.left_join(crate::schema::project_observability::table),
+        )
         .filter(crate::schema::projects::enabled.eq(true))
         .filter(crate::schema::project_probes::enabled.eq(true))
+        .filter(
+            crate::schema::project_observability::enabled
+                .is_null()
+                .or(crate::schema::project_observability::enabled.eq(true)),
+        )
         .order((
             crate::schema::projects::slug.asc(),
             crate::schema::project_probes::name.asc(),
@@ -386,34 +457,14 @@ pub async fn list_active_project_probes(
         .load_up_to(connection, ACTIVE_PROBES_SCAN_MAX_NZ)
         .await?;
 
-    let project_ids: Vec<crate::types::ProjectId> = rows
-        .iter()
-        .map(|row| row.probe.project_id)
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .take(usize::from(OBSERVABILITIES_BATCH_MAX))
-        .collect();
-    let scopes: std::collections::BTreeMap<crate::types::ProjectId, ProjectObservabilityRow> =
-        list_project_observabilities_by_ids(connection, &project_ids)
-            .await?
-            .into_iter()
-            .map(|row| (row.project_id, row))
-            .collect();
-
     Ok(rows
         .into_iter()
-        .filter_map(|row| {
-            let observability = scopes.get(&row.probe.project_id).cloned();
-            if observability.as_ref().is_some_and(|scope| !scope.enabled) {
-                return None;
-            }
-            Some(ActiveProjectProbeRow {
-                probe: row.probe,
-                project_slug: row.project.slug,
-                github_owner: row.project.github_owner,
-                github_repo: row.project.github_repo,
-                observability,
-            })
+        .map(|row| ActiveProjectProbeRow {
+            probe: row.probe,
+            project_slug: row.project.slug,
+            github_owner: row.project.github_owner,
+            github_repo: row.project.github_repo,
+            observability: row.observability,
         })
         .collect())
 }
@@ -558,6 +609,63 @@ mod tests {
         .unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].project_slug.as_str(), "obs-proj");
+        assert!(active[0].observability.is_some());
+
+        crate::within(
+            crate::Budget::of(1),
+            pool.write(async move |conn| {
+                super::upsert_project_observability(
+                    conn,
+                    project_id,
+                    &super::UpsertProjectObservabilityParams {
+                        namespace: "prod-obs".parse().unwrap(),
+                        service_names:
+                            crate::types::observability::ObservabilityServiceNames::parse_list([
+                                "obs-api",
+                            ])
+                            .unwrap(),
+                        loki_selector: None,
+                        tempo_service: None,
+                        enabled: false,
+                    },
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap();
+        let active_with_disabled_scope = crate::within(
+            crate::Budget::of(1),
+            pool.read(async move |conn| super::list_active_project_probes(conn).await),
+        )
+        .await
+        .unwrap();
+        assert_eq!(active_with_disabled_scope.len(), 0);
+
+        crate::within(
+            crate::Budget::of(1),
+            pool.write(async move |conn| {
+                super::upsert_project_observability(
+                    conn,
+                    project_id,
+                    &super::UpsertProjectObservabilityParams {
+                        namespace: "prod-obs".parse().unwrap(),
+                        service_names:
+                            crate::types::observability::ObservabilityServiceNames::parse_list([
+                                "obs-api",
+                                "obs-worker",
+                            ])
+                            .unwrap(),
+                        loki_selector: None,
+                        tempo_service: Some("obs-api".parse().unwrap()),
+                        enabled: true,
+                    },
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap();
 
         let updated = crate::within(
             crate::Budget::of(1),
@@ -617,9 +725,12 @@ mod tests {
 
         let deleted = crate::within(
             crate::Budget::of(1),
-            pool.write(async move |conn| super::delete_project_probe_by_id(conn, probe.id).await),
+            pool.write(async move |conn| {
+                super::delete_project_probe_by_public_id(conn, probe_id).await
+            }),
         )
         .await
+        .unwrap()
         .unwrap();
         assert_eq!(deleted.public_id, probe_id);
 
@@ -670,6 +781,28 @@ mod tests {
                project_id, namespace, service_names, loki_selector, tempo_service,
                enabled, created_at, updated_at
              ) VALUES ($1, 'default', ARRAY[]::text[], '{}', NULL, true, now(), now())",
+            "INSERT INTO project_observability (
+               project_id, namespace, service_names, loki_selector, tempo_service,
+               enabled, created_at, updated_at
+             ) VALUES ($1, 'default', ARRAY[]::text[], '{   }', NULL, true, now(), now())",
+            "INSERT INTO project_probes (
+               public_id, project_id, name, kind, datasource_uid, query,
+               threshold_value, threshold_comparator, window_seconds, severity,
+               enabled, created_at, updated_at
+             ) VALUES (
+               '01900000-0000-7000-8000-000000000207'::uuidv7,
+               $1, 'lead-nl', 'metrics', 'mimir', E'\nup',
+               NULL, NULL, 300, 'warning', true, now(), now()
+             )",
+            "INSERT INTO project_probes (
+               public_id, project_id, name, kind, datasource_uid, query,
+               threshold_value, threshold_comparator, window_seconds, severity,
+               enabled, created_at, updated_at
+             ) VALUES (
+               '01900000-0000-7000-8000-000000000208'::uuidv7,
+               $1, 'lead-tab', 'metrics', 'mimir', E'\tup',
+               NULL, NULL, 300, 'warning', true, now(), now()
+             )",
             "INSERT INTO project_probes (
                public_id, project_id, name, kind, datasource_uid, query,
                threshold_value, threshold_comparator, window_seconds, severity,
@@ -721,5 +854,69 @@ mod tests {
             let err = client.execute(*sql, &[&project_id]).await;
             assert!(err.is_err(), "expected constraint failure on case {index}");
         }
+
+        client
+            .execute(
+                "INSERT INTO project_observability (
+                   project_id, namespace, service_names, loki_selector, tempo_service,
+                   enabled, created_at, updated_at
+                 ) VALUES ($1, 'default', ARRAY[]::text[], NULL, NULL, true, now(), now())",
+                &[&project_id],
+            )
+            .await
+            .unwrap();
+        let immut_obs = client
+            .execute(
+                "UPDATE project_observability
+                 SET created_at = created_at - interval '1 second'
+                 WHERE project_id = $1",
+                &[&project_id],
+            )
+            .await;
+        assert!(immut_obs.is_err(), "created_at must be immutable on project_observability");
+
+        for index in 0..64_u32 {
+            let uuid = format!("01900000-0000-7000-8000-00000000{:04x}", index + 0x0300);
+            let name = format!("probe-{index}");
+            client
+                .execute(
+                    "INSERT INTO project_probes (
+                       public_id, project_id, name, kind, datasource_uid, query,
+                       threshold_value, threshold_comparator, window_seconds, severity,
+                       enabled, created_at, updated_at
+                     ) VALUES (
+                       $1::text::uuidv7, $2, $3::text::sentinel_probe_name, 'metrics', 'mimir',
+                       'up', NULL, NULL, 300, 'warning', true, now(), now()
+                     )",
+                    &[&uuid, &project_id, &name],
+                )
+                .await
+                .unwrap();
+        }
+        let over_limit = client
+            .execute(
+                "INSERT INTO project_probes (
+                   public_id, project_id, name, kind, datasource_uid, query,
+                   threshold_value, threshold_comparator, window_seconds, severity,
+                   enabled, created_at, updated_at
+                 ) VALUES (
+                   '01900000-0000-7000-8000-0000000003ff'::uuidv7,
+                   $1, 'probe-64', 'metrics', 'mimir', 'up',
+                   NULL, NULL, 300, 'warning', true, now(), now()
+                 )",
+                &[&project_id],
+            )
+            .await;
+        assert!(over_limit.is_err(), "65th probe must violate project_probes_per_project_limit");
+
+        let immut_probe = client
+            .execute(
+                "UPDATE project_probes
+                 SET created_at = created_at - interval '1 second'
+                 WHERE project_id = $1 AND name = 'probe-0'",
+                &[&project_id],
+            )
+            .await;
+        assert!(immut_probe.is_err(), "created_at must be immutable on project_probes");
     }
 }

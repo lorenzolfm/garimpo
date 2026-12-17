@@ -14,8 +14,13 @@ ALTER DOMAIN admin_method
   );
 
 DROP INDEX project_probes_active;
-DROP INDEX project_probes_by_project;
+DROP TRIGGER project_probes_per_project_limit ON project_probes;
+DROP FUNCTION check_project_probes_limit();
+DROP TRIGGER project_probes_immutable_identity ON project_probes;
+DROP FUNCTION project_probes_immutable_identity();
 DROP TABLE project_probes;
+DROP TRIGGER project_observability_immutable_identity ON project_observability;
+DROP FUNCTION project_observability_immutable_identity();
 DROP TABLE project_observability;
 DROP FUNCTION valid_observability_service_names(TEXT[]);
 DROP DOMAIN observability_window_seconds;

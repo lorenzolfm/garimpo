@@ -2126,6 +2126,21 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
     .await;
     assert_eq!(invalid_probe["result"]["isError"], serde_json::json!(true));
 
+    let empty_probe_id = call_tool(
+        &router,
+        &writer,
+        "upsert_project_probe",
+        serde_json::json!({
+            "project": "garimpo",
+            "probe_id": "",
+            "name": "empty-id-probe",
+            "kind": "metrics",
+            "query": "up"
+        }),
+    )
+    .await;
+    assert_eq!(empty_probe_id["result"]["isError"], serde_json::json!(true));
+
     let read_back = tool_json(
         &call_tool(
             &router,
@@ -2179,7 +2194,7 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
         )
         .await
         .unwrap();
-    assert_eq!(audit_rows.len(), 7);
+    assert_eq!(audit_rows.len(), 8);
     let action_count: i64 = client
         .query_one("SELECT count(*) FROM mcp_observability_actions", &[])
         .await

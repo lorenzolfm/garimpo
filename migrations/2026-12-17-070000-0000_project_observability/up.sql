@@ -46,16 +46,16 @@ CREATE DOMAIN observability_loki_selector AS non_empty_text
   CONSTRAINT observability_loki_selector_valid CHECK (
     octet_length(VALUE) <= 1024
     AND VALUE <> '{}'
-    AND VALUE ~ '^\{.+\}$'
+    AND VALUE ~ '^\{.*[^[:space:]].*\}$'
     AND VALUE !~ '[\x01-\x1f\x7f]'
-    AND btrim(VALUE) = VALUE
+    AND VALUE !~ '(^[[:space:]]|[[:space:]]$)'
   );
 
 CREATE DOMAIN observability_probe_query AS non_empty_text
   CONSTRAINT observability_probe_query_valid CHECK (
     octet_length(VALUE) <= 4096
     AND VALUE !~ '[\x01-\x08\x0b-\x1f\x7f]'
-    AND btrim(VALUE) = VALUE
+    AND VALUE !~ '(^[[:space:]]|[[:space:]]$)'
   );
 
 CREATE DOMAIN observability_window_seconds AS INTEGER
@@ -101,6 +101,27 @@ CREATE TABLE project_observability (
   )
 );
 
+CREATE FUNCTION project_observability_immutable_identity() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.project_id <> OLD.project_id
+     OR NEW.created_at <> OLD.created_at THEN
+    RAISE EXCEPTION 'a project observability identity field is immutable'
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'project_observability_immutable_identity';
+  END IF;
+  IF NEW.updated_at < OLD.updated_at THEN
+    RAISE EXCEPTION 'project observability updated_at never moves backwards'
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'project_observability_immutable_identity';
+  END IF;
+  RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER project_observability_immutable_identity
+  BEFORE UPDATE ON project_observability
+  FOR EACH ROW EXECUTE FUNCTION project_observability_immutable_identity();
+
 CREATE TABLE project_probes (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   public_id uuidv7 NOT NULL UNIQUE,
@@ -141,7 +162,42 @@ CREATE TABLE project_probes (
   )
 );
 
-CREATE INDEX project_probes_by_project ON project_probes (project_id, name);
+CREATE FUNCTION project_probes_immutable_identity() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.id <> OLD.id
+     OR NEW.public_id <> OLD.public_id
+     OR NEW.project_id <> OLD.project_id
+     OR NEW.created_at <> OLD.created_at THEN
+    RAISE EXCEPTION 'a project probe identity field is immutable'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'project_probes_immutable_identity';
+  END IF;
+  IF NEW.updated_at < OLD.updated_at THEN
+    RAISE EXCEPTION 'a project probe updated_at never moves backwards'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'project_probes_immutable_identity';
+  END IF;
+  RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER project_probes_immutable_identity
+  BEFORE UPDATE ON project_probes
+  FOR EACH ROW EXECUTE FUNCTION project_probes_immutable_identity();
+
+CREATE FUNCTION check_project_probes_limit() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF (
+    SELECT count(*) FROM project_probes WHERE project_id = NEW.project_id
+  ) >= 64 THEN
+    RAISE EXCEPTION 'project reached maximum of 64 observability probes'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'project_probes_per_project_limit';
+  END IF;
+  RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER project_probes_per_project_limit
+  BEFORE INSERT ON project_probes
+  FOR EACH ROW EXECUTE FUNCTION check_project_probes_limit();
 
 CREATE INDEX project_probes_active ON project_probes (project_id, id) WHERE enabled;
 
