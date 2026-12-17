@@ -1,0 +1,373 @@
+import assert from "node:assert/strict";
+import { readdir, readFile } from "node:fs/promises";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const SRC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src");
+const APP_CSS_PATH = path.join(SRC_DIR, "app.css");
+const GENERATED_PROTO_DIR = path.join(SRC_DIR, "lib", "proto");
+const UI_PRIMITIVES_PREFIX = "lib/components/ui/";
+
+const SCANNED_EXTENSIONS = new Set([".svelte", ".ts", ".html"]);
+
+const DIRS_MAX = 256;
+const ENTRIES_PER_DIR_MAX = 512;
+const FILES_MAX = 1024;
+const LINES_PER_FILE_MAX = 10_000;
+const MATCHES_PER_LINE_MAX = 64;
+
+const TAILWIND_PALETTE_CLASS_PATTERN = new RegExp(
+  "(?:^|[\\s\"'`{:!])(" +
+    "(?:bg|text|border(?:-[trblxyse])?|ring(?:-offset)?|outline|divide|from|via|to|" +
+    "fill|stroke|accent|caret|decoration|placeholder|shadow)-" +
+    "(?:(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|" +
+    "teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-" +
+    "(?:50|100|200|300|400|500|600|700|800|900|950)|white|black)" +
+    "(?:/\\d{1,3})?" +
+    ")(?![\\w-])",
+  "g",
+);
+
+const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
+
+/**
+ * Per-file baseline ratchet for hardcoded Tailwind palette classes.
+ * Unlisted files (including all files in src/lib/components/ui/ and all new files)
+ * must have 0 hardcoded palette classes. Lower counts as legacy files are migrated;
+ * never raise them.
+ * @type {Readonly<Record<string, number>>}
+ */
+const PALETTE_CLASS_BASELINE = Object.freeze({
+  "lib/components/CargoTimings.svelte": 4,
+  "lib/components/FuzzJobSummaryCard.svelte": 30,
+  "lib/components/JobLogViewer.svelte": 21,
+  "lib/components/MarkdownSummary.svelte": 15,
+  "lib/components/MutationReport.svelte": 3,
+  "lib/components/ShardCoverageBar.svelte": 6,
+  "lib/components/StepUpModal.svelte": 64,
+  "lib/components/TestTimings.svelte": 3,
+  "lib/components/performance/CreateInsightDrawer.svelte": 5,
+  "lib/components/schedule/SlotBookingForm.svelte": 1,
+  "lib/components/schedule/SlotDetailPanel.svelte": 18,
+  "lib/components/schedule/WeekCalendar.svelte": 3,
+  "lib/fuzz.ts": 11,
+  "lib/live-refresh.ts": 2,
+  "lib/performance.ts": 15,
+  "lib/runs.ts": 6,
+  "lib/schedule.ts": 72,
+  "routes/admin/permissions/+page.svelte": 116,
+  "routes/admin/totp/+page.svelte": 1,
+  "routes/performance/+page.svelte": 9,
+  "routes/projects/[slug]/+layout.svelte": 19,
+  "routes/projects/[slug]/+page.svelte": 7,
+  "routes/projects/[slug]/crashes/[artifactId]/+page.svelte": 61,
+  "routes/projects/[slug]/fuzzing/+page.svelte": 46,
+  "routes/projects/[slug]/observability/+page.svelte": 1,
+  "routes/schedule/+page.svelte": 16,
+});
+
+/**
+ * Per-file baseline ratchet for raw HTML form controls (<button>, <input>, <select>, <textarea>)
+ * outside src/lib/components/ui/. Unlisted files must have 0 raw controls.
+ * @type {Readonly<Record<string, number>>}
+ */
+const RAW_HTML_CONTROL_BASELINE = Object.freeze({
+  "lib/components/JobLogViewer.svelte": 5,
+  "lib/components/MutationReport.svelte": 2,
+  "lib/components/StepUpModal.svelte": 8,
+  "lib/components/insights/InsightCard.svelte": 4,
+  "lib/components/performance/CreateInsightDrawer.svelte": 14,
+  "lib/components/performance/TrendChart.svelte": 3,
+  "lib/components/schedule/SlotBookingForm.svelte": 26,
+  "lib/components/schedule/SlotDetailPanel.svelte": 11,
+  "lib/components/schedule/WeekCalendar.svelte": 2,
+  "routes/+error.svelte": 1,
+  "routes/+layout.svelte": 2,
+  "routes/+page.svelte": 1,
+  "routes/MorningBriefingCards.svelte": 1,
+  "routes/admin/+page.svelte": 2,
+  "routes/admin/passkeys/+page.svelte": 1,
+  "routes/admin/password/+page.svelte": 1,
+  "routes/admin/permissions/+page.svelte": 9,
+  "routes/insights/+page.svelte": 1,
+  "routes/login/+page.svelte": 1,
+  "routes/machines/+page.svelte": 9,
+  "routes/performance/+page.svelte": 8,
+  "routes/projects/+page.svelte": 5,
+  "routes/projects/[slug]/crashes/[artifactId]/+page.svelte": 1,
+  "routes/projects/[slug]/fuzzing/+page.svelte": 2,
+  "routes/projects/[slug]/observability/+page.svelte": 7,
+  "routes/runs/+page.svelte": 2,
+  "routes/runs/[id]/+page.svelte": 11,
+  "routes/schedule/+page.svelte": 6,
+  "routes/sentinel/+page.svelte": 7,
+  "routes/sentinel/[fingerprint]/+page.svelte": 5,
+});
+
+/**
+ * @param {string} rootDir
+ * @returns {Promise<string[]>}
+ */
+async function listSourceFiles(rootDir) {
+  assert.ok(path.isAbsolute(rootDir), `expected absolute rootDir, got: ${rootDir}`);
+
+  /** @type {string[]} */
+  const pendingDirs = [rootDir];
+  /** @type {string[]} */
+  const files = [];
+  let visitedDirsCount = 0;
+
+  while (pendingDirs.length > 0) {
+    assert.ok(visitedDirsCount < DIRS_MAX, `directory walk exceeded DIRS_MAX (${DIRS_MAX})`);
+    const currentDir = pendingDirs.pop();
+    assert.ok(currentDir !== undefined, "pendingDirs stack pop must yield a directory path");
+    visitedDirsCount += 1;
+
+    const entries = await readdir(currentDir, { withFileTypes: true });
+    assert.ok(
+      entries.length <= ENTRIES_PER_DIR_MAX,
+      `${currentDir} has ${entries.length} entries, exceeding ${ENTRIES_PER_DIR_MAX}`,
+    );
+
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) {
+        continue;
+      }
+      const fullPath = path.join(currentDir, entry.name);
+      if (entry.isDirectory()) {
+        if (fullPath === GENERATED_PROTO_DIR) {
+          continue;
+        }
+        assert.ok(
+          pendingDirs.length < DIRS_MAX,
+          `pending directory queue exceeded DIRS_MAX (${DIRS_MAX})`,
+        );
+        pendingDirs.push(fullPath);
+      } else if (entry.isFile() && SCANNED_EXTENSIONS.has(path.extname(entry.name))) {
+        assert.ok(files.length < FILES_MAX, `source file count exceeded FILES_MAX (${FILES_MAX})`);
+        files.push(fullPath);
+      }
+    }
+  }
+
+  assert.ok(files.length > 0, `expected scanned source files under ${rootDir}`);
+  return files.sort();
+}
+
+/**
+ * @param {string} relativePath
+ * @param {string} content
+ * @param {RegExp} pattern
+ * @returns {string[]}
+ */
+function findMatchesByLine(relativePath, content, pattern) {
+  assert.ok(relativePath.length > 0, "relativePath must be non-empty");
+  const lines = content.split(/\r?\n/);
+  assert.ok(
+    lines.length <= LINES_PER_FILE_MAX,
+    `${relativePath} has ${lines.length} lines, exceeding ${LINES_PER_FILE_MAX}`,
+  );
+
+  /** @type {string[]} */
+  const matches = [];
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const line = lines[lineIndex];
+    const lineNumber = lineIndex + 1;
+    let matchesOnLine = 0;
+    for (const match of line.matchAll(pattern)) {
+      matchesOnLine += 1;
+      assert.ok(
+        matchesOnLine <= MATCHES_PER_LINE_MAX,
+        `${relativePath}:${lineNumber} exceeded ${MATCHES_PER_LINE_MAX} matches on one line`,
+      );
+      const token = match[1];
+      assert.ok(token !== undefined && token.length > 0, "regex capture group 1 must be non-empty");
+      matches.push(`${relativePath}:${lineNumber}: ${token}`);
+    }
+  }
+  return matches;
+}
+
+/**
+ * @param {Readonly<Record<string, number>>} baseline
+ * @param {ReadonlySet<string>} scannedPaths
+ * @param {string} baselineName
+ */
+function assertValidBaseline(baseline, scannedPaths, baselineName) {
+  for (const [relativePath, allowed] of Object.entries(baseline)) {
+    assert.ok(
+      scannedPaths.has(relativePath),
+      `${baselineName} entry ${relativePath} does not match any scanned file`,
+    );
+    assert.ok(
+      Number.isInteger(allowed),
+      `${baselineName} entry ${relativePath} must be an integer, got ${allowed}`,
+    );
+    assert.ok(
+      allowed > 0,
+      `${baselineName} entry ${relativePath} must be positive (remove 0 entries), got ${allowed}`,
+    );
+  }
+}
+
+describe("design system token and primitive guard", () => {
+  it("catches hardcoded Tailwind palette classes and allows semantic tokens", () => {
+    const sample = [
+      '<div class="border-amber-500/40 bg-amber-950/40 text-amber-200 bg-black/75">',
+      '<span class="hover:bg-zinc-900 !text-violet-200 border-t-rose-400"></span>',
+      '<div class="border-status-warning-border bg-status-warning-bg text-status-warning-text">',
+      '<div class="bg-surface-overlay border-category-border bg-category-bg text-category-text">',
+    ].join("\n");
+
+    const matches = findMatchesByLine("sample.svelte", sample, TAILWIND_PALETTE_CLASS_PATTERN);
+    assert.deepEqual(matches, [
+      "sample.svelte:1: border-amber-500/40",
+      "sample.svelte:1: bg-amber-950/40",
+      "sample.svelte:1: text-amber-200",
+      "sample.svelte:1: bg-black/75",
+      "sample.svelte:2: bg-zinc-900",
+      "sample.svelte:2: text-violet-200",
+      "sample.svelte:2: border-t-rose-400",
+    ]);
+  });
+
+  it("catches raw HTML controls and allows shared Svelte UI primitives", () => {
+    const sample = [
+      '<button type="button">Raw</button>',
+      '<input type="text" />',
+      '<select name="x"></select>',
+      "<textarea></textarea>",
+      "<button",
+      '  type="button"',
+      ">Multiline</button>",
+      "<input",
+      '  type="search"',
+      "/>",
+      "<select",
+      '  name="y"',
+      "></select>",
+      "<textarea",
+      '  rows="2"',
+      "></textarea>",
+      "<button-group></button-group>",
+      '<Button variant="secondary">Shared</Button>',
+      '<TextInput label="Query" />',
+      '<SelectInput name="y" />',
+    ].join("\n");
+
+    const matches = findMatchesByLine("sample.svelte", sample, RAW_HTML_CONTROL_PATTERN);
+    assert.deepEqual(matches, [
+      "sample.svelte:1: button",
+      "sample.svelte:2: input",
+      "sample.svelte:3: select",
+      "sample.svelte:4: textarea",
+      "sample.svelte:5: button",
+      "sample.svelte:8: input",
+      "sample.svelte:11: select",
+      "sample.svelte:14: textarea",
+    ]);
+  });
+
+  it("defines surface overlay and category accent semantic tokens in app.css", async () => {
+    const css = await readFile(APP_CSS_PATH, "utf8");
+    for (const token of [
+      "--color-surface-overlay",
+      "--color-category-bg",
+      "--color-category-border",
+      "--color-category-dot",
+      "--color-category-text",
+    ]) {
+      assert.match(
+        css,
+        new RegExp(`^\\s*${token}\\s*:`, "m"),
+        `expected semantic token ${token} in frontend/src/app.css`,
+      );
+    }
+  });
+
+  it("blocks new hardcoded Tailwind palette classes beyond the per-file baseline", async () => {
+    const files = await listSourceFiles(SRC_DIR);
+    const scannedPaths = new Set(
+      files.map((file) => path.relative(SRC_DIR, file).split(path.sep).join("/")),
+    );
+    assertValidBaseline(PALETTE_CLASS_BASELINE, scannedPaths, "PALETTE_CLASS_BASELINE");
+    /** @type {string[]} */
+    const regressions = [];
+
+    for (const file of files) {
+      const relative = path.relative(SRC_DIR, file).split(path.sep).join("/");
+      const content = await readFile(file, "utf8");
+      const matches = findMatchesByLine(relative, content, TAILWIND_PALETTE_CLASS_PATTERN);
+      const allowed = Object.hasOwn(PALETTE_CLASS_BASELINE, relative)
+        ? PALETTE_CLASS_BASELINE[relative]
+        : 0;
+
+      if (relative.startsWith(UI_PRIMITIVES_PREFIX)) {
+        assert.equal(
+          allowed,
+          0,
+          `UI primitive ${relative} must not have a non-zero palette baseline`,
+        );
+      }
+
+      if (matches.length > allowed) {
+        regressions.push(
+          `${relative}: found ${matches.length} hardcoded Tailwind palette classes ` +
+            `(baseline max: ${allowed}):\n  ${matches.join("\n  ")}`,
+        );
+      }
+    }
+
+    assert.deepEqual(
+      regressions,
+      [],
+      "New hardcoded Tailwind palette classes detected (use semantic tokens from " +
+        `frontend/src/app.css instead):\n${regressions.join("\n")}`,
+    );
+  });
+
+  it("blocks new raw HTML controls outside src/lib/components/ui/ beyond baseline", async () => {
+    const files = await listSourceFiles(SRC_DIR);
+    const scannedControlPaths = new Set(
+      files
+        .map((file) => path.relative(SRC_DIR, file).split(path.sep).join("/"))
+        .filter(
+          (relative) => relative.endsWith(".svelte") && !relative.startsWith(UI_PRIMITIVES_PREFIX),
+        ),
+    );
+    assertValidBaseline(
+      RAW_HTML_CONTROL_BASELINE,
+      scannedControlPaths,
+      "RAW_HTML_CONTROL_BASELINE",
+    );
+    /** @type {string[]} */
+    const regressions = [];
+
+    for (const file of files) {
+      const relative = path.relative(SRC_DIR, file).split(path.sep).join("/");
+      if (!relative.endsWith(".svelte") || relative.startsWith(UI_PRIMITIVES_PREFIX)) {
+        continue;
+      }
+      const content = await readFile(file, "utf8");
+      const matches = findMatchesByLine(relative, content, RAW_HTML_CONTROL_PATTERN);
+      const allowed = Object.hasOwn(RAW_HTML_CONTROL_BASELINE, relative)
+        ? RAW_HTML_CONTROL_BASELINE[relative]
+        : 0;
+
+      if (matches.length > allowed) {
+        regressions.push(
+          `${relative}: found ${matches.length} raw HTML controls ` +
+            `(baseline max: ${allowed}):\n  ${matches.join("\n  ")}`,
+        );
+      }
+    }
+
+    assert.deepEqual(
+      regressions,
+      [],
+      "New raw HTML controls detected outside src/lib/components/ui/ (use shared primitives " +
+        `like Button, TextInput, or SelectInput instead):\n${regressions.join("\n")}`,
+    );
+  });
+});

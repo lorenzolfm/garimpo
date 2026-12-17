@@ -44,6 +44,25 @@ export const ALL_INSIGHT_METRICS = Object.freeze(
   Object.keys(METRIC_SCOPES).filter(isInsightMetricName),
 );
 
+export type CreateInsightFormValues = {
+  metric: string;
+  scope: string;
+  title: string;
+  action: string;
+  githubIssueNumber: string;
+  baselineDays: string;
+  thresholdPercent: string;
+  reflectWindowDays: string;
+  reflectMinRuns: string;
+};
+
+export type CreateInsightFieldErrors = Partial<Record<keyof CreateInsightFormValues, string>>;
+
+export type CreateInsightFailure = {
+  fieldErrors: CreateInsightFieldErrors;
+  problem: string;
+};
+
 export type ScopeOption = {
   value: string;
   label: string;

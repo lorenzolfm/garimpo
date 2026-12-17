@@ -59,6 +59,58 @@ impl ControlGrpc {
     ) -> Self {
         Self { state, timings }
     }
+
+    async fn require_secret_admin(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+    ) -> Result<(), tonic::Status> {
+        let bearer = extract_bearer_token(metadata)?;
+        let token = features::admin_sessions::Token::from_text(bearer)
+            .map_err(|_| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
+        crate::grpc::admin::full_session(&self.state.database, &token).await?;
+        Ok(())
+    }
+
+    async fn write_project_secret(
+        &self,
+        request: crate::grpc::whole::public::UpsertProjectSecretRequest,
+        write: database::queries::ci_projects::ProjectSecretWrite,
+    ) -> Result<crate::proto::ProjectSecretMeta, tonic::Status> {
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let name = database::types::ci::SecretName::parse(request.name)
+            .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
+        let branch_pattern = database::types::ci::BranchPattern::parse(request.branch_pattern)
+            .map_err(|error| tonic::Status::invalid_argument(format!("branch_pattern: {error}")))?;
+        let outcome = features::ci_projects::upsert_project_secret(
+            &self.state.database,
+            &self.state.cipher,
+            project_id,
+            &name,
+            &branch_pattern,
+            write,
+            &request.plaintext_value,
+        )
+        .await
+        .map_err(|error| secret_feature_status(&error))?;
+        match outcome {
+            database::queries::ci_projects::UpsertProjectSecretOutcome::Upserted(meta) => {
+                Ok(proto_secret_meta(&meta))
+            },
+            database::queries::ci_projects::UpsertProjectSecretOutcome::AlreadyExists => {
+                Err(tonic::Status::already_exists("project secret already exists"))
+            },
+            database::queries::ci_projects::UpsertProjectSecretOutcome::SecretNotFound => {
+                Err(tonic::Status::not_found("project secret not found"))
+            },
+            database::queries::ci_projects::UpsertProjectSecretOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+            database::queries::ci_projects::UpsertProjectSecretOutcome::LimitReached => {
+                Err(tonic::Status::resource_exhausted("project reached maximum secret count"))
+            },
+        }
+    }
 }
 
 pub(crate) struct ChannelStream<T> {
@@ -2117,6 +2169,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const LIST_UNDECLARED_REPOS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const UPSERT_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const UPSERT_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const SAVE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const LIST_PROJECT_SECRETS_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const DELETE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -2483,34 +2538,89 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::UpsertProjectSecretRequest>,
     ) -> Result<tonic::Response<crate::proto::UpsertProjectSecretResponse>, tonic::Status> {
+        let secret = self
+            .write_project_secret(
+                request.into_inner(),
+                database::queries::ci_projects::ProjectSecretWrite::Upsert,
+            )
+            .await?;
+        Ok(tonic::Response::new(crate::proto::UpsertProjectSecretResponse { secret: Some(secret) }))
+    }
+
+    async fn save_project_secret(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::SaveProjectSecretRequest>,
+    ) -> Result<tonic::Response<crate::proto::SaveProjectSecretResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let write = match request.mode {
+            crate::grpc::whole::public::save_project_secret_request::Mode::Create(()) => {
+                database::queries::ci_projects::ProjectSecretWrite::Create
+            },
+            crate::grpc::whole::public::save_project_secret_request::Mode::RotateId(id) => {
+                database::queries::ci_projects::ProjectSecretWrite::Rotate(
+                    database::types::ProjectSecretId::try_from(id).map_err(|_| {
+                        tonic::Status::invalid_argument("rotate_id must be positive")
+                    })?,
+                )
+            },
+        };
+        let secret = self.write_project_secret(request.secret, write).await?;
+        Ok(tonic::Response::new(crate::proto::SaveProjectSecretResponse { secret: Some(secret) }))
+    }
+
+    async fn list_project_secrets(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListProjectSecretsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListProjectSecretsResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
-        let name = database::types::ci::SecretName::parse(request.name)
-            .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
-        let branch_pattern = database::types::ci::BranchPattern::parse(request.branch_pattern)
-            .map_err(|error| tonic::Status::invalid_argument(format!("branch_pattern: {error}")))?;
-        let outcome = features::ci_projects::upsert_project_secret(
-            &self.state.database,
-            &self.state.cipher,
-            project_id,
-            &name,
-            &branch_pattern,
-            &request.plaintext_value,
-        )
-        .await
-        .map_err(|error| secret_feature_status(&error))?;
+        let outcome = features::ci_projects::list_project_secrets(&self.state.database, project_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
-            database::queries::ci_projects::UpsertProjectSecretOutcome::Upserted(meta) => {
-                Ok(tonic::Response::new(crate::proto::UpsertProjectSecretResponse {
-                    secret: Some(proto_secret_meta(&meta)),
+            database::queries::ci_projects::ListProjectSecretsOutcome::Listed(secrets) => {
+                assert!(
+                    secrets.len() <= usize::from(features::ci_projects::SECRETS_PER_PROJECT_MAX)
+                );
+                for secret in &secrets {
+                    assert_eq!(secret.project_id, project_id);
+                }
+                Ok(tonic::Response::new(crate::proto::ListProjectSecretsResponse {
+                    secrets: secrets.iter().map(proto_secret_meta).collect(),
                 }))
             },
-            database::queries::ci_projects::UpsertProjectSecretOutcome::ProjectNotFound => {
+            database::queries::ci_projects::ListProjectSecretsOutcome::ProjectNotFound => {
                 Err(tonic::Status::not_found("project not found"))
             },
-            database::queries::ci_projects::UpsertProjectSecretOutcome::LimitReached => {
-                Err(tonic::Status::resource_exhausted("project reached maximum secret count"))
+        }
+    }
+
+    async fn delete_project_secret(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::DeleteProjectSecretRequest>,
+    ) -> Result<tonic::Response<crate::proto::DeleteProjectSecretResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let secret_id = database::types::ProjectSecretId::try_from(request.secret_id)
+            .map_err(|_| tonic::Status::invalid_argument("secret_id must be positive"))?;
+        let outcome = features::ci_projects::delete_project_secret(
+            &self.state.database,
+            project_id,
+            secret_id,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            database::queries::ci_projects::DeleteProjectSecretOutcome::Deleted => {
+                Ok(tonic::Response::new(crate::proto::DeleteProjectSecretResponse {}))
+            },
+            database::queries::ci_projects::DeleteProjectSecretOutcome::NotFound => {
+                Err(tonic::Status::not_found("project secret not found"))
             },
         }
     }

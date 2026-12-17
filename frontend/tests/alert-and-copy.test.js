@@ -170,7 +170,7 @@ describe("AlertBanner", () => {
 
   for (const [tone, expectedClass] of [
     ["status", "bg-status-neutral-bg"],
-    ["warning", "bg-amber-950/40"],
+    ["warning", "bg-status-warning-bg"],
     ["ok", "bg-status-ok-bg"],
   ]) {
     it(`defaults to role=status for ${tone} tone`, () => {
@@ -189,7 +189,7 @@ describe("AlertBanner", () => {
       props: { tone: "warning", role: "alert", children: textSnippet("Disk nearly full") },
     }).body;
     assertAlertBannerContaining(urgentWarning, "Disk nearly full");
-    assert.ok(urgentWarning.includes("bg-amber-950/40"));
+    assert.ok(urgentWarning.includes("bg-status-warning-bg"));
 
     const passiveError = render(AlertBanner, {
       props: { tone: "error", role: "status", children: textSnippet("Degraded") },

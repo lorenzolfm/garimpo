@@ -24,6 +24,13 @@ import {
   type LogStreamName,
   type RunView,
 } from "$lib/runs";
+import {
+  PROJECT_SECRET_PLAINTEXT_BYTES_MAX,
+  SECRETS_PER_PROJECT_MAX,
+  validateBranchPattern,
+  validateSecretName,
+  type ProjectSecretMetaView,
+} from "$lib/secrets";
 import type {
   GetProjectPerformanceResponse,
   ListRunsResponse,
@@ -36,6 +43,7 @@ import type {
   Job,
   JobLogChunk,
   Project,
+  ProjectSecretMeta,
   Run,
   Worker,
 } from "$lib/proto/garimpo/v1/types";
@@ -57,11 +65,14 @@ import {
 } from "$lib/proto/garimpo/v1/types";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import {
+  InvalidResponseError,
   ServerConfigError,
+  authMetadata,
   control,
   describeGrpcError,
   invariant,
   isServiceError,
+  projects,
   unary,
 } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
@@ -1040,4 +1051,186 @@ export async function dismissInsight(insightId: bigint): Promise<StitchInsightVi
     throw new Error("DismissInsight response missing insight payload");
   }
   return stitchInsightView(response.insight);
+}
+
+function projectSecretMetaView(secret: ProjectSecretMeta): ProjectSecretMetaView {
+  if (secret.id <= 0n) {
+    throw new InvalidResponseError(
+      `ProjectSecretMeta.id must be positive, got ${secret.id.toString()}`,
+    );
+  }
+  if (secret.projectId <= 0n) {
+    throw new InvalidResponseError(
+      `ProjectSecretMeta.projectId must be positive, got ${secret.projectId.toString()}`,
+    );
+  }
+  const nameCheck = validateSecretName(secret.name);
+  if (!nameCheck.ok || nameCheck.value !== secret.name) {
+    throw new InvalidResponseError(`ProjectSecretMeta.name is invalid: ${secret.name}`);
+  }
+  const branchCheck = validateBranchPattern(secret.branchPattern);
+  if (!branchCheck.ok || branchCheck.value !== secret.branchPattern) {
+    throw new InvalidResponseError(
+      `ProjectSecretMeta.branchPattern is invalid: ${secret.branchPattern}`,
+    );
+  }
+  const createdAt = iso(secret.createdAt);
+  if (createdAt === null) {
+    throw new InvalidResponseError("ProjectSecretMeta.createdAt is required");
+  }
+  const updatedAt = iso(secret.updatedAt);
+  if (updatedAt === null) {
+    throw new InvalidResponseError("ProjectSecretMeta.updatedAt is required");
+  }
+  if (Date.parse(updatedAt) < Date.parse(createdAt)) {
+    throw new InvalidResponseError("ProjectSecretMeta.updatedAt precedes createdAt");
+  }
+  return {
+    id: secret.id.toString(),
+    projectId: secret.projectId.toString(),
+    name: nameCheck.value,
+    branchPattern: branchCheck.value,
+    createdAt,
+    updatedAt,
+  };
+}
+
+export async function getProjectIdBySlug(slug: string): Promise<bigint> {
+  invariant(slug.trim().length > 0, "getProjectIdBySlug requires a non-empty slug");
+  const client = projects();
+  const response = await unary(client, client.getProject, {
+    lookup: { oneofKind: "slug", slug },
+  });
+  if (!response.project) {
+    throw new InvalidResponseError("GetProject response missing project");
+  }
+  if (response.project.id <= 0n) {
+    throw new InvalidResponseError(
+      `GetProject returned non-positive project id ${response.project.id.toString()}`,
+    );
+  }
+  if (response.project.slug !== slug) {
+    throw new InvalidResponseError(
+      `GetProject returned unexpected slug ${response.project.slug} for ${slug}`,
+    );
+  }
+  return response.project.id;
+}
+
+export async function listProjectSecrets(
+  token: string,
+  projectId: bigint,
+): Promise<ProjectSecretMetaView[]> {
+  invariant(projectId > 0n, "listProjectSecrets requires a positive projectId");
+  const client = control();
+  const response = await unary(
+    client,
+    client.listProjectSecrets,
+    { projectId },
+    { metadata: authMetadata(token) },
+  );
+  if (response.secrets.length > SECRETS_PER_PROJECT_MAX) {
+    throw new InvalidResponseError(
+      `ListProjectSecrets returned ${response.secrets.length} secrets, exceeding ` +
+        `${SECRETS_PER_PROJECT_MAX}`,
+    );
+  }
+  const seenIds = new Set<string>();
+  const views: ProjectSecretMetaView[] = [];
+  for (const secret of response.secrets) {
+    if (secret.projectId !== projectId) {
+      throw new InvalidResponseError(
+        `ListProjectSecrets returned secret ${secret.id.toString()} for unexpected project ` +
+          `${secret.projectId.toString()}`,
+      );
+    }
+    const view = projectSecretMetaView(secret);
+    if (seenIds.has(view.id)) {
+      throw new InvalidResponseError(`ListProjectSecrets returned duplicate secret id ${view.id}`);
+    }
+    seenIds.add(view.id);
+    views.push(view);
+  }
+  return views;
+}
+
+export async function saveProjectSecret(
+  token: string,
+  params: {
+    target: { mode: "create" } | { mode: "rotate"; secretId: bigint };
+    projectId: bigint;
+    name: string;
+    branchPattern: string;
+    plaintextValue: Uint8Array;
+  },
+): Promise<ProjectSecretMetaView> {
+  invariant(params.projectId > 0n, "saveProjectSecret requires a positive projectId");
+  const nameCheck = validateSecretName(params.name);
+  invariant(
+    nameCheck.ok && nameCheck.value === params.name,
+    "saveProjectSecret requires a valid secret name",
+  );
+  const branchCheck = validateBranchPattern(params.branchPattern);
+  invariant(
+    branchCheck.ok && branchCheck.value === params.branchPattern,
+    "saveProjectSecret requires a valid branch pattern",
+  );
+  invariant(
+    params.plaintextValue.length >= 1 &&
+      params.plaintextValue.length <= PROJECT_SECRET_PLAINTEXT_BYTES_MAX,
+    "saveProjectSecret requires plaintext within 1..=65536 bytes",
+  );
+  const { target } = params;
+  const client = control();
+  const response = await unary(
+    client,
+    client.saveProjectSecret,
+    {
+      secret: {
+        projectId: params.projectId,
+        name: params.name,
+        branchPattern: params.branchPattern,
+        plaintextValue: params.plaintextValue,
+      },
+      mode:
+        target.mode === "create"
+          ? { oneofKind: "create", create: {} }
+          : { oneofKind: "rotateId", rotateId: target.secretId },
+    },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.secret) {
+    throw new InvalidResponseError("SaveProjectSecret response missing secret metadata");
+  }
+  const view = projectSecretMetaView(response.secret);
+  if (
+    response.secret.projectId !== params.projectId ||
+    (target.mode === "rotate" && response.secret.id !== target.secretId) ||
+    view.name !== params.name ||
+    view.branchPattern !== params.branchPattern
+  ) {
+    throw new InvalidResponseError("SaveProjectSecret response metadata does not match request");
+  }
+  return view;
+}
+
+export async function deleteProjectSecret(
+  token: string,
+  params: {
+    projectId: bigint;
+    secretId: bigint;
+  },
+): Promise<void> {
+  invariant(params.projectId > 0n, "deleteProjectSecret requires a positive projectId");
+  invariant(params.secretId > 0n, "deleteProjectSecret requires a positive secretId");
+  const client = control();
+  await unary(
+    client,
+    client.deleteProjectSecret,
+    {
+      projectId: params.projectId,
+      secretId: params.secretId,
+    },
+    { metadata: authMetadata(token) },
+  );
 }

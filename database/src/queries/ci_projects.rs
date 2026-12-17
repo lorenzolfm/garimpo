@@ -840,6 +840,17 @@ pub async fn find_project_by_slug(
     row.map(Project::from_row).transpose()
 }
 
+pub async fn get_synced_config(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Option<crate::types::ConfigToml>, crate::Error> {
+    crate::schema::projects::table
+        .find(project_id)
+        .select(crate::schema::projects::synced_config_toml)
+        .load_one(connection)
+        .await
+}
+
 pub async fn find_project_by_github_repo_id(
     connection: &mut crate::ReadConnection<'_>,
     github_repo_id: crate::types::PositiveBigint,
@@ -1048,7 +1059,10 @@ pub async fn list_enabled_git_projects_for_config_sync(
     rows.into_iter().map(Project::from_row).collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::project_secrets, check_for_backend(diesel::pg::Pg))]
 pub struct ProjectSecretMeta {
     pub id: crate::types::ProjectSecretId,
     pub project_id: crate::types::ProjectId,
@@ -1092,12 +1106,89 @@ impl From<ProjectSecretRow> for StoredProjectSecret {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectSecretWrite {
+    Upsert,
+    Create,
+    Rotate(crate::types::ProjectSecretId),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum UpsertProjectSecretOutcome {
     Upserted(ProjectSecretMeta),
+    AlreadyExists,
+    SecretNotFound,
     ProjectNotFound,
     LimitReached,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ListProjectSecretsOutcome {
+    Listed(Vec<ProjectSecretMeta>),
+    ProjectNotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum DeleteProjectSecretOutcome {
+    Deleted,
+    NotFound,
+}
+
+pub async fn list_project_secrets(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<ListProjectSecretsOutcome, crate::Error> {
+    assert!(*project_id > 0);
+    let exists: Option<crate::types::ProjectId> = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(project_id))
+        .select(crate::schema::projects::id)
+        .load_at_most_one(connection)
+        .await?;
+    let Some(found_project_id) = exists else {
+        return Ok(ListProjectSecretsOutcome::ProjectNotFound);
+    };
+    assert_eq!(found_project_id, project_id);
+    let rows: Vec<ProjectSecretMeta> = crate::schema::project_secrets::table
+        .filter(crate::schema::project_secrets::project_id.eq(project_id))
+        .select(ProjectSecretMeta::as_select())
+        .order((
+            crate::schema::project_secrets::name.asc(),
+            crate::schema::project_secrets::branch_pattern.asc(),
+            crate::schema::project_secrets::id.asc(),
+        ))
+        .load_at_most(connection, SECRETS_PER_PROJECT_MAX)
+        .await?;
+    assert!(rows.len() <= usize::from(SECRETS_PER_PROJECT_MAX));
+    for row in &rows {
+        assert!(*row.id > 0);
+        assert_eq!(row.project_id, project_id);
+        assert!(row.updated_at >= row.created_at);
+    }
+    Ok(ListProjectSecretsOutcome::Listed(rows))
+}
+
+pub async fn delete_project_secret(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    secret_id: crate::types::ProjectSecretId,
+) -> Result<DeleteProjectSecretOutcome, crate::Error> {
+    assert!(*project_id > 0);
+    assert!(*secret_id > 0);
+    let deleted = diesel::delete(
+        crate::schema::project_secrets::table
+            .filter(crate::schema::project_secrets::id.eq(secret_id))
+            .filter(crate::schema::project_secrets::project_id.eq(project_id)),
+    )
+    .execute_at_most_one(connection)
+    .await?;
+    if deleted {
+        Ok(DeleteProjectSecretOutcome::Deleted)
+    } else {
+        Ok(DeleteProjectSecretOutcome::NotFound)
+    }
 }
 
 pub async fn upsert_project_secret(
@@ -1105,8 +1196,32 @@ pub async fn upsert_project_secret(
     project_id: crate::types::ProjectId,
     name: &crate::types::ci::SecretName,
     branch_pattern: &crate::types::ci::BranchPattern,
+    write: ProjectSecretWrite,
     ciphertext: &crate::types::SealedBytea<seal::Sensitive>,
 ) -> Result<UpsertProjectSecretOutcome, crate::Error> {
+    let now = connection.now();
+    if let ProjectSecretWrite::Rotate(secret_id) = write {
+        let rotated: Option<ProjectSecretMeta> = diesel::update(
+            crate::schema::project_secrets::table
+                .filter(crate::schema::project_secrets::project_id.eq(project_id))
+                .filter(crate::schema::project_secrets::id.eq(secret_id))
+                .filter(crate::schema::project_secrets::name.eq(name))
+                .filter(crate::schema::project_secrets::branch_pattern.eq(branch_pattern)),
+        )
+        .set((
+            crate::schema::project_secrets::ciphertext.eq(ciphertext),
+            crate::schema::project_secrets::updated_at.eq(now),
+        ))
+        .returning(ProjectSecretMeta::as_select())
+        .get_at_most_one(connection)
+        .await?;
+        let Some(row) = rotated else {
+            return Ok(UpsertProjectSecretOutcome::SecretNotFound);
+        };
+        assert_eq!(row.id, secret_id);
+        assert_eq!(row.project_id, project_id);
+        return Ok(UpsertProjectSecretOutcome::Upserted(row));
+    }
     let exists: Option<crate::types::ProjectId> = crate::schema::projects::table
         .filter(crate::schema::projects::id.eq(project_id))
         .select(crate::schema::projects::id)
@@ -1133,8 +1248,7 @@ pub async fn upsert_project_secret(
             return Ok(UpsertProjectSecretOutcome::LimitReached);
         }
     }
-    let now = connection.now();
-    let row: ProjectSecretRow = diesel::insert_into(crate::schema::project_secrets::table)
+    let insert = diesel::insert_into(crate::schema::project_secrets::table)
         .values((
             crate::schema::project_secrets::project_id.eq(project_id),
             crate::schema::project_secrets::name.eq(name),
@@ -1147,16 +1261,34 @@ pub async fn upsert_project_secret(
             crate::schema::project_secrets::project_id,
             crate::schema::project_secrets::name,
             crate::schema::project_secrets::branch_pattern,
-        ))
-        .do_update()
-        .set((
-            crate::schema::project_secrets::ciphertext.eq(ciphertext),
-            crate::schema::project_secrets::updated_at.eq(now),
-        ))
-        .returning(ProjectSecretRow::as_select())
-        .get_one(connection)
-        .await?;
-    Ok(UpsertProjectSecretOutcome::Upserted(StoredProjectSecret::from(row).meta))
+        ));
+    let row: ProjectSecretMeta = if write == ProjectSecretWrite::Create {
+        let created = insert
+            .do_nothing()
+            .returning(ProjectSecretMeta::as_select())
+            .get_at_most_one(connection)
+            .await?;
+        let Some(row) = created else {
+            return Ok(UpsertProjectSecretOutcome::AlreadyExists);
+        };
+        row
+    } else {
+        insert
+            .do_update()
+            .set((
+                crate::schema::project_secrets::ciphertext.eq(ciphertext),
+                crate::schema::project_secrets::updated_at.eq(now),
+            ))
+            .returning(ProjectSecretMeta::as_select())
+            .get_one(connection)
+            .await?
+    };
+    assert!(*row.id > 0);
+    assert_eq!(row.project_id, project_id);
+    assert_eq!(&row.name, name);
+    assert_eq!(&row.branch_pattern, branch_pattern);
+    assert!(row.updated_at >= row.created_at);
+    Ok(UpsertProjectSecretOutcome::Upserted(row))
 }
 
 pub async fn list_project_secrets_for_deploy_ref(

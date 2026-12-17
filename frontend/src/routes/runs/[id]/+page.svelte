@@ -14,6 +14,7 @@
   import {
     AlertBanner,
     Button,
+    HiddenInput,
     LiveRefreshControl,
     PageHeader,
     StatusBadge,
@@ -847,17 +848,17 @@
                   };
                 }}
               >
-                <input type="hidden" name="mode" value="failed_only" />
-                <button
+                <HiddenInput name="mode" value="failed_only" />
+                <Button
                   type="submit"
+                  variant="secondary"
+                  size="sm"
                   disabled={rerunInFlight}
-                  class="inline-flex min-h-9 items-center rounded-control border
-                         border-status-warning-border bg-status-warning-bg px-3.5 text-xs
-                         font-medium text-status-warning-text transition-colors hover:border-accent
-                         hover:bg-surface-elevated disabled:cursor-not-allowed disabled:opacity-50"
+                  class="min-h-9 border-status-warning-border bg-status-warning-bg
+                         text-status-warning-text hover:border-accent hover:bg-surface-elevated"
                 >
                   {rerunningRunMode === "failed_only" ? "Rerunning failed…" : "Rerun failed jobs"}
-                </button>
+                </Button>
               </form>
             {/if}
             <form
@@ -881,17 +882,16 @@
                 };
               }}
             >
-              <input type="hidden" name="mode" value="all" />
-              <button
+              <HiddenInput name="mode" value="all" />
+              <Button
                 type="submit"
+                variant="secondary"
+                size="sm"
                 disabled={rerunInFlight}
-                class="inline-flex min-h-9 items-center rounded-control border
-                       border-border-default bg-surface-elevated px-3.5 text-xs font-medium
-                       text-fg-primary transition-colors hover:border-border-strong
-                       hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50"
+                class="min-h-9 bg-surface-elevated hover:bg-surface"
               >
                 {rerunningRunMode === "all" ? "Rerunning all…" : "Rerun all jobs"}
-              </button>
+              </Button>
             </form>
           </div>
         {/if}

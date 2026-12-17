@@ -425,7 +425,7 @@ pub async fn create_insight_for_project(
         };
         let new_insight = database::queries::insights::NewInsight {
             project_id: project.id,
-            signal_kind: database::types::insights::InsightSignalKind::Ci,
+            signal_kind: cloned.target.metric().default_signal_kind(),
             fingerprint: None,
             target: cloned.target.clone(),
             title: cloned.title.clone(),

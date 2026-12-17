@@ -58,6 +58,7 @@ pub use crate::webhook::ParsedWebhookEvent;
 pub use crate::webhook::PullRequestAction;
 pub use crate::webhook::PullRequestEvent;
 pub use crate::webhook::PushEvent;
+pub use crate::webhook::PushRefKind;
 pub use crate::webhook::SignatureCheck;
 pub use crate::webhook::SkipReason;
 pub use crate::webhook::TriggerDecision;
@@ -70,6 +71,7 @@ pub use crate::webhook::WebhookEvent;
 pub use crate::webhook::WebhookParseError;
 pub use crate::webhook::evaluate_trigger;
 pub use crate::webhook::evaluate_webhook_trust;
+pub use crate::webhook::glob_matches;
 pub use crate::webhook::normalize_repo_url;
 pub use crate::webhook::parse_github_webhook;
 pub use crate::webhook::verify_github_signature;
@@ -101,4 +103,16 @@ pub fn parse(input: &str) -> Result<crate::schema::ProjectConfig, crate::error::
         },
     }
     result
+}
+
+pub fn parse_project_override(
+    input: &str,
+) -> Result<Option<crate::schema::ProjectConfig>, crate::error::ParseError> {
+    if input.len() <= crate::validate::CONFIG_BYTES_MAX
+        && toml::from_str::<toml::Table>(input)
+            .is_ok_and(|table| table.keys().all(|key| matches!(key.as_str(), "nix" | "steps")))
+    {
+        return Ok(None);
+    }
+    parse(input).map(Some)
 }

@@ -349,7 +349,7 @@ impl WebhookEvent {
     #[must_use]
     pub fn target_branch(&self) -> Option<&str> {
         match self {
-            Self::Push(push) => Some(push.branch()),
+            Self::Push(push) => push.branch(),
             Self::PullRequest(pull_request) => Some(pull_request.base_branch()),
             Self::CheckRerun(_) => None,
         }
@@ -372,6 +372,12 @@ impl WebhookEvent {
             Self::CheckRerun(check_rerun) => check_rerun.repository_id(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushRefKind {
+    Branch,
+    Tag,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,7 +426,8 @@ impl CheckRerunEvent {
 pub struct PushEvent {
     repo_url: String,
     repository_id: Option<std::num::NonZeroU64>,
-    branch: String,
+    ref_kind: PushRefKind,
+    short_name: String,
     commit_sha: String,
     before_sha: Option<String>,
     sender_login: Option<String>,
@@ -438,8 +445,52 @@ impl PushEvent {
     }
 
     #[must_use]
-    pub fn branch(&self) -> &str {
-        &self.branch
+    pub const fn ref_kind(&self) -> PushRefKind {
+        self.ref_kind
+    }
+
+    #[must_use]
+    pub const fn is_tag(&self) -> bool {
+        matches!(self.ref_kind, PushRefKind::Tag)
+    }
+
+    #[must_use]
+    pub fn branch(&self) -> Option<&str> {
+        match self.ref_kind {
+            PushRefKind::Branch => Some(&self.short_name),
+            PushRefKind::Tag => None,
+        }
+    }
+
+    #[must_use]
+    pub fn tag(&self) -> Option<&str> {
+        match self.ref_kind {
+            PushRefKind::Tag => Some(&self.short_name),
+            PushRefKind::Branch => None,
+        }
+    }
+
+    #[must_use]
+    pub fn ref_name(&self) -> String {
+        match self.ref_kind {
+            PushRefKind::Branch => format!("{HEADS_REF_PREFIX}{}", self.short_name),
+            PushRefKind::Tag => format!("{TAGS_REF_PREFIX}{}", self.short_name),
+        }
+    }
+
+    #[must_use]
+    pub fn matches_ci_triggers(&self, policy: &crate::schema::TriggerPolicy) -> bool {
+        let (enabled, patterns) = match self.ref_kind {
+            PushRefKind::Branch => (policy.on_push, policy.branches()),
+            PushRefKind::Tag => (policy.on_tag, policy.tags()),
+        };
+        if enabled == Some(false) {
+            return false;
+        }
+        if patterns.is_empty() {
+            return self.is_tag();
+        }
+        matches_ref_pattern(patterns, &self.short_name)
     }
 
     #[must_use]
@@ -567,9 +618,9 @@ impl PullRequestEvent {
 pub enum IgnoreReason {
     Ping,
     UnsupportedEvent,
-    TagPush,
     UnsupportedRef,
     BranchDeleted,
+    TagDeleted,
     PullRequestDraft,
     PullRequestActionIgnored,
     CheckActionIgnored,
@@ -580,9 +631,9 @@ impl std::fmt::Display for IgnoreReason {
         match self {
             Self::Ping => formatter.write_str("ping event"),
             Self::UnsupportedEvent => formatter.write_str("unsupported GitHub event"),
-            Self::TagPush => formatter.write_str("tag push ref"),
-            Self::UnsupportedRef => formatter.write_str("non-branch git ref"),
+            Self::UnsupportedRef => formatter.write_str("unsupported git ref"),
             Self::BranchDeleted => formatter.write_str("branch deletion push"),
+            Self::TagDeleted => formatter.write_str("tag deletion push"),
             Self::PullRequestDraft => formatter.write_str("draft pull request"),
             Self::PullRequestActionIgnored => formatter.write_str("ignored pull request action"),
             Self::CheckActionIgnored => formatter.write_str("ignored check action"),
@@ -602,6 +653,7 @@ pub enum WebhookParseError {
     InvalidHeadRepoId,
     InvalidSenderLogin { value: String },
     InvalidBranch { value: String },
+    InvalidTag { value: String },
     MissingCommitSha,
     InvalidCommitSha { value: String },
     MissingPullRequest,
@@ -650,6 +702,9 @@ impl std::fmt::Display for WebhookParseError {
             },
             Self::InvalidBranch { value } => {
                 write!(formatter, "webhook branch {value:?} is not a valid git branch name")
+            },
+            Self::InvalidTag { value } => {
+                write!(formatter, "webhook tag {value:?} is not a valid git tag name")
             },
             Self::MissingCommitSha => {
                 formatter.write_str("push payload is missing after commit SHA")
@@ -733,6 +788,7 @@ pub enum TriggerDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerReason {
     Push { branch: String },
+    Tag { tag: String },
     PullRequest { number: std::num::NonZeroU64, base_branch: String, action: PullRequestAction },
 }
 
@@ -740,6 +796,7 @@ impl std::fmt::Display for TriggerReason {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Push { branch } => write!(formatter, "push to {branch}"),
+            Self::Tag { tag } => write!(formatter, "tag {tag}"),
             Self::PullRequest { number, base_branch, action } => {
                 write!(formatter, "pull request #{number} ({action}) targeting {base_branch}")
             },
@@ -751,8 +808,10 @@ impl std::fmt::Display for TriggerReason {
 pub enum SkipReason {
     RepositoryMismatch,
     PushTriggersDisabled,
+    TagTriggersDisabled,
     PullRequestTriggersDisabled,
     BranchNotAllowed,
+    TagNotAllowed,
     CheckRerun,
 }
 
@@ -761,10 +820,12 @@ impl std::fmt::Display for SkipReason {
         match self {
             Self::RepositoryMismatch => formatter.write_str("repository URL mismatch"),
             Self::PushTriggersDisabled => formatter.write_str("push triggers disabled"),
+            Self::TagTriggersDisabled => formatter.write_str("tag triggers disabled"),
             Self::PullRequestTriggersDisabled => {
                 formatter.write_str("pull request triggers disabled")
             },
             Self::BranchNotAllowed => formatter.write_str("branch not in trigger allowlist"),
+            Self::TagNotAllowed => formatter.write_str("tag not in trigger allowlist"),
             Self::CheckRerun => formatter.write_str("check rerun does not trigger a new run"),
         }
     }
@@ -785,18 +846,33 @@ pub fn evaluate_trigger(
         return TriggerDecision::Skip(SkipReason::RepositoryMismatch);
     }
     match event {
-        WebhookEvent::Push(push) => {
-            if !config.triggers().on_push() {
-                return TriggerDecision::Skip(SkipReason::PushTriggersDisabled);
-            }
-            if !branch_matches_policy(config, push.branch()) {
-                return TriggerDecision::Skip(SkipReason::BranchNotAllowed);
-            }
-            TriggerDecision::Trigger {
-                commit_sha: push.commit_sha.clone(),
-                ref_name: format!("{HEADS_REF_PREFIX}{}", push.branch),
-                reason: TriggerReason::Push { branch: push.branch.clone() },
-            }
+        WebhookEvent::Push(push) => match push.ref_kind() {
+            PushRefKind::Branch => {
+                if !config.triggers().on_push() {
+                    return TriggerDecision::Skip(SkipReason::PushTriggersDisabled);
+                }
+                if !branch_matches_policy(config, &push.short_name) {
+                    return TriggerDecision::Skip(SkipReason::BranchNotAllowed);
+                }
+                TriggerDecision::Trigger {
+                    commit_sha: push.commit_sha.clone(),
+                    ref_name: push.ref_name(),
+                    reason: TriggerReason::Push { branch: push.short_name.clone() },
+                }
+            },
+            PushRefKind::Tag => {
+                if !config.triggers().on_tag() {
+                    return TriggerDecision::Skip(SkipReason::TagTriggersDisabled);
+                }
+                if !tag_matches_policy(config, &push.short_name) {
+                    return TriggerDecision::Skip(SkipReason::TagNotAllowed);
+                }
+                TriggerDecision::Trigger {
+                    commit_sha: push.commit_sha.clone(),
+                    ref_name: push.ref_name(),
+                    reason: TriggerReason::Tag { tag: push.short_name.clone() },
+                }
+            },
         },
         WebhookEvent::PullRequest(pull_request) => {
             if !config.triggers().on_pull_request() {
@@ -936,17 +1012,25 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
     assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
     let raw: RawPushPayload = serde_json::from_slice(payload)
         .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
-    if raw.git_ref.starts_with(TAGS_REF_PREFIX) {
-        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::TagPush));
-    }
-    let Some(branch) = raw.git_ref.strip_prefix(HEADS_REF_PREFIX) else {
+    let (ref_kind, short_name) = if let Some(branch) = raw.git_ref.strip_prefix(HEADS_REF_PREFIX) {
+        (PushRefKind::Branch, branch)
+    } else if let Some(tag) = raw.git_ref.strip_prefix(TAGS_REF_PREFIX) {
+        (PushRefKind::Tag, tag)
+    } else {
         return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::UnsupportedRef));
     };
     if raw.deleted || raw.after.as_deref() == Some(ZERO_COMMIT_SHA) {
-        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::BranchDeleted));
+        return Ok(ParsedWebhookEvent::Ignored(match ref_kind {
+            PushRefKind::Branch => IgnoreReason::BranchDeleted,
+            PushRefKind::Tag => IgnoreReason::TagDeleted,
+        }));
     }
-    if !crate::validate::is_valid_branch(branch) {
-        return Err(WebhookParseError::InvalidBranch { value: branch.to_owned() });
+    if !crate::validate::is_valid_branch(short_name) {
+        let value = short_name.to_owned();
+        return Err(match ref_kind {
+            PushRefKind::Branch => WebhookParseError::InvalidBranch { value },
+            PushRefKind::Tag => WebhookParseError::InvalidTag { value },
+        });
     }
     let repo_url = extract_repo_url(raw.repository.as_ref())?;
     let repository_id = extract_optional_repo_id(
@@ -969,8 +1053,8 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
         },
     };
     assert!(repo_url.starts_with(HTTPS_SCHEME));
-    assert_ne!(branch, "");
-    assert!(branch.len() <= crate::validate::BRANCH_MAX_LEN);
+    assert_ne!(short_name, "");
+    assert!(short_name.len() <= crate::validate::BRANCH_MAX_LEN);
     assert_eq!(commit_sha.len(), COMMIT_SHA_HEX_LEN);
     assert_ne!(commit_sha, ZERO_COMMIT_SHA);
     if let Some(ref before) = before_sha {
@@ -980,7 +1064,8 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
     Ok(ParsedWebhookEvent::Event(WebhookEvent::Push(PushEvent {
         repo_url,
         repository_id,
-        branch: branch.to_owned(),
+        ref_kind,
+        short_name: short_name.to_owned(),
         commit_sha,
         before_sha,
         sender_login,
@@ -1201,6 +1286,34 @@ fn is_valid_github_sender_login(value: &str) -> bool {
     bytes.iter().all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
 }
 
+#[must_use]
+pub fn glob_matches(pattern: &str, text: &str) -> bool {
+    let mut parts = pattern.split('*');
+    let Some(prefix) = parts.next() else {
+        unreachable!("split always yields at least one part");
+    };
+    let Some(suffix) = parts.next_back() else {
+        return pattern == text;
+    };
+    let Some(mut rest) = text.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else {
+        return false;
+    };
+    for part in parts {
+        let Some((_, after)) = rest.split_once(part) else {
+            return false;
+        };
+        rest = after;
+    }
+    true
+}
+
+fn matches_ref_pattern(patterns: &[String], name: &str) -> bool {
+    assert_ne!(name, "");
+    assert!(name.len() <= crate::validate::BRANCH_MAX_LEN);
+    assert!(patterns.len() <= crate::validate::TRIGGER_BRANCHES_MAX);
+    patterns.iter().any(|pattern| glob_matches(pattern, name))
+}
+
 fn branch_matches_policy(config: &crate::schema::ProjectConfig, branch: &str) -> bool {
     assert_ne!(branch, "");
     let allowlist = config.triggers().branches();
@@ -1208,8 +1321,15 @@ fn branch_matches_policy(config: &crate::schema::ProjectConfig, branch: &str) ->
     if allowlist.is_empty() {
         branch == config.project().default_branch()
     } else {
-        allowlist.iter().any(|allowed| allowed == branch)
+        matches_ref_pattern(allowlist, branch)
     }
+}
+
+fn tag_matches_policy(config: &crate::schema::ProjectConfig, tag: &str) -> bool {
+    assert_ne!(tag, "");
+    let allowlist = config.triggers().tags();
+    assert!(allowlist.len() <= crate::validate::TRIGGER_BRANCHES_MAX);
+    allowlist.is_empty() || matches_ref_pattern(allowlist, tag)
 }
 
 fn decode_sha256_header(signature_header: &str) -> Option<[u8; SHA256_BYTES]> {

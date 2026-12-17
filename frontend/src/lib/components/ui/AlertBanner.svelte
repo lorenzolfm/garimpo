@@ -30,7 +30,7 @@
   const toneClasses: Record<AlertTone, string> = {
     error: "border-status-error-border bg-status-error-bg text-status-error-text",
     status: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
-    warning: "border-amber-500/40 bg-amber-950/40 text-amber-200",
+    warning: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
     ok: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
   };
 

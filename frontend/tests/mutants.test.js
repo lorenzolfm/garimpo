@@ -1,0 +1,532 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("../src/lib/mutants")} */
+let mutantsLib;
+/** @type {typeof import("../src/lib/server/insights")} */
+let insightsServer;
+/** @type {import("svelte").Component<any>} */
+let mutationReportComponent;
+/** @type {import("svelte").Component<any>} */
+let createInsightDrawerComponent;
+/** @type {import("svelte").Component<any>} */
+let projectMutantsPage;
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  mutantsLib = /** @type {typeof mutantsLib} */ (await vite.ssrLoadModule("/src/lib/mutants.ts"));
+  insightsServer = /** @type {typeof insightsServer} */ (
+    await vite.ssrLoadModule("/src/lib/server/insights.ts")
+  );
+  mutationReportComponent = (await vite.ssrLoadModule("/src/lib/components/MutationReport.svelte"))
+    .default;
+  createInsightDrawerComponent = (
+    await vite.ssrLoadModule("/src/lib/components/performance/CreateInsightDrawer.svelte")
+  ).default;
+  projectMutantsPage = (
+    await vite.ssrLoadModule("/src/routes/projects/[slug]/mutants/+page.svelte")
+  ).default;
+});
+
+after(async () => {
+  await vite.close();
+});
+
+/**
+ * @param {Partial<import("../src/lib/mutants").MutantClusterView>} overrides
+ * @returns {import("../src/lib/mutants").MutantClusterView}
+ */
+function sampleCluster(overrides = {}) {
+  const file = overrides.file ?? "auth/src/verify.rs";
+  const functionName =
+    overrides.functionName === undefined ? "verify_token" : overrides.functionName;
+  return {
+    id: overrides.id ?? "actionable-0-auth-auth/src/verify.rs-verify_token",
+    packageName: overrides.packageName ?? "auth",
+    file,
+    functionName,
+    survivorCount: overrides.survivorCount ?? 2,
+    newlyMissedCount: overrides.newlyMissedCount ?? 1,
+    priorityTier: overrides.priorityTier ?? "security",
+    priorityScore: overrides.priorityScore ?? 90,
+    cosmetic: overrides.cosmetic ?? false,
+    cosmeticReasons: overrides.cosmeticReasons ?? [],
+    mutantKinds: overrides.mutantKinds ?? [
+      { kind: "ReturnValue", count: 1 },
+      { kind: "Negation", count: 1 },
+    ],
+    sampleDiffs: overrides.sampleDiffs ?? [
+      [
+        "--- a/auth/src/verify.rs",
+        "+++ b/auth/src/verify.rs",
+        "@@ -42,1 +42,1 @@",
+        "-  if !sig.is_valid() {",
+        "+  if sig.is_valid() {",
+      ].join("\n"),
+    ],
+    exclusion: overrides.exclusion ?? {
+      excludeRe: "^auth/src/verify\\.rs:.*verify_token",
+      mutantsTomlSnippet: "exclude_re = [\n  '^auth/src/verify\\.rs:.*verify_token',\n]",
+      skipAttributeSnippet: "#[mutants::skip]",
+    },
+    mutants: overrides.mutants ?? [
+      {
+        file,
+        line: 42,
+        column: 8,
+        functionName,
+        replacement: "delete ! in verify_token",
+        diff: [
+          "--- a/auth/src/verify.rs",
+          "+++ b/auth/src/verify.rs",
+          "-  if !sig.is_valid() {",
+          "+  if sig.is_valid() {",
+        ].join("\n"),
+        newlyMissed: true,
+        packageName: "auth",
+        kind: "Negation",
+        cosmeticReason: null,
+        excludeRe: "^auth/src/verify\\.rs:42:8:",
+        mutantsTomlSnippet: "exclude_re = [\n  '^auth/src/verify\\.rs:42:8:',\n]",
+      },
+    ],
+  };
+}
+
+function sampleReportView() {
+  return {
+    jobId: "42",
+    runId: "99",
+    target: "mutants-workspace",
+    incomplete: false,
+    offset: 0,
+    shardIndex: 0,
+    shardCount: 4,
+    details: {
+      caught: 120n,
+      missed: 3n,
+      timeout: 0n,
+      unviable: 4n,
+      total: 127n,
+      newlyMissed: 1n,
+      previousRunId: 98n,
+      actionableSurvivors: 2n,
+      cosmeticSurvivors: 1n,
+      survivors: [],
+      actionableClusters: [
+        {
+          package: "auth",
+          file: "auth/src/verify.rs",
+          functionName: "verify_token",
+          survivorCount: 2,
+          newlyMissedCount: 1,
+          priorityTier: 3,
+          priorityScore: 95,
+          cosmetic: false,
+          cosmeticReasons: [],
+          mutantKinds: [{ kind: "Negation", count: 2 }],
+          sampleDiffs: ["-  if !sig.is_valid() {\n+  if sig.is_valid() {"],
+          exclusion: {
+            excludeRe: "^auth/src/verify\\.rs:.*verify_token",
+            mutantsTomlSnippet: "exclude_re = [\n  '^auth/src/verify\\.rs:.*verify_token',\n]",
+            skipAttributeSnippet: "#[mutants::skip]",
+          },
+          mutants: [
+            {
+              file: "auth/src/verify.rs",
+              line: 42,
+              column: 8,
+              functionName: "verify_token",
+              replacement: "delete !",
+              diff: "-  if !sig.is_valid() {\n+  if sig.is_valid() {",
+              newlyMissed: true,
+              package: "auth",
+              kind: "Negation",
+              excludeRe: "^auth/src/verify\\.rs:42:8:",
+              mutantsTomlSnippet: "exclude_re = [\n  '^auth/src/verify\\.rs:42:8:',\n]",
+            },
+          ],
+        },
+      ],
+      cosmeticClusters: [
+        {
+          package: "telemetry",
+          file: "telemetry/src/fmt.rs",
+          functionName: "fmt",
+          survivorCount: 1,
+          newlyMissedCount: 0,
+          priorityTier: 1,
+          priorityScore: 5,
+          cosmetic: true,
+          cosmeticReasons: ["Display/Debug"],
+          mutantKinds: [{ kind: "ReturnValue", count: 1 }],
+          sampleDiffs: ['-  write!(f, "ok")\n+  Ok(())'],
+          exclusion: {
+            excludeRe: "^telemetry/src/fmt\\.rs:.*fmt",
+            mutantsTomlSnippet: "exclude_re = [\n  '^telemetry/src/fmt\\.rs:.*fmt',\n]",
+            skipAttributeSnippet: "#[mutants::skip]",
+          },
+          mutants: [
+            {
+              file: "telemetry/src/fmt.rs",
+              line: 12,
+              column: 5,
+              functionName: "fmt",
+              replacement: "replace fmt -> Ok(())",
+              diff: '-  write!(f, "ok")\n+  Ok(())',
+              newlyMissed: false,
+              package: "telemetry",
+              kind: "ReturnValue",
+              cosmeticReason: "Display/Debug",
+              excludeRe: "^telemetry/src/fmt\\.rs:12:5:",
+              mutantsTomlSnippet: "exclude_re = [\n  '^telemetry/src/fmt\\.rs:12:5:',\n]",
+            },
+          ],
+        },
+      ],
+    },
+  };
+}
+
+describe("mutant cluster filter helpers", () => {
+  it("filters clusters by priority tier and newly-missed toggle", () => {
+    const configuredNew = sampleCluster({
+      id: "c1",
+      priorityTier: "configured",
+      newlyMissedCount: 2,
+    });
+    const securityOld = sampleCluster({
+      id: "c2",
+      priorityTier: "security",
+      newlyMissedCount: 0,
+    });
+    const coreNew = sampleCluster({
+      id: "c3",
+      priorityTier: "core",
+      newlyMissedCount: 1,
+    });
+    const cosmeticStandard = sampleCluster({
+      id: "c4",
+      priorityTier: "standard",
+      newlyMissedCount: 0,
+      cosmetic: true,
+    });
+
+    const resolved = {
+      actionable: [configuredNew, securityOld, coreNew],
+      cosmetic: [cosmeticStandard],
+      actionableCount: 6,
+      cosmeticCount: 2,
+    };
+
+    assert.equal(mutantsLib.priorityTierFilterLabel("all"), "All priorities");
+    assert.equal(mutantsLib.priorityTierFilterLabel("configured"), "Configured priority");
+    assert.equal(mutantsLib.priorityTierFilterLabel("security"), "Security");
+
+    const all = mutantsLib.filterMutationClusters(
+      resolved,
+      mutantsLib.DEFAULT_MUTANT_CLUSTER_FILTER,
+    );
+    assert.equal(all.visibleClusterCount, 4);
+    assert.equal(all.totalClusterCount, 4);
+    assert.equal(all.hasActiveFilter, false);
+
+    const securityOnly = mutantsLib.filterMutationClusters(resolved, {
+      priorityTier: "security",
+      newlyMissedOnly: false,
+    });
+    assert.deepEqual(
+      securityOnly.actionable.map((c) => c.id),
+      ["c2"],
+    );
+    assert.equal(securityOnly.cosmetic.length, 0);
+    assert.equal(securityOnly.visibleClusterCount, 1);
+    assert.equal(securityOnly.totalClusterCount, 4);
+    assert.equal(securityOnly.hasActiveFilter, true);
+
+    const newlyMissedOnly = mutantsLib.filterMutationClusters(resolved, {
+      priorityTier: "all",
+      newlyMissedOnly: true,
+    });
+    assert.deepEqual(
+      newlyMissedOnly.actionable.map((c) => c.id),
+      ["c1", "c3"],
+    );
+    assert.equal(newlyMissedOnly.visibleClusterCount, 2);
+
+    const emptyMatch = mutantsLib.filterMutationClusters(resolved, {
+      priorityTier: "security",
+      newlyMissedOnly: true,
+    });
+    assert.equal(emptyMatch.visibleClusterCount, 0);
+    assert.equal(emptyMatch.totalClusterCount, 4);
+    assert.equal(emptyMatch.hasActiveFilter, true);
+  });
+});
+
+describe("buildClusterInsightDraft", () => {
+  it("formats a project-scoped mutation_cluster_survivors draft with diff and counts", () => {
+    const cluster = sampleCluster();
+    const draft = mutantsLib.buildClusterInsightDraft(cluster, "mutants-workspace");
+
+    assert.equal(draft.metric, "mutation_cluster_survivors");
+    assert.equal(draft.scope, "project");
+    assert.equal(draft.title, "Kill 2 survivors in auth/src/verify.rs::verify_token");
+    assert.match(draft.action, /Package: auth/);
+    assert.match(draft.action, /Target: mutants-workspace/);
+    assert.match(draft.action, /Priority: Security/);
+    assert.match(draft.action, /1 newly missed/);
+    assert.match(draft.action, /Sample diff:/);
+    assert.match(draft.action, /if sig\.is_valid\(\)/);
+  });
+
+  it("clamps long UTF-8 titles and actions to server byte limits", () => {
+    const longFile = `pkg/${"é".repeat(120)}.rs`;
+    const longDiff = `-${"λ".repeat(700)}\n+${"λ".repeat(700)}`;
+    const cluster = sampleCluster({
+      file: longFile,
+      functionName: "very_long_function_name",
+      survivorCount: 1,
+      sampleDiffs: [longDiff],
+    });
+    const draft = mutantsLib.buildClusterInsightDraft(cluster);
+
+    assert.ok(Buffer.byteLength(draft.title, "utf8") <= 200);
+    assert.ok(Buffer.byteLength(draft.action, "utf8") <= 1024);
+    assert.ok(draft.title.endsWith("…"));
+    assert.ok(draft.action.endsWith("…"));
+  });
+
+  it("sanitizes control chars and falls back to mutant diffs when sampleDiffs is empty", () => {
+    const cluster = sampleCluster({
+      file: "auth/src/\tverify.rs",
+      functionName: "verify_\ntoken",
+      sampleDiffs: [],
+      mutants: [
+        {
+          file: "auth/src/verify.rs",
+          line: 42,
+          column: 8,
+          functionName: "verify_token",
+          replacement: "delete !",
+          diff: "-  if !ok {\r\n+  if ok {\r\x1b[31m}",
+          newlyMissed: true,
+          packageName: "auth",
+          kind: "Negation",
+          cosmeticReason: null,
+          excludeRe: "^auth/src/verify\\.rs:42:8:",
+          mutantsTomlSnippet: "exclude_re = [\n  '^auth/src/verify\\.rs:42:8:',\n]",
+        },
+      ],
+    });
+    const draft = mutantsLib.buildClusterInsightDraft(cluster, "mutants\tworkspace");
+
+    assert.doesNotMatch(draft.title, /[\u0000-\u001f\u007f]/);
+    assert.doesNotMatch(draft.action, /[\u0000-\u0008\u000b-\u001f\u007f]/);
+    assert.match(draft.action, /Sample diff:\n- {2}if !ok \{\n\+ {2}if ok \{/);
+
+    const form = new FormData();
+    form.set("projectSlug", "garimpo");
+    form.set("metric", draft.metric);
+    form.set("scope", draft.scope);
+    form.set("title", draft.title);
+    form.set("action", draft.action);
+    const parsed = insightsServer.parseCreateInsightForm(form, { pinnedProjectSlug: "garimpo" });
+    assert.equal(parsed.ok, true);
+  });
+});
+
+describe("parseCreateInsightForm", () => {
+  it("accepts mutation_cluster_survivors with project scope and pinnedProjectSlug", () => {
+    const form = new FormData();
+    form.set("metric", "mutation_cluster_survivors");
+    form.set("scope", "project");
+    form.set("title", "Kill 2 survivors in auth/src/verify.rs::verify_token");
+    form.set("action", "Add regression tests for verify_token.");
+
+    const parsed = insightsServer.parseCreateInsightForm(form, { pinnedProjectSlug: "garimpo" });
+    assert.equal(parsed.ok, true);
+    if (parsed.ok) {
+      assert.equal(parsed.input.projectSlug, "garimpo");
+      assert.equal(parsed.input.target.metric, "mutation_cluster_survivors");
+      assert.deepEqual(parsed.input.target.scope, { kind: "project" });
+      assert.equal(parsed.input.baselineDays, 30);
+      assert.equal(parsed.input.thresholdRatio, 0.1);
+    }
+  });
+
+  it("rejects projectSlug tampering when pinnedProjectSlug is set", () => {
+    const form = new FormData();
+    form.set("projectSlug", "other-project");
+    form.set("metric", "mutation_cluster_survivors");
+    form.set("scope", "project");
+    form.set("title", "Kill survivors");
+    form.set("action", "Add tests");
+
+    const parsed = insightsServer.parseCreateInsightForm(form, { pinnedProjectSlug: "garimpo" });
+    assert.equal(parsed.ok, false);
+    if (!parsed.ok) {
+      assert.equal(parsed.problem, "Submitted project does not match this page.");
+    }
+  });
+
+  it("rejects disallowed control characters in title and action", () => {
+    const form = new FormData();
+    form.set("projectSlug", "garimpo");
+    form.set("metric", "mutation_cluster_survivors");
+    form.set("scope", "project");
+    form.set("title", "Kill\tsurvivors");
+    form.set("action", "Add tests\x1b[31m");
+
+    const parsed = insightsServer.parseCreateInsightForm(form);
+    assert.equal(parsed.ok, false);
+    if (!parsed.ok) {
+      assert.equal(parsed.fieldErrors.title, "Title must not contain control characters.");
+      assert.equal(
+        parsed.fieldErrors.action,
+        "Planned action contains disallowed control characters.",
+      );
+    }
+  });
+
+  it("rejects incompatible scope for mutation_cluster_survivors", () => {
+    const form = new FormData();
+    form.set("projectSlug", "garimpo");
+    form.set("metric", "mutation_cluster_survivors");
+    form.set("scope", "check:clippy");
+    form.set("title", "Kill survivors");
+    form.set("action", "Add tests");
+
+    const parsed = insightsServer.parseCreateInsightForm(form);
+    assert.equal(parsed.ok, false);
+    if (!parsed.ok) {
+      assert.equal(parsed.fieldErrors.scope, "Selected scope is not compatible with this metric.");
+    }
+  });
+});
+
+describe("MutationReport and project mutants page SSR", () => {
+  it("renders inline diffs, flat disclosures, header copy actions, and filters", () => {
+    const report = sampleReportView();
+    const { body } = render(mutationReportComponent, {
+      props: { report, projectPage: true },
+    });
+
+    assert.match(body, /Sample diff preview/);
+    assert.match(body, /if sig\.is_valid\(\)/);
+    assert.match(body, /All priorities/);
+    assert.match(body, /Configured priority/);
+    assert.match(body, /Newly missed only/);
+    assert.match(body, /Showing 2 of 2\s+clusters/);
+
+    const detailsOpenCount = (body.match(/<details\b/g) ?? []).length;
+    assert.equal(detailsOpenCount, 2, "expected exactly one <details> per cluster with no nesting");
+
+    const copyTomlButtons = (body.match(/Copy \.cargo\/mutants\.toml/g) ?? []).length;
+    const copySkipButtons = (body.match(/Copy #\[mutants::skip\]/g) ?? []).length;
+    assert.equal(copyTomlButtons, 2);
+    assert.equal(copySkipButtons, 2);
+
+    assert.doesNotMatch(
+      body,
+      /Create insight/,
+      "MutationReport stays backward-compatible when onCreateInsight is omitted",
+    );
+  });
+
+  it("renders Create insight button when onCreateInsight callback is passed", () => {
+    const report = sampleReportView();
+    const { body } = render(mutationReportComponent, {
+      props: {
+        report,
+        projectPage: true,
+        onCreateInsight: () => {},
+      },
+    });
+    assert.match(body, /Create insight/);
+  });
+
+  it("prefills CreateInsightDrawer with initial values, allowedMetrics, and formAction", () => {
+    const { body } = render(createInsightDrawerComponent, {
+      props: {
+        projectSlug: "garimpo",
+        checkNames: [],
+        machineNames: [],
+        allowedMetrics: ["mutation_cluster_survivors"],
+        initialMetric: "mutation_cluster_survivors",
+        initialScope: "project",
+        initialTitle: "Kill 2 survivors in auth/src/verify.rs::verify_token",
+        initialAction: "Add unit tests for signature verification.",
+        formAction: "?/createInsight",
+        onclose: () => {},
+      },
+    });
+    assert.match(body, /action="\?\/createInsight"/);
+    assert.match(body, /Kill 2 survivors in auth\/src\/verify\.rs::verify_token/);
+    assert.match(body, /Add unit tests for signature verification\./);
+    assert.match(body, /Mutation cluster survivors/);
+    assert.doesNotMatch(body, /Worker utilisation/);
+  });
+
+  it("renders mutation insights header link and success banner on project mutants page", () => {
+    const report = sampleReportView();
+    const { body } = render(projectMutantsPage, {
+      props: {
+        data: {
+          project: {
+            id: "1",
+            publicId: "proj_1",
+            slug: "garimpo",
+            repository: "lorenzolfm/garimpo",
+            visibility: "public",
+            defaultBranch: "main",
+            enabled: true,
+            mode: "active",
+          },
+          fuzzing: { unacknowledgedCrashes: [] },
+          pageTitle: "garimpo · Mutants",
+          reports: [report],
+          schedules: [],
+        },
+        form: {
+          action: "createInsight",
+          created: {
+            id: "501",
+            projectId: "1",
+            metric: "mutation_cluster_survivors",
+            scope: { kind: "project" },
+            title: "Kill 2 survivors in auth/src/verify.rs::verify_token",
+            action: "Add regression tests.",
+            baselineValue: 2,
+            baselineWindowStart: null,
+            baselineWindowEnd: null,
+            baselineSampleCount: 1,
+            thresholdRatio: 0.1,
+            reflectWindowDays: 7,
+            reflectMinRuns: 50,
+            createdAt: "2026-12-17T00:00:00.000Z",
+            updatedAt: "2026-12-17T00:00:00.000Z",
+            state: "open",
+            githubIssueNumber: null,
+          },
+        },
+      },
+    });
+
+    assert.match(body, /href="\/insights\?project=garimpo&amp;signal=mutation"/);
+    assert.match(body, /Mutation insights →/);
+    assert.match(body, /Insight added to Stitch-Loop/);
+    assert.match(body, /Open mutation insights →/);
+    assert.match(body, /Create insight/);
+  });
+});

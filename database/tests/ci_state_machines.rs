@@ -342,6 +342,7 @@ async fn project_secrets_seal_at_rest_and_only_match_deploy_refs() {
                 project.id,
                 &name,
                 &pattern,
+                database::queries::ci_projects::ProjectSecretWrite::Upsert,
                 &stored_bytes,
             )
             .await
@@ -395,6 +396,305 @@ async fn project_secrets_seal_at_rest_and_only_match_deploy_refs() {
         .await
         .unwrap();
     assert_eq!(unmatched, []);
+}
+
+#[tokio::test]
+async fn project_secrets_list_and_delete_are_project_scoped_and_metadata_only() {
+    let setup = Setup::new().await;
+    let cipher = seal::testing::cipher();
+    let project_a = create_sample_project(&setup.database).await.unwrap();
+    let project_b = setup
+        .database
+        .write(async |connection| {
+            let input = database::queries::ci_projects::UpsertProjectInput {
+                slug: database::types::ProjectSlug::try_from("other-repo").unwrap(),
+                github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+                github_repo: database::types::GithubRepoName::try_from("other-repo").unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(9999).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(8888).unwrap(),
+                default_branch: None,
+                visibility: database::types::ProjectVisibility::Private,
+                mode: None,
+                trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+                default_labels: database::types::ci::Labels::parse(Vec::new()).unwrap(),
+                config_override_toml: None,
+                cache_name: None,
+                enabled: true,
+                create_only: false,
+            };
+            database::queries::ci_projects::upsert_project(connection, &input).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project_b) = project_b
+    else {
+        panic!("expected second project to be created");
+    };
+
+    let missing_project_id = database::types::ProjectId::try_from(999_999).unwrap();
+    let missing_list = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_project_secrets(connection, missing_project_id)
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        missing_list,
+        database::queries::ci_projects::ListProjectSecretsOutcome::ProjectNotFound
+    );
+
+    let empty_list = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_project_secrets(connection, project_a.id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        empty_list,
+        database::queries::ci_projects::ListProjectSecretsOutcome::Listed(Vec::new())
+    );
+
+    let sealed_first: seal::Ciphertext<seal::Sensitive> = cipher.seal(b"value-a1").unwrap();
+    let sealed_second: seal::Ciphertext<seal::Sensitive> = cipher.seal(b"value-a2").unwrap();
+    let sealed_other: seal::Ciphertext<seal::Sensitive> = cipher.seal(b"value-b1").unwrap();
+    let stored_first = database::types::SealedBytea::from(&sealed_first);
+    let stored_second = database::types::SealedBytea::from(&sealed_second);
+    let stored_other = database::types::SealedBytea::from(&sealed_other);
+
+    let z_name = database::types::ci::SecretName::parse("Z_DEPLOY_KEY").unwrap();
+    let a_name = database::types::ci::SecretName::parse("ATTIC_TOKEN").unwrap();
+    let main_pattern = database::types::ci::BranchPattern::parse("refs/heads/main").unwrap();
+    let tag_pattern = database::types::ci::BranchPattern::parse("refs/tags/v*").unwrap();
+
+    let first_meta = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::upsert_project_secret(
+                connection,
+                project_a.id,
+                &z_name,
+                &main_pattern,
+                database::queries::ci_projects::ProjectSecretWrite::Upsert,
+                &stored_first,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_projects::UpsertProjectSecretOutcome::Upserted(meta) => meta,
+        other => panic!("unexpected upsert outcome: {other:?}"),
+    };
+
+    let second_meta = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::upsert_project_secret(
+                connection,
+                project_a.id,
+                &a_name,
+                &tag_pattern,
+                database::queries::ci_projects::ProjectSecretWrite::Upsert,
+                &stored_second,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_projects::UpsertProjectSecretOutcome::Upserted(meta) => meta,
+        other => panic!("unexpected upsert outcome: {other:?}"),
+    };
+
+    let other_meta = match setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::upsert_project_secret(
+                connection,
+                project_b.id,
+                &a_name,
+                &main_pattern,
+                database::queries::ci_projects::ProjectSecretWrite::Upsert,
+                &stored_other,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    {
+        database::queries::ci_projects::UpsertProjectSecretOutcome::Upserted(meta) => meta,
+        other => panic!("unexpected upsert outcome: {other:?}"),
+    };
+
+    let listed_a = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_project_secrets(connection, project_a.id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed_a,
+        database::queries::ci_projects::ListProjectSecretsOutcome::Listed(vec![
+            second_meta.clone(),
+            first_meta.clone(),
+        ])
+    );
+
+    let cross_project_delete = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::delete_project_secret(
+                connection,
+                project_b.id,
+                first_meta.id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        cross_project_delete,
+        database::queries::ci_projects::DeleteProjectSecretOutcome::NotFound
+    );
+
+    let deleted = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::delete_project_secret(
+                connection,
+                project_a.id,
+                first_meta.id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(deleted, database::queries::ci_projects::DeleteProjectSecretOutcome::Deleted);
+
+    let repeat_delete = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_projects::delete_project_secret(
+                connection,
+                project_a.id,
+                first_meta.id,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(repeat_delete, database::queries::ci_projects::DeleteProjectSecretOutcome::NotFound);
+
+    let listed_after_delete = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_project_secrets(connection, project_a.id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed_after_delete,
+        database::queries::ci_projects::ListProjectSecretsOutcome::Listed(vec![second_meta])
+    );
+
+    let listed_b = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_project_secrets(connection, project_b.id).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        listed_b,
+        database::queries::ci_projects::ListProjectSecretsOutcome::Listed(vec![other_meta])
+    );
+}
+
+#[tokio::test]
+async fn project_secrets_at_capacity_reject_creates_but_allow_rotation() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let cipher = seal::testing::cipher();
+    let original: seal::Ciphertext<seal::Sensitive> = cipher.seal(b"original").unwrap();
+    let replacement: seal::Ciphertext<seal::Sensitive> = cipher.seal(b"replacement").unwrap();
+    let name = database::types::ci::SecretName::parse("TOKEN").unwrap();
+    let write = async |index, mode, sealed: &seal::Ciphertext<seal::Sensitive>| {
+        let pattern =
+            database::types::ci::BranchPattern::parse(format!("refs/heads/b{index}")).unwrap();
+        let stored = database::types::SealedBytea::from(sealed);
+        setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_projects::upsert_project_secret(
+                    connection, project.id, &name, &pattern, mode, &stored,
+                )
+                .await
+            })
+            .await
+            .unwrap()
+    };
+    let create = database::queries::ci_projects::ProjectSecretWrite::Create;
+    let limit = database::queries::ci_projects::SECRETS_PER_PROJECT_MAX;
+    for index in 0..limit {
+        assert!(matches!(
+            write(index, create, &original).await,
+            database::queries::ci_projects::UpsertProjectSecretOutcome::Upserted(_)
+        ));
+    }
+    assert_eq!(
+        write(limit, create, &replacement).await,
+        database::queries::ci_projects::UpsertProjectSecretOutcome::LimitReached
+    );
+    assert_eq!(
+        write(0, create, &replacement).await,
+        database::queries::ci_projects::UpsertProjectSecretOutcome::AlreadyExists
+    );
+    let listed = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_projects::list_project_secrets(connection, project.id).await
+        })
+        .await
+        .unwrap();
+    let database::queries::ci_projects::ListProjectSecretsOutcome::Listed(rows) = listed else {
+        panic!("project must exist");
+    };
+    assert_eq!(rows.len(), usize::from(limit));
+    assert_eq!(rows[0].branch_pattern.as_str(), "refs/heads/b0");
+    let deploy_ref = database::types::ci::DeployRef::from_git_ref(
+        &database::types::GitRefName::try_from("refs/heads/b0").unwrap(),
+    )
+    .unwrap();
+    let read_value = async || {
+        let matched = setup
+            .database
+            .read(async |connection| {
+                database::queries::ci_projects::list_project_secrets_for_deploy_ref(
+                    connection,
+                    project.id,
+                    &deploy_ref,
+                    std::num::NonZeroU16::new(limit).unwrap(),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(matched.len(), 1);
+        let opened: Vec<u8> = cipher.open(&matched[0].ciphertext).unwrap();
+        opened
+    };
+    assert_eq!(read_value().await, b"original");
+    let rotate = database::queries::ci_projects::ProjectSecretWrite::Rotate(rows[0].id);
+    let rotated = write(0, rotate, &replacement).await;
+    assert_eq!(
+        rotated,
+        database::queries::ci_projects::UpsertProjectSecretOutcome::Upserted(rows[0].clone())
+    );
+    assert_eq!(read_value().await, b"replacement");
 }
 
 #[tokio::test]

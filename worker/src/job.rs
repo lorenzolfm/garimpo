@@ -2646,7 +2646,12 @@ fn proto_worker_arch_from_step_arch(
 
 fn run_context_from_proto(run: &crate::proto::Run) -> Result<crate::config::RunContext, String> {
     let event = match crate::proto::RunTriggerEvent::try_from(run.trigger_event) {
-        Ok(crate::proto::RunTriggerEvent::Push) => crate::config::TriggerEvent::Push,
+        Ok(crate::proto::RunTriggerEvent::Push) => {
+            if matches!(run.ref_name.as_str(), "refs/tags/" | "refs/heads/") {
+                return Err("push ref is missing its name".to_owned());
+            }
+            return Ok(crate::config::RunContext::push(run.ref_name.clone()));
+        },
         Ok(crate::proto::RunTriggerEvent::PullRequest) => crate::config::TriggerEvent::PullRequest,
         Ok(crate::proto::RunTriggerEvent::Manual) => crate::config::TriggerEvent::WorkflowDispatch,
         Ok(crate::proto::RunTriggerEvent::Schedule | crate::proto::RunTriggerEvent::Idle) => {
@@ -2712,8 +2717,18 @@ fn load_ci_config(
     host_system: crate::NixSystem,
 ) -> Result<crate::config::ConfigLoadOutcome, crate::config::ConfigError> {
     if let Some(override_toml) = project.config_override_toml.as_deref() {
-        let config = crate::config::CiConfig::parse_toml(override_toml)?;
-        return Ok(crate::config::ConfigLoadOutcome::FromFile(config));
+        let manifest = project_config::parse_project_override(override_toml)
+            .map_err(|error| crate::config::ConfigError::InvalidToml(error.to_string()))?;
+        let Some(manifest) = manifest else {
+            let config = crate::config::CiConfig::parse_toml(override_toml)?;
+            return Ok(crate::config::ConfigLoadOutcome::FromFile(config));
+        };
+        let repo = format!("https://github.com/{}/{}", project.github_owner, project.github_repo);
+        if !manifest.project().matches_github_project(&project.slug, &repo) {
+            return Err(crate::config::ConfigError::InvalidToml(
+                "override belongs to a different project".to_owned(),
+            ));
+        }
     }
     crate::config::CiConfig::load_from_repo(source, host_system)
 }
@@ -6276,6 +6291,79 @@ mod tests {
     }
 
     #[test]
+    fn project_trigger_override_keeps_repository_ci_steps() {
+        let host = crate::HostInfo::detect().unwrap().nix_system();
+        let source = crate::nix::TempDirGuard::create("garimpo-ci").unwrap();
+        let ci = "[[steps]]\nname = 'repo'\ncommand = 'true'\n";
+        std::fs::write(source.path().join("ci.toml"), ci).unwrap();
+        let mut project = crate::proto::Project {
+            slug: "elo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "elo".to_owned(),
+            ..crate::proto::Project::default()
+        };
+        let load = |project: &crate::proto::Project| {
+            crate::job::load_ci_config(source.path(), project, host)
+        };
+        let manifest = include_str!("../../examples/elo-garimpo.toml");
+        project.config_override_toml = Some(manifest.to_owned());
+        let crate::config::ConfigLoadOutcome::FromFile(config) = load(&project).unwrap() else {
+            panic!("expected repository steps");
+        };
+        assert_eq!(config.steps[0].name.as_str(), "repo");
+        project.config_override_toml = Some(ci.replace("repo", "inline"));
+        let crate::config::ConfigLoadOutcome::FromFile(config) = load(&project).unwrap() else {
+            panic!("expected inline steps");
+        };
+        assert_eq!(config.steps[0].name.as_str(), "inline");
+        project.config_override_toml = Some("[unknown]".to_owned());
+        assert!(load(&project).is_err());
+        project.config_override_toml = Some(manifest.replace("lorenzolfm/", "someone/"));
+        assert!(load(&project).is_err());
+    }
+
+    #[test]
+    fn push_refs_select_tag_or_branch_steps() {
+        let tag_run = crate::proto::Run {
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+            ref_name: "refs/tags/v1.2.3".to_owned(),
+            ..crate::proto::Run::default()
+        };
+        let tag_context = crate::job::run_context_from_proto(&tag_run).unwrap();
+        assert_eq!(tag_context.event, crate::config::TriggerEvent::Tag);
+        assert_eq!(tag_context.ref_name, "refs/tags/v1.2.3");
+
+        let release_run = crate::proto::Run {
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+            ref_name: "refs/heads/release/1.2".to_owned(),
+            ..crate::proto::Run::default()
+        };
+        let release_context = crate::job::run_context_from_proto(&release_run).unwrap();
+        assert_eq!(release_context.event, crate::config::TriggerEvent::Push);
+        assert_eq!(release_context.ref_name, "refs/heads/release/1.2");
+
+        let ci_toml = "\
+[[steps]]
+name = \"publish-tag\"
+when.event = [\"tag\"]
+command = \"true\"
+
+[[steps]]
+name = \"release-check\"
+when.event = [\"push\"]
+when.branch = [\"release/*\"]
+command = \"true\"
+";
+        let config = crate::config::CiConfig::parse_toml(ci_toml).unwrap();
+        assert!(config.steps[0].when.matches(&tag_context));
+        assert!(!config.steps[0].when.matches(&release_context));
+        assert!(!config.steps[1].when.matches(&tag_context));
+        assert!(config.steps[1].when.matches(&release_context));
+        let missing_tag = crate::proto::Run { ref_name: "refs/tags/".to_owned(), ..tag_run };
+        assert!(crate::job::run_context_from_proto(&missing_tag).is_err());
+    }
+
+    #[test]
     fn rejects_unspecified_proto_enums_and_reserved_or_invalid_eval_job_names() {
         let host = crate::HostInfo::detect().unwrap().nix_system();
         let bad_run = crate::proto::Run {
@@ -6298,6 +6386,7 @@ mod tests {
             root_flake_has_x86_64_linux_checks: None,
         };
         assert!(crate::job::run_context_from_proto(&bad_run).is_err());
+
         assert!(
             crate::job::proto_worker_arch_from_step_arch(
                 None,

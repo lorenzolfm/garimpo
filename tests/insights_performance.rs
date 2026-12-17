@@ -2630,3 +2630,65 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
 
     close.close();
 }
+
+#[tokio::test]
+async fn create_mutation_insight_sets_mutation_signal_kind() {
+    let test_db = database::testing::test_database().await;
+    let t0 = time::OffsetDateTime::from_unix_timestamp(1_797_000_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(t0));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+
+    let (project_id, _worker_id) = seed_project_and_worker(&pool).await;
+    let project_slug = database::types::ProjectSlug::try_from("garimpo").unwrap();
+
+    let input = features::insights::CreateInsightInput {
+        project_slug,
+        target: database::types::insights::InsightTarget::try_new(
+            database::types::insights::InsightMetric::MutationClusterSurvivors,
+            database::types::insights::InsightScope::Project,
+        )
+        .unwrap(),
+        title: database::types::insights::InsightTitle::parse(
+            "Kill 2 survivors in auth/src/verify.rs::verify_token".to_owned(),
+        )
+        .unwrap(),
+        action: database::types::insights::InsightAction::parse(
+            "Add targeted behavioural tests for verify_token.".to_owned(),
+        )
+        .unwrap(),
+        github_issue_number: None,
+        baseline_days: features::insights::BaselineDays::DEFAULT,
+        threshold_ratio: database::types::insights::ThresholdRatio::DEFAULT,
+        reflect_window_days: database::types::insights::ReflectWindowDays::default_days(),
+        reflect_min_runs: database::types::insights::ReflectMinRuns::default_runs(),
+    };
+    let created = match database::within(
+        database::Budget::of(1),
+        features::insights::create_insight_for_project(&pool, &input),
+    )
+    .await
+    .unwrap()
+    {
+        features::insights::CreateInsightOutcome::Created(insight) => insight,
+        features::insights::CreateInsightOutcome::ProjectNotFound => panic!("project exists"),
+    };
+    assert_eq!(created.signal_kind, database::types::insights::InsightSignalKind::Mutation);
+
+    let mutation_insights = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights_filtered(
+            &pool,
+            Some(project_id),
+            Some(database::types::insights::InsightSignalKind::Mutation),
+            false,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mutation_insights.len(), 1);
+    assert_eq!(mutation_insights[0].id, created.id);
+
+    close.close();
+}
