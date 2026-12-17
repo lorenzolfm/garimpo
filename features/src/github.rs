@@ -2024,13 +2024,20 @@ async fn requeue_superseded_run(
     let mut requeued_any = false;
     for job in &existing.jobs {
         let outcome = database::queries::ci_runs::rerun_job(connection, job.id).await?;
-        if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, .. } = outcome {
-            tracing::info!(
-                run_id = *run_id,
-                job_id = *job.id,
-                "requeued superseded run because a ref points at its commit again"
-            );
-            enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+        if let database::queries::ci_runs::RerunJobOutcome::Requeued {
+            job,
+            requeued_dependents,
+            ..
+        } = outcome
+        {
+            for requeued in std::iter::once(&*job).chain(requeued_dependents.iter()) {
+                tracing::info!(
+                    run_id = *run_id,
+                    job_id = *requeued.id,
+                    "requeued superseded run because a ref points at its commit again"
+                );
+                enqueue_check_run_report(connection, requeued.id, CheckRunStage::Queued).await?;
+            }
             requeued_any = true;
         }
     }
@@ -2090,11 +2097,27 @@ async fn handle_check_rerun_in_tx(
             {
                 let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
                 return match outcome {
-                    database::queries::ci_runs::RerunJobOutcome::Requeued { job, run } => {
+                    database::queries::ci_runs::RerunJobOutcome::Requeued {
+                        job,
+                        requeued_dependents,
+                        run,
+                    } => {
                         assert_eq!(job.id, job_id);
                         assert_eq!(run.project_id, project.id);
                         assert_eq!(job.github_check_run_id, Some(check_run_id));
                         enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+                        for dependent in &requeued_dependents {
+                            if is_github_triggered(run.trigger.event())
+                                || dependent.github_check_run_id.is_some()
+                            {
+                                enqueue_check_run_report(
+                                    connection,
+                                    dependent.id,
+                                    CheckRunStage::Queued,
+                                )
+                                .await?;
+                            }
+                        }
                         enqueue_reopened_run_check_run_report(connection, &run).await?;
                         tracing::info!(
                             delivery_id,
@@ -2252,12 +2275,23 @@ async fn requeue_run_for_check_rerun(
         for job_id in remaining {
             let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
             match outcome {
-                database::queries::ci_runs::RerunJobOutcome::Requeued { job, run } => {
+                database::queries::ci_runs::RerunJobOutcome::Requeued {
+                    job,
+                    requeued_dependents,
+                    run,
+                } => {
                     assert_eq!(job.id, job_id);
                     assert_eq!(run.id, run_id);
                     if is_github_triggered(run.trigger.event()) || job.github_check_run_id.is_some()
                     {
                         requeued_reports.push((job.id, CheckRunStage::Queued));
+                    }
+                    for dependent in &requeued_dependents {
+                        if is_github_triggered(run.trigger.event())
+                            || dependent.github_check_run_id.is_some()
+                        {
+                            requeued_reports.push((dependent.id, CheckRunStage::Queued));
+                        }
                     }
                     if first_requeued_job_id.is_none() {
                         first_requeued_job_id = Some(job.id);

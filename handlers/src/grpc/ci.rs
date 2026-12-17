@@ -2800,7 +2800,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 .await
                 .map_err(|error| crate::grpc::database_status(&error))?
             {
-                database::queries::ci_runs::RerunJobOutcome::Requeued { job, run } => {
+                database::queries::ci_runs::RerunJobOutcome::Requeued { job, run, .. } => {
                     Ok(tonic::Response::new(crate::proto::RerunJobResponse {
                         job: Some(proto_job(&job)),
                         run: Some(proto_run(&run)),

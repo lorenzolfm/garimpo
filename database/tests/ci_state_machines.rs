@@ -849,8 +849,9 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
         .write(async |connection| database::queries::ci_runs::rerun_job(connection, job_id).await)
         .await
         .unwrap();
-    let database::queries::ci_runs::RerunJobOutcome::Requeued { job: requeued, run: reopened } =
-        rerun
+    let database::queries::ci_runs::RerunJobOutcome::Requeued {
+        job: requeued, run: reopened, ..
+    } = rerun
     else {
         panic!("expected Requeued on rerun_job, got {rerun:?}");
     };

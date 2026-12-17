@@ -268,7 +268,8 @@ pub async fn rerun_job(
 ) -> Result<database::queries::ci_runs::RerunJobOutcome, database::Error> {
     let (outcome, project_slug) =
         pool.write(async move |connection| rerun_job_in_tx(connection, job_id).await).await?;
-    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref job, ref run } = outcome {
+    if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref job, ref run, .. } = outcome
+    {
         let span = tracing::Span::current();
         span.record("run_id", *run.id);
         span.record("job_id", *job.id);

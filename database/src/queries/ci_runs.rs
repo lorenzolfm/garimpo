@@ -3171,7 +3171,7 @@ pub enum RerunRunOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum RerunJobOutcome {
-    Requeued { job: Box<JobRecord>, run: Box<RunRecord> },
+    Requeued { job: Box<JobRecord>, requeued_dependents: Vec<JobRecord>, run: Box<RunRecord> },
     NotFound,
     NotRerunnable,
     BlockedByDependency,
@@ -3401,11 +3401,14 @@ pub async fn rerun_job(
         }
     }
     let mut target_job: Option<JobRecord> = None;
+    let mut requeued_dependents: Vec<JobRecord> = Vec::new();
     for (row, next_max) in requeue_plan {
         let requeued = requeue_job_row_locked(connection, row, next_max).await?;
         assert_eq!(requeued.run_id, run_row.id);
         if requeued.id == job_id {
             target_job = Some(requeued);
+        } else {
+            requeued_dependents.push(requeued);
         }
     }
     let Some(job) = target_job else {
@@ -3422,7 +3425,7 @@ pub async fn rerun_job(
     };
     let run = RunRecord::from_row(run_row)?;
     notify_run_changed(connection, run.id).await?;
-    Ok(RerunJobOutcome::Requeued { job: Box::new(job), run: Box::new(run) })
+    Ok(RerunJobOutcome::Requeued { job: Box::new(job), requeued_dependents, run: Box::new(run) })
 }
 
 async fn bump_run_version_locked(
