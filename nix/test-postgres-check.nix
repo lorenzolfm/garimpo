@@ -2,6 +2,7 @@
   pkgs,
   postgres,
   sandboxTestPostgres,
+  onTestPostgres,
   testPostgres,
 }:
 let
@@ -228,6 +229,9 @@ pkgs.runCommand "garimpo-test-postgres"
       kill -0 "$postmaster" || fail "idle cleanup ignored the lock"
       exec 7>&-
 
+      sleep 1
+      kill -0 "$postmaster" || fail "idle cleanup did not reset idle timer while locked"
+
       test-postgres ssi-check
       sleep 1
       kill -0 "$postmaster" || fail "idle cleanup ignored ssi-check"
@@ -239,6 +243,50 @@ pkgs.runCommand "garimpo-test-postgres"
       expect_stopped "$postmaster" "the idle postmaster"
       expect_stopped "$reaper" "the idle reaper"
     }
+
+    idle_timeout_changes_update_or_stop_reaper() {
+      GARIMPO_TEST_POSTGRES_IDLE_SECONDS=900 test-postgres up > /dev/null
+      reaper_900="$(cat "$directory/reaper.pid")"
+      GARIMPO_TEST_POSTGRES_IDLE_SECONDS=0 test-postgres up > /dev/null
+      expect_stopped "$reaper_900" "the reaper after disabling idle cleanup"
+      [ ! -e "$directory/reaper.pid" ] || fail "disabling idle cleanup left reaper.pid"
+
+      GARIMPO_TEST_POSTGRES_IDLE_SECONDS=900 test-postgres up > /dev/null
+      reaper_900="$(cat "$directory/reaper.pid")"
+      postmaster="$(head -n 1 "$directory/data/postmaster.pid")"
+      GARIMPO_TEST_POSTGRES_IDLE_SECONDS=2 test-postgres up > /dev/null
+      reaper_2="$(cat "$directory/reaper.pid")"
+      [ "$reaper_2" != "$reaper_900" ] || fail "changing idle timeout kept the old reaper"
+      expect_stopped "$reaper_900" "the replaced reaper"
+      for ((attempt = 0; attempt < 100; attempt++)); do
+        if [ ! -e "$directory" ]; then break; fi
+        sleep 0.1
+      done
+      [ ! -e "$directory" ] || fail "the updated idle timeout did not reap the cluster"
+      expect_stopped "$postmaster" "the postmaster after timeout update"
+      expect_stopped "$reaper_2" "the reaper after timeout update"
+    }
+
+    stale_reaper_ignores_recreated_directory() {
+      GARIMPO_TEST_POSTGRES_IDLE_SECONDS=2 test-postgres up > /dev/null
+      old_reaper="$(cat "$directory/reaper.pid")"
+      mv "$directory" "$directory.old"
+      GARIMPO_TEST_POSTGRES_IDLE_SECONDS=0 test-postgres up > /dev/null
+      new_postmaster="$(head -n 1 "$directory/data/postmaster.pid")"
+      expect_stopped "$old_reaper" "the stale reaper"
+      sleep 3
+      kill -0 "$new_postmaster" || fail "stale reaper stopped a recreated cluster"
+      pg_ctl stop --silent --pgdata="$directory.old/data" --mode=fast --wait
+      rm -rf "$directory.old"
+      remove_leaves_only_the_lock
+    }
+
+    a_run_survives_without_clients() (
+      export GARIMPO_TEST_POSTGRES_IDLE_SECONDS=1
+      ${onTestPostgres "sleep 4"}
+      [ -s "$directory/data/postmaster.pid" ] || fail "idle cleanup interrupted a test run"
+      remove_leaves_only_the_lock
+    )
 
     worktree_up() (
       cd "$1"
@@ -254,7 +302,7 @@ pkgs.runCommand "garimpo-test-postgres"
 
       active="$(worktree_up active)"
       stale="$(worktree_up stale)"
-      checksum="$(printf %s "$PWD/stale" | cksum | cut -d' ' -f1)"
+      checksum="$(printf %s "$PWD/stale" | cksum | cut --delimiter=' ' --fields=1)"
       stale_dir="$NIX_BUILD_TOP/garimpo-test-$(id -u)-$checksum"
       reaper="$(cat "$stale_dir/reaper.pid")"
       postmaster="$(head -n 1 "$stale_dir/data/postmaster.pid")"
@@ -309,6 +357,10 @@ pkgs.runCommand "garimpo-test-postgres"
       ln -s "$NIX_BUILD_TOP/elsewhere" "$directory"
       expect_failure "has to be a directory of this account's" test-postgres up
       rm "$directory"
+
+      ln -s "$NIX_BUILD_TOP/missing" "$directory"
+      expect_failure "File exists" test-postgres up
+      rm "$directory"
     }
 
     cd "$NIX_BUILD_TOP"
@@ -338,6 +390,9 @@ pkgs.runCommand "garimpo-test-postgres"
 
     GARIMPO_TEST_POSTGRES_IDLE_SECONDS=900 up_detaches_one_reaper
     idle_cleanup_waits_for_clients_and_the_lock
+    idle_timeout_changes_update_or_stop_reaper
+    stale_reaper_ignores_recreated_directory
+    a_run_survives_without_clients
     sweep_only_deleted_worktrees
 
     touch "$out"
