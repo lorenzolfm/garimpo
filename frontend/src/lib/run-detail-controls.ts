@@ -1,21 +1,85 @@
+import { isEditableTarget, type EventTargetLike } from "$lib/keyboard-shortcuts";
+import { serializeStreamCursor } from "$lib/stream-cursor";
+
+export { serializeStreamCursor };
+
 export const SCROLL_SLACK_PX = 48;
 export const COPY_FEEDBACK_DURATION_MS = 2_000;
 
 export type StreamConnection =
   "connecting" | "live" | "retrying" | "paused" | "ended" | "disconnected";
 
+export function canFollowStream(connection: StreamConnection): boolean {
+  return connection === "live" || connection === "retrying" || connection === "connecting";
+}
+
 const MAX_STREAM_RETRIES = 3;
+const STABLE_STREAM_MS = 15_000;
 
 export function createStreamRetryBudget() {
   let remaining = MAX_STREAM_RETRIES;
-  return (closed: boolean): "retrying" | "disconnected" => {
-    if (closed || remaining === 0) {
-      remaining = 0;
-      return "disconnected";
-    }
-    remaining -= 1;
-    return "retrying";
+  let openedAt: number | null = null;
+  return {
+    open(now: number) {
+      openedAt = now;
+    },
+    error(closed: boolean, now: number): "retrying" | "disconnected" {
+      if (openedAt !== null && now - openedAt >= STABLE_STREAM_MS) {
+        remaining = MAX_STREAM_RETRIES;
+      }
+      openedAt = null;
+      if (closed || remaining === 0) {
+        remaining = 0;
+        return "disconnected";
+      }
+      remaining -= 1;
+      return "retrying";
+    },
   };
+}
+
+export function buildRunEventsUrl(runId: string, lastSeq: ReadonlyMap<string, bigint>): string {
+  assertNonEmptyId(runId, "runId");
+  const cursor = serializeStreamCursor(lastSeq);
+  if (cursor.length === 0) {
+    return `/runs/${runId}/events`;
+  }
+  return `/runs/${runId}/events?lastEventId=${encodeURIComponent(cursor)}`;
+}
+
+export type RunDetailShortcut =
+  "focus_search" | "next_match" | "prev_match" | "next_job" | "prev_job";
+
+export interface ShortcutKeyEventLike {
+  readonly key: string;
+  readonly ctrlKey?: boolean;
+  readonly metaKey?: boolean;
+  readonly altKey?: boolean;
+  readonly isComposing?: boolean;
+  readonly target: EventTarget | EventTargetLike | null;
+}
+
+export function matchRunDetailShortcut(event: ShortcutKeyEventLike): RunDetailShortcut | null {
+  if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey) {
+    return null;
+  }
+  if (isEditableTarget(event.target)) {
+    return null;
+  }
+  switch (event.key) {
+    case "/":
+      return "focus_search";
+    case "n":
+      return "next_match";
+    case "N":
+      return "prev_match";
+    case "j":
+      return "next_job";
+    case "k":
+      return "prev_job";
+    default:
+      return null;
+  }
 }
 
 export type CancelFlowState = "idle" | "confirming" | "submitting";

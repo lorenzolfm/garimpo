@@ -435,15 +435,15 @@ describe("run detail live log and cancel controls state machine", () => {
 
   it("bounds retries per stream and stops immediately on a closed source", () => {
     const { createStreamRetryBudget, isAutoScrollPaused } = runDetailControls;
-    const onError = createStreamRetryBudget();
-    assert.equal(onError(false), "retrying");
-    assert.equal(onError(false), "retrying");
-    assert.equal(onError(false), "retrying");
-    assert.equal(onError(false), "disconnected");
+    const budget = createStreamRetryBudget();
+    assert.equal(budget.error(false, 0), "retrying");
+    assert.equal(budget.error(false, 0), "retrying");
+    assert.equal(budget.error(false, 0), "retrying");
+    assert.equal(budget.error(false, 0), "disconnected");
     const reloaded = createStreamRetryBudget();
-    assert.equal(reloaded(false), "retrying");
-    assert.equal(reloaded(true), "disconnected");
-    assert.equal(reloaded(false), "disconnected");
+    assert.equal(reloaded.error(false, 0), "retrying");
+    assert.equal(reloaded.error(true, 0), "disconnected");
+    assert.equal(reloaded.error(false, 0), "disconnected");
     assert.equal(
       isAutoScrollPaused("disconnected", { scrollHeight: 1000, scrollTop: 0, clientHeight: 400 }),
       false,
@@ -495,5 +495,62 @@ describe("run detail live log and cancel controls state machine", () => {
         ),
       /scroll metrics must be finite/,
     );
+  });
+
+  it("limits short-lived SSE reconnects but recovers from isolated drops", () => {
+    const busy = runDetailControls.createStreamRetryBudget();
+    const stable = runDetailControls.createStreamRetryBudget();
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const now = attempt * 30_000;
+      stable.open(now);
+      assert.equal(stable.error(false, now + 15_000), "retrying");
+      if (attempt < 4) {
+        busy.open(now);
+        assert.equal(busy.error(false, now + 10), attempt < 3 ? "retrying" : "disconnected");
+      }
+    }
+  });
+
+  it("serializes lastSeq cursors into the /runs/[id]/events query string", () => {
+    const { buildRunEventsUrl, serializeStreamCursor } = runDetailControls;
+    const empty = new Map();
+    assert.equal(serializeStreamCursor(empty), "");
+    assert.equal(buildRunEventsUrl("42", empty), "/runs/42/events");
+
+    const cursors = new Map([
+      ["12", 5n],
+      ["3", 10n],
+    ]);
+    assert.equal(serializeStreamCursor(cursors), "3:10,12:5");
+    const full = new Map(Array.from({ length: 128 }, (_, i) => [String(i + 1), 0n]));
+    assert.equal(serializeStreamCursor(full).split(",").length, 128);
+    full.set("129", 0n);
+    assert.equal(buildRunEventsUrl("42", full), "/runs/42/events");
+    assert.equal(buildRunEventsUrl("42", cursors), "/runs/42/events?lastEventId=3%3A10%2C12%3A5");
+  });
+
+  it("matches /, n, N, j, k shortcuts only outside editable targets and modifier chords", () => {
+    const { matchRunDetailShortcut } = runDetailControls;
+    const divTarget = { tagName: "DIV", isContentEditable: false };
+    for (const target of [
+      { tagName: "textarea" },
+      { tagName: "SELECT" },
+      { tagName: "OPTION" },
+      { tagName: "DIV", isContentEditable: true },
+      { tagName: "SPAN", closest: () => ({}) },
+    ]) {
+      assert.equal(matchRunDetailShortcut({ key: "j", target }), null);
+    }
+    assert.equal(matchRunDetailShortcut({ key: "n", target: divTarget, isComposing: true }), null);
+
+    assert.equal(matchRunDetailShortcut({ key: "/", target: divTarget }), "focus_search");
+    assert.equal(matchRunDetailShortcut({ key: "n", target: divTarget }), "next_match");
+    assert.equal(matchRunDetailShortcut({ key: "N", target: divTarget }), "prev_match");
+    assert.equal(matchRunDetailShortcut({ key: "j", target: divTarget }), "next_job");
+    assert.equal(matchRunDetailShortcut({ key: "k", target: divTarget }), "prev_job");
+    assert.equal(matchRunDetailShortcut({ key: "Escape", target: divTarget }), null);
+    assert.equal(matchRunDetailShortcut({ key: "j", ctrlKey: true, target: divTarget }), null);
+    assert.equal(matchRunDetailShortcut({ key: "n", metaKey: true, target: divTarget }), null);
+    assert.equal(matchRunDetailShortcut({ key: "/", target: { tagName: "INPUT" } }), null);
   });
 });

@@ -10,8 +10,11 @@ import type {
 import { JobState } from "$lib/proto/garimpo/v1/types";
 import { isTerminalRun, type LogChunkView, type RunSnapshot } from "$lib/runs";
 import { grpcCode, grpcProblem, jobView, logChunkView, parseId, runView } from "$lib/server/ci";
+import { MAX_CURSOR_ENTRIES, serializeStreamCursor as serializeCursors } from "$lib/stream-cursor";
 import { invariant } from "$lib/server/grpc";
 import { status as GrpcStatus, type ClientReadableStream } from "@grpc/grpc-js";
+
+export { serializeCursors };
 
 const SUBSCRIBERS_MAX = 1_024;
 const EVENT_HEADERS = {
@@ -24,7 +27,6 @@ const DEFAULT_JOBS_FOLLOWED_MAX = 64;
 const DEFAULT_RING_BUFFER_MAX_CHUNKS = 512;
 const RING_BASE64_BYTES_MAX = 256 * 1024;
 const DEFAULT_MAX_PENDING_EVENTS = 256;
-const MAX_CURSOR_ENTRIES = 128;
 const SEQ_PATTERN = /^(0|[1-9][0-9]{0,18})$/;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 
@@ -126,14 +128,6 @@ export function parseLastEventId(header: string | null | undefined): Map<string,
     }
   }
   return cursors.size > 0 ? cursors : null;
-}
-
-export function serializeCursors(cursors: ReadonlyMap<string, bigint>): string {
-  const keys = Array.from(cursors.keys()).sort((a, b) => {
-    const diff = BigInt(a) - BigInt(b);
-    return diff < 0n ? -1 : diff > 0n ? 1 : 0;
-  });
-  return keys.map((key) => `${key}:${cursors.get(key)!.toString()}`).join(",");
 }
 
 class JobLogBuffer {
@@ -765,7 +759,10 @@ export class RunBrokerRegistry {
       return new Response(": busy\n\n", { headers: EVENT_HEADERS });
     }
     const key = this.brokerKey(runId, scopeKey);
-    const resumeCursors = parseLastEventId(request.headers.get("last-event-id"));
+    const headerLastEventId = request.headers.get("last-event-id");
+    const resumeCursors = parseLastEventId(
+      headerLastEventId?.trim() || new URL(request.url).searchParams.get("lastEventId"),
+    );
     let broker = this.brokers.get(key);
     if (broker === undefined) {
       broker = new RunBroker(runId, client, this.options, () => {

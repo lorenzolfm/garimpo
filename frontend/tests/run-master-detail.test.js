@@ -201,6 +201,17 @@ describe("run-job-selection helpers", () => {
       makeJob({ id: "2", name: "clippy", state: "failed" }),
     ];
 
+    for (const hashOnly of [false, true]) {
+      assert.deepEqual(jobSelection.resolvePopStateJobId(jobs, "?job=1", "#job-2-L3", hashOnly), {
+        kind: "line",
+        jobId: "2",
+        line: 3,
+      });
+    }
+    assert.deepEqual(jobSelection.resolvePopStateJobId(jobs, "?job=1", "#job-99-L3"), {
+      kind: "select",
+      jobId: "1",
+    });
     assert.equal(jobSelection.resolveHashChangeJobId(jobs, "#main-content"), null);
     assert.equal(jobSelection.resolveHashChangeJobId(jobs, "#job-999"), null);
     assert.equal(jobSelection.resolveHashChangeJobId(jobs, "#job-1"), "1");
@@ -221,6 +232,17 @@ describe("run-job-selection helpers", () => {
       jobId: "2",
     });
     assert.deepEqual(jobSelection.resolvePopStateJobId([], "", ""), { kind: "none" });
+  });
+
+  it("steps within filtered jobs without escaping an empty filter", () => {
+    const first = makeJob({ id: "1", name: "fmt", state: "failed" });
+    const last = makeJob({ id: "2", name: "test", state: "failed" });
+    const jobs = [first, last];
+    assert.equal(jobSelection.stepVisibleJob([], "1", "next_job"), null);
+    assert.equal(jobSelection.stepVisibleJob(jobs, null, "next_job"), first);
+    assert.equal(jobSelection.stepVisibleJob(jobs, "hidden", "prev_job"), last);
+    assert.equal(jobSelection.stepVisibleJob(jobs, "1", "prev_job"), last);
+    assert.equal(jobSelection.stepVisibleJob(jobs, "2", "next_job"), first);
   });
 
   it("computes bounded keyboard navigation indices for the job list", () => {

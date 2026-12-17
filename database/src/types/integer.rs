@@ -36,6 +36,9 @@ macro_rules! integer {
             pub const LEAST: $integer = $least;
         }
 
+        impl diesel::expression::FallibleCastsTo<$base> for crate::schema::sql_types::$name {}
+        impl diesel::expression::CastsTo<$base> for crate::schema::sql_types::$name {}
+
         impl std::ops::Deref for $name {
             type Target = $integer;
 

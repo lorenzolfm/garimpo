@@ -140,6 +140,33 @@ pub(crate) fn signal_group(group: rustix::process::Pid, signal: rustix::process:
     }
 }
 
+pub(crate) struct ProcessGroupGuard {
+    group: Option<rustix::process::Pid>,
+}
+
+impl ProcessGroupGuard {
+    pub(crate) fn from_child(child: &tokio::process::Child) -> Self {
+        let group = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .and_then(rustix::process::Pid::from_raw);
+        assert!(group.is_some(), "a new process group has a positive pid");
+        Self { group }
+    }
+
+    pub(crate) fn kill_now(&mut self) {
+        if let Some(group) = self.group.take() {
+            signal_group(group, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 fn push_bounded_tail(tail: &mut Vec<u8>, bytes: &[u8], cap: std::num::NonZeroUsize) {
     let limit = cap.get();
     assert!(tail.len() <= limit, "tail buffer exceeded its bound before push");

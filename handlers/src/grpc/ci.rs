@@ -491,7 +491,7 @@ fn parse_new_jobs(
                     tonic::Status::invalid_argument("jobs.max_attempts must be in 1..=100")
                 })?,
         };
-        parsed.push(database::queries::ci_runs::NewJobSpec {
+        let job = database::queries::ci_runs::NewJobSpec {
             name,
             kind: parse_job_kind(&job.kind),
             depends_on,
@@ -499,7 +499,13 @@ fn parse_new_jobs(
             required_labels,
             spec_json,
             max_attempts,
-        });
+        };
+        if !job.valid_step_policy() {
+            return Err(tonic::Status::invalid_argument(
+                "invalid jobs.spec_json allow_failure or when_status for this CI step",
+            ));
+        }
+        parsed.push(job);
     }
     Ok(parsed)
 }
@@ -805,6 +811,16 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 Some(crate::grpc::timestamp(*finished_at)),
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 exit_code.map(std::num::NonZeroI32::get),
+            ),
+            database::queries::ci_runs::JobLifecycle::Skipped { finished_at } => (
+                crate::proto::JobState::Cancelled,
+                None,
+                0,
+                None,
+                None,
+                Some(crate::grpc::timestamp(*finished_at)),
+                Some("Skipped because the step condition did not match.".to_owned()),
+                None,
             ),
             database::queries::ci_runs::JobLifecycle::Cancelled {
                 leased_by,

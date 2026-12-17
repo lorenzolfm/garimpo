@@ -6,6 +6,8 @@ import { createServer } from "vite";
 let vite;
 /** @type {typeof import("../src/lib/run-log")} */
 let runLog;
+/** @type {typeof import("../src/lib/log-pages")} */
+let logPages;
 
 before(async () => {
   vite = await createServer({
@@ -13,6 +15,9 @@ before(async () => {
     server: { middlewareMode: true, hmr: false },
     appType: "custom",
   });
+  logPages = /** @type {typeof import("../src/lib/log-pages")} */ (
+    await vite.ssrLoadModule("/src/lib/log-pages.ts")
+  );
   runLog = /** @type {typeof import("../src/lib/run-log")} */ (
     await vite.ssrLoadModule("/src/lib/run-log.ts")
   );
@@ -142,5 +147,142 @@ describe("hasJobLogOutput and joinJobLogText", () => {
     const corrupt = { segments: [], bytes: -1 };
     assert.throws(() => runLog.hasJobLogOutput(corrupt), /non-negative integer/);
     assert.throws(() => runLog.joinJobLogText(corrupt), /non-negative integer/);
+  });
+});
+
+describe("line indexing and error detection", () => {
+  it("indexes 1-based lines across split chunks, CRLF, blank lines, and stream switches", () => {
+    /** @type {import("../src/lib/run-log").LogLine[]} */
+    const lines = [];
+    runLog.appendLogLines(lines, "stdout", "hel");
+    runLog.appendLogLines(lines, "stdout", "lo\r\n\nwor");
+    runLog.appendLogLines(lines, "stdout", "ld\n");
+    runLog.appendLogLines(lines, "stderr", "error[E0308]: mismatched types\n");
+    runLog.appendLogLines(lines, "stdout", "partial");
+    runLog.appendLogLines(lines, "system", "[garimpo-worker] done\n");
+
+    assert.deepEqual(lines, [
+      { number: 1, stream: "stdout", text: "hello", terminated: true, isError: false },
+      { number: 2, stream: "stdout", text: "", terminated: true, isError: false },
+      { number: 3, stream: "stdout", text: "world", terminated: true, isError: false },
+      {
+        number: 4,
+        stream: "stderr",
+        text: "error[E0308]: mismatched types",
+        terminated: true,
+        isError: true,
+      },
+      { number: 5, stream: "stdout", text: "partial", terminated: false, isError: false },
+      {
+        number: 6,
+        stream: "system",
+        text: "[garimpo-worker] done",
+        terminated: true,
+        isError: false,
+      },
+    ]);
+
+    assert.equal(runLog.segmentStreamBadge(lines, 0), null);
+    assert.deepEqual(runLog.segmentStreamBadge(lines, 3), { stream: "stderr", label: "[stderr]" });
+    assert.deepEqual(runLog.segmentStreamBadge(lines, 5), { stream: "system", label: "[system]" });
+  });
+
+  it("derives indexed lines from segments and detects first error line", () => {
+    const lines = runLog.indexLogLines([
+      { stream: "stdout", text: "Compiling thiserror v2.0.0\ntest ok; 0 failed\n" },
+      { stream: "stderr", text: "error: builder for '/nix/store/a.drv' failed\n" },
+      { stream: "stdout", text: "test auth::login ... FAILED\n" },
+    ]);
+    assert.equal(lines.length, 4);
+    assert.equal(lines[0].isError, false);
+    assert.equal(lines[1].isError, false);
+    assert.equal(lines[2].isError, true);
+    assert.equal(lines[3].isError, true);
+    assert.equal(runLog.findFirstErrorLine(lines)?.number, 3);
+  });
+
+  it("identifies Rust, Nix, and test failure markers without false positives", () => {
+    assert.equal(runLog.isErrorLogLine("stderr", "error: aborting due to previous error"), true);
+    assert.equal(runLog.isErrorLogLine("stderr", "error[E0599]: no method named `foo`"), true);
+    assert.equal(runLog.isErrorLogLine("stdout", "test suite::case ... FAILED"), true);
+    assert.equal(
+      runLog.isErrorLogLine("stderr", "thread 'main' panicked at src/main.rs:12:5:"),
+      true,
+    );
+    assert.equal(runLog.isErrorLogLine("stderr", "fatal: not a git repository"), true);
+    assert.equal(
+      runLog.isErrorLogLine("stderr", "builder for '/nix/store/x-check.drv' failed with exit 1"),
+      true,
+    );
+    assert.equal(runLog.isErrorLogLine("stdout", "Compiling thiserror v1.0.69"), false);
+    assert.equal(runLog.isErrorLogLine("stdout", "test result: ok. 42 passed; 0 failed"), false);
+    assert.equal(runLog.isErrorLogLine("system", "error: worker notice"), false);
+    assert.equal(runLog.isErrorLogLine("stderr", ""), false);
+  });
+
+  it("formats and parses #job-<id>-L<n> permalink fragments", () => {
+    assert.equal(runLog.formatLineFragment("101", 42), "#job-101-L42");
+    assert.deepEqual(runLog.parseLineFragment("#job-101-L42"), { jobId: "101", line: 42 });
+    assert.deepEqual(runLog.parseLineFragment("job-job-1-L7"), { jobId: "job-1", line: 7 });
+    assert.equal(runLog.parseLineFragment(""), null);
+    assert.equal(runLog.parseLineFragment("#job-101"), null);
+    assert.equal(runLog.parseLineFragment("#job-101-L0"), null);
+    assert.equal(runLog.parseLineFragment("#job-101-L-5"), null);
+    assert.throws(() => runLog.formatLineFragment(" ", 1), /jobId must be non-empty/);
+    assert.throws(() => runLog.formatLineFragment("101", 0), /positive integer/);
+    assert.throws(() => runLog.formatLineFragment("101", 2 ** 53), /positive integer/);
+    assert.equal(runLog.parseLineFragment("#job-101-L9007199254740992"), null);
+  });
+});
+
+describe("paged live logs", () => {
+  it("keeps stable line numbers across CRLF, segment, stream and page boundaries", () => {
+    const { LogPages, LOG_PAGE_LINES: size, pageForLine } = logPages;
+    /** @type {import("../src/lib/run-log").LogSegment[]} */
+    const segments = [];
+    const pages = new LogPages(segments);
+    assert.deepEqual(pages.update(), { lastPage: 0, lineCount: 0, firstError: null });
+    assert.deepEqual(pages.read(0), []);
+    assert.equal(pageForLine(size), 0);
+    assert.equal(pageForLine(size + 1), 1);
+    assert.throws(() => pageForLine(0), /positive/);
+    assert.throws(() => pages.read(1), /missing log page/);
+
+    runLog.appendSegment(segments, "stdout", "\n".repeat(size - 1) + "err");
+    assert.deepEqual(pages.update(), { lastPage: 0, lineCount: size, firstError: null });
+    assert.equal(pages.search("error").totalMatches, 0);
+    runLog.appendSegment(segments, "stdout", "or: one\r", 1);
+    assert.equal(pages.update().firstError, size);
+    assert.equal(pages.search("error").totalMatches, 1);
+    runLog.appendSegment(segments, "stdout", "\n" + "tail\n".repeat(size - 1) + "partial");
+    assert.equal(pages.update().lastPage, 1);
+    runLog.appendSegment(segments, "stderr", "error: two\n");
+    const expected = { lastPage: 2, lineCount: size * 2 + 1, firstError: size };
+    assert.deepEqual(pages.update(), expected);
+    assert.deepEqual(pages.update(), expected);
+    assert.equal(pages.read(0).at(-1)?.text, "error: one");
+    assert.deepEqual(
+      [0, 1, 2].flatMap((page) => pages.read(page)),
+      runLog.indexLogLines(segments),
+    );
+    assert.deepEqual(pages.search("error"), {
+      totalMatches: 2,
+      offsets: [0, 1, 1],
+      matchPages: [0, 2],
+      capped: false,
+    });
+    assert.equal(pages.search("tail").totalMatches, size - 1);
+    assert.equal(pages.search("error").totalMatches, 2);
+  });
+
+  it("counts all matches while bounding highlighted results across pages", () => {
+    const count = logPages.LOG_PAGE_LINES * 3;
+    const pages = new logPages.LogPages([{ stream: "stdout", text: "ok\n".repeat(count) }]);
+    assert.equal(pages.update().lineCount, count);
+    const search = pages.search("ok");
+    assert.equal(search.capped, true);
+    assert.equal(search.matchPages.length, 1_000);
+    assert.equal(search.totalMatches, count);
+    assert.equal(pages.read(2).at(-1)?.number, count);
   });
 });

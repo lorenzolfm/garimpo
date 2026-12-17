@@ -929,4 +929,71 @@ describe("Run stream recovery", () => {
     await Promise.all([subA1.close(), subA2.close(), subB.close()]);
     assert.equal(registry.brokerCount, 0);
   });
+
+  it("falls back to lastEventId query param when Last-Event-ID header is absent", async () => {
+    const { first, logs, registry, client } = setup();
+    logs.pushData({ chunk: makeChunk(7, 0) });
+    logs.pushData({ chunk: makeChunk(7, 1) });
+    await first.waitFor((events) => events.some((event) => event.id === "7:1"));
+
+    const resumed = new SseCollector(
+      registry.openEventStream(
+        1n,
+        new Request("http://localhost/runs/1/events?lastEventId=7%3A0"),
+        client,
+      ),
+    );
+    await resumed.waitFor((events) => events.some((event) => event.id === "7:1"));
+    assert.equal(
+      resumed.events.some((event) => event.event === "reset"),
+      false,
+    );
+    assert.deepEqual(
+      resumed.events.filter((event) => event.event === "log").map((event) => event.id),
+      ["7:1"],
+    );
+
+    const headerWins = new SseCollector(
+      registry.openEventStream(
+        1n,
+        new Request("http://localhost/runs/1/events?lastEventId=7%3A0", {
+          headers: { "last-event-id": "7:1" },
+        }),
+        client,
+      ),
+    );
+    await headerWins.waitFor((events) => events.some((event) => event.event === "run"));
+    logs.pushData({ chunk: makeChunk(7, 2) });
+    await headerWins.waitFor((events) => events.some((event) => event.id === "7:2"));
+    assert.deepEqual(
+      headerWins.events.filter((event) => event.event === "log").map((event) => event.id),
+      ["7:2"],
+    );
+
+    const malformed = new SseCollector(
+      registry.openEventStream(
+        1n,
+        new Request("http://localhost/runs/1/events?lastEventId=not-a-cursor"),
+        client,
+      ),
+    );
+    await malformed.waitFor((events) => events.some((event) => event.event === "reset"));
+    assert.equal(malformed.events[0]?.event, "reset");
+
+    const invalidHeader = new SseCollector(
+      registry.openEventStream(
+        1n,
+        new Request("http://localhost/runs/1/events?lastEventId=7%3A1", {
+          headers: { "last-event-id": "invalid" },
+        }),
+        client,
+      ),
+    );
+    await invalidHeader.waitFor((events) => events.some((event) => event.event === "reset"));
+    assert.equal(invalidHeader.events[0]?.event, "reset");
+
+    await Promise.all(
+      [first, resumed, headerWins, malformed, invalidHeader].map((collector) => collector.close()),
+    );
+  });
 });
