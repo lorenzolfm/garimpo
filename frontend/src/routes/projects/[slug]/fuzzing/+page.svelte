@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { AlertBanner, DataTable } from "$lib/components/ui";
+  import { AlertBanner, DataTable, StatusBadge } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
   import {
     crashKindTone,
@@ -110,11 +110,12 @@
             <td class="px-4 py-3 align-top">
               {#if last}
                 <div class="flex flex-wrap items-center gap-2">
-                  <span
-                    class={`rounded border px-2 py-0.5 font-mono text-xs ${stateTone(last.state)}`}
-                  >
-                    {last.state}
-                  </span>
+                  <StatusBadge
+                    tone={stateTone(last.state)}
+                    label={last.state}
+                    size="sm"
+                    live={false}
+                  />
                   <a
                     href={`/runs/${last.runId}#job-${last.jobId}`}
                     class="font-mono text-xs font-medium text-amber-300 hover:text-amber-200

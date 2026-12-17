@@ -7,16 +7,25 @@
 
   interface Props extends Omit<
     HTMLAttributes<HTMLDivElement>,
-    "role" | "aria-live" | "class" | "children"
+    "role" | "aria-live" | "class" | "children" | "title"
   > {
     tone?: AlertTone;
     role?: AlertRole;
+    title?: string;
     class?: string;
     children: Snippet;
     action?: Snippet;
   }
 
-  let { tone = "error", role, class: className = "", children, action, ...rest }: Props = $props();
+  let {
+    tone = "error",
+    role,
+    title,
+    class: className = "",
+    children,
+    action,
+    ...rest
+  }: Props = $props();
 
   const toneClasses: Record<AlertTone, string> = {
     error: "border-status-error-border bg-status-error-bg text-status-error-text",
@@ -47,7 +56,7 @@
   {...rest}
   role={resolved.role}
   class={[
-    "rounded-lg border px-4 py-3 text-sm",
+    "rounded-control border px-4 py-3 text-sm",
     resolved.toneClass,
     action && "flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between",
     className,
@@ -55,10 +64,22 @@
 >
   {#if action}
     <div class="min-w-0">
-      {@render children()}
+      {#if title}
+        <p class="font-semibold text-fg-primary">{title}</p>
+        <div class="mt-1">
+          {@render children()}
+        </div>
+      {:else}
+        {@render children()}
+      {/if}
     </div>
     <div class="shrink-0 self-start sm:self-auto">
       {@render action()}
+    </div>
+  {:else if title}
+    <p class="font-semibold text-fg-primary">{title}</p>
+    <div class="mt-1">
+      {@render children()}
     </div>
   {:else}
     {@render children()}

@@ -1,41 +1,74 @@
 <script lang="ts">
+  import type { Snippet } from "svelte";
   import type { HTMLInputAttributes } from "svelte/elements";
 
   interface Props extends Omit<HTMLInputAttributes, "size" | "class" | "value"> {
-    size?: "md" | "sm";
+    label?: string | Snippet;
     type?: "text" | "password" | "email" | "search" | "tel" | "url";
-    mono?: boolean;
-    value?: string;
     defaultValue?: string;
+    value?: string;
+    size?: "sm" | "md";
+    mono?: boolean;
     class?: string;
+    wrapperClass?: string;
   }
 
+  const controlId = $props.id();
   let {
-    size = "md",
-    mono = false,
+    id = controlId,
+    label,
     type = "text",
     defaultValue,
     value = $bindable(defaultValue),
+    size = "md",
+    mono = false,
     class: className = "",
+    wrapperClass = "",
     ...rest
   }: Props = $props();
 
   const sizeClasses = {
-    md: "px-3 py-2 text-sm",
     sm: "px-2.5 py-1.5 text-xs",
+    md: "px-3.5 py-2.5 text-sm",
+  } as const;
+
+  const labelClasses = {
+    sm: "block text-[11px] font-medium text-fg-secondary",
+    md: "block text-[11px] font-semibold uppercase tracking-wider text-fg-secondary",
   } as const;
 </script>
 
-<input
-  {type}
-  {defaultValue}
-  bind:value
-  class={[
-    "w-full rounded-control border border-zinc-700 bg-zinc-950 text-zinc-100",
-    "placeholder:text-fg-muted transition-[border-color] focus:border-amber-400",
-    sizeClasses[size],
-    mono && "font-mono",
-    className,
-  ]}
-  {...rest}
-/>
+{#snippet inputControl()}
+  <input
+    {id}
+    {type}
+    {defaultValue}
+    bind:value
+    class={[
+      "w-full rounded-control border border-border-default bg-canvas text-fg-primary",
+      "placeholder:text-fg-muted transition-colors focus:border-accent/60",
+      "disabled:cursor-not-allowed disabled:opacity-60",
+      sizeClasses[size],
+      mono && "font-mono",
+      className,
+    ]}
+    {...rest}
+  />
+{/snippet}
+
+{#if label || wrapperClass}
+  <div class={["space-y-1.5", wrapperClass]}>
+    {#if label}
+      <label for={id} class={labelClasses[size]}>
+        {#if typeof label === "string"}
+          {label}
+        {:else}
+          {@render label()}
+        {/if}
+      </label>
+    {/if}
+    {@render inputControl()}
+  </div>
+{:else}
+  {@render inputControl()}
+{/if}

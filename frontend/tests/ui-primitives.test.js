@@ -1,0 +1,109 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("../src/lib/runs").stateTone} */
+let stateTone;
+/** @type {import("svelte").Component<any>} */
+let AdminSubNav;
+/** @type {import("svelte").Component<any>} */
+let passwordPage;
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ stateTone } = await vite.ssrLoadModule("/src/lib/runs.ts"));
+  AdminSubNav = (await vite.ssrLoadModule("/src/lib/components/ui/AdminSubNav.svelte")).default;
+  passwordPage = (await vite.ssrLoadModule("/src/routes/admin/password/+page.svelte")).default;
+});
+
+after(async () => {
+  await vite.close();
+});
+
+describe("stateTone", () => {
+  it("maps run and job states to semantic StatusTone values", () => {
+    assert.equal(stateTone("succeeded"), "ok");
+    assert.equal(stateTone("failed"), "error");
+    assert.equal(stateTone("crashed"), "error");
+    assert.equal(stateTone("timed_out"), "error");
+    assert.equal(stateTone("worker_lost"), "error");
+    assert.equal(stateTone("cancelled"), "neutral");
+    assert.equal(stateTone("preempted"), "neutral");
+    assert.equal(stateTone("running"), "info");
+    assert.equal(stateTone("leased"), "info");
+    assert.equal(stateTone("queued"), "warning");
+  });
+});
+
+describe("AdminSubNav", () => {
+  it("renders all five admin links and marks the active section with aria-current", () => {
+    const { body } = render(AdminSubNav, { props: { current: "/admin/totp" } });
+    assert.match(body, /aria-label="Admin sections"/);
+    assert.match(body, /<a[^>]*href="\/admin\/totp"[^>]*aria-current="page"/);
+    assert.doesNotMatch(body, /<a[^>]*href="\/admin"[^>]*aria-current="page"/);
+    assert.match(body, /Overview/);
+    assert.match(body, /Password/);
+    assert.match(body, /TOTP 2FA/);
+    assert.match(body, /Passkeys/);
+    assert.match(body, /Permissions/);
+  });
+
+  it("hides AdminSubNav on /admin/password when mustChangePassword is true", () => {
+    const { body } = render(passwordPage, {
+      props: {
+        data: { pageTitle: "Change Password", mustChangePassword: true },
+        form: null,
+      },
+    });
+    assert.doesNotMatch(body, /aria-label="Admin sections"/);
+    assert.match(body, /Change it now to unlock the control plane/);
+  });
+});
+
+describe("native control semantics", () => {
+  it("forwards link attributes and preserves native button behavior", async () => {
+    const { default: Button } = await vite.ssrLoadModule("/src/lib/components/ui/Button.svelte");
+    const { createRawSnippet } = await vite.ssrLoadModule("svelte");
+    const children = createRawSnippet(() => ({ render: () => "<span>Open</span>" }));
+    const link = render(Button, {
+      props: { href: "", "aria-label": "Open page", target: "_blank", rel: "noreferrer", children },
+    });
+    assert.match(link.body, /<a\b[^>]*href=""/);
+    assert.match(link.body, /aria-label="Open page"/);
+    assert.match(link.body, /target="_blank"/);
+    assert.match(link.body, /rel="noreferrer"/);
+    const action = render(Button, { props: { children } });
+    assert.match(action.body, /<button\b[^>]*type="button"/);
+    const submit = render(Button, { props: { type: "submit", disabled: true, children } });
+    assert.match(submit.body, /<button\b[^>]*type="submit"/);
+    assert.match(submit.body, / disabled(?: |>|=)/);
+  });
+
+  it("associates labels with controls when the caller omits the id", async () => {
+    const { createRawSnippet } = await vite.ssrLoadModule("svelte");
+    const { default: TextInput } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/TextInput.svelte",
+    );
+    const { default: SelectInput } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/SelectInput.svelte",
+    );
+    const input = render(TextInput, { props: { label: "Name" } });
+    const select = render(SelectInput, {
+      props: {
+        label: "State",
+        children: createRawSnippet(() => ({ render: () => "<option>Ready</option>" })),
+      },
+    });
+    assert.match(input.body, /<label for="([^"]+)"[^>]*>.*Name.*<\/label>.*<input\b[^>]*id="\1"/s);
+    assert.match(select.body, /<label for="([^"]+)"[^>]*>State<\/label>.*<select\b[^>]*id="\1"/s);
+  });
+});

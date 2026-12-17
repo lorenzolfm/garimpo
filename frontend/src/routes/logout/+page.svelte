@@ -1,1 +1,1 @@
-<p class="text-sm text-zinc-400">Signing out...</p>
+<p class="text-sm text-fg-secondary">Signing out...</p>

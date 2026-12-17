@@ -1,5 +1,5 @@
 <script lang="ts">
-  export type StatusTone = "ok" | "error" | "neutral";
+  export type StatusTone = "ok" | "error" | "warning" | "info" | "neutral";
   export type StatusSize = "sm" | "md";
 
   interface StatusToneStyle {
@@ -32,6 +32,14 @@
       container: "border-status-error-border bg-status-error-bg text-status-error-text",
       dot: "bg-status-error-dot",
     },
+    warning: {
+      container: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
+      dot: "bg-status-warning-dot",
+    },
+    info: {
+      container: "border-status-info-border bg-status-info-bg text-status-info-text",
+      dot: "bg-status-info-dot",
+    },
     neutral: {
       container: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
       dot: "bg-status-neutral-dot",
@@ -42,7 +50,7 @@
     sm: {
       container: "gap-1.5 px-2.5 py-0.5",
       dot: "h-1.5 w-1.5",
-      label: "font-mono text-xs",
+      label: "font-mono text-xs font-medium tracking-tight",
     },
     md: {
       container: "gap-2.5 px-3.5 py-1.5",
@@ -67,7 +75,7 @@
   });
 </script>
 
-<div
+<span
   role={live ? "status" : undefined}
   class={[
     "inline-flex items-center rounded-full border",
@@ -85,4 +93,4 @@
     ]}
   ></span>
   <span class={resolved.sizeStyle.label}>{label}</span>
-</div>
+</span>
