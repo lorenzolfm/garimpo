@@ -18,23 +18,29 @@
   import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import {
     DEFAULT_WORKER_SERVER_URL,
-    PAIRING_TTL_DEFAULT,
     LABELS_INPUT_MAX,
+    MACOS_ALWAYS_ON_AC_COMMANDS,
+    MACOS_ALWAYS_ON_ALL_COMMANDS,
+    MACOS_ALWAYS_ON_CLAMSHELL_COMMAND,
+    MACOS_ALWAYS_ON_VERIFY_COMMANDS,
+    PAIRING_TTL_DEFAULT,
     WORKER_NAME_SIZE_MAX,
     WORKER_SETUP_PLATFORMS,
-    WORKER_SETUP_PLATFORM_SPECS,
+    buildSopsTokenCommand,
     buildWorkerSetupSnippets,
     formatExpiryCountdown,
     formatMib,
     formatRelativeTime,
+    isHttpsServerUrl,
     nextWorkerSetupPlatform,
     parseWorkerServerUrl,
+    summarizeFleet,
     workerStatusTone,
+    type OnboardingPreset,
     type PairingTokenView,
     type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
-  import { createCopyController, INITIAL_COPY_FEEDBACK, type CopyFeedback } from "$lib/projects";
   import { formatTime } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
@@ -65,6 +71,7 @@
         originalSlots: string;
         originalLabels: string;
       }
+    | { kind: "drain"; id: string }
     | { kind: "revoke"; id: string };
 
   function editRow(worker: WorkerView): Extract<Row, { kind: "edit" }> {
@@ -81,21 +88,48 @@
   }
 
   function initialRow(): Row | null {
-    const failed = form?.action === "update" && !form.ok ? form : null;
-    const revokeId = form?.action === "revoke" && !form.ok ? form.workerId : data.controls?.revoke;
-    const id = failed?.workerId ?? data.controls?.edit ?? revokeId;
-    const worker = data.workers.find((item) => item.id === id && canManage(item));
-    if (!worker) return null;
-    if (failed) {
-      return {
-        ...editRow(worker),
-        slots: failed.values.maxConcurrency,
-        labels: failed.values.labels,
-        originalSlots: failed.values.originalSlots,
-        originalLabels: failed.values.originalLabels,
-      };
+    if (form && !form.ok) {
+      if (form.action === "update") {
+        const worker = data.workers.find((item) => item.id === form.workerId && canManage(item));
+        if (!worker) return null;
+        return {
+          ...editRow(worker),
+          slots: form.values.maxConcurrency,
+          labels: form.values.labels,
+          originalSlots: form.values.originalSlots,
+          originalLabels: form.values.originalLabels,
+        };
+      }
+      if (form.action === "drain") {
+        const worker = data.workers.find(
+          (item) => item.id === form.workerId && canManage(item) && item.status !== "draining",
+        );
+        if (worker) return { kind: "drain", id: worker.id };
+      }
+      if (form.action === "revoke") {
+        const worker = data.workers.find((item) => item.id === form.workerId && canManage(item));
+        if (worker) return { kind: "revoke", id: worker.id };
+      }
     }
-    return data.controls?.edit ? editRow(worker) : { kind: "revoke", id: worker.id };
+    if (data.controls?.edit) {
+      const worker = data.workers.find(
+        (item) => item.id === data.controls?.edit && canManage(item),
+      );
+      if (worker) return editRow(worker);
+    }
+    if (data.controls?.drain) {
+      const worker = data.workers.find(
+        (item) => item.id === data.controls?.drain && canManage(item) && item.status !== "draining",
+      );
+      if (worker) return { kind: "drain", id: worker.id };
+    }
+    if (data.controls?.revoke) {
+      const worker = data.workers.find(
+        (item) => item.id === data.controls?.revoke && canManage(item),
+      );
+      if (worker) return { kind: "revoke", id: worker.id };
+    }
+    return null;
   }
 
   function canManage(worker: WorkerView) {
@@ -117,6 +151,15 @@
   let pairTtl = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.ttl : PAIRING_TTL_DEFAULT)),
   );
+  let setupPlatform = $state<WorkerSetupPlatform>("cli");
+  let onboardingPreset = $state<OnboardingPreset>("dedicated");
+  let serverUrl = $state<string>(
+    untrack(() => {
+      const parsed =
+        data.workerServerUrl === undefined ? null : parseWorkerServerUrl(data.workerServerUrl);
+      return parsed?.ok ? parsed.value : DEFAULT_WORKER_SERVER_URL;
+    }),
+  );
   type Pending =
     | { action: "pair" }
     | {
@@ -125,42 +168,20 @@
       };
   let pending = $state<Pending | null>(null);
   let now = $state<Date | null>(null);
-  let setupPlatform = $state<WorkerSetupPlatform>("cli");
-  const workerServerUrl = $derived.by(() => {
-    const parsed =
-      data.workerServerUrl === undefined ? null : parseWorkerServerUrl(data.workerServerUrl);
-    return parsed?.ok ? parsed.value : DEFAULT_WORKER_SERVER_URL;
-  });
+  let returnFocusId: string | null = null;
 
-  function handleSetupTabKeydown(event: KeyboardEvent, current: WorkerSetupPlatform) {
-    const next = nextWorkerSetupPlatform(current, event.key);
-    if (next === null) {
-      return;
-    }
-    event.preventDefault();
-    setupPlatform = next;
-    if (typeof document !== "undefined") {
-      document.getElementById(`setup-tab-${next}`)?.focus();
-    }
-  }
-  let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
-  const copy = createCopyController({
-    flushTick: tick,
-    onChange: (next) => {
-      copyFeedback = next;
-    },
-  });
-  $effect(() => () => copy.dispose());
-  const copyLabel = $derived(
-    copyFeedback.kind !== "idle" && copyFeedback.repository === pairingToken?.tokenId
-      ? copyFeedback.kind === "copied"
-        ? "Copied"
-        : "Copy failed — select the token to copy it"
-      : "Copy token",
-  );
+  const fleet = $derived(summarizeFleet(data.workers));
+  const parsedServerUrl = $derived(parseWorkerServerUrl(serverUrl));
+  const serverUrlUsesHttps = $derived(isHttpsServerUrl(serverUrl));
 
   const activeRow = $derived(
-    row && data.workers.some((w) => w.id === row?.id && canManage(w)) ? row : null,
+    row &&
+      data.workers.some(
+        (w) =>
+          w.id === row?.id && canManage(w) && (row?.kind !== "drain" || w.status !== "draining"),
+      )
+      ? row
+      : null,
   );
   const activeEditErrors = $derived(
     failure?.action === "update" && activeRow?.kind === "edit" && failure.workerId === activeRow.id
@@ -172,6 +193,27 @@
   );
   const controlsActive = $derived(activeRow !== null || pending !== null);
 
+  async function focusElementById(id: string | null) {
+    if (!id || typeof document === "undefined") {
+      return;
+    }
+    await tick();
+    const element = document.getElementById(id);
+    if (element instanceof HTMLElement) {
+      element.focus();
+    }
+  }
+
+  function handleSetupTabKeydown(event: KeyboardEvent, current: WorkerSetupPlatform) {
+    const next = nextWorkerSetupPlatform(current, event.key);
+    if (next === null) {
+      return;
+    }
+    event.preventDefault();
+    setupPlatform = next;
+    void focusElementById(`setup-tab-${next}`);
+  }
+
   function selectControl(event: SubmitEvent) {
     event.preventDefault();
     const button = event.submitter;
@@ -179,25 +221,61 @@
     switch (button.name) {
       case "pair":
         pairingPanelOpen = true;
+        void focusElementById("machine-name");
         break;
       case "hide":
         pairingPanelOpen = false;
+        void focusElementById("toggle-pairing-btn");
         break;
       case "dismiss":
         pairingToken = null;
+        void focusElementById("machine-name");
         break;
-      case "edit":
+      case "edit": {
+        const worker = data.workers.find((item) => item.id === button.value && canManage(item));
+        if (!worker) return;
+        returnFocusId = `edit-btn-${worker.id}`;
+        row = editRow(worker);
+        failure = null;
+        void focusElementById(`edit-slots-${worker.id}`);
+        break;
+      }
+      case "drain": {
+        const worker = data.workers.find(
+          (item) => item.id === button.value && canManage(item) && item.status !== "draining",
+        );
+        if (!worker) return;
+        returnFocusId = `drain-btn-${worker.id}`;
+        row = { kind: "drain", id: worker.id };
+        failure = null;
+        void focusElementById(`confirm-drain-${worker.id}`);
+        break;
+      }
       case "revoke": {
         const worker = data.workers.find((item) => item.id === button.value && canManage(item));
         if (!worker) return;
-        row = button.name === "edit" ? editRow(worker) : { kind: "revoke", id: worker.id };
+        returnFocusId = `revoke-btn-${worker.id}`;
+        row = { kind: "revoke", id: worker.id };
         failure = null;
+        void focusElementById(`confirm-revoke-${worker.id}`);
         break;
       }
-      case "cancel":
+      case "cancel": {
+        const targetId = returnFocusId ?? (row ? `${row.kind}-btn-${row.id}` : null);
         row = null;
         failure = null;
+        returnFocusId = null;
+        void focusElementById(targetId);
         break;
+      }
+    }
+  }
+
+  async function invalidateMachines() {
+    try {
+      await invalidate("garimpo:machines");
+    } catch (caught) {
+      console.error("Refreshing machines failed:", caught);
     }
   }
 
@@ -212,6 +290,7 @@
       failure = null;
       if (action === "pair") pairingToken = null;
       return async ({ result, update }) => {
+        let nextFocusId: string | null = null;
         try {
           if (result.type === "success" && result.data) {
             if (result.data.action === "pair") {
@@ -220,19 +299,37 @@
               pairLabels = "";
               pairTtl = PAIRING_TTL_DEFAULT;
             } else {
-              if (action === "update" || action === "revoke") row = null;
-              await invalidate("garimpo:machines");
+              if (action === "update") {
+                nextFocusId = returnFocusId ?? `edit-btn-${operation.id}`;
+                row = null;
+                returnFocusId = null;
+              } else if (action === "drain") {
+                nextFocusId = `undrain-btn-${operation.id}`;
+                row = null;
+                returnFocusId = null;
+              } else if (action === "undrain") {
+                nextFocusId = `drain-btn-${operation.id}`;
+              } else if (action === "revoke") {
+                row = null;
+                returnFocusId = null;
+              }
+              await invalidateMachines();
             }
           } else if (result.type === "failure" && result.data) {
             failure = result.data;
             if (action !== "pair" && (result.status === 404 || result.status === 412)) {
-              await invalidate("garimpo:machines");
+              row = null;
+              returnFocusId = null;
+              await invalidateMachines();
             }
           } else {
             await update();
           }
         } finally {
           pending = null;
+        }
+        if (nextFocusId) {
+          await focusElementById(nextFocusId);
         }
       };
     };
@@ -244,9 +341,7 @@
     }
     refreshing = true;
     try {
-      await invalidate("garimpo:machines");
-    } catch (caught) {
-      console.error("Refreshing machines failed:", caught);
+      await invalidateMachines();
     } finally {
       refreshing = false;
     }
@@ -278,33 +373,31 @@
     return () => clearInterval(timer);
   });
 
-  const activeTabClass =
-    "rounded-control border border-accent/50 bg-accent/10 px-2.5 py-1 font-mono text-[11px] " +
-    "font-medium text-accent transition-colors";
-
-  const inactiveTabClass =
-    "rounded-control border border-border-default bg-surface-subtle px-2.5 py-1 font-mono " +
-    "text-[11px] text-fg-secondary transition-colors hover:border-border-strong " +
-    "hover:bg-surface-elevated hover:text-fg-primary";
-
-  const copySnippetButtonClass =
+  const copyButtonClass =
     "inline-flex items-center justify-center rounded-control border border-border-default " +
     "bg-surface-subtle px-3 py-1.5 font-mono text-xs font-medium text-fg-primary " +
     "transition-colors hover:border-border-strong hover:bg-surface-elevated";
 
-  const rowButtonClass =
-    "rounded border border-border-default px-2 py-1 font-mono text-[11px] text-fg-secondary " +
-    "transition-colors hover:border-border-strong hover:bg-surface-elevated " +
-    "hover:text-fg-primary disabled:cursor-not-allowed disabled:opacity-50";
+  const compactRowButtonClass = "!px-2 !py-1 font-mono !text-[11px]";
 
   const editActiveButtonClass =
-    "rounded border border-accent/50 bg-accent/10 px-2 py-1 font-mono text-[11px] " +
-    "text-accent transition-colors disabled:cursor-not-allowed disabled:opacity-50";
+    "!px-2 !py-1 font-mono !text-[11px] !border-accent/50 !bg-accent/10 !text-accent " +
+    "hover:!border-accent/60 hover:!bg-accent/15";
+
+  const confirmDrainButtonClass =
+    "!px-2 !py-1 font-mono !text-[11px] !border-status-warning-border !bg-status-warning-bg " +
+    "!text-status-warning-text hover:!border-status-warning-dot/60 hover:!bg-status-warning-bg";
 
   const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
+  const inlineCodeClass = "font-mono text-fg-primary";
 </script>
 
 <div class="space-y-6">
+  {#snippet invalidUrlNotice(target: string)}
+    <p class="rounded-control border border-border-default bg-canvas p-3 text-xs text-fg-secondary">
+      Enter a valid <code class={inlineCodeClass}>http://</code> URL above to view {target}.
+    </p>
+  {/snippet}
   <form id="machine-controls" method="GET" onsubmit={selectControl} hidden></form>
   <PageHeader title="Machines">
     Manage enrolled build workers and mint one-time pairing tokens.
@@ -429,17 +522,20 @@
 
         {#if pairingToken}
           {@const issued = pairingToken}
-          {@const setupSnippets = buildWorkerSetupSnippets(issued.machineName, workerServerUrl)}
-          {@const activePlatform = WORKER_SETUP_PLATFORM_SPECS[setupPlatform]}
-          {@const activeSnippet = setupSnippets[activePlatform.id]}
+          {@const sopsCommand = buildSopsTokenCommand(issued.machineName)}
+          {@const setupSnippets = parsedServerUrl.ok
+            ? buildWorkerSetupSnippets(issued.machineName, parsedServerUrl.value, onboardingPreset)
+            : null}
           <div
             role="group"
             aria-label="Issued pairing token"
-            class="space-y-3 rounded-lg border border-status-ok-border bg-status-ok-bg px-4 py-3"
+            class="space-y-4 rounded-lg border border-status-ok-border bg-status-ok-bg px-4 py-3.5"
           >
             <div class="flex flex-col justify-between gap-3 md:flex-row md:items-center">
               <div class="flex flex-wrap items-center gap-3">
-                <span class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-status-ok-dot"
+                <span
+                  aria-hidden="true"
+                  class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-status-ok-dot"
                 ></span>
                 <code class="break-all font-mono text-xs font-medium text-status-ok-text">
                   {issued.token}
@@ -452,16 +548,13 @@
                 </span>
               </div>
               <div class="flex flex-wrap items-center gap-2">
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  id="copy-token-btn"
-                  onclick={() => void copy.copy(issued.tokenId, issued.token)}
-                  class="font-mono"
-                >
-                  {copyLabel}
-                </Button>
+                <CopyButton
+                  value={issued.token}
+                  label="Copy token"
+                  statusMessage="Pairing token copied"
+                  errorMessage="Could not copy pairing token"
+                  class={copyButtonClass}
+                />
                 <Button
                   type="submit"
                   variant="secondary"
@@ -475,68 +568,335 @@
               </div>
             </div>
 
-            <div class="space-y-2 border-t border-status-ok-border/60 pt-3">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div
-                  role="tablist"
-                  aria-label="Worker setup platform"
-                  class="flex flex-wrap items-center gap-1.5"
-                >
-                  {#each WORKER_SETUP_PLATFORMS as platform (platform.id)}
-                    {@const selected = activePlatform.id === platform.id}
-                    <button
-                      type="button"
-                      role="tab"
-                      id={`setup-tab-${platform.id}`}
-                      aria-selected={selected}
-                      aria-controls={`setup-panel-${platform.id}`}
-                      tabindex={selected ? 0 : -1}
-                      onclick={() => {
-                        setupPlatform = platform.id;
-                      }}
-                      onkeydown={(event) => handleSetupTabKeydown(event, platform.id)}
-                      class={selected ? activeTabClass : inactiveTabClass}
-                    >
-                      {platform.label}
-                    </button>
-                  {/each}
+            <div class="space-y-3 rounded-lg border border-border-default bg-surface p-3.5">
+              <div class="grid grid-cols-1 items-end gap-3 md:grid-cols-12">
+                <div class="space-y-1.5 md:col-span-8">
+                  <label
+                    for="onboarding-server-url"
+                    class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+                  >
+                    Server URL (plain http:// gRPC)
+                  </label>
+                  <TextInput
+                    id="onboarding-server-url"
+                    name="onboardingServerUrl"
+                    type="text"
+                    size="sm"
+                    mono
+                    bind:value={serverUrl}
+                    aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+                    aria-describedby="onboarding-server-url-hint"
+                    placeholder={DEFAULT_WORKER_SERVER_URL}
+                  />
                 </div>
-                <CopyButton
-                  value={activeSnippet}
-                  label={activePlatform.copyLabel}
-                  statusMessage={`${activePlatform.label} setup copied to clipboard`}
-                  errorMessage={`Could not copy ${activePlatform.label} setup`}
-                  class={copySnippetButtonClass}
-                />
+                <div class="space-y-1.5 md:col-span-4">
+                  <label
+                    for="onboarding-preset"
+                    class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+                  >
+                    Role preset
+                  </label>
+                  <Select
+                    id="onboarding-preset"
+                    name="onboardingPreset"
+                    size="sm"
+                    bind:value={onboardingPreset}
+                    class="font-mono"
+                  >
+                    <option value="dedicated">dedicated</option>
+                    <option value="workstation">workstation</option>
+                  </Select>
+                </div>
               </div>
 
-              {#each WORKER_SETUP_PLATFORMS as platform (platform.id)}
-                {@const selected = activePlatform.id === platform.id}
-                <div
-                  role="tabpanel"
-                  id={`setup-panel-${platform.id}`}
-                  aria-labelledby={`setup-tab-${platform.id}`}
-                  tabindex={selected ? 0 : undefined}
-                  hidden={!selected}
-                >
-                  <pre
-                    class="overflow-x-auto rounded border border-border-default bg-canvas px-3 py-2
-                           font-mono text-[11px] leading-relaxed text-fg-primary"><code
-                      >{setupSnippets[platform.id]}</code
-                    ></pre>
-                </div>
-              {/each}
+              {#if !parsedServerUrl.ok}
+                <AlertBanner id="onboarding-server-url-hint" tone="warning">
+                  {#if serverUrlUsesHttps}
+                    <code>garimpo-worker</code> currently rejects <code>https://</code> endpoints.
+                    Use plain <code>http://</code> over Tailscale or LAN (for example
+                    <code>http://garimpo.tail174781.ts.net:50051</code>).
+                  {:else}
+                    {parsedServerUrl.problem}
+                  {/if}
+                </AlertBanner>
+              {:else}
+                <p id="onboarding-server-url-hint" class="text-xs text-fg-secondary">
+                  Use the plain <code class={inlineCodeClass}>http://</code> gRPC endpoint over
+                  Tailscale or LAN (<code class={inlineCodeClass}>garimpo-worker</code>
+                  rejects <code class={inlineCodeClass}>https://</code>).
+                </p>
+              {/if}
 
-              <p class="text-[11px] leading-relaxed text-fg-secondary">
-                Use a plain <code class="font-mono text-fg-primary">http://</code> gRPC endpoint
-                (garimpo-worker currently rejects
-                <code class="font-mono text-fg-primary">https://</code>). If using
-                <code class="font-mono text-fg-primary">preset = "workstation"</code> on NixOS or
-                nix-darwin, set
-                <code class="font-mono text-fg-primary">availabilityGate.enable = false;</code>
-                until <code class="font-mono text-fg-primary">--gate-cmd</code> is supported (and
-                omit <code class="font-mono text-fg-primary">user</code> on nix-darwin).
-              </p>
+              <div
+                role="tablist"
+                aria-label="Worker setup platform"
+                class="flex flex-wrap gap-1.5 border-b border-border-subtle pb-2"
+              >
+                {#each WORKER_SETUP_PLATFORMS as platform (platform.id)}
+                  {@const selected = setupPlatform === platform.id}
+                  <button
+                    type="button"
+                    role="tab"
+                    id={`setup-tab-${platform.id}`}
+                    aria-selected={selected}
+                    aria-controls={`setup-panel-${platform.id}`}
+                    tabindex={selected ? 0 : -1}
+                    onclick={() => {
+                      setupPlatform = platform.id;
+                    }}
+                    onkeydown={(event) => handleSetupTabKeydown(event, platform.id)}
+                    class={[
+                      "rounded-control border px-3 py-1.5 font-mono text-xs transition-colors",
+                      selected
+                        ? "border-accent/50 bg-accent/10 font-semibold text-accent"
+                        : "border-border-default bg-surface-subtle text-fg-secondary " +
+                          "hover:border-border-strong hover:text-fg-primary",
+                    ]}
+                  >
+                    {platform.label}
+                  </button>
+                {/each}
+              </div>
+
+              <div
+                role="tabpanel"
+                id="setup-panel-cli"
+                aria-labelledby="setup-tab-cli"
+                tabindex={setupPlatform === "cli" ? 0 : undefined}
+                hidden={setupPlatform !== "cli"}
+                class="space-y-3"
+              >
+                <p class="text-xs text-fg-secondary">
+                  Write the pairing token to a <code class="font-mono text-fg-primary">0600</code>
+                  file (for example
+                  <code class="font-mono text-fg-primary">/etc/garimpo-worker/token</code>) and
+                  launch <code class="font-mono text-fg-primary">garimpo-worker</code>:
+                </p>
+                <div class="space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                      Linux CLI command
+                    </span>
+                    {#if setupSnippets}
+                      <CopyButton
+                        value={setupSnippets.cli}
+                        label="Copy command"
+                        statusMessage="CLI command copied"
+                        errorMessage="Could not copy CLI command"
+                        class={copyButtonClass}
+                      />
+                    {/if}
+                  </div>
+                  {#if setupSnippets}
+                    <pre
+                      class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                             p-3 font-mono text-xs text-fg-primary"><code>{setupSnippets.cli}</code
+                      ></pre>
+                  {:else}
+                    {@render invalidUrlNotice("the CLI command")}
+                  {/if}
+                </div>
+              </div>
+
+              <div
+                role="tabpanel"
+                id="setup-panel-nixos"
+                aria-labelledby="setup-tab-nixos"
+                tabindex={setupPlatform === "nixos" ? 0 : undefined}
+                hidden={setupPlatform !== "nixos"}
+                class="space-y-3"
+              >
+                <p class="text-xs text-fg-secondary">
+                  Import <code class="font-mono text-fg-primary"
+                    >garimpo.nixosModules.garimpo-worker</code
+                  >, store the pairing token outside
+                  <code class="font-mono text-fg-primary">/nix/store</code>
+                  via <code class="font-mono text-fg-primary">sops</code>, and run
+                  <code class="font-mono text-fg-primary">sudo nixos-rebuild switch</code>.
+                </p>
+
+                <div class="space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                      1. Store pairing token with sops
+                    </span>
+                    <CopyButton
+                      value={sopsCommand}
+                      label="Copy sops command"
+                      statusMessage="sops command copied"
+                      errorMessage="Could not copy sops command"
+                      class={copyButtonClass}
+                    />
+                  </div>
+                  <pre
+                    class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                           p-3 font-mono text-xs text-fg-primary"><code>{sopsCommand}</code></pre>
+                </div>
+
+                <div class="space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                      2. NixOS host configuration ({onboardingPreset})
+                    </span>
+                    {#if setupSnippets}
+                      <CopyButton
+                        value={setupSnippets.nixos}
+                        label="Copy NixOS config"
+                        statusMessage="NixOS config copied"
+                        errorMessage="Could not copy NixOS config"
+                        class={copyButtonClass}
+                      />
+                    {/if}
+                  </div>
+                  {#if setupSnippets}
+                    <pre
+                      class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                             p-3 font-mono text-xs text-fg-primary"><code
+                        >{setupSnippets.nixos}</code
+                      ></pre>
+                  {:else}
+                    {@render invalidUrlNotice("the NixOS configuration")}
+                  {/if}
+                </div>
+
+                <p class="text-xs text-fg-secondary">
+                  Note: <code class="font-mono text-fg-primary">preset = "workstation"</code>
+                  enables <code class="font-mono text-fg-primary">availabilityGate.enable</code>
+                  (<code class="font-mono text-fg-primary">--gate-cmd</code>). Keep
+                  <code class="font-mono text-fg-primary">availabilityGate.enable = false;</code>
+                  until <code class="font-mono text-fg-primary">garimpo-worker</code> supports
+                  <code class="font-mono text-fg-primary">--gate-cmd</code>.
+                </p>
+              </div>
+
+              <div
+                role="tabpanel"
+                id="setup-panel-darwin"
+                aria-labelledby="setup-tab-darwin"
+                tabindex={setupPlatform === "darwin" ? 0 : undefined}
+                hidden={setupPlatform !== "darwin"}
+                class="space-y-3"
+              >
+                <p class="text-xs text-fg-secondary">
+                  Import <code class="font-mono text-fg-primary"
+                    >garimpo.darwinModules.garimpo-worker</code
+                  >, place the token outside
+                  <code class="font-mono text-fg-primary">/nix/store</code>
+                  (via <code class="font-mono text-fg-primary">sops</code> or a
+                  <code class="font-mono text-fg-primary">0600</code> file readable by the worker
+                  user), and run
+                  <code class="font-mono text-fg-primary">sudo darwin-rebuild switch</code>.
+                </p>
+
+                <div class="space-y-1.5">
+                  <div class="flex flex-wrap items-center justify-between gap-2">
+                    <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                      nix-darwin configuration ({onboardingPreset})
+                    </span>
+                    {#if setupSnippets}
+                      <CopyButton
+                        value={setupSnippets.darwin}
+                        label="Copy macOS config"
+                        statusMessage="macOS config copied"
+                        errorMessage="Could not copy macOS config"
+                        class={copyButtonClass}
+                      />
+                    {/if}
+                  </div>
+                  {#if setupSnippets}
+                    <pre
+                      class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                             p-3 font-mono text-xs text-fg-primary"><code
+                        >{setupSnippets.darwin}</code
+                      ></pre>
+                  {:else}
+                    {@render invalidUrlNotice("the nix-darwin configuration")}
+                  {/if}
+                </div>
+
+                <p class="text-xs text-fg-secondary">
+                  {#if onboardingPreset === "dedicated"}
+                    <code class={inlineCodeClass}>preset = "dedicated"</code> runs as a
+                    <code class={inlineCodeClass}>launchd</code> daemon with
+                    <code class={inlineCodeClass}>alwaysOn = true</code>
+                    (<code class={inlineCodeClass}>caffeinate -s -i</code>). For
+                    <code class={inlineCodeClass}>preset = "workstation"</code>, omit
+                    <code class={inlineCodeClass}>user</code> on nix-darwin and set
+                    <code class={inlineCodeClass}>availabilityGate.enable = false;</code> until
+                    <code class={inlineCodeClass}>--gate-cmd</code> is supported.
+                  {:else}
+                    <code class="font-mono text-fg-primary">preset = "workstation"</code> runs as a
+                    user agent (omit <code class={inlineCodeClass}>user</code> on nix-darwin) with
+                    AC power, idle, and disk gates. Keep
+                    <code class="font-mono text-fg-primary">availabilityGate.enable = false;</code>
+                    until <code class="font-mono text-fg-primary">garimpo-worker</code> supports
+                    <code class="font-mono text-fg-primary">--gate-cmd</code>.
+                  {/if}
+                </p>
+
+                <details class="rounded-control border border-border-default bg-surface-subtle p-3">
+                  <summary
+                    class="cursor-pointer font-mono text-xs font-medium text-fg-primary select-none"
+                  >
+                    Always-on MacBook checklist (pmset &amp; launchctl)
+                  </summary>
+                  <div class="mt-3 space-y-3 text-xs text-fg-secondary">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                      <p>
+                        One-time host settings for overnight CI, fuzzing, and mutation jobs on a
+                        dedicated MacBook:
+                      </p>
+                      <CopyButton
+                        value={MACOS_ALWAYS_ON_ALL_COMMANDS}
+                        label="Copy checklist commands"
+                        statusMessage="Always-on MacBook commands copied"
+                        errorMessage="Could not copy checklist commands"
+                        class={copyButtonClass}
+                      />
+                    </div>
+                    <div class="space-y-1">
+                      <p class="font-medium text-fg-primary">
+                        1. Keep on AC power and disable idle AC sleep:
+                      </p>
+                      <pre
+                        class="overflow-x-auto rounded-control border border-border-default
+                               bg-canvas p-2.5 font-mono text-xs text-fg-primary"><code
+                          >{MACOS_ALWAYS_ON_AC_COMMANDS}</code
+                        ></pre>
+                    </div>
+                    <div class="space-y-1">
+                      <p class="font-medium text-fg-primary">
+                        2. Optional closed-lid (clamshell) operation without an external display:
+                      </p>
+                      <pre
+                        class="overflow-x-auto rounded-control border border-border-default
+                               bg-canvas p-2.5 font-mono text-xs text-fg-primary"><code
+                          >{MACOS_ALWAYS_ON_CLAMSHELL_COMMAND}</code
+                        ></pre>
+                      <p>
+                        Applies on battery too; revert before travel with
+                        <code class="font-mono text-fg-primary">sudo pmset -a disablesleep 0</code>.
+                      </p>
+                    </div>
+                    <div class="space-y-1">
+                      <p class="font-medium text-fg-primary">
+                        3. Verify sleep assertions and launchd state:
+                      </p>
+                      <pre
+                        class="overflow-x-auto rounded-control border border-border-default
+                               bg-canvas p-2.5 font-mono text-xs text-fg-primary"><code
+                          >{MACOS_ALWAYS_ON_VERIFY_COMMANDS}</code
+                        ></pre>
+                      <p>
+                        Confirm <code class={inlineCodeClass}>PreventSystemSleep</code> and
+                        <code class={inlineCodeClass}>PreventUserIdleSystemSleep</code> are held by
+                        <code class={inlineCodeClass}>caffeinate</code> while
+                        <code class={inlineCodeClass}>org.garimpo.worker</code> is running.
+                      </p>
+                    </div>
+                  </div>
+                </details>
+              </div>
             </div>
           </div>
         {/if}
@@ -578,9 +938,70 @@
       </p>
     </SurfaceCard>
   {:else}
+    <section aria-label="Fleet capacity summary">
+      <SurfaceCard as="div" padding="sm">
+        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <div class="space-y-0.5">
+            <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Online</dt>
+            <dd
+              class={[
+                "font-mono text-sm font-semibold",
+                fleet.online > 0 ? "text-status-ok-text" : "text-fg-primary",
+              ]}
+            >
+              {fleet.online}
+            </dd>
+          </div>
+          <div class="space-y-0.5">
+            <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+              Draining
+            </dt>
+            <dd
+              class={[
+                "font-mono text-sm font-semibold",
+                fleet.draining > 0 ? "text-status-warning-text" : "text-fg-primary",
+              ]}
+            >
+              {fleet.draining}
+            </dd>
+          </div>
+          <div class="space-y-0.5">
+            <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Paused</dt>
+            <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.paused}</dd>
+          </div>
+          <div class="space-y-0.5">
+            <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+              Offline
+            </dt>
+            <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.offline}</dd>
+          </div>
+          <div class="space-y-0.5">
+            <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+              Ready slots
+            </dt>
+            <dd
+              class={[
+                "font-mono text-sm font-semibold",
+                fleet.readySlots > 0 ? "text-status-ok-text" : "text-fg-primary",
+              ]}
+            >
+              {fleet.readySlots}
+            </dd>
+          </div>
+          <div class="space-y-0.5">
+            <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+              Total slots
+            </dt>
+            <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.totalSlots}</dd>
+          </div>
+        </dl>
+      </SurfaceCard>
+    </section>
+
     <DataTable caption="Machines" columns={machineColumns} density="compact">
       {#each data.workers as worker (worker.id)}
         {@const isEditing = activeRow?.kind === "edit" && activeRow.id === worker.id}
+        {@const isConfirmingDrain = activeRow?.kind === "drain" && activeRow.id === worker.id}
         {@const isConfirmingRevoke = activeRow?.kind === "revoke" && activeRow.id === worker.id}
         {@const busy = pending !== null}
         {@const isRevoked = worker.status === "revoked"}
@@ -604,8 +1025,8 @@
             </div>
           </td>
 
-          <td class="whitespace-nowrap px-3 py-3">
-            <div class="inline-flex flex-nowrap items-center gap-1.5">
+          <td class="px-3 py-3">
+            <div class="inline-flex flex-wrap items-center gap-1.5">
               <StatusBadge
                 tone={workerStatusTone(worker.status)}
                 label={worker.status}
@@ -614,6 +1035,14 @@
               />
               {#if worker.paused}
                 <StatusBadge tone="neutral" label="paused" size="sm" live={false} />
+              {/if}
+              {#if canManage(worker) && !worker.acceptingWork}
+                <StatusBadge
+                  tone={worker.status === "online" ? "warning" : "neutral"}
+                  label="not accepting work"
+                  size="sm"
+                  live={false}
+                />
               {/if}
             </div>
           </td>
@@ -638,7 +1067,7 @@
             {worker.maxConcurrency}
           </td>
 
-          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
+          <td class="px-3 py-3 font-mono text-xs text-fg-secondary">
             {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
           </td>
 
@@ -666,28 +1095,71 @@
                   use:enhance={submit({ action: "revoke", id: worker.id })}
                 >
                   <input type="hidden" name="workerId" value={worker.id} />
-                  <button
+                  <Button
+                    id={`confirm-revoke-${worker.id}`}
                     type="submit"
+                    variant="danger"
+                    size="sm"
                     disabled={busy}
-                    class="rounded border border-status-error-border bg-status-error-bg px-2 py-1
-                           font-mono text-[11px] font-medium text-status-error-text
-                           transition-colors hover:border-status-error-dot/50
-                           disabled:cursor-not-allowed disabled:opacity-50"
+                    aria-label={`Confirm revoke ${worker.name}`}
+                    class={compactRowButtonClass}
                   >
                     {pending?.action === "revoke" && pending.id === worker.id
                       ? "Revoking…"
                       : "Confirm revoke"}
-                  </button>
+                  </Button>
                 </form>
-                <button
+                <Button
                   type="submit"
+                  variant="secondary"
+                  size="sm"
                   form="machine-controls"
                   name="cancel"
                   disabled={busy}
-                  class={rowButtonClass}
+                  aria-label={`Cancel revoke ${worker.name}`}
+                  class={compactRowButtonClass}
                 >
                   Cancel
-                </button>
+                </Button>
+              </div>
+            {:else if isConfirmingDrain}
+              <div class="inline-flex items-center gap-1.5">
+                <span class="font-mono text-[11px] text-status-warning-text">
+                  Drain {worker.name}?
+                </span>
+                <form
+                  method="POST"
+                  action="?/drain"
+                  class="inline"
+                  use:enhance={submit({ action: "drain", id: worker.id })}
+                >
+                  <input type="hidden" name="workerId" value={worker.id} />
+                  <Button
+                    id={`confirm-drain-${worker.id}`}
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy}
+                    aria-label={`Confirm drain ${worker.name}`}
+                    class={confirmDrainButtonClass}
+                  >
+                    {pending?.action === "drain" && pending.id === worker.id
+                      ? "Draining…"
+                      : "Confirm drain"}
+                  </Button>
+                </form>
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  size="sm"
+                  form="machine-controls"
+                  name="cancel"
+                  disabled={busy}
+                  aria-label={`Cancel drain ${worker.name}`}
+                  class={compactRowButtonClass}
+                >
+                  Cancel
+                </Button>
               </div>
             {:else}
               <div class="inline-flex items-center gap-1.5">
@@ -699,55 +1171,92 @@
                 >
                   <input type="hidden" name="workerId" value={worker.id} />
                   <input type="hidden" name="paused" value={worker.paused ? "false" : "true"} />
-                  <button type="submit" disabled={busy} class={rowButtonClass}>
+                  <Button
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    disabled={busy}
+                    aria-label={`${worker.paused ? "Resume" : "Pause"} ${worker.name}`}
+                    class={compactRowButtonClass}
+                  >
                     {#if pending?.action === "togglePause" && pending.id === worker.id}
                       {worker.paused ? "Resuming…" : "Pausing…"}
                     {:else}
                       {worker.paused ? "Resume" : "Pause"}
                     {/if}
-                  </button>
+                  </Button>
                 </form>
 
-                {#if worker.status !== "draining"}
+                {#if worker.status === "draining"}
                   <form
                     method="POST"
-                    action="?/drain"
+                    action="?/undrain"
                     class="inline"
-                    use:enhance={submit({ action: "drain", id: worker.id })}
+                    use:enhance={submit({ action: "undrain", id: worker.id })}
                   >
                     <input type="hidden" name="workerId" value={worker.id} />
-                    <button type="submit" disabled={busy} class={rowButtonClass}>
-                      {pending?.action === "drain" && pending.id === worker.id
-                        ? "Draining…"
-                        : "Drain"}
-                    </button>
+                    <Button
+                      id={`undrain-btn-${worker.id}`}
+                      type="submit"
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      aria-label={`Undrain ${worker.name}`}
+                      class={compactRowButtonClass}
+                    >
+                      {pending?.action === "undrain" && pending.id === worker.id
+                        ? "Undraining…"
+                        : "Undrain"}
+                    </Button>
                   </form>
+                {:else}
+                  <Button
+                    id={`drain-btn-${worker.id}`}
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    form="machine-controls"
+                    name="drain"
+                    value={worker.id}
+                    disabled={busy}
+                    aria-label={`Drain ${worker.name}`}
+                    class={compactRowButtonClass}
+                  >
+                    Drain
+                  </Button>
                 {/if}
 
-                <button
+                <Button
+                  id={`edit-btn-${worker.id}`}
                   type="submit"
+                  variant="secondary"
+                  size="sm"
                   form="machine-controls"
                   name={isEditing ? "cancel" : "edit"}
                   value={worker.id}
                   disabled={busy}
                   aria-expanded={isEditing}
-                  class={isEditing ? editActiveButtonClass : rowButtonClass}
+                  aria-controls={`edit-row-${worker.id}`}
+                  aria-label={`Edit ${worker.name}`}
+                  class={isEditing ? editActiveButtonClass : compactRowButtonClass}
                 >
                   Edit
-                </button>
+                </Button>
 
-                <button
+                <Button
+                  id={`revoke-btn-${worker.id}`}
                   type="submit"
+                  variant="danger"
+                  size="sm"
                   form="machine-controls"
                   name="revoke"
                   value={worker.id}
                   disabled={busy}
-                  class="rounded border border-status-error-border px-2 py-1 font-mono text-[11px]
-                         text-status-error-text transition-colors hover:bg-status-error-bg
-                         disabled:cursor-not-allowed disabled:opacity-50"
+                  aria-label={`Revoke ${worker.name}`}
+                  class={compactRowButtonClass}
                 >
                   Revoke
-                </button>
+                </Button>
               </div>
             {/if}
           </td>
@@ -811,6 +1320,7 @@
                       variant="primary"
                       size="sm"
                       disabled={busy}
+                      aria-label={`Save settings for ${worker.name}`}
                       class="font-mono"
                     >
                       {pending?.action === "update" && pending.id === worker.id
@@ -825,6 +1335,7 @@
                       name="cancel"
                       formnovalidate
                       disabled={busy}
+                      aria-label={`Cancel editing ${worker.name}`}
                       class="font-mono"
                     >
                       Cancel
