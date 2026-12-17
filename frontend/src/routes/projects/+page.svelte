@@ -1,16 +1,20 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { invalidate } from "$app/navigation";
   import { tick, untrack } from "svelte";
   import {
     AlertBanner,
     Button,
+    LiveRefreshControl,
     PageHeader,
     SectionHeading,
     StatusBadge,
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
+  import { runStateLabel } from "$lib/labels";
   import {
+    GITHUB_APP_SETTINGS_URL,
     INITIAL_COPY_FEEDBACK,
     copyAnnouncement,
     copyButtonAriaLabel,
@@ -20,8 +24,10 @@
     projectStatus,
     type CopyFeedback,
   } from "$lib/projects";
+  import { formatTime, shortSha, stateTone } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
+  const REFRESH_MS = 5_000;
   const SHADOW_MODE_HINT =
     "Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating " +
     "projects.";
@@ -61,10 +67,13 @@
     };
   }
 
+  let paused = $state(false);
+  let refreshing = false;
   let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
   let localFormOpen = $state(
     initialUpsert !== null || untrack(() => form?.action === "upsert" && Boolean(form.problem)),
   );
+  const pollingPausedByForm = $derived(localFormOpen || pending !== null);
   let advancedOpen = $state(initialAdvanced);
   let localFormDetails = $state<HTMLDetailsElement | undefined>(undefined);
   let slugValue = $state(initialUpsert?.slug ?? "");
@@ -143,6 +152,37 @@
 
   $effect(() => () => copyController.dispose());
 
+  async function refresh() {
+    if (refreshing) {
+      return;
+    }
+    refreshing = true;
+    try {
+      await invalidate("garimpo:projects");
+    } catch (caught) {
+      console.error("Refreshing projects failed:", caught);
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  function togglePause() {
+    paused = !paused;
+    if (!paused && !pollingPausedByForm) {
+      void refresh();
+    }
+  }
+
+  $effect(() => {
+    if (paused || pollingPausedByForm) {
+      return;
+    }
+    const timer = setInterval(() => {
+      void refresh();
+    }, REFRESH_MS);
+    return () => clearInterval(timer);
+  });
+
   function copySnippet(repository: string, snippet: string) {
     void copyController.copy(repository, snippet);
   }
@@ -165,10 +205,24 @@
       ci.toml
     </code>
     steps across free workers.
+    {#snippet status()}
+      <LiveRefreshControl
+        paused={paused || pollingPausedByForm}
+        disabled={pollingPausedByForm}
+        onToggle={togglePause}
+        onRefresh={pollingPausedByForm ? undefined : () => void refresh()}
+      />
+    {/snippet}
   </PageHeader>
 
   {#if data.problem}
     <AlertBanner tone="error">Could not list projects: {data.problem}</AlertBanner>
+  {/if}
+
+  {#if !data.problem && data.runsProblem}
+    <AlertBanner tone="warning">
+      Could not load default-branch run status: {data.runsProblem}
+    </AlertBanner>
   {/if}
 
   {#if invisibleDeclared.length > 0}
@@ -188,6 +242,15 @@
         {/each}
         (or fix the repo name in <code class="font-mono text-fg-primary">projects.toml</code>) so
         garimpo can resolve its repository ID and run builds.
+        <a
+          href={GITHUB_APP_SETTINGS_URL}
+          rel="noreferrer"
+          target="_blank"
+          class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
+                 hover:text-accent"
+        >
+          Open GitHub App settings
+        </a>
       </p>
     </AlertBanner>
   {/if}
@@ -208,6 +271,7 @@
       <ul class="divide-y divide-border-subtle">
         {#each data.projects as project (project.id)}
           {@const status = projectStatus(project)}
+          {@const defaultBranchRun = project.defaultBranchRun ?? null}
           <li class="space-y-3 px-6 py-5">
             <div class="flex flex-wrap items-center justify-between gap-4">
               <div class="min-w-0 space-y-1.5">
@@ -220,6 +284,33 @@
                     {project.slug}
                   </a>
                   <StatusBadge tone={status.tone} label={status.label} size="sm" live={false} />
+                  {#if defaultBranchRun}
+                    {@const runLabel = runStateLabel(defaultBranchRun.state)}
+                    {@const runAriaLabel =
+                      `Latest ${project.defaultBranch} run #${defaultBranchRun.id}: ` + runLabel}
+                    <a
+                      href={`/runs/${defaultBranchRun.id}`}
+                      aria-label={runAriaLabel}
+                      class="inline-flex flex-wrap items-center gap-1.5 rounded-control text-xs
+                             text-fg-secondary transition-colors hover:text-accent"
+                    >
+                      <StatusBadge
+                        tone={stateTone(defaultBranchRun.state)}
+                        label={`${project.defaultBranch}: ${runLabel}`}
+                        size="sm"
+                        live={false}
+                      />
+                      <span class="font-mono text-fg-secondary">
+                        {shortSha(defaultBranchRun.headSha)}
+                      </span>
+                      {#if defaultBranchRun.createdAt}
+                        <span aria-hidden="true" class="text-fg-muted">·</span>
+                        <span class="font-mono text-fg-muted">
+                          {formatTime(defaultBranchRun.createdAt)}
+                        </span>
+                      {/if}
+                    </a>
+                  {/if}
                   {#if project.mode === "shadow"}
                     <span title={SHADOW_MODE_HINT} class="inline-flex">
                       <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
@@ -279,6 +370,15 @@
                       (repository ID unresolved)
                     {/if}
                     to run builds.
+                    <a
+                      href={GITHUB_APP_SETTINGS_URL}
+                      rel="noreferrer"
+                      target="_blank"
+                      class="ml-1 font-medium text-fg-primary underline underline-offset-2
+                             transition-colors hover:text-accent"
+                    >
+                      GitHub App settings
+                    </a>
                   </p>
                 {:else if status.kind === "no_linux_checks"}
                   <p class="text-xs text-status-warning-text">
@@ -353,9 +453,37 @@
         <code class="font-mono text-fg-primary">projects.toml</code>. Config stays in git. Paste an
         entry into the
         <code class="font-mono text-fg-primary">projects.toml</code>
-        repository to onboard it, or use the local form below.
+        repository to onboard it via GitOps.
       </p>
     </div>
+    <SurfaceCard as="div" padding="sm">
+      <p class="font-mono text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
+        GitOps onboarding checklist
+      </p>
+      <ol class="mt-2 list-decimal space-y-1 pl-5 text-xs text-fg-secondary">
+        <li>
+          Grant repository access in
+          <a
+            href={GITHUB_APP_SETTINGS_URL}
+            rel="noreferrer"
+            target="_blank"
+            class="font-medium text-fg-primary underline underline-offset-2 transition-colors
+                   hover:text-accent"
+          >
+            GitHub App settings
+          </a>.
+        </li>
+        <li>
+          Copy a <code class="font-mono text-fg-primary">[[projects]]</code> TOML block below into
+          <code class="font-mono text-fg-primary">projects.toml</code>.
+        </li>
+        <li>Merge the pull request and wait for Argo CD to sync the ConfigMap.</li>
+        <li>
+          Confirm the project reloads above with
+          <span class="font-mono text-fg-primary">managed in git</span> on the 5s live refresh.
+        </li>
+      </ol>
+    </SurfaceCard>
 
     {#await data.undeclaredState}
       <p role="status" class="text-xs text-fg-muted">Loading undeclared repositories…</p>
@@ -399,21 +527,23 @@
                   <div class="flex flex-wrap items-center gap-2">
                     <Button
                       type="button"
-                      variant="secondary"
-                      size="sm"
-                      disabled={pending !== null}
-                      onclick={() => prefillLocalForm(repo)}
-                    >
-                      Use in local form
-                    </Button>
-                    <Button
-                      type="button"
-                      variant={copyButtonVariant(copyFeedback, repo.repository)}
+                      variant={copyButtonVariant(copyFeedback, repo.repository, "primary")}
                       size="sm"
                       aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
                       onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
                     >
                       {copyButtonLabel(copyFeedback, repo.repository)}
+                    </Button>
+                    <span aria-hidden="true" class="h-4 w-px bg-border-default"></span>
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={pending !== null}
+                      aria-label={`Use ${repo.repository} in local form`}
+                      onclick={() => prefillLocalForm(repo)}
+                    >
+                      Use in local form
                     </Button>
                   </div>
                 </div>
@@ -437,11 +567,19 @@
     <details bind:this={localFormDetails} bind:open={localFormOpen}>
       <summary class="cursor-pointer text-sm font-medium text-fg-primary">
         Add or update a local project
+        <span class="ml-1.5 font-mono text-xs font-normal text-fg-muted">
+          (local development / non-GitOps only)
+        </span>
       </summary>
-      <p class="mt-3 text-xs text-fg-secondary">
-        Projects marked
+      <div
+        class="mt-3 rounded-control border border-status-warning-border bg-status-warning-bg
+               px-3 py-2 text-xs text-status-warning-text"
+      >
+        For local development or non-GitOps environments only. Records saved here write directly to
+        the local database and bypass
+        <code class="font-mono text-fg-primary">projects.toml</code>. Projects marked
         <span class="font-mono text-status-info-text">managed in git</span> are read-only.
-      </p>
+      </div>
       <form
         method="POST"
         action="?/upsert"

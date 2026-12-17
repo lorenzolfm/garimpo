@@ -1,5 +1,28 @@
 import type { ButtonVariant, StatusTone } from "$lib/components/ui";
 
+export const GITHUB_APP_SETTINGS_URL = "https://github.com/settings/installations";
+
+export type DefaultBranchRunSummary = {
+  readonly id: string;
+  readonly state: string;
+  readonly headSha: string;
+  readonly createdAt: string | null;
+};
+
+export type DefaultBranchRunCandidate = {
+  readonly id: string;
+  readonly projectId: string;
+  readonly refName: string;
+  readonly state: string;
+  readonly headSha: string;
+  readonly createdAt: string | null;
+};
+
+export type ProjectBranchRef = {
+  readonly id: string;
+  readonly defaultBranch: string;
+};
+
 export type ProjectStatusKind =
   "disabled" | "app_access_needed" | "no_linux_checks" | "ready" | "unchecked";
 
@@ -85,6 +108,65 @@ export function projectStatus(project: ProjectStatusInput): ProjectStatus {
     return PROJECT_STATUSES.ready;
   }
   return PROJECT_STATUSES.unchecked;
+}
+
+const POSITIVE_INT_PATTERN = /^[1-9][0-9]*$/;
+
+function parseRunOrderId(id: string): bigint | null {
+  return POSITIVE_INT_PATTERN.test(id) ? BigInt(id) : null;
+}
+
+function isNewerRun(
+  candidate: DefaultBranchRunCandidate,
+  current: DefaultBranchRunSummary,
+): boolean {
+  const candidateId = parseRunOrderId(candidate.id);
+  const currentId = parseRunOrderId(current.id);
+  if (candidateId !== null && currentId !== null) {
+    return candidateId > currentId;
+  }
+  if (candidate.createdAt !== null && current.createdAt !== null) {
+    const candidateMs = Date.parse(candidate.createdAt);
+    const currentMs = Date.parse(current.createdAt);
+    if (!Number.isNaN(candidateMs) && !Number.isNaN(currentMs)) {
+      return candidateMs > currentMs;
+    }
+  }
+  return false;
+}
+
+export function matchDefaultBranchRuns(
+  projects: readonly ProjectBranchRef[],
+  runs: readonly DefaultBranchRunCandidate[],
+): Record<string, DefaultBranchRunSummary | null> {
+  const expectedRefByProject = new Map<string, string>();
+  const matched: Record<string, DefaultBranchRunSummary | null> = {};
+
+  for (const project of projects) {
+    assertNonEmptyString(project.id, "project.id");
+    assertString(project.defaultBranch, "project.defaultBranch");
+    const branch = project.defaultBranch.trim() || "main";
+    expectedRefByProject.set(project.id, `refs/heads/${branch}`);
+    matched[project.id] = null;
+  }
+
+  for (const run of runs) {
+    const expectedRef = expectedRefByProject.get(run.projectId);
+    if (expectedRef === undefined || run.refName !== expectedRef) {
+      continue;
+    }
+    const existing = matched[run.projectId];
+    if (existing === null || isNewerRun(run, existing)) {
+      matched[run.projectId] = {
+        id: run.id,
+        state: run.state,
+        headSha: run.headSha,
+        createdAt: run.createdAt,
+      };
+    }
+  }
+
+  return matched;
 }
 
 export type CopyFeedback =
@@ -315,17 +397,21 @@ export function copyButtonAriaLabel(state: CopyFeedback, repository: string): st
   }
 }
 
-export function copyButtonVariant(state: CopyFeedback, repository: string): ButtonVariant {
+export function copyButtonVariant(
+  state: CopyFeedback,
+  repository: string,
+  idleVariant: ButtonVariant = "secondary",
+): ButtonVariant {
   assertNonEmptyString(repository, "repository");
   switch (state.kind) {
     case "idle":
-      return "secondary";
+      return idleVariant;
     case "copied":
       assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? "success" : "secondary";
+      return state.repository === repository ? "success" : idleVariant;
     case "failed":
       assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? "destructive" : "secondary";
+      return state.repository === repository ? "destructive" : idleVariant;
     default:
       return assertNever(state);
   }

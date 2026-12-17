@@ -1,5 +1,6 @@
 import {
   MANUAL_JOB_NAME,
+  RUNS_FETCH_MAX,
   grpcProblem,
   listProjects,
   listUndeclaredRepos,
@@ -10,9 +11,12 @@ import {
   resolveCommit,
   resolveGitHubRepoId,
   runActor,
+  runView,
   type ProjectModeName,
 } from "$lib/server/ci";
+import { matchDefaultBranchRuns, type DefaultBranchRunSummary } from "$lib/projects";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
+import type { RunView } from "$lib/runs";
 import { control, describeGrpcError, grpcStatusToHttp, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -76,8 +80,21 @@ async function loadUndeclaredState(): Promise<UndeclaredState> {
   }
 }
 
-export const load: PageServerLoad = async ({ url }) => {
+async function loadRecentRuns(): Promise<{ runs: RunView[]; problem: string | null }> {
+  try {
+    const client = control();
+    const response = await unary(client, client.listRuns, { limit: RUNS_FETCH_MAX });
+    return { runs: response.runs.map(runView), problem: null };
+  } catch (caught) {
+    console.error("ListRuns for projects overview failed:", caught);
+    return { runs: [], problem: grpcProblem(caught) };
+  }
+}
+
+export const load: PageServerLoad = async ({ depends, url }) => {
+  depends?.("garimpo:projects");
   const undeclaredState = loadUndeclaredState();
+  const recentRunsPromise = loadRecentRuns();
 
   let projects: {
     id: string;
@@ -95,6 +112,7 @@ export const load: PageServerLoad = async ({ url }) => {
     appInstalled: boolean;
     appVisible: boolean;
     lastRunHasX8664LinuxChecks: boolean | null;
+    defaultBranchRun: DefaultBranchRunSummary | null;
   }[] = [];
   let problem: string | null = null;
   try {
@@ -119,6 +137,7 @@ export const load: PageServerLoad = async ({ url }) => {
         appInstalled,
         appVisible: appInstalled && githubRepoId !== null,
         lastRunHasX8664LinuxChecks: project.lastRunHasX8664LinuxChecks ?? null,
+        defaultBranchRun: null,
       };
     });
   } catch (caught) {
@@ -126,9 +145,20 @@ export const load: PageServerLoad = async ({ url }) => {
     problem = grpcProblem(caught);
   }
 
+  const recentRuns = await recentRunsPromise;
+  const runsProblem = recentRuns.problem;
+  if (projects.length > 0 && recentRuns.runs.length > 0) {
+    const matchedRuns = matchDefaultBranchRuns(projects, recentRuns.runs);
+    projects = projects.map((project) => ({
+      ...project,
+      defaultBranchRun: matchedRuns[project.id] ?? null,
+    }));
+  }
+
   return {
     projects,
     problem,
+    runsProblem,
     undeclaredState:
       url.searchParams.get("discovery") === "wait" ? await undeclaredState : undeclaredState,
   };
