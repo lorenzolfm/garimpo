@@ -102,6 +102,41 @@ impl LogSink for ChannelLogSink {
     }
 }
 
+#[derive(Debug)]
+pub struct TerminalLogSink<W: std::io::Write + Send = std::io::Stderr> {
+    writer: std::sync::Mutex<W>,
+}
+
+impl TerminalLogSink<std::io::Stderr> {
+    #[must_use]
+    pub fn stderr() -> Self {
+        Self::new(std::io::stderr())
+    }
+}
+
+impl<W: std::io::Write + Send> TerminalLogSink<W> {
+    #[must_use]
+    pub const fn new(writer: W) -> Self {
+        Self { writer: std::sync::Mutex::new(writer) }
+    }
+
+    #[must_use]
+    pub fn into_inner(self) -> W {
+        self.writer.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl<W: std::io::Write + Send> LogSink for TerminalLogSink<W> {
+    fn emit(&self, chunk: LogChunk) {
+        if chunk.data.is_empty() {
+            return;
+        }
+        let mut guard = self.writer.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        drop(guard.write_all(&chunk.data));
+        drop(guard.flush());
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogBudget {
     max_bytes: u64,
@@ -424,5 +459,50 @@ mod tests {
 
         crate::logs::append_tail(&mut tail, b"0123456789", limit);
         assert_eq!(tail.iter().copied().collect::<Vec<_>>(), b"56789");
+    }
+
+    #[test]
+    fn terminal_log_sink_writes_and_flushes_masked_chunks_immediately() {
+        struct RecordingWriter {
+            bytes: Vec<u8>,
+            flushes: usize,
+        }
+
+        impl std::io::Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushes += 1;
+                Ok(())
+            }
+        }
+
+        let secret = crate::secrets::SecretValue::new("super_secret_token_42");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+        let sink =
+            crate::logs::TerminalLogSink::new(RecordingWriter { bytes: Vec::new(), flushes: 0 });
+        let recorder =
+            crate::logs::BoundedLogRecorder::new(&sink, crate::logs::LogBudget::default());
+
+        recorder.push_system_line(&masker, "starting super_secret_token_42");
+        recorder.push_masked(crate::logs::LogStream::Stdout, b"line two\n".to_vec());
+        crate::logs::LogSink::emit(
+            &sink,
+            crate::logs::LogChunk {
+                stream: crate::logs::LogStream::Stdout,
+                seq: 99,
+                byte_offset: 0,
+                data: Vec::new(),
+            },
+        );
+
+        let writer = sink.into_inner();
+        let output = String::from_utf8(writer.bytes).unwrap();
+        assert_eq!(output, "starting [REDACTED]\nline two\n");
+        assert!(!output.contains(secret.expose()));
+        assert_eq!(writer.flushes, 2);
     }
 }
