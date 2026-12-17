@@ -1495,6 +1495,10 @@ struct RawBatchJobSpec {
     fail_on_survivor: Option<bool>,
     #[serde(default)]
     base_sha: Option<String>,
+    #[serde(default)]
+    shard_index: Option<u16>,
+    #[serde(default)]
+    shard_count: Option<u16>,
 }
 
 struct MutationDiffRequest {
@@ -1514,6 +1518,46 @@ fn has_in_diff_scope_arg(args: &[String]) -> bool {
         }
     }
     false
+}
+
+const MUTATION_SHARD_COUNT_MIN: u16 = 1;
+const MUTATION_SHARD_COUNT_MAX: u16 = 31;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MutationShardSpec {
+    index: u16,
+    count: u16,
+}
+
+fn parse_mutation_shard(
+    shard_index: Option<u16>,
+    shard_count: Option<u16>,
+) -> Result<Option<MutationShardSpec>, String> {
+    match (shard_index, shard_count) {
+        (None, None) => Ok(None),
+        (Some(index), Some(count)) => {
+            if !(MUTATION_SHARD_COUNT_MIN..=MUTATION_SHARD_COUNT_MAX).contains(&count) {
+                return Err(format!(
+                    "mutation job shard_count {count} must be within \
+                     {MUTATION_SHARD_COUNT_MIN}..={MUTATION_SHARD_COUNT_MAX}",
+                ));
+            }
+            if index >= count {
+                return Err(format!(
+                    "mutation job shard_index {index} must be less than shard_count {count}",
+                ));
+            }
+            Ok(Some(MutationShardSpec { index, count }))
+        },
+        _ => Err("mutation job spec must set both shard_index and shard_count".to_owned()),
+    }
+}
+
+fn scope_has_shard_flag(scope: &[String]) -> bool {
+    scope
+        .iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "--shard" || arg.starts_with("--shard="))
 }
 
 fn batch_run_id(job: &crate::proto::Job, lease_id: i64) -> uuid::Uuid {
@@ -1599,6 +1643,11 @@ fn parse_batch_job_spec(
         let mut args = Vec::new();
         if let Some(package) = raw.package {
             args.extend(["--package".to_owned(), package]);
+        }
+        if let Some(shard) = parse_mutation_shard(raw.shard_index, raw.shard_count)?
+            && !scope_has_shard_flag(&raw.scope)
+        {
+            args.extend(["--shard".to_owned(), format!("{}/{}", shard.index, shard.count)]);
         }
         args.extend(raw.scope);
         (vec!["garimpo-job-run".to_owned(), "cargo".to_owned(), "mutants".to_owned()], args)
@@ -7628,5 +7677,94 @@ mod tests {
             }),
         );
         assert!(crate::job::parse_batch_job_spec(&bad_scope, &run, &project, 1).is_err());
+    }
+
+    #[test]
+    fn mutation_batch_spec_injects_shard_and_preserves_explicit_scope_shard() {
+        let project =
+            crate::proto::Project { id: 7, slug: "mutdemo".to_owned(), ..Default::default() };
+        let run = crate::proto::Run {
+            id: 11,
+            project_id: 7,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..Default::default()
+        };
+        let make_job = |spec: serde_json::Value| crate::proto::Job {
+            id: 42,
+            public_id: None,
+            run_id: 11,
+            name: "mutation:core".to_owned(),
+            kind: i32::from(crate::proto::JobKind::Mutation),
+            spec_json: spec.to_string(),
+            ..Default::default()
+        };
+
+        let sharded = make_job(serde_json::json!({
+            "target": "core",
+            "image": "ghcr.io/lorenzolfm/mutdemo:latest",
+            "package": "core",
+            "scope": ["--jobs", "2"],
+            "shard_index": 3,
+            "shard_count": 7,
+            "duration_seconds": 3600,
+        }));
+        let spec = crate::job::build_batch_run_spec(&sharded, &run, &project, 1).unwrap();
+        assert_eq!(spec.command, ["garimpo-job-run", "cargo", "mutants"]);
+        assert_eq!(spec.args, ["--package", "core", "--shard", "3/7", "--jobs", "2"]);
+
+        let single_shard = make_job(serde_json::json!({
+            "image": "ghcr.io/lorenzolfm/mutdemo:latest",
+            "shard_index": 0,
+            "shard_count": 1,
+        }));
+        let spec = crate::job::build_batch_run_spec(&single_shard, &run, &project, 1).unwrap();
+        assert_eq!(spec.args, ["--shard", "0/1"]);
+
+        let explicit_split = make_job(serde_json::json!({
+            "image": "ghcr.io/lorenzolfm/mutdemo:latest",
+            "package": "core",
+            "scope": ["--shard", "1/4", "--jobs", "2"],
+            "shard_index": 3,
+            "shard_count": 7,
+        }));
+        let spec = crate::job::build_batch_run_spec(&explicit_split, &run, &project, 1).unwrap();
+        assert_eq!(spec.args, ["--package", "core", "--shard", "1/4", "--jobs", "2"]);
+
+        let explicit_eq = make_job(serde_json::json!({
+            "image": "ghcr.io/lorenzolfm/mutdemo:latest",
+            "scope": ["--shard=2/5"],
+            "shard_index": 3,
+            "shard_count": 7,
+        }));
+        let spec = crate::job::build_batch_run_spec(&explicit_eq, &run, &project, 1).unwrap();
+        assert_eq!(spec.args, ["--shard=2/5"]);
+
+        let after_double_dash = make_job(serde_json::json!({
+            "image": "ghcr.io/lorenzolfm/mutdemo:latest",
+            "scope": ["--jobs", "2", "--", "--shard", "ignored"],
+            "shard_index": 4,
+            "shard_count": 7,
+        }));
+        let spec = crate::job::build_batch_run_spec(&after_double_dash, &run, &project, 1).unwrap();
+        assert_eq!(spec.args, ["--shard", "4/7", "--jobs", "2", "--", "--shard", "ignored"]);
+
+        let unsharded = make_job(serde_json::json!({
+            "image": "ghcr.io/lorenzolfm/mutdemo:latest",
+            "scope": ["--jobs", "2"],
+        }));
+        let spec = crate::job::build_batch_run_spec(&unsharded, &run, &project, 1).unwrap();
+        assert_eq!(spec.args, ["--jobs", "2"]);
+
+        for invalid in [
+            serde_json::json!({ "shard_index": 0 }),
+            serde_json::json!({ "shard_count": 7 }),
+            serde_json::json!({ "shard_index": 0, "shard_count": 0 }),
+            serde_json::json!({ "shard_index": 0, "shard_count": 32 }),
+            serde_json::json!({ "shard_index": 7, "shard_count": 7 }),
+            serde_json::json!({ "shard_index": 8, "shard_count": 7 }),
+        ] {
+            let job = make_job(invalid);
+            assert!(crate::job::build_batch_run_spec(&job, &run, &project, 1).is_err());
+        }
     }
 }

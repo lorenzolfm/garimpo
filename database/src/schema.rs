@@ -222,6 +222,14 @@ pub mod sql_types {
     pub struct MinuteOfDay;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "mutation_shard_count"))]
+    pub struct MutationShardCount;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "mutation_shard_index"))]
+    pub struct MutationShardIndex;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "nix_ca"))]
     pub struct NixCa;
 
@@ -1125,6 +1133,8 @@ diesel::table! {
     use super::sql_types::MinuteOfDay;
     use super::sql_types::IanaTimeZone;
     use super::sql_types::ScheduleDurationSeconds;
+    use super::sql_types::MutationShardCount;
+    use super::sql_types::MutationShardIndex;
 
     schedules (id) {
         id -> Int8,
@@ -1139,6 +1149,8 @@ diesel::table! {
         enabled -> Bool,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        shard_count -> Nullable<MutationShardCount>,
+        next_shard -> Nullable<MutationShardIndex>,
     }
 }
 
@@ -1228,6 +1240,8 @@ diesel::table! {
     use super::sql_types::BatchKind;
     use super::sql_types::CapacityUnitId;
     use super::sql_types::SlotStatus;
+    use super::sql_types::MutationShardIndex;
+    use super::sql_types::MutationShardCount;
 
     slots (id) {
         id -> Int8,
@@ -1243,6 +1257,8 @@ diesel::table! {
         run_id -> Nullable<Int8>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        shard_index -> Nullable<MutationShardIndex>,
+        shard_count -> Nullable<MutationShardCount>,
     }
 }
 

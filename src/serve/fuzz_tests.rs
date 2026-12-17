@@ -1681,7 +1681,7 @@ esac
     };
     let manual = runs
         .trigger_run(crate::proto::RunsServiceTriggerRunRequest {
-            project_public_id: project.public_id,
+            project_public_id: project.public_id.clone(),
             trigger_event: Some(crate::proto::RunTriggerEventChoice {
                 event: Some(crate::proto::run_trigger_event_choice::Event::Manual(())),
             }),
@@ -1725,6 +1725,113 @@ esac
             .into_inner();
         assert_eq!(report.previous_run_id, if job.name == "renamed" { previous } else { None });
     }
+
+    std::fs::write(temp.path().join("partial"), "").unwrap();
+    std::fs::write(temp.path().join("inventory"), "[{},{},{},{},{}]").unwrap();
+    drop(std::fs::remove_file(temp.path().join("ready")));
+    drop(std::fs::remove_file(temp.path().join("stopped")));
+    let sharded_sched = schedules
+        .create_schedule(bearer_request(
+            crate::proto::CreateScheduleRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(crate::proto::BatchKindChoice {
+                    kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
+                }),
+                capacity_unit: "mutants-sharded".to_owned(),
+                days_of_week: Some(crate::proto::DaysOfWeek {
+                    monday: true,
+                    tuesday: true,
+                    wednesday: true,
+                    thursday: true,
+                    friday: true,
+                    saturday: true,
+                    sunday: true,
+                }),
+                start_minute_of_day: 60,
+                time_zone: "UTC".to_owned(),
+                duration_seconds: 3600,
+                enabled: true,
+                shard_count: Some(7),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let sched_public_id = sharded_sched.schedule.unwrap().public_id;
+    let first_slot = sharded_sched.materialized_slots[0].public_id.clone();
+    let sharded_started = schedules
+        .start_slot_now(bearer_request(
+            crate::proto::StartSlotNowRequest { public_id: first_slot },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let sharded_slot = sharded_started.slot.unwrap();
+    assert_eq!(sharded_slot.shard_index, Some(0));
+    assert_eq!(sharded_slot.shard_count, Some(7));
+    let sharded_run = sharded_started.run.unwrap();
+    let sharded_job_id = sharded_started.jobs[0].id;
+    wait_for_file(&temp.path().join("ready"), std::time::Duration::from_secs(10)).await;
+    let sharded_run_id = database::types::RunId::try_from(sharded_run.id).unwrap();
+    let sharded_stopped = db
+        .pool()
+        .write(async move |connection| {
+            database::queries::schedules::request_graceful_stop_for_run(
+                connection,
+                sharded_run_id,
+                std::time::Duration::from_secs(30),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(sharded_stopped.moved_to_stopping, 1);
+    let sharded_done = wait_for_run_terminal(
+        &mut runs,
+        &sharded_run.public_id,
+        std::time::Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(sharded_done.jobs[0].state, i32::from(crate::proto::JobState::Incomplete));
+    let sharded_args = std::fs::read_to_string(temp.path().join("args")).unwrap();
+    assert!(
+        sharded_args.contains("elo-mutants:main cargo mutants --package elo --shard 0/7 --jobs 2"),
+        "{sharded_args}",
+    );
+    let sharded_listed = runs
+        .list_mutation_jobs(crate::proto::ListMutationJobsRequest {
+            scope: Some(crate::proto::list_mutation_jobs_request::Scope::RunId(sharded_run.id)),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    assert_eq!(sharded_listed[0].job_id, sharded_job_id);
+    assert_eq!(sharded_listed[0].shard_index, Some(0));
+    assert_eq!(sharded_listed[0].shard_count, Some(7));
+    let sharded_report = runs
+        .get_mutation_report(crate::proto::GetMutationReportRequest {
+            job_id: sharded_job_id,
+            offset: 0,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(sharded_report.survivors[0].diff.as_deref(), Some("-a+b\n+a-b\n"));
+    let updated_sched = schedules
+        .get_schedule(crate::proto::GetScheduleRequest { public_id: sched_public_id })
+        .await
+        .unwrap()
+        .into_inner()
+        .schedule
+        .unwrap();
+    assert_eq!(updated_sched.next_shard, Some(1));
+    let updated_coverage = updated_sched.shard_coverage.unwrap();
+    assert_eq!(updated_coverage.recent_slots_count, 1);
+    assert_eq!(updated_coverage.covered_shards, vec![0]);
+
     shutdown.cancel();
     task.await.unwrap().unwrap();
 }

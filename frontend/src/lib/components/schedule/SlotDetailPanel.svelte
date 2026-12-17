@@ -1,6 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
+  import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
   import { AlertBanner, DataTable, SurfaceCard, type DataTableColumns } from "$lib/components/ui";
   import { formatDuration as formatRunDuration } from "$lib/runs";
   import {
@@ -10,6 +11,7 @@
     enabledTargetsForKind,
     formatDaysOfWeekSummary,
     formatMinuteOfDay,
+    formatShardLabel,
     formatSliceDuration,
     formatSlotDateTimeRange,
     formatSlotTimeRange,
@@ -84,6 +86,7 @@
   const canEditSlot = $derived(slot.status === "scheduled" && schedule === null);
   const cancelLabel = $derived(schedule !== null ? "Cancel this night" : "Cancel slot");
   const runIdForLinks = $derived(run?.id || slot.runId);
+  const slotShardLabel = $derived(formatShardLabel(slot.shardIndex, slot.shardCount));
 
   let pendingAction = $state<"start" | "cancel" | "toggle" | null>(null);
   let confirmingCancel = $state(false);
@@ -133,6 +136,14 @@
           <span aria-hidden="true" class={["h-1.5 w-1.5 rounded-full", visual.dotClass]}></span>
           {visual.label}
         </span>
+        {#if slotShardLabel}
+          <span
+            class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2.5 py-0.5 font-mono
+                   text-xs text-violet-200"
+          >
+            {slotShardLabel}
+          </span>
+        {/if}
         {#if slot.status === "active" && slot.hasCrashedJob}
           <span
             class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 font-mono
@@ -165,6 +176,11 @@
             {schedule.enabled ? "Schedule active" : "Schedule paused"}
           </span>
         </p>
+        {#if schedule.shardCoverage}
+          <div class="pt-1">
+            <ShardCoverageBar coverage={schedule.shardCoverage} />
+          </div>
+        {/if}
       {:else}
         <p class="text-xs text-fg-muted">One-off booking</p>
       {/if}
@@ -361,9 +377,20 @@
         density="compact"
       >
         {#each jobs as job (job.publicId)}
+          {@const jobShardLabel = formatShardLabel(job.shard?.index, job.shard?.count)}
           <tr>
             <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
-              <div>{job.targetName}</div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span>{job.targetName}</span>
+                {#if jobShardLabel}
+                  <span
+                    class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2 py-0.5
+                           text-[11px] text-violet-200"
+                  >
+                    {jobShardLabel}
+                  </span>
+                {/if}
+              </div>
               {#if job.exitCode !== null && job.exitCode !== 0}
                 <div class="text-[11px] text-rose-300">exit {job.exitCode}</div>
               {/if}

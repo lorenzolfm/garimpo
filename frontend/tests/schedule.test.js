@@ -322,6 +322,17 @@ before(async () => {
         enabled: req.enabled,
         createdAt,
         updatedAt: createdAt,
+        shardCount: req.kind?.kind.oneofKind === "mutation" ? (req.shardCount ?? 7) : undefined,
+        nextShard: req.kind?.kind.oneofKind === "mutation" ? 0 : undefined,
+        shardCoverage:
+          req.kind?.kind.oneofKind === "mutation"
+            ? {
+                shardCount: req.shardCount ?? 7,
+                nextShard: 0,
+                recentSlotsCount: 0,
+                coveredShards: [],
+              }
+            : undefined,
       };
       const futureStart = new Date(Date.now() + 24 * 60 * 60 * 1000);
       const futureEnd = new Date(futureStart.getTime() + req.durationSeconds * 1000);
@@ -579,6 +590,8 @@ describe("schedule pure logic", () => {
         hasCrashedJob: false,
         createdAt: null,
         updatedAt: null,
+        shardIndex: null,
+        shardCount: null,
       },
       {
         publicId: "slot-parallel",
@@ -598,6 +611,8 @@ describe("schedule pure logic", () => {
         hasCrashedJob: false,
         createdAt: null,
         updatedAt: null,
+        shardIndex: null,
+        shardCount: null,
       },
     ];
 
@@ -636,6 +651,8 @@ describe("schedule pure logic", () => {
         hasCrashedJob: false,
         createdAt: null,
         updatedAt: null,
+        shardIndex: null,
+        shardCount: null,
       },
     ];
 
@@ -714,6 +731,8 @@ describe("schedule pure logic", () => {
         hasCrashedJob: false,
         createdAt: null,
         updatedAt: null,
+        shardIndex: null,
+        shardCount: null,
       },
       {
         publicId: "next-slot",
@@ -733,6 +752,8 @@ describe("schedule pure logic", () => {
         hasCrashedJob: false,
         createdAt: null,
         updatedAt: null,
+        shardIndex: null,
+        shardCount: null,
       },
     ];
     const nextUp = scheduleLib.resolveNextUp(slots, nowMs);
@@ -783,6 +804,8 @@ describe("schedule pure logic", () => {
         hasCrashedJob: false,
         createdAt: null,
         updatedAt: null,
+        shardIndex: null,
+        shardCount: null,
       },
     ];
     const completedConflict = scheduleLib.checkBookingConflicts(
@@ -824,6 +847,47 @@ describe("schedule pure logic", () => {
       assert.match(dstSelfOverlap.message, /Consecutive occurrences overlap/);
     }
   });
+
+  it("formats mutation shard labels, parses job shards, and summarizes cycle coverage", () => {
+    assert.equal(scheduleLib.isValidMutationShardCount(1), true);
+    assert.equal(scheduleLib.isValidMutationShardCount(7), true);
+    assert.equal(scheduleLib.isValidMutationShardCount(31), true);
+    assert.equal(scheduleLib.isValidMutationShardCount(0), false);
+    assert.equal(scheduleLib.isValidMutationShardCount(32), false);
+
+    assert.equal(scheduleLib.formatShardLabel(3, 7), "shard 3/7");
+    assert.equal(scheduleLib.formatShardLabel(0, 1), "shard 0/1");
+    assert.equal(scheduleLib.formatShardLabel(7, 7), null);
+    assert.equal(scheduleLib.formatShardLabel(null, 7), null);
+
+    assert.deepEqual(
+      scheduleLib.parseJobShard(JSON.stringify({ shard_index: 2, shard_count: 7 })),
+      { index: 2, count: 7 },
+    );
+    assert.equal(
+      scheduleLib.parseJobShard(JSON.stringify({ shard_index: 7, shard_count: 7 })),
+      null,
+    );
+    assert.equal(scheduleLib.parseJobShard("{}"), null);
+
+    const partial = {
+      shardCount: 7,
+      nextShard: 5,
+      recentSlotsCount: 5,
+      coveredShards: [0, 1, 2, 3, 4],
+    };
+    assert.equal(scheduleLib.formatShardCoverageSummary(partial), "5/7 shards in last 5 slots");
+    assert.equal(scheduleLib.shardCoveragePercent(partial), 71);
+    assert.equal(
+      scheduleLib.formatShardCoverageSummary({
+        shardCount: 7,
+        nextShard: 0,
+        recentSlotsCount: 0,
+        coveredShards: [],
+      }),
+      "0/7 shards run yet",
+    );
+  });
 });
 
 describe("schedule SSR and accessibility", () => {
@@ -847,6 +911,8 @@ describe("schedule SSR and accessibility", () => {
         hasCrashedJob: false,
         createdAt: null,
         updatedAt: null,
+        shardIndex: null,
+        shardCount: null,
       },
     ];
 
@@ -1062,6 +1128,8 @@ describe("schedule SSR and accessibility", () => {
       hasCrashedJob: false,
       createdAt: "2026-12-16T10:00:00.000Z",
       updatedAt: "2026-12-16T10:00:00.000Z",
+      shardIndex: null,
+      shardCount: null,
     };
     const schedule = {
       publicId: SCHEDULE_ID,
@@ -1076,6 +1144,9 @@ describe("schedule SSR and accessibility", () => {
       enabled: true,
       createdAt: "2026-12-16T10:00:00.000Z",
       updatedAt: "2026-12-16T10:00:00.000Z",
+      shardCount: null,
+      nextShard: null,
+      shardCoverage: null,
     };
 
     const { body } = render(schedulePage, {
@@ -1116,6 +1187,7 @@ describe("schedule SSR and accessibility", () => {
                   maxAttempts: 1,
                   exitCode: null,
                   budgetSeconds: 7200,
+                  shard: null,
                   startedAt: "2026-12-17T04:00:00.000Z",
                   stoppingAt: null,
                   finishedAt: null,
@@ -1140,6 +1212,109 @@ describe("schedule SSR and accessibility", () => {
     assert.match(body, /Live log/);
     assert.match(body, /Cancel this night/);
     assert.match(body, /Pause schedule/);
+  });
+
+  it("renders mutation shard labels and rolling cycle coverage on /schedule", () => {
+    const slot = {
+      publicId: SLOT_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      schedulePublicId: SCHEDULE_ID,
+      scheduleDate: "2026-12-17",
+      scheduleTimeZone: "UTC",
+      kind: "mutation",
+      capacityUnit: "homelab-1",
+      startsAt: "2026-12-17T04:00:00.000Z",
+      endsAt: "2026-12-17T06:00:00.000Z",
+      status: "active",
+      runId: "88",
+      runPublicId: RUN_PUBLIC_ID,
+      runState: "running",
+      hasCrashedJob: false,
+      createdAt: "2026-12-16T10:00:00.000Z",
+      updatedAt: "2026-12-16T10:00:00.000Z",
+      shardIndex: 3,
+      shardCount: 7,
+    };
+    const schedule = {
+      publicId: SCHEDULE_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      kind: "mutation",
+      capacityUnit: "homelab-1",
+      daysOfWeek: scheduleLib.everyNightDays(),
+      startMinuteOfDay: 240,
+      timeZone: "UTC",
+      durationSeconds: 7200,
+      enabled: true,
+      createdAt: "2026-12-16T10:00:00.000Z",
+      updatedAt: "2026-12-16T10:00:00.000Z",
+      shardCount: 7,
+      nextShard: 4,
+      shardCoverage: {
+        shardCount: 7,
+        nextShard: 4,
+        recentSlotsCount: 5,
+        coveredShards: [0, 1, 2, 3, 6],
+      },
+    };
+    const { body } = render(schedulePage, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          loadedAt: "2026-12-17T04:30:00.000Z",
+          weekStart: "2026-12-14",
+          machineFilter: null,
+          selectedSlotId: SLOT_ID,
+          selectedSlotState: {
+            kind: "loaded",
+            detail: {
+              slot,
+              schedule,
+              run: {
+                id: "88",
+                publicId: RUN_PUBLIC_ID,
+                state: "running",
+                cancelReason: null,
+                refName: "refs/heads/main",
+                headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                actor: "garimpo[bot]",
+                createdAt: "2026-12-17T04:00:00.000Z",
+                startedAt: "2026-12-17T04:00:00.000Z",
+                finishedAt: null,
+              },
+              jobs: [
+                {
+                  id: "601",
+                  publicId: JOB_A_PUBLIC_ID,
+                  name: "mutation:core-mutants",
+                  targetName: "core-mutants",
+                  kind: "mutation",
+                  state: "running",
+                  attempt: 1,
+                  maxAttempts: 1,
+                  exitCode: null,
+                  budgetSeconds: 7200,
+                  shard: { index: 3, count: 7 },
+                  startedAt: "2026-12-17T04:00:00.000Z",
+                  stoppingAt: null,
+                  finishedAt: null,
+                },
+              ],
+            },
+          },
+          projects: [],
+          workers: [],
+          schedules: [schedule],
+          slots: [slot],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /shard 3\/7/);
+    assert.match(body, /5\/7 shards in last 5 slots/);
+    assert.match(body, /next shard 4\/7/);
   });
 });
 
@@ -1281,5 +1456,33 @@ describe("schedule end-to-end HTTP flow", () => {
     const badEnabledJson = await badEnabledRes.json();
     assert.equal(badEnabledJson.type, "failure");
     assert.equal(badEnabledJson.status, 400);
+
+    const badShardRes = await postAction("/schedule?/book", {
+      projectPublicId: ELO_PROJECT_ID,
+      kind: "mutation",
+      capacityUnit: "homelab-1",
+      repeat: "every_night",
+      startTime: "01:00",
+      durationMinutes: "60",
+      timeZone: "UTC",
+      shardCount: "32",
+    });
+    const badShardJson = await badShardRes.json();
+    assert.equal(badShardJson.type, "failure");
+    assert.equal(badShardJson.status, 400);
+
+    const mutBookRes = await postAction("/schedule?/book", {
+      projectPublicId: ELO_PROJECT_ID,
+      kind: "mutation",
+      capacityUnit: "homelab-1",
+      repeat: "every_night",
+      startTime: "01:00",
+      durationMinutes: "120",
+      timeZone: "UTC",
+      shardCount: "7",
+    });
+    assert.equal(mutBookRes.status, 200);
+    assert.equal(lastCreateScheduleReq.kind.kind.oneofKind, "mutation");
+    assert.equal(lastCreateScheduleReq.shardCount, 7);
   });
 });

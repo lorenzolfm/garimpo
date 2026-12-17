@@ -365,6 +365,8 @@ message MutationJob {
   int64 run_id = 2;
   string target = 3;
   JobState state = 4;
+  optional uint32 shard_index = 5;
+  optional uint32 shard_count = 6;
 }
 
 message ListMutationJobsResponse {

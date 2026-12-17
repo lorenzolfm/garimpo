@@ -39,11 +39,43 @@ const fn proto_days_of_week(mask: database::types::DaysOfWeekMask) -> crate::pro
     }
 }
 
+fn proto_shard_coverage(
+    coverage: &features::schedules::ShardCycleCoverage,
+) -> crate::proto::ShardCycleCoverage {
+    let shard_count = u32::try_from(coverage.shard_count.get())
+        .unwrap_or_else(|_| unreachable!("MutationShardCount is positive and fits in u32"));
+    let next_shard = u32::try_from(coverage.next_shard.get())
+        .unwrap_or_else(|_| unreachable!("MutationShardIndex is non-negative and fits in u32"));
+    let covered_shards = coverage
+        .covered_shards
+        .iter()
+        .map(|index| {
+            u32::try_from(index.get()).unwrap_or_else(|_| {
+                unreachable!("MutationShardIndex is non-negative and fits in u32")
+            })
+        })
+        .collect();
+    crate::proto::ShardCycleCoverage {
+        shard_count,
+        next_shard,
+        recent_slots_count: u32::from(coverage.recent_slots_count),
+        covered_shards,
+    }
+}
+
 fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Schedule {
     let start_minute_of_day = u32::try_from(view.schedule.start_minute_of_day.get())
         .unwrap_or_else(|_| unreachable!("MinuteOfDay is non-negative and fits in u32"));
     let duration_seconds = u32::try_from(view.schedule.duration_seconds.get())
         .unwrap_or_else(|_| unreachable!("ScheduleDurationSeconds is positive and fits in u32"));
+    let shard_count = view.schedule.shard_count.map(|count| {
+        u32::try_from(count.get())
+            .unwrap_or_else(|_| unreachable!("MutationShardCount is positive and fits in u32"))
+    });
+    let next_shard = view.schedule.next_shard.map(|index| {
+        u32::try_from(index.get())
+            .unwrap_or_else(|_| unreachable!("MutationShardIndex is non-negative and fits in u32"))
+    });
     crate::proto::Schedule {
         public_id: view.schedule.public_id.to_string(),
         project_public_id: view.project_public_id.to_string(),
@@ -57,10 +89,21 @@ fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Sch
         enabled: view.schedule.enabled,
         created_at: Some(crate::grpc::timestamp(view.schedule.created_at)),
         updated_at: Some(crate::grpc::timestamp(view.schedule.updated_at)),
+        shard_count,
+        next_shard,
+        shard_coverage: view.shard_coverage.as_deref().map(proto_shard_coverage),
     }
 }
 
 fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
+    let shard_index = view.slot.shard_index.map(|index| {
+        u32::try_from(index.get())
+            .unwrap_or_else(|_| unreachable!("MutationShardIndex is non-negative and fits in u32"))
+    });
+    let shard_count = view.slot.shard_count.map(|count| {
+        u32::try_from(count.get())
+            .unwrap_or_else(|_| unreachable!("MutationShardCount is positive and fits in u32"))
+    });
     crate::proto::Slot {
         public_id: view.slot.public_id.to_string(),
         project_public_id: view.project_public_id.to_string(),
@@ -79,6 +122,8 @@ fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
         created_at: Some(crate::grpc::timestamp(view.slot.created_at)),
         updated_at: Some(crate::grpc::timestamp(view.slot.updated_at)),
         run_id: view.slot.run_id.map(|id| *id),
+        shard_index,
+        shard_count,
     }
 }
 
@@ -140,6 +185,18 @@ fn parse_duration_seconds(
     })?;
     database::types::ScheduleDurationSeconds::new(narrow)
         .map_err(|error| tonic::Status::invalid_argument(format!("duration_seconds: {error}")))
+}
+
+fn parse_shard_count(
+    raw: Option<u32>,
+) -> Result<Option<database::types::MutationShardCount>, tonic::Status> {
+    raw.map(|value| {
+        let narrow = i16::try_from(value)
+            .map_err(|_| tonic::Status::invalid_argument("shard_count: must be within 1..=31"))?;
+        database::types::MutationShardCount::new(narrow)
+            .map_err(|error| tonic::Status::invalid_argument(format!("shard_count: {error}")))
+    })
+    .transpose()
 }
 
 fn parse_capacity_unit(raw: &str) -> Result<database::types::CapacityUnitId, tonic::Status> {
@@ -362,6 +419,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             "time_zone": req.time_zone,
             "duration_seconds": req.duration_seconds,
             "enabled": req.enabled,
+            "shard_count": req.shard_count,
         });
         self.run_admin_write(&metadata, "CreateSchedule", &audit_body, || async {
             let project_public_id =
@@ -371,6 +429,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             let start_minute_of_day = parse_minute_of_day(req.start_minute_of_day)?;
             let time_zone = parse_time_zone(&req.time_zone)?;
             let duration_seconds = parse_duration_seconds(req.duration_seconds)?;
+            let shard_count = parse_shard_count(req.shard_count)?;
             let outcome = features::schedules::create_schedule(
                 &self.state.database,
                 features::schedules::CreateScheduleRequest {
@@ -382,6 +441,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                     time_zone,
                     duration_seconds,
                     enabled: req.enabled,
+                    shard_count,
                 },
             )
             .await
@@ -402,6 +462,11 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 },
                 features::schedules::CreateScheduleOutcome::InvalidTimeZone => {
                     Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
+                },
+                features::schedules::CreateScheduleOutcome::ShardCountNotAllowedForFuzz => {
+                    Err(tonic::Status::invalid_argument(
+                        "shard_count: only supported for mutation schedules",
+                    ))
                 },
                 features::schedules::CreateScheduleOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))
@@ -434,6 +499,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             "time_zone": req.time_zone,
             "duration_seconds": req.duration_seconds,
             "enabled": req.enabled,
+            "shard_count": req.shard_count,
         });
         self.run_admin_write(&metadata, "UpdateSchedule", &audit_body, || async {
             let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
@@ -442,6 +508,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             let start_minute_of_day = parse_minute_of_day(req.start_minute_of_day)?;
             let time_zone = parse_time_zone(&req.time_zone)?;
             let duration_seconds = parse_duration_seconds(req.duration_seconds)?;
+            let shard_count = parse_shard_count(req.shard_count)?;
             let outcome = features::schedules::update_schedule(
                 &self.state.database,
                 features::schedules::UpdateScheduleRequest {
@@ -453,6 +520,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                     time_zone,
                     duration_seconds,
                     enabled: req.enabled,
+                    shard_count,
                 },
             )
             .await
@@ -473,6 +541,11 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 },
                 features::schedules::UpdateScheduleOutcome::InvalidTimeZone => {
                     Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
+                },
+                features::schedules::UpdateScheduleOutcome::ShardCountNotAllowedForFuzz => {
+                    Err(tonic::Status::invalid_argument(
+                        "shard_count: only supported for mutation schedules",
+                    ))
                 },
                 features::schedules::UpdateScheduleOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))

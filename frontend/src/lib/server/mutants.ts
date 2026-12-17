@@ -23,6 +23,8 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
       runId: job.runId.toString(),
       target: job.target,
       incomplete: job.state === JobState.INCOMPLETE,
+      shardIndex: job.shardIndex ?? null,
+      shardCount: job.shardCount ?? null,
       offset,
     };
     if (position < start || position >= start + REPORTS_PER_PAGE) {

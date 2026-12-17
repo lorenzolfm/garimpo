@@ -413,6 +413,7 @@ async fn apply(
                     time_zone: req.time_zone.clone(),
                     duration_seconds: req.duration_seconds,
                     enabled: req.enabled,
+                    shard_count: None,
                 },
             )
             .await?;
@@ -433,6 +434,9 @@ async fn apply(
                 },
                 crate::schedules::CreateScheduleOutcome::InvalidTimeZone => {
                     WriteOutcome::Invalid(Some("time_zone: unknown IANA time zone".to_owned()))
+                },
+                crate::schedules::CreateScheduleOutcome::ShardCountNotAllowedForFuzz => {
+                    unreachable!("MCP create_schedule passes shard_count: None")
                 },
                 crate::schedules::CreateScheduleOutcome::Conflict(conflict) => {
                     WriteOutcome::Conflict(conflict)

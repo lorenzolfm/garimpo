@@ -5,6 +5,10 @@
   import {
     COMMON_TIME_ZONES,
     DURATION_PRESETS_MINUTES,
+    MUTATION_SHARD_COUNT_DEFAULT,
+    MUTATION_SHARD_COUNT_MAX,
+    MUTATION_SHARD_COUNT_MIN,
+    MUTATION_SHARD_PRESETS,
     WEEKDAY_KEYS,
     WEEKDAY_LABELS,
     allocateTargetSlices,
@@ -15,6 +19,7 @@
     formatSliceDuration,
     getTimeZoneDateParts,
     isEveryNight,
+    isValidMutationShardCount,
     localDateKey,
     missingTargetsNotice,
     slotDurationSeconds,
@@ -45,6 +50,7 @@
     schedulePublicId: string;
     slotPublicId: string;
     enabled: boolean;
+    shardCount?: string;
   }
 
   export interface BookingSuccessInfo {
@@ -99,6 +105,7 @@
 
     if (initialValues) {
       const parsedDuration = Number(initialValues.durationMinutes);
+      const parsedShards = Number(initialValues.shardCount);
       return {
         projectPublicId: initialValues.projectPublicId ?? projects[0]?.publicId ?? "",
         batchKind: (initialValues.kind === "mutation" ? "mutation" : "fuzz") as BatchKindName,
@@ -117,6 +124,9 @@
         timeZone: initialValues.timeZone || browserTimeZone,
         daysOfWeek: initialValues.daysOfWeek ? { ...initialValues.daysOfWeek } : everyNightDays(),
         scheduleEnabled: initialValues.enabled ?? true,
+        shardCount: isValidMutationShardCount(parsedShards)
+          ? parsedShards
+          : MUTATION_SHARD_COUNT_DEFAULT,
         customMachineMode: workers.length === 0,
         userEditedTimeZone: Boolean(initialValues.timeZone),
         userEditedStartDate: Boolean(initialValues.startDate),
@@ -136,6 +146,7 @@
         timeZone: s.timeZone,
         daysOfWeek: { ...s.daysOfWeek },
         scheduleEnabled: s.enabled,
+        shardCount: s.shardCount ?? MUTATION_SHARD_COUNT_DEFAULT,
         customMachineMode: workers.length === 0,
         userEditedTimeZone: true,
         userEditedStartDate: true,
@@ -158,6 +169,7 @@
         timeZone: tz,
         daysOfWeek: everyNightDays(),
         scheduleEnabled: true,
+        shardCount: MUTATION_SHARD_COUNT_DEFAULT,
         customMachineMode: workers.length === 0,
         userEditedTimeZone: Boolean(slot.scheduleTimeZone),
         userEditedStartDate: true,
@@ -175,6 +187,7 @@
       timeZone: browserTimeZone,
       daysOfWeek: everyNightDays(),
       scheduleEnabled: true,
+      shardCount: MUTATION_SHARD_COUNT_DEFAULT,
       customMachineMode: workers.length === 0,
       userEditedTimeZone: false,
       userEditedStartDate: false,
@@ -192,6 +205,7 @@
   let timeZone = $state(initial.timeZone);
   let daysOfWeek = $state<DaysOfWeekValue>(initial.daysOfWeek);
   let scheduleEnabled = $state(initial.scheduleEnabled);
+  let shardCount = $state(initial.shardCount);
   let submitting = $state(false);
   let customMachineMode = $state(initial.customMachineMode);
   let userEditedTimeZone = $state(initial.userEditedTimeZone);
@@ -249,6 +263,7 @@
       timeZone = next.timeZone;
       daysOfWeek = next.daysOfWeek;
       scheduleEnabled = next.scheduleEnabled;
+      shardCount = next.shardCount;
       customMachineMode = next.customMachineMode;
       userEditedTimeZone = next.userEditedTimeZone;
       userEditedStartDate = next.userEditedStartDate;
@@ -320,12 +335,15 @@
           : "Save schedule",
   );
 
+  const showShardConfig = $derived(batchKind === "mutation" && repeat !== "once");
+
   const canSubmit = $derived(
     !submitting &&
       projectPublicId.trim().length > 0 &&
       conflictCheck.ok &&
       durationSeconds >= 60 &&
-      durationSeconds <= 86_400,
+      durationSeconds <= 86_400 &&
+      (!showShardConfig || isValidMutationShardCount(shardCount)),
   );
 
   const durationHours = $derived(Math.floor(Math.max(0, durationMinutes) / 60));
@@ -696,6 +714,58 @@
           </select>
         </label>
       </div>
+
+      {#if showShardConfig}
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div class="grid gap-1.5 text-xs font-medium text-fg-secondary">
+            <label for="schedule-shard-count">Mutation shards (1–31)</label>
+            <input
+              id="schedule-shard-count"
+              type="number"
+              name="shardCount"
+              min={MUTATION_SHARD_COUNT_MIN}
+              max={MUTATION_SHARD_COUNT_MAX}
+              step="1"
+              bind:value={shardCount}
+              required
+              class={inputClass}
+            />
+            <div class="flex flex-wrap gap-1.5 pt-0.5">
+              {#each MUTATION_SHARD_PRESETS as preset (preset)}
+                <button
+                  type="button"
+                  onclick={() => (shardCount = preset)}
+                  class={[
+                    "rounded border px-2 py-0.5 font-mono text-[11px] transition-colors",
+                    shardCount === preset
+                      ? "border-accent/60 bg-accent/15 text-accent-hover"
+                      : "border-border-default bg-surface-subtle text-fg-secondary " +
+                        "hover:border-border-strong hover:text-fg-primary",
+                  ]}
+                >
+                  {preset}
+                  {preset === 1 ? "shard" : "shards"}
+                </button>
+              {/each}
+            </div>
+          </div>
+          <p class="self-center text-xs text-fg-secondary">
+            {#if isValidMutationShardCount(shardCount)}
+              Rotates <span class="font-mono text-fg-primary">--shard 0/{shardCount}</span>
+              {#if shardCount > 1}
+                through
+                <span class="font-mono text-fg-primary">
+                  {shardCount - 1}/{shardCount}
+                </span>
+              {/if}
+              across consecutive scheduled mutation slots.
+            {:else}
+              Enter a whole number between {MUTATION_SHARD_COUNT_MIN} and
+              {MUTATION_SHARD_COUNT_MAX}.
+            {/if}
+          </p>
+        </div>
+      {/if}
 
       <div class="space-y-3 rounded-lg border border-border-default bg-surface-subtle p-4">
         <div class="flex flex-wrap items-baseline justify-between gap-2">

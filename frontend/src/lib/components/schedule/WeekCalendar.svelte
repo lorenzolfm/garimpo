@@ -5,6 +5,7 @@
     batchKindLabel,
     formatDayHeader,
     formatMinuteOfDay,
+    formatShardLabel,
     formatSlotTimeRange,
     getTimeZoneDateParts,
     isDifferentTimeZone,
@@ -52,7 +53,12 @@
     const slot = segment.slot;
     const range = formatSlotTimeRange(slot.startsAt, slot.endsAt, browserTimeZone);
     const state = SLOT_STATE_VISUALS[segment.displayState].label;
-    return `${slot.projectSlug} ${slot.kind}, ${state}, ${range} on ${slot.capacityUnit}`;
+    const shard = formatShardLabel(slot.shardIndex, slot.shardCount);
+    const shardPart = shard ? `, ${shard}` : "";
+    return (
+      `${slot.projectSlug} ${slot.kind}${shardPart}, ` +
+      `${state}, ${range} on ${slot.capacityUnit}`
+    );
   }
 </script>
 
@@ -134,6 +140,7 @@
             {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
             {@const selected = selectedSlotId === segment.slot.publicId}
             {@const durationMinutes = segment.endMinute - segment.startMinute}
+            {@const shardLabel = formatShardLabel(segment.slot.shardIndex, segment.slot.shardCount)}
             {@const showBlockTz =
               durationMinutes >= 120 &&
               isDifferentTimeZone(segment.slot.scheduleTimeZone, browserTimeZone) &&
@@ -169,7 +176,9 @@
                       aria-hidden="true"
                       class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
                     ></span>
-                    <span class="truncate">{visual.label}</span>
+                    <span class="truncate">
+                      {shardLabel ? `${shardLabel} · ${visual.label}` : visual.label}
+                    </span>
                   </p>
                 {:else if durationMinutes >= 75}
                   <p class="mt-0.5 truncate font-mono text-[10px] text-fg-secondary">
@@ -178,6 +187,9 @@
                       segment.slot.endsAt,
                       browserTimeZone,
                     )}
+                    {#if shardLabel}
+                      · {shardLabel}
+                    {/if}
                   </p>
                   {#if showBlockTz && segment.slot.scheduleTimeZone}
                     <p class="truncate font-mono text-[10px] text-accent-hover">
@@ -199,7 +211,9 @@
                       aria-hidden="true"
                       class={["h-1.5 w-1.5 shrink-0 rounded-full", visual.dotClass]}
                     ></span>
-                    {visual.label}
+                    {durationMinutes < 75 && shardLabel
+                      ? `${shardLabel} · ${visual.label}`
+                      : visual.label}
                   </span>
                   {#if durationMinutes >= 105}
                     <span class="truncate font-mono text-[10px] text-fg-muted">
@@ -246,6 +260,10 @@
             {#each daySegments as segment (`mobile:${segment.slot.publicId}:${segment.dateKey}`)}
               {@const visual = SLOT_STATE_VISUALS[segment.displayState]}
               {@const selected = selectedSlotId === segment.slot.publicId}
+              {@const mobileShardLabel = formatShardLabel(
+                segment.slot.shardIndex,
+                segment.slot.shardCount,
+              )}
               {@const showScheduleTz = isDifferentTimeZone(
                 segment.slot.scheduleTimeZone,
                 browserTimeZone,
@@ -273,6 +291,14 @@
                       >
                         {batchKindLabel(segment.slot.kind)}
                       </span>
+                      {#if mobileShardLabel}
+                        <span
+                          class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2
+                                 py-0.5 font-mono text-[11px] text-violet-200"
+                        >
+                          {mobileShardLabel}
+                        </span>
+                      {/if}
                     </div>
                     <span
                       class={[

@@ -631,3 +631,124 @@ async fn store_enforces_single_active_per_unit_cross_project_agreement_and_finit
         )),
     );
 }
+
+#[tokio::test]
+async fn mutation_sharding_domains_constraints_and_slot_immutability_are_enforced() {
+    let (_database, client) = setup().await.unwrap();
+    client.batch_execute(RUN_SQL).await.unwrap();
+
+    let fuzz_with_shard = client
+        .batch_execute(
+            "INSERT INTO schedules (
+               public_id, project_id, kind, capacity_unit, days_of_week,
+               start_minute_of_day, time_zone, duration_seconds, enabled,
+               created_at, updated_at, shard_count, next_shard
+             ) VALUES (
+               '019a0000-0000-7000-8000-0000000000a1',
+               (SELECT id FROM projects WHERE slug = 'sched-demo'),
+               'fuzz', 'unit-shard-schema', 127, 60, 'UTC', 3600, TRUE,
+               '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00', 7, 0
+             )",
+        )
+        .await;
+    assert_eq!(
+        db_error(&fuzz_with_shard),
+        Some((
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("schedules_mutation_sharding".to_owned()),
+        )),
+    );
+
+    let mutation_missing_shard = client
+        .batch_execute(
+            "INSERT INTO schedules (
+               public_id, project_id, kind, capacity_unit, days_of_week,
+               start_minute_of_day, time_zone, duration_seconds, enabled,
+               created_at, updated_at, shard_count, next_shard
+             ) VALUES (
+               '019a0000-0000-7000-8000-0000000000a2',
+               (SELECT id FROM projects WHERE slug = 'sched-demo'),
+               'mutation', 'unit-shard-schema', 127, 60, 'UTC', 3600, TRUE,
+               '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00', NULL, NULL
+             )",
+        )
+        .await;
+    assert_eq!(
+        db_error(&mutation_missing_shard),
+        Some((
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("schedules_mutation_sharding".to_owned()),
+        )),
+    );
+
+    let next_out_of_range = client
+        .batch_execute(
+            "INSERT INTO schedules (
+               public_id, project_id, kind, capacity_unit, days_of_week,
+               start_minute_of_day, time_zone, duration_seconds, enabled,
+               created_at, updated_at, shard_count, next_shard
+             ) VALUES (
+               '019a0000-0000-7000-8000-0000000000a3',
+               (SELECT id FROM projects WHERE slug = 'sched-demo'),
+               'mutation', 'unit-shard-schema', 127, 60, 'UTC', 3600, TRUE,
+               '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00', 7, 7
+             )",
+        )
+        .await;
+    assert_eq!(
+        db_error(&next_out_of_range),
+        Some((
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("schedules_mutation_sharding".to_owned()),
+        )),
+    );
+
+    let count_too_large = client.batch_execute("SELECT 32::mutation_shard_count").await;
+    assert_eq!(
+        db_error(&count_too_large),
+        Some((
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("mutation_shard_count_range".to_owned()),
+        )),
+    );
+
+    client
+        .batch_execute(
+            "INSERT INTO slots (
+               public_id, project_id, kind, capacity_unit,
+               starts_at, ends_at, status, created_at, updated_at
+             ) VALUES (
+               '019a0000-0000-7000-8000-0000000000a4',
+               (SELECT id FROM projects WHERE slug = 'sched-demo'),
+               'mutation', 'unit-shard-slot',
+               '2026-12-17 04:00:00+00', '2026-12-17 06:00:00+00',
+               'scheduled', '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00'
+             );
+             UPDATE slots
+             SET status = 'active',
+                 run_id = (SELECT id FROM runs
+                           WHERE public_id = '019a0000-0000-7000-8000-000000000002'),
+                 shard_index = 2,
+                 shard_count = 7,
+                 updated_at = '2026-12-17 04:00:00+00'
+             WHERE public_id = '019a0000-0000-7000-8000-0000000000a4';",
+        )
+        .await
+        .unwrap();
+
+    let mutate_shard = client
+        .batch_execute(
+            "UPDATE slots
+             SET shard_index = 3,
+                 updated_at = '2026-12-17 04:05:00+00'
+             WHERE public_id = '019a0000-0000-7000-8000-0000000000a4'",
+        )
+        .await;
+    assert_eq!(
+        db_error(&mutate_shard),
+        Some((
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("slots_state_transition".to_owned()),
+        )),
+    );
+}

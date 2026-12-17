@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatShardLabel } from "$lib/schedule";
   import type { MutationReportView } from "$lib/server/mutants";
 
   let {
@@ -10,6 +11,7 @@
   } = $props();
   const metrics = ["caught", "missed", "timeout", "unviable"] as const;
   const details = $derived(report.details);
+  const shardLabel = $derived(formatShardLabel(report.shardIndex, report.shardCount));
 </script>
 
 <section
@@ -18,6 +20,14 @@
 >
   <header class="flex flex-wrap items-center gap-3">
     <h2 class="font-mono font-semibold text-fg-primary">{report.target}</h2>
+    {#if shardLabel}
+      <span
+        class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2.5 py-0.5 font-mono
+               text-xs text-violet-200"
+      >
+        {shardLabel}
+      </span>
+    {/if}
     {#if projectPage}
       <a
         class="text-accent hover:underline"

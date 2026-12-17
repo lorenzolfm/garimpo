@@ -31,6 +31,10 @@ export const WEEKDAY_LABELS: Record<WeekdayKey, { short: string; full: string }>
 export const MATERIALIZE_HORIZON_DAYS = 35;
 export const SCHEDULE_DURATION_SECONDS_MIN = 60;
 export const SCHEDULE_DURATION_SECONDS_MAX = 86_400;
+export const MUTATION_SHARD_COUNT_MIN = 1;
+export const MUTATION_SHARD_COUNT_MAX = 31;
+export const MUTATION_SHARD_COUNT_DEFAULT = 7;
+export const MUTATION_SHARD_PRESETS = [1, 4, 7, 14] as const;
 export const DURATION_PRESETS_MINUTES = [60, 120, 240, 480] as const;
 export const HOUR_MARKS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22] as const;
 export const COMMON_TIME_ZONES = [
@@ -80,6 +84,12 @@ assertInvariant(
     SCHEDULE_DURATION_SECONDS_MIN < SCHEDULE_DURATION_SECONDS_MAX,
   "SCHEDULE_DURATION_SECONDS bounds must be ordered",
 );
+assertInvariant(
+  MUTATION_SHARD_COUNT_MIN === 1 &&
+    MUTATION_SHARD_COUNT_DEFAULT >= MUTATION_SHARD_COUNT_MIN &&
+    MUTATION_SHARD_COUNT_DEFAULT <= MUTATION_SHARD_COUNT_MAX,
+  "MUTATION_SHARD_COUNT bounds must be valid",
+);
 assertInvariant(MINUTES_PER_DAY === 24 * 60, "MINUTES_PER_DAY must be 1440");
 assertInvariant(DATE_KEY_YEAR_MIN < DATE_KEY_YEAR_MAX, "DATE_KEY_YEAR bounds must be ordered");
 
@@ -111,6 +121,18 @@ export interface WorkerOption {
   paused: boolean;
 }
 
+export interface MutationShardView {
+  index: number;
+  count: number;
+}
+
+export interface ShardCycleCoverageView {
+  shardCount: number;
+  nextShard: number;
+  recentSlotsCount: number;
+  coveredShards: number[];
+}
+
 export interface ScheduleView {
   publicId: string;
   projectPublicId: string;
@@ -124,6 +146,9 @@ export interface ScheduleView {
   enabled: boolean;
   createdAt: string | null;
   updatedAt: string | null;
+  shardCount: number | null;
+  nextShard: number | null;
+  shardCoverage: ShardCycleCoverageView | null;
 }
 
 export interface SlotView {
@@ -144,6 +169,8 @@ export interface SlotView {
   hasCrashedJob: boolean;
   createdAt: string | null;
   updatedAt: string | null;
+  shardIndex: number | null;
+  shardCount: number | null;
 }
 
 export interface SlotRunView {
@@ -170,6 +197,7 @@ export interface SlotJobView {
   maxAttempts: number;
   exitCode: number | null;
   budgetSeconds: number | null;
+  shard: MutationShardView | null;
   startedAt: string | null;
   stoppingAt: string | null;
   finishedAt: string | null;
@@ -239,6 +267,52 @@ export function isValidUuid(value: string | null | undefined): value is string {
 
 export function isValidCapacityUnit(value: string): boolean {
   return CAPACITY_UNIT_PATTERN.test(value.trim());
+}
+
+export function isValidMutationShardCount(value: number): boolean {
+  return (
+    Number.isInteger(value) &&
+    value >= MUTATION_SHARD_COUNT_MIN &&
+    value <= MUTATION_SHARD_COUNT_MAX
+  );
+}
+
+export function formatShardLabel(
+  shardIndex: number | null | undefined,
+  shardCount: number | null | undefined,
+): string | null {
+  if (
+    shardIndex === null ||
+    shardIndex === undefined ||
+    shardCount === null ||
+    shardCount === undefined
+  ) {
+    return null;
+  }
+  if (!isValidMutationShardCount(shardCount)) {
+    return null;
+  }
+  if (!Number.isInteger(shardIndex) || shardIndex < 0 || shardIndex >= shardCount) {
+    return null;
+  }
+  return `shard ${shardIndex}/${shardCount}`;
+}
+
+export function formatShardCoverageSummary(coverage: ShardCycleCoverageView): string {
+  const covered = coverage.coveredShards.length;
+  const total = coverage.shardCount;
+  if (coverage.recentSlotsCount === 0) {
+    return `0/${total} shards run yet`;
+  }
+  const slotWord = coverage.recentSlotsCount === 1 ? "slot" : "slots";
+  return `${covered}/${total} shards in last ${coverage.recentSlotsCount} ${slotWord}`;
+}
+
+export function shardCoveragePercent(coverage: ShardCycleCoverageView): number {
+  if (coverage.shardCount <= 0) {
+    return 0;
+  }
+  return Math.min(100, Math.round((coverage.coveredShards.length / coverage.shardCount) * 100));
 }
 
 export function everyNightDays(): DaysOfWeekValue {
@@ -387,6 +461,32 @@ export function parseJobBudgetSeconds(specJson: string): number | null {
       return Math.floor(raw);
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+export function parseJobShard(specJson: string): MutationShardView | null {
+  try {
+    const parsed: unknown = JSON.parse(specJson);
+    if (typeof parsed !== "object" || parsed === null) {
+      return null;
+    }
+    const record = parsed as Record<string, unknown>;
+    const index = record.shard_index;
+    const count = record.shard_count;
+    if (typeof index !== "number" || typeof count !== "number") {
+      return null;
+    }
+    if (
+      !isValidMutationShardCount(count) ||
+      !Number.isInteger(index) ||
+      index < 0 ||
+      index >= count
+    ) {
+      return null;
+    }
+    return { index, count };
   } catch {
     return null;
   }

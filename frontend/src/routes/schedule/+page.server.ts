@@ -1,4 +1,7 @@
 import {
+  MUTATION_SHARD_COUNT_DEFAULT,
+  MUTATION_SHARD_COUNT_MAX,
+  MUTATION_SHARD_COUNT_MIN,
   SCHEDULE_DURATION_SECONDS_MAX,
   SCHEDULE_DURATION_SECONDS_MIN,
   WEEKDAY_KEYS,
@@ -6,6 +9,7 @@ import {
   hasAnyDaySelected,
   isValidCapacityUnit,
   isValidIanaTimeZone,
+  isValidMutationShardCount,
   isValidUuid,
   localDateKey,
   localDateTimeToUtcMs,
@@ -82,6 +86,18 @@ function parseEnabledSwitch(raw: string): boolean | null {
   return null;
 }
 
+function parseMutationShardCount(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return MUTATION_SHARD_COUNT_DEFAULT;
+  }
+  if (!/^[1-9][0-9]?$/.test(trimmed)) {
+    return null;
+  }
+  const value = Number(trimmed);
+  return isValidMutationShardCount(value) ? value : null;
+}
+
 function parseDaysOfWeek(form: FormData, repeat: RepeatMode): DaysOfWeekValue {
   if (repeat === "every_night") {
     return everyNightDays();
@@ -116,6 +132,7 @@ function captureBookingValues(form: FormData) {
     schedulePublicId: readFormString(form, "schedulePublicId"),
     slotPublicId: readFormString(form, "slotPublicId"),
     enabled: rawEnabled !== "false",
+    shardCount: readFormString(form, "shardCount"),
   };
 }
 
@@ -291,6 +308,19 @@ export const actions = {
           values,
         });
       }
+      let shardCount: number | null = null;
+      if (common.kind === "mutation") {
+        shardCount = parseMutationShardCount(values.shardCount);
+        if (shardCount === null) {
+          return fail(400, {
+            action: "book",
+            problem:
+              `Shard count must be a whole number between ` +
+              `${MUTATION_SHARD_COUNT_MIN} and ${MUTATION_SHARD_COUNT_MAX}.`,
+            values,
+          });
+        }
+      }
       const { schedule, materializedSlots } = await createSchedule(session.token, {
         projectPublicId: values.projectPublicId.trim(),
         kind: common.kind,
@@ -300,6 +330,7 @@ export const actions = {
         timeZone: common.timeZone,
         durationSeconds,
         enabled: true,
+        shardCount,
       });
       return {
         action: "book",
@@ -355,6 +386,19 @@ export const actions = {
     if (!common.ok) {
       return fail(400, { action: "updateSchedule", problem: common.problem, values });
     }
+    let shardCount: number | null = null;
+    if (common.kind === "mutation") {
+      shardCount = parseMutationShardCount(values.shardCount);
+      if (shardCount === null) {
+        return fail(400, {
+          action: "updateSchedule",
+          problem:
+            `Shard count must be a whole number between ` +
+            `${MUTATION_SHARD_COUNT_MIN} and ${MUTATION_SHARD_COUNT_MAX}.`,
+          values,
+        });
+      }
+    }
 
     try {
       const { schedule, materializedSlots } = await updateSchedule(session.token, {
@@ -366,6 +410,7 @@ export const actions = {
         timeZone: common.timeZone,
         durationSeconds: common.durationMinutes * 60,
         enabled,
+        shardCount,
       });
       return {
         action: "updateSchedule",

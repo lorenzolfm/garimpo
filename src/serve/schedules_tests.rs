@@ -32,6 +32,17 @@ binary = "/usr/local/bin/fuzz_decoder"
 default_duration_seconds = 60
 cpu_millicores = 1000
 memory_mib = 1024
+
+[[mutation_targets]]
+name = "mut-core"
+image = "ghcr.io/lorenzolfm/sched-e2e:latest"
+tool = "cargo_mutants"
+package = "core"
+scope = ["--jobs", "2"]
+default_duration_seconds = 3600
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 4096
 "#;
 
 fn with_bearer<T>(message: T, token: &str) -> tonic::Request<T> {
@@ -174,6 +185,7 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
         time_zone: "America/Sao_Paulo".to_owned(),
         duration_seconds: 14_400,
         enabled: true,
+        shard_count: None,
     };
 
     let unauth = schedules.create_schedule(create_req.clone()).await.unwrap_err();
@@ -420,4 +432,120 @@ async fn sub_microsecond_window_and_out_of_range_timestamps_return_invalid_argum
         .await
         .unwrap_err();
     assert_eq!(out_of_range.code(), tonic::Code::InvalidArgument);
+}
+
+#[tokio::test]
+async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_coverage() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let project = setup_project(&served.grpc_url).await;
+    let (_ended, admin_token) = create_admin_session(&served).await;
+    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+
+    let mutation_choice = || crate::proto::BatchKindChoice {
+        kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
+    };
+
+    for (kind, shard_count) in
+        [(fuzz_choice(), Some(4)), (mutation_choice(), Some(0)), (mutation_choice(), Some(32))]
+    {
+        let err = schedules
+            .create_schedule(with_bearer(
+                crate::proto::CreateScheduleRequest {
+                    project_public_id: project.public_id.clone(),
+                    kind: Some(kind),
+                    capacity_unit: "worker-shard-err".to_owned(),
+                    days_of_week: Some(every_day()),
+                    start_minute_of_day: 120,
+                    time_zone: "UTC".to_owned(),
+                    duration_seconds: 3600,
+                    enabled: true,
+                    shard_count,
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    let created = schedules
+        .create_schedule(with_bearer(
+            crate::proto::CreateScheduleRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(mutation_choice()),
+                capacity_unit: "worker-shard-grpc-0".to_owned(),
+                days_of_week: Some(every_day()),
+                start_minute_of_day: 120,
+                time_zone: "UTC".to_owned(),
+                duration_seconds: 3600,
+                enabled: true,
+                shard_count: Some(3),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let schedule = created.schedule.unwrap();
+    assert_eq!(schedule.shard_count, Some(3));
+    assert_eq!(schedule.next_shard, Some(0));
+    let coverage = schedule.shard_coverage.unwrap();
+    assert_eq!(coverage.shard_count, 3);
+    assert_eq!(coverage.next_shard, 0);
+    assert_eq!(coverage.recent_slots_count, 0);
+    assert_eq!(coverage.covered_shards, Vec::<u32>::new());
+
+    let mut next_slot_id = created.materialized_slots[0].public_id.clone();
+    for expected in 0_u32..3_u32 {
+        let started = schedules
+            .start_slot_now(with_bearer(
+                crate::proto::StartSlotNowRequest { public_id: next_slot_id.clone() },
+                &admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        let active_slot = started.slot.unwrap();
+        assert_eq!(active_slot.shard_index, Some(expected));
+        assert_eq!(active_slot.shard_count, Some(3));
+        assert_eq!(started.jobs.len(), 1);
+        let spec: serde_json::Value = serde_json::from_str(&started.jobs[0].spec_json).unwrap();
+        assert_eq!(spec["shard_index"], expected);
+        assert_eq!(spec["shard_count"], 3);
+
+        if expected < 2 {
+            let updated = schedules
+                .update_schedule(with_bearer(
+                    crate::proto::UpdateScheduleRequest {
+                        public_id: schedule.public_id.clone(),
+                        kind: Some(mutation_choice()),
+                        capacity_unit: format!("worker-shard-grpc-{}", expected + 1),
+                        days_of_week: Some(every_day()),
+                        start_minute_of_day: 120,
+                        time_zone: "UTC".to_owned(),
+                        duration_seconds: 3600,
+                        enabled: true,
+                        shard_count: Some(3),
+                    },
+                    &admin_token,
+                ))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(updated.schedule.unwrap().next_shard, Some(expected + 1));
+            next_slot_id = updated.materialized_slots[0].public_id.clone();
+        }
+    }
+
+    let final_schedule = schedules
+        .get_schedule(crate::proto::GetScheduleRequest { public_id: schedule.public_id })
+        .await
+        .unwrap()
+        .into_inner()
+        .schedule
+        .unwrap();
+    assert_eq!(final_schedule.next_shard, Some(0));
+    let final_coverage = final_schedule.shard_coverage.unwrap();
+    assert_eq!(final_coverage.recent_slots_count, 3);
+    assert_eq!(final_coverage.covered_shards, vec![0, 1, 2]);
 }
