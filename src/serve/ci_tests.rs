@@ -115,9 +115,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
 
     let project = control
         .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "ci".to_owned(),
+            slug: "garimpo".to_owned(),
             github_owner: "lorenzolfm".to_owned(),
-            github_repo: "ci".to_owned(),
+            github_repo: "garimpo".to_owned(),
             github_repo_id: 1001,
             installation_id: 2002,
             visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
@@ -750,8 +750,8 @@ installation_id = 9001
 trusted_authors = [\"lorenzolfm\"]
 
 [[projects]]
-slug = \"ci\"
-repo = \"lorenzolfm/ci\"
+slug = \"garimpo\"
+repo = \"lorenzolfm/garimpo\"
 github_repo_id = 4242
 visibility = \"public\"
 default_labels = [\"nix\"]
@@ -780,9 +780,9 @@ default_labels = [\"nix\"]
 
     let denied = control
         .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "ci".to_owned(),
+            slug: "garimpo".to_owned(),
             github_owner: "lorenzolfm".to_owned(),
-            github_repo: "ci".to_owned(),
+            github_repo: "garimpo".to_owned(),
             github_repo_id: 4242,
             installation_id: 9001,
             visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
@@ -1245,6 +1245,92 @@ async fn control_grpc_returns_project_performance_and_insights() {
         .unwrap()
         .into_inner();
     assert_eq!(listed.insights.len(), 0);
+
+    let created = control
+        .create_insight(crate::proto::CreateInsightRequest {
+            project_slug: "garimpo".to_owned(),
+            metric: Some(crate::proto::InsightMetricInput {
+                metric: Some(crate::proto::insight_metric_input::Metric::JobDurationP95(())),
+            }),
+            scope: Some(crate::proto::InsightScope {
+                scope: Some(crate::proto::insight_scope::Scope::CheckName(
+                    "nix-flake-check".to_owned(),
+                )),
+            }),
+            title: "Reduce nix-flake-check duration".to_owned(),
+            action: "Split flake checks into parallel jobs".to_owned(),
+            github_issue_number: Some(142),
+            baseline_days: Some(30),
+            threshold_ratio: Some(0.15),
+            reflect_window_days: Some(7),
+            reflect_min_runs: Some(25),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .insight
+        .unwrap();
+    assert_eq!(created.project_id, project.id);
+    assert_eq!(created.metric, i32::from(crate::proto::InsightMetric::JobDurationP95));
+    assert_eq!(created.title, "Reduce nix-flake-check duration");
+    assert_eq!(created.baseline_sample_count, 1);
+    assert_eq!(created.reflect_window_days, 7);
+    assert_eq!(created.reflect_min_runs, 25);
+
+    let listed_after = control
+        .list_insights(crate::proto::ListInsightsRequest {
+            project_id: Some(project.id),
+            limit: Some(50),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed_after.insights.len(), 1);
+    assert_eq!(listed_after.insights[0].id, created.id);
+
+    let incompatible = control
+        .create_insight(crate::proto::CreateInsightRequest {
+            project_slug: "garimpo".to_owned(),
+            metric: Some(crate::proto::InsightMetricInput {
+                metric: Some(crate::proto::insight_metric_input::Metric::WorkerUtilisation(())),
+            }),
+            scope: Some(crate::proto::InsightScope {
+                scope: Some(crate::proto::insight_scope::Scope::CheckName(
+                    "nix-flake-check".to_owned(),
+                )),
+            }),
+            title: "Invalid metric scope pair".to_owned(),
+            action: "Should fail validation".to_owned(),
+            github_issue_number: None,
+            baseline_days: None,
+            threshold_ratio: None,
+            reflect_window_days: None,
+            reflect_min_runs: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(incompatible.code(), tonic::Code::InvalidArgument);
+
+    let unknown_project = control
+        .create_insight(crate::proto::CreateInsightRequest {
+            project_slug: "nonexistent".to_owned(),
+            metric: Some(crate::proto::InsightMetricInput {
+                metric: Some(crate::proto::insight_metric_input::Metric::RunDurationP95(())),
+            }),
+            scope: Some(crate::proto::InsightScope {
+                scope: Some(crate::proto::insight_scope::Scope::Project(())),
+            }),
+            title: "Missing project".to_owned(),
+            action: "Should return not found".to_owned(),
+            github_issue_number: None,
+            baseline_days: None,
+            threshold_ratio: None,
+            reflect_window_days: None,
+            reflect_min_runs: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unknown_project.code(), tonic::Code::NotFound);
 
     let missing = control
         .get_project_performance(crate::proto::GetProjectPerformanceRequest {

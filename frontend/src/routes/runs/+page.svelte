@@ -54,10 +54,14 @@
       ? data.runs
       : data.runs.filter((run) => run.state === data.filters.state),
   );
-  const hasActiveFilters = $derived(data.filters.projectId !== null || data.filters.state !== null);
+  const projectFilter = $derived(data.filters.projectId ?? data.unknownProjectSlug ?? null);
+  const hasActiveFilters = $derived(projectFilter !== null || data.filters.state !== null);
   const hasUnknownProjectFilter = $derived(
     data.filters.projectId !== null &&
       !data.projects.some((project) => project.id === data.filters.projectId),
+  );
+  const activeProjectSlug = $derived(
+    data.filters.projectId !== null ? (data.slugs[data.filters.projectId] ?? null) : null,
   );
 
   function runsUrl(next: {
@@ -66,7 +70,7 @@
     show?: number;
   }): string {
     const params = new URLSearchParams();
-    const projectId = "projectId" in next ? (next.projectId ?? null) : data.filters.projectId;
+    const projectId = "projectId" in next ? (next.projectId ?? null) : projectFilter;
     const state = "state" in next ? (next.state ?? null) : data.filters.state;
     if (projectId !== null) {
       params.set("project", projectId);
@@ -93,7 +97,7 @@
       console.error("Filtering runs failed:", caught);
       filterError = "Could not apply filters. Try again.";
       if (projectSelect !== undefined) {
-        projectSelect.value = data.filters.projectId ?? "";
+        projectSelect.value = projectFilter ?? "";
       }
       if (stateSelect !== undefined) {
         stateSelect.value = data.filters.state ?? "";
@@ -183,10 +187,28 @@
 
 <div class="space-y-6">
   <PageHeader title="Runs">
-    Every run, newest first. Older runs load as you scroll.
+    {#if data.unknownProjectSlug}
+      No matching project.
+    {:else if activeProjectSlug}
+      Every run for
+      <span class="font-mono text-fg-primary">{activeProjectSlug}</span>, newest first. Older runs
+      load as you scroll.
+    {:else}
+      Every run, newest first. Older runs load as you scroll.
+    {/if}
     {#snippet status()}
       <div class="flex flex-wrap items-center gap-3">
         <LiveRefreshControl {paused} onToggle={togglePause} onRefresh={() => void refresh()} />
+        {#if activeProjectSlug}
+          <Button
+            href={`/performance?project=${encodeURIComponent(activeProjectSlug)}`}
+            variant="secondary"
+            size="sm"
+            class="min-h-9"
+          >
+            Performance
+          </Button>
+        {/if}
         <Button href="/projects" variant="primary" size="sm" class="min-h-9">Run a project</Button>
       </div>
     {/snippet}
@@ -202,7 +224,7 @@
         <select
           bind:this={projectSelect}
           aria-label="Filter by project"
-          value={data.filters.projectId ?? ""}
+          value={projectFilter ?? ""}
           onchange={(event) => {
             const raw = event.currentTarget.value;
             void applyFilters({ projectId: raw === "" ? null : raw });
@@ -211,7 +233,9 @@
                  font-mono text-xs text-fg-primary"
         >
           <option value="">All projects</option>
-          {#if hasUnknownProjectFilter && data.filters.projectId !== null}
+          {#if data.unknownProjectSlug}
+            <option value={data.unknownProjectSlug}>{data.unknownProjectSlug} (unknown)</option>
+          {:else if hasUnknownProjectFilter && data.filters.projectId !== null}
             <option value={data.filters.projectId}>project #{data.filters.projectId}</option>
           {/if}
           {#each data.projects as project (project.id)}
@@ -260,8 +284,21 @@
     <AlertBanner tone="error">{filterError}</AlertBanner>
   {/if}
 
+  {#if data.unknownProjectSlug}
+    <AlertBanner tone="warning">
+      Project '{data.unknownProjectSlug}' not found.
+      <a href="/runs" class="ml-1 underline underline-offset-4 hover:text-amber-100">
+        View all runs
+      </a>
+    </AlertBanner>
+  {/if}
+
   {#if data.problem !== null}
     <AlertBanner tone="error">Could not list runs: {data.problem}</AlertBanner>
+  {:else if data.unknownProjectSlug}
+    <SurfaceCard>
+      <p class="text-sm text-fg-secondary">Select a registered project above to view its runs.</p>
+    </SurfaceCard>
   {:else if data.runs.length === 0}
     <SurfaceCard>
       <p class="text-sm text-fg-secondary">

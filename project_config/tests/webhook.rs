@@ -1291,7 +1291,8 @@ fn parses_push_before_sha_and_treats_zero_before_as_none() {
     let before_sha = "1111111111111111111111111111111111111111";
     let with_before = format!(
         "{{\"ref\":\"refs/heads/main\",\"before\":{before_sha:?},\"after\":{SAMPLE_SHA:?},\
-         \"deleted\":false,\"repository\":{{\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"deleted\":false,\"repository\":{{\
+         \"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     let parsed = project_config::parse_github_webhook("push", with_before.as_bytes()).unwrap();
     let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::Push(push)) =
@@ -1303,7 +1304,8 @@ fn parses_push_before_sha_and_treats_zero_before_as_none() {
 
     let new_branch = format!(
         "{{\"ref\":\"refs/heads/feat\",\"before\":{ZERO_SHA:?},\"after\":{SAMPLE_SHA:?},\
-         \"deleted\":false,\"repository\":{{\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"deleted\":false,\"repository\":{{\
+         \"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     let parsed_new = project_config::parse_github_webhook("push", new_branch.as_bytes()).unwrap();
     let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::Push(push_new)) =
@@ -1315,7 +1317,8 @@ fn parses_push_before_sha_and_treats_zero_before_as_none() {
 
     let bad_before = format!(
         "{{\"ref\":\"refs/heads/main\",\"before\":\"not-a-sha\",\"after\":{SAMPLE_SHA:?},\
-         \"deleted\":false,\"repository\":{{\"html_url\":\"https://github.com/lorenzolfm/ci\"}}}}"
+         \"deleted\":false,\"repository\":{{\
+         \"html_url\":\"https://github.com/lorenzolfm/garimpo\"}}}}"
     );
     assert_eq!(
         project_config::parse_github_webhook("push", bad_before.as_bytes()),

@@ -566,8 +566,8 @@ describe("projects route accessibility", () => {
           projects: [
             {
               id: "1",
-              slug: "ci",
-              repository: "lorenzolfm/ci",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
               githubRepoId: "1001",
               visibility: "public",
               mode: "gate",
@@ -582,8 +582,8 @@ describe("projects route accessibility", () => {
             },
             {
               id: "2",
-              slug: "garimpo",
-              repository: "lorenzolfm/garimpo",
+              slug: "elo",
+              repository: "lorenzolfm/elo",
               githubRepoId: "1002",
               visibility: "public",
               mode: "gate",
@@ -604,7 +604,7 @@ describe("projects route accessibility", () => {
 
     const fieldsets = extractElements(body, "fieldset");
     assert.equal(fieldsets.length, 2, "expected one run fieldset per project");
-    assertProjectFieldset(fieldsets[0], "ci");
-    assertProjectFieldset(fieldsets[1], "garimpo");
+    assertProjectFieldset(fieldsets[0], "garimpo");
+    assertProjectFieldset(fieldsets[1], "elo");
   });
 });

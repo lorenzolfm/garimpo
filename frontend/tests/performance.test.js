@@ -259,6 +259,56 @@ describe("performance helpers", () => {
     assert.doesNotMatch(body, /role="slider"/);
   });
 
+  it("enforces metric-scope compatibility and builds deduplicated scope options", () => {
+    assert.deepEqual(perfLib.allowedScopeKindsForMetric("worker_utilisation"), ["machine"]);
+    assert.deepEqual(perfLib.allowedScopeKindsForMetric("run_duration_p50"), ["project"]);
+    assert.deepEqual(perfLib.allowedScopeKindsForMetric("run_duration_p95"), ["project"]);
+    assert.deepEqual(perfLib.allowedScopeKindsForMetric("job_duration_p95"), [
+      "project",
+      "check",
+      "machine",
+    ]);
+
+    assert.equal(perfLib.metricAllowsScopeKind("worker_utilisation", "machine"), true);
+    assert.equal(perfLib.metricAllowsScopeKind("worker_utilisation", "check"), false);
+    assert.equal(perfLib.metricAllowsScopeKind("run_duration_p95", "project"), true);
+    assert.equal(perfLib.metricAllowsScopeKind("run_duration_p95", "check"), false);
+
+    assert.deepEqual(perfLib.parseInsightScope("project"), { kind: "project" });
+    assert.deepEqual(perfLib.parseInsightScope("check:workerImage"), {
+      kind: "check",
+      name: "workerImage",
+    });
+    assert.deepEqual(perfLib.parseInsightScope("machine:homelab-2"), {
+      kind: "machine",
+      name: "homelab-2",
+    });
+    assert.equal(perfLib.parseInsightScope("invalid"), null);
+    assert.equal(perfLib.parseInsightScope("check:"), null);
+
+    const workerOpts = perfLib.buildScopeOptions(
+      "worker_utilisation",
+      "garimpo",
+      ["workerImage"],
+      ["homelab-2", "homelab-2", "mac-mini"],
+    );
+    assert.deepEqual(
+      workerOpts.map((o) => o.value),
+      ["machine:homelab-2", "machine:mac-mini"],
+    );
+
+    const runOpts = perfLib.buildScopeOptions(
+      "run_duration_p95",
+      "garimpo",
+      ["workerImage"],
+      ["homelab-2"],
+    );
+    assert.deepEqual(
+      runOpts.map((o) => o.value),
+      ["project"],
+    );
+  });
+
   it("assigns distinct non-color encodings to every insight state", () => {
     const states = perfLib.INSIGHT_STATES;
     assert.equal(states.length, 5);
@@ -319,6 +369,84 @@ describe("performance helpers", () => {
         ),
       /missing lifecycle/,
     );
+  });
+});
+
+describe("insight creation", () => {
+  it("rejects invalid fields before writing and normalizes multiline actions", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/performance/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Insight, InsightMetric } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const fields = new URLSearchParams({
+      projectSlug: "garimpo",
+      metric: "job_duration_p95",
+      scope: "check:bad name",
+      title: "Track build",
+      action: "Split build\r\nRun tests",
+      thresholdPercent: "0.01",
+      githubIssueNumber: "#142",
+    });
+    const submit = () =>
+      actions.createInsight({
+        request: new Request("http://localhost/performance?/createInsight", {
+          method: "POST",
+          body: fields,
+        }),
+      });
+    /** @import * as Control from "../src/lib/proto/garimpo/v1/control" */
+    /**
+     * @param {Control.CreateInsightRequest} request
+     * @param {unknown} _metadata
+     * @param {unknown} _options
+     * @param {import("@grpc/grpc-js").requestCallback<Control.CreateInsightResponse>} reply
+     */
+    function create(request, _metadata, _options, reply) {
+      reply(null, {
+        insight: Insight.create({
+          id: 7n,
+          projectId: 1n,
+          title: request.title,
+          action: request.action,
+          metric: InsightMetric.JOB_DURATION_P95,
+          scope: request.scope,
+          lifecycle: { oneofKind: "open", open: { githubIssueNumber: request.githubIssueNumber } },
+        }),
+      });
+    }
+    const rpc = t.mock.method(control(), "createInsight", create);
+    const invalid = await submit();
+    assert.equal(invalid.status, 400);
+    assert.ok(invalid.data.fieldErrors.scope);
+    assert.ok(invalid.data.fieldErrors.thresholdPercent);
+    fields.set("scope", "machine:bad_name");
+    fields.set("thresholdPercent", "0x10");
+    const malformed = await submit();
+    assert.ok(malformed.data.fieldErrors.scope);
+    assert.ok(malformed.data.fieldErrors.thresholdPercent);
+    assert.equal(rpc.mock.callCount(), 0);
+
+    fields.set("metric", "worker_utilisation");
+    fields.set("scope", "check:build");
+    fields.set("thresholdPercent", "100");
+    const incompatible = await submit();
+    assert.match(incompatible.data.fieldErrors.scope, /not compatible/);
+    assert.equal(incompatible.data.fieldErrors.thresholdPercent, undefined);
+    assert.equal(rpc.mock.callCount(), 0);
+
+    fields.set("metric", "job_duration_p95");
+    fields.set("thresholdPercent", "0.1");
+    const result = await submit();
+    assert.equal(result.created.id, "7");
+    assert.equal(result.created.state, "open");
+    assert.equal(rpc.mock.callCount(), 1);
+    const [request] = rpc.mock.calls[0].arguments;
+    assert.equal(request.action, "Split build\nRun tests");
+    assert.equal(request.thresholdRatio, 0.001);
+    assert.equal(request.githubIssueNumber, 142);
+    assert.equal(request.metric?.metric.oneofKind, "jobDurationP95");
+    assert.deepEqual(request.scope?.scope, { oneofKind: "checkName", checkName: "build" });
   });
 });
 
@@ -506,6 +634,11 @@ describe("performance page", () => {
     assert.match(body, /3m 25s/);
     assert.match(body, /-50\.0%/);
     assert.match(body, /data-annotation="9"/);
+    assert.match(body, /href="\/runs\?project=garimpo"/);
+    assert.match(body, /href="\/projects"/);
+    assert.match(body, /href="\/machines"/);
+    assert.match(body, /New insight/);
+    assert.doesNotMatch(body, /garimpo admin insight create/);
     assert.doesNotMatch(body, /role="img"/);
     assert.doesNotMatch(body, /<svg[^>]*>[\s\S]*?<title>/);
     assert.match(body, /aria-hidden="true"/);
@@ -576,6 +709,70 @@ describe("performance page", () => {
     assert.match(body, /TRK tracking/);
     assert.match(body, /stroke-dasharray="6 2"/);
     assert.match(body, /stroke-dasharray="6 2 2 2"/);
+  });
+
+  it("renders unknown project fallback banner and all 16 selectable checks", () => {
+    const sixteenChecks = Array.from({ length: 16 }, (_, idx) => ({
+      checkName: `check-${idx + 1}`,
+      sampleCount: 100 - idx,
+      p50Seconds: 60 + idx,
+      p95Seconds: 120 + idx * 5,
+      infraFailures: 0,
+      codeFailures: 1,
+      evaluatedCommits: 20,
+      flakyCommits: 0,
+      daily: [{ date: "2026-12-13", sampleCount: 10, p50Seconds: 60, p95Seconds: 120 }],
+    }));
+
+    const { body } = render(performancePage, {
+      props: {
+        data: {
+          pageTitle: "Performance",
+          windowDays: 30,
+          state: {
+            kind: "ready",
+            selectedSlug: "garimpo",
+            unknownRequestedSlug: "nonexistent",
+            selectedCheck: null,
+            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            performance: {
+              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              windowStart: "2026-11-14T00:00:00.000Z",
+              windowEnd: "2026-12-14T00:00:00.000Z",
+              summary: {
+                totalRuns: 10,
+                runP50Seconds: 100,
+                runP95Seconds: 200,
+                queueWaitP50Seconds: 2,
+                queueWaitP95Seconds: 8,
+                totalTerminalJobs: 160,
+                infraFailures: 0,
+                codeFailures: 2,
+                infraFailureRate: 0,
+                codeFailureRate: 2 / 160,
+                flakyPairs: 0,
+                evaluatedPairs: 10,
+                flakyRate: 0,
+              },
+              runDurationDaily: [],
+              checkDurationSeries: sixteenChecks,
+              queueWaitDaily: [],
+              workerUtilisation: [],
+              failureRateDaily: [],
+              flakyRateDaily: [],
+              flakyChecks: [],
+              insights: [],
+            },
+          },
+        },
+      },
+    });
+
+    assert.match(body, /Project 'nonexistent' not found\. Showing/);
+    assert.match(body, /garimpo/);
+    assert.match(body, /data-check-row="check-1"/);
+    assert.match(body, /data-check-row="check-9"/);
+    assert.match(body, /data-check-row="check-16"/);
   });
 
   it("renders all checks beyond 8 in the selector and activates selectedCheck on SSR", () => {
@@ -649,10 +846,10 @@ describe("performance page", () => {
           windowDays: 14,
           state: {
             kind: "performance_error",
-            selectedSlug: "garimpo",
+            selectedSlug: "42",
             selectedCheck: "clippy",
             projects: [
-              { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              { id: "1", slug: "42", repository: "lorenzolfm/garimpo" },
               { id: "2", slug: "lune", repository: "lorenzolfm/lune" },
             ],
             problem: "garimpo is unreachable",
@@ -661,6 +858,7 @@ describe("performance page", () => {
       },
     });
 
+    assert.match(body, /href="\/runs\?project=1"/);
     assert.match(body, /aria-label="Project"/);
     assert.match(body, /aria-label="Time window"/);
     assert.match(body, /role="alert"/);
