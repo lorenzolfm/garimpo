@@ -267,7 +267,77 @@ let
         };
       };
     }))
+    (assertSomeFailed "darwin-relative-caffeinate-path" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        alwaysOn = true;
+        caffeinatePath = "caffeinate";
+      };
+    }))
+    (assertSomeFailed "darwin-root-caffeinate-path" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        alwaysOn = true;
+        caffeinatePath = "/";
+      };
+    }))
+    (assertSomeFailed "darwin-traversal-caffeinate-path" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        alwaysOn = true;
+        caffeinatePath = "/usr/bin/../bin/caffeinate";
+      };
+    }))
+    (assertSomeFailed "darwin-dedicated-missing-user" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        preset = "dedicated";
+        serverUrl = "https://garimpo.tail174781.ts.net";
+      };
+    }))
   ];
+
+  darwinDedicatedPresetEval = assertAllPassed "darwin-preset-dedicated" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      preset = "dedicated";
+      user = "_garimpo-worker";
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      tokenFile = "/etc/garimpo-worker/token";
+    };
+  });
+
+  darwinDedicatedOverrideEval = assertAllPassed "darwin-preset-dedicated-override" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      preset = "dedicated";
+      mode = "agent";
+      alwaysOn = false;
+      maxConcurrency = 4;
+      resources.nice = 5;
+      availabilityGate.enable = true;
+      serverUrl = "https://garimpo.tail174781.ts.net";
+    };
+  });
+
+  darwinWorkstationPresetEval = assertAllPassed "darwin-preset-workstation" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      preset = "workstation";
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      tokenFile = "/etc/garimpo-worker/token";
+    };
+  });
 
   darwinCustomAppGate = pkgs.writeShellApplication {
     name = "custom-darwin-gate-app";
@@ -294,6 +364,13 @@ let
   darwinAgentSvc = darwinAgentCfg.launchd.user.agents.garimpo-worker.serviceConfig;
   darwinDaemonCfg = darwinDaemonEval.config;
   darwinDaemonSvc = darwinDaemonCfg.launchd.daemons.garimpo-worker.serviceConfig;
+  darwinDedicatedCfg = darwinDedicatedPresetEval.config;
+  darwinDedicatedSvc = darwinDedicatedCfg.launchd.daemons.garimpo-worker.serviceConfig;
+  darwinDedicatedOverrideCfg = darwinDedicatedOverrideEval.config;
+  darwinDedicatedOverrideSvc =
+    darwinDedicatedOverrideCfg.launchd.user.agents.garimpo-worker.serviceConfig;
+  darwinWorkstationCfg = darwinWorkstationPresetEval.config;
+  darwinWorkstationSvc = darwinWorkstationCfg.launchd.user.agents.garimpo-worker.serviceConfig;
 
   darwinDefaultPkgName = darwinDefaultPkgEval.config.services.garimpo-worker.package.pname;
 
@@ -388,6 +465,54 @@ let
       in
       builtins.length args.ProgramArguments == 1
     ) "custom-only darwin gate must produce a valid launcher ProgramArguments";
+    assert lib.assertMsg (
+      darwinDedicatedCfg.services.garimpo-worker.mode == "daemon"
+      && darwinDedicatedCfg.services.garimpo-worker.alwaysOn == true
+      && darwinDedicatedCfg.services.garimpo-worker.caffeinatePath == "/usr/bin/caffeinate"
+      && darwinDedicatedCfg.services.garimpo-worker.maxConcurrency == 2
+      && darwinDedicatedCfg.services.garimpo-worker.availabilityGate.enable == false
+    ) "darwin dedicated preset must default to daemon, alwaysOn, concurrency 2, and no gate";
+    assert lib.assertMsg (
+      darwinDedicatedCfg.launchd.user.agents == { }
+      && darwinDedicatedSvc.UserName == "_garimpo-worker"
+      && darwinDedicatedSvc.ProcessType == "Standard"
+      && darwinDedicatedSvc.Nice == 0
+      && darwinDedicatedSvc.LowPriorityIO == false
+      && darwinDedicatedSvc.LowPriorityBackgroundIO == false
+      && darwinDedicatedSvc.KeepAlive == true
+      && !(darwinDedicatedSvc.EnvironmentVariables ? NIX_CONFIG)
+      && !(darwinDedicatedSvc ? StartInterval)
+    ) "darwin dedicated preset must configure an uncapped Standard launchd daemon";
+    assert lib.assertMsg (
+      darwinDedicatedOverrideCfg.services.garimpo-worker.mode == "agent"
+      && darwinDedicatedOverrideCfg.services.garimpo-worker.alwaysOn == false
+      && darwinDedicatedOverrideCfg.services.garimpo-worker.maxConcurrency == 4
+      && darwinDedicatedOverrideCfg.services.garimpo-worker.availabilityGate.enable == true
+      && darwinDedicatedOverrideCfg.launchd.daemons == { }
+      && darwinDedicatedOverrideSvc.ProcessType == "Standard"
+      && darwinDedicatedOverrideSvc.Nice == 5
+      && darwinDedicatedOverrideSvc.KeepAlive == { SuccessfulExit = false; }
+    ) "darwin dedicated preset values must remain overridable";
+    assert lib.assertMsg (
+      darwinWorkstationCfg.services.garimpo-worker.mode == "agent"
+      && darwinWorkstationCfg.services.garimpo-worker.alwaysOn == false
+      && darwinWorkstationCfg.services.garimpo-worker.maxConcurrency == 1
+      && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.enable == true
+      && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.requireAcPower == true
+      && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.minIdleSeconds == 600
+      && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.maxRootDiskPercent == 85
+    ) "darwin workstation preset must default to agent mode with AC, idle, and disk gates";
+    assert lib.assertMsg (
+      darwinWorkstationCfg.launchd.daemons == { }
+      && darwinWorkstationSvc.ProcessType == "Background"
+      && darwinWorkstationSvc.Nice == 19
+      && darwinWorkstationSvc.LowPriorityIO == true
+      && darwinWorkstationSvc.LowPriorityBackgroundIO == true
+      && darwinWorkstationSvc.KeepAlive == { SuccessfulExit = false; }
+      && darwinWorkstationSvc.StartInterval == 300
+      && lib.hasInfix "cores = 4" darwinWorkstationSvc.EnvironmentVariables.NIX_CONFIG
+      && lib.hasInfix "max-jobs = 1" darwinWorkstationSvc.EnvironmentVariables.NIX_CONFIG
+    ) "darwin workstation preset must configure low-priority Background QoS and Nix caps";
     assert lib.assertMsg (lib.all lib.id darwinNegativeChecks) "negative Darwin checks must fail";
     true;
 
@@ -397,6 +522,62 @@ let
   daemonPlist = pkgs.writeText "org.garimpo.worker.daemon.plist" (
     lib.generators.toPlist { escape = true; } darwinDaemonSvc
   );
+  dedicatedDaemonPlist = pkgs.writeText "org.garimpo.worker.dedicated.plist" (
+    lib.generators.toPlist { escape = true; } darwinDedicatedSvc
+  );
+
+  pidWorker = pkgs.writeShellApplication {
+    name = "garimpo-worker";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      printf 'PID=%s\n' "$$"
+      printf 'ARGV:'
+      for arg in "$@"; do
+        printf ' [%s]' "$arg"
+      done
+      printf '\n'
+    '';
+  };
+
+  mockCaffeinate = pkgs.writeShellScript "mock-caffeinate" ''
+    printf '%s\n' "$*" > "$GARIMPO_TEST_DIR/caffeinate.args.tmp"
+    mv "$GARIMPO_TEST_DIR/caffeinate.args.tmp" "$GARIMPO_TEST_DIR/caffeinate.args"
+  '';
+
+  darwinAlwaysOnEval = assertAllPassed "darwin-always-on-runtime" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = pidWorker;
+      preset = "dedicated";
+      mode = "agent";
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      caffeinatePath = toString mockCaffeinate;
+    };
+  });
+
+  darwinMissingCaffeinateEval = assertAllPassed "darwin-missing-caffeinate" (evalDarwin {
+    services.garimpo-worker = {
+      enable = true;
+      package = pidWorker;
+      preset = "dedicated";
+      mode = "agent";
+      serverUrl = "https://garimpo.tail174781.ts.net";
+      caffeinatePath = "/nonexistent/caffeinate";
+    };
+  });
+
+  darwinDedicatedLauncher = builtins.head darwinDedicatedSvc.ProgramArguments;
+  darwinDedicatedOverrideLauncher = builtins.head darwinDedicatedOverrideSvc.ProgramArguments;
+  darwinAlwaysOnLauncher =
+    let
+      agent = darwinAlwaysOnEval.config.launchd.user.agents.garimpo-worker;
+    in
+    builtins.head agent.serviceConfig.ProgramArguments;
+  darwinMissingCaffeinateLauncher =
+    let
+      agent = darwinMissingCaffeinateEval.config.launchd.user.agents.garimpo-worker;
+    in
+    builtins.head agent.serviceConfig.ProgramArguments;
 
   mockPmset = pkgs.writeShellScript "mock-pmset" ''
     if [ -e "$GARIMPO_TEST_DIR/pmset.fail" ]; then
@@ -452,11 +633,52 @@ let
         echo "expect: generated launchd plists are well-formed XML with the required keys"
         xmllint --noout ${agentPlist}
         xmllint --noout ${daemonPlist}
+        xmllint --noout ${dedicatedDaemonPlist}
         grep -qF '<string>org.garimpo.worker</string>' ${agentPlist}
         grep -qF '<string>Background</string>' ${agentPlist}
         grep -qF '<key>StartInterval</key>' ${agentPlist}
         grep -qF '<key>UserName</key>' ${daemonPlist}
         grep -qF '<string>_garimpo-worker</string>' ${daemonPlist}
+        grep -qF '<string>Standard</string>' ${dedicatedDaemonPlist}
+        grep -qF '<key>UserName</key>' ${dedicatedDaemonPlist}
+        grep -qF -- '/usr/bin/caffeinate' ${darwinDedicatedLauncher}
+        if grep -qF -- 'caffeinate' ${darwinDedicatedOverrideLauncher}; then
+          echo "expected alwaysOn = false launcher not to invoke caffeinate" >&2
+          exit 1
+        fi
+
+        caffeinate_dir="$TMPDIR/darwin-caffeinate"
+        caffeinate_home="$TMPDIR/darwin-caffeinate-home"
+        mkdir -p "$caffeinate_dir" "$caffeinate_home"
+        result="$(
+          GARIMPO_TEST_DIR="$caffeinate_dir" HOME="$caffeinate_home" ${darwinAlwaysOnLauncher}
+        )"
+        grep -qF -- '--max-concurrency] [2]' <<<"$result"
+        worker_pid="$(awk -F= '/^PID=/{print $2; exit}' <<<"$result")"
+        if [[ ! "$worker_pid" =~ ^[0-9]+$ ]]; then
+          echo "expected numeric worker PID, got: $worker_pid" >&2
+          exit 1
+        fi
+        for ((i = 0; i < 50; i++)); do
+          if [ -f "$caffeinate_dir/caffeinate.args" ]; then
+            break
+          fi
+          sleep 0.1
+        done
+        if [ ! -f "$caffeinate_dir/caffeinate.args" ]; then
+          echo "expected mock caffeinate to record its arguments" >&2
+          exit 1
+        fi
+        caffeinate_args="$(cat "$caffeinate_dir/caffeinate.args")"
+        if [ "$caffeinate_args" != "-s -i -w $worker_pid" ]; then
+          echo "expected caffeinate args '-s -i -w $worker_pid', got: $caffeinate_args" >&2
+          exit 1
+        fi
+
+        if HOME="$caffeinate_home" ${darwinMissingCaffeinateLauncher} >/dev/null 2>&1; then
+          echo "expected alwaysOn launcher to fail closed when caffeinate is missing" >&2
+          exit 1
+        fi
 
         test_dir="$TMPDIR/darwin-gate"
         fake_home="$TMPDIR/home"
@@ -914,6 +1136,49 @@ let
         };
       });
 
+      nixosDedicatedPresetEval = assertAllPassed "nixos-preset-dedicated" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          preset = "dedicated";
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          tokenFile = "/run/secrets/garimpo-worker-token";
+        };
+      });
+
+      nixosDedicatedOverrideEval = assertAllPassed "nixos-preset-dedicated-override" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          preset = "dedicated";
+          maxConcurrency = 4;
+          resources.cpuWeight = 50;
+          availabilityGate.enable = true;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+        };
+      });
+
+      nixosWorkstationPresetEval = assertAllPassed "nixos-preset-workstation" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          preset = "workstation";
+          serverUrl = "https://garimpo.tail174781.ts.net";
+          tokenFile = "/run/secrets/garimpo-worker-token";
+        };
+      });
+
+      nixosWorkstationOverrideEval = assertAllPassed "nixos-workstation-override" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          preset = "workstation";
+          availabilityGate.maxRootDiskPercent = 75;
+          resources.nice = 10;
+          serverUrl = "https://garimpo.tail174781.ts.net";
+        };
+      });
+
       nixosAlwaysOnCfg = nixosAlwaysOnEval.config;
       nixosAlwaysOnSvc = nixosAlwaysOnCfg.systemd.services.garimpo-worker;
       nixosAlwaysOnSlice = nixosAlwaysOnCfg.systemd.slices.garimpo-worker.sliceConfig;
@@ -921,6 +1186,27 @@ let
       nixosDesktopCfg = nixosDesktopEval.config;
       nixosDesktopSvc = nixosDesktopCfg.systemd.services.garimpo-worker;
       nixosDesktopSlice = nixosDesktopCfg.systemd.slices.garimpo-worker.sliceConfig;
+
+      nixosDedicatedCfg = nixosDedicatedPresetEval.config;
+      nixosDedicatedSvc = nixosDedicatedCfg.systemd.services.garimpo-worker;
+      nixosDedicatedSlice = nixosDedicatedCfg.systemd.slices.garimpo-worker.sliceConfig;
+
+      nixosDedicatedOverrideCfg = nixosDedicatedOverrideEval.config;
+      nixosDedicatedOverrideSvc = nixosDedicatedOverrideCfg.systemd.services.garimpo-worker;
+      nixosDedicatedOverrideSlice =
+        let
+          slice = nixosDedicatedOverrideCfg.systemd.slices.garimpo-worker;
+        in
+        slice.sliceConfig;
+
+      nixosWorkstationCfg = nixosWorkstationPresetEval.config;
+      nixosWorkstationSvc = nixosWorkstationCfg.systemd.services.garimpo-worker;
+      nixosWorkstationSlice = nixosWorkstationCfg.systemd.slices.garimpo-worker.sliceConfig;
+
+      nixosWorkstationOverrideCfg = nixosWorkstationOverrideEval.config;
+      nixosWorkstationOverrideSvc = nixosWorkstationOverrideCfg.systemd.services.garimpo-worker;
+      nixosWorkstationOverrideSlice =
+        nixosWorkstationOverrideCfg.systemd.slices.garimpo-worker.sliceConfig;
 
       nixosDefaultPkgName = nixosDefaultPkgEval.config.services.garimpo-worker.package.pname;
 
@@ -1050,6 +1336,49 @@ let
         assert lib.assertMsg (
           nixosAssertionBaselineEval.config.services.garimpo-worker.enable == true
         ) "nixos assertion baseline must pass";
+        assert lib.assertMsg (
+          nixosDedicatedCfg.services.garimpo-worker.maxConcurrency == 2
+          && nixosDedicatedCfg.services.garimpo-worker.availabilityGate.enable == false
+          && nixosDedicatedCfg.services.garimpo-worker.schedule.enable == false
+          && nixosDedicatedSlice.CPUWeight == 100
+          && nixosDedicatedSlice.IOWeight == 100
+          && nixosDedicatedSvc.serviceConfig.IOSchedulingClass == "best-effort"
+          && nixosDedicatedSvc.serviceConfig.CPUSchedulingPolicy == "other"
+          && nixosDedicatedSvc.serviceConfig.Nice == 0
+          && nixosDedicatedSvc.wantedBy == [ "multi-user.target" ]
+          && !(nixosDedicatedSvc.serviceConfig ? ExecCondition)
+          && !(nixosDedicatedCfg.systemd.timers ? garimpo-worker)
+        ) "nixos dedicated preset must default to always-on, concurrency 2, and full priority";
+        assert lib.assertMsg (
+          nixosDedicatedOverrideCfg.services.garimpo-worker.maxConcurrency == 4
+          && nixosDedicatedOverrideCfg.services.garimpo-worker.availabilityGate.enable == true
+          && nixosDedicatedOverrideSvc.serviceConfig ? ExecCondition
+          && nixosDedicatedOverrideSlice.CPUWeight == 50
+          && nixosDedicatedOverrideSlice.IOWeight == 100
+          && nixosDedicatedOverrideSvc.serviceConfig.Nice == 0
+        ) "nixos dedicated preset values must remain overridable";
+        assert lib.assertMsg (
+          nixosWorkstationCfg.services.garimpo-worker.maxConcurrency == 1
+          && nixosWorkstationCfg.services.garimpo-worker.availabilityGate.enable == true
+          && nixosWorkstationCfg.services.garimpo-worker.availabilityGate.maxRootDiskPercent == 85
+          && nixosWorkstationCfg.services.garimpo-worker.schedule.enable == false
+          && nixosWorkstationSlice.CPUWeight == 10
+          && nixosWorkstationSlice.IOWeight == 10
+          && nixosWorkstationSvc.serviceConfig.IOSchedulingClass == "idle"
+          && nixosWorkstationSvc.serviceConfig.CPUSchedulingPolicy == "idle"
+          && nixosWorkstationSvc.serviceConfig.Nice == 19
+          && nixosWorkstationSvc.serviceConfig ? ExecCondition
+          && nixosWorkstationCfg.systemd.timers ? garimpo-worker
+          && nixosWorkstationCfg.systemd.timers.garimpo-worker.timerConfig.Persistent == false
+        ) "nixos workstation preset must default to low priority behind gate and disk ceiling";
+        assert lib.assertMsg (
+          let
+            gate = nixosWorkstationOverrideCfg.services.garimpo-worker.availabilityGate;
+          in
+          gate.maxRootDiskPercent == 75
+          && nixosWorkstationOverrideSvc.serviceConfig.Nice == 10
+          && nixosWorkstationOverrideSlice.CPUWeight == 10
+        ) "nixos workstation preset values must remain overridable";
         assert lib.assertMsg (lib.all lib.id nixosNegativeChecks) "negative NixOS checks must fail";
         true;
 
@@ -1181,6 +1510,21 @@ let
             grep -qF -- "--attic-token-file] [$creds/attic-token]" <<<"$result"
             grep -qF -- 'GARIMPO_WORKER_LABELS=nix,x86_64-linux' <<<"$result"
             grep -qF -- "GARIMPO_WORKER_TOKEN_FILE=$creds/token" <<<"$result"
+
+            dedicated_result="$(
+              CREDENTIALS_DIRECTORY="$creds" ${nixosDedicatedSvc.serviceConfig.ExecStart}
+            )"
+            grep -qF -- '--max-concurrency] [2]' <<<"$dedicated_result"
+            if grep -qF -- '--gate-cmd]' <<<"$dedicated_result"; then
+              echo "expected nixos dedicated preset launcher to omit --gate-cmd" >&2
+              exit 1
+            fi
+
+            workstation_result="$(
+              CREDENTIALS_DIRECTORY="$creds" ${nixosWorkstationSvc.serviceConfig.ExecStart}
+            )"
+            grep -qF -- '--max-concurrency] [1]' <<<"$workstation_result"
+            grep -qF -- '--gate-cmd]' <<<"$workstation_result"
 
             if ${missingNvidiaGate}; then
               echo "expected gate to fail closed when nvidia-smi is missing" >&2

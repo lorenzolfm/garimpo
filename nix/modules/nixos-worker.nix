@@ -11,7 +11,8 @@ let
   podman = cfg.rootlessPodman;
   res = cfg.resources;
   sched = cfg.schedule;
-  workstationMode = sched.enable || gate.enable;
+  workstationMode =
+    if cfg.preset == null then sched.enable || gate.enable else cfg.preset == "workstation";
 
   common = import ./common.nix { inherit lib; };
 
@@ -349,7 +350,8 @@ in
           defaultText = lib.literalExpression "if workstationMode then 10 else 100";
           description = ''
             cgroup v2 CPUWeight for garimpo-worker.slice (100 for dedicated hosts,
-            10 when schedule or availabilityGate is enabled).
+            10 when schedule or availabilityGate is enabled). workstationMode
+            follows preset when set.
           '';
         };
 
@@ -366,7 +368,8 @@ in
           defaultText = lib.literalExpression "if workstationMode then 10 else 100";
           description = ''
             cgroup v2 IOWeight for garimpo-worker.slice (100 for dedicated hosts,
-            10 when schedule or availabilityGate is enabled).
+            10 when schedule or availabilityGate is enabled). workstationMode
+            follows preset when set.
           '';
         };
 
@@ -617,6 +620,13 @@ in
     };
 
   config = lib.mkIf cfg.enable {
+    services.garimpo-worker = lib.mkMerge [
+      (common.sharedPresetConfig cfg)
+      (lib.mkIf (cfg.preset == "dedicated") {
+        schedule.enable = lib.mkDefault false;
+      })
+    ];
+
     assertions = sharedAssertions ++ [
       {
         assertion = isNonRootUser cfg.user;

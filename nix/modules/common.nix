@@ -139,6 +139,24 @@ let
     {
       enable = lib.mkEnableOption "garimpo-worker CI and fuzzing agent";
 
+      preset = lib.mkOption {
+        type = lib.types.nullOr (
+          lib.types.enum [
+            "dedicated"
+            "workstation"
+          ]
+        );
+        default = null;
+        example = "dedicated";
+        description = ''
+          Role preset applying overridable lib.mkDefault values. "dedicated" is an
+          always-on build and fuzz machine: no availability gate, maxConcurrency 2,
+          and uncapped resource priority. "workstation" is a daily-driver desktop
+          or laptop: low CPU and IO priority behind the availability gate with a
+          root disk ceiling. null keeps every option at its plain default.
+        '';
+      };
+
       package = lib.mkOption {
         type = lib.types.package;
         default = self.packages.${pkgs.stdenv.hostPlatform.system}.garimpo-worker;
@@ -247,6 +265,22 @@ let
         description = "Additional environment variables passed to garimpo-worker.";
       };
     };
+
+  sharedPresetConfig =
+    cfg:
+    lib.mkMerge [
+      (lib.mkIf (cfg.preset == "dedicated") {
+        maxConcurrency = lib.mkDefault 2;
+        availabilityGate.enable = lib.mkDefault false;
+      })
+      (lib.mkIf (cfg.preset == "workstation") {
+        maxConcurrency = lib.mkDefault 1;
+        availabilityGate = {
+          enable = lib.mkDefault true;
+          maxRootDiskPercent = lib.mkDefault 85;
+        };
+      })
+    ];
 
   sharedAssertions =
     cfg:
@@ -571,6 +605,7 @@ let
       tokenMode,
       runtimeInputs ? [ ],
       preLaunch ? "",
+      preExec ? "",
       extraExports ? { },
     }:
     assert lib.assertMsg (isSafeIdentifier name)
@@ -654,6 +689,7 @@ let
       "mkLauncherScript: runtimeInputs must be a list";
     assert lib.assertMsg (builtins.isString preLaunch)
       "mkLauncherScript: preLaunch must be a bash string";
+    assert lib.assertMsg (builtins.isString preExec) "mkLauncherScript: preExec must be a string";
     assert lib.assertMsg (
       builtins.isAttrs extraExports
       && lib.all isEnvVarName (builtins.attrNames extraExports)
@@ -716,6 +752,8 @@ let
           args+=(${lib.escapeShellArg arg})
         '') cfg.extraArgs}
 
+        ${preExec}
+
         exec ${lib.escapeShellArg (lib.getExe cfg.package)} "''${args[@]}"
       '';
     };
@@ -743,6 +781,7 @@ in
     isCpuQuota
     escapeEre
     sharedOptions
+    sharedPresetConfig
     sharedAssertions
     sharedGateOptions
     sharedGateAssertions

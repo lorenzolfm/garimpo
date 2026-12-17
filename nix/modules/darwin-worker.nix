@@ -9,7 +9,8 @@ let
   cfg = config.services.garimpo-worker;
   gate = cfg.availabilityGate;
   res = cfg.resources;
-  workstationMode = cfg.mode == "agent" || gate.enable;
+  workstationMode =
+    if cfg.preset == null then cfg.mode == "agent" || gate.enable else cfg.preset == "workstation";
 
   common = import ./common.nix { inherit lib; };
 
@@ -136,6 +137,14 @@ let
       mkdir -p "$state_dir"
       chmod 700 "$state_dir"
       cd "$state_dir"
+    '';
+    preExec = lib.optionalString cfg.alwaysOn ''
+      caffeinate_bin=${lib.escapeShellArg cfg.caffeinatePath}
+      if [ ! -x "$caffeinate_bin" ]; then
+        echo "garimpo-worker: caffeinate missing or not executable: $caffeinate_bin" >&2
+        exit 1
+      fi
+      "$caffeinate_bin" -s -i -w "$$" </dev/null >/dev/null &
     '';
     extraExports =
       lib.optionalAttrs (res.nixCores != null) {
@@ -268,6 +277,24 @@ in
         description = "Provide Nix and Git on the launchd job PATH.";
       };
 
+      alwaysOn = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = ''
+          Keep the Mac awake while garimpo-worker runs. The launcher starts
+          caffeinate -s -i -w <worker pid> right before exec, so macOS skips idle
+          sleep, and system sleep on AC power, until the worker exits, while the
+          worker stays the launchd job process that receives SIGTERM for draining.
+          Defaults to true when preset = "dedicated".
+        '';
+      };
+
+      caffeinatePath = lib.mkOption {
+        type = lib.types.str;
+        default = "/usr/bin/caffeinate";
+        description = "Absolute path to caffeinate used when alwaysOn is enabled.";
+      };
+
       resources = {
         processType = lib.mkOption {
           type = lib.types.enum [
@@ -283,6 +310,8 @@ in
           description = ''
             launchd ProcessType QoS class ("Standard" on dedicated daemons for
             Performance cores, "Background" on interactive/gated workstations).
+            workstationMode follows preset when set, otherwise it is true in
+            agent mode or when availabilityGate is enabled.
           '';
         };
 
@@ -402,7 +431,30 @@ in
     };
 
   config = lib.mkIf cfg.enable {
+    services.garimpo-worker = lib.mkMerge [
+      (common.sharedPresetConfig cfg)
+      (lib.mkIf (cfg.preset == "dedicated") {
+        mode = lib.mkDefault "daemon";
+        alwaysOn = lib.mkDefault true;
+      })
+      (lib.mkIf (cfg.preset == "workstation") {
+        mode = lib.mkDefault "agent";
+        alwaysOn = lib.mkDefault false;
+        availabilityGate = {
+          requireAcPower = lib.mkDefault true;
+          minIdleSeconds = lib.mkDefault 600;
+        };
+      })
+    ];
+
     assertions = sharedAssertions ++ [
+      {
+        assertion = !cfg.alwaysOn || common.isNonRootHostPath cfg.caffeinatePath;
+        message = ''
+          services.garimpo-worker.caffeinatePath must be a non-root absolute path
+          when alwaysOn is enabled.
+        '';
+      }
       {
         assertion = common.isSafeIdentifier cfg.label;
         message = ''
