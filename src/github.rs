@@ -990,8 +990,12 @@ async fn report_job_check_run_inner(
                 );
                 return Ok(());
             };
-            let conclusion = features::github::conclusion_for(mode, &check_context.job.lifecycle)
-                .unwrap_or_else(|| unreachable!("terminal job lifecycle always has a conclusion"));
+            let conclusion = features::github::conclusion_for_job(
+                mode,
+                &check_context.job,
+                &check_context.summary_json,
+            )
+            .unwrap_or_else(|| unreachable!("terminal job lifecycle always has a conclusion"));
             let raw_state = RawCheckRunState::Completed { started_at, finished_at, conclusion };
             let (title, summary) = features::github::check_run_output_header(check_context);
             let tail = log_tail.unwrap_or(database::queries::ci_runs::LogTail {

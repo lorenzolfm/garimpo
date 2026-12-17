@@ -1032,6 +1032,7 @@ dependencies = [
  "aho-corasick",
  "artifacts",
  "base64",
+ "project_config",
  "prost",
  "prost-types",
  "proto_build",

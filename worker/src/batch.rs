@@ -695,6 +695,7 @@ pub(crate) fn collect_mutation(
     root: &std::path::Path,
     spec: &runner::RunSpec,
     interrupted: bool,
+    allow_missing_outcomes: bool,
 ) -> Result<MutationArtifacts, BatchError> {
     assert_eq!(spec.kind, runner::RunKind::Mutation);
     let (_, _, directory) = validate_spec_layout(spec)?;
@@ -732,7 +733,7 @@ pub(crate) fn collect_mutation(
                 Err(error) => return Err(BatchError::InvalidSpec(error.to_string())),
             }
         },
-        None if interrupted => empty(),
+        None if interrupted || allow_missing_outcomes => empty(),
         None => return Err(BatchError::InvalidSpec("missing outcomes.json".to_owned())),
     };
     let total = match read("mutants.json", artifacts::mutants::OUTCOMES_JSON_BYTES_MAX)? {
@@ -1176,22 +1177,27 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let inventory = dir.join("mutants.json");
         std::fs::write(&inventory, "[{},{}]").unwrap();
-        let partial = crate::batch::collect_mutation(&root, &spec, true).unwrap();
+        let partial = crate::batch::collect_mutation(&root, &spec, true, false).unwrap();
         assert_eq!(partial.total, Some(2));
         assert_eq!(partial.report.total(), 0);
         assert!(partial.outcomes.is_none());
-        assert!(crate::batch::collect_mutation(&root, &spec, false).is_err());
+        assert!(crate::batch::collect_mutation(&root, &spec, false, false).is_err());
+        std::fs::remove_file(&inventory).unwrap();
+        let zero_diff = crate::batch::collect_mutation(&root, &spec, false, true).unwrap();
+        assert_eq!(zero_diff.total, Some(0));
+        assert_eq!(zero_diff.report.total(), 0);
+        assert!(zero_diff.outcomes.is_none());
         let outcomes = dir.join("outcomes.json");
         std::fs::write(&inventory, "[{},").unwrap();
         std::fs::write(&outcomes, r#"{"outcomes":["#).unwrap();
-        let partial = crate::batch::collect_mutation(&root, &spec, true).unwrap();
+        let partial = crate::batch::collect_mutation(&root, &spec, true, false).unwrap();
         assert_eq!(partial.total, None);
         assert_eq!(partial.outcomes.unwrap(), br#"{"outcomes":["#);
-        assert!(crate::batch::collect_mutation(&root, &spec, false).is_err());
+        assert!(crate::batch::collect_mutation(&root, &spec, false, false).is_err());
         std::fs::remove_file(&outcomes).unwrap();
         std::os::unix::fs::symlink(&inventory, &outcomes).unwrap();
         assert!(matches!(
-            crate::batch::collect_mutation(&root, &spec, true),
+            crate::batch::collect_mutation(&root, &spec, true, false),
             Err(crate::batch::BatchError::UnsafePath(_))
         ));
         std::fs::remove_dir_all(root).unwrap();

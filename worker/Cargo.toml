@@ -10,6 +10,7 @@ publish = false
 aho-corasick = { workspace = true }
 artifacts = { workspace = true }
 base64 = { workspace = true }
+project_config = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 runner = { workspace = true }

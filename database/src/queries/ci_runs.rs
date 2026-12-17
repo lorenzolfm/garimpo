@@ -368,6 +368,11 @@ impl JobLifecycle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MutationDiffSpec {
+    pub fail_on_survivor: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRecord {
     pub id: crate::types::JobId,
@@ -385,6 +390,22 @@ pub struct JobRecord {
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+}
+
+impl JobRecord {
+    #[must_use]
+    pub fn mutation_diff_spec(&self) -> Option<MutationDiffSpec> {
+        if self.kind != crate::types::JobKind::Mutation {
+            return None;
+        }
+        let spec = self.spec_json.as_value();
+        if spec.get("mode").and_then(serde_json::Value::as_str) != Some("diff") {
+            return None;
+        }
+        let fail_on_survivor =
+            spec.get("fail_on_survivor").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        Some(MutationDiffSpec { fail_on_survivor })
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -3784,18 +3805,27 @@ pub struct JobCheckContext {
     pub project: crate::queries::ci_projects::Project,
     pub run: RunRecord,
     pub job: JobRecord,
+    pub summary_json: serde_json::Value,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct JobCheckRow {
+    #[diesel(embed)]
+    job: JobRow,
+    summary_json: serde_json::Value,
 }
 
 pub async fn get_job_check_context(
     connection: &mut crate::ReadConnection<'_>,
     job_id: crate::types::JobId,
 ) -> Result<Option<JobCheckContext>, crate::Error> {
-    let job_row: Option<JobRow> = crate::schema::jobs::table
+    let row: Option<JobCheckRow> = crate::schema::jobs::table
         .filter(crate::schema::jobs::id.eq(job_id))
-        .select(JobRow::as_select())
+        .select(JobCheckRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    let Some(job_row) = job_row else {
+    let Some(JobCheckRow { job: job_row, summary_json }) = row else {
         return Ok(None);
     };
     let job = JobRecord::from_row(job_row)?;
@@ -3806,7 +3836,7 @@ pub async fn get_job_check_context(
         .await?;
     let run = RunRecord::from_row(run_row)?;
     let project = crate::queries::ci_projects::get_project(connection, run.project_id).await?;
-    Ok(Some(JobCheckContext { project, run, job }))
+    Ok(Some(JobCheckContext { project, run, job, summary_json }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

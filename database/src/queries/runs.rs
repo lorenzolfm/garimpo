@@ -1068,6 +1068,7 @@ async fn mutation_jobs_by_state(
         .filter(crate::schema::runs::project_id.eq(project_id))
         .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
         .filter(crate::schema::jobs::state.eq_any(states))
+        .filter(crate::schema::runs::trigger_event.ne(crate::types::RunTriggerEvent::PullRequest))
         .distinct_on((crate::schema::jobs::target_id, fallback_name))
         .order((
             crate::schema::jobs::target_id.asc(),

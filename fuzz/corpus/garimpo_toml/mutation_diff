@@ -1,0 +1,20 @@
+[project]
+slug = "sample-proj"
+repo_url = "https://github.com/lorenzolfm/sample"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "mut"
+image = "ghcr.io/lorenzolfm/sample-mut:main"
+tool = "cargo_mutants"
+package = "sample"
+default_duration_seconds = 600
+default_overrun_policy = "allow_overrun"
+cpu_millicores = 2000
+memory_mib = 2048
+
+[mutation_diff]
+enabled = true
+target = "mut"
+timeout_seconds = 300
+fail_on_survivor = false
