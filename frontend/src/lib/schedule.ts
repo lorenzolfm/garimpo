@@ -1,4 +1,7 @@
+import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
+import { workerArchLabel } from "$lib/labels";
+import { workerStatusTone, type WorkerStatusName } from "$lib/machines";
 
 export type BatchKindName = "fuzz" | "mutation";
 export type SlotStatusName = "scheduled" | "active" | "completed" | "cancelled" | "missed";
@@ -37,6 +40,9 @@ export const MUTATION_SHARD_COUNT_DEFAULT = 7;
 export const MUTATION_SHARD_PRESETS = [1, 4, 7, 14] as const;
 export const DURATION_PRESETS_MINUTES = [60, 120, 240, 480] as const;
 export const HOUR_MARKS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22] as const;
+export const CALENDAR_HOURS = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+] as const;
 export const COMMON_TIME_ZONES = [
   "UTC",
   "America/Sao_Paulo",
@@ -78,6 +84,11 @@ function assertNever(value: never): never {
 }
 
 assertInvariant(WEEKDAY_KEYS.length === 7, "WEEKDAY_KEYS must have 7 days");
+assertInvariant(CALENDAR_HOURS.length === 24, "CALENDAR_HOURS must have 24 hours");
+assertInvariant(
+  CALENDAR_HOURS[0] === 0 && CALENDAR_HOURS[CALENDAR_HOURS.length - 1] === 23,
+  "CALENDAR_HOURS must span 0..=23",
+);
 assertInvariant(MATERIALIZE_HORIZON_DAYS > 0, "MATERIALIZE_HORIZON_DAYS must be positive");
 assertInvariant(
   SCHEDULE_DURATION_SECONDS_MIN > 0 &&
@@ -115,7 +126,7 @@ export interface ProjectScheduleOption {
 
 export interface WorkerOption {
   name: string;
-  status: string;
+  status: WorkerStatusName;
   arch: string;
   fuzzCapable: boolean;
   paused: boolean;
@@ -1393,4 +1404,291 @@ export function checkBookingConflicts(
   }
 
   return { ok: true, occurrenceCount: windows.length };
+}
+
+export interface GridCellCoords {
+  dayIndex: number;
+  hourIndex: number;
+}
+
+export interface GridBookingPrefill {
+  repeat: "once";
+  startDate: string;
+  startTime: string;
+  timeZone: string;
+  capacityUnit?: string;
+}
+
+export function gridCellStartMinute(hour: number): number {
+  const safeHour = Number.isFinite(hour) ? Math.max(0, Math.min(23, Math.floor(hour))) : 0;
+  const startMinute = safeHour * 60;
+  assertInvariant(
+    startMinute >= 0 && startMinute < MINUTES_PER_DAY,
+    "gridCellStartMinute must stay within a day",
+  );
+  assertInvariant(startMinute % 60 === 0, "gridCellStartMinute must align to an hour");
+  return startMinute;
+}
+
+export function nextGridCell(
+  dayIndex: number,
+  hourIndex: number,
+  key: string,
+  dayCount = 7,
+  hourCount = CALENDAR_HOURS.length,
+): GridCellCoords | null {
+  if (
+    !Number.isInteger(dayCount) ||
+    dayCount <= 0 ||
+    !Number.isInteger(hourCount) ||
+    hourCount <= 0
+  ) {
+    return null;
+  }
+  if (!Number.isFinite(dayIndex) || !Number.isFinite(hourIndex)) {
+    return null;
+  }
+  const maxDay = dayCount - 1;
+  const maxHour = hourCount - 1;
+  const safeDay = Math.max(0, Math.min(maxDay, Math.floor(dayIndex)));
+  const safeHour = Math.max(0, Math.min(maxHour, Math.floor(hourIndex)));
+  let next: GridCellCoords | null = null;
+  switch (key) {
+    case "ArrowUp":
+      next = { dayIndex: safeDay, hourIndex: Math.max(0, safeHour - 1) };
+      break;
+    case "ArrowDown":
+      next = { dayIndex: safeDay, hourIndex: Math.min(maxHour, safeHour + 1) };
+      break;
+    case "ArrowLeft":
+      next = { dayIndex: Math.max(0, safeDay - 1), hourIndex: safeHour };
+      break;
+    case "ArrowRight":
+      next = { dayIndex: Math.min(maxDay, safeDay + 1), hourIndex: safeHour };
+      break;
+    case "Home":
+      next = { dayIndex: 0, hourIndex: safeHour };
+      break;
+    case "End":
+      next = { dayIndex: maxDay, hourIndex: safeHour };
+      break;
+    default:
+      return null;
+  }
+  assertInvariant(
+    next.dayIndex >= 0 && next.dayIndex < dayCount,
+    "nextGridCell dayIndex must be in bounds",
+  );
+  assertInvariant(
+    next.hourIndex >= 0 && next.hourIndex < hourCount,
+    "nextGridCell hourIndex must be in bounds",
+  );
+  return next;
+}
+
+export function buildGridBookingPrefill(
+  dateKey: string,
+  startMinute: number,
+  browserTimeZone: string,
+  machineFilter: string | null,
+): GridBookingPrefill {
+  assertInvariant(
+    parseDateKey(dateKey) !== null,
+    "buildGridBookingPrefill requires a valid dateKey",
+  );
+  assertInvariant(
+    Number.isInteger(startMinute) && startMinute >= 0 && startMinute < MINUTES_PER_DAY,
+    "buildGridBookingPrefill requires a valid startMinute",
+  );
+  const trimmedTimeZone = browserTimeZone.trim();
+  assertInvariant(
+    isValidIanaTimeZone(trimmedTimeZone),
+    "buildGridBookingPrefill requires a valid IANA time zone",
+  );
+  const prefill: GridBookingPrefill = {
+    repeat: "once",
+    startDate: dateKey.trim(),
+    startTime: formatMinuteOfDay(startMinute),
+    timeZone: trimmedTimeZone,
+  };
+  const trimmedMachine = machineFilter?.trim() ?? "";
+  if (trimmedMachine.length > 0 && isValidCapacityUnit(trimmedMachine)) {
+    prefill.capacityUnit = trimmedMachine;
+  }
+  return prefill;
+}
+
+export type ScheduleQueryPrefill =
+  | { openBooking: false }
+  | {
+      openBooking: true;
+      projectPublicId: string | null;
+      kind: BatchKindName | null;
+    };
+
+export function parseScheduleQueryPrefill(
+  params: URLSearchParams,
+  projects: readonly ProjectScheduleOption[],
+): ScheduleQueryPrefill {
+  const hasBook = params.has("book");
+  const rawBook = params.get("book")?.trim().toLowerCase() ?? "";
+  const explicitDisable = hasBook && (rawBook === "0" || rawBook === "false");
+  if (explicitDisable) {
+    return { openBooking: false };
+  }
+
+  const rawProject = params.get("project")?.trim() ?? "";
+  let projectPublicId: string | null = null;
+  if (rawProject.length > 0) {
+    const lower = rawProject.toLowerCase();
+    const matched = isValidUuid(rawProject)
+      ? projects.find((project) => project.publicId.toLowerCase() === lower)
+      : projects.find((project) => project.slug.toLowerCase() === lower);
+    if (matched) {
+      projectPublicId = matched.publicId;
+    }
+  }
+
+  const rawKind = params.get("kind")?.trim().toLowerCase() ?? "";
+  const kind: BatchKindName | null = rawKind === "fuzz" || rawKind === "mutation" ? rawKind : null;
+
+  const explicitEnable =
+    hasBook && (rawBook === "" || rawBook === "1" || rawBook === "true" || rawBook === "yes");
+
+  if (!explicitEnable && projectPublicId === null && kind === null) {
+    return { openBooking: false };
+  }
+
+  return { openBooking: true, projectPublicId, kind };
+}
+
+export type MachineChoice =
+  { kind: "paired"; name: string; worker: WorkerOption } | { kind: "unpaired"; name: string };
+
+export interface WorkerBadgeChip {
+  tone: StatusTone;
+  label: string;
+}
+
+export function findWorkerByName(
+  workers: readonly WorkerOption[],
+  name: string | null | undefined,
+): WorkerOption | null {
+  const trimmed = name?.trim() ?? "";
+  if (trimmed.length === 0) {
+    return null;
+  }
+  return workers.find((worker) => worker.name.trim() === trimmed) ?? null;
+}
+
+export function buildMachineChoices(
+  workers: readonly WorkerOption[],
+  extraNames: readonly string[] = [],
+  options?: { sort?: boolean },
+): MachineChoice[] {
+  const byName = new Map<string, MachineChoice>();
+  for (const worker of workers) {
+    const trimmed = worker.name.trim();
+    if (trimmed.length > 0 && !byName.has(trimmed)) {
+      byName.set(trimmed, { kind: "paired", name: trimmed, worker });
+    }
+  }
+  for (const rawName of extraNames) {
+    const trimmed = rawName.trim();
+    if (trimmed.length > 0 && !byName.has(trimmed)) {
+      byName.set(trimmed, { kind: "unpaired", name: trimmed });
+    }
+  }
+  const list = [...byName.values()];
+  if (options?.sort) {
+    list.sort((a, b) => a.name.localeCompare(b.name));
+  }
+  assertInvariant(list.length === byName.size, "machine choices must be deduplicated");
+  return list;
+}
+
+export function formatWorkerOptionLabel(choice: MachineChoice): string {
+  assertInvariant(choice.name.trim().length > 0, "MachineChoice name must be non-empty");
+  switch (choice.kind) {
+    case "unpaired":
+      return `${choice.name} · unpaired`;
+    case "paired": {
+      const worker = choice.worker;
+      const parts = [
+        choice.name,
+        worker.status,
+        workerArchLabel(worker.arch),
+        worker.fuzzCapable ? "fuzz" : "no fuzz",
+      ];
+      if (worker.paused) {
+        parts.push("paused");
+      }
+      return parts.join(" · ");
+    }
+    default:
+      return assertNever(choice);
+  }
+}
+
+export function workerMetadataBadges(worker: WorkerOption | null): WorkerBadgeChip[] {
+  if (!worker) {
+    return [{ tone: "neutral", label: "unpaired" }];
+  }
+  const chips: WorkerBadgeChip[] = [
+    { tone: workerStatusTone(worker.status), label: worker.status },
+    { tone: "neutral", label: workerArchLabel(worker.arch) },
+    {
+      tone: worker.fuzzCapable ? "info" : "neutral",
+      label: worker.fuzzCapable ? "fuzz capable" : "no fuzz",
+    },
+  ];
+  if (worker.paused) {
+    chips.push({ tone: "warning", label: "paused" });
+  }
+  assertInvariant(chips.length >= 3, "paired worker badges must include status, arch, and fuzz");
+  return chips;
+}
+
+export function workerBookingWarning(
+  worker: WorkerOption | null,
+  kind: BatchKindName,
+): string | null {
+  if (!worker) {
+    return null;
+  }
+  const issues: string[] = [];
+  switch (worker.status) {
+    case "online":
+      break;
+    case "offline":
+    case "draining":
+    case "revoked":
+      issues.push(`is ${worker.status}`);
+      break;
+    case "unknown":
+      issues.push("has unknown status");
+      break;
+    default:
+      assertNever(worker.status);
+  }
+  if (worker.paused) {
+    issues.push("is paused");
+  }
+  if (kind === "fuzz" && !worker.fuzzCapable) {
+    issues.push("is not fuzz-capable");
+  }
+  if (issues.length === 0) {
+    return null;
+  }
+  assertInvariant(issues.length > 0, "worker booking warning requires at least one issue");
+  const joined =
+    issues.length === 1
+      ? issues[0]
+      : issues.length === 2
+        ? `${issues[0]} and ${issues[1]}`
+        : `${issues.slice(0, -1).join(", ")}, and ${issues[issues.length - 1]}`;
+  return (
+    `Worker ${worker.name.trim()} ${joined}. ` +
+    `Scheduled ${kind} slots may not start until a compatible online worker is available.`
+  );
 }
