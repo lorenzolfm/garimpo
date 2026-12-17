@@ -566,8 +566,8 @@ describe("projects route accessibility", () => {
           projects: [
             {
               id: "1",
-              slug: "ci",
-              repository: "lorenzolfm/ci",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
               githubRepoId: "1001",
               visibility: "public",
               defaultBranch: "main",
@@ -583,8 +583,8 @@ describe("projects route accessibility", () => {
             },
             {
               id: "2",
-              slug: "garimpo",
-              repository: "lorenzolfm/garimpo",
+              slug: "elo",
+              repository: "lorenzolfm/elo",
               githubRepoId: "1002",
               visibility: "public",
               defaultBranch: "main",
@@ -610,8 +610,8 @@ describe("projects route accessibility", () => {
       3,
       "expected one run fieldset per project plus local project mode fieldset",
     );
-    assertProjectFieldset(fieldsets[0], "ci");
-    assertProjectFieldset(fieldsets[1], "garimpo");
+    assertProjectFieldset(fieldsets[0], "garimpo");
+    assertProjectFieldset(fieldsets[1], "elo");
     assert.match(fieldsets[2], /<legend[^>]*>Mode<\/legend>/);
   });
 });

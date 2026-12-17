@@ -115,9 +115,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
 
     let project = control
         .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "ci".to_owned(),
+            slug: "garimpo".to_owned(),
             github_owner: "lorenzolfm".to_owned(),
-            github_repo: "ci".to_owned(),
+            github_repo: "garimpo".to_owned(),
             github_repo_id: 1001,
             installation_id: 2002,
             visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
@@ -756,8 +756,8 @@ installation_id = 9001
 trusted_authors = [\"lorenzolfm\"]
 
 [[projects]]
-slug = \"ci\"
-repo = \"lorenzolfm/ci\"
+slug = \"garimpo\"
+repo = \"lorenzolfm/garimpo\"
 github_repo_id = 4242
 visibility = \"public\"
 default_labels = [\"nix\"]
@@ -786,9 +786,9 @@ default_labels = [\"nix\"]
 
     let denied = control
         .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "ci".to_owned(),
+            slug: "garimpo".to_owned(),
             github_owner: "lorenzolfm".to_owned(),
-            github_repo: "ci".to_owned(),
+            github_repo: "garimpo".to_owned(),
             github_repo_id: 4242,
             installation_id: 9001,
             visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),

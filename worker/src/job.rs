@@ -5221,7 +5221,7 @@ mod tests {
         git(&author, &["commit", "--quiet", "-m", "main diverged"]);
         let base_sha = git(&author, &["rev-parse", "HEAD"]);
 
-        let bare = root.join("lorenzolfm/ci.git");
+        let bare = root.join("lorenzolfm/garimpo.git");
         git(
             &scratch,
             &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
@@ -5236,9 +5236,9 @@ mod tests {
         );
         let project = crate::proto::Project {
             id: 1,
-            slug: "ci".to_owned(),
+            slug: "garimpo".to_owned(),
             github_owner: "lorenzolfm".to_owned(),
-            github_repo: "ci".to_owned(),
+            github_repo: "garimpo".to_owned(),
             github_repo_id: Some(100),
             installation_id: Some(200),
             visibility: i32::from(crate::proto::ProjectVisibility::Private),
@@ -5521,7 +5521,7 @@ mod tests {
         git(&author, &["add", "flake.nix"]);
         git(&author, &["commit", "--quiet", "-m", "flake"]);
         let head_sha = git(&author, &["rev-parse", "HEAD"]);
-        let bare = root.join("lorenzolfm/ci.git");
+        let bare = root.join("lorenzolfm/garimpo.git");
         git(
             &scratch,
             &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
@@ -5539,9 +5539,9 @@ mod tests {
         );
         let project = crate::proto::Project {
             id: 1,
-            slug: "ci".to_owned(),
+            slug: "garimpo".to_owned(),
             github_owner: "lorenzolfm".to_owned(),
-            github_repo: "ci".to_owned(),
+            github_repo: "garimpo".to_owned(),
             github_repo_id: Some(100),
             installation_id: Some(200),
             visibility: i32::from(crate::proto::ProjectVisibility::Private),
