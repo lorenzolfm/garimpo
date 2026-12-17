@@ -658,7 +658,7 @@ fn parse_insight_create(args: &[&str]) -> Result<InsightCreateArgs, UsageError> 
                     "--metric must be one of run_duration_p50, run_duration_p95, \
                      job_duration_p50, job_duration_p95, queue_wait_p50, queue_wait_p95, \
                      worker_utilisation, failure_rate, infra_failure_rate, code_failure_rate, \
-                     flaky_rate",
+                     flaky_rate, mutation_cluster_survivors",
                 )
             })
         })?;

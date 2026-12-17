@@ -1575,7 +1575,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
                 "package": "database",
                 "file": "database/src/queries/insights.rs",
                 "span": {"start": {"line": 68, "column": 9}, "end": {"line": 68, "column": 11}},
-                "function_name": "validate_row",
+                "function_name": "check_bounds",
                 "replacement": "replace && with ||",
                 "genre": null,
                 "diff_path": null,
@@ -1585,7 +1585,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
                 "package": "database",
                 "file": "database/src/queries/insights.rs",
                 "span": {"start": {"line": 91, "column": 12}, "end": {"line": 91, "column": 13}},
-                "function_name": "is_open",
+                "function_name": "check_bounds",
                 "replacement": "delete !",
                 "genre": null,
                 "diff_path": null,
@@ -1864,6 +1864,769 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     };
     assert_eq!(third_sweep.created, 0);
     assert!(third_sweep.skipped >= 2);
+
+    close.close();
+}
+
+#[tokio::test]
+async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_improved() {
+    let test_db = database::testing::test_database().await;
+    let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_300_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now - time::Duration::days(5)));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    *clock.lock().unwrap() = base_now;
+
+    let (client, pg_conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(pg_conn);
+
+    let insert_mutation_report = |run_sha: u32,
+                                  at: time::OffsetDateTime,
+                                  report: serde_json::Value| {
+        let client_ref = &client;
+        async move {
+            let bytes = serde_json::to_vec(&report).unwrap();
+            let tested = i64::try_from(
+                report["caught"].as_u64().unwrap()
+                    + report["unviable"].as_u64().unwrap()
+                    + report["timeout"].as_u64().unwrap()
+                    + u64::try_from(report["missed_mutants"].as_array().unwrap().len()).unwrap(),
+            )
+            .unwrap();
+            let at_secs = f64::from(u32::try_from(at.unix_timestamp()).unwrap());
+            let run_id: i64 = client_ref
+                .query_one(
+                    "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, \
+                     actor, state, version, priority, created_at, started_at, finished_at, \
+                     updated_at) VALUES (uuidv7(), $1, 'schedule', 'refs/heads/main', $2::text, \
+                     'lorenzolfm', 'succeeded', 1, 'low', to_timestamp($3), to_timestamp($3), \
+                     to_timestamp($3), to_timestamp($3)) RETURNING id",
+                    &[&*project_id, &fixed_sha(run_sha).as_str(), &at_secs],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let summary_json = serde_json::json!({
+                "report_path": "mutants/report.json",
+                "tested": tested,
+                "total": tested,
+            })
+            .to_string();
+            let job_id: i64 = client_ref
+                .query_one(
+                    "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch, \
+                     required_labels, spec_json, state, attempt, max_attempts, worker_id, \
+                     lease_id, summary_json, created_at, started_at, finished_at, updated_at) \
+                     VALUES (uuidv7(), $1, 'mutation:workspace', 'mutation', ARRAY[]::text[], \
+                     'x86_64', ARRAY[]::text[], '{}'::jsonb, 'succeeded', 1, 1, $2, 1, \
+                     $3::text::jsonb, to_timestamp($4), to_timestamp($4), to_timestamp($4), \
+                     to_timestamp($4)) RETURNING id",
+                    &[&run_id, &*worker_id, &summary_json, &at_secs],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let art_id: i64 = client_ref
+                .query_one(
+                    "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, \
+                     size_bytes, sha256, metadata_json, created_at) VALUES (uuidv7(), $1, \
+                     'mutation_report', 'mutants/report.json', $2::bigint, \
+                     decode(repeat('ef', 32), 'hex'), '{}'::jsonb, to_timestamp($3)) RETURNING id",
+                    &[&job_id, &i64::try_from(bytes.len()).unwrap(), &at_secs],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            client_ref
+                .execute(
+                    "INSERT INTO job_artifact_payloads (artifact_id, content) VALUES ($1, $2)",
+                    &[&art_id, &bytes],
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    let make_mutant = |pkg: &str, file: &str, line: u32, func: &str, repl: &str, diff: &str| {
+        serde_json::json!({
+            "package": pkg,
+            "file": file,
+            "span": {"start": {"line": line, "column": 5}, "end": {"line": line, "column": 10}},
+            "function_name": func,
+            "replacement": repl,
+            "genre": "BinaryOperator",
+            "diff_path": null,
+            "diff": diff
+        })
+    };
+
+    let initial_report = serde_json::json!({
+        "caught": 20,
+        "unviable": 0,
+        "timeout": 0,
+        "baseline_failed": false,
+        "missed_mutants": [
+            make_mutant(
+                "seal",
+                "seal/src/lib.rs",
+                20,
+                "verify_tag",
+                "replace == with !=",
+                "-a == b\n+a != b"
+            ),
+            make_mutant(
+                "seal",
+                "seal/src/lib.rs",
+                24,
+                "verify_tag",
+                "replace < with <=",
+                "-a < b\n+a <= b"
+            ),
+            make_mutant(
+                "seal",
+                "seal/src/lib.rs",
+                28,
+                "verify_tag",
+                "delete !",
+                "-!ok\n+ok"
+            ),
+            make_mutant(
+                "seal",
+                "seal/src/lib.rs",
+                32,
+                "verify_tag",
+                "replace && with ||",
+                "-a && b\n+a || b"
+            ),
+            make_mutant(
+                "seal",
+                "seal/src/lib.rs",
+                36,
+                "verify_tag",
+                "replace + with -",
+                "-a + b\n+a - b"
+            ),
+            make_mutant(
+                "seal",
+                "seal/src/lib.rs",
+                40,
+                "verify_tag",
+                "replace () with ()",
+                "-tracing::warn!(\"tag mismatch\");\n+();"
+            ),
+            make_mutant(
+                "database",
+                "database/src/queries/insights.rs",
+                50,
+                "check_bounds",
+                "replace > with >=",
+                "-a > b\n+a >= b"
+            ),
+            make_mutant(
+                "database",
+                "database/src/queries/insights.rs",
+                55,
+                "check_bounds",
+                "replace && with ||",
+                "-a && b\n+a || b"
+            ),
+            make_mutant(
+                "database",
+                "database/src/queries/insights.rs",
+                60,
+                "check_bounds",
+                "delete !",
+                "-!valid\n+valid"
+            ),
+            make_mutant(
+                "database",
+                "database/src/error.rs",
+                12,
+                "<impl std::fmt::Display for Error>::fmt",
+                "replace fmt with Ok(Default::default())",
+                "-write!(f, \"err\")\n+Ok(Default::default())"
+            ),
+            make_mutant(
+                "database",
+                "database/src/error.rs",
+                18,
+                "<impl std::fmt::Display for Error>::fmt",
+                "replace fmt with Ok(Default::default())",
+                "-write!(f, \"err2\")\n+Ok(Default::default())"
+            ),
+            make_mutant(
+                "database",
+                "database/src/error.rs",
+                24,
+                "<impl std::fmt::Display for Error>::fmt",
+                "replace fmt with Ok(Default::default())",
+                "-write!(f, \"err3\")\n+Ok(Default::default())"
+            ),
+        ]
+    });
+    insert_mutation_report(9100, base_now - time::Duration::hours(1), initial_report).await;
+
+    let sweep = match database::within(
+        database::Budget::of(1),
+        features::insights::suggest::sweep_project_suggestions(
+            &pool,
+            project_id,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+    .unwrap()
+    {
+        features::insights::suggest::SweepProjectOutcome::Swept(summary) => summary,
+        features::insights::suggest::SweepProjectOutcome::ProjectNotFound => {
+            panic!("project exists")
+        },
+    };
+    assert_eq!(sweep.created, 2);
+
+    let repeat_sweep = match database::within(
+        database::Budget::of(1),
+        features::insights::suggest::sweep_project_suggestions(
+            &pool,
+            project_id,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+    .unwrap()
+    {
+        features::insights::suggest::SweepProjectOutcome::Swept(summary) => summary,
+        features::insights::suggest::SweepProjectOutcome::ProjectNotFound => {
+            panic!("project exists")
+        },
+    };
+    assert_eq!(repeat_sweep.created, 0);
+    assert_eq!(repeat_sweep.updated, 2);
+
+    let insights = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights_filtered(
+            &pool,
+            Some(project_id),
+            Some(database::types::insights::InsightSignalKind::Mutation),
+            false,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(insights.len(), 2);
+
+    let seal_insight = &insights[0];
+    assert!(seal_insight.title.as_str().contains("seal/src/lib.rs::verify_tag"));
+    assert_eq!(
+        seal_insight.target.metric(),
+        database::types::insights::InsightMetric::MutationClusterSurvivors
+    );
+    assert!((seal_insight.baseline_value.get() - 5.0).abs() < 1e-6);
+    assert_eq!(seal_insight.options.as_slice().len(), 3);
+    assert!(seal_insight.options.as_slice()[0].recommended());
+    assert!(seal_insight.options.as_slice()[0].title().contains("behavioral or invariant test"));
+    assert!(seal_insight.options.as_slice()[1].title().contains("Delete dead or unreachable"));
+    assert!(seal_insight.options.as_slice()[2].title().contains(".cargo/mutants.toml"));
+
+    let db_insight = &insights[1];
+    assert!(db_insight.title.as_str().contains("database/src/queries/insights.rs::check_bounds"));
+    assert!((db_insight.baseline_value.get() - 3.0).abs() < 1e-6);
+
+    let opener = RecordingIssueOpener {
+        opened: std::sync::Mutex::new(Vec::new()),
+        next_number: std::sync::atomic::AtomicI32::new(701),
+    };
+    let filed = database::within(
+        database::Budget::of(2),
+        features::insights::handoff_insight_to_github(
+            &pool,
+            Some(&opener),
+            seal_insight.id,
+            Some(0),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(filed, features::insights::HandoffInsightOutcome::Filed { .. }));
+
+    let closed_at = base_now + time::Duration::hours(2);
+    let mut issue_states = std::collections::BTreeMap::new();
+    issue_states.insert(701, features::insights::IssueState::Closed { closed_at });
+    let fetcher = FakeIssueFetcher { states: issue_states };
+
+    let ci_only_at = closed_at + time::Duration::hours(12);
+    let ci_seed = database::queries::performance::SeedCompletedRun {
+        project_id,
+        worker_id,
+        head_sha: fixed_sha(9101),
+        check_name: database::types::JobName::try_from("clippy").unwrap(),
+        job_state: database::types::JobState::Succeeded,
+        exit_code: Some(0),
+        summary_markdown: None,
+        created_at: ci_only_at,
+        started_at: ci_only_at,
+        finished_at: ci_only_at + time::Duration::seconds(30),
+    };
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            let _ =
+                database::queries::performance::seed_completed_run(connection, &ci_seed).await?;
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+
+    *clock.lock().unwrap() = closed_at + time::Duration::days(2);
+    let before_followup = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&fetcher)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(before_followup.started_tracking, 1);
+    assert_eq!(before_followup.evaluated, 0);
+
+    let followup_report = serde_json::json!({
+        "caught": 25,
+        "unviable": 0,
+        "timeout": 0,
+        "baseline_failed": false,
+        "missed_mutants": [
+            make_mutant(
+                "database",
+                "database/src/queries/insights.rs",
+                50,
+                "check_bounds",
+                "replace > with >=",
+                "-a > b\n+a >= b"
+            ),
+            make_mutant(
+                "database",
+                "database/src/queries/insights.rs",
+                55,
+                "check_bounds",
+                "replace && with ||",
+                "-a && b\n+a || b"
+            ),
+            make_mutant(
+                "database",
+                "database/src/queries/insights.rs",
+                60,
+                "check_bounds",
+                "delete !",
+                "-!valid\n+valid"
+            ),
+        ]
+    });
+    insert_mutation_report(9102, closed_at + time::Duration::days(2), followup_report).await;
+
+    *clock.lock().unwrap() = closed_at + time::Duration::days(2) + time::Duration::minutes(5);
+    let after_followup = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&fetcher)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_followup.evaluated, 1);
+
+    let reflected = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights_filtered(
+            &pool,
+            Some(project_id),
+            Some(database::types::insights::InsightSignalKind::Mutation),
+            false,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    let updated_seal = reflected.into_iter().find(|item| item.id == seal_insight.id).unwrap();
+    assert_eq!(updated_seal.lifecycle.state(), database::types::insights::InsightState::Improved);
+    let eval = updated_seal.lifecycle.evaluation().expect("evaluation recorded");
+    assert!((eval.result_value().get() - 0.0).abs() < 1e-6);
+
+    close.close();
+}
+
+#[tokio::test]
+async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle() {
+    let test_db = database::testing::test_database().await;
+    let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_400_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now - time::Duration::days(5)));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    *clock.lock().unwrap() = base_now;
+
+    let (client, pg_conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(pg_conn);
+
+    let make_mutant = |file: &str, line: u32, fn_name: &str, replacement: &str, diff: &str| {
+        serde_json::json!({
+            "package": "seal",
+            "file": file,
+            "span": {"start": {"line": line, "column": 5}, "end": {"line": line, "column": 10}},
+            "function_name": fn_name,
+            "replacement": replacement,
+            "genre": "BinaryOperator",
+            "diff_path": null,
+            "diff": diff
+        })
+    };
+
+    let insert_job = |run_sha: u32,
+                      name: &'static str,
+                      spec_json: serde_json::Value,
+                      created_at: time::OffsetDateTime,
+                      finished_at: time::OffsetDateTime,
+                      report: serde_json::Value| {
+        let client_ref = &client;
+        async move {
+            let bytes = serde_json::to_vec(&report).unwrap();
+            let tested = i64::try_from(
+                report["caught"].as_u64().unwrap()
+                    + report["unviable"].as_u64().unwrap()
+                    + report["timeout"].as_u64().unwrap()
+                    + u64::try_from(report["missed_mutants"].as_array().unwrap().len()).unwrap(),
+            )
+            .unwrap();
+            let created_secs = f64::from(u32::try_from(created_at.unix_timestamp()).unwrap());
+            let finished_secs = f64::from(u32::try_from(finished_at.unix_timestamp()).unwrap());
+            let run_id: i64 = client_ref
+                .query_one(
+                    "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, \
+                     actor, state, version, priority, created_at, started_at, finished_at, \
+                     updated_at) VALUES (uuidv7(), $1, 'schedule', 'refs/heads/main', $2::text, \
+                     'lorenzolfm', 'succeeded', 1, 'low', to_timestamp($3), to_timestamp($3), \
+                     to_timestamp($4), to_timestamp($4)) RETURNING id",
+                    &[&*project_id, &fixed_sha(run_sha).as_str(), &created_secs, &finished_secs],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let summary_json = serde_json::json!({
+                "report_path": "mutants/report.json",
+                "tested": tested,
+                "total": tested,
+            })
+            .to_string();
+            let spec_text = spec_json.to_string();
+            let job_id: i64 = client_ref
+                .query_one(
+                    "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch, \
+                     required_labels, spec_json, state, attempt, max_attempts, worker_id, \
+                     lease_id, summary_json, created_at, started_at, finished_at, updated_at) \
+                     VALUES (uuidv7(), $1, $2::text, 'mutation', ARRAY[]::text[], 'x86_64', \
+                     ARRAY[]::text[], $3::text::jsonb, 'succeeded', 1, 1, $4, 1, \
+                     $5::text::jsonb, to_timestamp($6), to_timestamp($6), to_timestamp($7), \
+                     to_timestamp($7)) RETURNING id",
+                    &[
+                        &run_id,
+                        &name,
+                        &spec_text,
+                        &*worker_id,
+                        &summary_json,
+                        &created_secs,
+                        &finished_secs,
+                    ],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            let art_id: i64 = client_ref
+                .query_one(
+                    "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, \
+                     size_bytes, sha256, metadata_json, created_at) VALUES (uuidv7(), $1, \
+                     'mutation_report', 'mutants/report.json', $2::bigint, decode(repeat('bb', \
+                     32), 'hex'), '{}'::jsonb, to_timestamp($3)) RETURNING id",
+                    &[&job_id, &i64::try_from(bytes.len()).unwrap(), &finished_secs],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            client_ref
+                .execute(
+                    "INSERT INTO job_artifact_payloads (artifact_id, content) VALUES ($1, $2)",
+                    &[&art_id, &bytes],
+                )
+                .await
+                .unwrap();
+        }
+    };
+
+    insert_job(
+        9201,
+        "mutation:workspace",
+        serde_json::json!({"shard_index": 0, "shard_count": 2}),
+        base_now - time::Duration::days(1),
+        base_now - time::Duration::days(1),
+        serde_json::json!({
+            "caught": 5,
+            "unviable": 0,
+            "timeout": 0,
+            "baseline_failed": false,
+            "missed_mutants": [
+                make_mutant(
+                    "seal/src/lib.rs",
+                    10,
+                    "open",
+                    "replace == with !=",
+                    "-a == b\n+a != b",
+                ),
+                make_mutant("seal/src/lib.rs", 12, "open", "replace < with <=", "-a < b\n+a <= b"),
+            ]
+        }),
+    )
+    .await;
+    insert_job(
+        9202,
+        "mutation:workspace",
+        serde_json::json!({"shard_index": 1, "shard_count": 2}),
+        base_now - time::Duration::hours(2),
+        base_now - time::Duration::hours(2),
+        serde_json::json!({
+            "caught": 5,
+            "unviable": 0,
+            "timeout": 0,
+            "baseline_failed": false,
+            "missed_mutants": [
+                make_mutant("seal/src/lib.rs", 20, "open", "delete !", "-!ok\n+ok"),
+                make_mutant(
+                    "seal/src/lib.rs",
+                    24,
+                    "open",
+                    "replace && with ||",
+                    "-a && b\n+a || b",
+                ),
+            ]
+        }),
+    )
+    .await;
+
+    let sweep = database::within(
+        database::Budget::of(1),
+        features::insights::suggest::sweep_project_suggestions(
+            &pool,
+            project_id,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(sweep, features::insights::suggest::SweepProjectOutcome::Swept(_)));
+
+    let insights = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights_filtered(
+            &pool,
+            Some(project_id),
+            Some(database::types::insights::InsightSignalKind::Mutation),
+            false,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(insights.len(), 1);
+    let insight = &insights[0];
+    assert!((insight.baseline_value.get() - 4.0).abs() < 1e-6);
+
+    let opener = RecordingIssueOpener {
+        opened: std::sync::Mutex::new(Vec::new()),
+        next_number: std::sync::atomic::AtomicI32::new(711),
+    };
+    let filed = database::within(
+        database::Budget::of(2),
+        features::insights::handoff_insight_to_github(&pool, Some(&opener), insight.id, Some(0)),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(filed, features::insights::HandoffInsightOutcome::Filed { .. }));
+
+    let closed_at = base_now + time::Duration::hours(1);
+    let mut issue_states = std::collections::BTreeMap::new();
+    issue_states.insert(711, features::insights::IssueState::Closed { closed_at });
+    let fetcher = FakeIssueFetcher { states: issue_states };
+
+    insert_job(
+        9203,
+        "mutation:fast",
+        serde_json::json!({}),
+        closed_at - time::Duration::minutes(30),
+        closed_at + time::Duration::minutes(10),
+        serde_json::json!({
+            "caught": 10,
+            "unviable": 0,
+            "timeout": 0,
+            "baseline_failed": false,
+            "missed_mutants": [
+                make_mutant(
+                    "seal/src/lib.rs",
+                    10,
+                    "open",
+                    "replace == with !=",
+                    "-a == b\n+a != b",
+                ),
+                make_mutant("seal/src/lib.rs", 12, "open", "replace < with <=", "-a < b\n+a <= b"),
+                make_mutant("seal/src/lib.rs", 20, "open", "delete !", "-!ok\n+ok"),
+                make_mutant(
+                    "seal/src/lib.rs",
+                    24,
+                    "open",
+                    "replace && with ||",
+                    "-a && b\n+a || b",
+                ),
+            ]
+        }),
+    )
+    .await;
+
+    insert_job(
+        9204,
+        "mutation:fast",
+        serde_json::json!({}),
+        closed_at + time::Duration::hours(2),
+        closed_at + time::Duration::hours(3),
+        serde_json::json!({
+            "caught": 10,
+            "unviable": 0,
+            "timeout": 0,
+            "baseline_failed": false,
+            "missed_mutants": []
+        }),
+    )
+    .await;
+    insert_job(
+        9205,
+        "mutation:workspace",
+        serde_json::json!({"shard_index": 0, "shard_count": 2}),
+        closed_at + time::Duration::days(1),
+        closed_at + time::Duration::days(1) + time::Duration::minutes(10),
+        serde_json::json!({
+            "caught": 10,
+            "unviable": 0,
+            "timeout": 0,
+            "baseline_failed": false,
+            "missed_mutants": []
+        }),
+    )
+    .await;
+
+    *clock.lock().unwrap() = closed_at + time::Duration::days(2);
+    let partial_reflect = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&fetcher)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(partial_reflect.started_tracking, 1);
+    assert_eq!(partial_reflect.evaluated, 0);
+
+    insert_job(
+        9206,
+        "mutation:workspace",
+        serde_json::json!({"shard_index": 1, "shard_count": 2}),
+        closed_at + time::Duration::days(2) + time::Duration::hours(1),
+        closed_at + time::Duration::days(2) + time::Duration::hours(2),
+        serde_json::json!({
+            "caught": 10,
+            "unviable": 0,
+            "timeout": 0,
+            "baseline_failed": false,
+            "missed_mutants": []
+        }),
+    )
+    .await;
+
+    *clock.lock().unwrap() = closed_at + time::Duration::days(2) + time::Duration::hours(3);
+    let full_reflect = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&fetcher)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(full_reflect.evaluated, 1);
+
+    let after_eval = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights_filtered(
+            &pool,
+            Some(project_id),
+            Some(database::types::insights::InsightSignalKind::Mutation),
+            false,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_eval[0].lifecycle.state(), database::types::insights::InsightState::Improved);
+
+    let recheck_base = closed_at + time::Duration::days(10);
+    insert_job(
+        9207,
+        "mutation:fast",
+        serde_json::json!({}),
+        recheck_base - time::Duration::days(3),
+        recheck_base - time::Duration::days(3),
+        serde_json::json!({
+            "caught": 10,
+            "unviable": 0,
+            "timeout": 0,
+            "baseline_failed": false,
+            "missed_mutants": []
+        }),
+    )
+    .await;
+    insert_job(
+        9208,
+        "mutation:workspace",
+        serde_json::json!({"shard_index": 0, "shard_count": 2}),
+        recheck_base - time::Duration::days(3),
+        recheck_base - time::Duration::days(3),
+        serde_json::json!({
+            "caught": 10,
+            "unviable": 0,
+            "timeout": 0,
+            "baseline_failed": false,
+            "missed_mutants": []
+        }),
+    )
+    .await;
+    insert_job(
+        9209,
+        "mutation:workspace",
+        serde_json::json!({"shard_index": 1, "shard_count": 2}),
+        recheck_base - time::Duration::days(2),
+        recheck_base - time::Duration::days(2),
+        serde_json::json!({
+            "caught": 10,
+            "unviable": 0,
+            "timeout": 0,
+            "baseline_failed": false,
+            "missed_mutants": []
+        }),
+    )
+    .await;
+
+    *clock.lock().unwrap() = recheck_base;
+    let recheck = database::within(
+        database::Budget::of(3),
+        features::insights::reflect_once(&pool, Some(&fetcher)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recheck.rechecked, 1);
+    assert_eq!(recheck.regressed, 0);
 
     close.close();
 }

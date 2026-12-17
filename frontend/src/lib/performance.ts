@@ -28,6 +28,7 @@ const METRIC_SCOPES = {
   infra_failure_rate: ALL_SCOPE_KINDS,
   code_failure_rate: ALL_SCOPE_KINDS,
   flaky_rate: ALL_SCOPE_KINDS,
+  mutation_cluster_survivors: ["project"],
 } as const satisfies Record<string, readonly InsightScopeKind[]>;
 
 export type InsightMetricName = keyof typeof METRIC_SCOPES;
@@ -426,11 +427,29 @@ export function formatPercent(ratio: number | null): string {
   return `${(Math.max(0, ratio) * 100).toFixed(1)}%`;
 }
 
+export function isCountMetric(metric: InsightMetricName): boolean {
+  return metric === "mutation_cluster_survivors";
+}
+
+export function formatSurvivorCount(value: number | null): string {
+  if (value === null || !Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  const rounded = Math.round(value);
+  return rounded === 1 ? "1 survivor" : `${rounded} survivors`;
+}
+
 export function formatMetricValue(metric: InsightMetricName, value: number | null): string {
   if (value === null) {
     return "—";
   }
-  return isRatioMetric(metric) ? formatPercent(value) : formatSeconds(value);
+  if (isRatioMetric(metric)) {
+    return formatPercent(value);
+  }
+  if (isCountMetric(metric)) {
+    return formatSurvivorCount(value);
+  }
+  return formatSeconds(value);
 }
 
 export function formatDeltaPercent(
@@ -449,6 +468,9 @@ export function formatDeltaPercent(
   }
   if (baseline === 0) {
     if (result === 0) return "0.0%";
+    if (isCountMetric(metric)) {
+      return `+${Math.round(result)}`;
+    }
     if (!isRatioMetric(metric)) {
       return `+${formatSeconds(result)}`;
     }
@@ -494,6 +516,8 @@ export function metricLabel(metric: InsightMetricName): string {
       return "Code failure rate";
     case "flaky_rate":
       return "Flaky check rate";
+    case "mutation_cluster_survivors":
+      return "Mutation cluster survivors";
   }
 }
 

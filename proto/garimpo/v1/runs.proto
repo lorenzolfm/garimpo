@@ -378,6 +378,25 @@ message GetMutationReportRequest {
   uint32 offset = 2;
 }
 
+enum MutationPriorityTier {
+  MUTATION_PRIORITY_TIER_UNSPECIFIED = 0;
+  MUTATION_PRIORITY_TIER_STANDARD = 1;
+  MUTATION_PRIORITY_TIER_CORE = 2;
+  MUTATION_PRIORITY_TIER_SECURITY = 3;
+  MUTATION_PRIORITY_TIER_CONFIGURED = 4;
+}
+
+message MutantKindCount {
+  string kind = 1;
+  uint32 count = 2;
+}
+
+message MutationExclusionHelper {
+  string exclude_re = 1;
+  string mutants_toml_snippet = 2;
+  string skip_attribute_snippet = 3;
+}
+
 message SurvivingMutant {
   string file = 1;
   uint32 line = 2;
@@ -386,6 +405,27 @@ message SurvivingMutant {
   string replacement = 5;
   optional string diff = 6;
   bool newly_missed = 7;
+  optional string package = 8;
+  optional string kind = 9;
+  optional string cosmetic_reason = 10;
+  optional string exclude_re = 11;
+  optional string mutants_toml_snippet = 12;
+}
+
+message SurvivingMutantCluster {
+  string package = 1;
+  string file = 2;
+  optional string function_name = 3;
+  uint32 survivor_count = 4;
+  uint32 newly_missed_count = 5;
+  MutationPriorityTier priority_tier = 6;
+  uint32 priority_score = 7;
+  bool cosmetic = 8;
+  repeated string cosmetic_reasons = 9;
+  repeated MutantKindCount mutant_kinds = 10;
+  repeated string sample_diffs = 11;
+  MutationExclusionHelper exclusion = 12;
+  repeated SurvivingMutant mutants = 13;
 }
 
 message GetMutationReportResponse {
@@ -398,4 +438,8 @@ message GetMutationReportResponse {
   repeated SurvivingMutant survivors = 7;
   optional uint32 next_offset = 8;
   uint64 newly_missed = 9;
+  repeated SurvivingMutantCluster actionable_clusters = 10;
+  repeated SurvivingMutantCluster cosmetic_clusters = 11;
+  uint64 actionable_survivors = 12;
+  uint64 cosmetic_survivors = 13;
 }

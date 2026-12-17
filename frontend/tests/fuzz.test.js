@@ -28,6 +28,8 @@ let http;
 let origin;
 /** @type {Record<string, any>} */
 let fuzzLib;
+/** @type {Record<string, any>} */
+let mutantsLib;
 
 let mutationJobs = 1;
 /** @type {bigint[]} */
@@ -279,6 +281,34 @@ before(async () => {
     },
     GetMutationReport: ({ request }) => {
       reportRequests.push(request.jobId);
+      const isFirstPage = request.offset === 0;
+      const primarySurvivor = {
+        file: "src/lib.rs",
+        line: isFirstPage ? 17 : 22,
+        column: 3,
+        functionName: "add",
+        replacement: "-",
+        diff: "-a+b\n+a-b <script>alert(1)</script>",
+        newlyMissed: isFirstPage,
+        package: "elo",
+        kind: "BinaryOperator",
+        excludeRe: `^src/lib\\.rs:${isFirstPage ? 17 : 22}:3:`,
+        mutantsTomlSnippet: `exclude_re = [\n  '^src/lib\\.rs:${isFirstPage ? 17 : 22}:3:',\n]`,
+      };
+      const cosmeticSurvivor = {
+        file: "src/error.rs",
+        line: 9,
+        column: 5,
+        functionName: "<impl std::fmt::Display for Error>::fmt",
+        replacement: "Ok(Default::default())",
+        diff: '-write!(f, "boom")\n+Ok(Default::default())',
+        newlyMissed: false,
+        package: "elo",
+        kind: "FnValue",
+        cosmeticReason: "Display / Debug formatting",
+        excludeRe: "^src/error\\.rs:9:5:",
+        mutantsTomlSnippet: "exclude_re = [\n  '^src/error\\.rs:9:5:',\n]",
+      };
       return {
         caught: 12n,
         missed: 2n,
@@ -287,18 +317,60 @@ before(async () => {
         total: 29n,
         previousRunId: 41n,
         newlyMissed: 1n,
-        nextOffset: request.offset === 0 ? 1 : undefined,
-        survivors: [
-          {
-            file: "src/lib.rs",
-            line: request.offset === 0 ? 17 : 22,
-            column: 3,
-            functionName: "add",
-            replacement: "-",
-            diff: "-a+b\n+a-b <script>alert(1)</script>",
-            newlyMissed: request.offset === 0,
-          },
-        ],
+        nextOffset: isFirstPage ? 1 : undefined,
+        survivors: [primarySurvivor],
+        actionableSurvivors: isFirstPage ? 1n : 0n,
+        cosmeticSurvivors: isFirstPage ? 1n : 0n,
+        actionableClusters: isFirstPage
+          ? [
+              {
+                package: "elo",
+                file: "src/lib.rs",
+                functionName: "add",
+                survivorCount: 1,
+                newlyMissedCount: 1,
+                priorityTier: 3,
+                priorityScore: 28,
+                cosmetic: false,
+                cosmeticReasons: [],
+                mutantKinds: [{ kind: "BinaryOperator", count: 1 }],
+                sampleDiffs: [primarySurvivor.diff],
+                exclusion: {
+                  excludeRe: "src/lib\\.rs:.*add",
+                  mutantsTomlSnippet: "exclude_re = [\n  'src/lib\\.rs:.*add',\n]",
+                  skipAttributeSnippet: "#[mutants::skip]",
+                },
+                mutants: [primarySurvivor],
+              },
+            ]
+          : [],
+        cosmeticClusters: isFirstPage
+          ? [
+              {
+                package: "elo",
+                file: "src/error.rs",
+                functionName: "<impl std::fmt::Display for Error>::fmt",
+                survivorCount: 1,
+                newlyMissedCount: 0,
+                priorityTier: 1,
+                priorityScore: 3,
+                cosmetic: true,
+                cosmeticReasons: ["Display / Debug formatting"],
+                mutantKinds: [{ kind: "FnValue", count: 1 }],
+                sampleDiffs: [cosmeticSurvivor.diff],
+                exclusion: {
+                  excludeRe: "src/error\\.rs:.*<impl std::fmt::Display for Error>::fmt",
+                  mutantsTomlSnippet: [
+                    "exclude_re = [",
+                    "  'src/error\\.rs:.*<impl std::fmt::Display for Error>::fmt',",
+                    "]",
+                  ].join("\n"),
+                  skipAttributeSnippet: "#[mutants::skip]",
+                },
+                mutants: [cosmeticSurvivor],
+              },
+            ]
+          : [],
       };
     },
     GetRunFuzzSummary: ({ request }) => {
@@ -548,6 +620,7 @@ before(async () => {
   });
 
   http = createHttpServer(vite.middlewares);
+  mutantsLib = await vite.ssrLoadModule("/src/lib/mutants.ts");
   http.listen(0, "127.0.0.1");
   await once(http, "listening");
   const address = /** @type {import("node:net").AddressInfo} */ (http.address());
@@ -651,15 +724,71 @@ describe("mutation results UI", () => {
       }
       assert.match(html, /18 \/ 29 tested/);
       assert.match(html, /1 new since run #41/);
+      assert.match(html, /1 actionable · 1 likely cosmetic/);
+      assert.match(html, /Security/);
+      assert.match(html, /src\/lib\.rs::add/);
+      assert.match(html, /BinaryOperator ×1/);
       assert.match(html, /src\/lib.rs:17:3/);
       assert.match(html, /a-b &lt;script/);
       assert.doesNotMatch(html, /<script>alert/);
+      assert.match(html, /Likely cosmetic \/ review for exclusion \(1\)/);
+      assert.match(html, /Display \/ Debug formatting/);
+      assert.match(html, /Copy \.cargo\/mutants\.toml/);
+      assert.match(html, /Copy #\[mutants::skip\]/);
       assert.match(html, /Next survivors/);
       const next = await visit(`${path}?mutants=103&offset=1`);
       const second = await next.text();
       assert.match(second, /src\/lib.rs:22:3/);
       assert.doesNotMatch(second, /Next survivors/);
     }
+  });
+
+  it("clusters fallback flat survivors and formats exclusion helpers cleanly", () => {
+    const helper = mutantsLib.buildClusterExclusionHelper(
+      "database/src/error.rs",
+      "<impl Display for RowError<'a>>::fmt",
+    );
+    assert.match(
+      helper.excludeRe,
+      /^\^database\/src\/error\\\.rs:\.\*<impl Display for RowError<'a>>::fmt$/,
+    );
+    assert.match(helper.mutantsTomlSnippet, /^exclude_re = \[\n  "/);
+    assert.equal(helper.skipAttributeSnippet, "#[mutants::skip]");
+
+    const resolved = mutantsLib.resolveMutationClusters({
+      caught: 5n,
+      missed: 2n,
+      timeout: 0n,
+      unviable: 0n,
+      newlyMissed: 1n,
+      actionableSurvivors: 0n,
+      cosmeticSurvivors: 0n,
+      actionableClusters: [],
+      cosmeticClusters: [],
+      survivors: [
+        {
+          file: "seal/src/lib.rs",
+          line: 10,
+          column: 4,
+          functionName: "open",
+          replacement: "replace == with !=",
+          newlyMissed: true,
+        },
+        {
+          file: "seal/src/lib.rs",
+          line: 14,
+          column: 4,
+          functionName: "open",
+          replacement: "delete !",
+          newlyMissed: false,
+        },
+      ],
+    });
+    assert.equal(resolved.actionable.length, 1);
+    assert.equal(resolved.actionableCount, 2);
+    assert.equal(resolved.actionable[0].packageName, "seal");
+    assert.equal(resolved.actionable[0].newlyMissedCount, 1);
+    assert.equal(resolved.cosmetic.length, 0);
   });
 });
 

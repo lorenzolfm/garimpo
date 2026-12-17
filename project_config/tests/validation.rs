@@ -1114,3 +1114,67 @@ fn validates_mutation_diff_defaults_bounds_and_target_references() {
         );
     }
 }
+
+#[test]
+fn validates_mutation_triage_priority_path_prefixes() {
+    let default_cfg = project_config::parse(minimal_mutation_config()).unwrap();
+    let empty: &[String] = &[];
+    assert_eq!(default_cfg.mutation_triage().priority_path_prefixes(), empty);
+
+    let valid_input = format!(
+        "{}\n[mutation_triage]\npriority_path_prefixes = [\"seal/\", \"auth/src/verify.rs\"]\n",
+        minimal_mutation_config(),
+    );
+    let valid_cfg = project_config::parse(&valid_input).unwrap();
+    assert_eq!(
+        valid_cfg.mutation_triage().priority_path_prefixes(),
+        &["seal", "auth/src/verify.rs"],
+    );
+
+    let duplicate_input = format!(
+        "{}\n[mutation_triage]\npriority_path_prefixes = [\"seal\", \"seal/\"]\n",
+        minimal_mutation_config(),
+    );
+    let duplicate_err = project_config::parse(&duplicate_input).unwrap_err();
+    assert_eq!(
+        duplicate_err.into_vec(),
+        vec![project_config::ValidationError::DuplicatePriorityPathPrefix {
+            path: String::from("mutation_triage.priority_path_prefixes[1]"),
+            prefix: String::from("seal"),
+        }],
+    );
+
+    let over_len = "a".repeat(project_config::PRIORITY_PATH_PREFIX_MAX_LEN + 1);
+    for bad in ["", "/", "/abs/path", "a//b", "a/./b", "a/../b", "has space", &over_len] {
+        let input = format!(
+            "{}\n[mutation_triage]\npriority_path_prefixes = [\"{bad}\"]\n",
+            minimal_mutation_config(),
+        );
+        let error = project_config::parse(&input).unwrap_err();
+        assert_eq!(
+            error.into_vec(),
+            vec![project_config::ValidationError::InvalidPriorityPathPrefix {
+                path: String::from("mutation_triage.priority_path_prefixes[0]"),
+                value: bad.to_owned(),
+            }],
+            "priority path prefix {bad:?}",
+        );
+    }
+
+    let too_many: Vec<String> = (0..=project_config::PRIORITY_PATH_PREFIXES_MAX)
+        .map(|index| format!("\"crate_{index}/src\""))
+        .collect();
+    let overflow_input = format!(
+        "{}\n[mutation_triage]\npriority_path_prefixes = [{}]\n",
+        minimal_mutation_config(),
+        too_many.join(", "),
+    );
+    let overflow_err = project_config::parse(&overflow_input).unwrap_err();
+    assert_eq!(
+        overflow_err.into_vec(),
+        vec![project_config::ValidationError::TooManyPriorityPathPrefixes {
+            count: project_config::PRIORITY_PATH_PREFIXES_MAX + 1,
+            max: project_config::PRIORITY_PATH_PREFIXES_MAX,
+        }],
+    );
+}

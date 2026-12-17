@@ -231,15 +231,94 @@ pub fn evaluate_weekly_recheck(
     current
 }
 
+async fn measure_mutation_cluster_on_connection(
+    connection: &mut database::ReadConnection<'_>,
+    project_id: database::types::ProjectId,
+    fingerprint: Option<&database::types::insights::InsightFingerprint>,
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+) -> Result<crate::performance::TargetMeasurement, database::Error> {
+    assert!(window_end >= window_start);
+    let jobs = database::queries::runs::completed_mutation_jobs_in_window(
+        connection,
+        project_id,
+        window_start,
+        window_end,
+    )
+    .await?;
+    if jobs.is_empty() {
+        return Ok(crate::performance::TargetMeasurement::NoSamples);
+    }
+    let priority_config = database::queries::projects::get_by_id(connection, project_id)
+        .await?
+        .as_ref()
+        .map_or_default(crate::mutants::PriorityConfig::from_project_row);
+    let required_target_ids: Vec<database::types::TargetId> =
+        database::queries::projects::list_targets_for_project(connection, project_id)
+            .await?
+            .into_iter()
+            .filter(|target| target.enabled && target.kind == database::types::JobKind::Mutation)
+            .map(|target| target.id)
+            .collect();
+    let aggregated =
+        crate::mutants::aggregate_mutation_jobs(connection, &jobs, &required_target_ids).await?;
+    if aggregated.evaluated_reports == 0 {
+        return Ok(crate::performance::TargetMeasurement::NoSamples);
+    }
+
+    let clustered = crate::mutants::cluster_survivors(
+        &aggregated.missed_mutants,
+        &std::collections::BTreeSet::new(),
+        &priority_config,
+    );
+    let remaining_survivors = if let Some(fp) = fingerprint {
+        if let Some(found) = clustered.actionable.iter().find(|cluster| cluster.fingerprint == *fp)
+        {
+            found.survivor_count
+        } else {
+            if !aggregated.complete_cycle {
+                return Ok(crate::performance::TargetMeasurement::NoSamples);
+            }
+            0
+        }
+    } else {
+        if !aggregated.complete_cycle {
+            return Ok(crate::performance::TargetMeasurement::NoSamples);
+        }
+        clustered.actionable_survivor_count
+    };
+    let value = database::types::insights::MetricValue::try_new(
+        database::types::insights::InsightMetric::MutationClusterSurvivors,
+        f64::from(remaining_survivors),
+    )
+    .unwrap_or_else(|_| unreachable!("u32 fits non-negative finite MutationClusterSurvivors"));
+    let sample_count = database::types::NonNegativeInteger::try_from(
+        i32::try_from(aggregated.evaluated_reports).unwrap_or(i32::MAX),
+    )
+    .unwrap_or_else(|_| unreachable!("positive capped i32 fits NonNegativeInteger"));
+    Ok(crate::performance::TargetMeasurement::Measured { value, sample_count })
+}
+
 async fn measure_target_on_connection(
     connection: &mut database::ReadConnection<'_>,
     project_id: database::types::ProjectId,
+    fingerprint: Option<&database::types::insights::InsightFingerprint>,
     target: &database::types::insights::InsightTarget,
     window_start: time::OffsetDateTime,
     window_end: time::OffsetDateTime,
 ) -> Result<crate::performance::TargetMeasurement, database::Error> {
     assert!(window_end >= window_start);
     let metric = target.metric();
+    if metric == database::types::insights::InsightMetric::MutationClusterSurvivors {
+        return measure_mutation_cluster_on_connection(
+            connection,
+            project_id,
+            fingerprint,
+            window_start,
+            window_end,
+        )
+        .await;
+    }
     let needs_runs = matches!(
         metric,
         database::types::insights::InsightMetric::RunDurationP50
@@ -325,6 +404,7 @@ pub async fn create_insight_for_project(
         let (baseline_value, baseline_sample_count) = match measure_target_on_connection(
             connection,
             project.id,
+            None,
             &cloned.target,
             window_start,
             window_end,
@@ -790,6 +870,7 @@ pub async fn reflect_once(
                 } = measure_target_on_connection(
                     connection,
                     insight.project_id,
+                    insight.fingerprint.as_ref(),
                     &insight.target,
                     insight.tracking_started_at,
                     now,
@@ -836,8 +917,17 @@ pub async fn reflect_once(
             )
             .await?;
             for insight in due {
-                let recent_start =
-                    (now - insight.reflect_window_days.duration()).max(insight.tracking_started_at);
+                let lookback = if insight.target.metric()
+                    == database::types::insights::InsightMetric::MutationClusterSurvivors
+                {
+                    insight
+                        .reflect_window_days
+                        .duration()
+                        .max(time::Duration::days(WEEKLY_RECHECK_DAYS))
+                } else {
+                    insight.reflect_window_days.duration()
+                };
+                let recent_start = (now - lookback).max(insight.tracking_started_at);
                 if now <= recent_start {
                     continue;
                 }
@@ -847,6 +937,7 @@ pub async fn reflect_once(
                 } = measure_target_on_connection(
                     connection,
                     insight.project_id,
+                    insight.fingerprint.as_ref(),
                     &insight.target,
                     recent_start,
                     now,

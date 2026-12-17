@@ -66,6 +66,9 @@ pub enum ValidationError {
     TooManyScopeArgs { path: String, count: usize, max: usize },
     OutOfBounds { path: String, value: u32, min: u32, max: u32 },
     UnknownMutationDiffTarget { path: String, value: String },
+    TooManyPriorityPathPrefixes { count: usize, max: usize },
+    InvalidPriorityPathPrefix { path: String, value: String },
+    DuplicatePriorityPathPrefix { path: String, prefix: String },
 }
 
 const ERROR_VALUE_PREVIEW_BYTES_MAX: usize = 64;
@@ -173,6 +176,22 @@ impl std::fmt::Display for ValidationError {
                 formatter,
                 "{path} {:?} must reference a declared mutation_targets entry",
                 preview_value(value),
+            ),
+            Self::TooManyPriorityPathPrefixes { count, max } => write!(
+                formatter,
+                "mutation_triage.priority_path_prefixes has {count} entries, exceeding maximum \
+                 {max}",
+            ),
+            Self::InvalidPriorityPathPrefix { path, value } => write!(
+                formatter,
+                "{path} {:?} must be a valid relative path prefix of at most {} bytes",
+                preview_value(value),
+                crate::validate::PRIORITY_PATH_PREFIX_MAX_LEN,
+            ),
+            Self::DuplicatePriorityPathPrefix { path, prefix } => write!(
+                formatter,
+                "{path} duplicates priority path prefix {:?}",
+                preview_value(prefix),
             ),
         }
     }
