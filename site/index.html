@@ -42,7 +42,7 @@
         </a>
       </div>
     </header>
-    <main id="main">
+    <main id="main" tabindex="-1">
       <section class="hero" aria-labelledby="title">
         <img class="landscape" src="mine.webp" width="1536" height="1024" alt=""
           fetchpriority="high" />
@@ -139,28 +139,28 @@
             <div class="example">
               <div class="file">parser <span>Example run</span></div>
               <div class="output" aria-live="polite">
-                <pre data-step="checks"><b>PR #42</b>  Update packet parser
+                <pre id="checks-example"><b>PR #42</b>  Update packet parser
 
 <span>✓</span> Build
 <span>✓</span> Unit tests
 <span>✓</span> Lint
 
 <span>✓ garimpo / all</span></pre>
-                <pre data-step="fuzzing"><b>01:00</b>  Fuzzing · packet
+                <pre id="fuzzing-example"><b>01:00</b>  Fuzzing · packet
 
 <strong>Crash</strong>  Packet parser · line 18
 index out of bounds
 length 2, index 2
 
 <b>Saved input</b>  0x00 0x02</pre>
-                <pre data-step="mutations"><b>03:00</b>  Mutation testing
+                <pre id="mutations-example"><b>03:00</b>  Mutation testing
 
 Packet parser · line 12
 <strong>- if len &lt; HEADER_SIZE</strong>
 <span>+ if len &lt;= HEADER_SIZE</span>
 
 <b>Missed</b>  All tests passed</pre>
-                <pre data-step="insights"><b>Issue #43</b>  Packet length
+                <pre id="insights-example"><b>Issue #43</b>  Packet length
 
 <span>✓</span> rejects_short_packet
 <span>✓</span> accepts_exact_header
@@ -195,26 +195,30 @@ Missed mutations   1 → 0
           <div class="files">
             <details open>
               <summary>projects.toml</summary>
-              <p>Declare the repository on the server. Give the GitHub App access to it.</p>
-              <pre><code>[[projects]]
+              <p>Give the GitHub App access to the repository. Replace the example owner and
+                login with yours. The login must also be in the server’s
+                <code>GITHUB_TRUSTED_SENDERS</code> list.</p>
+              <pre translate="no"><code>[[projects]]
 slug = "parser"
-repo = "your-org/parser"</code></pre>
+repo = "your-org/parser"
+trusted_authors = ["your-login"]</code></pre>
             </details>
             <details>
               <summary>ci.toml</summary>
               <p>Run the repository’s test script on a Linux worker.</p>
-              <pre><code>[nix]
+              <pre translate="no"><code>[nix]
 systems = ["x86_64-linux"]
 
 [[steps]]
 name = "test"
+arch = "x86_64-linux"
 command = ["./scripts/test"]</code></pre>
             </details>
             <details>
               <summary>garimpo.toml</summary>
               <p>This example uses the current Rust mutation testing integration.
                 Set a time budget for each target, then choose slots in the Schedule view.</p>
-              <pre><code>[project]
+              <pre translate="no"><code>[project]
 slug = "parser"
 repo_url = "https://github.com/your-org/parser"
 default_branch = "main"

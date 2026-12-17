@@ -5,4 +5,4 @@ COPY --chown=101:101 --chmod=0444 styles.css /usr/share/nginx/html/styles.css
 COPY --chown=101:101 --chmod=0444 app.js /usr/share/nginx/html/app.js
 COPY --chown=101:101 --chmod=0444 favicon.svg /usr/share/nginx/html/favicon.svg
 COPY --chown=101:101 --chmod=0444 mine.webp /usr/share/nginx/html/mine.webp
-COPY fonts/ /usr/share/nginx/html/fonts/
+COPY --chmod=a=rX fonts/*.woff2 /usr/share/nginx/html/fonts/
