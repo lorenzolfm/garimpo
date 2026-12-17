@@ -10,6 +10,7 @@ import {
   type BatchKindChoice,
   type DaysOfWeek,
   type Schedule,
+  type ShardCycleCoverage,
   type Slot,
 } from "$lib/proto/garimpo/v1/schedules";
 import {
@@ -29,14 +30,17 @@ import {
   hasAnyDaySelected,
   isValidCapacityUnit,
   isValidIanaTimeZone,
+  isValidMutationShardCount,
   isValidUuid,
   parseJobBudgetSeconds,
+  parseJobShard,
   stripJobKindPrefix,
   type BatchKindName,
   type DaysOfWeekValue,
   type ProjectConfigState,
   type ProjectScheduleOption,
   type ScheduleView,
+  type ShardCycleCoverageView,
   type SlotDetailView,
   type SlotJobView,
   type SlotRunView,
@@ -183,6 +187,65 @@ function requirePositiveId(id: bigint, entity: string): string {
   return id.toString();
 }
 
+function shardCoverageView(
+  coverage: ShardCycleCoverage | undefined,
+  schedulePublicId: string,
+): ShardCycleCoverageView | null {
+  if (coverage === undefined) {
+    return null;
+  }
+  if (!isValidMutationShardCount(coverage.shardCount)) {
+    throw new InvalidResponseError(
+      `Schedule ${schedulePublicId} has out-of-range shard_coverage.shard_count`,
+    );
+  }
+  if (
+    !Number.isInteger(coverage.nextShard) ||
+    coverage.nextShard < 0 ||
+    coverage.nextShard >= coverage.shardCount
+  ) {
+    throw new InvalidResponseError(
+      `Schedule ${schedulePublicId} has out-of-range shard_coverage.next_shard`,
+    );
+  }
+  if (
+    !Number.isInteger(coverage.recentSlotsCount) ||
+    coverage.recentSlotsCount < 0 ||
+    coverage.recentSlotsCount > coverage.shardCount
+  ) {
+    throw new InvalidResponseError(
+      `Schedule ${schedulePublicId} has out-of-range shard_coverage.recent_slots_count`,
+    );
+  }
+  if (coverage.coveredShards.length > coverage.recentSlotsCount) {
+    throw new InvalidResponseError(
+      `Schedule ${schedulePublicId} shard_coverage.covered_shards exceeds recent_slots_count`,
+    );
+  }
+  const seen = new Set<number>();
+  const covered: number[] = [];
+  for (const shard of coverage.coveredShards) {
+    if (!Number.isInteger(shard) || shard < 0 || shard >= coverage.shardCount) {
+      throw new InvalidResponseError(
+        `Schedule ${schedulePublicId} has out-of-range shard_coverage.covered_shards`,
+      );
+    }
+    if (seen.has(shard)) {
+      throw new InvalidResponseError(
+        `Schedule ${schedulePublicId} has duplicate shard_coverage.covered_shards`,
+      );
+    }
+    seen.add(shard);
+    covered.push(shard);
+  }
+  return {
+    shardCount: coverage.shardCount,
+    nextShard: coverage.nextShard,
+    recentSlotsCount: coverage.recentSlotsCount,
+    coveredShards: covered,
+  };
+}
+
 export function scheduleView(schedule: Schedule): ScheduleView {
   const daysOfWeek = daysOfWeekView(schedule.daysOfWeek);
   if (!hasAnyDaySelected(daysOfWeek)) {
@@ -206,11 +269,44 @@ export function scheduleView(schedule: Schedule): ScheduleView {
       `Schedule ${schedule.publicId} has out-of-range duration_seconds`,
     );
   }
+  const kind = batchKindName(schedule.kind);
+  const shardCount = schedule.shardCount ?? null;
+  const nextShard = schedule.nextShard ?? null;
+  const shardCoverage = shardCoverageView(schedule.shardCoverage, schedule.publicId);
+  if ((shardCount === null) !== (nextShard === null)) {
+    throw new InvalidResponseError(
+      `Schedule ${schedule.publicId} shard_count and next_shard disagree`,
+    );
+  }
+  if (kind === "fuzz") {
+    if (shardCount !== null || shardCoverage !== null) {
+      throw new InvalidResponseError(
+        `Fuzz schedule ${schedule.publicId} must not include sharding fields`,
+      );
+    }
+  } else {
+    if (shardCount === null || nextShard === null || shardCoverage === null) {
+      throw new InvalidResponseError(
+        `Mutation schedule ${schedule.publicId} is missing sharding fields`,
+      );
+    }
+    if (!isValidMutationShardCount(shardCount)) {
+      throw new InvalidResponseError(`Schedule ${schedule.publicId} has out-of-range shard_count`);
+    }
+    if (!Number.isInteger(nextShard) || nextShard < 0 || nextShard >= shardCount) {
+      throw new InvalidResponseError(`Schedule ${schedule.publicId} has out-of-range next_shard`);
+    }
+    if (shardCoverage.shardCount !== shardCount || shardCoverage.nextShard !== nextShard) {
+      throw new InvalidResponseError(
+        `Schedule ${schedule.publicId} shard_coverage disagrees with shard_count or next_shard`,
+      );
+    }
+  }
   return {
     publicId: schedule.publicId,
     projectPublicId: schedule.projectPublicId,
     projectSlug: schedule.projectSlug,
-    kind: batchKindName(schedule.kind),
+    kind,
     capacityUnit: schedule.capacityUnit,
     daysOfWeek,
     startMinuteOfDay: schedule.startMinuteOfDay,
@@ -219,6 +315,9 @@ export function scheduleView(schedule: Schedule): ScheduleView {
     enabled: schedule.enabled,
     createdAt: iso(schedule.createdAt),
     updatedAt: iso(schedule.updatedAt),
+    shardCount,
+    nextShard,
+    shardCoverage,
   };
 }
 
@@ -243,6 +342,31 @@ export function slotView(slot: Slot): SlotView {
   if ((status === "scheduled" || status === "missed") && runId !== null) {
     throw new InvalidResponseError(`Slot ${slot.publicId} in status ${status} cannot have run_id`);
   }
+  const kind = batchKindName(slot.kind);
+  const shardIndex = slot.shardIndex ?? null;
+  const shardCount = slot.shardCount ?? null;
+  if ((shardIndex === null) !== (shardCount === null)) {
+    throw new InvalidResponseError(`Slot ${slot.publicId} shard_index and shard_count disagree`);
+  }
+  if (shardCount !== null) {
+    if (kind !== "mutation") {
+      throw new InvalidResponseError(`Non-mutation slot ${slot.publicId} cannot have a shard`);
+    }
+    if (runId === null) {
+      throw new InvalidResponseError(`Unstarted slot ${slot.publicId} cannot have a shard`);
+    }
+    if (!isValidMutationShardCount(shardCount)) {
+      throw new InvalidResponseError(`Slot ${slot.publicId} has out-of-range shard_count`);
+    }
+    if (
+      shardIndex === null ||
+      !Number.isInteger(shardIndex) ||
+      shardIndex < 0 ||
+      shardIndex >= shardCount
+    ) {
+      throw new InvalidResponseError(`Slot ${slot.publicId} has out-of-range shard_index`);
+    }
+  }
   return {
     publicId: slot.publicId,
     projectPublicId: slot.projectPublicId,
@@ -250,7 +374,7 @@ export function slotView(slot: Slot): SlotView {
     schedulePublicId,
     scheduleDate,
     scheduleTimeZone: slot.scheduleTimeZone ?? null,
-    kind: batchKindName(slot.kind),
+    kind,
     capacityUnit: slot.capacityUnit,
     startsAt,
     endsAt,
@@ -261,6 +385,8 @@ export function slotView(slot: Slot): SlotView {
     hasCrashedJob: slot.hasCrashedJob,
     createdAt: iso(slot.createdAt),
     updatedAt: iso(slot.updatedAt),
+    shardIndex,
+    shardCount,
   };
 }
 
@@ -292,6 +418,7 @@ function slotJobView(job: DomainJob): SlotJobView {
     maxAttempts: job.maxAttempts,
     exitCode: job.exitCode ?? null,
     budgetSeconds: parseJobBudgetSeconds(job.specJson),
+    shard: parseJobShard(job.specJson),
     startedAt: iso(job.startedAt),
     stoppingAt: iso(job.stoppingAt),
     finishedAt: iso(job.finishedAt),
@@ -379,6 +506,27 @@ export async function listSchedules(): Promise<ScheduleView[]> {
   return response.schedules.map(scheduleView);
 }
 
+export async function listProjectMutationSchedules(
+  projectPublicId: string,
+): Promise<ScheduleView[]> {
+  invariant(
+    isValidUuid(projectPublicId),
+    "listProjectMutationSchedules requires a valid project UUID",
+  );
+  const client = schedules();
+  const response = await unary(client, client.listSchedules, {
+    projectPublicId,
+    includeDisabled: true,
+    limit: SCHEDULES_LIMIT,
+  });
+  if (response.schedules.length > SCHEDULES_LIMIT) {
+    throw new InvalidResponseError(
+      `ListSchedules returned ${response.schedules.length} schedules for limit ${SCHEDULES_LIMIT}`,
+    );
+  }
+  return response.schedules.map(scheduleView).filter((schedule) => schedule.kind === "mutation");
+}
+
 async function listSlotsRange(startDate: Date, endDate: Date): Promise<SlotView[]> {
   const startMs = startDate.getTime();
   const endMs = endDate.getTime();
@@ -463,6 +611,7 @@ export interface CreateScheduleInput {
   timeZone: string;
   durationSeconds: number;
   enabled: boolean;
+  shardCount?: number | null;
 }
 
 export async function createSchedule(
@@ -485,6 +634,12 @@ export async function createSchedule(
       input.durationSeconds <= SCHEDULE_DURATION_SECONDS_MAX,
     "createSchedule requires durationSeconds in 1..86400",
   );
+  if (input.shardCount !== undefined && input.shardCount !== null) {
+    invariant(
+      input.kind === "mutation" && isValidMutationShardCount(input.shardCount),
+      "createSchedule requires shardCount in 1..31 for mutation schedules",
+    );
+  }
   const client = schedules();
   const response = await unary(
     client,
@@ -498,6 +653,10 @@ export async function createSchedule(
       timeZone: input.timeZone,
       durationSeconds: input.durationSeconds,
       enabled: input.enabled,
+      shardCount:
+        input.kind === "mutation" && input.shardCount !== undefined && input.shardCount !== null
+          ? input.shardCount
+          : undefined,
     },
     { metadata: authMetadata(token) },
   );
@@ -519,6 +678,7 @@ export interface UpdateScheduleInput {
   timeZone: string;
   durationSeconds: number;
   enabled: boolean;
+  shardCount?: number | null;
 }
 
 export async function updateSchedule(
@@ -541,6 +701,12 @@ export async function updateSchedule(
       input.durationSeconds <= SCHEDULE_DURATION_SECONDS_MAX,
     "updateSchedule requires durationSeconds in 1..86400",
   );
+  if (input.shardCount !== undefined && input.shardCount !== null) {
+    invariant(
+      input.kind === "mutation" && isValidMutationShardCount(input.shardCount),
+      "updateSchedule requires shardCount in 1..31 for mutation schedules",
+    );
+  }
   const client = schedules();
   const response = await unary(
     client,
@@ -554,6 +720,10 @@ export async function updateSchedule(
       timeZone: input.timeZone,
       durationSeconds: input.durationSeconds,
       enabled: input.enabled,
+      shardCount:
+        input.kind === "mutation" && input.shardCount !== undefined && input.shardCount !== null
+          ? input.shardCount
+          : undefined,
     },
     { metadata: authMetadata(token) },
   );

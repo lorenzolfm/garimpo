@@ -1187,11 +1187,26 @@ impl crate::grpc::whole::public::RunsService for Runs {
         Ok(tonic::Response::new(crate::proto::ListMutationJobsResponse {
             jobs: jobs
                 .iter()
-                .map(|job| crate::proto::MutationJob {
-                    job_id: *job.id,
-                    run_id: *job.run_id,
-                    target: job.spec_json["target"].as_str().unwrap_or(&job.name).to_owned(),
-                    state: proto_job_state(job.state),
+                .map(|job| {
+                    let shard = features::mutants::job_shard(job);
+                    let shard_index = shard.map(|value| {
+                        u32::try_from(value.index().get()).unwrap_or_else(|_| {
+                            unreachable!("MutationShardIndex is non-negative and fits in u32")
+                        })
+                    });
+                    let shard_count = shard.map(|value| {
+                        u32::try_from(value.count().get()).unwrap_or_else(|_| {
+                            unreachable!("MutationShardCount is positive and fits in u32")
+                        })
+                    });
+                    crate::proto::MutationJob {
+                        job_id: *job.id,
+                        run_id: *job.run_id,
+                        target: job.spec_json["target"].as_str().unwrap_or(&job.name).to_owned(),
+                        state: proto_job_state(job.state),
+                        shard_index,
+                        shard_count,
+                    }
                 })
                 .collect(),
         }))

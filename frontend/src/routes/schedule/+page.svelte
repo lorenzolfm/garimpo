@@ -2,6 +2,7 @@
   import { enhance } from "$app/forms";
   import { goto, invalidate } from "$app/navigation";
   import { onMount, untrack } from "svelte";
+  import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
   import SlotBookingForm, {
     type BookingFormMode,
     type BookingFormValues,
@@ -27,6 +28,7 @@
     formatDateTimeInZone,
     formatDaysOfWeekSummary,
     formatMinuteOfDay,
+    formatShardLabel,
     formatSliceDuration,
     formatSlotTimeRange,
     formatWeekRangeLabel,
@@ -55,6 +57,7 @@
   const scheduleColumns: DataTableColumns = [
     { label: "Project" },
     { label: "Kind" },
+    { label: "Shards" },
     { label: "Cadence" },
     { label: "Start" },
     { label: "Duration" },
@@ -422,6 +425,7 @@
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
         {#each nextUp.running as activeSlot (activeSlot.publicId)}
           {@const diffTz = isDifferentTimeZone(activeSlot.scheduleTimeZone, browserTimeZone)}
+          {@const activeShardLabel = formatShardLabel(activeSlot.shardIndex, activeSlot.shardCount)}
           <a
             href={jumpToSlotHref(activeSlot)}
             data-sveltekit-reset="false"
@@ -441,8 +445,16 @@
               </span>
               <span class="font-mono text-xs text-fg-secondary">on {activeSlot.capacityUnit}</span>
             </div>
-            <p class="text-sm font-semibold text-fg-primary">
-              {activeSlot.projectSlug} · {batchKindLabel(activeSlot.kind)}
+            <p class="flex flex-wrap items-center gap-2 text-sm font-semibold text-fg-primary">
+              <span>{activeSlot.projectSlug} · {batchKindLabel(activeSlot.kind)}</span>
+              {#if activeShardLabel}
+                <span
+                  class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2 py-0.5
+                         font-mono text-[11px] font-medium text-violet-200"
+                >
+                  {activeShardLabel}
+                </span>
+              {/if}
             </p>
             <p class="font-mono text-xs text-fg-secondary">
               {formatDateTimeInZone(activeSlot.startsAt, browserTimeZone)} ({formatSlotTimeRange(
@@ -465,6 +477,7 @@
         {#if nextUp.next}
           {@const upcoming = nextUp.next}
           {@const diffTz = isDifferentTimeZone(upcoming.scheduleTimeZone, browserTimeZone)}
+          {@const upcomingShardLabel = formatShardLabel(upcoming.shardIndex, upcoming.shardCount)}
           <a
             href={jumpToSlotHref(upcoming)}
             data-sveltekit-reset="false"
@@ -478,8 +491,16 @@
               </span>
               <span class="font-mono text-xs text-fg-secondary">on {upcoming.capacityUnit}</span>
             </div>
-            <p class="text-sm font-semibold text-fg-primary">
-              {upcoming.projectSlug} · {batchKindLabel(upcoming.kind)}
+            <p class="flex flex-wrap items-center gap-2 text-sm font-semibold text-fg-primary">
+              <span>{upcoming.projectSlug} · {batchKindLabel(upcoming.kind)}</span>
+              {#if upcomingShardLabel}
+                <span
+                  class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2 py-0.5
+                         font-mono text-[11px] font-medium text-violet-200"
+                >
+                  {upcomingShardLabel}
+                </span>
+              {/if}
             </p>
             <p class="font-mono text-xs text-fg-secondary">
               {formatDateTimeInZone(upcoming.startsAt, browserTimeZone)} ({formatSlotTimeRange(
@@ -636,6 +657,13 @@
             <td class="px-4 py-3 font-medium text-fg-primary">{schedule.projectSlug}</td>
             <td class="px-4 py-3 font-mono text-xs uppercase text-fg-secondary">
               {schedule.kind}
+            </td>
+            <td class="px-4 py-3">
+              {#if schedule.shardCoverage}
+                <ShardCoverageBar coverage={schedule.shardCoverage} compact />
+              {:else}
+                <span class="font-mono text-xs text-fg-muted">—</span>
+              {/if}
             </td>
             <td class="px-4 py-3 text-xs text-fg-primary">
               {formatDaysOfWeekSummary(schedule.daysOfWeek)}

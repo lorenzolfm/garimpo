@@ -402,11 +402,17 @@ async fn apply(
             else {
                 return Ok(WriteOutcome::NotFound("project not found"));
             };
+            let kind = match req.kind {
+                database::types::BatchKind::Fuzz => crate::schedules::ScheduleKindRequest::Fuzz,
+                database::types::BatchKind::Mutation => {
+                    crate::schedules::ScheduleKindRequest::Mutation { shard_count: None }
+                },
+            };
             let outcome = crate::schedules::create_schedule_in_tx(
                 connection,
                 &crate::schedules::CreateScheduleRequest {
                     project_public_id: project.public_id,
-                    kind: req.kind,
+                    kind,
                     capacity_unit: req.capacity_unit.clone(),
                     days_of_week: req.days_of_week,
                     start_minute_of_day: req.start_minute_of_day,

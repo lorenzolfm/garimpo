@@ -142,6 +142,7 @@ before(async () => {
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const { ControlService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
   const { RunsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
+  const { SchedulesService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/schedules.ts");
 
   register(AdminService, {
     WhoAmI: ({ metadata }) => {
@@ -222,6 +223,46 @@ before(async () => {
     },
   });
 
+  register(SchedulesService, {
+    ListSchedules: ({ request }) => {
+      assert.equal(request.projectPublicId, projectPublicId);
+      return {
+        schedules: [
+          {
+            publicId: "01950000-0000-7000-8000-000000000777",
+            projectPublicId,
+            projectSlug: slug,
+            kind: 2,
+            capacityUnit: "homelab-1",
+            daysOfWeek: {
+              monday: true,
+              tuesday: true,
+              wednesday: true,
+              thursday: true,
+              friday: true,
+              saturday: true,
+              sunday: true,
+            },
+            startMinuteOfDay: 120,
+            timeZone: "UTC",
+            durationSeconds: 7200,
+            enabled: true,
+            createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+            updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
+            shardCount: 7,
+            nextShard: 4,
+            shardCoverage: {
+              shardCount: 7,
+              nextShard: 4,
+              recentSlotsCount: 5,
+              coveredShards: [0, 1, 2, 3, 6],
+            },
+          },
+        ],
+      };
+    },
+  });
+
   register(RunsService, {
     ListMutationJobs: ({ request }) => {
       assert.ok(request.scope.projectId === 7n || request.scope.runId === 43n);
@@ -231,6 +272,8 @@ before(async () => {
           runId: 43n,
           target: `elo-mutants-${index}`,
           state: 11,
+          shardIndex: 3,
+          shardCount: 7,
         })),
       };
     },
@@ -600,6 +643,12 @@ describe("mutation results UI", () => {
       const html = await response.text();
       assert.equal(response.status, 200);
       assert.match(html, /Incomplete/);
+      assert.match(html, /shard 3\/7/);
+      if (path.endsWith("/mutants")) {
+        assert.match(html, /Mutation shard rotation/);
+        assert.match(html, /5\/7 shards in last 5 slots/);
+        assert.match(html, /next shard 4\/7/);
+      }
       assert.match(html, /18 \/ 29 tested/);
       assert.match(html, /1 new since run #41/);
       assert.match(html, /src\/lib.rs:17:3/);

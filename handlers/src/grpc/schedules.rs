@@ -39,11 +39,45 @@ const fn proto_days_of_week(mask: database::types::DaysOfWeekMask) -> crate::pro
     }
 }
 
+fn proto_shard_coverage(
+    coverage: &features::schedules::ShardCycleCoverage,
+) -> crate::proto::ShardCycleCoverage {
+    let shard_count = u32::try_from(coverage.shard_count.get())
+        .unwrap_or_else(|_| unreachable!("MutationShardCount is positive and fits in u32"));
+    let next_shard = u32::try_from(coverage.next_shard.get())
+        .unwrap_or_else(|_| unreachable!("MutationShardIndex is non-negative and fits in u32"));
+    let recent_slots_count = u32::from(coverage.recent_slots_count);
+    assert!(next_shard < shard_count);
+    assert!(recent_slots_count <= shard_count);
+    assert!(coverage.covered_shards.len() <= usize::from(coverage.recent_slots_count));
+    let covered_shards = coverage
+        .covered_shards
+        .iter()
+        .map(|index| {
+            let value = u32::try_from(index.get()).unwrap_or_else(|_| {
+                unreachable!("MutationShardIndex is non-negative and fits in u32")
+            });
+            assert!(value < shard_count);
+            value
+        })
+        .collect();
+    crate::proto::ShardCycleCoverage { shard_count, next_shard, recent_slots_count, covered_shards }
+}
+
 fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Schedule {
     let start_minute_of_day = u32::try_from(view.schedule.start_minute_of_day.get())
         .unwrap_or_else(|_| unreachable!("MinuteOfDay is non-negative and fits in u32"));
     let duration_seconds = u32::try_from(view.schedule.duration_seconds.get())
         .unwrap_or_else(|_| unreachable!("ScheduleDurationSeconds is positive and fits in u32"));
+    let shard = view.schedule.mutation_shard();
+    let shard_count = shard.map(|value| {
+        u32::try_from(value.count().get())
+            .unwrap_or_else(|_| unreachable!("MutationShardCount is positive and fits in u32"))
+    });
+    let next_shard = shard.map(|value| {
+        u32::try_from(value.index().get())
+            .unwrap_or_else(|_| unreachable!("MutationShardIndex is non-negative and fits in u32"))
+    });
     crate::proto::Schedule {
         public_id: view.schedule.public_id.to_string(),
         project_public_id: view.project_public_id.to_string(),
@@ -57,10 +91,22 @@ fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Sch
         enabled: view.schedule.enabled,
         created_at: Some(crate::grpc::timestamp(view.schedule.created_at)),
         updated_at: Some(crate::grpc::timestamp(view.schedule.updated_at)),
+        shard_count,
+        next_shard,
+        shard_coverage: view.shard_coverage.as_deref().map(proto_shard_coverage),
     }
 }
 
 fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
+    let shard = view.slot.mutation_shard();
+    let shard_index = shard.map(|value| {
+        u32::try_from(value.index().get())
+            .unwrap_or_else(|_| unreachable!("MutationShardIndex is non-negative and fits in u32"))
+    });
+    let shard_count = shard.map(|value| {
+        u32::try_from(value.count().get())
+            .unwrap_or_else(|_| unreachable!("MutationShardCount is positive and fits in u32"))
+    });
     crate::proto::Slot {
         public_id: view.slot.public_id.to_string(),
         project_public_id: view.project_public_id.to_string(),
@@ -79,6 +125,8 @@ fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
         created_at: Some(crate::grpc::timestamp(view.slot.created_at)),
         updated_at: Some(crate::grpc::timestamp(view.slot.updated_at)),
         run_id: view.slot.run_id.map(|id| *id),
+        shard_index,
+        shard_count,
     }
 }
 
@@ -140,6 +188,36 @@ fn parse_duration_seconds(
     })?;
     database::types::ScheduleDurationSeconds::new(narrow)
         .map_err(|error| tonic::Status::invalid_argument(format!("duration_seconds: {error}")))
+}
+
+fn parse_shard_count(
+    raw: Option<u32>,
+) -> Result<Option<database::types::MutationShardCount>, tonic::Status> {
+    raw.map(|value| {
+        let narrow = i16::try_from(value)
+            .map_err(|_| tonic::Status::invalid_argument("shard_count: must be within 1..=31"))?;
+        database::types::MutationShardCount::new(narrow)
+            .map_err(|error| tonic::Status::invalid_argument(format!("shard_count: {error}")))
+    })
+    .transpose()
+}
+
+fn parse_schedule_kind(
+    kind: database::types::BatchKind,
+    raw_shard_count: Option<u32>,
+) -> Result<features::schedules::ScheduleKindRequest, tonic::Status> {
+    let shard_count = parse_shard_count(raw_shard_count)?;
+    match (kind, shard_count) {
+        (database::types::BatchKind::Fuzz, None) => {
+            Ok(features::schedules::ScheduleKindRequest::Fuzz)
+        },
+        (database::types::BatchKind::Fuzz, Some(_)) => Err(tonic::Status::invalid_argument(
+            "shard_count: only supported for mutation schedules",
+        )),
+        (database::types::BatchKind::Mutation, shard_count) => {
+            Ok(features::schedules::ScheduleKindRequest::Mutation { shard_count })
+        },
+    }
 }
 
 fn parse_capacity_unit(raw: &str) -> Result<database::types::CapacityUnitId, tonic::Status> {
@@ -362,10 +440,12 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             "time_zone": req.time_zone,
             "duration_seconds": req.duration_seconds,
             "enabled": req.enabled,
+            "shard_count": req.shard_count,
         });
         self.run_admin_write(&metadata, "CreateSchedule", &audit_body, || async {
             let project_public_id =
                 crate::grpc::domain::parse_uuid("project_public_id", &req.project_public_id)?;
+            let schedule_kind = parse_schedule_kind(kind, req.shard_count)?;
             let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
             let days_of_week = parse_days_of_week(&req.days_of_week)?;
             let start_minute_of_day = parse_minute_of_day(req.start_minute_of_day)?;
@@ -375,7 +455,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 &self.state.database,
                 features::schedules::CreateScheduleRequest {
                     project_public_id,
-                    kind,
+                    kind: schedule_kind,
                     capacity_unit,
                     days_of_week,
                     start_minute_of_day,
@@ -434,9 +514,11 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             "time_zone": req.time_zone,
             "duration_seconds": req.duration_seconds,
             "enabled": req.enabled,
+            "shard_count": req.shard_count,
         });
         self.run_admin_write(&metadata, "UpdateSchedule", &audit_body, || async {
             let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
+            let schedule_kind = parse_schedule_kind(kind, req.shard_count)?;
             let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
             let days_of_week = parse_days_of_week(&req.days_of_week)?;
             let start_minute_of_day = parse_minute_of_day(req.start_minute_of_day)?;
@@ -446,7 +528,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 &self.state.database,
                 features::schedules::UpdateScheduleRequest {
                     public_id,
-                    kind,
+                    kind: schedule_kind,
                     capacity_unit,
                     days_of_week,
                     start_minute_of_day,

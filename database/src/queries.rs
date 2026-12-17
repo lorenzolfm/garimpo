@@ -120,6 +120,16 @@ pub(crate) mod sql_functions {
             time_zone: crate::schema::sql_types::IanaTimeZone,
         ) -> diesel::sql_types::Array<diesel::sql_types::Timestamptz>;
     }
+
+    diesel::define_sql_function! {
+        #[sql_name = "recent_schedule_shards"]
+        fn recent_schedule_shards(
+            target_schedule_id: diesel::sql_types::BigInt,
+            target_shard_count: diesel::sql_types::Nullable<
+                crate::schema::sql_types::MutationShardCount,
+            >,
+        ) -> diesel::sql_types::Array<diesel::sql_types::SmallInt>;
+    }
 }
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {

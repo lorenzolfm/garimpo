@@ -3,6 +3,11 @@ pub enum Scope {
     Run(database::types::RunId),
 }
 
+#[must_use]
+pub fn job_shard(job: &database::queries::runs::JobRow) -> Option<database::types::MutationShard> {
+    database::types::MutationShard::from_spec_json(&job.spec_json)
+}
+
 pub async fn list_jobs(
     pool: &database::Pool,
     scope: Scope,
