@@ -1,0 +1,108 @@
+pub fn run(data: &[u8]) {
+    let Ok(raw) = std::str::from_utf8(data) else {
+        return;
+    };
+    match project_config::parse(raw) {
+        Ok(config) => {
+            let fuzz_count = config.fuzz_targets().len();
+            let mutation_count = config.mutation_targets().len();
+            let total = fuzz_count.saturating_add(mutation_count);
+            assert!(total >= 1);
+            assert!(total <= project_config::TARGETS_MAX);
+
+            let project = config.project();
+            assert_ne!(project.slug(), "");
+            assert!(project.slug().len() <= project_config::SLUG_MAX_LEN);
+            assert!(project.repo_url().starts_with("https://"));
+            assert!(project.repo_url().len() <= project_config::REPO_URL_MAX_LEN);
+            assert_ne!(project.default_branch(), "");
+            assert!(project.default_branch().len() <= project_config::BRANCH_MAX_LEN);
+            if let Some(description) = project.description() {
+                assert!(description.len() <= project_config::DESCRIPTION_MAX_LEN);
+                assert_ne!(description.trim(), "");
+            }
+            if let Some(normalized) = project_config::normalize_repo_url(project.repo_url()) {
+                assert_eq!(
+                    project_config::normalize_repo_url(&normalized).as_deref(),
+                    Some(normalized.as_str())
+                );
+            }
+
+            let triggers = config.triggers();
+            assert!(triggers.branches().len() <= project_config::TRIGGER_BRANCHES_MAX);
+            let mut seen_branches = std::collections::BTreeSet::new();
+            for branch in triggers.branches() {
+                assert!(branch.len() <= project_config::BRANCH_MAX_LEN);
+                assert!(seen_branches.insert(branch.as_str()));
+            }
+
+            let mut seen_names = std::collections::BTreeSet::new();
+            for target in config.fuzz_targets() {
+                assert_ne!(target.name(), "");
+                assert!(target.name().len() <= project_config::TARGET_NAME_MAX_LEN);
+                assert!(seen_names.insert(target.name()));
+                assert_ne!(target.image(), "");
+                assert!(target.image().len() <= project_config::IMAGE_MAX_LEN);
+                assert!(target.binary().starts_with('/'));
+                assert!(target.binary().len() <= project_config::CONTAINER_PATH_MAX_LEN);
+                if let Some(attr) = target.nix_flake_attr() {
+                    assert!(attr.len() <= project_config::NIX_FLAKE_ATTR_MAX_LEN);
+                }
+                if let Some(dir) = target.seed_corpus_dir() {
+                    assert!(dir.starts_with('/'));
+                    assert!(dir.len() <= project_config::CONTAINER_PATH_MAX_LEN);
+                }
+                if let Some(max_len) = target.max_len() {
+                    assert!(max_len >= project_config::MAX_LEN_MIN);
+                    assert!(max_len <= project_config::MAX_LEN_MAX);
+                }
+                if let Some(timeout) = target.timeout_seconds() {
+                    assert!(timeout >= project_config::TIMEOUT_SECONDS_MIN);
+                    assert!(timeout <= project_config::TIMEOUT_SECONDS_MAX);
+                    assert!(timeout <= target.default_duration_seconds());
+                }
+                assert!(target.default_duration_seconds() >= project_config::DURATION_SECONDS_MIN);
+                assert!(target.default_duration_seconds() <= project_config::DURATION_SECONDS_MAX);
+                assert!(target.cpu_millicores() >= project_config::CPU_MILLICORES_MIN);
+                assert!(target.cpu_millicores() <= project_config::CPU_MILLICORES_MAX);
+                assert!(target.memory_mib() >= project_config::MEMORY_MIB_MIN);
+                assert!(target.memory_mib() <= project_config::MEMORY_MIB_MAX);
+            }
+
+            for target in config.mutation_targets() {
+                assert_ne!(target.name(), "");
+                assert!(target.name().len() <= project_config::TARGET_NAME_MAX_LEN);
+                assert!(seen_names.insert(target.name()));
+                assert_ne!(target.image(), "");
+                assert!(target.image().len() <= project_config::IMAGE_MAX_LEN);
+                if let Some(attr) = target.nix_flake_attr() {
+                    assert!(attr.len() <= project_config::NIX_FLAKE_ATTR_MAX_LEN);
+                }
+                if let Some(package) = target.package() {
+                    assert_ne!(package, "");
+                    assert!(package.len() <= project_config::PACKAGE_NAME_MAX_LEN);
+                }
+                assert!(target.scope().len() <= project_config::SCOPE_ARGS_MAX);
+                for arg in target.scope() {
+                    assert!(arg.len() <= project_config::SCOPE_ARG_MAX_LEN);
+                    assert_ne!(arg.trim(), "");
+                }
+                assert!(target.default_duration_seconds() >= project_config::DURATION_SECONDS_MIN);
+                assert!(target.default_duration_seconds() <= project_config::DURATION_SECONDS_MAX);
+                assert!(target.cpu_millicores() >= project_config::CPU_MILLICORES_MIN);
+                assert!(target.cpu_millicores() <= project_config::CPU_MILLICORES_MAX);
+                assert!(target.memory_mib() >= project_config::MEMORY_MIB_MIN);
+                assert!(target.memory_mib() <= project_config::MEMORY_MIB_MAX);
+            }
+
+            assert_eq!(seen_names.len(), total);
+            let encoded = serde_json::to_string(&config)
+                .unwrap_or_else(|error| unreachable!("ProjectConfig always serializes: {error}"));
+            assert_ne!(encoded, "");
+        },
+        Err(error) => {
+            assert!(!error.is_empty());
+            assert_ne!(error.to_string(), "");
+        },
+    }
+}

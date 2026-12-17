@@ -26,6 +26,7 @@ opentelemetry = { workspace = true, features = ["metrics", "trace"] }
 opentelemetry_sdk = { workspace = true, features = ["trace"] }
 p256 = { workspace = true }
 password = { workspace = true }
+project_config = { workspace = true }
 seal = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
@@ -40,7 +41,6 @@ webauthn = { workspace = true }
 
 [dev-dependencies]
 fuzz = { path = ".", features = ["targets"] }
-project_config = { workspace = true }
 
 [lints]
 workspace = true
@@ -48,6 +48,14 @@ workspace = true
 [[bin]]
 name = "assertion"
 path = "fuzz_targets/assertion.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "cargo_log"
+path = "fuzz_targets/cargo_log.rs"
 test = false
 doc = false
 bench = false
@@ -94,8 +102,40 @@ bench = false
 required-features = ["libfuzzer"]
 
 [[bin]]
+name = "garimpo_toml"
+path = "fuzz_targets/garimpo_toml.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "github_webhook"
+path = "fuzz_targets/github_webhook.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
 name = "handler_fields"
 path = "fuzz_targets/handler_fields.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "mcp_jsonrpc"
+path = "fuzz_targets/mcp_jsonrpc.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "nix_cache_path"
+path = "fuzz_targets/nix_cache_path.rs"
 test = false
 doc = false
 bench = false
