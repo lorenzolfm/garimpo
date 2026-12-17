@@ -21,9 +21,8 @@ let
   localPostgres = postgres.cluster { directory = ''"$PWD/.postgres"''; };
 
   localTestPostgres = testPostgres {
-    directory = ''"${
-      if pkgs.stdenv.hostPlatform.isDarwin then "/tmp" else "/dev/shm"
-    }/garimpo-test-$(id -u)-$(printf '%s' "$PWD" | cksum | cut --delimiter=' ' --fields=1)"'';
+    worktreeBase = if pkgs.stdenv.hostPlatform.isDarwin then "/tmp" else "/dev/shm";
+    idleTimeoutSeconds = 900;
   };
 
   records = map (

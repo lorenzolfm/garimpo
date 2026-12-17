@@ -1311,7 +1311,12 @@
           );
 
           testPostgresCheck = import ./nix/test-postgres-check.nix {
-            inherit pkgs postgres sandboxTestPostgres;
+            inherit
+              pkgs
+              postgres
+              sandboxTestPostgres
+              testPostgres
+              ;
           };
 
           moduleChecks = import ./nix/modules/checks.nix {

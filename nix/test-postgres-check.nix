@@ -2,12 +2,20 @@
   pkgs,
   postgres,
   sandboxTestPostgres,
+  testPostgres,
 }:
+let
+  worktreeTestPostgres = testPostgres {
+    worktreeBase = "$NIX_BUILD_TOP";
+    idleTimeoutSeconds = 900;
+  };
+in
 pkgs.runCommand "garimpo-test-postgres"
   {
     nativeBuildInputs = [
       postgres.postgresql
       sandboxTestPostgres
+      pkgs.flock
     ];
 
     __darwinAllowLocalNetworking = true;
@@ -181,6 +189,94 @@ pkgs.runCommand "garimpo-test-postgres"
       fi
     }
 
+    expect_stopped() {
+      for ((attempt = 0; attempt < 50; attempt++)); do
+        if ! kill -0 "$1" 2> /dev/null; then return; fi
+        sleep 0.1
+      done
+      fail "$2 is still running"
+    }
+
+    up_detaches_one_reaper() {
+      timeout 15 bash -c 'url="$(test-postgres up 2>&1)" && echo "$url"' > first-url
+      first="$(cat first-url)"
+      reaper="$(cat "$directory/reaper.pid")"
+      [ "$(timeout 15 test-postgres up)" = "$first" ] || fail "up changed the template"
+      [ "$(cat "$directory/reaper.pid")" = "$reaper" ] || fail "up replaced the reaper"
+      kill -0 "$reaper" || fail "up left no reaper"
+      remove_leaves_only_the_lock
+      expect_stopped "$reaper" "the reaper after remove"
+    }
+
+    idle_cleanup_waits_for_clients_and_the_lock() {
+      first="$(GARIMPO_TEST_POSTGRES_IDLE_SECONDS=2 test-postgres up)"
+      server="''${first%/*}"
+      postmaster="$(head -n 1 "$directory/data/postmaster.pid")"
+      reaper="$(cat "$directory/reaper.pid")"
+      mkfifo client
+      psql --no-psqlrc --dbname="$server/postgres" < client > /dev/null &
+      client=$!
+      exec 8> client
+      sleep 4
+      echo 'SELECT 1;' >&8
+      exec 8>&-
+      wait "$client" || fail "idle cleanup disconnected an open client"
+
+      exec 7< "$directory/lock"
+      flock 7
+      sleep 4
+      kill -0 "$postmaster" || fail "idle cleanup ignored the lock"
+      exec 7>&-
+
+      test-postgres ssi-check
+      sleep 1
+      kill -0 "$postmaster" || fail "idle cleanup ignored ssi-check"
+      for ((attempt = 0; attempt < 100; attempt++)); do
+        if [ ! -e "$directory" ]; then break; fi
+        sleep 0.1
+      done
+      [ ! -e "$directory" ] || fail "idle cleanup left the directory"
+      expect_stopped "$postmaster" "the idle postmaster"
+      expect_stopped "$reaper" "the idle reaper"
+    }
+
+    worktree_up() (
+      cd "$1"
+      "$worktree_postgres" up
+    )
+
+    sweep_only_deleted_worktrees() {
+      worktree_postgres="${pkgs.lib.getExe worktreeTestPostgres}"
+      for checkout in active stale current; do
+        mkdir "$checkout"
+        cp -r migrations "$checkout/"
+      done
+
+      active="$(worktree_up active)"
+      stale="$(worktree_up stale)"
+      checksum="$(printf %s "$PWD/stale" | cksum | cut -d' ' -f1)"
+      stale_dir="$NIX_BUILD_TOP/garimpo-test-$(id -u)-$checksum"
+      reaper="$(cat "$stale_dir/reaper.pid")"
+      postmaster="$(head -n 1 "$stale_dir/data/postmaster.pid")"
+      rm -r stale
+      exec 6< "$stale_dir/lock"
+      flock 6
+      current="$(worktree_up current 6>&-)"
+      [ "$current" != "$active" ] && [ "$current" != "$stale" ] || fail "worktrees shared a URL"
+      kill -0 "$postmaster" || fail "sweep stopped a locked sibling"
+      exec 6>&-
+      for ((attempt = 0; attempt < 5; attempt++)); do
+        worktree_up current > /dev/null
+        if [ ! -e "$stale_dir" ]; then break; fi
+      done
+      [ ! -e "$stale_dir" ] || fail "sweep left a deleted worktree's cluster"
+      expect_stopped "$postmaster" "the deleted worktree's postmaster"
+      expect_stopped "$reaper" "the deleted worktree's reaper"
+      for checkout in active current; do
+        (cd "$checkout" && "$worktree_postgres" ssi-check && "$worktree_postgres" remove)
+      done
+    }
+
     up_at_once() {
       at_once=()
       for index in 1 2 3 4 5 6 7 8; do
@@ -227,6 +323,7 @@ pkgs.runCommand "garimpo-test-postgres"
     server="''${first%/*}"
     export PGREQUIREAUTH=none
 
+    [ ! -e "$directory/reaper.pid" ] || fail "the sandbox enabled idle cleanup by default"
     same_migrations_keep_the_template
     a_template_takes_no_connections
     a_changed_migration_builds_a_new_template
@@ -238,6 +335,10 @@ pkgs.runCommand "garimpo-test-postgres"
     remove_leaves_only_the_lock
     many_at_once_all_pass
     a_directory_others_can_reach_is_refused
+
+    GARIMPO_TEST_POSTGRES_IDLE_SECONDS=900 up_detaches_one_reaper
+    idle_cleanup_waits_for_clients_and_the_lock
+    sweep_only_deleted_worktrees
 
     touch "$out"
   ''
