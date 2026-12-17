@@ -62,6 +62,22 @@ function sampleRunView(id) {
   };
 }
 
+/**
+ * @template T
+ * @param {T} response
+ */
+function respond(response) {
+  /**
+   * @param {unknown} _request
+   * @param {unknown} _metadata
+   * @param {unknown} _options
+   * @param {import("@grpc/grpc-js").requestCallback<T>} reply
+   */
+  return function (_request, _metadata, _options, reply) {
+    reply(null, response);
+  };
+}
+
 before(async () => {
   vite = await createServer({
     logLevel: "error",
@@ -280,21 +296,6 @@ describe("project drill-down", () => {
       Project.create({ id: 42n, slug: "garimpo" }),
     ];
     const client = control();
-    /**
-     * @template T
-     * @param {T} response
-     */
-    function respond(response) {
-      /**
-       * @param {unknown} _request
-       * @param {unknown} _metadata
-       * @param {unknown} _options
-       * @param {import("@grpc/grpc-js").requestCallback<T>} reply
-       */
-      return function (_request, _metadata, _options, reply) {
-        reply(null, response);
-      };
-    }
     t.mock.method(client, "listProjects", respond({ projects }));
     const rpc = t.mock.method(client, "listRuns", respond({ runs: [] }));
     const locals = {
@@ -320,8 +321,16 @@ describe("project drill-down", () => {
     assert.match(body, /Project 'missing' not found/);
 
     const bySlug = await visit("garimpo");
-    assert.deepEqual(bySlug.filters, { projectId: "42", state: "failed" });
+    assert.deepEqual(bySlug.filters, {
+      projectId: "42",
+      state: "failed",
+      branch: null,
+      trigger: null,
+      actor: null,
+      sha: null,
+    });
     assert.equal(rpc.mock.calls[0].arguments[0].projectId, 42n);
+    assert.equal(rpc.mock.calls[0].arguments[0].state, 4);
     const byId = await visit("1");
     assert.equal(byId.filters.projectId, "1");
     assert.equal(rpc.mock.calls[1].arguments[0].projectId, 1n);
@@ -329,5 +338,144 @@ describe("project drill-down", () => {
       render(runsPage, { props: { data: byId } }).body,
       /href="\/performance\?project=42"/,
     );
+  });
+
+  it("forwards all query filters to ListRuns and rejects invalid inputs", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/runs/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Project, RunState, RunTriggerEvent } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const projects = [Project.create({ id: 7n, slug: "garimpo" })];
+    const client = control();
+    t.mock.method(client, "listProjects", respond({ projects }));
+    const rpc = t.mock.method(client, "listRuns", respond({ runs: [] }));
+
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
+
+    const filtered = await load({
+      depends() {},
+      locals,
+      url: new URL(
+        "http://localhost/runs?project=garimpo&state=failed&branch=main" +
+          "&trigger=pull_request&actor=alice&sha=DEADBEEF",
+      ),
+    });
+    assert.equal(filtered.problem, null);
+    assert.deepEqual(filtered.filters, {
+      projectId: "7",
+      state: "failed",
+      branch: "main",
+      trigger: "pull_request",
+      actor: "alice",
+      sha: "deadbeef",
+    });
+    assert.equal(rpc.mock.callCount(), 1);
+    assert.deepEqual(rpc.mock.calls[0].arguments[0], {
+      limit: 100,
+      beforeId: undefined,
+      projectId: 7n,
+      state: RunState.FAILED,
+      refName: "main",
+      triggerEvent: RunTriggerEvent.PULL_REQUEST,
+      actor: "alice",
+      headSha: "deadbeef",
+    });
+
+    const badSha = await load({
+      depends() {},
+      locals,
+      url: new URL("http://localhost/runs?project=garimpo&sha=not-hex"),
+    });
+    assert.match(badSha.problem ?? "", /Invalid commit SHA filter/);
+    assert.equal(badSha.filters.projectId, "7");
+    assert.equal(badSha.unknownProjectSlug, null);
+    const unknown = await load({
+      depends() {},
+      locals,
+      url: new URL("http://localhost/runs?project=missing&actor=bad--login"),
+    });
+    assert.equal(unknown.unknownProjectSlug, "missing");
+    assert.match(unknown.problem ?? "", /Invalid actor filter/);
+    assert.equal(rpc.mock.callCount(), 1);
+
+    const badState = await load({
+      depends() {},
+      locals,
+      url: new URL("http://localhost/runs?state=bogus"),
+    });
+    assert.match(badState.problem ?? "", /Invalid state filter/);
+    const { body } = render(runsPage, { props: { data: badState } });
+    const clear = body.replace(/<!--.*?-->/g, "").match(/<button([^>]*)>Clear filters/);
+    assert.ok(clear);
+    assert.doesNotMatch(clear[1], /\sdisabled(?:\s|=|$)/);
+    assert.equal(rpc.mock.callCount(), 1);
+
+    const badTrigger = await load({
+      depends() {},
+      locals,
+      url: new URL("http://localhost/runs?trigger=bogus"),
+    });
+    assert.match(badTrigger.problem ?? "", /Invalid trigger filter/);
+    assert.equal(rpc.mock.callCount(), 1);
+  });
+
+  it("keeps all filters across pages and rejects an unfiltered response", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/runs/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const client = control();
+    t.mock.method(client, "listProjects", respond({ projects: [] }));
+    const runs = Array.from({ length: RUNS_FETCH_MAX }, (_, index) =>
+      protoRun(BigInt(RUNS_FETCH_MAX + 1 - index)),
+    );
+    const rpc = t.mock.method(client, "listRuns", respond({ runs: [protoRun(1n)] }));
+    rpc.mock.mockImplementationOnce(respond({ runs, nextBeforeId: 2n }));
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
+    const url = new URL(
+      "http://localhost/runs?project=1&state=succeeded&branch=main" +
+        `&trigger=push&actor=lorenzolfm&sha=AAAA&show=${RUNS_FETCH_MAX + 1}`,
+    );
+    const result = await load({ depends() {}, locals, url });
+    assert.equal(result.problem, null);
+    assert.equal(result.runs.length, RUNS_FETCH_MAX + 1);
+    assert.equal(result.runs.at(-1).id, "1");
+    assert.equal(result.paging.state, "complete");
+    assert.equal(rpc.mock.callCount(), 2);
+    assert.deepEqual(rpc.mock.calls[1].arguments[0], {
+      ...rpc.mock.calls[0].arguments[0],
+      beforeId: 2n,
+      limit: 1,
+    });
+
+    const log = t.mock.method(console, "error", () => {});
+    for (const [field, value] of [
+      ["state", "failed"],
+      ["branch", "other"],
+      ["trigger", "manual"],
+      ["actor", "other"],
+      ["sha", "bbbb"],
+    ]) {
+      const mismatch = new URL(url);
+      mismatch.searchParams.set(field, value);
+      const rejected = await load({ depends() {}, locals, url: mismatch });
+      assert.ok(rejected.problem, field);
+      assert.deepEqual(rejected.runs, []);
+      assert.equal(rejected.paging, null);
+    }
+    assert.ok(log.mock.callCount() >= 5);
   });
 });

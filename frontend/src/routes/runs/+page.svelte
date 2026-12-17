@@ -6,21 +6,29 @@
     DataTable,
     LiveRefreshControl,
     PageHeader,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
+    TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
-    RUNS_SHOW_STEP,
     RUN_STATES,
+    RUN_TRIGGERS,
+    buildRunsUrl,
     formatDuration,
     formatTime,
     isTerminalRun,
+    normalizeActorFilter,
+    normalizeBranchFilter,
+    normalizeShaFilter,
     parseRunStateFilter,
+    parseRunTriggerFilter,
     shortSha,
     stateTone,
-    type RunStateFilter,
+    triggerFilterParam,
+    type RunsFilters,
   } from "$lib/runs";
   import type { PageData } from "./$types";
 
@@ -48,17 +56,37 @@
   let loadingOlder = $state(false);
   let loadOlderError = $state<string | null>(null);
   let filterError = $state<string | null>(null);
-  let projectSelect = $state<HTMLSelectElement | undefined>(undefined);
-  let stateSelect = $state<HTMLSelectElement | undefined>(undefined);
+  let applyingFilters = $state(false);
   let sentinel: HTMLElement | undefined = $state();
 
-  const visibleRuns = $derived(
-    data.filters.state === null
-      ? data.runs
-      : data.runs.filter((run) => run.state === data.filters.state),
-  );
   const projectFilter = $derived(data.filters.projectId ?? data.unknownProjectSlug ?? null);
-  const hasActiveFilters = $derived(projectFilter !== null || data.filters.state !== null);
+  const stateFilter = $derived(data.filters.state ?? null);
+  const branchFilter = $derived(data.filters.branch ?? null);
+  const triggerFilter = $derived(data.filters.trigger ?? null);
+  const actorFilter = $derived(data.filters.actor ?? null);
+  const shaFilter = $derived(data.filters.sha ?? null);
+  let projectInput = $derived(projectFilter ?? "");
+  let stateInput = $derived<string>(stateFilter ?? "");
+  let triggerInput = $derived(triggerFilter === null ? "" : triggerFilterParam(triggerFilter));
+  let branchInput = $derived(branchFilter ?? "");
+  let actorInput = $derived(actorFilter ?? "");
+  let shaInput = $derived(shaFilter ?? "");
+  const hasMetadataFilters = $derived(
+    stateFilter !== null ||
+      branchFilter !== null ||
+      triggerFilter !== null ||
+      actorFilter !== null ||
+      shaFilter !== null,
+  );
+  const hasActiveFilters = $derived(
+    projectFilter !== null ||
+      hasMetadataFilters ||
+      data.problem !== null ||
+      branchInput !== "" ||
+      actorInput !== "" ||
+      shaInput !== "",
+  );
+  const currentFilters = $derived({ ...data.filters, projectId: projectFilter });
   const hasUnknownProjectFilter = $derived(
     data.filters.projectId !== null &&
       !data.projects.some((project) => project.id === data.filters.projectId),
@@ -69,49 +97,54 @@
       : null,
   );
 
-  function runsUrl(next: {
-    projectId?: string | null;
-    state?: RunStateFilter | null;
-    show?: number;
-  }): string {
-    const params = new URLSearchParams();
-    const projectId = "projectId" in next ? (next.projectId ?? null) : projectFilter;
-    const state = "state" in next ? (next.state ?? null) : data.filters.state;
-    if (projectId !== null) {
-      params.set("project", projectId);
+  async function applyFilters(next: Partial<RunsFilters>) {
+    if (applyingFilters) {
+      return;
     }
-    if (state !== null) {
-      params.set("state", state);
-    }
-    if (next.show !== undefined) {
-      params.set("show", String(next.show));
-    }
-    const query = params.toString();
-    return query === "" ? "/runs" : `/runs?${query}`;
-  }
-
-  async function applyFilters(next: { projectId?: string | null; state?: RunStateFilter | null }) {
+    applyingFilters = true;
     loadOlderError = null;
     filterError = null;
-    const keepShow = !("projectId" in next) && data.show !== RUNS_SHOW_STEP;
     try {
-      await goto(runsUrl({ ...next, show: keepShow ? data.show : undefined }), {
-        reset: false,
-      });
+      await goto(buildRunsUrl({ ...currentFilters, ...next }), { reset: false });
     } catch (caught) {
       console.error("Filtering runs failed:", caught);
       filterError = "Could not apply filters. Try again.";
-      if (projectSelect !== undefined) {
-        projectSelect.value = projectFilter ?? "";
-      }
-      if (stateSelect !== undefined) {
-        stateSelect.value = data.filters.state ?? "";
-      }
+      projectInput = projectFilter ?? "";
+      stateInput = stateFilter ?? "";
+      triggerInput = triggerFilter === null ? "" : triggerFilterParam(triggerFilter);
+      branchInput = branchFilter ?? "";
+      actorInput = actorFilter ?? "";
+      shaInput = shaFilter ?? "";
+    } finally {
+      applyingFilters = false;
     }
   }
 
+  function submitTextFilters(event: SubmitEvent) {
+    event.preventDefault();
+    void applyFilters({
+      branch: normalizeBranchFilter(branchInput),
+      actor: normalizeActorFilter(actorInput),
+      sha: normalizeShaFilter(shaInput),
+    });
+  }
+
+  function clearAllFilters() {
+    branchInput = "";
+    actorInput = "";
+    shaInput = "";
+    void applyFilters({
+      projectId: null,
+      state: null,
+      branch: null,
+      trigger: null,
+      actor: null,
+      sha: null,
+    });
+  }
+
   async function loadOlder() {
-    if (loadingOlder || data.paging?.state !== "more") {
+    if (applyingFilters || loadingOlder || data.paging?.state !== "more") {
       return;
     }
     const nextShow = data.paging.nextShow;
@@ -119,7 +152,7 @@
     loadOlderError = null;
     filterError = null;
     try {
-      await goto(runsUrl({ show: nextShow }), {
+      await goto(buildRunsUrl(currentFilters, nextShow), {
         reset: false,
         replace: true,
       });
@@ -134,9 +167,9 @@
   $effect(() => {
     void data.show;
     if (
+      applyingFilters ||
       sentinel === undefined ||
       data.paging?.state !== "more" ||
-      data.filters.state !== null ||
       loadOlderError !== null
     ) {
       return;
@@ -154,7 +187,7 @@
   });
 
   async function refresh() {
-    if (refreshing || loadingOlder) {
+    if (applyingFilters || refreshing || loadingOlder) {
       return;
     }
     now = new Date();
@@ -182,7 +215,10 @@
     }
     const timer = setInterval(() => {
       now = new Date();
-      if (data.runs.some((run) => !isTerminalRun(run.state))) {
+      if (
+        (hasMetadataFilters && data.problem === null && !data.unknownProjectSlug) ||
+        data.runs.some((run) => !isTerminalRun(run.state))
+      ) {
         void refresh();
       }
     }, REFRESH_MS);
@@ -219,71 +255,116 @@
     {/snippet}
   </PageHeader>
 
-  <div
+  <form
+    method="get"
+    action="/runs"
+    onsubmit={submitTextFilters}
     class="flex flex-wrap items-end justify-between gap-3 rounded-card border border-border-subtle
            bg-surface/80 px-4 py-3"
   >
     <div class="flex flex-wrap items-end gap-3">
-      <label class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Project</span>
-        <select
-          bind:this={projectSelect}
-          aria-label="Filter by project"
-          value={projectFilter ?? ""}
-          onchange={(event) => {
-            const raw = event.currentTarget.value;
-            void applyFilters({ projectId: raw === "" ? null : raw });
-          }}
-          class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                 font-mono text-xs text-fg-primary transition-colors focus:border-accent"
-        >
-          <option value="">All projects</option>
-          {#if data.unknownProjectSlug}
-            <option value={data.unknownProjectSlug}>{data.unknownProjectSlug} (unknown)</option>
-          {:else if hasUnknownProjectFilter && data.filters.projectId !== null}
-            <option value={data.filters.projectId}>project #{data.filters.projectId}</option>
-          {/if}
-          {#each data.projects as project (project.id)}
-            <option value={project.id}>{project.slug}</option>
-          {/each}
-        </select>
-      </label>
-      <label class="flex flex-col gap-1">
-        <span class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">State</span>
-        <select
-          bind:this={stateSelect}
-          aria-label="Filter by state"
-          value={data.filters.state ?? ""}
-          onchange={(event) =>
-            void applyFilters({ state: parseRunStateFilter(event.currentTarget.value) })}
-          class="min-h-9 rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                 font-mono text-xs text-fg-primary transition-colors focus:border-accent"
-        >
-          <option value="">All states</option>
-          {#each RUN_STATES as state (state)}
-            <option value={state}>{runStateLabel(state)}</option>
-          {/each}
-        </select>
-      </label>
+      <SelectInput
+        name="project"
+        label="Project"
+        aria-label="Filter by project"
+        size="sm"
+        class="min-h-9 font-mono"
+        bind:value={projectInput}
+        disabled={applyingFilters}
+        onchange={(event) => void applyFilters({ projectId: event.currentTarget.value || null })}
+      >
+        <option value="">All projects</option>
+        {#if data.unknownProjectSlug}
+          <option value={data.unknownProjectSlug}>{data.unknownProjectSlug} (unknown)</option>
+        {:else if hasUnknownProjectFilter && data.filters.projectId !== null}
+          <option value={data.filters.projectId}>project #{data.filters.projectId}</option>
+        {/if}
+        {#each data.projects as project (project.id)}
+          <option value={project.id}>{project.slug}</option>
+        {/each}
+      </SelectInput>
+      <SelectInput
+        name="state"
+        label="State"
+        aria-label="Filter by state"
+        size="sm"
+        class="min-h-9 font-mono"
+        bind:value={stateInput}
+        disabled={applyingFilters}
+        onchange={(event) =>
+          void applyFilters({ state: parseRunStateFilter(event.currentTarget.value) })}
+      >
+        <option value="">All states</option>
+        {#each RUN_STATES as state (state)}
+          <option value={state}>{runStateLabel(state)}</option>
+        {/each}
+      </SelectInput>
+      <SelectInput
+        name="trigger"
+        label="Trigger"
+        aria-label="Filter by trigger"
+        size="sm"
+        class="min-h-9 font-mono"
+        bind:value={triggerInput}
+        disabled={applyingFilters}
+        onchange={(event) =>
+          void applyFilters({ trigger: parseRunTriggerFilter(event.currentTarget.value) })}
+      >
+        <option value="">All triggers</option>
+        {#each RUN_TRIGGERS as trigger (trigger)}
+          <option value={triggerFilterParam(trigger)}>{runTriggerLabel(trigger)}</option>
+        {/each}
+      </SelectInput>
+      <TextInput
+        name="branch"
+        label="Branch"
+        aria-label="Filter by branch or ref"
+        placeholder="main or refs/heads/main"
+        size="sm"
+        mono
+        wrapperClass="w-44"
+        class="min-h-9"
+        bind:value={branchInput}
+      />
+      <TextInput
+        name="actor"
+        label="Actor"
+        aria-label="Filter by actor"
+        placeholder="username"
+        size="sm"
+        mono
+        wrapperClass="w-36"
+        class="min-h-9"
+        bind:value={actorInput}
+      />
+      <TextInput
+        name="sha"
+        label="Commit"
+        aria-label="Filter by commit SHA"
+        placeholder="sha prefix"
+        size="sm"
+        mono
+        wrapperClass="w-32"
+        class="min-h-9"
+        bind:value={shaInput}
+      />
     </div>
-    <div class="flex items-center gap-3">
-      {#if data.filters.state !== null}
-        <span class="font-mono text-xs text-fg-muted" role="status">
-          {visibleRuns.length} of the {data.runs.length} runs loaded
-        </span>
-      {/if}
+    <div class="flex items-center gap-2">
+      <Button type="submit" variant="primary" size="sm" class="min-h-9" disabled={applyingFilters}>
+        Apply
+      </Button>
       <Button
         type="button"
         variant="secondary"
         size="sm"
         class="min-h-9"
-        onclick={() => void applyFilters({ projectId: null, state: null })}
-        disabled={!hasActiveFilters}
+        onclick={clearAllFilters}
+        disabled={applyingFilters || !hasActiveFilters}
       >
         Clear filters
       </Button>
     </div>
-  </div>
+  </form>
 
   {#if filterError !== null}
     <AlertBanner tone="error">{filterError}</AlertBanner>
@@ -307,74 +388,67 @@
   {:else if data.runs.length === 0}
     <SurfaceCard as="div" padding="sm">
       <p class="text-sm text-fg-secondary">
-        {data.filters.projectId === null ? "No runs yet." : "No runs for this project yet."}
+        {#if hasMetadataFilters}
+          No runs match the current filters.
+        {:else if data.filters.projectId !== null}
+          No runs for this project yet.
+        {:else}
+          No runs yet.
+        {/if}
       </p>
     </SurfaceCard>
   {:else}
-    {#if visibleRuns.length === 0}
-      <SurfaceCard as="div" padding="sm">
-        <p class="text-sm text-fg-secondary">
-          {#if data.filters.state === null}
-            No runs match the current filters.
-          {:else}
-            No {runStateLabel(data.filters.state).toLowerCase()} runs among the latest
-            {data.runs.length}.
-          {/if}
-        </p>
-      </SurfaceCard>
-    {:else}
-      <DataTable caption="Runs" columns={runColumns} density="compact">
-        {#each visibleRuns as run (run.id)}
-          {@const project = data.projectSummaries[run.projectId]}
-          <tr class="transition-colors hover:bg-surface-subtle">
-            <td class="px-4 py-3 font-mono text-xs">
-              <a
-                href={`/runs/${run.id}`}
-                class="inline-flex min-h-7 min-w-7 items-center rounded-sm py-1 font-medium
-                       text-accent transition-colors hover:text-accent-hover"
-              >
-                #{run.id}
-              </a>
-            </td>
-            <td class="px-4 py-3">
-              <StatusBadge
-                tone={stateTone(run.state)}
-                label={runStateLabel(run.state)}
-                size="sm"
-                live={false}
-              />
-            </td>
-            <td class="px-4 py-3 font-mono text-xs text-fg-primary">
-              <span class="inline-flex items-center gap-1.5">
-                <span>{project?.slug ?? run.projectId}</span>
-                {#if project?.mode === "shadow"}
-                  <span
-                    title={SHADOW_MODE_HINT}
-                    class="rounded-control border border-status-info-border bg-status-info-bg
-                           px-1.5 py-0.5 font-mono text-[10px] uppercase text-status-info-text"
-                  >
-                    shadow
-                  </span>
-                {/if}
-              </span>
-            </td>
-            <td class="px-4 py-3 font-mono text-xs text-fg-primary">
-              {run.refName.replace(/^refs\/heads\//, "")}
-            </td>
-            <td class="px-4 py-3 font-mono text-xs text-fg-secondary">{shortSha(run.headSha)}</td>
-            <td class="px-4 py-3 text-xs text-fg-secondary">
-              {runTriggerLabel(run.trigger)} · {run.actor}
-            </td>
-            <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
-              {formatTime(run.createdAt)}
-            </td>
-            <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
-              {formatDuration(run.startedAt, run.finishedAt, now)}
-            </td>
-          </tr>
-        {/each}
-      </DataTable>
-    {/if}
+    <DataTable caption="Runs" columns={runColumns} density="compact">
+      {#each data.runs as run (run.id)}
+        {@const project = data.projectSummaries[run.projectId]}
+        <tr class="transition-colors hover:bg-surface-subtle">
+          <td class="px-4 py-3 font-mono text-xs">
+            <a
+              href={`/runs/${run.id}`}
+              class="inline-flex min-h-7 min-w-7 items-center rounded-sm py-1 font-medium
+                     text-accent transition-colors hover:text-accent-hover"
+            >
+              #{run.id}
+            </a>
+          </td>
+          <td class="px-4 py-3">
+            <StatusBadge
+              tone={stateTone(run.state)}
+              label={runStateLabel(run.state)}
+              size="sm"
+              live={false}
+            />
+          </td>
+          <td class="px-4 py-3 font-mono text-xs text-fg-primary">
+            <span class="inline-flex items-center gap-1.5">
+              <span>{project?.slug ?? run.projectId}</span>
+              {#if project?.mode === "shadow"}
+                <span
+                  title={SHADOW_MODE_HINT}
+                  class="rounded-control border border-status-info-border bg-status-info-bg
+                         px-1.5 py-0.5 font-mono text-[10px] uppercase text-status-info-text"
+                >
+                  shadow
+                </span>
+              {/if}
+            </span>
+          </td>
+          <td class="px-4 py-3 font-mono text-xs text-fg-primary">
+            {run.refName.replace(/^refs\/heads\//, "")}
+          </td>
+          <td class="px-4 py-3 font-mono text-xs text-fg-secondary">{shortSha(run.headSha)}</td>
+          <td class="px-4 py-3 text-xs text-fg-secondary">
+            {runTriggerLabel(run.trigger)} · {run.actor}
+          </td>
+          <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+            {formatTime(run.createdAt)}
+          </td>
+          <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+            {formatDuration(run.startedAt, run.finishedAt, now)}
+          </td>
+        </tr>
+      {/each}
+    </DataTable>
     <div bind:this={sentinel} class="flex flex-col items-center gap-2">
       {#if data.paging.state === "more"}
         {#if loadOlderError !== null}
@@ -385,7 +459,7 @@
           variant="secondary"
           size="sm"
           onclick={loadOlder}
-          disabled={loadingOlder}
+          disabled={applyingFilters || loadingOlder}
         >
           {loadingOlder ? "Loading older runs…" : "Load older runs"}
         </Button>
