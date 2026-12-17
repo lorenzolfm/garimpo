@@ -1829,3 +1829,252 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
     assert_eq!(second_ids, vec![created_ids[0]]);
     assert_eq!(second.next_before_id, None);
 }
+
+#[tokio::test]
+async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let (revoked, token) = super::schedules_tests::create_admin_session(&served).await;
+    let mut anonymous = ControlClient::new(channel.clone());
+    let list = crate::proto::ListProjectSecretsRequest { project_id: 1 };
+    let denied = anonymous.list_project_secrets(list).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+    let denied = anonymous.list_project_secrets(bearer_request(list, &revoked)).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+    let denied = anonymous
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: 1,
+            secret_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+    let mut control =
+        ControlClient::with_interceptor(channel, move |mut request: tonic::Request<()>| {
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            Ok(request)
+        });
+
+    let bad_list = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: 0 })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_list.code(), tonic::Code::InvalidArgument);
+
+    let negative_list = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: -1 })
+        .await
+        .unwrap_err();
+    assert_eq!(negative_list.code(), tonic::Code::InvalidArgument);
+
+    let missing_list = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: 999_999 })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_list.code(), tonic::Code::NotFound);
+
+    let missing_delete = control
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: 999_999,
+            secret_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_delete.code(), tonic::Code::NotFound);
+
+    let bad_delete_project = control
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: 0,
+            secret_id: 1,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_delete_project.code(), tonic::Code::InvalidArgument);
+
+    let bad_delete_secret = control
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: 1,
+            secret_id: -5,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_delete_secret.code(), tonic::Code::InvalidArgument);
+
+    let project_a = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "secrets-a".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "secrets-a".to_owned(),
+            github_repo_id: 7101,
+            installation_id: 8101,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let project_b = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "secrets-b".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "secrets-b".to_owned(),
+            github_repo_id: 7102,
+            installation_id: 8102,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let initial = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: project_a.id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(initial.secrets, Vec::new());
+
+    let save = |mode, value: &[u8]| crate::proto::SaveProjectSecretRequest {
+        secret: Some(crate::proto::UpsertProjectSecretRequest {
+            project_id: project_a.id,
+            name: "ATTIC_TOKEN".to_owned(),
+            branch_pattern: "refs/heads/main".to_owned(),
+            plaintext_value: value.to_vec(),
+        }),
+        mode,
+    };
+    let create = Some(crate::proto::save_project_secret_request::Mode::Create(()));
+    let rotate = |id| Some(crate::proto::save_project_secret_request::Mode::RotateId(id));
+    for mode in [None, rotate(0), rotate(-1)] {
+        let bad_save = control.save_project_secret(save(mode, b"value")).await.unwrap_err();
+        assert_eq!(bad_save.code(), tonic::Code::InvalidArgument);
+    }
+
+    let denied = anonymous.save_project_secret(save(create, b"denied")).await.unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::Unauthenticated);
+    let created = control
+        .save_project_secret(save(create, b"first-secret-value"))
+        .await
+        .unwrap()
+        .into_inner()
+        .secret
+        .unwrap();
+    assert_eq!(created.project_id, project_a.id);
+    assert_eq!(created.name, "ATTIC_TOKEN");
+    assert_eq!(created.branch_pattern, "refs/heads/main");
+    assert!(created.created_at.is_some());
+    assert!(created.updated_at.is_some());
+
+    let duplicate = control.save_project_secret(save(create, b"duplicate")).await.unwrap_err();
+    assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
+    let mut wrong_name = save(rotate(created.id), b"wrong-name");
+    wrong_name.secret.as_mut().unwrap().name = "OTHER".to_owned();
+    let mut wrong_branch = save(rotate(created.id), b"wrong-branch");
+    wrong_branch.secret.as_mut().unwrap().branch_pattern = "refs/heads/other".to_owned();
+    let mut wrong_project = save(rotate(created.id), b"wrong-project");
+    wrong_project.secret.as_mut().unwrap().project_id = project_b.id;
+    for stale in [wrong_name, wrong_branch, wrong_project] {
+        let rejected = control.save_project_secret(stale).await.unwrap_err();
+        assert_eq!(rejected.code(), tonic::Code::NotFound);
+    }
+
+    let rotated = control
+        .save_project_secret(save(rotate(created.id), b"rotated-secret-value"))
+        .await
+        .unwrap()
+        .into_inner()
+        .secret
+        .unwrap();
+    assert_eq!(rotated.id, created.id);
+    assert_eq!(rotated.created_at, created.created_at);
+    let created_updated = created.updated_at.unwrap();
+    let rotated_updated = rotated.updated_at.unwrap();
+    assert!(
+        (rotated_updated.seconds, rotated_updated.nanos)
+            >= (created_updated.seconds, created_updated.nanos)
+    );
+
+    let listed = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: project_a.id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.secrets.len(), 1);
+    assert_eq!(listed.secrets[0].id, created.id);
+    assert_eq!(listed.secrets[0].name, "ATTIC_TOKEN");
+    assert_eq!(listed.secrets[0].branch_pattern, "refs/heads/main");
+
+    let cross_project = control
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: project_b.id,
+            secret_id: created.id,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(cross_project.code(), tonic::Code::NotFound);
+
+    drop(
+        control
+            .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+                project_id: project_a.id,
+                secret_id: created.id,
+            })
+            .await
+            .unwrap(),
+    );
+
+    let repeat_delete = control
+        .delete_project_secret(crate::proto::DeleteProjectSecretRequest {
+            project_id: project_a.id,
+            secret_id: created.id,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(repeat_delete.code(), tonic::Code::NotFound);
+
+    let stale = control.save_project_secret(save(rotate(created.id), b"stale")).await.unwrap_err();
+    assert_eq!(stale.code(), tonic::Code::NotFound);
+
+    let after_delete = control
+        .list_project_secrets(crate::proto::ListProjectSecretsRequest { project_id: project_a.id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(after_delete.secrets, Vec::new());
+
+    let recreated = control
+        .save_project_secret(save(create, b"replacement"))
+        .await
+        .unwrap()
+        .into_inner()
+        .secret
+        .unwrap();
+    assert_ne!(recreated.id, created.id);
+    let stale = control.save_project_secret(save(rotate(created.id), b"stale")).await.unwrap_err();
+    assert_eq!(stale.code(), tonic::Code::NotFound);
+}

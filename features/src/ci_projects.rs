@@ -670,6 +670,7 @@ pub async fn upsert_project_secret(
     project_id: database::types::ProjectId,
     name: &database::types::ci::SecretName,
     branch_pattern: &database::types::ci::BranchPattern,
+    write: database::queries::ci_projects::ProjectSecretWrite,
     plaintext: &[u8],
 ) -> Result<database::queries::ci_projects::UpsertProjectSecretOutcome, SecretError> {
     if plaintext.is_empty() {
@@ -690,12 +691,44 @@ pub async fn upsert_project_secret(
                 project_id,
                 &name,
                 &branch_pattern,
+                write,
                 &stored,
             )
             .await
         })
         .await?;
     Ok(outcome)
+}
+
+pub async fn list_project_secrets(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+) -> Result<database::queries::ci_projects::ListProjectSecretsOutcome, database::Error> {
+    assert!(*project_id > 0);
+    let outcome = pool
+        .read(async move |connection| {
+            database::queries::ci_projects::list_project_secrets(connection, project_id).await
+        })
+        .await?;
+    if let database::queries::ci_projects::ListProjectSecretsOutcome::Listed(ref secrets) = outcome
+    {
+        assert!(secrets.len() <= usize::from(SECRETS_PER_PROJECT_MAX));
+    }
+    Ok(outcome)
+}
+
+pub async fn delete_project_secret(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    secret_id: database::types::ProjectSecretId,
+) -> Result<database::queries::ci_projects::DeleteProjectSecretOutcome, database::Error> {
+    assert!(*project_id > 0);
+    assert!(*secret_id > 0);
+    pool.write(async move |connection| {
+        database::queries::ci_projects::delete_project_secret(connection, project_id, secret_id)
+            .await
+    })
+    .await
 }
 
 #[derive(Clone, PartialEq, Eq)]
