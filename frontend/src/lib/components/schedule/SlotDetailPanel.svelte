@@ -32,6 +32,8 @@
     browserTimeZone: string;
     now: Date;
     closeHref: string;
+    onClose?: () => void;
+    confirmingCancel?: boolean;
     onEditSchedule: (schedule: ScheduleView) => void;
     onEditSlot: (slot: SlotView) => void;
     onActionCompleted: () => void;
@@ -43,6 +45,8 @@
     browserTimeZone,
     now,
     closeHref,
+    onClose,
+    confirmingCancel = $bindable(false),
     onEditSchedule,
     onEditSlot,
     onActionCompleted,
@@ -89,7 +93,6 @@
   const slotShardLabel = $derived(formatShardLabel(slot.shardIndex, slot.shardCount));
 
   let pendingAction = $state<"start" | "cancel" | "toggle" | null>(null);
-  let confirmingCancel = $state(false);
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepSlotButton = $state<HTMLButtonElement | undefined>(undefined);
 
@@ -104,7 +107,10 @@
     keepSlotButton?.focus();
   }
 
-  async function dismissCancelConfirmation() {
+  export async function dismissCancelConfirmation() {
+    if (!confirmingCancel || pendingAction === "cancel") {
+      return;
+    }
     confirmingCancel = false;
     await tick();
     cancelTriggerButton?.focus();
@@ -113,6 +119,7 @@
   function handleWindowKeydown(event: KeyboardEvent) {
     if (event.key === "Escape" && confirmingCancel && pendingAction !== "cancel") {
       event.preventDefault();
+      event.stopPropagation();
       void dismissCancelConfirmation();
     }
   }
@@ -124,7 +131,11 @@
   <div class="flex flex-wrap items-start justify-between gap-4">
     <div class="min-w-0 space-y-1.5">
       <div class="flex flex-wrap items-center gap-2.5">
-        <h2 id="slot-detail-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
+        <h2
+          id="slot-detail-heading"
+          tabindex="-1"
+          class="text-lg font-semibold tracking-tight text-fg-primary"
+        >
           {slot.projectSlug} · {batchKindLabel(slot.kind)}
         </h2>
         <span
@@ -190,6 +201,12 @@
       href={closeHref}
       data-sveltekit-reset="false"
       aria-label="Close slot details"
+      onclick={(event) => {
+        if (onClose) {
+          event.preventDefault();
+          onClose();
+        }
+      }}
       class="inline-flex min-h-9 items-center rounded-control border border-border-default
              bg-surface-subtle px-3 text-xs font-medium text-fg-secondary transition-colors
              hover:border-border-strong hover:text-fg-primary"

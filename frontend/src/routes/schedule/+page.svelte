@@ -1,7 +1,7 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { goto, invalidate } from "$app/navigation";
-  import { onMount, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
   import SlotBookingForm, {
     type BookingFormMode,
@@ -24,6 +24,8 @@
     SLOT_STATE_VISUALS,
     addDaysToDateKey,
     batchKindLabel,
+    buildGridBookingPrefill,
+    buildMachineChoices,
     formatCountdown,
     formatDateTimeInZone,
     formatDaysOfWeekSummary,
@@ -32,11 +34,14 @@
     formatSliceDuration,
     formatSlotTimeRange,
     formatWeekRangeLabel,
+    formatWorkerOptionLabel,
     isDifferentTimeZone,
     localDateKey,
     localDateTimeToUtcMs,
     resolveNextUp,
     startOfWeekDateKey,
+    workerMetadataBadges,
+    type GridBookingPrefill,
     type ScheduleView,
     type SlotDisplayState,
     type SlotView,
@@ -76,24 +81,40 @@
   let dismissedFeedback = $state(false);
   let bookingNotice = $state<string | null>(null);
 
+  let newSlotButton = $state<HTMLButtonElement | undefined>(undefined);
+  let bookingDialog = $state<HTMLDialogElement | undefined>(undefined);
+  let detailDialog = $state<HTMLDialogElement | undefined>(undefined);
+  let detailPanel = $state<SlotDetailPanel | undefined>(undefined);
+  let detailConfirmingCancel = $state(false);
+  let lastTriggerElement: HTMLElement | null = null;
+  let gridPrefill = $state<GridBookingPrefill | null>(null);
+  let bookingResetCounter = $state(0);
+  let queryPrefillActive = $state(
+    untrack(() => Boolean(data.queryPrefill?.openBooking && !data.selectedSlotId)),
+  );
+
   function initialBookingMode(): BookingFormMode | null {
-    if (!form || "ok" in form) {
-      return null;
+    if (form && !("ok" in form)) {
+      if (form.action === "book") {
+        return { kind: "new" };
+      }
+      if (form.action === "updateSchedule" && "values" in form && form.values) {
+        const target = data.schedules.find(
+          (item) => item.publicId === form.values?.schedulePublicId,
+        );
+        if (target) {
+          return { kind: "edit-schedule", schedule: target };
+        }
+      }
+      if (form.action === "updateSlot" && "values" in form && form.values) {
+        const target = data.slots.find((item) => item.publicId === form.values?.slotPublicId);
+        if (target) {
+          return { kind: "edit-slot", slot: target };
+        }
+      }
     }
-    if (form.action === "book") {
+    if (data.queryPrefill?.openBooking && !data.selectedSlotId) {
       return { kind: "new" };
-    }
-    if (form.action === "updateSchedule" && "values" in form && form.values) {
-      const target = data.schedules.find((item) => item.publicId === form.values?.schedulePublicId);
-      if (target) {
-        return { kind: "edit-schedule", schedule: target };
-      }
-    }
-    if (form.action === "updateSlot" && "values" in form && form.values) {
-      const target = data.slots.find((item) => item.publicId === form.values?.slotPublicId);
-      if (target) {
-        return { kind: "edit-slot", slot: target };
-      }
     }
     return null;
   }
@@ -149,6 +170,76 @@
   const selectedSlotDetail = $derived(
     data.selectedSlotState.kind === "loaded" ? data.selectedSlotState.detail : null,
   );
+  const showBookingDrawer = $derived(bookingMode !== null);
+  const showDetailDrawer = $derived(bookingMode === null && selectedSlotDetail !== null);
+
+  function isInsideDrawer(element: HTMLElement | null): boolean {
+    return Boolean(
+      element && (bookingDialog?.contains(element) || detailDialog?.contains(element)),
+    );
+  }
+
+  function captureTrigger(explicit?: HTMLElement | null) {
+    const candidate =
+      explicit ??
+      (typeof document !== "undefined" && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null);
+    if (candidate && !isInsideDrawer(candidate)) {
+      lastTriggerElement = candidate;
+    }
+  }
+
+  async function restoreTriggerFocus() {
+    await tick();
+    const target = lastTriggerElement;
+    lastTriggerElement = null;
+    if (target && target.isConnected) {
+      target.focus();
+      return;
+    }
+    newSlotButton?.focus();
+  }
+
+  $effect(() => {
+    const dialog = bookingDialog;
+    if (!dialog) {
+      return;
+    }
+    if (showBookingDrawer) {
+      if (!dialog.open && typeof dialog.showModal === "function") {
+        if (lastTriggerElement === null) {
+          captureTrigger();
+        }
+        dialog.showModal();
+        const heading = dialog.querySelector<HTMLElement>("#booking-form-heading");
+        heading?.focus();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  });
+
+  $effect(() => {
+    const dialog = detailDialog;
+    const currentSlotId = selectedSlotDetail?.slot.publicId ?? null;
+    void currentSlotId;
+    if (!dialog) {
+      return;
+    }
+    if (showDetailDrawer) {
+      if (!dialog.open && typeof dialog.showModal === "function") {
+        if (lastTriggerElement === null) {
+          captureTrigger();
+        }
+        dialog.showModal();
+        const heading = dialog.querySelector<HTMLElement>("#slot-detail-heading");
+        heading?.focus();
+      }
+    } else if (dialog.open) {
+      dialog.close();
+    }
+  });
 
   const hasActiveSlot = $derived(
     selectedSlotDetail?.slot.status === "active" ||
@@ -163,22 +254,26 @@
     return () => clearInterval(timer);
   });
 
-  const machineNames = $derived.by(() => {
-    const names = new Set<string>();
-    for (const worker of data.workers) {
-      names.add(worker.name);
-    }
-    for (const slot of data.slots) {
-      names.add(slot.capacityUnit);
-    }
-    for (const schedule of data.schedules) {
-      names.add(schedule.capacityUnit);
-    }
-    if (data.machineFilter) {
-      names.add(data.machineFilter);
-    }
-    return [...names].sort((a, b) => a.localeCompare(b));
-  });
+  const machineChoices = $derived.by(() =>
+    buildMachineChoices(
+      data.workers,
+      [
+        ...data.slots.map((slot) => slot.capacityUnit),
+        ...data.schedules.map((schedule) => schedule.capacityUnit),
+        ...(data.machineFilter ? [data.machineFilter] : []),
+      ],
+      { sort: true },
+    ),
+  );
+
+  const selectedFilterWorker = $derived(
+    data.machineFilter
+      ? (data.workers.find((worker) => worker.name === data.machineFilter) ?? null)
+      : null,
+  );
+  const selectedFilterBadges = $derived(
+    data.machineFilter ? workerMetadataBadges(selectedFilterWorker) : [],
+  );
 
   const filteredSlots = $derived(
     data.machineFilter
@@ -255,32 +350,48 @@
   });
 
   const formInitialValues = $derived.by((): Partial<BookingFormValues> | null => {
-    if (
-      dismissedFeedback ||
-      bookingMode === null ||
-      !form ||
-      "ok" in form ||
-      !("values" in form) ||
-      !form.values
-    ) {
+    if (bookingMode === null) {
       return null;
     }
-    if (bookingMode.kind === "new" && form.action === "book") {
-      return form.values;
+    if (!dismissedFeedback && form && !("ok" in form) && "values" in form && form.values) {
+      if (bookingMode.kind === "new" && form.action === "book") {
+        return form.values;
+      }
+      if (
+        bookingMode.kind === "edit-schedule" &&
+        form.action === "updateSchedule" &&
+        form.values.schedulePublicId === bookingMode.schedule.publicId
+      ) {
+        return form.values;
+      }
+      if (
+        bookingMode.kind === "edit-slot" &&
+        form.action === "updateSlot" &&
+        form.values.slotPublicId === bookingMode.slot.publicId
+      ) {
+        return form.values;
+      }
     }
-    if (
-      bookingMode.kind === "edit-schedule" &&
-      form.action === "updateSchedule" &&
-      form.values.schedulePublicId === bookingMode.schedule.publicId
-    ) {
-      return form.values;
-    }
-    if (
-      bookingMode.kind === "edit-slot" &&
-      form.action === "updateSlot" &&
-      form.values.slotPublicId === bookingMode.slot.publicId
-    ) {
-      return form.values;
+    if (bookingMode.kind === "new") {
+      if (gridPrefill !== null) {
+        return gridPrefill;
+      }
+      if (queryPrefillActive) {
+        const prefill: Partial<BookingFormValues> = {};
+        if (data.queryPrefill?.projectPublicId) {
+          prefill.projectPublicId = data.queryPrefill.projectPublicId;
+        }
+        if (data.queryPrefill?.kind) {
+          prefill.kind = data.queryPrefill.kind;
+        }
+        if (data.machineFilter) {
+          prefill.capacityUnit = data.machineFilter;
+        }
+        return Object.keys(prefill).length > 0 ? prefill : null;
+      }
+      if (data.machineFilter) {
+        return { capacityUnit: data.machineFilter };
+      }
     }
     return null;
   });
@@ -309,28 +420,103 @@
     return bookingNotice;
   });
 
-  function openNewBooking() {
+  function clearSelectedSlotIfOpen() {
+    if (data.selectedSlotId !== null) {
+      void goto(buildScheduleUrl({ slot: null }), {
+        replaceState: true,
+        reset: false,
+      });
+    }
+  }
+
+  function openNewBooking(trigger?: HTMLElement | null) {
+    captureTrigger(trigger);
     dismissedFeedback = true;
     bookingNotice = null;
+    gridPrefill = null;
+    queryPrefillActive = false;
+    bookingResetCounter += 1;
     bookingMode = { kind: "new" };
+    clearSelectedSlotIfOpen();
+  }
+
+  function openGridBooking(dateKey: string, startMinute: number, trigger: HTMLElement) {
+    captureTrigger(trigger);
+    dismissedFeedback = true;
+    bookingNotice = null;
+    queryPrefillActive = false;
+    gridPrefill = buildGridBookingPrefill(
+      dateKey,
+      startMinute,
+      browserTimeZone,
+      data.machineFilter,
+    );
+    bookingResetCounter += 1;
+    bookingMode = { kind: "new" };
+    clearSelectedSlotIfOpen();
   }
 
   function openEditSchedule(schedule: ScheduleView) {
+    captureTrigger();
     dismissedFeedback = true;
     bookingNotice = null;
+    gridPrefill = null;
+    queryPrefillActive = false;
+    bookingResetCounter += 1;
     bookingMode = { kind: "edit-schedule", schedule };
+    clearSelectedSlotIfOpen();
   }
 
   function openEditSlot(slot: SlotView) {
+    captureTrigger();
     dismissedFeedback = true;
     bookingNotice = null;
+    gridPrefill = null;
+    queryPrefillActive = false;
+    bookingResetCounter += 1;
     bookingMode = { kind: "edit-slot", slot };
+    clearSelectedSlotIfOpen();
+  }
+
+  async function closeBookingDrawer() {
+    bookingMode = null;
+    gridPrefill = null;
+    queryPrefillActive = false;
+    if (bookingDialog?.open) {
+      bookingDialog.close();
+    }
+    await restoreTriggerFocus();
+  }
+
+  async function closeDetailDrawer() {
+    detailConfirmingCancel = false;
+    if (detailDialog?.open) {
+      detailDialog.close();
+    }
+    await goto(buildScheduleUrl({ slot: null }), {
+      reset: false,
+    });
+    await restoreTriggerFocus();
+  }
+
+  function handleDetailDialogCancel(event: Event) {
+    event.preventDefault();
+    if (detailConfirmingCancel) {
+      void detailPanel?.dismissCancelConfirmation();
+      return;
+    }
+    void closeDetailDrawer();
   }
 
   async function handleBookingSuccess(info: BookingSuccessInfo) {
     bookingMode = null;
+    gridPrefill = null;
+    queryPrefillActive = false;
     dismissedFeedback = false;
     bookingNotice = info.summary;
+    if (bookingDialog?.open) {
+      bookingDialog.close();
+    }
     const nextMachine =
       data.machineFilter && info.slotCapacityUnit && info.slotCapacityUnit !== data.machineFilter
         ? null
@@ -349,19 +535,13 @@
       await goto(buildScheduleUrl({ machine: nextMachine }), {
         reset: false,
       });
+      await restoreTriggerFocus();
     } else {
       await invalidate("app:schedule");
-    }
-  }
-
-  function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape" && bookingMode !== null && !event.defaultPrevented) {
-      bookingMode = null;
+      await restoreTriggerFocus();
     }
   }
 </script>
-
-<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="space-y-6">
   <PageHeader title="Schedule">
@@ -374,9 +554,14 @@
           onRefresh={() => void refreshNow()}
         />
         <button
+          bind:this={newSlotButton}
           type="button"
           aria-expanded={bookingMode?.kind === "new"}
-          onclick={() => (bookingMode?.kind === "new" ? (bookingMode = null) : openNewBooking())}
+          aria-haspopup="dialog"
+          onclick={(event) =>
+            bookingMode?.kind === "new"
+              ? void closeBookingDrawer()
+              : openNewBooking(event.currentTarget)}
           class="inline-flex min-h-10 items-center rounded-control bg-accent px-4 text-xs
                  font-semibold text-canvas transition-colors hover:bg-accent-hover"
         >
@@ -523,32 +708,71 @@
     {/if}
   </SurfaceCard>
 
-  {#if bookingMode !== null}
-    <SlotBookingForm
-      mode={bookingMode}
-      projects={data.projects}
-      workers={data.workers}
-      existingSlots={data.slots}
-      {browserTimeZone}
-      {now}
-      serverProblem={formProblem}
-      initialValues={formInitialValues}
-      onClose={() => (bookingMode = null)}
-      onSuccess={(info) => void handleBookingSuccess(info)}
-    />
+  {#if showBookingDrawer && bookingMode !== null}
+    <dialog
+      bind:this={bookingDialog}
+      aria-labelledby="booking-form-heading"
+      oncancel={(event) => {
+        event.preventDefault();
+        void closeBookingDrawer();
+      }}
+      onclick={(event) => {
+        if (event.target === event.currentTarget) {
+          void closeBookingDrawer();
+        }
+      }}
+      class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[42rem] max-w-full flex-col
+             overflow-hidden border-l border-border-default bg-surface p-0 text-fg-primary
+             shadow-2xl open:flex backdrop:bg-canvas/70 backdrop:backdrop-blur-[1px]"
+    >
+      <div class="h-full w-full overflow-y-auto p-5 sm:p-6">
+        <SlotBookingForm
+          mode={bookingMode}
+          projects={data.projects}
+          workers={data.workers}
+          existingSlots={data.slots}
+          {browserTimeZone}
+          {now}
+          serverProblem={formProblem}
+          initialValues={formInitialValues}
+          resetKey={String(bookingResetCounter)}
+          onClose={() => void closeBookingDrawer()}
+          onSuccess={(info) => void handleBookingSuccess(info)}
+        />
+      </div>
+    </dialog>
   {/if}
 
-  {#if selectedSlotDetail}
-    <SlotDetailPanel
-      detail={selectedSlotDetail}
-      projects={data.projects}
-      {browserTimeZone}
-      {now}
-      closeHref={buildScheduleUrl({ slot: null })}
-      onEditSchedule={openEditSchedule}
-      onEditSlot={openEditSlot}
-      onActionCompleted={() => void invalidate("app:schedule")}
-    />
+  {#if showDetailDrawer && selectedSlotDetail}
+    <dialog
+      bind:this={detailDialog}
+      aria-labelledby="slot-detail-heading"
+      oncancel={handleDetailDialogCancel}
+      onclick={(event) => {
+        if (event.target === event.currentTarget) {
+          void closeDetailDrawer();
+        }
+      }}
+      class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[42rem] max-w-full flex-col
+             overflow-hidden border-l border-border-default bg-surface p-0 text-fg-primary
+             shadow-2xl open:flex backdrop:bg-canvas/70 backdrop:backdrop-blur-[1px]"
+    >
+      <div class="h-full w-full overflow-y-auto p-5 sm:p-6">
+        <SlotDetailPanel
+          bind:this={detailPanel}
+          bind:confirmingCancel={detailConfirmingCancel}
+          detail={selectedSlotDetail}
+          projects={data.projects}
+          {browserTimeZone}
+          {now}
+          closeHref={buildScheduleUrl({ slot: null })}
+          onClose={() => void closeDetailDrawer()}
+          onEditSchedule={openEditSchedule}
+          onEditSlot={openEditSlot}
+          onActionCompleted={() => void invalidate("app:schedule")}
+        />
+      </div>
+    </dialog>
   {/if}
 
   <section aria-labelledby="week-view-heading" class="space-y-4">
@@ -569,27 +793,36 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        {#if machineNames.length > 1 || data.machineFilter !== null}
-          <label class="inline-flex items-center gap-2 text-xs text-fg-secondary">
-            <span class="sr-only">Filter by machine</span>
-            <select
-              aria-label="Filter by machine"
-              value={data.machineFilter ?? ""}
-              onchange={(event) => {
-                const value = event.currentTarget.value;
-                void goto(buildScheduleUrl({ machine: value || null }), {
-                  reset: false,
-                });
-              }}
-              class="min-h-9 rounded-control border border-border-default bg-surface-elevated
-                     px-2.5 text-xs text-fg-primary"
-            >
-              <option value="">All machines</option>
-              {#each machineNames as machine (machine)}
-                <option value={machine}>{machine}</option>
-              {/each}
-            </select>
-          </label>
+        {#if machineChoices.length > 0 || data.machineFilter !== null}
+          <div class="flex flex-wrap items-center gap-2">
+            <label class="inline-flex items-center gap-2 text-xs text-fg-secondary">
+              <span class="sr-only">Filter by machine</span>
+              <select
+                aria-label="Filter by machine"
+                value={data.machineFilter ?? ""}
+                onchange={(event) => {
+                  const value = event.currentTarget.value;
+                  void goto(buildScheduleUrl({ machine: value || null }), {
+                    reset: false,
+                  });
+                }}
+                class="min-h-9 rounded-control border border-border-default bg-surface-elevated
+                       px-2.5 text-xs text-fg-primary"
+              >
+                <option value="">All machines</option>
+                {#each machineChoices as choice (choice.name)}
+                  <option value={choice.name}>{formatWorkerOptionLabel(choice)}</option>
+                {/each}
+              </select>
+            </label>
+            {#if selectedFilterBadges.length > 0}
+              <div class="flex flex-wrap items-center gap-1.5" aria-label="Selected machine status">
+                {#each selectedFilterBadges as chip (chip.label)}
+                  <StatusBadge tone={chip.tone} label={chip.label} size="sm" live={false} />
+                {/each}
+              </div>
+            {/if}
+          </div>
         {/if}
 
         <nav aria-label="Week navigation" class="inline-flex items-center gap-1.5">
@@ -633,6 +866,7 @@
       {now}
       selectedSlotId={data.selectedSlotId}
       {slotHref}
+      onSelectOpenSlot={openGridBooking}
     />
   </section>
 

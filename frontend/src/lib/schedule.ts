@@ -1,4 +1,7 @@
+import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
+import { workerArchLabel } from "$lib/labels";
+import { workerStatusTone, type WorkerStatusName } from "$lib/machines";
 
 export type BatchKindName = "fuzz" | "mutation";
 export type SlotStatusName = "scheduled" | "active" | "completed" | "cancelled" | "missed";
@@ -37,6 +40,9 @@ export const MUTATION_SHARD_COUNT_DEFAULT = 7;
 export const MUTATION_SHARD_PRESETS = [1, 4, 7, 14] as const;
 export const DURATION_PRESETS_MINUTES = [60, 120, 240, 480] as const;
 export const HOUR_MARKS = [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22] as const;
+export const CALENDAR_HOURS = [
+  0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+] as const;
 export const COMMON_TIME_ZONES = [
   "UTC",
   "America/Sao_Paulo",
@@ -1393,4 +1399,229 @@ export function checkBookingConflicts(
   }
 
   return { ok: true, occurrenceCount: windows.length };
+}
+
+export interface GridCellCoords {
+  dayIndex: number;
+  hourIndex: number;
+}
+
+export interface GridBookingPrefill {
+  repeat: "once";
+  startDate: string;
+  startTime: string;
+  timeZone: string;
+  capacityUnit?: string;
+}
+
+export function gridCellStartMinute(hour: number): number {
+  const safeHour = Number.isFinite(hour) ? Math.max(0, Math.min(23, Math.floor(hour))) : 0;
+  return safeHour * 60;
+}
+
+export function nextGridCell(
+  dayIndex: number,
+  hourIndex: number,
+  key: string,
+  dayCount = 7,
+  hourCount = CALENDAR_HOURS.length,
+): GridCellCoords | null {
+  if (dayCount <= 0 || hourCount <= 0) {
+    return null;
+  }
+  const maxDay = dayCount - 1;
+  const maxHour = hourCount - 1;
+  const safeDay = Math.max(0, Math.min(maxDay, Math.floor(dayIndex)));
+  const safeHour = Math.max(0, Math.min(maxHour, Math.floor(hourIndex)));
+  switch (key) {
+    case "ArrowUp":
+      return { dayIndex: safeDay, hourIndex: Math.max(0, safeHour - 1) };
+    case "ArrowDown":
+      return { dayIndex: safeDay, hourIndex: Math.min(maxHour, safeHour + 1) };
+    case "ArrowLeft":
+      return { dayIndex: Math.max(0, safeDay - 1), hourIndex: safeHour };
+    case "ArrowRight":
+      return { dayIndex: Math.min(maxDay, safeDay + 1), hourIndex: safeHour };
+    case "Home":
+      return { dayIndex: 0, hourIndex: safeHour };
+    case "End":
+      return { dayIndex: maxDay, hourIndex: safeHour };
+    default:
+      return null;
+  }
+}
+
+export function buildGridBookingPrefill(
+  dateKey: string,
+  startMinute: number,
+  browserTimeZone: string,
+  machineFilter: string | null,
+): GridBookingPrefill {
+  const prefill: GridBookingPrefill = {
+    repeat: "once",
+    startDate: dateKey,
+    startTime: formatMinuteOfDay(startMinute),
+    timeZone: browserTimeZone,
+  };
+  const trimmedMachine = machineFilter?.trim() ?? "";
+  if (trimmedMachine.length > 0 && isValidCapacityUnit(trimmedMachine)) {
+    prefill.capacityUnit = trimmedMachine;
+  }
+  return prefill;
+}
+
+export interface ScheduleQueryPrefill {
+  openBooking: boolean;
+  projectPublicId: string | null;
+  kind: BatchKindName | null;
+}
+
+export function parseScheduleQueryPrefill(
+  params: URLSearchParams,
+  projects: readonly ProjectScheduleOption[],
+): ScheduleQueryPrefill {
+  const rawProject = params.get("project")?.trim() ?? "";
+  let projectPublicId: string | null = null;
+  if (rawProject.length > 0) {
+    const lower = rawProject.toLowerCase();
+    const matched = isValidUuid(rawProject)
+      ? projects.find((project) => project.publicId.toLowerCase() === lower)
+      : projects.find((project) => project.slug.toLowerCase() === lower);
+    if (matched) {
+      projectPublicId = matched.publicId;
+    }
+  }
+
+  const rawKind = params.get("kind")?.trim().toLowerCase() ?? "";
+  const kind: BatchKindName | null = rawKind === "fuzz" || rawKind === "mutation" ? rawKind : null;
+
+  const hasBook = params.has("book");
+  const rawBook = params.get("book")?.trim().toLowerCase() ?? "";
+  const explicitDisable = hasBook && (rawBook === "0" || rawBook === "false");
+  const explicitEnable =
+    hasBook && (rawBook === "" || rawBook === "1" || rawBook === "true" || rawBook === "yes");
+
+  const openBooking =
+    !explicitDisable && (explicitEnable || projectPublicId !== null || kind !== null);
+
+  return { openBooking, projectPublicId, kind };
+}
+
+export interface MachineChoice {
+  name: string;
+  worker: WorkerOption | null;
+}
+
+export interface WorkerBadgeChip {
+  tone: StatusTone;
+  label: string;
+}
+
+function normalizeWorkerStatus(raw: string): WorkerStatusName {
+  switch (raw.trim().toLowerCase()) {
+    case "online":
+      return "online";
+    case "offline":
+      return "offline";
+    case "draining":
+      return "draining";
+    case "revoked":
+      return "revoked";
+    default:
+      return "unknown";
+  }
+}
+
+export function buildMachineChoices(
+  workers: readonly WorkerOption[],
+  extraNames: readonly string[] = [],
+  options?: { sort?: boolean },
+): MachineChoice[] {
+  const byName = new Map<string, MachineChoice>();
+  for (const worker of workers) {
+    const trimmed = worker.name.trim();
+    if (trimmed.length > 0 && !byName.has(trimmed)) {
+      byName.set(trimmed, { name: trimmed, worker });
+    }
+  }
+  for (const rawName of extraNames) {
+    const trimmed = rawName.trim();
+    if (trimmed.length > 0 && !byName.has(trimmed)) {
+      byName.set(trimmed, { name: trimmed, worker: null });
+    }
+  }
+  const list = [...byName.values()];
+  if (options?.sort) {
+    list.sort((a, b) => a.name.localeCompare(b.name));
+  }
+  return list;
+}
+
+export function formatWorkerOptionLabel(choice: MachineChoice): string {
+  if (!choice.worker) {
+    return `${choice.name} · unpaired`;
+  }
+  const worker = choice.worker;
+  const parts = [
+    worker.name,
+    normalizeWorkerStatus(worker.status),
+    workerArchLabel(worker.arch),
+    worker.fuzzCapable ? "fuzz" : "no fuzz",
+  ];
+  if (worker.paused) {
+    parts.push("paused");
+  }
+  return parts.join(" · ");
+}
+
+export function workerMetadataBadges(worker: WorkerOption | null): WorkerBadgeChip[] {
+  if (!worker) {
+    return [{ tone: "neutral", label: "unpaired" }];
+  }
+  const status = normalizeWorkerStatus(worker.status);
+  const chips: WorkerBadgeChip[] = [
+    { tone: workerStatusTone(status), label: status },
+    { tone: "neutral", label: workerArchLabel(worker.arch) },
+    {
+      tone: worker.fuzzCapable ? "info" : "neutral",
+      label: worker.fuzzCapable ? "fuzz capable" : "no fuzz",
+    },
+  ];
+  if (worker.paused) {
+    chips.push({ tone: "warning", label: "paused" });
+  }
+  return chips;
+}
+
+export function workerBookingWarning(
+  worker: WorkerOption | null,
+  kind: BatchKindName,
+): string | null {
+  if (!worker) {
+    return null;
+  }
+  const status = normalizeWorkerStatus(worker.status);
+  const issues: string[] = [];
+  if (status === "offline" || status === "draining" || status === "revoked") {
+    issues.push(`is ${status}`);
+  }
+  if (worker.paused) {
+    issues.push("is paused");
+  }
+  if (kind === "fuzz" && !worker.fuzzCapable) {
+    issues.push("is not fuzz-capable");
+  }
+  if (issues.length === 0) {
+    return null;
+  }
+  const joined =
+    issues.length === 1
+      ? issues[0]
+      : issues.length === 2
+        ? `${issues[0]} and ${issues[1]}`
+        : `${issues.slice(0, -1).join(", ")}, and ${issues[issues.length - 1]}`;
+  return (
+    `Worker ${worker.name} ${joined}. ` +
+    `Scheduled ${kind} slots may not start until a compatible online worker is available.`
+  );
 }

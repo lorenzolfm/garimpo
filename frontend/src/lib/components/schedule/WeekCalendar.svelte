@@ -1,5 +1,6 @@
 <script lang="ts">
   import {
+    CALENDAR_HOURS,
     HOUR_MARKS,
     SLOT_STATE_VISUALS,
     batchKindLabel,
@@ -8,8 +9,10 @@
     formatShardLabel,
     formatSlotTimeRange,
     getTimeZoneDateParts,
+    gridCellStartMinute,
     isDifferentTimeZone,
     localDateKey,
+    nextGridCell,
     segmentSlotsForWeek,
     weekDateKeys,
     type SlotCalendarSegment,
@@ -23,18 +26,47 @@
     now: Date;
     selectedSlotId: string | null;
     slotHref: (slotPublicId: string) => string;
+    onSelectOpenSlot?: (dateKey: string, startMinute: number, trigger: HTMLElement) => void;
   }
 
   const HOUR_HEIGHT_PX = 36;
   const DAY_HEIGHT_PX = 24 * HOUR_HEIGHT_PX;
   const MIN_BLOCK_HEIGHT_PX = 28;
+  const DEFAULT_MOBILE_BOOK_MINUTE = 60;
 
-  let { slots, weekStart, browserTimeZone, now, selectedSlotId, slotHref }: Props = $props();
+  let {
+    slots,
+    weekStart,
+    browserTimeZone,
+    now,
+    selectedSlotId,
+    slotHref,
+    onSelectOpenSlot,
+  }: Props = $props();
 
   const days = $derived(weekDateKeys(weekStart));
   const todayDateKey = $derived(localDateKey(now, browserTimeZone));
   const nowMinuteOfDay = $derived(getTimeZoneDateParts(now, browserTimeZone).minuteOfDay);
   const segmentsByDay = $derived(segmentSlotsForWeek(slots, weekStart, browserTimeZone));
+
+  let focusedDayIndex = $state(0);
+  let focusedHourIndex = $state(0);
+  const cellButtons: Array<HTMLButtonElement | undefined> = [];
+
+  function cellIndex(dayIndex: number, hourIndex: number): number {
+    return dayIndex * CALENDAR_HOURS.length + hourIndex;
+  }
+
+  function handleCellKeydown(dayIndex: number, hourIndex: number, event: KeyboardEvent) {
+    const next = nextGridCell(dayIndex, hourIndex, event.key, days.length, CALENDAR_HOURS.length);
+    if (!next) {
+      return;
+    }
+    event.preventDefault();
+    focusedDayIndex = next.dayIndex;
+    focusedHourIndex = next.hourIndex;
+    cellButtons[cellIndex(next.dayIndex, next.hourIndex)]?.focus();
+  }
 
   function segmentStyle(segment: SlotCalendarSegment): string {
     const rawTopPx = (segment.startMinute / 60) * HOUR_HEIGHT_PX;
@@ -111,25 +143,43 @@
         {/each}
       </div>
 
-      {#each days as dateKey (dateKey)}
+      {#each days as dateKey, dayIndex (dateKey)}
+        {@const header = formatDayHeader(dateKey)}
         {@const daySegments = segmentsByDay[dateKey] ?? []}
         {@const isToday = dateKey === todayDateKey}
         <div
           class={["relative border-l border-border-subtle", isToday && "bg-accent/[0.03]"]}
           style={`height: ${DAY_HEIGHT_PX}px;`}
         >
-          {#each HOUR_MARKS as hour (hour)}
-            <div
-              aria-hidden="true"
-              class="pointer-events-none absolute inset-x-0 border-t border-border-subtle/70"
-              style={`top: ${hour * HOUR_HEIGHT_PX}px;`}
-            ></div>
+          {#each CALENDAR_HOURS as hour, hourIndex (hour)}
+            {@const startMinute = gridCellStartMinute(hour)}
+            {@const isFocusedCell = dayIndex === focusedDayIndex && hourIndex === focusedHourIndex}
+            <button
+              bind:this={cellButtons[cellIndex(dayIndex, hourIndex)]}
+              type="button"
+              tabindex={isFocusedCell ? 0 : -1}
+              data-date={dateKey}
+              data-hour={hour}
+              aria-label={`Book slot on ${header.fullLabel} at ${formatMinuteOfDay(startMinute)}`}
+              onfocus={() => {
+                focusedDayIndex = dayIndex;
+                focusedHourIndex = hourIndex;
+              }}
+              onkeydown={(event) => handleCellKeydown(dayIndex, hourIndex, event)}
+              onclick={(event) => onSelectOpenSlot?.(dateKey, startMinute, event.currentTarget)}
+              class={[
+                "absolute inset-x-0 z-10 cursor-pointer border-t text-left transition-colors ",
+                "hover:bg-accent/10 focus-visible:z-30 focus-visible:bg-accent/12",
+                hour % 2 === 0 ? "border-border-subtle/70" : "border-border-subtle/25",
+              ]}
+              style={`top: ${hour * HOUR_HEIGHT_PX}px; height: ${HOUR_HEIGHT_PX}px;`}
+            ></button>
           {/each}
 
           {#if isToday}
             <div
               aria-hidden="true"
-              class="pointer-events-none absolute inset-x-0 z-10 border-t border-accent"
+              class="pointer-events-none absolute inset-x-0 z-[15] border-t border-accent"
               style={`top: ${((nowMinuteOfDay / 60) * HOUR_HEIGHT_PX).toFixed(1)}px;`}
             >
               <span class="absolute -top-1 -left-1 h-2 w-2 rounded-full bg-accent"></span>
@@ -242,15 +292,28 @@
         ]}
       >
         <div class="flex items-center justify-between gap-2">
-          <h3 class="text-sm font-semibold text-fg-primary">{header.fullLabel}</h3>
-          {#if isToday}
-            <span
-              class="rounded-full border border-accent/40 bg-accent/15 px-2 py-0.5 font-mono
-                     text-[11px] font-medium text-accent-hover"
-            >
-              Today
-            </span>
-          {/if}
+          <div class="flex items-center gap-2">
+            <h3 class="text-sm font-semibold text-fg-primary">{header.fullLabel}</h3>
+            {#if isToday}
+              <span
+                class="rounded-full border border-accent/40 bg-accent/15 px-2 py-0.5 font-mono
+                       text-[11px] font-medium text-accent-hover"
+              >
+                Today
+              </span>
+            {/if}
+          </div>
+          <button
+            type="button"
+            aria-label={`Book slot on ${header.fullLabel}`}
+            onclick={(event) =>
+              onSelectOpenSlot?.(dateKey, DEFAULT_MOBILE_BOOK_MINUTE, event.currentTarget)}
+            class="inline-flex min-h-9 items-center rounded-control border border-border-default
+                   bg-surface-elevated px-2.5 text-xs font-medium text-fg-primary transition-colors
+                   hover:border-accent/60 hover:text-accent-hover"
+          >
+            + Book
+          </button>
         </div>
 
         {#if daySegments.length === 0}
