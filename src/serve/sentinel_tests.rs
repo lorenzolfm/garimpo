@@ -1097,7 +1097,9 @@ min_active_minutes = 0
     send_alert(&harness.router, &sibling).await;
     wait_for_webhook_sql(
         &db,
-        "SELECT NOT EXISTS (SELECT FROM outbox WHERE address = 'sentinel-webhook-triage')",
+        "SELECT NOT EXISTS (
+            SELECT FROM outbox WHERE address IN ('sentinel-webhook-triage', 'sentinel-github-write')
+         )",
     )
     .await;
     let detail = harness
