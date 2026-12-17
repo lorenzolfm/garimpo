@@ -712,6 +712,30 @@ async fn mutation_sharding_domains_constraints_and_slot_immutability_are_enforce
         )),
     );
 
+    let scheduled_with_shard = client
+        .batch_execute(
+            "INSERT INTO slots (
+               public_id, project_id, kind, capacity_unit,
+               starts_at, ends_at, status, created_at, updated_at,
+               shard_index, shard_count
+             ) VALUES (
+               '019a0000-0000-7000-8000-0000000000a5',
+               (SELECT id FROM projects WHERE slug = 'sched-demo'),
+               'mutation', 'unit-shard-slot',
+               '2026-12-17 08:00:00+00', '2026-12-17 10:00:00+00',
+               'scheduled', '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00',
+               0, 7
+             )",
+        )
+        .await;
+    assert_eq!(
+        db_error(&scheduled_with_shard),
+        Some((
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("slots_shard_consistent".to_owned()),
+        )),
+    );
+
     client
         .batch_execute(
             "INSERT INTO slots (
@@ -723,8 +747,31 @@ async fn mutation_sharding_domains_constraints_and_slot_immutability_are_enforce
                'mutation', 'unit-shard-slot',
                '2026-12-17 04:00:00+00', '2026-12-17 06:00:00+00',
                'scheduled', '2026-12-16 00:00:00+00', '2026-12-16 00:00:00+00'
-             );
-             UPDATE slots
+             )",
+        )
+        .await
+        .unwrap();
+
+    let update_scheduled_shard = client
+        .batch_execute(
+            "UPDATE slots
+             SET shard_index = 2,
+                 shard_count = 7,
+                 updated_at = '2026-12-16 01:00:00+00'
+             WHERE public_id = '019a0000-0000-7000-8000-0000000000a4'",
+        )
+        .await;
+    assert_eq!(
+        db_error(&update_scheduled_shard),
+        Some((
+            tokio_postgres::error::SqlState::CHECK_VIOLATION,
+            Some("slots_shard_consistent".to_owned()),
+        )),
+    );
+
+    client
+        .batch_execute(
+            "UPDATE slots
              SET status = 'active',
                  run_id = (SELECT id FROM runs
                            WHERE public_id = '019a0000-0000-7000-8000-000000000002'),

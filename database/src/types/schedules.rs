@@ -22,10 +22,8 @@ const _: () = assert!(SCHEDULE_DURATION_SECONDS_MIN == 1);
 const _: () = assert!(SCHEDULE_DURATION_SECONDS_MAX == 24 * 60 * 60);
 const _: () = assert!(MUTATION_SHARD_COUNT_MIN == 1);
 const _: () = assert!(MUTATION_SHARD_COUNT_MAX == 31);
-const _: () = assert!(
-    MUTATION_SHARD_COUNT_DEFAULT >= MUTATION_SHARD_COUNT_MIN
-        && MUTATION_SHARD_COUNT_DEFAULT <= MUTATION_SHARD_COUNT_MAX
-);
+const _: () = assert!(MUTATION_SHARD_COUNT_DEFAULT >= MUTATION_SHARD_COUNT_MIN);
+const _: () = assert!(MUTATION_SHARD_COUNT_DEFAULT <= MUTATION_SHARD_COUNT_MAX);
 const _: () = assert!(MUTATION_SHARD_INDEX_MIN == 0);
 const _: () = assert!(MUTATION_SHARD_INDEX_MAX == 30);
 
@@ -738,7 +736,10 @@ impl MutationShardIndex {
         assert!(self.0 >= MUTATION_SHARD_INDEX_MIN);
         assert!(self.0 < count.0);
         let next = self.0 + 1;
-        if next >= count.0 { Self(0) } else { Self(next) }
+        let result = if next >= count.0 { Self(0) } else { Self(next) };
+        assert!(result.0 >= MUTATION_SHARD_INDEX_MIN);
+        assert!(result.0 < count.0);
+        result
     }
 }
 
@@ -791,6 +792,22 @@ impl MutationShard {
             return Err(ScheduleValueError("shard_index must be strictly less than shard_count"));
         }
         Ok(Self { index, count })
+    }
+
+    #[must_use]
+    pub const fn initial(count: MutationShardCount) -> Self {
+        assert!(count.0 >= MUTATION_SHARD_COUNT_MIN);
+        assert!(count.0 <= MUTATION_SHARD_COUNT_MAX);
+        Self { index: MutationShardIndex::ZERO, count }
+    }
+
+    #[must_use]
+    pub fn from_spec_json(spec_json: &serde_json::Value) -> Option<Self> {
+        let raw_index = i16::try_from(spec_json["shard_index"].as_u64()?).ok()?;
+        let raw_count = i16::try_from(spec_json["shard_count"].as_u64()?).ok()?;
+        let index = MutationShardIndex::new(raw_index).ok()?;
+        let count = MutationShardCount::new(raw_count).ok()?;
+        Self::new(index, count).ok()
     }
 
     #[must_use]

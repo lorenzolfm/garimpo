@@ -1,5 +1,4 @@
 import {
-  MUTATION_SHARD_COUNT_DEFAULT,
   MUTATION_SHARD_COUNT_MAX,
   MUTATION_SHARD_COUNT_MIN,
   SCHEDULE_DURATION_SECONDS_MAX,
@@ -88,9 +87,6 @@ function parseEnabledSwitch(raw: string): boolean | null {
 
 function parseMutationShardCount(raw: string): number | null {
   const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    return MUTATION_SHARD_COUNT_DEFAULT;
-  }
   if (!/^[1-9][0-9]?$/.test(trimmed)) {
     return null;
   }

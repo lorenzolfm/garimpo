@@ -217,6 +217,12 @@ function shardCoverageView(
       `Schedule ${schedulePublicId} has out-of-range shard_coverage.recent_slots_count`,
     );
   }
+  if (coverage.coveredShards.length > coverage.recentSlotsCount) {
+    throw new InvalidResponseError(
+      `Schedule ${schedulePublicId} shard_coverage.covered_shards exceeds recent_slots_count`,
+    );
+  }
+  const seen = new Set<number>();
   const covered: number[] = [];
   for (const shard of coverage.coveredShards) {
     if (!Number.isInteger(shard) || shard < 0 || shard >= coverage.shardCount) {
@@ -224,6 +230,12 @@ function shardCoverageView(
         `Schedule ${schedulePublicId} has out-of-range shard_coverage.covered_shards`,
       );
     }
+    if (seen.has(shard)) {
+      throw new InvalidResponseError(
+        `Schedule ${schedulePublicId} has duplicate shard_coverage.covered_shards`,
+      );
+    }
+    seen.add(shard);
     covered.push(shard);
   }
   return {
@@ -257,31 +269,44 @@ export function scheduleView(schedule: Schedule): ScheduleView {
       `Schedule ${schedule.publicId} has out-of-range duration_seconds`,
     );
   }
+  const kind = batchKindName(schedule.kind);
   const shardCount = schedule.shardCount ?? null;
   const nextShard = schedule.nextShard ?? null;
+  const shardCoverage = shardCoverageView(schedule.shardCoverage, schedule.publicId);
   if ((shardCount === null) !== (nextShard === null)) {
     throw new InvalidResponseError(
       `Schedule ${schedule.publicId} shard_count and next_shard disagree`,
     );
   }
-  if (shardCount !== null) {
+  if (kind === "fuzz") {
+    if (shardCount !== null || shardCoverage !== null) {
+      throw new InvalidResponseError(
+        `Fuzz schedule ${schedule.publicId} must not include sharding fields`,
+      );
+    }
+  } else {
+    if (shardCount === null || nextShard === null || shardCoverage === null) {
+      throw new InvalidResponseError(
+        `Mutation schedule ${schedule.publicId} is missing sharding fields`,
+      );
+    }
     if (!isValidMutationShardCount(shardCount)) {
       throw new InvalidResponseError(`Schedule ${schedule.publicId} has out-of-range shard_count`);
     }
-    if (
-      nextShard === null ||
-      !Number.isInteger(nextShard) ||
-      nextShard < 0 ||
-      nextShard >= shardCount
-    ) {
+    if (!Number.isInteger(nextShard) || nextShard < 0 || nextShard >= shardCount) {
       throw new InvalidResponseError(`Schedule ${schedule.publicId} has out-of-range next_shard`);
+    }
+    if (shardCoverage.shardCount !== shardCount || shardCoverage.nextShard !== nextShard) {
+      throw new InvalidResponseError(
+        `Schedule ${schedule.publicId} shard_coverage disagrees with shard_count or next_shard`,
+      );
     }
   }
   return {
     publicId: schedule.publicId,
     projectPublicId: schedule.projectPublicId,
     projectSlug: schedule.projectSlug,
-    kind: batchKindName(schedule.kind),
+    kind,
     capacityUnit: schedule.capacityUnit,
     daysOfWeek,
     startMinuteOfDay: schedule.startMinuteOfDay,
@@ -292,7 +317,7 @@ export function scheduleView(schedule: Schedule): ScheduleView {
     updatedAt: iso(schedule.updatedAt),
     shardCount,
     nextShard,
-    shardCoverage: shardCoverageView(schedule.shardCoverage, schedule.publicId),
+    shardCoverage,
   };
 }
 
@@ -317,12 +342,19 @@ export function slotView(slot: Slot): SlotView {
   if ((status === "scheduled" || status === "missed") && runId !== null) {
     throw new InvalidResponseError(`Slot ${slot.publicId} in status ${status} cannot have run_id`);
   }
+  const kind = batchKindName(slot.kind);
   const shardIndex = slot.shardIndex ?? null;
   const shardCount = slot.shardCount ?? null;
   if ((shardIndex === null) !== (shardCount === null)) {
     throw new InvalidResponseError(`Slot ${slot.publicId} shard_index and shard_count disagree`);
   }
   if (shardCount !== null) {
+    if (kind !== "mutation") {
+      throw new InvalidResponseError(`Non-mutation slot ${slot.publicId} cannot have a shard`);
+    }
+    if (runId === null) {
+      throw new InvalidResponseError(`Unstarted slot ${slot.publicId} cannot have a shard`);
+    }
     if (!isValidMutationShardCount(shardCount)) {
       throw new InvalidResponseError(`Slot ${slot.publicId} has out-of-range shard_count`);
     }
@@ -342,7 +374,7 @@ export function slotView(slot: Slot): SlotView {
     schedulePublicId,
     scheduleDate,
     scheduleTimeZone: slot.scheduleTimeZone ?? null,
-    kind: batchKindName(slot.kind),
+    kind,
     capacityUnit: slot.capacityUnit,
     startsAt,
     endsAt,

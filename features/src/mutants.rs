@@ -5,11 +5,7 @@ pub enum Scope {
 
 #[must_use]
 pub fn job_shard(job: &database::queries::runs::JobRow) -> Option<database::types::MutationShard> {
-    let raw_index = i16::try_from(job.spec_json["shard_index"].as_u64()?).ok()?;
-    let raw_count = i16::try_from(job.spec_json["shard_count"].as_u64()?).ok()?;
-    let index = database::types::MutationShardIndex::new(raw_index).ok()?;
-    let count = database::types::MutationShardCount::new(raw_count).ok()?;
-    database::types::MutationShard::new(index, count).ok()
+    database::types::MutationShard::from_spec_json(&job.spec_json)
 }
 
 pub async fn list_jobs(

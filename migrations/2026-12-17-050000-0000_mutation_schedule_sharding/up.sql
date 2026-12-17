@@ -37,6 +37,7 @@ ALTER TABLE slots
     (shard_index IS NULL AND shard_count IS NULL)
     OR (
       kind = 'mutation'
+      AND run_id IS NOT NULL
       AND shard_index IS NOT NULL
       AND shard_count IS NOT NULL
       AND shard_index < shard_count
@@ -146,5 +147,7 @@ CREATE FUNCTION recent_schedule_shards(
 $$;
 
 CREATE INDEX slots_schedule_shard_recent_idx
-  ON slots (schedule_id, starts_at DESC, id DESC)
-  WHERE schedule_id IS NOT NULL AND shard_index IS NOT NULL;
+  ON slots (schedule_id, shard_count, starts_at DESC, id DESC)
+  WHERE schedule_id IS NOT NULL
+    AND shard_index IS NOT NULL
+    AND status IN ('active', 'completed');

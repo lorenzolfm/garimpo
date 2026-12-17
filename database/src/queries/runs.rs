@@ -1104,34 +1104,38 @@ pub async fn previous_mutation_job(
             .filter(crate::schema::jobs::target_id.is_null())
             .filter(crate::schema::jobs::name.eq(&job.name)),
     };
-    let shard = match (job.spec_json["shard_index"].as_u64(), job.spec_json["shard_count"].as_u64())
-    {
-        (Some(index), Some(count)) => Some((index.to_string(), count.to_string())),
-        _ => None,
-    };
+    let shard = crate::types::MutationShard::from_spec_json(&job.spec_json);
     let query = match shard {
-        Some((index, count)) => query
+        Some(shard) => query
             .filter(
                 crate::queries::sql_functions::jsonb_extract_path_text(
                     crate::schema::jobs::spec_json,
                     "shard_index",
                 )
-                .eq(Some(index)),
+                .eq(Some(shard.index().get().to_string())),
             )
             .filter(
                 crate::queries::sql_functions::jsonb_extract_path_text(
                     crate::schema::jobs::spec_json,
                     "shard_count",
                 )
-                .eq(Some(count)),
+                .eq(Some(shard.count().get().to_string())),
             ),
-        None => query.filter(
-            crate::queries::sql_functions::jsonb_extract_path_text(
-                crate::schema::jobs::spec_json,
-                "shard_count",
+        None => query
+            .filter(
+                crate::queries::sql_functions::jsonb_extract_path_text(
+                    crate::schema::jobs::spec_json,
+                    "shard_index",
+                )
+                .is_null(),
             )
-            .is_null(),
-        ),
+            .filter(
+                crate::queries::sql_functions::jsonb_extract_path_text(
+                    crate::schema::jobs::spec_json,
+                    "shard_count",
+                )
+                .is_null(),
+            ),
     };
     Ok(query.load_up_to(connection, nonzero_u16(1)).await?.pop())
 }

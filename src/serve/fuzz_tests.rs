@@ -1819,6 +1819,7 @@ esac
         .await
         .unwrap()
         .into_inner();
+    assert_eq!(sharded_report.previous_run_id, None);
     assert_eq!(sharded_report.survivors[0].diff.as_deref(), Some("-a+b\n+a-b\n"));
     let updated_sched = schedules
         .get_schedule(crate::proto::GetScheduleRequest { public_id: sched_public_id })

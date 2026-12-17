@@ -1471,6 +1471,21 @@ describe("schedule end-to-end HTTP flow", () => {
     assert.equal(badShardJson.type, "failure");
     assert.equal(badShardJson.status, 400);
 
+    const emptyShardRes = await postAction("/schedule?/updateSchedule", {
+      schedulePublicId: SCHEDULE_ID,
+      kind: "mutation",
+      capacityUnit: "homelab-1",
+      repeat: "every_night",
+      startTime: "01:00",
+      durationMinutes: "60",
+      timeZone: "UTC",
+      enabled: "true",
+      shardCount: "",
+    });
+    const emptyShardJson = await emptyShardRes.json();
+    assert.equal(emptyShardJson.type, "failure");
+    assert.equal(emptyShardJson.status, 400);
+
     const mutBookRes = await postAction("/schedule?/book", {
       projectPublicId: ELO_PROJECT_ID,
       kind: "mutation",
@@ -1484,5 +1499,81 @@ describe("schedule end-to-end HTTP flow", () => {
     assert.equal(mutBookRes.status, 200);
     assert.equal(lastCreateScheduleReq.kind.kind.oneofKind, "mutation");
     assert.equal(lastCreateScheduleReq.shardCount, 7);
+
+    const serverSchedule = await vite.ssrLoadModule("/src/lib/server/schedule.ts");
+    const baseScheduleProto = {
+      publicId: SCHEDULE_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      kind: 2,
+      capacityUnit: "homelab-1",
+      daysOfWeek: scheduleLib.everyNightDays(),
+      startMinuteOfDay: 60,
+      timeZone: "UTC",
+      durationSeconds: 3600,
+      enabled: true,
+      shardCount: 7,
+      nextShard: 1,
+      shardCoverage: {
+        shardCount: 7,
+        nextShard: 1,
+        recentSlotsCount: 2,
+        coveredShards: [0, 6],
+      },
+    };
+    assert.throws(() => serverSchedule.scheduleView({ ...baseScheduleProto, kind: 1 }));
+    assert.throws(() =>
+      serverSchedule.scheduleView({ ...baseScheduleProto, shardCoverage: undefined }),
+    );
+    assert.throws(() =>
+      serverSchedule.scheduleView({
+        ...baseScheduleProto,
+        shardCoverage: {
+          shardCount: 7,
+          nextShard: 2,
+          recentSlotsCount: 2,
+          coveredShards: [0, 6],
+        },
+      }),
+    );
+    assert.throws(() =>
+      serverSchedule.scheduleView({
+        ...baseScheduleProto,
+        shardCoverage: {
+          shardCount: 7,
+          nextShard: 1,
+          recentSlotsCount: 2,
+          coveredShards: [0, 0],
+        },
+      }),
+    );
+    assert.throws(() =>
+      serverSchedule.scheduleView({
+        ...baseScheduleProto,
+        shardCoverage: {
+          shardCount: 7,
+          nextShard: 1,
+          recentSlotsCount: 1,
+          coveredShards: [0, 1],
+        },
+      }),
+    );
+
+    const baseSlotProto = {
+      publicId: SLOT_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      kind: 2,
+      capacityUnit: "homelab-1",
+      startsAt: { seconds: 1_700_000_000n, nanos: 0 },
+      endsAt: { seconds: 1_700_003_600n, nanos: 0 },
+      status: 2,
+      runId: 88n,
+      hasCrashedJob: false,
+      shardIndex: 0,
+      shardCount: 7,
+    };
+    assert.throws(() => serverSchedule.slotView({ ...baseSlotProto, kind: 1 }));
+    assert.throws(() => serverSchedule.slotView({ ...baseSlotProto, status: 1, runId: undefined }));
   });
 });

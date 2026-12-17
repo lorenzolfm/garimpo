@@ -1523,6 +1523,9 @@ fn has_in_diff_scope_arg(args: &[String]) -> bool {
 const MUTATION_SHARD_COUNT_MIN: u16 = 1;
 const MUTATION_SHARD_COUNT_MAX: u16 = 31;
 
+const _: () = assert!(MUTATION_SHARD_COUNT_MIN == 1);
+const _: () = assert!(MUTATION_SHARD_COUNT_MAX == 31);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MutationShardSpec {
     index: u16,
@@ -1547,7 +1550,11 @@ fn parse_mutation_shard(
                     "mutation job shard_index {index} must be less than shard_count {count}",
                 ));
             }
-            Ok(Some(MutationShardSpec { index, count }))
+            let spec = MutationShardSpec { index, count };
+            assert!(spec.count >= MUTATION_SHARD_COUNT_MIN);
+            assert!(spec.count <= MUTATION_SHARD_COUNT_MAX);
+            assert!(spec.index < spec.count);
+            Ok(Some(spec))
         },
         _ => Err("mutation job spec must set both shard_index and shard_count".to_owned()),
     }

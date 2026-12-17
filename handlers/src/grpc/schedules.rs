@@ -46,21 +46,22 @@ fn proto_shard_coverage(
         .unwrap_or_else(|_| unreachable!("MutationShardCount is positive and fits in u32"));
     let next_shard = u32::try_from(coverage.next_shard.get())
         .unwrap_or_else(|_| unreachable!("MutationShardIndex is non-negative and fits in u32"));
+    let recent_slots_count = u32::from(coverage.recent_slots_count);
+    assert!(next_shard < shard_count);
+    assert!(recent_slots_count <= shard_count);
+    assert!(coverage.covered_shards.len() <= usize::from(coverage.recent_slots_count));
     let covered_shards = coverage
         .covered_shards
         .iter()
         .map(|index| {
-            u32::try_from(index.get()).unwrap_or_else(|_| {
+            let value = u32::try_from(index.get()).unwrap_or_else(|_| {
                 unreachable!("MutationShardIndex is non-negative and fits in u32")
-            })
+            });
+            assert!(value < shard_count);
+            value
         })
         .collect();
-    crate::proto::ShardCycleCoverage {
-        shard_count,
-        next_shard,
-        recent_slots_count: u32::from(coverage.recent_slots_count),
-        covered_shards,
-    }
+    crate::proto::ShardCycleCoverage { shard_count, next_shard, recent_slots_count, covered_shards }
 }
 
 fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Schedule {
@@ -68,12 +69,13 @@ fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Sch
         .unwrap_or_else(|_| unreachable!("MinuteOfDay is non-negative and fits in u32"));
     let duration_seconds = u32::try_from(view.schedule.duration_seconds.get())
         .unwrap_or_else(|_| unreachable!("ScheduleDurationSeconds is positive and fits in u32"));
-    let shard_count = view.schedule.shard_count.map(|count| {
-        u32::try_from(count.get())
+    let shard = view.schedule.mutation_shard();
+    let shard_count = shard.map(|value| {
+        u32::try_from(value.count().get())
             .unwrap_or_else(|_| unreachable!("MutationShardCount is positive and fits in u32"))
     });
-    let next_shard = view.schedule.next_shard.map(|index| {
-        u32::try_from(index.get())
+    let next_shard = shard.map(|value| {
+        u32::try_from(value.index().get())
             .unwrap_or_else(|_| unreachable!("MutationShardIndex is non-negative and fits in u32"))
     });
     crate::proto::Schedule {
@@ -96,12 +98,13 @@ fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Sch
 }
 
 fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
-    let shard_index = view.slot.shard_index.map(|index| {
-        u32::try_from(index.get())
+    let shard = view.slot.mutation_shard();
+    let shard_index = shard.map(|value| {
+        u32::try_from(value.index().get())
             .unwrap_or_else(|_| unreachable!("MutationShardIndex is non-negative and fits in u32"))
     });
-    let shard_count = view.slot.shard_count.map(|count| {
-        u32::try_from(count.get())
+    let shard_count = shard.map(|value| {
+        u32::try_from(value.count().get())
             .unwrap_or_else(|_| unreachable!("MutationShardCount is positive and fits in u32"))
     });
     crate::proto::Slot {
@@ -197,6 +200,24 @@ fn parse_shard_count(
             .map_err(|error| tonic::Status::invalid_argument(format!("shard_count: {error}")))
     })
     .transpose()
+}
+
+fn parse_schedule_kind(
+    kind: database::types::BatchKind,
+    raw_shard_count: Option<u32>,
+) -> Result<features::schedules::ScheduleKindRequest, tonic::Status> {
+    let shard_count = parse_shard_count(raw_shard_count)?;
+    match (kind, shard_count) {
+        (database::types::BatchKind::Fuzz, None) => {
+            Ok(features::schedules::ScheduleKindRequest::Fuzz)
+        },
+        (database::types::BatchKind::Fuzz, Some(_)) => Err(tonic::Status::invalid_argument(
+            "shard_count: only supported for mutation schedules",
+        )),
+        (database::types::BatchKind::Mutation, shard_count) => {
+            Ok(features::schedules::ScheduleKindRequest::Mutation { shard_count })
+        },
+    }
 }
 
 fn parse_capacity_unit(raw: &str) -> Result<database::types::CapacityUnitId, tonic::Status> {
@@ -424,24 +445,23 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         self.run_admin_write(&metadata, "CreateSchedule", &audit_body, || async {
             let project_public_id =
                 crate::grpc::domain::parse_uuid("project_public_id", &req.project_public_id)?;
+            let schedule_kind = parse_schedule_kind(kind, req.shard_count)?;
             let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
             let days_of_week = parse_days_of_week(&req.days_of_week)?;
             let start_minute_of_day = parse_minute_of_day(req.start_minute_of_day)?;
             let time_zone = parse_time_zone(&req.time_zone)?;
             let duration_seconds = parse_duration_seconds(req.duration_seconds)?;
-            let shard_count = parse_shard_count(req.shard_count)?;
             let outcome = features::schedules::create_schedule(
                 &self.state.database,
                 features::schedules::CreateScheduleRequest {
                     project_public_id,
-                    kind,
+                    kind: schedule_kind,
                     capacity_unit,
                     days_of_week,
                     start_minute_of_day,
                     time_zone,
                     duration_seconds,
                     enabled: req.enabled,
-                    shard_count,
                 },
             )
             .await
@@ -462,11 +482,6 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 },
                 features::schedules::CreateScheduleOutcome::InvalidTimeZone => {
                     Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
-                },
-                features::schedules::CreateScheduleOutcome::ShardCountNotAllowedForFuzz => {
-                    Err(tonic::Status::invalid_argument(
-                        "shard_count: only supported for mutation schedules",
-                    ))
                 },
                 features::schedules::CreateScheduleOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))
@@ -503,24 +518,23 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         });
         self.run_admin_write(&metadata, "UpdateSchedule", &audit_body, || async {
             let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
+            let schedule_kind = parse_schedule_kind(kind, req.shard_count)?;
             let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
             let days_of_week = parse_days_of_week(&req.days_of_week)?;
             let start_minute_of_day = parse_minute_of_day(req.start_minute_of_day)?;
             let time_zone = parse_time_zone(&req.time_zone)?;
             let duration_seconds = parse_duration_seconds(req.duration_seconds)?;
-            let shard_count = parse_shard_count(req.shard_count)?;
             let outcome = features::schedules::update_schedule(
                 &self.state.database,
                 features::schedules::UpdateScheduleRequest {
                     public_id,
-                    kind,
+                    kind: schedule_kind,
                     capacity_unit,
                     days_of_week,
                     start_minute_of_day,
                     time_zone,
                     duration_seconds,
                     enabled: req.enabled,
-                    shard_count,
                 },
             )
             .await
@@ -541,11 +555,6 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 },
                 features::schedules::UpdateScheduleOutcome::InvalidTimeZone => {
                     Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
-                },
-                features::schedules::UpdateScheduleOutcome::ShardCountNotAllowedForFuzz => {
-                    Err(tonic::Status::invalid_argument(
-                        "shard_count: only supported for mutation schedules",
-                    ))
                 },
                 features::schedules::UpdateScheduleOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))
