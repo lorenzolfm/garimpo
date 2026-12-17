@@ -7,12 +7,15 @@ pub const SERVICE: &str = "garimpo.admin.v1.AdminService";
 
 pub const SCHEDULES_SERVICE: &str = "garimpo.v1.SchedulesService";
 
+pub const OBSERVABILITY_SERVICE: &str = "garimpo.v1.ObservabilityService";
+
 pub const METHOD_NAME_BYTES_MAX: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Service {
     Admin,
     Schedules,
+    Observability,
 }
 
 impl Service {
@@ -20,6 +23,7 @@ impl Service {
         match self {
             Self::Admin => SERVICE,
             Self::Schedules => SCHEDULES_SERVICE,
+            Self::Observability => OBSERVABILITY_SERVICE,
         }
     }
 }
@@ -43,7 +47,8 @@ impl std::fmt::Display for NotAMethod {
             Self::OtherService => {
                 write!(
                     formatter,
-                    "a method of a service other than {SERVICE} or {SCHEDULES_SERVICE}"
+                    "a method of a service other than {SERVICE}, {SCHEDULES_SERVICE}, or \
+                     {OBSERVABILITY_SERVICE}"
                 )
             },
             Self::Name => write!(
@@ -59,12 +64,14 @@ impl std::error::Error for NotAMethod {}
 
 const SERVICE_BYTES: &[u8] = SERVICE.as_bytes();
 const SCHEDULES_SERVICE_BYTES: &[u8] = SCHEDULES_SERVICE.as_bytes();
+const OBSERVABILITY_SERVICE_BYTES: &[u8] = OBSERVABILITY_SERVICE.as_bytes();
 
 impl Method {
     pub const fn new(service: &str, name: &'static str) -> Result<Self, NotAMethod> {
         let parsed = match service.as_bytes() {
             SERVICE_BYTES => Service::Admin,
             SCHEDULES_SERVICE_BYTES => Service::Schedules,
+            OBSERVABILITY_SERVICE_BYTES => Service::Observability,
             _ => return Err(NotAMethod::OtherService),
         };
         match Self::check(service, name) {
@@ -74,7 +81,10 @@ impl Method {
     }
 
     pub const fn check(service: &str, name: &str) -> Result<(), NotAMethod> {
-        if !matches!(service.as_bytes(), SERVICE_BYTES | SCHEDULES_SERVICE_BYTES) {
+        if !matches!(
+            service.as_bytes(),
+            SERVICE_BYTES | SCHEDULES_SERVICE_BYTES | OBSERVABILITY_SERVICE_BYTES
+        ) {
             return Err(NotAMethod::OtherService);
         }
         if name.len() > METHOD_NAME_BYTES_MAX {

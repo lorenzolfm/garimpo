@@ -11,6 +11,7 @@ export const ROUTE_PAGE_TITLES: Readonly<Record<PageRouteId, string>> = {
   "/projects/[slug]/crashes/[artifactId]": "Crash Details",
   "/projects/[slug]/mutants": "Mutants",
   "/projects/[slug]/fuzzing": "Fuzzing",
+  "/projects/[slug]/observability": "Observability",
   "/machines": "Machines",
   "/runs": "Runs",
   "/runs/[id]": "Run Details",

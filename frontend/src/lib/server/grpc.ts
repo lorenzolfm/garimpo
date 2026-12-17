@@ -9,6 +9,7 @@ import {
 } from "$lib/backend-status";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
 import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
+import { ObservabilityServiceClient } from "$lib/proto/garimpo/v1/observability.grpc-client";
 import { ProjectsServiceClient } from "$lib/proto/garimpo/v1/projects.grpc-client";
 import { RunsServiceClient } from "$lib/proto/garimpo/v1/runs.grpc-client";
 import { SchedulesServiceClient } from "$lib/proto/garimpo/v1/schedules.grpc-client";
@@ -98,6 +99,7 @@ let controlClient: ControlServiceClient | undefined;
 let projectsClient: ProjectsServiceClient | undefined;
 let runsClient: RunsServiceClient | undefined;
 let schedulesClient: SchedulesServiceClient | undefined;
+let observabilityClient: ObservabilityServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
 
 export function invariant(condition: unknown, message: string): asserts condition {
@@ -181,6 +183,14 @@ export function runs(): RunsServiceClient {
 
 export function schedules(): SchedulesServiceClient {
   return (schedulesClient ??= new SchedulesServiceClient(
+    parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+    credentials.createInsecure(),
+    CHANNEL_OPTIONS,
+  ));
+}
+
+export function observability(): ObservabilityServiceClient {
+  return (observabilityClient ??= new ObservabilityServiceClient(
     parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
     credentials.createInsecure(),
     CHANNEL_OPTIONS,

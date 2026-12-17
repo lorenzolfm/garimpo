@@ -165,6 +165,10 @@ pub fn explore_links(
                     url: explore_url(grafana, &logs.datasource_uid, &logs.volume_query, from, now),
                 });
             },
+            crate::finding::Evidence::Traces(traces) => links.push(Link {
+                label: "Open the trace query in Grafana Explore".to_owned(),
+                url: explore_url(grafana, &traces.datasource_uid, &traces.query, from, now),
+            }),
             crate::finding::Evidence::Alert(_) | crate::finding::Evidence::Test { .. } => {},
         }
     }
@@ -305,6 +309,7 @@ fn evidence(finding: &crate::finding::Finding, context: Context<'_>) -> String {
         crate::finding::Evidence::Test { signal, .. } => test_evidence(signal),
         crate::finding::Evidence::Metric(metric) => metric_evidence(metric),
         crate::finding::Evidence::Logs(logs) => log_evidence(logs, context.evidence),
+        crate::finding::Evidence::Traces(traces) => trace_evidence(traces),
         crate::finding::Evidence::Alert(alert) => alert_evidence(alert, context.now),
     }
 }
@@ -318,6 +323,41 @@ fn metric_evidence(metric: &crate::finding::MetricEvidence) -> String {
     );
     out.push_str(&fenced(&metric.query, "promql"));
     out.push_str(&label_list(&metric.labels));
+    out
+}
+
+fn trace_evidence(traces: &crate::finding::TraceEvidence) -> String {
+    let mut out = format!(
+        "Trace probe observed {} (threshold {} {}) over {}s:\n\n",
+        code(&crate::config::format_value(traces.value)),
+        traces.comparison.as_str(),
+        code(&crate::config::format_value(traces.threshold)),
+        traces.window_seconds,
+    );
+    if let Some(service) = traces.service.as_deref() {
+        out.push_str("- Service: ");
+        out.push_str(&code(service));
+        out.push('\n');
+    }
+    if let Some(span_name) = traces.span_name.as_deref() {
+        out.push_str("- Span: ");
+        out.push_str(&code(span_name));
+        out.push('\n');
+    }
+    if let Some(p95_ms) = traces.p95_ms {
+        out.push_str("- p95 duration: ");
+        out.push_str(&code(&format!("{p95_ms:.0}ms")));
+        out.push('\n');
+    }
+    if let Some(trace_id) = traces.trace_id.as_deref() {
+        out.push_str("- Sample trace ID: ");
+        out.push_str(&code(trace_id));
+        out.push('\n');
+    }
+    out.push('\n');
+    let lang = if traces.datasource_uid == "tempo" { "traceql" } else { "promql" };
+    out.push_str(&fenced(&traces.query, lang));
+    out.push_str(&label_list(&traces.labels));
     out
 }
 

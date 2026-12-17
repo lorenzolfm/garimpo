@@ -131,6 +131,18 @@
       >
         Mutants
       </a>
+      <a
+        href={`/projects/${slug}/observability`}
+        aria-current={routeId === "/projects/[slug]/observability" ? "page" : undefined}
+        class="relative inline-flex min-h-10 items-center px-3.5 text-sm font-medium
+               text-fg-secondary transition-colors hover:text-fg-primary
+               aria-[current=page]:text-fg-primary
+               aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0
+               aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
+               aria-[current=page]:after:bg-accent"
+      >
+        Observability
+      </a>
     </nav>
   </div>
 

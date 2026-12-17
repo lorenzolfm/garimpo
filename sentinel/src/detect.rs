@@ -107,6 +107,8 @@ pub fn metric(
                 comparison: probe.comparison,
                 threshold: probe.threshold,
                 labels: evidence_labels(&sample.labels),
+                project_slug: None,
+                project_repo: None,
             }),
         });
         if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
@@ -256,6 +258,8 @@ pub fn log_finding(
             verdict: flag.verdict,
             sampled: sampled.len(),
             templates,
+            project_slug: None,
+            project_repo: None,
         }),
     }
 }
@@ -443,4 +447,404 @@ pub fn test_signal(
         None,
         crate::finding::Evidence::Test { repo: repo.clone(), signal },
     )
+}
+
+#[derive(Debug, Clone)]
+pub struct ProjectProbeContext {
+    pub project_slug: String,
+    pub project_repo: crate::config::Repo,
+    pub probe_name: crate::config::ProbeName,
+    pub datasource_uid: crate::config::DatasourceUid,
+    pub query: String,
+    pub comparison: crate::config::Comparison,
+    pub threshold: f64,
+    pub window_seconds: u32,
+    pub severity: crate::finding::Severity,
+    pub default_subject: String,
+}
+
+fn sample_subject(sample: &crate::sources::Sample, fallback: &str) -> crate::finding::Subject {
+    for key in ["service_name", "service", "container", "app", "job", "span_name"] {
+        if let Some(value) = sample.label(key)
+            && !value.trim().is_empty()
+        {
+            return crate::finding::Subject::from_label(Some(value));
+        }
+    }
+    crate::finding::Subject::from_label(Some(fallback))
+}
+
+fn project_sample_identity(
+    project_slug: &str,
+    sample: &crate::sources::Sample,
+) -> Vec<(String, String)> {
+    let mut pairs = vec![("project".to_owned(), project_slug.to_owned())];
+    for (key, value) in sample.labels().iter().filter(|(key, _)| !key.starts_with("__")).take(8) {
+        pairs.push((key.clone(), value.clone()));
+    }
+    pairs
+}
+
+#[must_use]
+pub fn project_metric(
+    spec: &ProjectProbeContext,
+    samples: &[crate::sources::Sample],
+) -> Vec<crate::finding::Finding> {
+    let mut findings = Vec::new();
+    for sample in samples {
+        if !spec.comparison.breaches(sample.value, spec.threshold) {
+            continue;
+        }
+        let subject = sample_subject(sample, &spec.default_subject);
+        let identity = project_sample_identity(&spec.project_slug, sample);
+        let fingerprint = crate::fingerprint::Fingerprint::of(
+            crate::finding::ProbeKind::Metric,
+            &spec.probe_name,
+            &subject,
+            &identity,
+        );
+        let title = format!(
+            "{} breached {} {} (observed {})",
+            spec.probe_name,
+            spec.comparison.as_str(),
+            crate::config::format_value(spec.threshold),
+            crate::config::format_value(sample.value),
+        );
+        findings.push(crate::finding::Finding::from_parts(
+            fingerprint,
+            spec.probe_name.clone(),
+            crate::finding::ProbeKind::Metric,
+            subject,
+            spec.severity,
+            &title,
+            None,
+            crate::finding::Evidence::Metric(crate::finding::MetricEvidence {
+                datasource_uid: spec.datasource_uid.as_str().to_owned(),
+                query: spec.query.clone(),
+                value: sample.value,
+                comparison: spec.comparison,
+                threshold: spec.threshold,
+                labels: evidence_labels(&sample.labels),
+                project_slug: Some(spec.project_slug.clone()),
+                project_repo: Some(spec.project_repo.clone()),
+            }),
+        ));
+        if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
+            break;
+        }
+    }
+    keep_unique(&mut findings);
+    assert!(findings.len() <= FINDINGS_PER_PROBE_MAX);
+    findings
+}
+
+#[must_use]
+pub fn project_log_finding(
+    probe: &crate::config::LogProbe,
+    flag: &LogFlag,
+    lines: &[crate::sources::LogLine],
+    project_slug: &str,
+    project_repo: &crate::config::Repo,
+) -> crate::finding::Finding {
+    let mut finding = log_finding(probe, flag, lines);
+    let identity = vec![("project".to_owned(), project_slug.to_owned())];
+    finding.fingerprint = crate::fingerprint::Fingerprint::of(
+        crate::finding::ProbeKind::Logs,
+        &probe.name,
+        &flag.subject,
+        &identity,
+    );
+    if let crate::finding::Evidence::Logs(ref mut logs) = finding.evidence {
+        logs.project_slug = Some(project_slug.to_owned());
+        logs.project_repo = Some(project_repo.clone());
+    }
+    finding
+}
+
+#[must_use]
+pub fn project_log_metric(
+    spec: &ProjectProbeContext,
+    samples: &[crate::sources::Sample],
+) -> Vec<crate::finding::Finding> {
+    let window_minutes = (spec.window_seconds / 60).max(1);
+    let mut findings = Vec::new();
+    for sample in samples {
+        if !spec.comparison.breaches(sample.value, spec.threshold) {
+            continue;
+        }
+        let subject = sample_subject(sample, &spec.default_subject);
+        let identity = project_sample_identity(&spec.project_slug, sample);
+        let fingerprint = crate::fingerprint::Fingerprint::of(
+            crate::finding::ProbeKind::Logs,
+            &spec.probe_name,
+            &subject,
+            &identity,
+        );
+        let title = format!(
+            "{} matched {} log events in {}m",
+            spec.probe_name,
+            crate::config::format_value(sample.value),
+            window_minutes,
+        );
+        findings.push(crate::finding::Finding::from_parts(
+            fingerprint,
+            spec.probe_name.clone(),
+            crate::finding::ProbeKind::Logs,
+            subject,
+            spec.severity,
+            &title,
+            None,
+            crate::finding::Evidence::Logs(crate::finding::LogEvidence {
+                datasource_uid: spec.datasource_uid.as_str().to_owned(),
+                volume_query: spec.query.clone(),
+                lines_query: spec.query.clone(),
+                window_minutes,
+                baseline_offset_hours: 24,
+                current: sample.value,
+                baseline: 0.0,
+                verdict: crate::finding::LogVerdict::New,
+                sampled: 0,
+                templates: Vec::new(),
+                project_slug: Some(spec.project_slug.clone()),
+                project_repo: Some(spec.project_repo.clone()),
+            }),
+        ));
+        if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
+            break;
+        }
+    }
+    keep_unique(&mut findings);
+    assert!(findings.len() <= FINDINGS_PER_PROBE_MAX);
+    findings
+}
+
+#[must_use]
+pub fn project_tempo_traces(
+    spec: &ProjectProbeContext,
+    traces: &[crate::sources::TraceSummary],
+) -> Vec<crate::finding::Finding> {
+    let count = u32::try_from(traces.len()).unwrap_or(u32::MAX);
+    let value = f64::from(count);
+    if !spec.comparison.breaches(value, spec.threshold) {
+        return Vec::new();
+    }
+    let mut durations: Vec<u64> =
+        traces.iter().filter_map(crate::sources::TraceSummary::duration_ms).collect();
+    durations.sort_unstable();
+    let p95_ms = if durations.is_empty() {
+        None
+    } else {
+        let index = ((durations.len().saturating_mul(95)).saturating_sub(1)) / 100;
+        durations.get(index).map(|&ms| f64::from(u32::try_from(ms).unwrap_or(u32::MAX)))
+    };
+    let first = traces.first();
+    let service = first
+        .and_then(crate::sources::TraceSummary::root_service_name)
+        .unwrap_or(&spec.default_subject);
+    let span_name = first.and_then(crate::sources::TraceSummary::root_trace_name);
+    let trace_id = first.map(crate::sources::TraceSummary::trace_id);
+    let subject = crate::finding::Subject::from_label(Some(service));
+    let identity = vec![
+        ("project".to_owned(), spec.project_slug.clone()),
+        ("service".to_owned(), service.to_owned()),
+    ];
+    let fingerprint = crate::fingerprint::Fingerprint::of(
+        crate::finding::ProbeKind::Traces,
+        &spec.probe_name,
+        &subject,
+        &identity,
+    );
+    let title = match (span_name, p95_ms) {
+        (Some(span), Some(ms)) => format!("{count} trace(s) matched {span} (p95 {ms:.0}ms)"),
+        (Some(span), None) => format!("{count} trace(s) matched {span}"),
+        (None, Some(ms)) => format!("{count} matching trace(s) (p95 {ms:.0}ms)"),
+        (None, None) => format!("{count} matching trace(s) for {}", spec.probe_name),
+    };
+    vec![crate::finding::Finding::from_parts(
+        fingerprint,
+        spec.probe_name.clone(),
+        crate::finding::ProbeKind::Traces,
+        subject,
+        spec.severity,
+        &title,
+        None,
+        crate::finding::Evidence::Traces(crate::finding::TraceEvidence {
+            datasource_uid: spec.datasource_uid.as_str().to_owned(),
+            query: spec.query.clone(),
+            service: Some(service.to_owned()),
+            span_name: span_name.map(str::to_owned),
+            trace_id: trace_id.map(str::to_owned),
+            value,
+            comparison: spec.comparison,
+            threshold: spec.threshold,
+            window_seconds: spec.window_seconds,
+            p95_ms,
+            sample_count: Some(count),
+            labels: Vec::new(),
+            project_slug: Some(spec.project_slug.clone()),
+            project_repo: Some(spec.project_repo.clone()),
+        }),
+    )]
+}
+
+#[must_use]
+pub fn project_mimir_traces(
+    spec: &ProjectProbeContext,
+    samples: &[crate::sources::Sample],
+) -> Vec<crate::finding::Finding> {
+    let mut findings = Vec::new();
+    for sample in samples {
+        if !spec.comparison.breaches(sample.value, spec.threshold) {
+            continue;
+        }
+        let subject = sample_subject(sample, &spec.default_subject);
+        let identity = project_sample_identity(&spec.project_slug, sample);
+        let fingerprint = crate::fingerprint::Fingerprint::of(
+            crate::finding::ProbeKind::Traces,
+            &spec.probe_name,
+            &subject,
+            &identity,
+        );
+        let span_name = sample.label("span_name").map(str::to_owned);
+        let service = sample
+            .label("service_name")
+            .or_else(|| sample.label("service"))
+            .unwrap_or(&spec.default_subject)
+            .to_owned();
+        let title = match span_name.as_deref() {
+            Some(span) => format!(
+                "trace metric {} on {span} breached {} {} (observed {})",
+                spec.probe_name,
+                spec.comparison.as_str(),
+                crate::config::format_value(spec.threshold),
+                crate::config::format_value(sample.value),
+            ),
+            None => format!(
+                "trace metric {} breached {} {} (observed {})",
+                spec.probe_name,
+                spec.comparison.as_str(),
+                crate::config::format_value(spec.threshold),
+                crate::config::format_value(sample.value),
+            ),
+        };
+        findings.push(crate::finding::Finding::from_parts(
+            fingerprint,
+            spec.probe_name.clone(),
+            crate::finding::ProbeKind::Traces,
+            subject,
+            spec.severity,
+            &title,
+            None,
+            crate::finding::Evidence::Traces(crate::finding::TraceEvidence {
+                datasource_uid: spec.datasource_uid.as_str().to_owned(),
+                query: spec.query.clone(),
+                service: Some(service),
+                span_name,
+                trace_id: None,
+                value: sample.value,
+                comparison: spec.comparison,
+                threshold: spec.threshold,
+                window_seconds: spec.window_seconds,
+                p95_ms: None,
+                sample_count: None,
+                labels: evidence_labels(&sample.labels),
+                project_slug: Some(spec.project_slug.clone()),
+                project_repo: Some(spec.project_repo.clone()),
+            }),
+        ));
+        if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
+            break;
+        }
+    }
+    keep_unique(&mut findings);
+    assert!(findings.len() <= FINDINGS_PER_PROBE_MAX);
+    findings
+}
+
+#[cfg(test)]
+mod project_probe_tests {
+    #[test]
+    fn project_probes_route_strictly_to_owning_repo_and_isolate_fingerprints() {
+        let config = crate::config::parse(
+            r#"
+[sentinel]
+default_repo = "acme/default"
+
+[[metric_probe]]
+name = "static-probe"
+datasource_uid = "mimir"
+promql = "up"
+op = "<"
+threshold = 1
+identity_labels = ["job"]
+subject_label = "job"
+severity = "warning"
+title = "down"
+"#,
+        )
+        .unwrap();
+        let repo_a = crate::config::Repo::parse("acme/alpha").unwrap();
+        let repo_b = crate::config::Repo::parse("acme/beta").unwrap();
+
+        let make_ctx = |slug: &str, repo: &crate::config::Repo| super::ProjectProbeContext {
+            project_slug: slug.to_owned(),
+            project_repo: repo.clone(),
+            probe_name: crate::config::ProbeName::parse("error-rate").unwrap(),
+            datasource_uid: crate::config::DatasourceUid::parse("mimir").unwrap(),
+            query: "sum(rate(errors[5m]))".to_owned(),
+            comparison: crate::config::Comparison::Above,
+            threshold: 0.05,
+            window_seconds: 900,
+            severity: crate::finding::Severity::Critical,
+            default_subject: "api".to_owned(),
+        };
+
+        let sample = crate::sources::Sample::new(
+            std::collections::BTreeMap::from([("service_name".to_owned(), "api".to_owned())]),
+            0.25,
+        );
+        let findings_a =
+            super::project_metric(&make_ctx("alpha", &repo_a), std::slice::from_ref(&sample));
+        let findings_b =
+            super::project_metric(&make_ctx("beta", &repo_b), std::slice::from_ref(&sample));
+        assert_eq!(findings_a.len(), 1);
+        assert_eq!(findings_b.len(), 1);
+        assert_ne!(findings_a[0].fingerprint(), findings_b[0].fingerprint());
+        assert_eq!(config.route_finding(&findings_a[0]).repo, &repo_a);
+        assert_eq!(config.route_finding(&findings_b[0]).repo, &repo_b);
+        assert!(findings_a[0].accepts_repo(&repo_a));
+        assert!(!findings_a[0].accepts_repo(&repo_b));
+
+        let trace_ctx = super::ProjectProbeContext {
+            project_slug: "alpha".to_owned(),
+            project_repo: repo_a.clone(),
+            probe_name: crate::config::ProbeName::parse("slow-traces").unwrap(),
+            datasource_uid: crate::config::DatasourceUid::parse("tempo").unwrap(),
+            query: "{ status = error }".to_owned(),
+            comparison: crate::config::Comparison::AtLeast,
+            threshold: 2.0,
+            window_seconds: 1800,
+            severity: crate::finding::Severity::Critical,
+            default_subject: "alpha-api".to_owned(),
+        };
+        let traces = vec![
+            crate::sources::TraceSummary::new(
+                "t1".to_owned(),
+                Some("alpha-api".to_owned()),
+                Some("POST /jobs".to_owned()),
+                Some(250),
+            ),
+            crate::sources::TraceSummary::new(
+                "t2".to_owned(),
+                Some("alpha-api".to_owned()),
+                Some("POST /jobs".to_owned()),
+                Some(900),
+            ),
+        ];
+        let trace_findings = super::project_tempo_traces(&trace_ctx, &traces);
+        assert_eq!(trace_findings.len(), 1);
+        assert_eq!(trace_findings[0].kind(), crate::finding::ProbeKind::Traces);
+        assert_eq!(config.route_finding(&trace_findings[0]).repo, &repo_a);
+        assert!(!trace_findings[0].accepts_repo(&repo_b));
+    }
 }

@@ -1,0 +1,335 @@
+import { isValidProjectSlug } from "$lib/fuzz";
+import {
+  COMPARATOR_OPTIONS,
+  DATASOURCE_UID_OPTIONS,
+  OBSERVABILITY_WINDOW_SECONDS_MAX,
+  OBSERVABILITY_WINDOW_SECONDS_MIN,
+  PROBE_KIND_OPTIONS,
+  SEVERITY_OPTIONS,
+  isAllowedDatasource,
+  isValidKubernetesNamespace,
+  isValidLokiSelector,
+  isValidProbeName,
+  isValidProbeQuery,
+  isValidServiceName,
+  isValidUuid,
+  parseServiceNamesInput,
+  type ObservabilityDatasourceUidName,
+  type ProbeThresholdComparatorName,
+  type ProbeThresholdView,
+  type ProjectProbeKindName,
+  type ProjectProbeSeverityName,
+} from "$lib/observability";
+import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
+import { grpcCode, grpcProblem } from "$lib/server/ci";
+import {
+  deleteProjectProbe,
+  getProjectObservabilityBySlug,
+  observabilityProblem,
+  setProjectObservability,
+  setProjectProbeEnabled,
+  upsertProjectProbe,
+} from "$lib/server/observability";
+import { status as GrpcStatus } from "@grpc/grpc-js";
+import { error, fail } from "@sveltejs/kit";
+import type { Actions, PageServerLoad } from "./$types";
+
+export const load: PageServerLoad = async ({ params, parent, locals }) => {
+  const slug = params.slug;
+  if (!isValidProjectSlug(slug)) {
+    error(404, "No such project.");
+  }
+  await parent();
+  try {
+    const data = await getProjectObservabilityBySlug(slug);
+    return {
+      pageTitle: `${slug} · Observability`,
+      canManage: locals.session !== null,
+      observability: data.observability,
+      probes: data.probes,
+    };
+  } catch (caught) {
+    if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
+      error(404, "No such project.");
+    }
+    if (grpcCode(caught) === null) {
+      throw caught;
+    }
+    console.error("GetProjectObservability failed:", caught);
+    error(502, grpcProblem(caught));
+  }
+};
+
+function parseKind(raw: string): ProjectProbeKindName | null {
+  return PROBE_KIND_OPTIONS.includes(raw as ProjectProbeKindName)
+    ? (raw as ProjectProbeKindName)
+    : null;
+}
+
+function parseDatasource(raw: string): ObservabilityDatasourceUidName | null {
+  return DATASOURCE_UID_OPTIONS.includes(raw as ObservabilityDatasourceUidName)
+    ? (raw as ObservabilityDatasourceUidName)
+    : null;
+}
+
+function parseComparator(raw: string): ProbeThresholdComparatorName | null {
+  const found = COMPARATOR_OPTIONS.find((item) => item.value === raw);
+  return found ? found.value : null;
+}
+
+function parseSeverity(raw: string): ProjectProbeSeverityName | null {
+  return SEVERITY_OPTIONS.includes(raw as ProjectProbeSeverityName)
+    ? (raw as ProjectProbeSeverityName)
+    : null;
+}
+
+export const actions: Actions = {
+  saveScope: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const slug = event.params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { scopeError: "Unknown project." });
+    }
+    const form = await event.request.formData();
+    const namespace = readFormString(form, "namespace").trim();
+    const serviceNamesRaw = readFormString(form, "serviceNames");
+    const lokiSelectorRaw = readFormString(form, "lokiSelector").trim();
+    const tempoServiceRaw = readFormString(form, "tempoService").trim();
+    const enabled = form.get("enabled") === "on";
+
+    const values = {
+      namespace,
+      serviceNames: serviceNamesRaw,
+      lokiSelector: lokiSelectorRaw,
+      tempoService: tempoServiceRaw,
+      enabled,
+    };
+
+    if (!isValidKubernetesNamespace(namespace)) {
+      return fail(400, {
+        scopeError:
+          "Namespace must be 1..=63 lowercase letters, digits, or '-', starting and ending " +
+          "with a letter or digit.",
+        scopeValues: values,
+      });
+    }
+    const parsedServices = parseServiceNamesInput(serviceNamesRaw);
+    if (parsedServices.error !== null) {
+      return fail(400, {
+        scopeError: parsedServices.error,
+        scopeValues: values,
+      });
+    }
+    if (lokiSelectorRaw.length > 0 && !isValidLokiSelector(lokiSelectorRaw)) {
+      return fail(400, {
+        scopeError:
+          "Loki selector override must be wrapped in '{...}' with at least one matcher and at " +
+          "most 1024 bytes.",
+        scopeValues: values,
+      });
+    }
+    if (tempoServiceRaw.length > 0 && !isValidServiceName(tempoServiceRaw)) {
+      return fail(400, {
+        scopeError:
+          "Tempo service must use lowercase letters, digits, '.', '_', or '-', starting and " +
+          "ending with a letter or digit.",
+        scopeValues: values,
+      });
+    }
+
+    try {
+      const saved = await setProjectObservability(session.token, {
+        projectSlug: slug,
+        namespace,
+        serviceNames: parsedServices.names,
+        lokiSelector: lokiSelectorRaw.length > 0 ? lokiSelectorRaw : null,
+        tempoService: tempoServiceRaw.length > 0 ? tempoServiceRaw : null,
+        enabled,
+      });
+      return {
+        scopeSaved: true,
+        scopeMessage: `Saved observability scope for ${saved.namespace}.`,
+      };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return fail(problem.status, { scopeError: problem.message, scopeValues: values });
+    }
+  },
+
+  saveProbe: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const slug = event.params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { probeError: "Unknown project." });
+    }
+    const form = await event.request.formData();
+    const probePublicIdRaw = readFormString(form, "probePublicId").trim();
+    const name = readFormString(form, "name").trim();
+    const kindRaw = readFormString(form, "kind").trim();
+    const datasourceRaw = readFormString(form, "datasourceUid").trim();
+    const query = readFormString(form, "query").trim();
+    const comparatorRaw = readFormString(form, "thresholdComparator").trim();
+    const thresholdValueRaw = readFormString(form, "thresholdValue").trim();
+    const windowRaw = readFormString(form, "windowSeconds").trim();
+    const severityRaw = readFormString(form, "severity").trim();
+    const enabled = form.get("enabled") === "on";
+
+    const probeValues = {
+      probePublicId: probePublicIdRaw,
+      name,
+      kind: kindRaw,
+      datasourceUid: datasourceRaw,
+      query,
+      thresholdComparator: comparatorRaw,
+      thresholdValue: thresholdValueRaw,
+      windowSeconds: windowRaw,
+      severity: severityRaw,
+      enabled,
+    };
+
+    if (probePublicIdRaw.length > 0 && !isValidUuid(probePublicIdRaw)) {
+      return fail(400, { probeError: "Invalid probe identifier.", probeValues });
+    }
+    if (!isValidProbeName(name)) {
+      return fail(400, {
+        probeError:
+          "Probe name must start with a lowercase letter and use only lowercase letters, digits, " +
+          "or '-' (max 64 bytes).",
+        probeValues,
+      });
+    }
+    const kind = parseKind(kindRaw);
+    if (!kind) {
+      return fail(400, { probeError: "Kind must be metrics, logs, or traces.", probeValues });
+    }
+    const datasourceUid = parseDatasource(datasourceRaw);
+    if (!datasourceUid || !isAllowedDatasource(kind, datasourceUid)) {
+      return fail(400, {
+        probeError: `Datasource "${datasourceRaw}" is not valid for ${kind} probes.`,
+        probeValues,
+      });
+    }
+    if (!isValidProbeQuery(query)) {
+      return fail(400, {
+        probeError: "Query must be 1..=4096 bytes with no invalid control characters.",
+        probeValues,
+      });
+    }
+
+    const windowSeconds = Number(windowRaw);
+    if (
+      !/^[0-9]+$/.test(windowRaw) ||
+      !Number.isInteger(windowSeconds) ||
+      windowSeconds < OBSERVABILITY_WINDOW_SECONDS_MIN ||
+      windowSeconds > OBSERVABILITY_WINDOW_SECONDS_MAX
+    ) {
+      return fail(400, {
+        probeError:
+          `Window must be between ${OBSERVABILITY_WINDOW_SECONDS_MIN} and ` +
+          `${OBSERVABILITY_WINDOW_SECONDS_MAX} seconds.`,
+        probeValues,
+      });
+    }
+
+    const severity = parseSeverity(severityRaw);
+    if (!severity) {
+      return fail(400, {
+        probeError: "Severity must be info, warning, high, or critical.",
+        probeValues,
+      });
+    }
+
+    let threshold: ProbeThresholdView | null = null;
+    if (kind === "logs") {
+      if (comparatorRaw.length > 0 || thresholdValueRaw.length > 0) {
+        return fail(400, {
+          probeError: "Log probes do not accept a numeric threshold.",
+          probeValues,
+        });
+      }
+    } else if (comparatorRaw.length > 0 || thresholdValueRaw.length > 0) {
+      if (comparatorRaw.length === 0 || thresholdValueRaw.length === 0) {
+        return fail(400, {
+          probeError: "Provide both threshold comparator and value, or leave both blank.",
+          probeValues,
+        });
+      }
+      const comparator = parseComparator(comparatorRaw);
+      const value = Number(thresholdValueRaw);
+      if (!comparator || !Number.isFinite(value)) {
+        return fail(400, {
+          probeError: "Threshold must have a valid comparator and finite number.",
+          probeValues,
+        });
+      }
+      threshold = { comparator, value };
+    }
+
+    try {
+      const result = await upsertProjectProbe(session.token, {
+        projectSlug: slug,
+        probePublicId: probePublicIdRaw.length > 0 ? probePublicIdRaw : null,
+        name,
+        kind,
+        datasourceUid,
+        query,
+        threshold,
+        windowSeconds,
+        severity,
+        enabled,
+      });
+      return {
+        probeSaved: true,
+        probeMessage: result.created
+          ? `Created probe "${result.probe.name}".`
+          : `Updated probe "${result.probe.name}".`,
+      };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return fail(problem.status, { probeError: problem.message, probeValues });
+    }
+  },
+
+  toggleProbe: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const form = await event.request.formData();
+    const probePublicId = readFormString(form, "probePublicId").trim();
+    const enabledRaw = readFormString(form, "enabled").trim();
+    if (!isValidUuid(probePublicId) || (enabledRaw !== "true" && enabledRaw !== "false")) {
+      return fail(400, { probeListError: "Invalid toggle request." });
+    }
+    try {
+      const updated = await setProjectProbeEnabled(
+        session.token,
+        probePublicId,
+        enabledRaw === "true",
+      );
+      return {
+        probeListMessage: updated.enabled
+          ? `Enabled probe "${updated.name}".`
+          : `Paused probe "${updated.name}".`,
+      };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return fail(problem.status, { probeListError: problem.message });
+    }
+  },
+
+  deleteProbe: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const form = await event.request.formData();
+    const probePublicId = readFormString(form, "probePublicId").trim();
+    if (!isValidUuid(probePublicId)) {
+      return fail(400, { probeListError: "Invalid probe identifier." });
+    }
+    try {
+      const deleted = await deleteProjectProbe(session.token, probePublicId);
+      return {
+        probeListMessage: `Deleted probe "${deleted.name}".`,
+      };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return fail(problem.status, { probeListError: problem.message });
+    }
+  },
+};

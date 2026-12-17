@@ -1,6 +1,7 @@
 pub const SAMPLED_SUBJECTS_MAX: usize = 20;
 
 const GRAFANA_CONCURRENCY_MAX: usize = 8;
+const TEMPO_SEARCH_LIMIT: u32 = 50;
 const GITHUB_LEDGER_CONCURRENCY_MAX: usize = 8;
 const MODEL_CONCURRENCY_MAX: usize = 4;
 const GITHUB_WRITE_CONCURRENCY_MAX: usize = 4;
@@ -190,6 +191,193 @@ async fn observe_log_probe(
         Ok(found) => Ok(found),
         Err(error) => Err((probe.name().clone(), error.to_string())),
     }
+}
+
+async fn observe_project_probe(
+    target: features::sentinel::observability::ProjectProbeTarget,
+    grafana: crate::sentinel::grafana::Grafana,
+    limit: std::sync::Arc<tokio::sync::Semaphore>,
+    now: time::OffsetDateTime,
+) -> Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)> {
+    let context = sentinel::detect::ProjectProbeContext {
+        project_slug: target.project_slug.clone(),
+        project_repo: target.project_repo.clone(),
+        probe_name: target.probe_name.clone(),
+        datasource_uid: target.datasource_uid.clone(),
+        query: target.query.clone(),
+        comparison: target.comparison,
+        threshold: target.threshold,
+        window_seconds: target.window_seconds,
+        severity: target.severity,
+        default_subject: target.default_subject.clone(),
+    };
+    match target.kind {
+        database::types::observability::ProjectProbeKind::Metrics => {
+            let permit = acquire_permit(&limit).await;
+            let result =
+                grafana.prometheus_instant(&target.datasource_uid, &target.query, now).await;
+            drop(permit);
+            match result {
+                Ok(samples) => Ok(sentinel::detect::project_metric(&context, &samples)),
+                Err(error) => Err((target.probe_name, error.to_string())),
+            }
+        },
+        database::types::observability::ProjectProbeKind::Logs => {
+            if let Ok(selector) = sentinel::config::StreamSelector::parse(&target.query) {
+                let window_minutes = (target.window_seconds / 60).max(1);
+                let log_probe = sentinel::config::LogProbe::for_project(
+                    target.probe_name.clone(),
+                    target.datasource_uid,
+                    selector,
+                    window_minutes,
+                    target.severity,
+                );
+                match observe_project_logs(
+                    &log_probe,
+                    &grafana,
+                    &limit,
+                    now,
+                    &target.project_slug,
+                    &target.project_repo,
+                )
+                .await
+                {
+                    Ok(found) => Ok(found),
+                    Err(error) => Err((target.probe_name, error.to_string())),
+                }
+            } else {
+                let query = if target.query.starts_with('{') {
+                    let window_minutes = (target.window_seconds / 60).max(1);
+                    format!(
+                        "sum by (service_name) (count_over_time({} [{window_minutes}m]))",
+                        target.query
+                    )
+                } else {
+                    target.query.clone()
+                };
+                let permit = acquire_permit(&limit).await;
+                let result = grafana.loki_instant(&target.datasource_uid, &query, now).await;
+                drop(permit);
+                match result {
+                    Ok(samples) => Ok(sentinel::detect::project_log_metric(&context, &samples)),
+                    Err(error) => Err((target.probe_name, error.to_string())),
+                }
+            }
+        },
+        database::types::observability::ProjectProbeKind::Traces => {
+            if target.datasource_uid.as_str() == "tempo" {
+                let start = now - time::Duration::seconds(i64::from(target.window_seconds));
+                let permit = acquire_permit(&limit).await;
+                let result = grafana
+                    .tempo_search(
+                        &target.datasource_uid,
+                        &target.query,
+                        start,
+                        now,
+                        TEMPO_SEARCH_LIMIT,
+                    )
+                    .await;
+                drop(permit);
+                match result {
+                    Ok(traces) => Ok(sentinel::detect::project_tempo_traces(&context, &traces)),
+                    Err(error) => Err((target.probe_name, error.to_string())),
+                }
+            } else {
+                let permit = acquire_permit(&limit).await;
+                let result =
+                    grafana.prometheus_instant(&target.datasource_uid, &target.query, now).await;
+                drop(permit);
+                match result {
+                    Ok(samples) => Ok(sentinel::detect::project_mimir_traces(&context, &samples)),
+                    Err(error) => Err((target.probe_name, error.to_string())),
+                }
+            }
+        },
+    }
+}
+
+async fn observe_project_logs(
+    probe: &sentinel::config::LogProbe,
+    grafana: &crate::sentinel::grafana::Grafana,
+    limit: &std::sync::Arc<tokio::sync::Semaphore>,
+    now: time::OffsetDateTime,
+    project_slug: &str,
+    project_repo: &sentinel::config::Repo,
+) -> Result<Vec<sentinel::finding::Finding>, crate::sentinel::grafana::Error> {
+    let uid = probe.datasource_uid();
+    let current_query = sentinel::detect::log_volume_query(probe, false);
+    let baseline_query = sentinel::detect::log_volume_query(probe, true);
+    let (current, baseline) = tokio::try_join!(
+        async {
+            let permit = acquire_permit(limit).await;
+            let result = grafana.loki_instant(uid, &current_query, now).await;
+            drop(permit);
+            result
+        },
+        async {
+            let permit = acquire_permit(limit).await;
+            let result = grafana.loki_instant(uid, &baseline_query, now).await;
+            drop(permit);
+            result
+        },
+    )?;
+    let flags = sentinel::detect::log_flags(probe, &current, &baseline);
+    let start = now - time::Duration::minutes(i64::from(probe.window_minutes()));
+    let sample_count = flags.len().min(SAMPLED_SUBJECTS_MAX);
+    assert!(sample_count <= SAMPLED_SUBJECTS_MAX);
+    let sample_lines = probe.sample_lines();
+    let queries: Vec<String> = flags[..sample_count]
+        .iter()
+        .map(|flag| sentinel::detect::log_lines_query(probe, flag.label_value()))
+        .collect();
+    let sampled = try_run_bounded(queries, GRAFANA_CONCURRENCY_MAX, |query| {
+        sample_log_lines(
+            grafana.clone(),
+            uid.clone(),
+            query,
+            start,
+            now,
+            sample_lines,
+            std::sync::Arc::clone(limit),
+        )
+    })
+    .await?;
+    assert_eq!(sampled.len(), sample_count);
+    let mut findings = Vec::with_capacity(flags.len());
+    for (index, flag) in flags.iter().enumerate() {
+        let lines = sampled.get(index).map_or(&[][..], Vec::as_slice);
+        findings.push(sentinel::detect::project_log_finding(
+            probe,
+            flag,
+            lines,
+            project_slug,
+            project_repo,
+        ));
+    }
+    assert_eq!(findings.len(), flags.len());
+    Ok(findings)
+}
+
+pub(crate) async fn observe_project_probes(
+    probes: Vec<features::sentinel::observability::ProjectProbeTarget>,
+    grafana: &crate::sentinel::grafana::Grafana,
+    now: time::OffsetDateTime,
+) -> Observed {
+    let grafana_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(GRAFANA_CONCURRENCY_MAX));
+    let expected = probes.len();
+    let results = run_bounded(probes, GRAFANA_CONCURRENCY_MAX, |target| {
+        observe_project_probe(target, grafana.clone(), std::sync::Arc::clone(&grafana_limit), now)
+    })
+    .await;
+    assert_eq!(results.len(), expected);
+    let mut observed = Observed { findings: Vec::new(), failures: Vec::new() };
+    for result in results {
+        match result {
+            Ok(found) => observed.findings.extend(found),
+            Err(failure) => observed.failures.push(failure),
+        }
+    }
+    observed
 }
 
 pub(crate) async fn observe(
@@ -399,25 +587,39 @@ pub async fn sweep(
 ) -> Result<Outcome, Error> {
     budget.clamp_limit(config.policy().max_model_calls_per_day());
     assert!(budget.limit() <= config.policy().max_model_calls_per_day());
-    let tests = match clients.pool {
+    let (tests, db_probes) = match clients.pool {
         Some(pool) => {
-            features::sentinel::signals::load(pool, config, true).await.map_err(Error::Projects)?
+            let tests = features::sentinel::signals::load(pool, config, true)
+                .await
+                .map_err(Error::Projects)?;
+            let db_probes = features::sentinel::observability::load_active_probes(pool)
+                .await
+                .map_err(Error::Projects)?;
+            (tests, db_probes)
         },
-        None if config.test_probes().is_empty() => {
-            features::sentinel::signals::Observations::default()
-        },
+        None if config.test_probes().is_empty() => (
+            features::sentinel::signals::Observations::default(),
+            features::sentinel::observability::LoadedProjectProbes::default(),
+        ),
         None => return Err(Error::Projects("test probes require DATABASE_URL".to_owned())),
     };
-    let (mut observed, ledger_result) = tokio::join!(
+    let project_probe_count = db_probes.probes.len();
+    let mut project_repos = tests.repos;
+    project_repos.extend(db_probes.repos);
+    let (mut observed, project_observed, ledger_result) = tokio::join!(
         observe(config, clients.grafana, now),
-        fetch_ledger(config, clients.github, clients.login, tests.repos),
+        observe_project_probes(db_probes.probes, clients.grafana, now),
+        fetch_ledger(config, clients.github, clients.login, project_repos),
     );
+    observed.findings.extend(project_observed.findings);
+    observed.failures.extend(project_observed.failures);
+    observed.failures.extend(db_probes.failures);
     observed.findings.extend(tests.findings);
     observed.failures.extend(tests.failures);
     writeln!(
         out,
         "sentinel: {} probes, {} findings, {} probes failed",
-        config.probe_count(),
+        config.probe_count() + project_probe_count,
         observed.findings.len(),
         observed.failures.len()
     )?;
