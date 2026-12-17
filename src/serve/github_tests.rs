@@ -6796,3 +6796,198 @@ async fn mcp_reruns_a_failed_job_and_run_detail_names_the_writer() {
     assert_eq!(detail.jobs[0].state, i32::from(crate::proto::JobState::Cancelled));
     assert_eq!(detail.mcp_actions.len(), 2);
 }
+
+#[tokio::test]
+async fn check_run_rerequested_patches_existing_job_and_aggregate_github_check_runs() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let head_sha = "c".repeat(40);
+    let accepted = push_commit(&harness, "main", &head_sha).await;
+    let run_id = accepted_run_id(&accepted);
+    let job_id = accepted["job_id"].as_i64().unwrap();
+    let job_check_id = wait_for_job_check_run_id(&mut control, run_id).await;
+
+    let run_id_typed = database::types::RunId::try_from(run_id).unwrap();
+    let agg_check_id = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let found = database::within(
+                database::Budget::of(1),
+                harness.public_db.pool().read(async move |connection| {
+                    database::queries::ci_runs::get_run(connection, run_id_typed).await
+                }),
+            )
+            .await
+            .unwrap();
+            if let Some(id) = found.and_then(|item| item.run.github_check_run_id) {
+                break *id;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("aggregate check run id stored");
+
+    let lease = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id, lease.lease_id).await;
+    let failed = worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: lease.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                    crate::proto::JobFailedInput { exit_code: Some(1), summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(failed.run.unwrap().state, i32::from(crate::proto::RunState::Failed));
+
+    let job_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{job_check_id}");
+    let agg_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{agg_check_id}");
+    wait_for_check_event(&harness.mock_state, "PATCH", "completed", &job_check_path).await;
+    wait_for_check_event(&harness.mock_state, "PATCH", "completed", &agg_check_path).await;
+
+    let job_rerun_body = serde_json::to_vec(&serde_json::json!({
+        "action": "rerequested",
+        "check_run": { "id": job_check_id, "head_sha": head_sha },
+        "repository": {
+            "id": REPO_ID,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+        },
+        "sender": { "login": "lorenzolfm" },
+    }))
+    .unwrap();
+    let (status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-check-run-rerequested-job"),
+            ("x-github-event", "check_run"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &job_rerun_body)),
+        ],
+        job_rerun_body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+
+    wait_for_check_event(&harness.mock_state, "PATCH", "queued", &job_check_path).await;
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            let agg_statuses: Vec<&str> = recorded
+                .iter()
+                .filter(|req| req.method == "PATCH" && req.path == agg_check_path)
+                .filter_map(|req| req.body["status"].as_str())
+                .collect();
+            if agg_statuses.last() == Some(&"in_progress") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("aggregate check run patched back to in_progress on job rerun");
+
+    let lease2 = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id, lease2.lease_id).await;
+    let failed2 = worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: lease2.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                    crate::proto::JobFailedInput { exit_code: Some(1), summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(failed2.run.unwrap().state, i32::from(crate::proto::RunState::Failed));
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            let job_completed = recorded
+                .iter()
+                .filter(|req| {
+                    req.method == "PATCH"
+                        && req.path == job_check_path
+                        && req.body["status"] == "completed"
+                })
+                .count();
+            let agg_completed = recorded
+                .iter()
+                .filter(|req| {
+                    req.method == "PATCH"
+                        && req.path == agg_check_path
+                        && req.body["status"] == "completed"
+                })
+                .count();
+            if job_completed >= 2 && agg_completed >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("second failure completed both check runs");
+
+    let agg_rerun_body = serde_json::to_vec(&serde_json::json!({
+        "action": "rerequested",
+        "check_run": { "id": agg_check_id, "head_sha": head_sha },
+        "repository": {
+            "id": REPO_ID,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+        },
+        "sender": { "login": "lorenzolfm" },
+    }))
+    .unwrap();
+    let (agg_status, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-check-run-rerequested-agg"),
+            ("x-github-event", "check_run"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &agg_rerun_body)),
+        ],
+        agg_rerun_body,
+    )
+    .await;
+    assert_eq!(agg_status, http::StatusCode::ACCEPTED);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            let job_queued_count = recorded
+                .iter()
+                .filter(|req| {
+                    req.method == "PATCH"
+                        && req.path == job_check_path
+                        && req.body["status"] == "queued"
+                })
+                .count();
+            let agg_statuses: Vec<&str> = recorded
+                .iter()
+                .filter(|req| req.method == "PATCH" && req.path == agg_check_path)
+                .filter_map(|req| req.body["status"].as_str())
+                .collect();
+            if job_queued_count >= 2 && agg_statuses.last() == Some(&"in_progress") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("aggregate check run rerun patched job to queued and aggregate to in_progress");
+}

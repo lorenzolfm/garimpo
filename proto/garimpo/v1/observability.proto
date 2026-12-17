@@ -1,0 +1,147 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "google/protobuf/empty.proto";
+import "google/protobuf/timestamp.proto";
+
+service ObservabilityService {
+  rpc GetObservability(GetObservabilityRequest) returns (GetObservabilityResponse);
+  rpc SetObservability(SetObservabilityRequest) returns (SetObservabilityResponse);
+  rpc UpsertProbe(UpsertProbeRequest) returns (UpsertProbeResponse);
+  rpc SetProbeEnabled(SetProbeEnabledRequest) returns (SetProbeEnabledResponse);
+  rpc DeleteProbe(DeleteProbeRequest) returns (DeleteProbeResponse);
+}
+
+enum ProjectProbeKind {
+  PROJECT_PROBE_KIND_UNSPECIFIED = 0;
+  PROJECT_PROBE_KIND_METRICS = 1;
+  PROJECT_PROBE_KIND_LOGS = 2;
+  PROJECT_PROBE_KIND_TRACES = 3;
+}
+
+enum ObservabilityDatasourceUid {
+  OBSERVABILITY_DATASOURCE_UID_UNSPECIFIED = 0;
+  OBSERVABILITY_DATASOURCE_UID_MIMIR = 1;
+  OBSERVABILITY_DATASOURCE_UID_LOKI = 2;
+  OBSERVABILITY_DATASOURCE_UID_TEMPO = 3;
+}
+
+enum ProbeThresholdComparator {
+  PROBE_THRESHOLD_COMPARATOR_UNSPECIFIED = 0;
+  PROBE_THRESHOLD_COMPARATOR_GT = 1;
+  PROBE_THRESHOLD_COMPARATOR_GTE = 2;
+  PROBE_THRESHOLD_COMPARATOR_LT = 3;
+  PROBE_THRESHOLD_COMPARATOR_LTE = 4;
+}
+
+enum ProjectProbeSeverity {
+  PROJECT_PROBE_SEVERITY_UNSPECIFIED = 0;
+  PROJECT_PROBE_SEVERITY_INFO = 1;
+  PROJECT_PROBE_SEVERITY_WARNING = 2;
+  PROJECT_PROBE_SEVERITY_HIGH = 3;
+  PROJECT_PROBE_SEVERITY_CRITICAL = 4;
+}
+
+message ProbeThreshold {
+  ProbeThresholdComparator comparator = 1;
+  double value = 2;
+}
+
+message ProjectObservability {
+  string project_public_id = 1;
+  string project_slug = 2;
+  string namespace = 3;
+  repeated string service_names = 4;
+  optional string loki_selector = 5;
+  string effective_loki_selector = 6;
+  optional string tempo_service = 7;
+  bool enabled = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp updated_at = 10;
+}
+
+message ProjectProbe {
+  string public_id = 1;
+  string project_public_id = 2;
+  string name = 3;
+  ProjectProbeKind kind = 4;
+  ObservabilityDatasourceUid datasource_uid = 5;
+  string query = 6;
+  optional ProbeThreshold threshold = 7;
+  uint32 window_seconds = 8;
+  ProjectProbeSeverity severity = 9;
+  bool enabled = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
+}
+
+message GetObservabilityRequest {
+  oneof lookup {
+    string project_public_id = 1;
+    string project_slug = 2;
+  }
+}
+
+message GetObservabilityResponse {
+  string project_public_id = 1;
+  string project_slug = 2;
+  optional ProjectObservability observability = 3;
+  repeated ProjectProbe probes = 4;
+}
+
+message SetObservabilityRequest {
+  oneof lookup {
+    string project_public_id = 1;
+    string project_slug = 2;
+  }
+  string namespace = 3;
+  repeated string service_names = 4;
+  optional string loki_selector = 5;
+  optional string tempo_service = 6;
+  bool enabled = 7;
+}
+
+message SetObservabilityResponse {
+  ProjectObservability observability = 1;
+}
+
+message UpsertProbeRequest {
+  oneof lookup {
+    string project_public_id = 1;
+    string project_slug = 2;
+  }
+  optional string probe_public_id = 3;
+  string name = 4;
+  ProjectProbeKind kind = 5;
+  ObservabilityDatasourceUid datasource_uid = 6;
+  string query = 7;
+  optional ProbeThreshold threshold = 8;
+  uint32 window_seconds = 9;
+  ProjectProbeSeverity severity = 10;
+  bool enabled = 11;
+}
+
+message UpsertProbeResponse {
+  ProjectProbe probe = 1;
+  bool created = 2;
+}
+
+message SetProbeEnabledRequest {
+  string probe_public_id = 1;
+  oneof switch {
+    google.protobuf.Empty on = 2;
+    google.protobuf.Empty off = 3;
+  }
+}
+
+message SetProbeEnabledResponse {
+  ProjectProbe probe = 1;
+}
+
+message DeleteProbeRequest {
+  string probe_public_id = 1;
+}
+
+message DeleteProbeResponse {
+  ProjectProbe probe = 1;
+}

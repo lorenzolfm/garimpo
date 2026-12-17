@@ -324,6 +324,7 @@ pub enum ParsedWebhookEvent {
 pub enum WebhookEvent {
     Push(PushEvent),
     PullRequest(Box<PullRequestEvent>),
+    CheckRerun(CheckRerunEvent),
 }
 
 impl WebhookEvent {
@@ -332,6 +333,7 @@ impl WebhookEvent {
         match self {
             Self::Push(push) => push.repo_url(),
             Self::PullRequest(pull_request) => pull_request.repo_url(),
+            Self::CheckRerun(check_rerun) => check_rerun.repo_url(),
         }
     }
 
@@ -340,14 +342,16 @@ impl WebhookEvent {
         match self {
             Self::Push(push) => push.commit_sha(),
             Self::PullRequest(pull_request) => pull_request.commit_sha(),
+            Self::CheckRerun(check_rerun) => check_rerun.commit_sha(),
         }
     }
 
     #[must_use]
-    pub fn target_branch(&self) -> &str {
+    pub fn target_branch(&self) -> Option<&str> {
         match self {
-            Self::Push(push) => push.branch(),
-            Self::PullRequest(pull_request) => pull_request.base_branch(),
+            Self::Push(push) => Some(push.branch()),
+            Self::PullRequest(pull_request) => Some(pull_request.base_branch()),
+            Self::CheckRerun(_) => None,
         }
     }
 
@@ -356,6 +360,7 @@ impl WebhookEvent {
         match self {
             Self::Push(push) => push.sender_login(),
             Self::PullRequest(pull_request) => pull_request.sender_login(),
+            Self::CheckRerun(check_rerun) => check_rerun.sender_login(),
         }
     }
 
@@ -364,6 +369,7 @@ impl WebhookEvent {
         match self {
             Self::Push(push) => push.repository_id(),
             Self::PullRequest(pull_request) => pull_request.repository_id(),
+            Self::CheckRerun(check_rerun) => check_rerun.repository_id(),
         }
     }
 }
@@ -372,6 +378,48 @@ impl WebhookEvent {
 pub enum PushRefKind {
     Branch,
     Tag,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckRerunTarget {
+    CheckRun { check_run_id: std::num::NonZeroU64 },
+    CheckSuite,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckRerunEvent {
+    repo_url: String,
+    repository_id: Option<std::num::NonZeroU64>,
+    commit_sha: String,
+    target: CheckRerunTarget,
+    sender_login: Option<String>,
+}
+
+impl CheckRerunEvent {
+    #[must_use]
+    pub fn repo_url(&self) -> &str {
+        &self.repo_url
+    }
+
+    #[must_use]
+    pub const fn repository_id(&self) -> Option<std::num::NonZeroU64> {
+        self.repository_id
+    }
+
+    #[must_use]
+    pub fn commit_sha(&self) -> &str {
+        &self.commit_sha
+    }
+
+    #[must_use]
+    pub const fn target(&self) -> CheckRerunTarget {
+        self.target
+    }
+
+    #[must_use]
+    pub fn sender_login(&self) -> Option<&str> {
+        self.sender_login.as_deref()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -557,6 +605,7 @@ pub enum IgnoreReason {
     TagDeleted,
     PullRequestDraft,
     PullRequestActionIgnored,
+    CheckActionIgnored,
 }
 
 impl std::fmt::Display for IgnoreReason {
@@ -569,6 +618,7 @@ impl std::fmt::Display for IgnoreReason {
             Self::TagDeleted => formatter.write_str("tag deletion push"),
             Self::PullRequestDraft => formatter.write_str("draft pull request"),
             Self::PullRequestActionIgnored => formatter.write_str("ignored pull request action"),
+            Self::CheckActionIgnored => formatter.write_str("ignored check action"),
         }
     }
 }
@@ -593,6 +643,11 @@ pub enum WebhookParseError {
     MissingPullRequestNumber,
     InvalidPullRequestNumber { value: u64 },
     MismatchedPullRequestNumber { top_level: u64, nested: u64 },
+    MissingCheckRun,
+    MissingCheckRunId,
+    InvalidCheckRunId { value: u64 },
+    MissingCheckSuite,
+    MissingCheckHeadSha,
 }
 
 impl std::fmt::Display for WebhookParseError {
@@ -654,6 +709,19 @@ impl std::fmt::Display for WebhookParseError {
                 formatter,
                 "pull_request top-level number {top_level} does not match nested number {nested}",
             ),
+            Self::MissingCheckRun => {
+                formatter.write_str("check_run payload is missing check_run object")
+            },
+            Self::MissingCheckRunId => {
+                formatter.write_str("check_run payload is missing check_run.id")
+            },
+            Self::InvalidCheckRunId { value } => {
+                write!(formatter, "check_run.id {value} must be at least 1")
+            },
+            Self::MissingCheckSuite => {
+                formatter.write_str("check_suite payload is missing check_suite object")
+            },
+            Self::MissingCheckHeadSha => formatter.write_str("check payload is missing head_sha"),
         }
     }
 }
@@ -682,6 +750,8 @@ pub fn parse_github_webhook(
         "ping" => Ok(ParsedWebhookEvent::Ignored(IgnoreReason::Ping)),
         "push" => parse_push_payload(payload),
         "pull_request" => parse_pull_request_payload(payload),
+        "check_run" => parse_check_run_payload(payload),
+        "check_suite" => parse_check_suite_payload(payload),
         _ => Ok(ParsedWebhookEvent::Ignored(IgnoreReason::UnsupportedEvent)),
     }
 }
@@ -720,6 +790,7 @@ pub enum SkipReason {
     PullRequestTriggersDisabled,
     BranchNotAllowed,
     TagNotAllowed,
+    CheckRerun,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -733,6 +804,7 @@ impl std::fmt::Display for SkipReason {
             },
             Self::BranchNotAllowed => formatter.write_str("branch not in trigger allowlist"),
             Self::TagNotAllowed => formatter.write_str("tag not in trigger allowlist"),
+            Self::CheckRerun => formatter.write_str("check rerun does not trigger a new run"),
         }
     }
 }
@@ -797,6 +869,7 @@ pub fn evaluate_trigger(
                 },
             }
         },
+        WebhookEvent::CheckRerun(_) => TriggerDecision::Skip(SkipReason::CheckRerun),
     }
 }
 
@@ -884,6 +957,33 @@ struct RawPullRequestBase {
     git_ref: String,
     sha: Option<String>,
     repo: Option<RawHeadRepo>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCheckRunPayload {
+    action: String,
+    check_run: Option<RawCheckRun>,
+    repository: Option<RawRepository>,
+    sender: Option<RawSender>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCheckRun {
+    id: Option<u64>,
+    head_sha: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCheckSuitePayload {
+    action: String,
+    check_suite: Option<RawCheckSuite>,
+    repository: Option<RawRepository>,
+    sender: Option<RawSender>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCheckSuite {
+    head_sha: Option<String>,
 }
 
 fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
@@ -1027,6 +1127,69 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         sender_login,
         author_login,
     }))))
+}
+
+fn build_check_rerun_event(
+    head_sha: Option<String>,
+    repository: Option<&RawRepository>,
+    sender: Option<&RawSender>,
+    target: CheckRerunTarget,
+) -> Result<ParsedWebhookEvent, WebhookParseError> {
+    let commit_sha = head_sha.ok_or(WebhookParseError::MissingCheckHeadSha)?;
+    if !is_valid_commit_sha(&commit_sha) {
+        return Err(WebhookParseError::InvalidCommitSha { value: commit_sha });
+    }
+    let repo_url = extract_repo_url(repository)?;
+    let repository_id = extract_optional_repo_id(
+        repository.and_then(|repo| repo.id),
+        WebhookParseError::InvalidRepositoryId,
+    )?;
+    let sender_login = extract_optional_sender_login(sender)?;
+    assert!(repo_url.starts_with(HTTPS_SCHEME));
+    assert_eq!(commit_sha.len(), COMMIT_SHA_HEX_LEN);
+    assert_ne!(commit_sha, ZERO_COMMIT_SHA);
+    Ok(ParsedWebhookEvent::Event(WebhookEvent::CheckRerun(CheckRerunEvent {
+        repo_url,
+        repository_id,
+        commit_sha,
+        target,
+        sender_login,
+    })))
+}
+
+fn parse_check_run_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
+    assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
+    let raw: RawCheckRunPayload = serde_json::from_slice(payload)
+        .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
+    if raw.action.as_str() != "rerequested" {
+        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::CheckActionIgnored));
+    }
+    let check_run = raw.check_run.ok_or(WebhookParseError::MissingCheckRun)?;
+    let raw_check_run_id = check_run.id.ok_or(WebhookParseError::MissingCheckRunId)?;
+    let check_run_id = std::num::NonZeroU64::new(raw_check_run_id)
+        .ok_or(WebhookParseError::InvalidCheckRunId { value: raw_check_run_id })?;
+    build_check_rerun_event(
+        check_run.head_sha,
+        raw.repository.as_ref(),
+        raw.sender.as_ref(),
+        CheckRerunTarget::CheckRun { check_run_id },
+    )
+}
+
+fn parse_check_suite_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
+    assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
+    let raw: RawCheckSuitePayload = serde_json::from_slice(payload)
+        .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
+    if raw.action.as_str() != "rerequested" {
+        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::CheckActionIgnored));
+    }
+    let check_suite = raw.check_suite.ok_or(WebhookParseError::MissingCheckSuite)?;
+    build_check_rerun_event(
+        check_suite.head_sha,
+        raw.repository.as_ref(),
+        raw.sender.as_ref(),
+        CheckRerunTarget::CheckSuite,
+    )
 }
 
 fn extract_repo_url(repository: Option<&RawRepository>) -> Result<String, WebhookParseError> {

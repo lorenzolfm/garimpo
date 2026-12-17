@@ -124,12 +124,36 @@ fn build_config(
 }
 
 pub fn run(data: &[u8]) {
-    for event_name in ["push", "pull_request"] {
+    for event_name in ["push", "pull_request", "check_run", "check_suite"] {
         if let Ok(project_config::ParsedWebhookEvent::Event(event)) =
             project_config::parse_github_webhook(event_name, data)
         {
             assert!(event.repo_url().starts_with("https://"));
             assert_eq!(event.commit_sha().len(), 40);
+            match event_name {
+                "check_run" => {
+                    assert_eq!(event.target_branch(), None);
+                    assert!(matches!(
+                        event,
+                        project_config::WebhookEvent::CheckRerun(ref rerun)
+                            if matches!(
+                                rerun.target(),
+                                project_config::CheckRerunTarget::CheckRun { .. }
+                            )
+                    ));
+                },
+                "check_suite" => {
+                    assert_eq!(event.target_branch(), None);
+                    assert!(matches!(
+                        event,
+                        project_config::WebhookEvent::CheckRerun(ref rerun)
+                            if rerun.target() == project_config::CheckRerunTarget::CheckSuite
+                    ));
+                },
+                _ => {
+                    assert!(event.target_branch().is_some_and(|branch| !branch.is_empty()));
+                },
+            }
             let trust = project_config::evaluate_webhook_trust(&event, &["lorenzolfm"], false);
             if event.sender_login().is_none() {
                 assert_eq!(trust, project_config::TrustCheck::MissingSender);
@@ -250,6 +274,14 @@ pub fn run(data: &[u8]) {
                         project_config::WebhookEvent::PullRequest(_),
                         project_config::TriggerDecision::Trigger { .. },
                     ) => assert!(input.flags.on_pull_request),
+                    (project_config::WebhookEvent::CheckRerun(_), _) => {
+                        assert_eq!(
+                            decision,
+                            project_config::TriggerDecision::Skip(
+                                project_config::SkipReason::CheckRerun
+                            )
+                        );
+                    },
                     _ => {},
                 }
             }

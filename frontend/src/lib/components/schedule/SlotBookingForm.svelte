@@ -1,7 +1,13 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import { untrack } from "svelte";
-  import { AlertBanner, DataTable, SurfaceCard, type DataTableColumns } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    DataTable,
+    StatusBadge,
+    SurfaceCard,
+    type DataTableColumns,
+  } from "$lib/components/ui";
   import {
     COMMON_TIME_ZONES,
     DURATION_PRESETS_MINUTES,
@@ -12,17 +18,22 @@
     WEEKDAY_KEYS,
     WEEKDAY_LABELS,
     allocateTargetSlices,
+    buildMachineChoices,
     checkBookingConflicts,
     enabledTargetsForKind,
     everyNightDays,
+    findWorkerByName,
     formatMinuteOfDay,
     formatSliceDuration,
+    formatWorkerOptionLabel,
     getTimeZoneDateParts,
     isEveryNight,
     isValidMutationShardCount,
     localDateKey,
     missingTargetsNotice,
     slotDurationSeconds,
+    workerBookingWarning,
+    workerMetadataBadges,
     type BatchKindName,
     type DaysOfWeekValue,
     type ProjectScheduleOption,
@@ -69,6 +80,7 @@
     now: Date;
     serverProblem: string | null;
     initialValues?: Partial<BookingFormValues> | null;
+    resetKey?: string;
     onClose: () => void;
     onSuccess: (info: BookingSuccessInfo) => void;
   }
@@ -82,6 +94,7 @@
     now,
     serverProblem,
     initialValues = null,
+    resetKey = "",
     onClose,
     onSuccess,
   }: Props = $props();
@@ -92,12 +105,14 @@
     { label: "Resources" },
   ];
 
-  function modeKey(currentMode: BookingFormMode): string {
-    return currentMode.kind === "edit-schedule"
-      ? `schedule:${currentMode.schedule.publicId}`
-      : currentMode.kind === "edit-slot"
-        ? `slot:${currentMode.slot.publicId}`
-        : "new";
+  function modeKey(currentMode: BookingFormMode, currentResetKey: string): string {
+    const base =
+      currentMode.kind === "edit-schedule"
+        ? `schedule:${currentMode.schedule.publicId}`
+        : currentMode.kind === "edit-slot"
+          ? `slot:${currentMode.slot.publicId}`
+          : "new";
+    return currentResetKey ? `${base}:${currentResetKey}` : base;
   }
 
   function resolveInitialState() {
@@ -225,19 +240,13 @@
     return [{ publicId: existingId, slug: existingSlug, enabled: false, targets: [] }, ...projects];
   });
 
-  const machineOptions = $derived.by(() => {
-    const names = new Set<string>();
-    for (const worker of workers) {
-      names.add(worker.name);
-    }
-    for (const slot of existingSlots) {
-      names.add(slot.capacityUnit);
-    }
-    if (capacityUnit.trim().length > 0) {
-      names.add(capacityUnit.trim());
-    }
-    return [...names];
-  });
+  const machineChoices = $derived.by(() =>
+    buildMachineChoices(workers, [...existingSlots.map((slot) => slot.capacityUnit), capacityUnit]),
+  );
+
+  const selectedWorker = $derived(findWorkerByName(workers, capacityUnit));
+  const selectedWorkerBadges = $derived(workerMetadataBadges(selectedWorker));
+  const selectedWorkerWarning = $derived(workerBookingWarning(selectedWorker, batchKind));
 
   const timeZoneOptions = $derived.by(() => {
     const zones = new Set<string>([browserTimeZone, ...COMMON_TIME_ZONES]);
@@ -247,12 +256,12 @@
     return [...zones];
   });
 
-  let initializedKey = untrack(() => modeKey(mode));
+  let initializedKey = untrack(() => modeKey(mode, resetKey));
   $effect(() => {
-    const key = modeKey(mode);
+    const key = modeKey(mode, resetKey);
     if (key !== initializedKey) {
       initializedKey = key;
-      const next = resolveInitialState();
+      const next = untrack(resolveInitialState);
       projectPublicId = next.projectPublicId;
       batchKind = next.batchKind;
       capacityUnit = next.capacityUnit;
@@ -368,7 +377,11 @@
 
 <SurfaceCard as="section" ariaLabelledby="booking-form-heading" class="space-y-5">
   <div class="flex flex-wrap items-center justify-between gap-3">
-    <h2 id="booking-form-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
+    <h2
+      id="booking-form-heading"
+      tabindex="-1"
+      class="text-lg font-semibold tracking-tight text-fg-primary"
+    >
       {headingTitle}
     </h2>
     <button
@@ -433,7 +446,7 @@
         <input type="hidden" name="projectPublicId" value={projectPublicId} />
       {/if}
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <div class="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
         <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
           <span>Project</span>
           <select
@@ -478,20 +491,25 @@
           </div>
         </fieldset>
 
-        <div class="grid gap-1.5 text-xs font-medium text-fg-secondary">
+        <div class="grid gap-1.5 text-xs font-medium text-fg-secondary sm:col-span-2">
           <div class="flex items-center justify-between gap-2">
             <label for="schedule-machine">Machine</label>
-            {#if machineOptions.length > 0}
+            {#if machineChoices.length > 0}
               <button
                 type="button"
-                onclick={() => (customMachineMode = !customMachineMode)}
+                onclick={() => {
+                  if (customMachineMode) {
+                    capacityUnit = capacityUnit.trim();
+                  }
+                  customMachineMode = !customMachineMode;
+                }}
                 class="text-[11px] text-accent underline underline-offset-2 hover:text-accent-hover"
               >
                 {customMachineMode ? "Pick paired" : "Type custom"}
               </button>
             {/if}
           </div>
-          {#if customMachineMode || machineOptions.length === 0}
+          {#if customMachineMode || machineChoices.length === 0}
             <input
               id="schedule-machine"
               type="text"
@@ -508,13 +526,24 @@
               bind:value={capacityUnit}
               class={inputClass}
             >
-              {#each machineOptions as machine (machine)}
-                <option value={machine}>{machine}</option>
+              {#each machineChoices as choice (choice.name)}
+                <option value={choice.name}>{formatWorkerOptionLabel(choice)}</option>
               {/each}
             </select>
           {/if}
+          {#if capacityUnit.trim().length > 0}
+            <div class="flex flex-wrap items-center gap-1.5 pt-0.5" aria-label="Machine metadata">
+              {#each selectedWorkerBadges as chip (chip.label)}
+                <StatusBadge tone={chip.tone} label={chip.label} size="sm" live={false} />
+              {/each}
+            </div>
+          {/if}
         </div>
       </div>
+
+      {#if selectedWorkerWarning}
+        <AlertBanner tone="warning">{selectedWorkerWarning}</AlertBanner>
+      {/if}
 
       {#if mode.kind !== "edit-slot"}
         <fieldset class="space-y-2.5">
@@ -627,7 +656,7 @@
         <input type="hidden" name="repeat" value="once" />
       {/if}
 
-      <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div class="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
         {#if repeat === "once"}
           <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
             <span>Start date</span>

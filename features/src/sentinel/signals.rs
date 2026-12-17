@@ -3,6 +3,7 @@ pub struct Observations {
     pub failures: Vec<(sentinel::config::ProbeName, String)>,
     pub repos: Vec<sentinel::config::Repo>,
     pub findings: Vec<sentinel::finding::Finding>,
+    pub project_probes: Vec<crate::sentinel::observability::ProjectProbeTarget>,
 }
 
 struct MutationBudget {
@@ -15,9 +16,6 @@ pub async fn load(
     config: &sentinel::config::Config,
     include_findings: bool,
 ) -> Result<Observations, String> {
-    if config.test_probes().is_empty() {
-        return Ok(Observations::default());
-    }
     let probes = config.test_probes().to_vec();
     pool.read(async move |connection| {
         let mut observations = Observations::default();
@@ -43,6 +41,13 @@ pub async fn load(
                 observe(connection, &row, probe, &repo, &mut observations, &mut budget).await?;
             }
             observations.repos.push(repo);
+        }
+        let db_probes =
+            crate::sentinel::observability::load_active_probes_in_tx(connection).await?;
+        observations.repos.extend(db_probes.repos);
+        if include_findings {
+            observations.project_probes = db_probes.probes;
+            observations.failures.extend(db_probes.failures);
         }
         Ok(Ok(observations))
     })

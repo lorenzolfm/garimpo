@@ -1,9 +1,11 @@
+import * as env from "$app/env/private";
 import {
   PAIRING_TTL_DEFAULT,
   parseLabelsInput,
   parseMachineName,
   parseMaxConcurrency,
   parsePairingTtlSeconds,
+  resolveWorkerServerUrlWithStatus,
 } from "$lib/machines";
 import {
   createPairingToken,
@@ -24,18 +26,34 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   const controls = {
     pair: url.searchParams.has("pair") || url.searchParams.has("dismiss"),
     edit: url.searchParams.get("edit"),
+    drain: url.searchParams.get("drain"),
     revoke: url.searchParams.get("revoke"),
   };
+  const workerServerResolution = resolveWorkerServerUrlWithStatus(
+    env.GARIMPO_WORKER_SERVER_URL,
+    url,
+  );
+  if (
+    workerServerResolution.source === "fallback" &&
+    workerServerResolution.rejectedReason !== null
+  ) {
+    console.warn(
+      `Ignoring invalid GARIMPO_WORKER_SERVER_URL (${workerServerResolution.rejectedReason}); ` +
+        `falling back to ${workerServerResolution.url}.`,
+    );
+  }
+  const workerServerUrl = workerServerResolution.url;
   try {
     const workers = await listWorkers();
     return {
       controls,
+      workerServerUrl,
       workers: workers.map(workerView),
       problem: null,
     };
   } catch (caught) {
     console.error("ListWorkers failed:", caught);
-    return { controls, workers: [], problem: grpcProblem(caught) };
+    return { controls, workerServerUrl, workers: [], problem: grpcProblem(caught) };
   }
 };
 
@@ -173,6 +191,36 @@ export const actions = {
       console.error("UpdateWorker (drain) failed:", caught);
       return fail(errorStatus(caught), {
         action: "drain" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: grpcProblem(caught),
+      });
+    }
+  },
+
+  undrain: async ({ request }) => {
+    const form = await request.formData();
+    const rawWorkerId = text(form, "workerId");
+    const workerId = parseId(rawWorkerId);
+    if (workerId === null) {
+      return fail(400, {
+        action: "undrain" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: "Invalid worker id.",
+      });
+    }
+    try {
+      const updated = await updateWorker({ workerId, drain: false });
+      return {
+        action: "undrain" as const,
+        ok: true as const,
+        worker: workerView(updated),
+      };
+    } catch (caught) {
+      console.error("UpdateWorker (undrain) failed:", caught);
+      return fail(errorStatus(caught), {
+        action: "undrain" as const,
         ok: false as const,
         workerId: rawWorkerId,
         problem: grpcProblem(caught),

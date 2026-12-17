@@ -118,6 +118,7 @@ async fn serves_on_each_socket_until_sigterm() {
         [
             "garimpo.v1.ControlService",
             "garimpo.v1.GarimpoService",
+            "garimpo.v1.ObservabilityService",
             "garimpo.v1.ProjectsService",
             "garimpo.v1.RunsService",
             "garimpo.v1.SchedulesService",

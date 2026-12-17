@@ -199,6 +199,16 @@ enum PacketEvidence {
         sampled: usize,
         masked_templates: Vec<MaskedTemplate>,
     },
+    Traces {
+        query: String,
+        service: Option<String>,
+        span_name: Option<String>,
+        value: f64,
+        comparison: crate::config::Comparison,
+        threshold: f64,
+        p95_ms: Option<f64>,
+        labels: Vec<(String, String)>,
+    },
     Alert {
         alertname: String,
         starts_at: String,
@@ -295,6 +305,27 @@ impl EvidencePacket {
                     verdict: logs.verdict(),
                     sampled: logs.sampled(),
                     masked_templates,
+                }
+            },
+            crate::finding::Evidence::Traces(traces) => {
+                if let Some(grafana) = grafana_url {
+                    grafana_links.push(crate::render::explore_url(
+                        grafana,
+                        traces.datasource_uid(),
+                        traces.query(),
+                        from,
+                        now,
+                    ));
+                }
+                PacketEvidence::Traces {
+                    query: traces.query().to_owned(),
+                    service: traces.service().map(str::to_owned),
+                    span_name: traces.span_name().map(str::to_owned),
+                    value: traces.value(),
+                    comparison: traces.comparison(),
+                    threshold: traces.threshold(),
+                    p95_ms: traces.p95_ms(),
+                    labels: bounded_packet_labels(traces.labels()),
                 }
             },
             crate::finding::Evidence::Alert(alert) => {

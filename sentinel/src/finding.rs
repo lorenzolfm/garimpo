@@ -55,6 +55,7 @@ pub enum ProbeKind {
     Failures,
     Mutants,
     Crash,
+    Traces,
 }
 
 impl ProbeKind {
@@ -67,6 +68,7 @@ impl ProbeKind {
             Self::Failures => "failures",
             Self::Mutants => "mutants",
             Self::Crash => "crash",
+            Self::Traces => "traces",
         }
     }
 }
@@ -178,10 +180,31 @@ impl Finding {
     }
 
     #[must_use]
-    pub fn accepts_repo(&self, candidate: &crate::config::Repo) -> bool {
+    pub const fn project_repo(&self) -> Option<&crate::config::Repo> {
         match &self.evidence {
-            Evidence::Test { repo, .. } => repo.same_repository(candidate),
-            _ => true,
+            Evidence::Test { repo, .. } => Some(repo),
+            Evidence::Metric(metric) => metric.project_repo.as_ref(),
+            Evidence::Logs(logs) => logs.project_repo.as_ref(),
+            Evidence::Traces(traces) => traces.project_repo.as_ref(),
+            Evidence::Alert(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn project_slug(&self) -> Option<&str> {
+        match &self.evidence {
+            Evidence::Metric(metric) => metric.project_slug.as_deref(),
+            Evidence::Logs(logs) => logs.project_slug.as_deref(),
+            Evidence::Traces(traces) => traces.project_slug.as_deref(),
+            Evidence::Alert(_) | Evidence::Test { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn accepts_repo(&self, candidate: &crate::config::Repo) -> bool {
+        match self.project_repo() {
+            Some(repo) => repo.same_repository(candidate),
+            None => true,
         }
     }
 
@@ -196,6 +219,7 @@ impl Finding {
 pub enum Evidence {
     Metric(MetricEvidence),
     Logs(LogEvidence),
+    Traces(TraceEvidence),
     Alert(AlertEvidence),
     Test { repo: crate::config::Repo, signal: TestSignal },
 }
@@ -232,6 +256,10 @@ pub struct MetricEvidence {
     pub(crate) comparison: crate::config::Comparison,
     pub(crate) threshold: f64,
     pub(crate) labels: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_repo: Option<crate::config::Repo>,
 }
 
 impl MetricEvidence {
@@ -285,6 +313,98 @@ pub struct LogEvidence {
     pub(crate) verdict: LogVerdict,
     pub(crate) sampled: usize,
     pub(crate) templates: Vec<crate::template::TemplateCount>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_repo: Option<crate::config::Repo>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TraceEvidence {
+    pub(crate) datasource_uid: String,
+    pub(crate) query: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) span_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) trace_id: Option<String>,
+    pub(crate) value: f64,
+    pub(crate) comparison: crate::config::Comparison,
+    pub(crate) threshold: f64,
+    pub(crate) window_seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) p95_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sample_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) labels: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_slug: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_repo: Option<crate::config::Repo>,
+}
+
+impl TraceEvidence {
+    #[must_use]
+    pub fn datasource_uid(&self) -> &str {
+        &self.datasource_uid
+    }
+
+    #[must_use]
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    #[must_use]
+    pub fn service(&self) -> Option<&str> {
+        self.service.as_deref()
+    }
+
+    #[must_use]
+    pub fn span_name(&self) -> Option<&str> {
+        self.span_name.as_deref()
+    }
+
+    #[must_use]
+    pub fn trace_id(&self) -> Option<&str> {
+        self.trace_id.as_deref()
+    }
+
+    #[must_use]
+    pub const fn value(&self) -> f64 {
+        self.value
+    }
+
+    #[must_use]
+    pub const fn comparison(&self) -> crate::config::Comparison {
+        self.comparison
+    }
+
+    #[must_use]
+    pub const fn threshold(&self) -> f64 {
+        self.threshold
+    }
+
+    #[must_use]
+    pub const fn window_seconds(&self) -> u32 {
+        self.window_seconds
+    }
+
+    #[must_use]
+    pub const fn p95_ms(&self) -> Option<f64> {
+        self.p95_ms
+    }
+
+    #[must_use]
+    pub const fn sample_count(&self) -> Option<u32> {
+        self.sample_count
+    }
+
+    #[must_use]
+    pub fn labels(&self) -> &[(String, String)] {
+        &self.labels
+    }
 }
 
 impl LogEvidence {

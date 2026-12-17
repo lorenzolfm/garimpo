@@ -381,10 +381,14 @@ fn probe_kind_label(kind: database::types::sentinel::SentinelProbeKind) -> &'sta
         database::types::sentinel::SentinelProbeKind::Failures => "failures",
         database::types::sentinel::SentinelProbeKind::Mutants => "mutants",
         database::types::sentinel::SentinelProbeKind::Crash => "crash",
+        database::types::sentinel::SentinelProbeKind::Traces => "traces",
     }
 }
 
 fn is_trace_finding(finding: &SentinelFindingSignal) -> bool {
+    if finding.kind == database::types::sentinel::SentinelProbeKind::Traces {
+        return true;
+    }
     let probe_lower = finding.probe.to_ascii_lowercase();
     if probe_lower.contains("tempo")
         || probe_lower.contains("trace")
@@ -1649,7 +1653,8 @@ fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIn
             },
             database::types::sentinel::SentinelProbeKind::Crash
             | database::types::sentinel::SentinelProbeKind::Mutants
-            | database::types::sentinel::SentinelProbeKind::Failures => {},
+            | database::types::sentinel::SentinelProbeKind::Failures
+            | database::types::sentinel::SentinelProbeKind::Traces => {},
         }
     }
 }
@@ -2056,10 +2061,38 @@ fn subject_matches_identifier(subject: &str, identifier: &str) -> bool {
         .any(|segment| segment.eq_ignore_ascii_case(identifier))
 }
 
+fn finding_label_value<'a>(
+    finding: &'a database::queries::sentinel::SentinelFinding,
+    key: &str,
+) -> Option<&'a str> {
+    let labels = finding.evidence_json["labels"].as_array()?;
+    for pair in labels.iter().take(SENTINEL_LABELS_SCAN_MAX) {
+        if let Some(arr) = pair.as_array()
+            && arr.len() == 2
+            && let (Some(name), Some(val)) = (arr[0].as_str(), arr[1].as_str())
+            && name.eq_ignore_ascii_case(key)
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
 fn finding_matches_project(
     finding: &database::queries::sentinel::SentinelFinding,
     project: &database::queries::ci_projects::Project,
+    observability: Option<&database::queries::observability::ProjectObservabilityRow>,
 ) -> bool {
+    if let Some(tagged_slug) = finding.evidence_json["project_slug"].as_str() {
+        return tagged_slug.eq_ignore_ascii_case(project.slug.as_str());
+    }
+    if let (Some(owner), Some(name)) = (
+        finding.evidence_json["project_repo"]["owner"].as_str(),
+        finding.evidence_json["project_repo"]["name"].as_str(),
+    ) {
+        return owner.eq_ignore_ascii_case(project.github_owner.as_str())
+            && name.eq_ignore_ascii_case(project.github_repo.as_str());
+    }
     let repo_full = format!("{}/{}", project.github_owner.as_str(), project.github_repo.as_str());
     if let Some(issue_repo) = finding.issue_repo.as_ref() {
         return issue_repo.as_str().eq_ignore_ascii_case(&repo_full);
@@ -2067,6 +2100,39 @@ fn finding_matches_project(
     let slug = project.slug.as_str();
     let repo = project.github_repo.as_str();
     let subject = finding.subject.as_str();
+    if let Some(obs) = observability.filter(|row| row.enabled) {
+        if let Some(found_ns) = finding_label_value(finding, "namespace")
+            && !found_ns.eq_ignore_ascii_case(obs.namespace.as_str())
+        {
+            return false;
+        }
+        let configured_services = obs.service_names_list();
+        if configured_services.iter().any(|svc| subject_matches_identifier(subject, svc.as_str())) {
+            return true;
+        }
+        if let Some(tempo_svc) = obs.tempo_service.as_ref()
+            && subject_matches_identifier(subject, tempo_svc.as_str())
+        {
+            return true;
+        }
+        if let Some(labels) = finding.evidence_json["labels"].as_array() {
+            for pair in labels.iter().take(SENTINEL_LABELS_SCAN_MAX) {
+                if let Some(arr) = pair.as_array()
+                    && arr.len() == 2
+                    && let Some(val) = arr[1].as_str()
+                    && (configured_services
+                        .iter()
+                        .any(|svc| val.eq_ignore_ascii_case(svc.as_str()))
+                        || obs
+                            .tempo_service
+                            .as_ref()
+                            .is_some_and(|svc| val.eq_ignore_ascii_case(svc.as_str())))
+                {
+                    return true;
+                }
+            }
+        }
+    }
     if subject_matches_identifier(subject, slug) || subject_matches_identifier(subject, repo) {
         return true;
     }
@@ -2338,9 +2404,11 @@ async fn collect_project_inputs(
         })
         .collect();
 
+    let project_observability =
+        database::queries::observability::get_project_observability(connection, project.id).await?;
     let mut sentinel_findings = Vec::new();
     for finding in &shared.sentinel_findings {
-        if !finding_matches_project(finding, project) {
+        if !finding_matches_project(finding, project, project_observability.as_ref()) {
             continue;
         }
         sentinel_findings.push(SentinelFindingSignal {
@@ -2926,5 +2994,102 @@ mod tests {
         assert!(opts[0].title().contains("behavioral or invariant test"));
         assert!(opts[1].title().contains("Delete dead or unreachable branch"));
         assert!(opts[2].title().contains(".cargo/mutants.toml"));
+    }
+
+    #[test]
+    fn project_observability_and_tagged_sentinel_findings_isolate_projects() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let project_a = database::queries::ci_projects::Project {
+            id: database::types::ProjectId::try_from(1).unwrap(),
+            slug: "alpha".parse().unwrap(),
+            github_owner: "acme".parse().unwrap(),
+            github_repo: "alpha".parse().unwrap(),
+            github_repo_id: None,
+            installation_id: None,
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            visibility: database::types::ProjectVisibility::Public,
+            mode: database::types::ProjectMode::Gate,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            synced_config_toml: None,
+            config_override_toml: None,
+            cache_name: None,
+            enabled: true,
+            managed_in_git: false,
+            created_at: now,
+            updated_at: now,
+        };
+        let project_b = database::queries::ci_projects::Project {
+            id: database::types::ProjectId::try_from(2).unwrap(),
+            slug: "beta".parse().unwrap(),
+            github_owner: "acme".parse().unwrap(),
+            github_repo: "beta".parse().unwrap(),
+            ..project_a.clone()
+        };
+        let obs_a = database::queries::observability::ProjectObservabilityRow {
+            project_id: project_a.id,
+            namespace: "prod-a".parse().unwrap(),
+            service_names: vec![Some("shared-api".to_owned())],
+            loki_selector: None,
+            tempo_service: Some("alpha-trace".parse().unwrap()),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let obs_b = database::queries::observability::ProjectObservabilityRow {
+            project_id: project_b.id,
+            namespace: "prod-b".parse().unwrap(),
+            service_names: vec![Some("shared-api".to_owned())],
+            loki_selector: None,
+            tempo_service: Some("beta-trace".parse().unwrap()),
+            enabled: true,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let tagged_finding = database::queries::sentinel::SentinelFinding {
+            fingerprint: "0123456789abcdef".parse().unwrap(),
+            probe: "trace-errors".parse().unwrap(),
+            kind: database::types::sentinel::SentinelProbeKind::Traces,
+            subject: "shared-api".parse().unwrap(),
+            severity: database::types::sentinel::SentinelSeverity::Critical,
+            title: "3 error traces".parse().unwrap(),
+            state: database::types::sentinel::SentinelFindingState::Open,
+            issue_repo: None,
+            issue_number: None,
+            issue_url: None,
+            issue_created_at: None,
+            issue_updated_at: None,
+            hold_reason: None,
+            mute_reason: None,
+            runbook: None,
+            evidence_json: serde_json::json!({
+                "kind": "traces",
+                "datasource_uid": "tempo",
+                "query": "{ status = error }",
+                "project_slug": "alpha",
+                "project_repo": { "owner": "acme", "name": "alpha" },
+                "value": 3.0,
+                "p95_ms": 420.0
+            }),
+            first_seen: now,
+            last_seen: now,
+            absent_sweeps: database::types::NonNegativeInteger::try_from(0).unwrap(),
+            quiet_notified_at: None,
+            updated_at: now,
+        };
+        assert!(super::finding_matches_project(&tagged_finding, &project_a, Some(&obs_a)));
+        assert!(!super::finding_matches_project(&tagged_finding, &project_b, Some(&obs_b)));
+
+        let scoped_by_ns = database::queries::sentinel::SentinelFinding {
+            kind: database::types::sentinel::SentinelProbeKind::Metric,
+            evidence_json: serde_json::json!({
+                "kind": "metric",
+                "labels": [["namespace", "prod-b"], ["service_name", "shared-api"]]
+            }),
+            ..tagged_finding
+        };
+        assert!(!super::finding_matches_project(&scoped_by_ns, &project_a, Some(&obs_a)));
+        assert!(super::finding_matches_project(&scoped_by_ns, &project_b, Some(&obs_b)));
     }
 }
