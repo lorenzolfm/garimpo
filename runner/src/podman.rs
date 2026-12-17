@@ -118,6 +118,11 @@ pub fn build_podman_run_args(
             format!("--tmpfs=/tmp:rw,exec,nosuid,nodev,size={tmp_limit}m")
         },
     };
+    let timeout = u64::from(spec.deadline_seconds.get())
+        + match spec.kind {
+            crate::spec::RunKind::Fuzz => 0,
+            crate::spec::RunKind::Mutation => PODMAN_COMMAND_TIMEOUT.as_secs(),
+        };
     let mut args = vec![
         "run".to_owned(),
         "--detach".to_owned(),
@@ -128,7 +133,7 @@ pub fn build_podman_run_args(
         "--cap-drop=ALL".to_owned(),
         "--security-opt=no-new-privileges:true".to_owned(),
         "--init".to_owned(),
-        format!("--timeout={}", spec.deadline_seconds.get()),
+        format!("--timeout={timeout}"),
         format!("--pids-limit={pids_limit}"),
         format!("--user={uid}:{gid}"),
         format!("--cpus={cpus}"),

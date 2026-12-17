@@ -29,6 +29,9 @@ let origin;
 /** @type {Record<string, any>} */
 let fuzzLib;
 
+let mutationJobs = 1;
+/** @type {bigint[]} */
+let reportRequests = [];
 let acknowledged = false;
 /** @type {{ artifactPublicId: string; acknowledgeMatchingSignature: boolean }[]} */
 let acknowledgeCalls = [];
@@ -183,7 +186,7 @@ before(async () => {
           refName: "refs/heads/main",
           headSha: commitSha,
           actor: "garimpo",
-          state: 4,
+          state: request.runId === 43n ? 3 : 4,
           version: 2n,
           createdAt: { seconds: 1_700_086_000n, nanos: 0 },
           startedAt: { seconds: 1_700_086_010n, nanos: 0 },
@@ -219,10 +222,17 @@ before(async () => {
   register(RunsService, {
     ListMutationJobs: ({ request }) => {
       assert.ok(request.scope.projectId === 7n || request.scope.runId === 43n);
-      return { jobs: [{ jobId: 103n, runId: 43n, target: "elo-mutants", state: 11 }] };
+      return {
+        jobs: Array.from({ length: mutationJobs }, (_, index) => ({
+          jobId: 103n + BigInt(index),
+          runId: 43n,
+          target: `elo-mutants-${index}`,
+          state: 11,
+        })),
+      };
     },
     GetMutationReport: ({ request }) => {
-      assert.equal(request.jobId, 103n);
+      reportRequests.push(request.jobId);
       return {
         caught: 12n,
         missed: 2n,
@@ -499,6 +509,8 @@ before(async () => {
 });
 
 beforeEach(() => {
+  mutationJobs = 1;
+  reportRequests = [];
   acknowledged = false;
   acknowledgeCalls = [];
 });
@@ -567,6 +579,18 @@ describe("fuzzing pure helpers", () => {
 });
 
 describe("mutation results UI", () => {
+  it("bounds report downloads and follows links to later targets", async () => {
+    mutationJobs = 5;
+    const path = `/projects/${slug}/mutants`;
+    const first = await visit(path);
+    assert.match(await first.text(), /mutants=107#mutants-107/);
+    assert.deepEqual(reportRequests, [103n, 104n, 105n, 106n]);
+    reportRequests = [];
+    const last = await visit(`${path}?mutants=107`);
+    assert.match(await last.text(), /src\/lib.rs:17:3/);
+    assert.deepEqual(reportRequests, [107n]);
+  });
+
   it("renders partial progress, comparisons and escaped diffs on both pages", async () => {
     for (const path of ["/runs/43", `/projects/${slug}/mutants`]) {
       const response = await visit(path);

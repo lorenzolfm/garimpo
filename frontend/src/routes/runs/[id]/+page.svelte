@@ -633,7 +633,7 @@
             </svg>
             <span>{copyButtonText(copyFeedback, job.id)}</span>
           </button>
-          {#if isRerunnableJob(job.state)}
+          {#if run.state !== "succeeded" && isRerunnableJob(job.state)}
             <form
               method="POST"
               action="?/rerun"

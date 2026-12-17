@@ -1409,12 +1409,17 @@ async fn mutation_slots_preserve_outcomes_and_compare_survivors_on_graceful_stop
     let config = include_str!("../../examples/elo-garimpo.toml")
         .replace("slug = \"elo\"", "slug = \"fuzzdemo\"")
         .replace("github.com/lorenzolfm/elo", "github.com/lorenzolfm/fuzzdemo");
-    projects
+    let target = projects
         .sync_project_config(crate::proto::SyncProjectConfigRequest {
             slug: project.slug.clone(),
-            config_toml: config,
+            config_toml: config.clone(),
         })
         .await
+        .unwrap()
+        .into_inner()
+        .targets
+        .into_iter()
+        .find(|target| target.name == "elo-mutants")
         .unwrap();
     let temp = TempDir::new("mutation-slots");
     let binary = temp.path().join("podman");
@@ -1431,7 +1436,11 @@ case "$1" in
     done
     dir="$root/data/projects/fuzzdemo/reports/$id"
     mkdir -p "$dir/diff"
-    printf '%s\n' '-a+b' '+a-b' > "$dir/diff/add.diff"
+    if test -f "$root/partial"; then
+      printf '%s\n' '-a+b' '+a-b' > "$dir/diff/add.diff"
+    else
+      head -c 2097152 /dev/zero | tr '\000' a > "$dir/diff/add.diff"
+    fi
     cp "$root/inventory" "$dir/mutants.json"
     cp "$root/results" "$dir/outcomes.json"
     touch "$root/ready"
@@ -1479,6 +1488,15 @@ esac
         let inventory = if partial { "[{},{},{},{},{}]" } else { "[{},{},{},{}]" };
         std::fs::write(temp.path().join("inventory"), inventory).unwrap();
         if partial {
+            let (_, target) = config.split_once("[[mutation_targets]]").unwrap();
+            let extra = target.replace("name = \"elo-mutants\"", "name = \"second\"");
+            projects
+                .sync_project_config(crate::proto::SyncProjectConfigRequest {
+                    slug: project.slug.clone(),
+                    config_toml: format!("{config}\n[[mutation_targets]]{extra}"),
+                })
+                .await
+                .unwrap();
             std::fs::write(temp.path().join("partial"), "").unwrap();
             std::fs::remove_file(temp.path().join("ready")).unwrap();
         }
@@ -1534,6 +1552,7 @@ esac
                 .await
                 .unwrap();
             assert_eq!(stopped.moved_to_stopping, 1);
+            assert_eq!(stopped.cancelled, 1);
         }
         let done =
             wait_for_run_terminal(&mut runs, &run.public_id, std::time::Duration::from_secs(15))
@@ -1545,6 +1564,12 @@ esac
         };
         assert_eq!(done.jobs[0].state, i32::from(expected), "{done:?}");
         assert_eq!(done.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+        if partial {
+            assert_eq!(done.jobs[1].state, i32::from(crate::proto::JobState::Cancelled));
+            let job = database::types::JobId::try_from(job_id).unwrap();
+            let rerun = features::ci_runs::rerun_job(&db.pool(), job).await.unwrap();
+            assert_eq!(rerun, database::queries::ci_runs::RerunJobOutcome::NotRerunnable);
+        }
         let args = std::fs::read_to_string(temp.path().join("args")).unwrap();
         assert!(args.contains("--network=none"));
         assert!(args.contains("--tmpfs=/tmp:rw,exec,nosuid,nodev,size=2048m"));
@@ -1557,13 +1582,15 @@ esac
             crate::proto::list_mutation_jobs_request::Scope::ProjectId(project.id),
             crate::proto::list_mutation_jobs_request::Scope::RunId(run.id),
         ] {
+            let run_scope =
+                matches!(scope, crate::proto::list_mutation_jobs_request::Scope::RunId(_));
             let jobs = runs
                 .list_mutation_jobs(crate::proto::ListMutationJobsRequest { scope: Some(scope) })
                 .await
                 .unwrap()
                 .into_inner()
                 .jobs;
-            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs.len(), if partial && run_scope { 2 } else { 1 });
             assert_eq!(jobs[0].job_id, job_id);
         }
         let report = runs
@@ -1575,10 +1602,74 @@ esac
         assert_eq!(report.total, Some(if partial { 5 } else { 4 }));
         assert_eq!(report.previous_run_id, previous);
         assert_eq!(report.survivors[0].newly_missed, partial);
-        assert_eq!(report.survivors[0].diff.as_deref(), Some("-a+b\n+a-b\n"));
+        assert_eq!(report.survivors[0].diff.as_deref(), partial.then_some("-a+b\n+a-b\n"));
+        assert_eq!(report.next_offset, None);
         previous = Some(run.id);
     }
     assert!(temp.path().join("stopped").exists());
+    std::fs::remove_file(temp.path().join("partial")).unwrap();
+    std::fs::write(temp.path().join("inventory"), "[{},{},{},{}]").unwrap();
+    let manual_job = |name: &str, target_public_id: Option<String>| crate::proto::TriggerJobInput {
+        name: name.to_owned(),
+        kind: Some(crate::proto::JobKindChoice {
+            kind: Some(crate::proto::job_kind_choice::Kind::Mutation(())),
+        }),
+        target_public_id,
+        required_arch: Some(crate::proto::WorkerArchChoice {
+            arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
+        }),
+        spec_json: serde_json::json!({
+            "image": "ghcr.io/lorenzolfm/elo-mutants:main",
+        })
+        .to_string(),
+        ..Default::default()
+    };
+    let manual = runs
+        .trigger_run(crate::proto::RunsServiceTriggerRunRequest {
+            project_public_id: project.public_id,
+            trigger_event: Some(crate::proto::RunTriggerEventChoice {
+                event: Some(crate::proto::run_trigger_event_choice::Event::Manual(())),
+            }),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: TEST_HEAD_SHA.to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![
+                manual_job("renamed", Some(target.public_id)),
+                manual_job("mutation:elo-mutants", None),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let done = wait_for_run_terminal(
+        &mut runs,
+        &manual.run.unwrap().public_id,
+        std::time::Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(done.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    let latest = runs
+        .list_mutation_jobs(crate::proto::ListMutationJobsRequest {
+            scope: Some(crate::proto::list_mutation_jobs_request::Scope::ProjectId(project.id)),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    assert_eq!(latest.len(), 2);
+    for job in manual.jobs {
+        assert!(latest.iter().any(|latest| latest.job_id == job.id));
+        let report = runs
+            .get_mutation_report(crate::proto::GetMutationReportRequest {
+                job_id: job.id,
+                offset: 0,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(report.previous_run_id, if job.name == "renamed" { previous } else { None });
+    }
     shutdown.cancel();
     task.await.unwrap().unwrap();
 }

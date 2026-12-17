@@ -1517,10 +1517,10 @@ fn build_batch_run_spec(
     project: &crate::proto::Project,
     lease_id: i64,
 ) -> Result<runner::RunSpec, String> {
-    let kind = if job.kind == i32::from(crate::proto::JobKind::Mutation) {
-        runner::RunKind::Mutation
-    } else {
-        runner::RunKind::Fuzz
+    let kind = match crate::proto::JobKind::try_from(job.kind) {
+        Ok(crate::proto::JobKind::Mutation) => runner::RunKind::Mutation,
+        Ok(crate::proto::JobKind::Fuzz) => runner::RunKind::Fuzz,
+        _ => return Err(format!("unexpected batch job kind {}", job.kind)),
     };
     let mut raw: RawBatchJobSpec = serde_json::from_str(&job.spec_json)
         .map_err(|error| format!("invalid batch job spec_json: {error}"))?;
@@ -1857,11 +1857,13 @@ async fn finish_mutation(
     if interrupted && matches!(runtime.runner, crate::batch::BatchRunner::Kubernetes(_)) {
         let path = root
             .join(format!("projects/{}/reports/{}/outcomes.json", spec.project_slug, spec.run_id));
-        for _ in 0..100 {
-            if tokio::fs::try_exists(&path).await.unwrap_or(false) {
-                break;
+        let grace_seconds = runner::k8s_manifest::DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS;
+        for _ in 0..grace_seconds * 10 {
+            match tokio::fs::try_exists(&path).await {
+                Ok(true) => break,
+                Ok(false) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                Err(error) => return (infra_failed(error.to_string()), ExecutionStats::default()),
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
     let artifacts = match tokio::task::spawn_blocking(move || {
@@ -1889,6 +1891,7 @@ async fn finish_mutation(
     );
     let metadata = serde_json::json!({
         "target": spec.target_name, "tested": tested, "total": artifacts.total,
+        "report_path": format!("{}/report.json", artifacts.directory),
         "caught": report.caught, "missed": report.missed(), "timeout": report.timeout,
         "unviable": report.unviable,
     })

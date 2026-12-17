@@ -19,7 +19,10 @@
   <header class="flex flex-wrap items-center gap-3">
     <h2 class="font-mono font-semibold text-fg-primary">{report.target}</h2>
     {#if projectPage}
-      <a class="text-accent hover:underline" href={`/runs/${report.runId}#mutants-${report.jobId}`}>
+      <a
+        class="text-accent hover:underline"
+        href={`/runs/${report.runId}?mutants=${report.jobId}#mutants-${report.jobId}`}
+      >
         Run #{report.runId}
       </a>
     {/if}
@@ -79,6 +82,13 @@
         {/if}
       </nav>
     {/if}
+  {:else if details === undefined}
+    <a
+      class="text-accent hover:underline"
+      href={`?mutants=${report.jobId}#mutants-${report.jobId}`}
+    >
+      Show report
+    </a>
   {:else}
     <p class="text-fg-secondary">Mutation report unavailable.</p>
   {/if}

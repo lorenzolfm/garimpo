@@ -1201,6 +1201,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetMutationReportRequest>,
     ) -> Result<tonic::Response<crate::proto::GetMutationReportResponse>, tonic::Status> {
+        const PAGE_BYTES_MAX: usize = 2 * 1024 * 1024;
+        const PAGE_ENTRIES_MAX: usize = 100;
         let req = request.into_inner();
         let job_id = database::types::JobId::try_from(req.job_id)
             .map_err(|_| tonic::Status::invalid_argument("invalid job id"))?;
@@ -1217,21 +1219,30 @@ impl crate::grpc::whole::public::RunsService for Runs {
         let start = usize::try_from(req.offset)
             .map_err(|_| tonic::Status::invalid_argument("invalid offset"))?;
         for mutant in report.current.missed_mutants.iter().skip(start) {
-            let entry = crate::proto::SurvivingMutant {
+            let mut entry = crate::proto::SurvivingMutant {
                 file: mutant.file.to_string(),
                 line: mutant.line(),
                 column: mutant.column(),
                 function_name: mutant.function_name.clone(),
                 replacement: mutant.replacement.clone(),
                 diff: mutant.diff.clone(),
-                newly_missed: report.newly_missed.contains(&mutant.key()),
+                newly_missed: report
+                    .comparison
+                    .as_ref()
+                    .is_some_and(|comparison| comparison.newly_missed.contains(&mutant.key())),
             };
+            if prost::Message::encoded_len(&entry) > PAGE_BYTES_MAX {
+                entry.diff = None;
+            }
             bytes += prost::Message::encoded_len(&entry);
-            if bytes > 2 * 1024 * 1024 || survivors.len() >= 100 {
+            if bytes > PAGE_BYTES_MAX || survivors.len() >= PAGE_ENTRIES_MAX {
                 if survivors.is_empty() {
                     return Err(tonic::Status::resource_exhausted("mutation diff too large"));
                 }
-                next_offset = u32::try_from(start + survivors.len()).ok();
+                next_offset = Some(
+                    u32::try_from(start + survivors.len())
+                        .unwrap_or_else(|_| unreachable!("offset bounded by OUTCOMES_MAX")),
+                );
                 break;
             }
             survivors.push(entry);
@@ -1242,8 +1253,11 @@ impl crate::grpc::whole::public::RunsService for Runs {
             timeout: report.current.timeout,
             unviable: report.current.unviable,
             total: report.total,
-            previous_run_id: report.previous_run_id.map(|id| *id),
-            newly_missed: u64::try_from(report.newly_missed.len()).unwrap_or(u64::MAX),
+            previous_run_id: report.comparison.as_ref().map(|comparison| *comparison.run_id),
+            newly_missed: report.comparison.map_or(0, |comparison| {
+                u64::try_from(comparison.newly_missed.len())
+                    .unwrap_or_else(|_| unreachable!("count bounded by OUTCOMES_MAX"))
+            }),
             survivors,
             next_offset,
         }))

@@ -4,6 +4,8 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
+pair_not_equal!(crate::schema::job_artifacts::table, crate::schema::job_artifact_payloads::table);
+
 pub const LIST_RUNS_LIMIT_MAX: u16 = 100;
 pub const JOBS_PER_RUN_MAX: u16 = 256;
 pub const ARTIFACTS_PER_QUERY_MAX: u16 = 500;
@@ -927,10 +929,27 @@ pub async fn delete_artifacts_by_ids(
     .await
 }
 
+pub async fn mutation_report_payload(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+    path: &crate::types::ArtifactRelativePath,
+) -> Result<Option<Vec<u8>>, crate::Error> {
+    crate::schema::job_artifacts::table
+        .inner_join(crate::schema::job_artifact_payloads::table)
+        .filter(crate::schema::job_artifacts::job_id.eq(job_id))
+        .filter(crate::schema::job_artifacts::relative_path.eq(path))
+        .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::MutationReport))
+        .select(crate::schema::job_artifact_payloads::content)
+        .load_at_most_one(connection)
+        .await
+}
+
 pub async fn latest_mutation_jobs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
 ) -> Result<Vec<JobRow>, crate::Error> {
+    let fallback_name =
+        diesel::dsl::case_when(crate::schema::jobs::target_id.is_null(), crate::schema::jobs::name);
     crate::schema::jobs::table
         .inner_join(crate::schema::runs::table)
         .filter(crate::schema::runs::project_id.eq(project_id))
@@ -939,8 +958,13 @@ pub async fn latest_mutation_jobs(
             crate::schema::jobs::state
                 .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete]),
         )
-        .distinct_on(crate::schema::jobs::name)
-        .order((crate::schema::jobs::name.asc(), crate::schema::jobs::id.desc()))
+        .distinct_on((crate::schema::jobs::target_id, fallback_name))
+        .order((
+            crate::schema::jobs::target_id.asc(),
+            fallback_name.asc(),
+            crate::schema::jobs::run_id.desc(),
+            crate::schema::jobs::id.desc(),
+        ))
         .select(JobRow::as_select())
         .load_up_to(connection, nonzero_u16(JOBS_PER_RUN_MAX))
         .await
@@ -960,12 +984,14 @@ pub async fn previous_mutation_job(
             crate::schema::jobs::state
                 .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete]),
         )
-        .order(crate::schema::jobs::id.desc())
+        .order((crate::schema::jobs::run_id.desc(), crate::schema::jobs::id.desc()))
         .select(JobRow::as_select())
         .into_boxed();
     let query = match job.target_id {
         Some(target) => query.filter(crate::schema::jobs::target_id.eq(Some(target))),
-        None => query.filter(crate::schema::jobs::name.eq(&job.name)),
+        None => query
+            .filter(crate::schema::jobs::target_id.is_null())
+            .filter(crate::schema::jobs::name.eq(&job.name)),
     };
     Ok(query.load_up_to(connection, nonzero_u16(1)).await?.pop())
 }
