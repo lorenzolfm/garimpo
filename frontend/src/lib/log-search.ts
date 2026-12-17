@@ -1,4 +1,5 @@
-import type { LogSegment } from "$lib/run-log";
+import { stripAnsi, type AnsiStyle, type StyledRun } from "$lib/ansi";
+import type { LogSegment, StyledLogLine } from "$lib/run-log";
 import type { LogStreamName } from "$lib/runs";
 
 export type HighlightPart = {
@@ -16,6 +17,27 @@ export type LogSearchResult = {
   totalMatches: number;
   highlightedMatches: number;
   capped: boolean;
+};
+
+export type LineMatch = {
+  readonly lineIndex: number;
+  readonly start: number;
+  readonly end: number;
+  readonly matchIndex: number;
+};
+
+export type LineSearchResult = {
+  readonly matchesByLine: ReadonlyMap<number, readonly LineMatch[]>;
+  readonly matchLineIndices: readonly number[];
+  readonly totalMatches: number;
+  readonly highlightedMatches: number;
+  readonly capped: boolean;
+};
+
+export type HighlightedStyledRun = {
+  readonly text: string;
+  readonly style: AnsiStyle;
+  readonly matchIndex: number | null;
 };
 
 export const MAX_HIGHLIGHT_MATCHES = 1_000;
@@ -69,7 +91,7 @@ export function searchLogSegments(
     return {
       segments: segments.map((segment) => ({
         stream: segment.stream,
-        parts: [{ text: segment.text, matchIndex: null }],
+        parts: [{ text: stripAnsi(segment.text), matchIndex: null }],
       })),
       totalMatches: 0,
       highlightedMatches: 0,
@@ -84,9 +106,9 @@ export function searchLogSegments(
   const out: HighlightedSegment[] = [];
 
   for (const segment of segments) {
-    const directLower = segment.text.toLowerCase();
-    const mapped =
-      directLower.length === segment.text.length ? null : buildLowerIndexMap(segment.text);
+    const plain = stripAnsi(segment.text);
+    const directLower = plain.toLowerCase();
+    const mapped = directLower.length === plain.length ? null : buildLowerIndexMap(plain);
     const lower = mapped === null ? directLower : mapped.lower;
     const parts: HighlightPart[] = [];
     let origCursor = 0;
@@ -99,10 +121,10 @@ export function searchLogSegments(
       if (origStart >= origCursor) {
         if (highlightedMatches < maxHighlights) {
           if (origStart > origCursor) {
-            parts.push({ text: segment.text.slice(origCursor, origStart), matchIndex: null });
+            parts.push({ text: plain.slice(origCursor, origStart), matchIndex: null });
           }
           parts.push({
-            text: segment.text.slice(origStart, origEnd),
+            text: plain.slice(origStart, origEnd),
             matchIndex: highlightedMatches,
           });
           highlightedMatches += 1;
@@ -115,18 +137,15 @@ export function searchLogSegments(
       lowerIndex = lower.indexOf(query, lowerEnd);
     }
 
-    if (origCursor < segment.text.length || parts.length === 0) {
-      parts.push({ text: segment.text.slice(origCursor), matchIndex: null });
+    if (origCursor < plain.length || parts.length === 0) {
+      parts.push({ text: plain.slice(origCursor), matchIndex: null });
     }
 
     let reconstructedLen = 0;
     for (const part of parts) {
       reconstructedLen += part.text.length;
     }
-    assertInvariant(
-      reconstructedLen === segment.text.length,
-      "searchLogSegments altered segment length",
-    );
+    assertInvariant(reconstructedLen === plain.length, "searchLogSegments altered segment length");
 
     out.push({ stream: segment.stream, parts });
   }
@@ -142,6 +161,145 @@ export function searchLogSegments(
   );
 
   return { segments: out, totalMatches, highlightedMatches, capped };
+}
+
+export function searchLogLines(
+  lines: readonly Pick<StyledLogLine, "plainText">[],
+  rawQuery: string,
+  maxHighlights: number = MAX_HIGHLIGHT_MATCHES,
+): LineSearchResult {
+  assertInvariant(
+    Number.isInteger(maxHighlights) && maxHighlights >= 0,
+    `maxHighlights must be a non-negative integer, got ${maxHighlights}`,
+  );
+  const query = rawQuery.toLowerCase();
+  const matchesByLine = new Map<number, LineMatch[]>();
+  const matchLineIndices: number[] = [];
+  if (query.length === 0) {
+    return {
+      matchesByLine,
+      matchLineIndices,
+      totalMatches: 0,
+      highlightedMatches: 0,
+      capped: false,
+    };
+  }
+
+  const queryLen = query.length;
+  let totalMatches = 0;
+  let highlightedMatches = 0;
+  let capped = false;
+
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const plain = lines[lineIndex].plainText;
+    if (plain.length === 0) {
+      continue;
+    }
+    const directLower = plain.toLowerCase();
+    const mapped = directLower.length === plain.length ? null : buildLowerIndexMap(plain);
+    const lower = mapped === null ? directLower : mapped.lower;
+    let origCursor = 0;
+    let lowerIndex = lower.indexOf(query, 0);
+    let lineMatches: LineMatch[] | undefined;
+
+    while (lowerIndex !== -1) {
+      const lowerEnd = lowerIndex + queryLen;
+      const origStart = mapped === null ? lowerIndex : mapped.startOffsets[lowerIndex];
+      const origEnd = mapped === null ? lowerEnd : mapped.endOffsets[lowerEnd - 1];
+      if (origStart >= origCursor) {
+        if (highlightedMatches < maxHighlights) {
+          lineMatches ??= [];
+          lineMatches.push({
+            lineIndex,
+            start: origStart,
+            end: origEnd,
+            matchIndex: highlightedMatches,
+          });
+          matchLineIndices.push(lineIndex);
+          highlightedMatches += 1;
+          origCursor = origEnd;
+        } else {
+          capped = true;
+        }
+        totalMatches += 1;
+      }
+      lowerIndex = lower.indexOf(query, lowerEnd);
+    }
+
+    if (lineMatches !== undefined) {
+      matchesByLine.set(lineIndex, lineMatches);
+    }
+  }
+
+  return {
+    matchesByLine,
+    matchLineIndices,
+    totalMatches,
+    highlightedMatches,
+    capped,
+  };
+}
+
+export function applyLineHighlights(
+  runs: readonly StyledRun[],
+  matches: readonly LineMatch[] | undefined,
+): HighlightedStyledRun[] {
+  if (matches === undefined || matches.length === 0) {
+    return runs.map((run) => ({ text: run.text, style: run.style, matchIndex: null }));
+  }
+
+  const result: HighlightedStyledRun[] = [];
+  let matchCursor = 0;
+  let textOffset = 0;
+
+  for (const run of runs) {
+    const runStart = textOffset;
+    const runEnd = runStart + run.text.length;
+    let pos = runStart;
+
+    while (matchCursor < matches.length && matches[matchCursor].end <= runStart) {
+      matchCursor += 1;
+    }
+
+    let cursor = matchCursor;
+    while (cursor < matches.length && matches[cursor].start < runEnd) {
+      const match = matches[cursor];
+      if (match.start > pos) {
+        result.push({
+          text: run.text.slice(pos - runStart, match.start - runStart),
+          style: run.style,
+          matchIndex: null,
+        });
+      }
+      const highlightStart = Math.max(pos, match.start);
+      const highlightEnd = Math.min(runEnd, match.end);
+      if (highlightEnd > highlightStart) {
+        result.push({
+          text: run.text.slice(highlightStart - runStart, highlightEnd - runStart),
+          style: run.style,
+          matchIndex: match.matchIndex,
+        });
+      }
+      pos = highlightEnd;
+      if (match.end <= runEnd) {
+        cursor += 1;
+      } else {
+        break;
+      }
+    }
+
+    if (pos < runEnd) {
+      result.push({
+        text: run.text.slice(pos - runStart),
+        style: run.style,
+        matchIndex: null,
+      });
+    }
+
+    textOffset = runEnd;
+  }
+
+  return result;
 }
 
 export function logDownloadFilename(runId: string, jobName: string): string {
