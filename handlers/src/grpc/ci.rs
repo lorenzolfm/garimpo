@@ -1021,15 +1021,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     mut project,
                     secrets,
                 } => {
-                    let needs_clone_token = !leased.job.kind.is_batch()
-                        || (leased.job.kind == database::types::JobKind::Mutation
-                            && leased
-                                .job
-                                .spec_json
-                                .as_value()
-                                .get("mode")
-                                .and_then(serde_json::Value::as_str)
-                                == Some("diff"));
+                    let needs_clone_token =
+                        !leased.job.kind.is_batch() || leased.job.mutation_diff_spec().is_some();
                     let clone_token = if !needs_clone_token {
                         None
                     } else if let Some(minter) = self.state.clone_token_minter.as_ref() {

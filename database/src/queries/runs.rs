@@ -1044,7 +1044,6 @@ pub async fn latest_mutation_jobs(
         connection,
         project_id,
         &[crate::types::JobState::Succeeded, crate::types::JobState::Incomplete],
-        &[],
     )
     .await
     .map(crate::Page::into_rows)
@@ -1054,20 +1053,13 @@ pub async fn latest_completed_mutation_jobs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
 ) -> Result<crate::Page<JobRow>, crate::Error> {
-    mutation_jobs_by_state(
-        connection,
-        project_id,
-        &[crate::types::JobState::Succeeded],
-        &[crate::types::RunTriggerEvent::PullRequest],
-    )
-    .await
+    mutation_jobs_by_state(connection, project_id, &[crate::types::JobState::Succeeded]).await
 }
 
 async fn mutation_jobs_by_state(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
     states: &[crate::types::JobState],
-    excluded_triggers: &[crate::types::RunTriggerEvent],
 ) -> Result<crate::Page<JobRow>, crate::Error> {
     let fallback_name =
         diesel::dsl::case_when(crate::schema::jobs::target_id.is_null(), crate::schema::jobs::name);
@@ -1076,7 +1068,7 @@ async fn mutation_jobs_by_state(
         .filter(crate::schema::runs::project_id.eq(project_id))
         .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
         .filter(crate::schema::jobs::state.eq_any(states))
-        .filter(diesel::dsl::not(crate::schema::runs::trigger_event.eq_any(excluded_triggers)))
+        .filter(crate::schema::runs::trigger_event.ne(crate::types::RunTriggerEvent::PullRequest))
         .distinct_on((crate::schema::jobs::target_id, fallback_name))
         .order((
             crate::schema::jobs::target_id.asc(),

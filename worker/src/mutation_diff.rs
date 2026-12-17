@@ -8,27 +8,35 @@ pub const DIFF_BYTES_MAX: usize = 16 * 1024 * 1024;
 pub const CHANGED_FILES_BYTES_MAX: usize = 4 * 1024 * 1024;
 pub const WORKSPACE_MANIFEST_BYTES_MAX: usize = 262_144;
 pub const WORKSPACE_MEMBERS_MAX: usize = 256;
+pub const WORKSPACE_DIR_ENTRIES_MAX: usize = 4_096;
 pub const STAGED_FILES_MAX: usize = 100_000;
+pub const STAGED_ENTRIES_MAX: usize = 200_000;
 pub const STAGED_BYTES_MAX: u64 = 512 * 1024 * 1024;
 pub const SUMMARY_SURVIVORS_MAX: usize = 20;
 pub const SUMMARY_MARKDOWN_BUDGET_BYTES: usize = 8_192;
 const SUMMARY_LINE_FIELD_MAX_BYTES: usize = 160;
+const BATCH_STATE_REASON_MAX_BYTES: usize = 256;
 const DIFF_STDERR_BYTES_MAX: usize = 65_536;
 const STAGED_WALK_DEPTH_MAX: usize = 64;
+const ZERO_COMMIT_SHA: &str = "0000000000000000000000000000000000000000";
 
 const _: () = assert!(matches!(MUTATION_DIFF_JOB_NAME.as_bytes(), [_, ..]));
 const _: () = assert!(DIFF_BYTES_MAX > 0);
 const _: () = assert!(CHANGED_FILES_BYTES_MAX > 0);
 const _: () = assert!(WORKSPACE_MANIFEST_BYTES_MAX > 0);
 const _: () = assert!(WORKSPACE_MEMBERS_MAX > 0);
+const _: () = assert!(WORKSPACE_DIR_ENTRIES_MAX >= WORKSPACE_MEMBERS_MAX);
 const _: () = assert!(STAGED_FILES_MAX > 0);
+const _: () = assert!(STAGED_ENTRIES_MAX >= STAGED_FILES_MAX);
 const _: () = assert!(STAGED_BYTES_MAX > 0);
 const _: () = assert!(SUMMARY_SURVIVORS_MAX > 0);
 const _: () = assert!(SUMMARY_MARKDOWN_BUDGET_BYTES > 512);
 const _: () = assert!(SUMMARY_MARKDOWN_BUDGET_BYTES <= 65_535);
 const _: () = assert!(SUMMARY_LINE_FIELD_MAX_BYTES > 0);
+const _: () = assert!(BATCH_STATE_REASON_MAX_BYTES > 0);
 const _: () = assert!(DIFF_STDERR_BYTES_MAX > 0);
 const _: () = assert!(STAGED_WALK_DEPTH_MAX > 0);
+const _: () = assert!(ZERO_COMMIT_SHA.len() == 40);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MutationDiffPolicy {
@@ -61,6 +69,25 @@ pub enum DiffCommandError {
     Failed(String),
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum StageError {
+    LimitExceeded(String),
+    Io(String),
+}
+
+impl std::fmt::Display for StageError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LimitExceeded(message) | Self::Io(message) => formatter.write_str(message),
+        }
+    }
+}
+
+#[must_use]
+pub fn is_nonzero_commit(sha: &str) -> bool {
+    crate::job::is_commit(sha) && sha != ZERO_COMMIT_SHA
+}
+
 pub fn load_project_config(
     source: &std::path::Path,
 ) -> Result<Option<project_config::ProjectConfig>, String> {
@@ -88,6 +115,7 @@ pub fn load_project_config(
     }
     let text = String::from_utf8(bytes)
         .map_err(|error| format!("{PROJECT_CONFIG_FILE_NAME} is not valid UTF-8: {error}"))?;
+    assert!(text.len() <= project_config::CONFIG_BYTES_MAX);
     project_config::parse(&text)
         .map(Some)
         .map_err(|error| format!("invalid {PROJECT_CONFIG_FILE_NAME}: {error}"))
@@ -98,15 +126,19 @@ pub fn eligible_base_sha<'a>(
     run: &'a crate::proto::Run,
     project: &crate::proto::Project,
 ) -> Option<&'a str> {
-    let base_sha = run.base_sha.as_deref().filter(|sha| crate::job::is_commit(sha))?;
-    match crate::proto::RunTriggerEvent::try_from(run.trigger_event) {
+    let base_sha = run.base_sha.as_deref().filter(|sha| is_nonzero_commit(sha))?;
+    let selected = match crate::proto::RunTriggerEvent::try_from(run.trigger_event) {
         Ok(crate::proto::RunTriggerEvent::PullRequest) => Some(base_sha),
         Ok(crate::proto::RunTriggerEvent::Push) => {
             let default_ref = format!("refs/heads/{}", project.default_branch);
             (run.ref_name == default_ref).then_some(base_sha)
         },
         _ => None,
+    };
+    if let Some(sha) = selected {
+        assert!(is_nonzero_commit(sha));
     }
+    selected
 }
 
 pub fn plan_mutation_diff_job(
@@ -150,12 +182,15 @@ pub fn plan_mutation_diff_job(
     if !target.scope().is_empty() {
         spec.insert("scope".to_owned(), serde_json::json!(target.scope()));
     }
+    assert!(diff_cfg.timeout_seconds() >= project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MIN);
+    assert!(diff_cfg.timeout_seconds() <= project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX);
     spec.insert("cpu_millicores".to_owned(), serde_json::json!(target.cpu_millicores()));
     spec.insert("memory_mib".to_owned(), serde_json::json!(target.memory_mib()));
     spec.insert("duration_seconds".to_owned(), serde_json::json!(diff_cfg.timeout_seconds()));
     spec.insert("fail_on_survivor".to_owned(), serde_json::json!(diff_cfg.fail_on_survivor()));
     spec.insert("base_sha".to_owned(), serde_json::json!(base_sha));
     let spec_json = serde_json::Value::Object(spec).to_string();
+    assert_ne!(spec_json, "");
     Ok(Some(crate::proto::NewJobInput {
         name: MUTATION_DIFF_JOB_NAME.to_owned(),
         kind: Some(crate::proto::JobKindInput {
@@ -205,6 +240,7 @@ pub fn extract_target_packages(package: Option<&str>, scope: &[String]) -> Vec<S
         }
         index += 1;
     }
+    assert!(packages.iter().all(|pkg| !pkg.is_empty() && pkg == pkg.trim()));
     packages
 }
 
@@ -241,13 +277,90 @@ fn read_manifest(path: &std::path::Path) -> Option<RawCargoManifest> {
     if bytes.len() > WORKSPACE_MANIFEST_BYTES_MAX {
         return None;
     }
+    assert!(bytes.len() <= WORKSPACE_MANIFEST_BYTES_MAX);
     let text = std::str::from_utf8(&bytes).ok()?;
     toml::from_str(text).ok()
 }
 
 fn normalize_rel_path(path: &str) -> String {
     let trimmed = path.trim().trim_start_matches("./").trim_end_matches('/');
+    assert!(!trimmed.starts_with("./"));
+    assert!(!trimmed.ends_with('/'));
     trimmed.to_owned()
+}
+
+fn has_no_symlink_components(root: &std::path::Path, rel: &str) -> bool {
+    let mut current = root.to_path_buf();
+    for segment in rel.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return false;
+        }
+        current.push(segment);
+        let Ok(meta) = std::fs::symlink_metadata(&current) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+fn scan_workspace_dir(
+    source: &std::path::Path,
+    parent_rel: Option<&str>,
+    out: &mut Vec<String>,
+) -> bool {
+    let parent = match parent_rel {
+        Some(prefix) => {
+            assert_ne!(prefix, "");
+            if !has_no_symlink_components(source, prefix) {
+                return false;
+            }
+            source.join(prefix)
+        },
+        None => source.to_path_buf(),
+    };
+    let Ok(entries) = std::fs::read_dir(&parent) else {
+        return false;
+    };
+    let mut scanned = 0_usize;
+    for entry_result in entries {
+        scanned += 1;
+        if scanned > WORKSPACE_DIR_ENTRIES_MAX {
+            return false;
+        }
+        let Ok(entry) = entry_result else {
+            return false;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let manifest_ok = std::fs::symlink_metadata(entry.path().join("Cargo.toml"))
+            .is_ok_and(|meta| meta.file_type().is_file());
+        if manifest_ok {
+            let member = match parent_rel {
+                Some(prefix) => format!("{prefix}/{name}"),
+                None => name,
+            };
+            out.push(member);
+            if out.len() > WORKSPACE_MEMBERS_MAX {
+                return false;
+            }
+        }
+    }
+    assert!(scanned <= WORKSPACE_DIR_ENTRIES_MAX);
+    assert!(out.len() <= WORKSPACE_MEMBERS_MAX);
+    true
 }
 
 fn expand_member_pattern(source: &std::path::Path, pattern: &str, out: &mut Vec<String>) -> bool {
@@ -259,54 +372,23 @@ fn expand_member_pattern(source: &std::path::Path, pattern: &str, out: &mut Vec<
         return false;
     }
     if !clean.contains('*') && !clean.contains('?') && !clean.contains('[') {
+        if out.len() >= WORKSPACE_MEMBERS_MAX {
+            return false;
+        }
         out.push(clean);
+        assert!(out.len() <= WORKSPACE_MEMBERS_MAX);
         return true;
     }
+    if clean == "*" {
+        return scan_workspace_dir(source, None, out);
+    }
     let Some(prefix) = clean.strip_suffix("/*") else {
-        if clean == "*" {
-            let Ok(entries) = std::fs::read_dir(source) else {
-                return false;
-            };
-            for entry in entries.flatten().take(WORKSPACE_MEMBERS_MAX) {
-                let Ok(file_type) = entry.file_type() else {
-                    continue;
-                };
-                if !file_type.is_dir() {
-                    continue;
-                }
-                if let Some(name) = entry.file_name().to_str()
-                    && !name.starts_with('.')
-                    && entry.path().join("Cargo.toml").is_file()
-                {
-                    out.push(name.to_owned());
-                }
-            }
-            return true;
-        }
         return false;
     };
-    if prefix.contains('*') || prefix.contains('?') || prefix.contains('[') {
+    if prefix.is_empty() || prefix.contains('*') || prefix.contains('?') || prefix.contains('[') {
         return false;
     }
-    let parent = source.join(prefix);
-    let Ok(entries) = std::fs::read_dir(&parent) else {
-        return false;
-    };
-    for entry in entries.flatten().take(WORKSPACE_MEMBERS_MAX) {
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if !file_type.is_dir() {
-            continue;
-        }
-        if let Some(name) = entry.file_name().to_str()
-            && !name.starts_with('.')
-            && entry.path().join("Cargo.toml").is_file()
-        {
-            out.push(format!("{prefix}/{name}"));
-        }
-    }
-    true
+    scan_workspace_dir(source, Some(prefix), out)
 }
 
 struct WorkspaceLayout {
@@ -322,16 +404,17 @@ fn resolve_workspace_layout(source: &std::path::Path) -> Option<WorkspaceLayout>
         package_dirs.insert(pkg.name, String::new());
     }
     if let Some(workspace) = root_manifest.workspace {
+        if workspace.members.len() > WORKSPACE_MEMBERS_MAX {
+            return None;
+        }
         let excluded: std::collections::BTreeSet<String> =
             workspace.exclude.iter().map(|item| normalize_rel_path(item)).collect();
         let mut expanded = Vec::new();
-        for pattern in workspace.members.iter().take(WORKSPACE_MEMBERS_MAX) {
+        for pattern in &workspace.members {
             if !expand_member_pattern(source, pattern, &mut expanded) {
                 return None;
             }
-            if expanded.len() > WORKSPACE_MEMBERS_MAX {
-                return None;
-            }
+            assert!(expanded.len() <= WORKSPACE_MEMBERS_MAX);
         }
         for member in expanded {
             if excluded.contains(&member) {
@@ -347,6 +430,7 @@ fn resolve_workspace_layout(source: &std::path::Path) -> Option<WorkspaceLayout>
             }
         }
     }
+    assert!(member_dirs.len() <= WORKSPACE_MEMBERS_MAX);
     Some(WorkspaceLayout { package_dirs, member_dirs })
 }
 
@@ -384,6 +468,7 @@ pub fn diff_touches_target_rust_sources(
         };
         matched_dirs.push(dir.as_str());
     }
+    assert_eq!(matched_dirs.len(), target_packages.len());
     let touches = rust_files.iter().any(|file| {
         matched_dirs.iter().any(|dir| {
             if dir.is_empty() {
@@ -405,6 +490,7 @@ async fn run_git_capture(
 ) -> Result<Vec<u8>, DiffCommandError> {
     use tokio::io::AsyncReadExt as _;
 
+    assert_ne!(args.len(), 0);
     assert!(max_stdout_bytes > 0);
     let mut command = tokio::process::Command::new("git");
     command
@@ -470,6 +556,7 @@ async fn run_git_capture(
             "`git diff` output exceeded maximum size of {max_stdout_bytes} bytes"
         )));
     }
+    assert!(stdout.len() <= max_stdout_bytes);
     Ok(stdout)
 }
 
@@ -480,9 +567,8 @@ pub async fn list_changed_files(
     env: &[(String, String)],
     stopper: &mut crate::process::Stopper,
 ) -> Result<Vec<String>, DiffCommandError> {
-    assert!(crate::job::is_commit(base_sha));
-    assert!(crate::job::is_commit(head_sha));
-    let range = format!("{base_sha}..{head_sha}");
+    assert!(is_nonzero_commit(base_sha));
+    assert!(is_nonzero_commit(head_sha));
     let raw = run_git_capture(
         source,
         &[
@@ -490,10 +576,13 @@ pub async fn list_changed_files(
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--merge-base",
             "--name-only",
             "--diff-filter=ACMR",
             "-z",
-            &range,
+            base_sha,
+            head_sha,
+            "--",
         ],
         env,
         CHANGED_FILES_BYTES_MAX,
@@ -520,89 +609,160 @@ pub async fn generate_unified_diff(
     env: &[(String, String)],
     stopper: &mut crate::process::Stopper,
 ) -> Result<Vec<u8>, DiffCommandError> {
-    assert!(crate::job::is_commit(base_sha));
-    assert!(crate::job::is_commit(head_sha));
-    let range = format!("{base_sha}..{head_sha}");
-    run_git_capture(
+    assert!(is_nonzero_commit(base_sha));
+    assert!(is_nonzero_commit(head_sha));
+    let diff = run_git_capture(
         source,
-        &["diff", "--no-color", "--no-ext-diff", "--no-textconv", &range],
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--merge-base",
+            base_sha,
+            head_sha,
+            "--",
+        ],
         env,
         DIFF_BYTES_MAX,
         stopper,
     )
-    .await
+    .await?;
+    assert!(diff.len() <= DIFF_BYTES_MAX);
+    Ok(diff)
 }
 
 pub fn insert_in_diff_arg(args: &mut Vec<String>, diff_path: String) {
+    assert_ne!(diff_path, "");
+    let before_len = args.len();
     let insert_at = args.iter().position(|arg| arg == "--").unwrap_or(args.len());
     args.insert(insert_at, diff_path);
     args.insert(insert_at, "--in-diff".to_owned());
+    assert_eq!(args.len(), before_len + 2);
 }
 
 #[cfg(unix)]
-fn set_readable_mode(path: &std::path::Path, mode: u32) -> Result<(), String> {
+fn staged_file_mode(meta: &std::fs::Metadata) -> u32 {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-        .map_err(|error| format!("could not set permissions on {}: {error}", path.display()))
+    if (meta.permissions().mode() & 0o111) != 0 { 0o755 } else { 0o644 }
 }
 
 #[cfg(not(unix))]
-fn set_readable_mode(_path: &std::path::Path, _mode: u32) -> Result<(), String> {
+fn staged_file_mode(_meta: &std::fs::Metadata) -> u32 {
+    0o644
+}
+
+#[cfg(unix)]
+fn set_readable_mode(path: &std::path::Path, mode: u32) -> Result<(), StageError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|error| {
+        StageError::Io(format!("could not set permissions on {}: {error}", path.display()))
+    })
+}
+
+#[cfg(not(unix))]
+fn set_readable_mode(_path: &std::path::Path, _mode: u32) -> Result<(), StageError> {
     Ok(())
 }
 
+fn remove_existing_path(path: &std::path::Path) -> Result<(), StageError> {
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(StageError::Io(format!("could not stat {}: {error}", path.display())));
+        },
+    };
+    let result = if metadata.file_type().is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    };
+    result.map_err(|error| {
+        StageError::Io(format!("could not clear previous staged path {}: {error}", path.display()))
+    })
+}
+
 struct StageCounters {
+    entries: usize,
     files: usize,
     bytes: u64,
 }
 
 fn copy_source_tree(
-    src_dir: &std::path::Path,
-    dst_dir: &std::path::Path,
-    depth: usize,
-    counters: &mut StageCounters,
-) -> Result<(), String> {
-    if depth > STAGED_WALK_DEPTH_MAX {
-        return Err(format!(
-            "repository directory depth exceeded maximum of {STAGED_WALK_DEPTH_MAX}"
-        ));
-    }
-    std::fs::create_dir_all(dst_dir)
-        .map_err(|error| format!("could not create staged dir {}: {error}", dst_dir.display()))?;
-    set_readable_mode(dst_dir, 0o755)?;
-    let entries = std::fs::read_dir(src_dir)
-        .map_err(|error| format!("could not read source dir {}: {error}", src_dir.display()))?;
-    for entry in entries {
-        let entry = entry
-            .map_err(|error| format!("could not read entry in {}: {error}", src_dir.display()))?;
-        let name = entry.file_name();
-        if depth == 0 && (name == ".git" || name == "target") {
-            continue;
-        }
-        let src_path = entry.path();
-        let meta = std::fs::symlink_metadata(&src_path)
-            .map_err(|error| format!("could not stat {}: {error}", src_path.display()))?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
-        let dst_path = dst_dir.join(&name);
-        if meta.file_type().is_dir() {
-            copy_source_tree(&src_path, &dst_path, depth + 1, counters)?;
-        } else if meta.file_type().is_file() {
-            counters.files = counters.files.saturating_add(1);
-            if counters.files > STAGED_FILES_MAX {
-                return Err(format!("staged mutation source exceeds {STAGED_FILES_MAX} files"));
+    root_src: &std::path::Path,
+    root_dst: &std::path::Path,
+) -> Result<(), StageError> {
+    let mut counters = StageCounters { entries: 0, files: 0, bytes: 0 };
+    let mut worklist = vec![(root_src.to_path_buf(), root_dst.to_path_buf(), 0_usize)];
+
+    while let Some((src_dir, dst_dir, depth)) = worklist.pop() {
+        assert!(depth <= STAGED_WALK_DEPTH_MAX);
+        std::fs::create_dir_all(&dst_dir).map_err(|error| {
+            StageError::Io(format!("could not create staged dir {}: {error}", dst_dir.display()))
+        })?;
+        set_readable_mode(&dst_dir, 0o755)?;
+        let entries = std::fs::read_dir(&src_dir).map_err(|error| {
+            StageError::Io(format!("could not read source dir {}: {error}", src_dir.display()))
+        })?;
+        for entry in entries {
+            counters.entries = counters.entries.saturating_add(1);
+            if counters.entries > STAGED_ENTRIES_MAX {
+                return Err(StageError::LimitExceeded(format!(
+                    "staged mutation source exceeds {STAGED_ENTRIES_MAX} entries"
+                )));
             }
-            counters.bytes = counters.bytes.saturating_add(meta.len());
-            if counters.bytes > STAGED_BYTES_MAX {
-                return Err(format!("staged mutation source exceeds {STAGED_BYTES_MAX} bytes"));
-            }
-            std::fs::copy(&src_path, &dst_path).map_err(|error| {
-                format!("could not stage {} to {}: {error}", src_path.display(), dst_path.display())
+            let entry = entry.map_err(|error| {
+                StageError::Io(format!("could not read entry in {}: {error}", src_dir.display()))
             })?;
-            set_readable_mode(&dst_path, 0o644)?;
+            let name = entry.file_name();
+            if depth == 0 && (name == ".git" || name == "target") {
+                continue;
+            }
+            let src_path = entry.path();
+            let meta = std::fs::symlink_metadata(&src_path).map_err(|error| {
+                StageError::Io(format!("could not stat {}: {error}", src_path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            let dst_path = dst_dir.join(&name);
+            if meta.file_type().is_dir() {
+                let next_depth = depth + 1;
+                if next_depth > STAGED_WALK_DEPTH_MAX {
+                    return Err(StageError::LimitExceeded(format!(
+                        "repository directory depth exceeded maximum of {STAGED_WALK_DEPTH_MAX}"
+                    )));
+                }
+                worklist.push((src_path, dst_path, next_depth));
+            } else if meta.file_type().is_file() {
+                counters.files = counters.files.saturating_add(1);
+                if counters.files > STAGED_FILES_MAX {
+                    return Err(StageError::LimitExceeded(format!(
+                        "staged mutation source exceeds {STAGED_FILES_MAX} files"
+                    )));
+                }
+                counters.bytes = counters.bytes.saturating_add(meta.len());
+                if counters.bytes > STAGED_BYTES_MAX {
+                    return Err(StageError::LimitExceeded(format!(
+                        "staged mutation source exceeds {STAGED_BYTES_MAX} bytes"
+                    )));
+                }
+                std::fs::copy(&src_path, &dst_path).map_err(|error| {
+                    StageError::Io(format!(
+                        "could not stage {} to {}: {error}",
+                        src_path.display(),
+                        dst_path.display()
+                    ))
+                })?;
+                set_readable_mode(&dst_path, staged_file_mode(&meta))?;
+            }
         }
     }
+
+    assert!(counters.entries <= STAGED_ENTRIES_MAX);
+    assert!(counters.files <= STAGED_FILES_MAX);
+    assert!(counters.bytes <= STAGED_BYTES_MAX);
     Ok(())
 }
 
@@ -610,28 +770,37 @@ pub fn stage_diff_inputs(
     source: &std::path::Path,
     report_dir: &std::path::Path,
     diff_bytes: &[u8],
-) -> Result<std::path::PathBuf, String> {
+) -> Result<std::path::PathBuf, StageError> {
+    assert_ne!(diff_bytes, b"");
     assert!(diff_bytes.len() <= DIFF_BYTES_MAX);
     std::fs::create_dir_all(report_dir).map_err(|error| {
-        format!("could not create report dir {}: {error}", report_dir.display())
+        StageError::Io(format!("could not create report dir {}: {error}", report_dir.display()))
     })?;
     set_readable_mode(report_dir, 0o755)?;
     let diff_path = report_dir.join(DIFF_FILE_NAME);
-    std::fs::write(&diff_path, diff_bytes)
-        .map_err(|error| format!("could not write {}: {error}", diff_path.display()))?;
+    remove_existing_path(&diff_path)?;
+    std::fs::write(&diff_path, diff_bytes).map_err(|error| {
+        StageError::Io(format!("could not write {}: {error}", diff_path.display()))
+    })?;
     set_readable_mode(&diff_path, 0o644)?;
     let staged_src = report_dir.join(STAGED_SRC_DIR_NAME);
-    if staged_src.exists() {
-        std::fs::remove_dir_all(&staged_src).map_err(|error| {
-            format!("could not clear previous staged dir {}: {error}", staged_src.display())
-        })?;
+    remove_existing_path(&staged_src)?;
+    if let Err(error) = copy_source_tree(source, &staged_src) {
+        if let Err(clean_error) = remove_existing_path(&staged_src) {
+            tracing::warn!(
+                %clean_error,
+                path = %staged_src.display(),
+                "failed to clean partial staged mutation src"
+            );
+        }
+        return Err(error);
     }
-    let mut counters = StageCounters { files: 0, bytes: 0 };
-    copy_source_tree(source, &staged_src, 0, &mut counters)?;
+    assert!(staged_src.starts_with(report_dir));
     Ok(staged_src)
 }
 
 fn sanitize_inline(raw: &str, max_bytes: usize) -> String {
+    assert!(max_bytes > 0);
     let mut out = String::with_capacity(raw.len().min(max_bytes));
     for ch in raw.chars() {
         if ch == '\0' || ch.is_control() {
@@ -651,7 +820,10 @@ fn sanitize_inline(raw: &str, max_bytes: usize) -> String {
         }
         out.push(sanitized);
     }
-    out.trim().to_owned()
+    let trimmed = out.trim().to_owned();
+    assert!(trimmed.len() <= max_bytes);
+    assert!(!trimmed.contains('\0'));
+    trimmed
 }
 
 #[must_use]
@@ -662,14 +834,16 @@ pub fn format_mutation_summary(
     diff_policy: Option<MutationDiffPolicy>,
     skipped_reason: Option<&str>,
 ) -> String {
+    let clean_target = sanitize_inline(target_name, SUMMARY_LINE_FIELD_MAX_BYTES);
     let tested = report.total();
     let total_text = total.map_or_else(|| "?".to_owned(), |value| value.to_string());
     let mut out = if let Some(reason) = skipped_reason {
-        format!("Mutation target `{target_name}` (diff): skipped — 0 / 0 tested ({reason}).")
+        let clean_reason = sanitize_inline(reason, SUMMARY_LINE_FIELD_MAX_BYTES);
+        format!("Mutation target `{clean_target}` (diff): skipped — 0 / 0 tested ({clean_reason}).")
     } else if let Some(policy) = diff_policy {
         let mode_label = if policy.fail_on_survivor { "diff" } else { "diff, advisory" };
         format!(
-            "Mutation target `{target_name}` ({mode_label}): {tested} / {total_text} tested, \
+            "Mutation target `{clean_target}` ({mode_label}): {tested} / {total_text} tested, \
              {} caught, {} missed, {} timeout, {} unviable.",
             report.caught,
             report.missed(),
@@ -678,7 +852,7 @@ pub fn format_mutation_summary(
         )
     } else {
         format!(
-            "Mutation target `{target_name}`: {tested} / {total_text} tested, {} caught, \
+            "Mutation target `{clean_target}`: {tested} / {total_text} tested, {} caught, \
              {} missed, {} timeout, {} unviable.",
             report.caught,
             report.missed(),
@@ -744,6 +918,8 @@ pub fn classify_mutation_outcome(
     diff_policy: Option<MutationDiffPolicy>,
     summary: String,
 ) -> crate::job::Ending {
+    assert!(!summary.contains('\0'));
+    assert!(summary.len() <= SUMMARY_MARKDOWN_BUDGET_BYTES);
     let tested = report.total();
     let normal_exit = matches!(
         batch_state,
@@ -793,10 +969,11 @@ pub fn classify_mutation_outcome(
             ),
         );
     }
+    let clean_state = sanitize_inline(&format!("{batch_state:?}"), BATCH_STATE_REASON_MAX_BYTES);
     crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
         crate::proto::JobFailedInput {
             exit_code: None,
-            summary_markdown: Some(format!("cargo-mutants failed: {batch_state:?}. {summary}")),
+            summary_markdown: Some(format!("cargo-mutants failed: {clean_state}. {summary}")),
         },
     ))
 }
@@ -1233,5 +1410,162 @@ fail_on_survivor = true
         let mut plain = vec!["--package".to_owned(), "demo".to_owned()];
         super::insert_in_diff_arg(&mut plain, "/data/diff".to_owned());
         assert_eq!(plain, vec!["--package", "demo", "--in-diff", "/data/diff"]);
+    }
+
+    #[tokio::test]
+    async fn uses_merge_base_so_diverged_main_commits_do_not_pollute_pr_diff() {
+        let temp =
+            std::env::temp_dir().join(format!("garimpo-mut-diff-div-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(temp.join("src")).unwrap();
+        sample_git(&temp, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(temp.join("README.md"), "base\n").unwrap();
+        std::fs::write(temp.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(temp.join("src/other.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        sample_git(&temp, &["add", "."]);
+        sample_git(&temp, &["commit", "--quiet", "-m", "base"]);
+
+        sample_git(&temp, &["checkout", "--quiet", "-b", "pr-docs"]);
+        std::fs::write(temp.join("README.md"), "pr docs change\n").unwrap();
+        sample_git(&temp, &["add", "README.md"]);
+        sample_git(&temp, &["commit", "--quiet", "-m", "pr docs"]);
+        let pr_docs_sha = sample_git(&temp, &["rev-parse", "HEAD"]);
+
+        sample_git(&temp, &["checkout", "--quiet", "-b", "pr-rust"]);
+        std::fs::write(temp.join("src/lib.rs"), "pub fn a() -> i32 { 10 }\n").unwrap();
+        sample_git(&temp, &["add", "src/lib.rs"]);
+        sample_git(&temp, &["commit", "--quiet", "-m", "pr rust"]);
+        let pr_rust_sha = sample_git(&temp, &["rev-parse", "HEAD"]);
+
+        sample_git(&temp, &["checkout", "--quiet", "main"]);
+        std::fs::write(temp.join("src/other.rs"), "pub fn b() -> i32 { 99 }\n").unwrap();
+        sample_git(&temp, &["add", "src/other.rs"]);
+        sample_git(&temp, &["commit", "--quiet", "-m", "main advanced"]);
+        let moved_main_sha = sample_git(&temp, &["rev-parse", "HEAD"]);
+
+        let runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let env = vec![("PATH".to_owned(), runtime.path)];
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let keeper = tokio::spawn(std::future::pending());
+        let mut stopper = crate::process::Stopper::new(
+            shutdown,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            keeper,
+        );
+
+        let docs_files =
+            super::list_changed_files(&temp, &moved_main_sha, &pr_docs_sha, &env, &mut stopper)
+                .await
+                .unwrap();
+        assert_eq!(docs_files, vec!["README.md"]);
+        assert_eq!(
+            super::diff_touches_target_rust_sources(&temp, &docs_files, &[]),
+            super::TargetRustDiff::NoRustChanges,
+        );
+
+        let rust_files =
+            super::list_changed_files(&temp, &moved_main_sha, &pr_rust_sha, &env, &mut stopper)
+                .await
+                .unwrap();
+        assert_eq!(rust_files, vec!["README.md", "src/lib.rs"]);
+
+        let unified =
+            super::generate_unified_diff(&temp, &moved_main_sha, &pr_rust_sha, &env, &mut stopper)
+                .await
+                .unwrap();
+        let text = String::from_utf8(unified).unwrap();
+        assert!(text.contains("diff --git a/src/lib.rs b/src/lib.rs"), "{text}");
+        assert!(!text.contains("src/other.rs"), "{text}");
+
+        drop(std::fs::remove_dir_all(&temp));
+    }
+
+    #[test]
+    fn rejects_zero_commit_sha_in_eligible_base_sha() {
+        let project = crate::proto::Project {
+            slug: "demo".to_owned(),
+            default_branch: "main".to_owned(),
+            ..Default::default()
+        };
+        let run = crate::proto::Run {
+            trigger_event: crate::proto::RunTriggerEvent::Push.into(),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "2".repeat(40),
+            base_sha: Some("0".repeat(40)),
+            ..Default::default()
+        };
+        assert_eq!(super::eligible_base_sha(&run, &project), None);
+    }
+
+    #[test]
+    fn stage_diff_inputs_preserves_exec_mode_handles_dangling_symlink_and_cleans_on_error() {
+        let temp =
+            std::env::temp_dir().join(format!("garimpo-mut-diff-stage-{}", uuid::Uuid::new_v4()));
+        let src = temp.join("src");
+        let report_dir = temp.join("report");
+        std::fs::create_dir_all(src.join("scripts")).unwrap();
+        std::fs::create_dir_all(&report_dir).unwrap();
+        let script = src.join("scripts/check.sh");
+        let regular = src.join("lib.rs");
+        std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&regular, "pub fn x() {}\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&regular, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::symlink(
+                temp.join("does-not-exist"),
+                report_dir.join(super::STAGED_SRC_DIR_NAME),
+            )
+            .unwrap();
+        }
+
+        let staged = super::stage_diff_inputs(&src, &report_dir, b"--- a/x\n+++ b/x\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let script_mode =
+                std::fs::metadata(staged.join("scripts/check.sh")).unwrap().permissions().mode()
+                    & 0o777;
+            let regular_mode =
+                std::fs::metadata(staged.join("lib.rs")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(script_mode, 0o755);
+            assert_eq!(regular_mode, 0o644);
+        }
+
+        let mut deep = src.join("deep");
+        for level in 0..=super::STAGED_WALK_DEPTH_MAX {
+            deep = deep.join(format!("d{level}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let err = super::stage_diff_inputs(&src, &report_dir, b"--- a/x\n+++ b/x\n").unwrap_err();
+        assert!(matches!(err, super::StageError::LimitExceeded(_)), "{err:?}");
+        assert!(
+            std::fs::symlink_metadata(report_dir.join(super::STAGED_SRC_DIR_NAME)).is_err(),
+            "partial staged src must be removed on staging failure",
+        );
+
+        drop(std::fs::remove_dir_all(&temp));
+    }
+
+    #[test]
+    fn format_mutation_summary_sanitizes_nul_and_oversized_target_name() {
+        let report = artifacts::mutants::MutationReport {
+            caught: 0,
+            unviable: 0,
+            timeout: 0,
+            baseline_failed: false,
+            missed_mutants: Vec::new(),
+        };
+        let huge_target = format!("bad\0`target`{}", "x".repeat(10_000));
+        let summary = super::format_mutation_summary(
+            &huge_target,
+            &report,
+            Some(0),
+            Some(super::MutationDiffPolicy { fail_on_survivor: false }),
+            Some("no\0rust"),
+        );
+        assert!(!summary.contains('\0'));
+        assert!(summary.len() <= super::SUMMARY_MARKDOWN_BUDGET_BYTES);
     }
 }

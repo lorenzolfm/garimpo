@@ -682,23 +682,16 @@ pub fn conclusion_for_job(
 ) -> Option<CheckRunConclusion> {
     let base = conclusion_for(mode, &job.lifecycle)?;
     if mode.is_shadow() {
+        assert_eq!(base, CheckRunConclusion::Neutral);
         return Some(CheckRunConclusion::Neutral);
     }
-    let is_mutation_diff = job.kind == database::types::JobKind::Mutation
-        && job.spec_json.as_value().get("mode").and_then(serde_json::Value::as_str) == Some("diff");
-    if is_mutation_diff {
+    if let Some(diff_spec) = job.mutation_diff_spec() {
         if matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Incomplete { .. }) {
             return Some(CheckRunConclusion::Neutral);
         }
-        let fail_on_survivor = job
-            .spec_json
-            .as_value()
-            .get("fail_on_survivor")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
         let missed = summary_json.get("missed").and_then(serde_json::Value::as_u64).unwrap_or(0);
         if matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Succeeded { .. })
-            && !fail_on_survivor
+            && !diff_spec.fail_on_survivor
             && missed > 0
         {
             return Some(CheckRunConclusion::Neutral);

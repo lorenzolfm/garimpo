@@ -368,6 +368,11 @@ impl JobLifecycle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MutationDiffSpec {
+    pub fail_on_survivor: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRecord {
     pub id: crate::types::JobId,
@@ -385,6 +390,22 @@ pub struct JobRecord {
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+}
+
+impl JobRecord {
+    #[must_use]
+    pub fn mutation_diff_spec(&self) -> Option<MutationDiffSpec> {
+        if self.kind != crate::types::JobKind::Mutation {
+            return None;
+        }
+        let spec = self.spec_json.as_value();
+        if spec.get("mode").and_then(serde_json::Value::as_str) != Some("diff") {
+            return None;
+        }
+        let fail_on_survivor =
+            spec.get("fail_on_survivor").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        Some(MutationDiffSpec { fail_on_survivor })
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]

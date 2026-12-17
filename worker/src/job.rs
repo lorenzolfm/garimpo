@@ -1452,10 +1452,16 @@ struct ExecutionStats {
     summary_json: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MutationJobMode {
+    Diff,
+}
+
 #[derive(Debug, Default, serde::Deserialize)]
 struct RawBatchJobSpec {
     #[serde(default)]
-    mode: Option<String>,
+    mode: Option<MutationJobMode>,
     #[serde(default)]
     target: Option<String>,
     #[serde(default)]
@@ -1497,49 +1503,17 @@ struct MutationDiffRequest {
     target_packages: Vec<String>,
 }
 
-fn parse_mutation_diff_request(
-    job: &crate::proto::Job,
-    run: &crate::proto::Run,
-) -> Result<Option<MutationDiffRequest>, String> {
-    if crate::proto::JobKind::try_from(job.kind) != Ok(crate::proto::JobKind::Mutation) {
-        return Ok(None);
+fn has_in_diff_scope_arg(args: &[String]) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(head, _)| head);
+        if matches!(flag, "-D" | "--in-diff") || arg.starts_with("-D") {
+            return true;
+        }
     }
-    let raw: RawBatchJobSpec = serde_json::from_str(&job.spec_json)
-        .map_err(|error| format!("invalid batch job spec_json: {error}"))?;
-    match raw.mode.as_deref() {
-        None => return Ok(None),
-        Some("diff") => {},
-        Some(other) => return Err(format!("unsupported mutation job mode `{other}`")),
-    }
-    if !is_commit(&run.head_sha) {
-        return Err(format!("`{}` is not a full commit SHA.", run.head_sha));
-    }
-    let base_sha = raw
-        .base_sha
-        .or_else(|| run.base_sha.clone())
-        .ok_or_else(|| "mutation-diff job is missing base_sha".to_owned())?;
-    if !is_commit(&base_sha) {
-        return Err(format!("mutation-diff base_sha `{base_sha}` is not a full commit SHA."));
-    }
-    let timeout = raw
-        .deadline_seconds
-        .or(raw.duration_seconds)
-        .unwrap_or(project_config::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT);
-    if timeout == 0 || timeout > project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX {
-        return Err(format!(
-            "mutation-diff timeout {timeout}s exceeds allowed bound 1..={}s",
-            project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX,
-        ));
-    }
-    let target_packages =
-        crate::mutation_diff::extract_target_packages(raw.package.as_deref(), &raw.scope);
-    Ok(Some(MutationDiffRequest {
-        base_sha,
-        policy: crate::mutation_diff::MutationDiffPolicy {
-            fail_on_survivor: raw.fail_on_survivor.unwrap_or(false),
-        },
-        target_packages,
-    }))
+    false
 }
 
 fn batch_run_id(job: &crate::proto::Job, lease_id: i64) -> uuid::Uuid {
@@ -1568,12 +1542,12 @@ fn batch_run_id(job: &crate::proto::Job, lease_id: i64) -> uuid::Uuid {
     derived
 }
 
-fn build_batch_run_spec(
+fn parse_batch_job_spec(
     job: &crate::proto::Job,
     run: &crate::proto::Run,
     project: &crate::proto::Project,
     lease_id: i64,
-) -> Result<runner::RunSpec, String> {
+) -> Result<(runner::RunSpec, Option<MutationDiffRequest>), String> {
     let kind = match crate::proto::JobKind::try_from(job.kind) {
         Ok(crate::proto::JobKind::Mutation) => runner::RunKind::Mutation,
         Ok(crate::proto::JobKind::Fuzz) => runner::RunKind::Fuzz,
@@ -1581,6 +1555,38 @@ fn build_batch_run_spec(
     };
     let mut raw: RawBatchJobSpec = serde_json::from_str(&job.spec_json)
         .map_err(|error| format!("invalid batch job spec_json: {error}"))?;
+    if kind != runner::RunKind::Mutation && raw.mode.is_some() {
+        return Err("mode is only supported for mutation jobs".to_owned());
+    }
+    let is_mutation_diff = raw.mode == Some(MutationJobMode::Diff);
+    let diff_request = if is_mutation_diff {
+        if !crate::mutation_diff::is_nonzero_commit(&run.head_sha) {
+            return Err(format!("`{}` is not a full commit SHA.", run.head_sha));
+        }
+        let base_sha = raw
+            .base_sha
+            .take()
+            .or_else(|| run.base_sha.clone())
+            .ok_or_else(|| "mutation-diff job is missing base_sha".to_owned())?;
+        if !crate::mutation_diff::is_nonzero_commit(&base_sha) {
+            return Err(format!("mutation-diff base_sha `{base_sha}` is not a full commit SHA."));
+        }
+        if has_in_diff_scope_arg(&raw.scope) || has_in_diff_scope_arg(&raw.args) {
+            return Err("mutation-diff scope must not pass --in-diff or -D".to_owned());
+        }
+        let target_packages =
+            crate::mutation_diff::extract_target_packages(raw.package.as_deref(), &raw.scope);
+        Some(MutationDiffRequest {
+            base_sha,
+            policy: crate::mutation_diff::MutationDiffPolicy {
+                fail_on_survivor: raw.fail_on_survivor.unwrap_or(false),
+            },
+            target_packages,
+        })
+    } else {
+        None
+    };
+
     let target_name = raw.target.filter(|value| !value.is_empty()).unwrap_or_else(|| {
         job.name.strip_prefix(&format!("{kind}:")).unwrap_or(&job.name).to_owned()
     });
@@ -1621,26 +1627,55 @@ fn build_batch_run_spec(
     let memory_raw = raw.memory_mib.unwrap_or(DEFAULT_BATCH_MEMORY_MIB);
     let memory_mib = std::num::NonZeroU32::new(memory_raw)
         .ok_or_else(|| "batch job memory_mib must be positive".to_owned())?;
-    let deadline_raw =
-        raw.deadline_seconds.or(raw.duration_seconds).unwrap_or(DEFAULT_BATCH_DURATION_SECONDS);
+    let default_deadline = if is_mutation_diff {
+        project_config::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT
+    } else {
+        DEFAULT_BATCH_DURATION_SECONDS
+    };
+    let deadline_raw = raw.deadline_seconds.or(raw.duration_seconds).unwrap_or(default_deadline);
+    if is_mutation_diff
+        && (deadline_raw == 0 || deadline_raw > project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX)
+    {
+        return Err(format!(
+            "mutation-diff timeout {deadline_raw}s exceeds allowed bound 1..={}s",
+            project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX,
+        ));
+    }
     let deadline_seconds = std::num::NonZeroU32::new(deadline_raw)
         .ok_or_else(|| "batch job duration_seconds must be positive".to_owned())?;
-    Ok(runner::RunSpec {
-        run_id: batch_run_id(job, lease_id),
-        project_slug: project.slug.clone(),
-        target_name,
-        kind,
-        image: raw.image.unwrap_or_default(),
-        command,
-        args,
-        env: raw.env,
-        commit_ref: run.head_sha.clone(),
-        cpu_millicores,
-        memory_mib,
-        deadline_seconds,
-        data_mount_path: "/data".to_owned(),
-        seed_corpus_dir: raw.seed_corpus_dir,
-    })
+    if is_mutation_diff {
+        assert!(deadline_seconds.get() <= project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX);
+        assert!(diff_request.is_some());
+    }
+    Ok((
+        runner::RunSpec {
+            run_id: batch_run_id(job, lease_id),
+            project_slug: project.slug.clone(),
+            target_name,
+            kind,
+            image: raw.image.unwrap_or_default(),
+            command,
+            args,
+            env: raw.env,
+            commit_ref: run.head_sha.clone(),
+            cpu_millicores,
+            memory_mib,
+            deadline_seconds,
+            data_mount_path: "/data".to_owned(),
+            seed_corpus_dir: raw.seed_corpus_dir,
+        },
+        diff_request,
+    ))
+}
+
+#[cfg(test)]
+fn build_batch_run_spec(
+    job: &crate::proto::Job,
+    run: &crate::proto::Run,
+    project: &crate::proto::Project,
+    lease_id: i64,
+) -> Result<runner::RunSpec, String> {
+    parse_batch_job_spec(job, run, project, lease_id).map(|(spec, _)| spec)
 }
 
 fn upload_artifact_retry_action(status: &tonic::Status, attempt: u32) -> CompleteRetryAction {
@@ -1956,7 +1991,10 @@ async fn finish_skipped_mutation_diff(
     if let Err(error) = upload_job_artifact(&context.client, upload, Some(&serialized)).await {
         return (
             infra_failed(format!("Mutation artifact report.json: {error}")),
-            ExecutionStats::default(),
+            ExecutionStats {
+                checkout_duration: Some(checkout_duration),
+                ..ExecutionStats::default()
+            },
         );
     }
     (
@@ -2121,12 +2159,8 @@ async fn execute_batch(
             ExecutionStats::default(),
         );
     };
-    let mut spec = match build_batch_run_spec(job, run, project, lease_id) {
-        Ok(spec) => spec,
-        Err(reason) => return (failed(None, reason), ExecutionStats::default()),
-    };
-    let diff_request = match parse_mutation_diff_request(job, run) {
-        Ok(request) => request,
+    let (mut spec, diff_request) = match parse_batch_job_spec(job, run, project, lease_id) {
+        Ok(parsed) => parsed,
         Err(reason) => return (failed(None, reason), ExecutionStats::default()),
     };
 
@@ -2153,14 +2187,12 @@ async fn execute_batch(
         )
         .await;
         checkout_duration = Some(elapsed_checkout);
+        let stats_with_checkout = ExecutionStats {
+            checkout_duration: Some(elapsed_checkout),
+            ..ExecutionStats::default()
+        };
         if let Some(ending) = fetched {
-            return (
-                ending,
-                ExecutionStats {
-                    checkout_duration: Some(elapsed_checkout),
-                    ..ExecutionStats::default()
-                },
-            );
+            return (ending, stats_with_checkout);
         }
         let diff_started = tokio::time::Instant::now();
         let changed_files = match crate::mutation_diff::list_changed_files(
@@ -2174,10 +2206,10 @@ async fn execute_batch(
         {
             Ok(files) => files,
             Err(crate::mutation_diff::DiffCommandError::Stopped(cause)) => {
-                return (stopped(cause, context.options.job_timeout), ExecutionStats::default());
+                return (stopped(cause, context.options.job_timeout), stats_with_checkout);
             },
             Err(crate::mutation_diff::DiffCommandError::Failed(reason)) => {
-                return (failed(None, reason), ExecutionStats::default());
+                return (failed(None, reason), stats_with_checkout);
             },
         };
         let rust_diff = crate::mutation_diff::diff_touches_target_rust_sources(
@@ -2214,10 +2246,10 @@ async fn execute_batch(
         {
             Ok(bytes) => bytes,
             Err(crate::mutation_diff::DiffCommandError::Stopped(cause)) => {
-                return (stopped(cause, context.options.job_timeout), ExecutionStats::default());
+                return (stopped(cause, context.options.job_timeout), stats_with_checkout);
             },
             Err(crate::mutation_diff::DiffCommandError::Failed(reason)) => {
-                return (failed(None, reason), ExecutionStats::default());
+                return (failed(None, reason), stats_with_checkout);
             },
         };
         if diff_bytes.is_empty() {
@@ -2244,7 +2276,7 @@ async fn execute_batch(
             Err(error) => {
                 return (
                     failed(None, format!("invalid mutation layout: {error}")),
-                    ExecutionStats::default(),
+                    stats_with_checkout,
                 );
             },
         };
@@ -2253,7 +2285,7 @@ async fn execute_batch(
             Err(error) => {
                 return (
                     failed(None, format!("invalid mutation layout: {error}")),
-                    ExecutionStats::default(),
+                    stats_with_checkout,
                 );
             },
         };
@@ -2266,8 +2298,13 @@ async fn execute_batch(
         .await
         {
             Ok(Ok(path)) => path,
-            Ok(Err(reason)) => return (infra_failed(reason), ExecutionStats::default()),
-            Err(error) => return (infra_failed(error.to_string()), ExecutionStats::default()),
+            Ok(Err(crate::mutation_diff::StageError::LimitExceeded(reason))) => {
+                return (failed(None, reason), stats_with_checkout);
+            },
+            Ok(Err(crate::mutation_diff::StageError::Io(reason))) => {
+                return (infra_failed(reason), stats_with_checkout);
+            },
+            Err(error) => return (infra_failed(error.to_string()), stats_with_checkout),
         };
         staged_src_to_clean = Some(staged);
         let in_diff_path = match batch.runner {
@@ -2308,22 +2345,14 @@ async fn execute_batch(
     let report = match report {
         Ok(report) => report,
         Err(error) => {
+            let stats = ExecutionStats { checkout_duration, ..ExecutionStats::default() };
             if stopper.is_shutdown() {
-                return (
-                    Ending::Abandon(crate::process::StopCause::Shutdown),
-                    ExecutionStats::default(),
-                );
+                return (Ending::Abandon(crate::process::StopCause::Shutdown), stats);
             }
             if is_permanent_batch_spec_error(&error) {
-                return (
-                    failed(None, format!("invalid batch job spec: {error}")),
-                    ExecutionStats::default(),
-                );
+                return (failed(None, format!("invalid batch job spec: {error}")), stats);
             }
-            return (
-                infra_failed(format!("batch job runner failed: {error}")),
-                ExecutionStats::default(),
-            );
+            return (infra_failed(format!("batch job runner failed: {error}")), stats);
         },
     };
     let elapsed = elapsed_text(started.elapsed());
@@ -7526,5 +7555,78 @@ mod tests {
             crate::job::upload_artifact_retry_action(&tonic::Status::unavailable("down"), 1),
             crate::job::CompleteRetryAction::RetryAfterBackoff(_),
         ));
+    }
+
+    #[test]
+    fn parse_batch_job_spec_enforces_mutation_diff_bounds_mode_and_scope() {
+        let project =
+            crate::proto::Project { id: 7, slug: "fuzzdemo".to_owned(), ..Default::default() };
+        let base_sha = "1".repeat(40);
+        let run = crate::proto::Run {
+            id: 11,
+            project_id: 7,
+            head_sha: "2".repeat(40),
+            base_sha: Some(base_sha.clone()),
+            ..Default::default()
+        };
+        let make_job = |kind: crate::proto::JobKind, spec: serde_json::Value| crate::proto::Job {
+            id: 5,
+            run_id: 11,
+            name: "mutation-diff".to_owned(),
+            kind: i32::from(kind),
+            spec_json: spec.to_string(),
+            ..Default::default()
+        };
+
+        let default_diff = make_job(
+            crate::proto::JobKind::Mutation,
+            serde_json::json!({
+                "mode": "diff",
+                "target": "demo-mutants",
+                "image": "ghcr.io/lorenzolfm/demo-mutants:main",
+            }),
+        );
+        let (spec, diff) =
+            crate::job::parse_batch_job_spec(&default_diff, &run, &project, 1).unwrap();
+        assert_eq!(
+            spec.deadline_seconds.get(),
+            project_config::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT,
+        );
+        assert_eq!(diff.unwrap().base_sha, base_sha);
+
+        let fuzz_with_mode = make_job(
+            crate::proto::JobKind::Fuzz,
+            serde_json::json!({
+                "mode": "diff",
+                "binary": "/targets/foo",
+            }),
+        );
+        assert!(crate::job::parse_batch_job_spec(&fuzz_with_mode, &run, &project, 1).is_err());
+
+        let unknown_mode = make_job(
+            crate::proto::JobKind::Mutation,
+            serde_json::json!({ "mode": "full", "image": "ghcr.io/lorenzolfm/demo:main" }),
+        );
+        assert!(crate::job::parse_batch_job_spec(&unknown_mode, &run, &project, 1).is_err());
+
+        let zero_base = make_job(
+            crate::proto::JobKind::Mutation,
+            serde_json::json!({
+                "mode": "diff",
+                "base_sha": "0".repeat(40),
+                "image": "ghcr.io/lorenzolfm/demo:main",
+            }),
+        );
+        assert!(crate::job::parse_batch_job_spec(&zero_base, &run, &project, 1).is_err());
+
+        let bad_scope = make_job(
+            crate::proto::JobKind::Mutation,
+            serde_json::json!({
+                "mode": "diff",
+                "image": "ghcr.io/lorenzolfm/demo:main",
+                "scope": ["--in-diff", "/tmp/evil.diff"],
+            }),
+        );
+        assert!(crate::job::parse_batch_job_spec(&bad_scope, &run, &project, 1).is_err());
     }
 }

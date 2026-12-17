@@ -2035,6 +2035,25 @@ esac
     let (_, adv_summary) = features::github::check_run_output_header(&adv_ctx);
     assert!(adv_summary.contains("src/lib.rs:1:37"), "{adv_summary}");
     assert_eq!(sentinel_findings(&served).await.len(), 0);
+    let project_mutations = runs
+        .list_mutation_jobs(crate::proto::ListMutationJobsRequest {
+            scope: Some(crate::proto::list_mutation_jobs_request::Scope::ProjectId(project.id)),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    assert!(project_mutations.is_empty(), "PR mutation-diff must not leak into project mutants");
+    let run_mutations = runs
+        .list_mutation_jobs(crate::proto::ListMutationJobsRequest {
+            scope: Some(crate::proto::list_mutation_jobs_request::Scope::RunId(adv_run.id)),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    assert_eq!(run_mutations.len(), 1);
+    assert_eq!(run_mutations[0].job_id, adv_mut.id);
 
     let blk_run =
         trigger_mutation_diff_pr(&mut runs, &project.public_id, &base_sha, 12, &blocking_sha).await;
