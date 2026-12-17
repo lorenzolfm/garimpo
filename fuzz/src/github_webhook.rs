@@ -150,6 +150,9 @@ pub fn run(data: &[u8]) {
                             if rerun.target() == project_config::CheckRerunTarget::CheckSuite
                     ));
                 },
+                "push" if matches!(&event, project_config::WebhookEvent::Push(p) if p.is_tag()) => {
+                    assert_eq!(event.target_branch(), None);
+                },
                 _ => {
                     assert!(event.target_branch().is_some_and(|branch| !branch.is_empty()));
                 },
