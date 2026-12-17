@@ -81,6 +81,21 @@ export type StitchInsightView = {
 export type StitchStage =
   "open" | "issue_filed" | "tracking" | "improved" | "no_change" | "worse" | "dismissed";
 
+export const STAGE_FILTER_PILLS = Object.freeze([
+  { id: "all", label: "All stages" },
+  { id: "open", label: "Open" },
+  { id: "issue_filed", label: "Issue filed" },
+  { id: "tracking", label: "Tracking" },
+  { id: "improved", label: "Improved" },
+  { id: "no_change", label: "No change" },
+  { id: "worse", label: "Worse" },
+] as const satisfies ReadonlyArray<{
+  id: "all" | Exclude<StitchStage, "dismissed">;
+  label: string;
+}>);
+
+export type StageFilterId = (typeof STAGE_FILTER_PILLS)[number]["id"];
+
 export type InsightsProjectOption = {
   id: string;
   slug: string;
@@ -138,6 +153,49 @@ export function countBySignalTab(
   return counts;
 }
 
+export function parseStageFilter(raw: string | null): StageFilterId {
+  if (raw === null) return "all";
+  const normalized = raw.trim().toLowerCase();
+  if (
+    normalized === "all" ||
+    normalized === "open" ||
+    normalized === "issue_filed" ||
+    normalized === "tracking" ||
+    normalized === "improved" ||
+    normalized === "no_change" ||
+    normalized === "worse"
+  ) {
+    return normalized;
+  }
+  return "all";
+}
+
+export function matchesStageFilter(stage: StitchStage, filter: StageFilterId): boolean {
+  if (filter === "all") return true;
+  return stage === filter;
+}
+
+export function countByStage(
+  insights: readonly StitchInsightView[],
+): Record<StageFilterId, number> {
+  const counts: Record<StageFilterId, number> = {
+    all: insights.length,
+    open: 0,
+    issue_filed: 0,
+    tracking: 0,
+    improved: 0,
+    no_change: 0,
+    worse: 0,
+  };
+  for (const insight of insights) {
+    const stage = stitchStage(insight);
+    if (stage !== "dismissed") {
+      counts[stage] += 1;
+    }
+  }
+  return counts;
+}
+
 function compareInsightIdsDesc(left: string, right: string): number {
   if (/^[0-9]+$/.test(left) && /^[0-9]+$/.test(right)) {
     const leftId = BigInt(left);
@@ -152,9 +210,14 @@ function compareInsightIdsDesc(left: string, right: string): number {
 export function filterAndRankInsights(
   insights: readonly StitchInsightView[],
   filter: SignalFilterId,
+  stageFilter: StageFilterId = "all",
 ): StitchInsightView[] {
   return insights
-    .filter((insight) => matchesSignalFilter(insight.signalKind, filter))
+    .filter(
+      (insight) =>
+        matchesSignalFilter(insight.signalKind, filter) &&
+        matchesStageFilter(stitchStage(insight), stageFilter),
+    )
     .sort((left, right) => {
       if (right.rankScore !== left.rankScore) {
         return right.rankScore - left.rankScore;

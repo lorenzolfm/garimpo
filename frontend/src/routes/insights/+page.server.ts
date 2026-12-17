@@ -1,9 +1,12 @@
 import {
   countBySignalTab,
+  countByStage,
   filterAndRankInsights,
   parseSignalFilter,
+  parseStageFilter,
   type InsightsProjectOption,
   type SignalFilterId,
+  type StageFilterId,
   type StitchInsightView,
   type SweepInsightsResult,
 } from "$lib/insights";
@@ -25,10 +28,31 @@ export type InsightsPageData = {
   projects: InsightsProjectOption[];
   selectedProjectSlug: string | null;
   selectedSignal: SignalFilterId;
+  selectedStage: StageFilterId;
   showDismissed: boolean;
   tabCounts: Record<SignalFilterId, number>;
+  stageCounts: Record<StageFilterId, number>;
   insights: StitchInsightView[];
   problem: string | null;
+};
+
+const EMPTY_TAB_COUNTS: Record<SignalFilterId, number> = {
+  all: 0,
+  fuzz: 0,
+  mutation: 0,
+  metrics: 0,
+  logs: 0,
+  traces: 0,
+};
+
+const EMPTY_STAGE_COUNTS: Record<StageFilterId, number> = {
+  all: 0,
+  open: 0,
+  issue_filed: 0,
+  tracking: 0,
+  improved: 0,
+  no_change: 0,
+  worse: 0,
 };
 
 export type InsightsActionResult =
@@ -53,6 +77,7 @@ function grpcHttpStatus(caught: unknown): number {
 export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPageData> => {
   depends("garimpo:insights");
   const selectedSignal = parseSignalFilter(url.searchParams.get("signal"));
+  const selectedStage = parseStageFilter(url.searchParams.get("stage"));
   const requestedSlug = url.searchParams.get("project")?.trim() || null;
   const showDismissed = url.searchParams.get("dismissed") === "1";
 
@@ -65,8 +90,10 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
       projects: [],
       selectedProjectSlug: null,
       selectedSignal,
+      selectedStage,
       showDismissed,
-      tabCounts: { all: 0, fuzz: 0, mutation: 0, metrics: 0, logs: 0, traces: 0 },
+      tabCounts: { ...EMPTY_TAB_COUNTS },
+      stageCounts: { ...EMPTY_STAGE_COUNTS },
       insights: [],
       problem: grpcProblem(caught),
     };
@@ -88,8 +115,10 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
       projects,
       selectedProjectSlug: null,
       selectedSignal,
+      selectedStage,
       showDismissed,
-      tabCounts: { all: 0, fuzz: 0, mutation: 0, metrics: 0, logs: 0, traces: 0 },
+      tabCounts: { ...EMPTY_TAB_COUNTS },
+      stageCounts: { ...EMPTY_STAGE_COUNTS },
       insights: [],
       problem: `Project "${requestedSlug}" was not found.`,
     };
@@ -101,13 +130,17 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
       includeDismissed: showDismissed,
     });
     const tabCounts = countBySignalTab(allInsights);
-    const insights = filterAndRankInsights(allInsights, selectedSignal);
+    const signalInsights = filterAndRankInsights(allInsights, selectedSignal);
+    const stageCounts = countByStage(signalInsights);
+    const insights = filterAndRankInsights(allInsights, selectedSignal, selectedStage);
     return {
       projects,
       selectedProjectSlug: selectedProject?.slug ?? null,
       selectedSignal,
+      selectedStage,
       showDismissed,
       tabCounts,
+      stageCounts,
       insights,
       problem: null,
     };
@@ -117,8 +150,10 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
       projects,
       selectedProjectSlug: selectedProject?.slug ?? null,
       selectedSignal,
+      selectedStage,
       showDismissed,
-      tabCounts: { all: 0, fuzz: 0, mutation: 0, metrics: 0, logs: 0, traces: 0 },
+      tabCounts: { ...EMPTY_TAB_COUNTS },
+      stageCounts: { ...EMPTY_STAGE_COUNTS },
       insights: [],
       problem: grpcProblem(caught),
     };

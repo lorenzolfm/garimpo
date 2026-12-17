@@ -22,12 +22,50 @@
     insight: StitchInsightView;
     project?: InsightsProjectOption | null;
     actionQuery?: string;
+    focused?: boolean;
+    dismissArmed?: boolean;
+    onArmDismiss?: () => void;
+    onCancelDismiss?: () => void;
   }
 
-  let { insight, project = null, actionQuery = "" }: Props = $props();
+  let {
+    insight,
+    project = null,
+    actionQuery = "",
+    focused = false,
+    dismissArmed,
+    onArmDismiss,
+    onCancelDismiss,
+  }: Props = $props();
 
   let selectedOptionIndex = $state<number | null>(null);
   let submitting = $state<"handoff" | "dismiss" | null>(null);
+  let localDismissArmed = $state(false);
+
+  const isDismissArmed = $derived(dismissArmed ?? localDismissArmed);
+
+  function armDismiss() {
+    if (onArmDismiss) {
+      onArmDismiss();
+    } else {
+      localDismissArmed = true;
+    }
+  }
+
+  function cancelDismiss() {
+    if (onCancelDismiss) {
+      onCancelDismiss();
+    } else {
+      localDismissArmed = false;
+    }
+  }
+
+  function handleConfirmKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelDismiss();
+    }
+  }
 
   const chosenIndex = $derived(
     selectedOptionIndex !== null && selectedOptionIndex < insight.options.length
@@ -48,7 +86,14 @@
   const querySuffix = $derived(actionQuery.length > 0 ? `&${actionQuery}` : "");
 </script>
 
-<SurfaceCard as="article" padding="md" class="space-y-4">
+<SurfaceCard
+  as="article"
+  id={`insight-card-${insight.id}`}
+  padding="md"
+  class={["space-y-4 transition-colors", focused && "border-accent outline-2 outline-accent/80"]
+    .filter(Boolean)
+    .join(" ")}
+>
   <header class="flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0 flex-1 space-y-1.5">
       <div class="flex flex-wrap items-center gap-2">
@@ -65,12 +110,14 @@
           live={false}
         />
         {#if project}
-          <span
-            class="rounded-control border border-border-subtle bg-surface-subtle px-2 py-0.5
-                   font-mono text-xs text-fg-secondary"
+          <a
+            href={`/projects/${encodeURIComponent(project.slug)}`}
+            class="inline-flex items-center rounded-control border border-border-subtle
+                   bg-surface-subtle px-2 py-0.5 font-mono text-xs text-fg-secondary
+                   transition-colors hover:border-border-strong hover:text-fg-primary"
           >
             {project.slug}
-          </span>
+          </a>
         {/if}
         <span class="font-mono text-xs text-fg-muted">
           {formatConfidence(insight.confidence)}
@@ -266,6 +313,7 @@
         <form
           method="POST"
           action={`?/handoff${querySuffix}`}
+          data-action="handoff"
           use:enhance={() => {
             submitting = "handoff";
             return async ({ update }) => {
@@ -290,6 +338,8 @@
         <form
           method="POST"
           action={`?/dismiss${querySuffix}`}
+          data-action="dismiss"
+          class="flex flex-wrap items-center gap-2"
           use:enhance={() => {
             submitting = "dismiss";
             return async ({ update }) => {
@@ -297,14 +347,43 @@
                 await update();
               } finally {
                 submitting = null;
+                cancelDismiss();
               }
             };
           }}
         >
           <input type="hidden" name="insightId" value={insight.id} />
-          <Button type="submit" variant="secondary" size="sm" disabled={submitting !== null}>
-            {submitting === "dismiss" ? "Dismissing…" : "Dismiss"}
-          </Button>
+          {#if isDismissArmed}
+            <Button
+              type="submit"
+              variant="danger"
+              size="sm"
+              disabled={submitting !== null}
+              onkeydown={handleConfirmKeydown}
+            >
+              {submitting === "dismiss" ? "Dismissing…" : "Confirm dismiss"}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={submitting !== null}
+              onclick={cancelDismiss}
+              onkeydown={handleConfirmKeydown}
+            >
+              Cancel
+            </Button>
+          {:else}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={submitting !== null}
+              onclick={armDismiss}
+            >
+              Dismiss
+            </Button>
+          {/if}
         </form>
       {/if}
     </div>

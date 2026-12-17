@@ -10,6 +10,8 @@ let render;
 let insightsLib;
 /** @type {import("svelte").Component<any>} */
 let insightsPage;
+/** @type {import("svelte").Component<any>} */
+let insightCard;
 
 before(async () => {
   vite = await createServer({
@@ -22,6 +24,8 @@ before(async () => {
     await vite.ssrLoadModule("/src/lib/insights.ts")
   );
   insightsPage = (await vite.ssrLoadModule("/src/routes/insights/+page.svelte")).default;
+  insightCard = (await vite.ssrLoadModule("/src/lib/components/insights/InsightCard.svelte"))
+    .default;
 });
 
 after(async () => {
@@ -350,6 +354,64 @@ describe("insights domain helpers", () => {
     assert.equal(insightsLib.safeEvidenceHref("javascript:alert(1)"), null);
     assert.equal(insightsLib.safeEvidenceHref("//evil.example/path"), null);
   });
+
+  it("parses, counts, and filters insights by Stitch stage while preserving ranking", () => {
+    const base = sampleInsights();
+    const issueFiled = { ...base[0], id: "106", rankScore: 90, githubIssueNumber: 55 };
+    const noChange = /** @type {import("../src/lib/insights").StitchInsightView} */ ({
+      ...base[2],
+      id: "107",
+      rankScore: 70,
+      state: "no_change",
+    });
+    const worse = /** @type {import("../src/lib/insights").StitchInsightView} */ ({
+      ...base[2],
+      id: "108",
+      rankScore: 65,
+      state: "worse",
+    });
+    const items = [...base, issueFiled, noChange, worse];
+
+    assert.equal(insightsLib.parseStageFilter(null), "all");
+    assert.equal(insightsLib.parseStageFilter("  ISSUE_FILED "), "issue_filed");
+    assert.equal(insightsLib.parseStageFilter("no_change"), "no_change");
+    assert.equal(insightsLib.parseStageFilter("worse"), "worse");
+    assert.equal(insightsLib.parseStageFilter("dismissed"), "all");
+    assert.equal(insightsLib.parseStageFilter("unknown"), "all");
+
+    assert.equal(insightsLib.matchesStageFilter("dismissed", "all"), true);
+    assert.equal(insightsLib.matchesStageFilter("dismissed", "open"), false);
+    assert.equal(insightsLib.matchesStageFilter("issue_filed", "issue_filed"), true);
+
+    assert.deepEqual(insightsLib.countByStage(items), {
+      all: 8,
+      open: 2,
+      issue_filed: 1,
+      tracking: 1,
+      improved: 1,
+      no_change: 1,
+      worse: 1,
+    });
+
+    assert.deepEqual(
+      insightsLib.filterAndRankInsights(items, "all", "open").map((item) => item.id),
+      ["101", "104"],
+    );
+    assert.deepEqual(
+      insightsLib.filterAndRankInsights(items, "all", "issue_filed").map((item) => item.id),
+      ["106"],
+    );
+    assert.deepEqual(
+      insightsLib.filterAndRankInsights(items, "fuzz", "issue_filed").map((item) => item.id),
+      ["106"],
+    );
+    assert.equal(
+      insightsLib
+        .filterAndRankInsights(items, "all", "open")
+        .some((item) => item.state === "dismissed"),
+      false,
+    );
+  });
 });
 
 describe("/insights Stitch-Loop page rendering", () => {
@@ -447,5 +509,81 @@ describe("/insights Stitch-Loop page rendering", () => {
     assert.match(body, /name="optionIndex"[^>]*value="1"/);
     assert.doesNotMatch(body, /javascript:alert/);
     assert.match(body, /#789/);
+  });
+
+  it("renders SelectField without Apply button, stage pills with counts, and project links", () => {
+    const items = sampleInsights();
+    const { body } = render(insightsPage, {
+      props: {
+        data: {
+          projects: [
+            { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+            { id: "2", slug: "sentinel", repository: "lorenzolfm/sentinel" },
+          ],
+          selectedProjectSlug: "garimpo",
+          selectedSignal: "all",
+          selectedStage: "open",
+          showDismissed: false,
+          tabCounts: insightsLib.countBySignalTab(items),
+          stageCounts: insightsLib.countByStage(items),
+          insights: insightsLib.filterAndRankInsights(items, "all", "open"),
+          problem: null,
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /<select[^>]*id="insights-project"/);
+    assert.doesNotMatch(body, />Apply</);
+    assert.match(body, /aria-label="Stitch stages"/);
+    for (const stageLabel of [
+      "All stages",
+      "Open",
+      "Issue filed",
+      "Tracking",
+      "Improved",
+      "No change",
+      "Worse",
+    ]) {
+      assert.match(body, new RegExp(stageLabel));
+    }
+    assert.match(body, /href="\/insights\?project=garimpo&amp;stage=tracking"/);
+    assert.match(body, /href="\/projects\/garimpo"[^>]*>\s*garimpo\s*<\/a>/);
+    assert.match(body, /action="\?\/dismiss&amp;project=garimpo&amp;stage=open"/);
+  });
+
+  it("renders two-step inline dismiss confirmation on InsightCard", () => {
+    const [openCard] = sampleInsights();
+    const project = { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" };
+
+    const disarmed = render(insightCard, {
+      props: {
+        insight: openCard,
+        project,
+        focused: false,
+        dismissArmed: false,
+      },
+    });
+    assert.match(
+      disarmed.body,
+      /type="button"[^>]*>(?:<!---->|\s)*Dismiss(?:<!---->|\s)*<\/button>/,
+    );
+    assert.doesNotMatch(disarmed.body, /Confirm dismiss/);
+    assert.doesNotMatch(disarmed.body, />(?:<!---->|\s)*Cancel(?:<!---->|\s)*</);
+
+    const armed = render(insightCard, {
+      props: {
+        insight: openCard,
+        project,
+        focused: true,
+        dismissArmed: true,
+      },
+    });
+    assert.match(armed.body, /border-accent/);
+    assert.match(
+      armed.body,
+      /type="submit"[^>]*>(?:<!---->|\s)*Confirm dismiss(?:<!---->|\s)*<\/button>/,
+    );
+    assert.match(armed.body, /type="button"[^>]*>(?:<!---->|\s)*Cancel(?:<!---->|\s)*<\/button>/);
   });
 });
