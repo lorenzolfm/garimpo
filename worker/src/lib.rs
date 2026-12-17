@@ -47,7 +47,7 @@ usage: garimpo-worker <command> [options]
 commands:
   info                        show detected machine capabilities and nix system
   run [options]               pair with garimpo, then lease and run jobs until SIGTERM
-  validate-config [path]      parse and validate a ci.toml file
+  validate-config [path]      parse and validate a ci.toml or garimpo.toml file
   eval-nix <repo> [options]   stream ReportEvalJobs JSON for a flake repository
   run-local <repo> [options]  execute Nix checks and ci.toml steps locally
   run-batch [options]         execute a batch RunSpec via k8s, podman (--network=none), or local
@@ -86,8 +86,11 @@ options (eval-nix / run-local):
   --memory-ceiling-mib <mib>  Nix daemon memory ceiling in MiB (default: 8192)
   --nix-eval-jobs <bin>       path or name of nix-eval-jobs binary
   --nix-binary <bin>          path or name of nix binary (run-local)
-  --branch <ref>              branch or ref name for when filters (run-local)
+  --branch <ref>              branch or ref name for when filters (run-local, default: git HEAD)
   --event <event>             trigger event: push|pull_request|tag|workflow_dispatch|schedule
+  --step <name>               run only the named step and its dependencies (repeatable, run-local)
+  --env <KEY=VALUE>           set a step environment variable (repeatable, run-local)
+  --secret-file <path>        load KEY=VALUE secrets from a file for masking/injection (run-local)
 
 options (run-batch):
   --backend <k8s|podman|local>  batch runner backend
@@ -99,7 +102,10 @@ options (run-batch):
   --podman-bin <path>           path to podman binary (--backend podman)";
 
 const CLI_ARGS_MAX: usize = 64;
+const RUN_LOCAL_ARGS_MAX: usize = 512;
+const DEFAULT_LOCAL_BRANCH: &str = "refs/heads/main";
 
+const _: () = assert!(RUN_LOCAL_ARGS_MAX >= CLI_ARGS_MAX);
 const _: () = assert!(matches!(VERSION.as_bytes(), [_, ..]));
 const _: () = assert!(matches!(USAGE.as_bytes(), [_, ..]));
 const _: () =
@@ -120,8 +126,11 @@ pub struct RunLocalArgs {
     pub repo_path: std::path::PathBuf,
     pub flake_ref: Option<String>,
     pub system: Option<NixSystem>,
-    pub branch: String,
+    pub branch: Option<String>,
     pub event: crate::config::TriggerEvent,
+    pub steps: Vec<crate::config::StepName>,
+    pub env: std::collections::BTreeMap<crate::config::EnvKey, String>,
+    pub secret_file: Option<std::path::PathBuf>,
     pub extra_outputs: Vec<crate::config::FlakeAttr>,
     pub memory_ceiling_mib: std::num::NonZeroU32,
     pub nix_eval_jobs_binary: String,
@@ -367,14 +376,24 @@ where
     let mut repo_path: Option<std::path::PathBuf> = None;
     let mut flake_ref = None;
     let mut system = None;
-    let mut branch = "refs/heads/main".to_owned();
+    let mut branch = None;
     let mut event = crate::config::TriggerEvent::Push;
+    let mut steps = Vec::new();
+    let mut env = std::collections::BTreeMap::new();
+    let mut secret_file = None;
     let mut extra_outputs = Vec::new();
     let mut memory_ceiling_mib = default_ceiling_mib();
     let mut nix_eval_jobs_binary = "nix-eval-jobs".to_owned();
     let mut nix_binary = "nix".to_owned();
 
+    let mut seen_args = 0_usize;
     while let Some(arg) = iter.next() {
+        seen_args = seen_args.saturating_add(1);
+        if seen_args > RUN_LOCAL_ARGS_MAX {
+            return Err(UsageError::InvalidOption(format!(
+                "too many arguments (maximum {RUN_LOCAL_ARGS_MAX})"
+            )));
+        }
         let Some(text) = arg.as_ref().to_str() else {
             return Err(UsageError::NonUtf8Argument);
         };
@@ -387,11 +406,39 @@ where
                 let raw = next_utf8(&mut iter, "--system")?;
                 system = Some(parse_nix_system_opt("--system", &raw)?);
             },
-            "--branch" => branch = next_utf8(&mut iter, "--branch")?,
+            "--branch" => {
+                let raw = next_utf8(&mut iter, "--branch")?;
+                let parsed = parse_branch_opt("--branch", raw)?;
+                set_unique_option(&mut branch, "--branch", parsed)?;
+            },
             "--event" => {
                 let raw = next_utf8(&mut iter, "--event")?;
                 event = crate::config::TriggerEvent::parse(&raw)
                     .ok_or(UsageError::InvalidOptionValue { option: "--event", value: raw })?;
+            },
+            "--step" => {
+                let raw = next_utf8(&mut iter, "--step")?;
+                let step = crate::config::StepName::parse(&raw)
+                    .map_err(|_| UsageError::InvalidOptionValue { option: "--step", value: raw })?;
+                steps.push(step);
+            },
+            "--env" => {
+                let raw = next_utf8(&mut iter, "--env")?;
+                let Some((raw_key, raw_value)) = raw.split_once('=') else {
+                    return Err(UsageError::InvalidOptionValue { option: "--env", value: raw });
+                };
+                if raw_value.as_bytes().contains(&0) {
+                    return Err(UsageError::InvalidOptionValue { option: "--env", value: raw });
+                }
+                let key = crate::config::EnvKey::parse(raw_key).map_err(|_| {
+                    UsageError::InvalidOptionValue { option: "--env", value: raw.clone() }
+                })?;
+                env.insert(key, raw_value.to_owned());
+            },
+            "--secret-file" => {
+                let raw = next_utf8(&mut iter, "--secret-file")?;
+                let parsed = parse_secret_file_opt("--secret-file", raw)?;
+                set_unique_option(&mut secret_file, "--secret-file", parsed)?;
             },
             "--extra-output" => {
                 let raw = next_utf8(&mut iter, "--extra-output")?;
@@ -429,11 +476,34 @@ where
         system,
         branch,
         event,
+        steps,
+        env,
+        secret_file,
         extra_outputs,
         memory_ceiling_mib,
         nix_eval_jobs_binary,
         nix_binary,
     }))
+}
+
+fn parse_branch_opt(option: &'static str, raw: String) -> Result<String, UsageError> {
+    if raw.is_empty()
+        || raw.len() > crate::config::MAX_ATTR_LEN
+        || raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(UsageError::InvalidOptionValue { option, value: raw });
+    }
+    Ok(raw)
+}
+
+fn parse_secret_file_opt(
+    option: &'static str,
+    raw: String,
+) -> Result<std::path::PathBuf, UsageError> {
+    if raw.is_empty() || raw.as_bytes().contains(&0) {
+        return Err(UsageError::InvalidOptionValue { option, value: raw });
+    }
+    Ok(std::path::PathBuf::from(raw))
 }
 
 fn parse_nix_system_opt(option: &'static str, raw: &str) -> Result<NixSystem, UsageError> {
@@ -731,6 +801,8 @@ pub enum RunError {
     Serialize(serde_json::Error),
     Write(std::io::Error),
     Config(crate::config::ConfigError),
+    ProjectConfig(project_config::ParseError),
+    SecretFile(String),
     Nix(crate::nix::NixError),
     Pipeline(crate::pipeline::PipelineError),
     Runtime(std::io::Error),
@@ -746,6 +818,8 @@ impl std::fmt::Display for RunError {
             Self::Serialize(error) => write!(f, "failed to serialize batch report: {error}"),
             Self::Write(error) => std::fmt::Display::fmt(error, f),
             Self::Config(error) => std::fmt::Display::fmt(error, f),
+            Self::ProjectConfig(error) => std::fmt::Display::fmt(error, f),
+            Self::SecretFile(message) => write!(f, "failed to load secret file: {message}"),
             Self::Nix(error) => std::fmt::Display::fmt(error, f),
             Self::Pipeline(error) => std::fmt::Display::fmt(error, f),
             Self::Runtime(error) => write!(f, "failed to initialize async runtime: {error}"),
@@ -763,9 +837,10 @@ impl std::error::Error for RunError {
             Self::Serialize(error) => Some(error),
             Self::Write(error) | Self::Runtime(error) => Some(error),
             Self::Config(error) => Some(error),
+            Self::ProjectConfig(error) => Some(error),
+            Self::SecretFile(_) | Self::PipelineFailed => None,
             Self::Nix(error) => Some(error),
             Self::Pipeline(error) => Some(error),
-            Self::PipelineFailed => None,
             Self::Agent(error) => Some(error),
         }
     }
@@ -782,13 +857,25 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             writeln!(out, "cpu_cores: {}", host.cpu_cores()).map_err(RunError::Write)?;
         },
         Command::ValidateConfig { path } => {
-            let config =
-                crate::config::CiConfig::load_from_file(path, false).map_err(RunError::Config)?;
-            let order = config.topological_order().map_err(RunError::Config)?;
-            writeln!(out, "nix.enabled: {}", config.nix.enabled).map_err(RunError::Write)?;
-            writeln!(out, "steps: {}", config.steps.len()).map_err(RunError::Write)?;
-            for index in order {
-                writeln!(out, "  - {}", config.steps[index].name).map_err(RunError::Write)?;
+            if path.file_name().and_then(std::ffi::OsStr::to_str)
+                == Some(crate::mutation_diff::PROJECT_CONFIG_FILE_NAME)
+            {
+                let config = load_project_config_file(path)?;
+                writeln!(out, "project.slug: {}", config.project().slug())
+                    .map_err(RunError::Write)?;
+                writeln!(out, "fuzz_targets: {}", config.fuzz_targets().len())
+                    .map_err(RunError::Write)?;
+                writeln!(out, "mutation_targets: {}", config.mutation_targets().len())
+                    .map_err(RunError::Write)?;
+            } else {
+                let config = crate::config::CiConfig::load_from_file(path, false)
+                    .map_err(RunError::Config)?;
+                let order = config.topological_order().map_err(RunError::Config)?;
+                writeln!(out, "nix.enabled: {}", config.nix.enabled).map_err(RunError::Write)?;
+                writeln!(out, "steps: {}", config.steps.len()).map_err(RunError::Write)?;
+                for index in order {
+                    writeln!(out, "  - {}", config.steps[index].name).map_err(RunError::Write)?;
+                }
             }
         },
         Command::EvalNix(args) => {
@@ -842,56 +929,8 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             }
         },
         Command::RunLocal(args) => {
-            let host = HostInfo::detect().map_err(RunError::Detect)?;
-            let system = args.system.unwrap_or_else(|| host.nix_system());
-            let mut config =
-                load_or_zero_config(&args.repo_path, system, args.flake_ref.is_some())?;
-            append_extra_outputs(&mut config.nix, &args.extra_outputs);
-
-            let limits = crate::nix::EvalLimits::for_memory_ceiling(
-                args.memory_ceiling_mib,
-                host.cpu_cores(),
-            )
-            .map_err(RunError::Nix)?;
-            let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
-            let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
-            nix_cfg.nix_eval_jobs_binary.clone_from(&args.nix_eval_jobs_binary);
-            nix_cfg.nix_binary.clone_from(&args.nix_binary);
-
-            let mut step_cfg = crate::step::StepExecutorConfig::new(system, runtime_env);
-            step_cfg.nix_binary.clone_from(&args.nix_binary);
-
-            let pipeline_cfg = crate::pipeline::PipelineConfig {
-                nix: nix_cfg,
-                step: step_cfg,
-                attic: None,
-                flake_ref_override: args.flake_ref.clone(),
-            };
-            let context =
-                crate::config::RunContext { event: args.event, ref_name: args.branch.clone() };
-            let reporter = crate::nix::MemoryEvalReporter::new();
-            let sink = crate::logs::MemoryLogSink::new();
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .map_err(RunError::Runtime)?;
-
-            let outcome = runtime
-                .block_on(crate::pipeline::run_pipeline(
-                    &args.repo_path,
-                    &config,
-                    &context,
-                    &pipeline_cfg,
-                    &crate::secrets::SecretStore::new(),
-                    &reporter,
-                    &sink,
-                ))
-                .map_err(RunError::Pipeline)?;
-
-            write_pipeline_report(out, &outcome)?;
-            if !outcome.succeeded() {
-                return Err(RunError::PipelineFailed);
-            }
+            let sink = crate::logs::TerminalLogSink::stderr();
+            run_local_with_sink(args, out, &sink)?;
         },
         Command::RunBatch { backend, spec_path, data_dir } => {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -921,6 +960,284 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
         },
     }
     out.flush().map_err(RunError::Write)?;
+    Ok(())
+}
+
+fn load_project_config_file(
+    path: &std::path::Path,
+) -> Result<project_config::ProjectConfig, RunError> {
+    use std::io::Read as _;
+
+    let meta = std::fs::metadata(path)
+        .map_err(|error| RunError::Config(crate::config::ConfigError::Io(error.to_string())))?;
+    if !meta.file_type().is_file() {
+        return Err(RunError::Config(crate::config::ConfigError::UnsafeConfigPath {
+            path: path.display().to_string(),
+            reason: "config path must be a regular file",
+        }));
+    }
+    let meta_bytes = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if meta_bytes > project_config::CONFIG_BYTES_MAX {
+        return Err(RunError::ProjectConfig(project_config::ParseError::from(
+            project_config::ValidationError::ConfigTooLarge {
+                bytes: meta_bytes,
+                max: project_config::CONFIG_BYTES_MAX,
+            },
+        )));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|error| RunError::Config(crate::config::ConfigError::Io(error.to_string())))?;
+    let opened_meta = file
+        .metadata()
+        .map_err(|error| RunError::Config(crate::config::ConfigError::Io(error.to_string())))?;
+    if !opened_meta.file_type().is_file() {
+        return Err(RunError::Config(crate::config::ConfigError::UnsafeConfigPath {
+            path: path.display().to_string(),
+            reason: "config path must be a regular file",
+        }));
+    }
+    let cap = u64::try_from(project_config::CONFIG_BYTES_MAX.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut raw_bytes = Vec::with_capacity(meta_bytes.min(project_config::CONFIG_BYTES_MAX));
+    file.take(cap)
+        .read_to_end(&mut raw_bytes)
+        .map_err(|error| RunError::Config(crate::config::ConfigError::Io(error.to_string())))?;
+    if raw_bytes.len() > project_config::CONFIG_BYTES_MAX {
+        return Err(RunError::ProjectConfig(project_config::ParseError::from(
+            project_config::ValidationError::ConfigTooLarge {
+                bytes: raw_bytes.len(),
+                max: project_config::CONFIG_BYTES_MAX,
+            },
+        )));
+    }
+    assert!(raw_bytes.len() <= project_config::CONFIG_BYTES_MAX);
+    let content = String::from_utf8(raw_bytes)
+        .map_err(|error| RunError::Config(crate::config::ConfigError::Io(error.to_string())))?;
+    project_config::parse(&content).map_err(RunError::ProjectConfig)
+}
+
+fn detect_git_branch(repo_path: &std::path::Path) -> String {
+    let Ok(output) = std::process::Command::new("git")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .stdin(std::process::Stdio::null())
+        .arg("-C")
+        .arg(repo_path)
+        .args(["symbolic-ref", "--quiet", "HEAD"])
+        .output()
+    else {
+        return DEFAULT_LOCAL_BRANCH.to_owned();
+    };
+    if !output.status.success() {
+        return DEFAULT_LOCAL_BRANCH.to_owned();
+    }
+    let Ok(stdout) = std::str::from_utf8(&output.stdout) else {
+        return DEFAULT_LOCAL_BRANCH.to_owned();
+    };
+    let trimmed = stdout.trim();
+    let branch = if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        DEFAULT_LOCAL_BRANCH.to_owned()
+    } else {
+        trimmed.to_owned()
+    };
+    assert_ne!(branch, "");
+    branch
+}
+
+fn load_secret_file(path: &std::path::Path) -> Result<crate::secrets::SecretStore, RunError> {
+    use std::io::Read as _;
+
+    let meta = std::fs::metadata(path).map_err(|error| {
+        RunError::SecretFile(format!("failed to stat {}: {error}", path.display()))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(RunError::SecretFile(format!("{} is not a regular file", path.display())));
+    }
+    let meta_bytes = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    if meta_bytes > crate::config::MAX_CONFIG_BYTES {
+        return Err(RunError::SecretFile(format!(
+            "secret file exceeds maximum {} bytes",
+            crate::config::MAX_CONFIG_BYTES
+        )));
+    }
+    let file = std::fs::File::open(path).map_err(|error| {
+        RunError::SecretFile(format!("failed to open {}: {error}", path.display()))
+    })?;
+    let opened_meta = file.metadata().map_err(|error| {
+        RunError::SecretFile(format!("failed to stat {}: {error}", path.display()))
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(RunError::SecretFile(format!("{} is not a regular file", path.display())));
+    }
+    let cap = u64::try_from(crate::config::MAX_CONFIG_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut raw_bytes = zeroize::Zeroizing::new(Vec::with_capacity(
+        meta_bytes.min(crate::config::MAX_CONFIG_BYTES),
+    ));
+    file.take(cap).read_to_end(&mut raw_bytes).map_err(|error| {
+        RunError::SecretFile(format!("failed to read {}: {error}", path.display()))
+    })?;
+    if raw_bytes.len() > crate::config::MAX_CONFIG_BYTES {
+        return Err(RunError::SecretFile(format!(
+            "secret file exceeds maximum {} bytes",
+            crate::config::MAX_CONFIG_BYTES
+        )));
+    }
+    let content = match String::from_utf8(std::mem::take(&mut *raw_bytes)) {
+        Ok(content) => zeroize::Zeroizing::new(content),
+        Err(error) => {
+            drop(zeroize::Zeroizing::new(error.into_bytes()));
+            return Err(RunError::SecretFile("secret file must be valid UTF-8".to_owned()));
+        },
+    };
+    assert!(content.len() <= crate::config::MAX_CONFIG_BYTES);
+
+    let mut store = crate::secrets::SecretStore::new();
+    for (index, raw_line) in content.lines().enumerate() {
+        let line_number = index + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let Some((raw_key, raw_value)) = line.split_once('=') else {
+            return Err(RunError::SecretFile(format!("line {line_number}: expected KEY=VALUE")));
+        };
+        let trimmed_key = raw_key.trim();
+        let name = match crate::config::SecretName::parse(trimmed_key) {
+            Ok(name) => name,
+            Err(error) => {
+                if crate::config::is_reserved_env_key(trimmed_key) {
+                    return Err(RunError::Config(error));
+                }
+                let reason = match error {
+                    crate::config::ConfigError::InvalidSecretName { reason, .. } => reason,
+                    _ => "invalid secret name",
+                };
+                return Err(RunError::SecretFile(format!(
+                    "line {line_number}: invalid secret name: {reason}"
+                )));
+            },
+        };
+        if raw_value.as_bytes().contains(&0) {
+            return Err(RunError::SecretFile(format!(
+                "line {line_number}: secret value must not contain NUL bytes"
+            )));
+        }
+        if store.contains_name(name.as_str()) {
+            return Err(RunError::SecretFile(format!(
+                "line {line_number}: duplicate secret {:?}",
+                name.as_str()
+            )));
+        }
+        store.insert(name, crate::secrets::SecretValue::new(raw_value));
+    }
+    Ok(store)
+}
+
+fn apply_local_env_and_validate_secrets(
+    config: &mut crate::config::CiConfig,
+    cli_env: &std::collections::BTreeMap<crate::config::EnvKey, String>,
+    secret_store: &crate::secrets::SecretStore,
+) -> Result<(), RunError> {
+    for env_key in cli_env.keys() {
+        if secret_store.contains_name(env_key.as_str()) {
+            return Err(RunError::Config(crate::config::ConfigError::SecretCollidesWithEnv {
+                step: "<cli>".to_owned(),
+                name: env_key.as_str().to_owned(),
+            }));
+        }
+    }
+
+    for step in &config.steps {
+        for key in cli_env.keys() {
+            if step.secrets.iter().any(|secret| secret.as_str() == key.as_str()) {
+                return Err(RunError::Config(crate::config::ConfigError::SecretCollidesWithEnv {
+                    step: step.name.as_str().to_owned(),
+                    name: key.as_str().to_owned(),
+                }));
+            }
+        }
+        for env_key in step.env.keys() {
+            if secret_store.contains_name(env_key.as_str()) {
+                return Err(RunError::Config(crate::config::ConfigError::SecretCollidesWithEnv {
+                    step: step.name.as_str().to_owned(),
+                    name: env_key.as_str().to_owned(),
+                }));
+            }
+        }
+    }
+
+    for step in &mut config.steps {
+        for (key, value) in cli_env {
+            step.env.insert(key.clone(), value.clone());
+        }
+    }
+
+    Ok(())
+}
+
+fn run_local_with_sink(
+    args: &RunLocalArgs,
+    out: &mut impl std::io::Write,
+    sink: &dyn crate::logs::LogSink,
+) -> Result<(), RunError> {
+    let host = HostInfo::detect().map_err(RunError::Detect)?;
+    let system = args.system.unwrap_or_else(|| host.nix_system());
+    let mut config = load_or_zero_config(&args.repo_path, system, args.flake_ref.is_some())?;
+    append_extra_outputs(&mut config.nix, &args.extra_outputs);
+
+    let mut config = crate::pipeline::filter_steps_for_targets(&config, &args.steps)
+        .map_err(RunError::Pipeline)?;
+    let secret_store = match &args.secret_file {
+        Some(path) => load_secret_file(path)?,
+        None => crate::secrets::SecretStore::new(),
+    };
+    apply_local_env_and_validate_secrets(&mut config, &args.env, &secret_store)?;
+
+    let limits =
+        crate::nix::EvalLimits::for_memory_ceiling(args.memory_ceiling_mib, host.cpu_cores())
+            .map_err(RunError::Nix)?;
+    let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+    let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+    nix_cfg.nix_eval_jobs_binary.clone_from(&args.nix_eval_jobs_binary);
+    nix_cfg.nix_binary.clone_from(&args.nix_binary);
+
+    let mut step_cfg = crate::step::StepExecutorConfig::new(system, runtime_env);
+    step_cfg.nix_binary.clone_from(&args.nix_binary);
+
+    let pipeline_cfg = crate::pipeline::PipelineConfig {
+        nix: nix_cfg,
+        step: step_cfg,
+        attic: None,
+        flake_ref_override: args.flake_ref.clone(),
+    };
+    let ref_name = args.branch.clone().unwrap_or_else(|| detect_git_branch(&args.repo_path));
+    let context = crate::config::RunContext { event: args.event, ref_name };
+    let reporter = crate::nix::MemoryEvalReporter::new();
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(RunError::Runtime)?;
+
+    let outcome = runtime
+        .block_on(crate::pipeline::run_pipeline(
+            &args.repo_path,
+            &config,
+            &context,
+            &pipeline_cfg,
+            &secret_store,
+            &reporter,
+            sink,
+        ))
+        .map_err(RunError::Pipeline)?;
+
+    write_pipeline_report(out, &outcome)?;
+    if !outcome.succeeded() {
+        return Err(RunError::PipelineFailed);
+    }
     Ok(())
 }
 
@@ -1028,7 +1345,8 @@ mod tests {
         assert!(matches!(
             run_local,
             Ok(crate::Command::RunLocal(args))
-                if args.branch == "main" && args.event == crate::config::TriggerEvent::Push
+                if args.branch.as_deref() == Some("main")
+                    && args.event == crate::config::TriggerEvent::Push
         ));
     }
 
@@ -1112,5 +1430,449 @@ mod tests {
         assert!(info.contains(&format!("arch: {}\n", host.arch())));
         assert!(info.contains(&format!("nix_system: {}\n", host.nix_system())));
         assert!(info.contains(&format!("cpu_cores: {}\n", host.cpu_cores())));
+    }
+
+    #[test]
+    fn parse_run_local_supports_step_env_secret_file_and_optional_branch() {
+        let parsed = crate::Command::parse([
+            "run-local",
+            "/tmp/repo",
+            "--step",
+            "lint",
+            "--step",
+            "deploy",
+            "--env",
+            "FOO=bar=baz",
+            "--env",
+            "EMPTY=",
+            "--secret-file",
+            "/tmp/secrets.env",
+        ])
+        .unwrap();
+        let crate::Command::RunLocal(args) = parsed else {
+            panic!("expected RunLocal command");
+        };
+        assert_eq!(args.branch, None);
+        assert_eq!(
+            args.steps.iter().map(crate::config::StepName::as_str).collect::<Vec<_>>(),
+            vec!["lint", "deploy"]
+        );
+        assert_eq!(
+            args.env.get(&crate::config::EnvKey::parse("FOO").unwrap()).map(String::as_str),
+            Some("bar=baz")
+        );
+        assert_eq!(
+            args.env.get(&crate::config::EnvKey::parse("EMPTY").unwrap()).map(String::as_str),
+            Some("")
+        );
+        assert_eq!(args.secret_file, Some(std::path::PathBuf::from("/tmp/secrets.env")));
+
+        assert!(matches!(
+            crate::Command::parse(["run-local", "/tmp/repo", "--env", "MISSING_EQUALS"]),
+            Err(crate::UsageError::InvalidOptionValue { option: "--env", .. })
+        ));
+        assert!(matches!(
+            crate::Command::parse(["run-local", "/tmp/repo", "--env", "PATH=/tmp"]),
+            Err(crate::UsageError::InvalidOptionValue { option: "--env", .. })
+        ));
+        assert!(matches!(
+            crate::Command::parse(["run-local", "/tmp/repo", "--step", "-bad"]),
+            Err(crate::UsageError::InvalidOptionValue { option: "--step", .. })
+        ));
+        assert!(matches!(
+            crate::Command::parse(["run-local", "/tmp/repo", "--branch", ""]),
+            Err(crate::UsageError::InvalidOptionValue { option: "--branch", .. })
+        ));
+        assert!(matches!(
+            crate::Command::parse(["run-local", "/tmp/repo", "--branch", "bad branch"]),
+            Err(crate::UsageError::InvalidOptionValue { option: "--branch", .. })
+        ));
+        assert!(matches!(
+            crate::Command::parse(["run-local", "/tmp/repo", "--branch", "a", "--branch", "b"]),
+            Err(crate::UsageError::InvalidOption(_))
+        ));
+        assert!(matches!(
+            crate::Command::parse(["run-local", "/tmp/repo", "--secret-file", ""]),
+            Err(crate::UsageError::InvalidOptionValue { option: "--secret-file", .. })
+        ));
+        assert!(matches!(
+            crate::Command::parse([
+                "run-local",
+                "/tmp/repo",
+                "--secret-file",
+                "/tmp/a.secrets",
+                "--secret-file",
+                "/tmp/b.secrets",
+            ]),
+            Err(crate::UsageError::InvalidOption(_))
+        ));
+        assert!(matches!(
+            crate::Command::parse(["run-local", "/tmp/repo", "--env", "FOO=bar\0baz"]),
+            Err(crate::UsageError::InvalidOptionValue { option: "--env", .. })
+        ));
+        let mut too_many = vec!["run-local".to_owned(), "/tmp/repo".to_owned()];
+        for index in 0..crate::RUN_LOCAL_ARGS_MAX {
+            too_many.push("--step".to_owned());
+            too_many.push(format!("step-{index}"));
+        }
+        assert!(matches!(
+            crate::Command::parse(too_many),
+            Err(crate::UsageError::InvalidOption(_))
+        ));
+    }
+
+    #[test]
+    fn detect_git_branch_reads_head_and_falls_back_to_main() {
+        let non_git = crate::nix::TempDirGuard::create("garimpo-no-git").unwrap();
+        assert_eq!(crate::detect_git_branch(non_git.path()), "refs/heads/main");
+
+        let git_repo = crate::nix::TempDirGuard::create("garimpo-git-branch").unwrap();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(git_repo.path())
+            .args(["init", "--quiet", "-b", "feature/local-logs"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(crate::detect_git_branch(git_repo.path()), "refs/heads/feature/local-logs");
+
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(git_repo.path())
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "--allow-empty",
+                "--quiet",
+                "-m",
+                "init",
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(git_repo.path())
+            .args(["checkout", "--quiet", "--detach", "HEAD"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(crate::detect_git_branch(git_repo.path()), "refs/heads/main");
+    }
+
+    #[test]
+    fn run_local_streams_live_logs_filters_steps_injects_env_and_masks_secrets() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-run-local").unwrap();
+        let ci_toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "prepare"
+command = "echo PREPARE_ENV=$LOCAL_FLAG"
+
+[[steps]]
+name = "target"
+needs = ["prepare"]
+secrets = ["DEPLOY_TOKEN"]
+command = "echo TOKEN=$DEPLOY_TOKEN FLAG=$LOCAL_FLAG"
+
+[[steps]]
+name = "skipped-other"
+command = "echo SHOULD_NOT_RUN"
+"#;
+        std::fs::write(temp.path().join("ci.toml"), ci_toml).unwrap();
+        let secret_path = temp.path().join("local.secrets");
+        std::fs::write(&secret_path, "# local secrets\nDEPLOY_TOKEN=ghp_LocalSuperSecret9876\n")
+            .unwrap();
+
+        let parsed = crate::Command::parse([
+            "run-local",
+            temp.path().to_str().unwrap(),
+            "--step",
+            "target",
+            "--env",
+            "LOCAL_FLAG=enabled",
+            "--secret-file",
+            secret_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let crate::Command::RunLocal(args) = parsed else {
+            panic!("expected RunLocal");
+        };
+
+        let sink = crate::logs::TerminalLogSink::new(Vec::new());
+        let mut out = Vec::new();
+        crate::run_local_with_sink(&args, &mut out, &sink).unwrap();
+
+        let streamed = String::from_utf8(sink.into_inner()).unwrap();
+        assert!(streamed.contains("PREPARE_ENV=enabled"));
+        assert!(streamed.contains("TOKEN=[REDACTED] FLAG=enabled"));
+        assert!(!streamed.contains("ghp_LocalSuperSecret9876"));
+        assert!(!streamed.contains("SHOULD_NOT_RUN"));
+
+        let report = String::from_utf8(out).unwrap();
+        assert!(report.contains("[PASS] step prepare"));
+        assert!(report.contains("[PASS] step target"));
+        assert!(!report.contains("skipped-other"));
+    }
+
+    #[test]
+    fn run_local_rejects_secret_collisions_and_preserves_pull_request_secret_guard() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-run-local-guard").unwrap();
+        let ci_toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "deploy"
+env = { EXISTING_ENV = "value" }
+secrets = ["DEPLOY_TOKEN"]
+command = "echo $DEPLOY_TOKEN"
+"#;
+        std::fs::write(temp.path().join("ci.toml"), ci_toml).unwrap();
+
+        let reserved_secret_file = temp.path().join("reserved.secrets");
+        std::fs::write(&reserved_secret_file, "PATH=/evil\n").unwrap();
+        let crate::Command::RunLocal(args) = crate::Command::parse([
+            "run-local",
+            temp.path().to_str().unwrap(),
+            "--secret-file",
+            reserved_secret_file.to_str().unwrap(),
+        ])
+        .unwrap() else {
+            panic!("expected RunLocal");
+        };
+        let err = crate::run_local_with_sink(
+            &args,
+            &mut Vec::new(),
+            &crate::logs::TerminalLogSink::new(Vec::new()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::RunError::Config(crate::config::ConfigError::InvalidSecretName { .. })
+        ));
+
+        let colliding_secret_file = temp.path().join("colliding.secrets");
+        std::fs::write(&colliding_secret_file, "EXISTING_ENV=secret_value\n").unwrap();
+        let crate::Command::RunLocal(args) = crate::Command::parse([
+            "run-local",
+            temp.path().to_str().unwrap(),
+            "--secret-file",
+            colliding_secret_file.to_str().unwrap(),
+        ])
+        .unwrap() else {
+            panic!("expected RunLocal");
+        };
+        let err = crate::run_local_with_sink(
+            &args,
+            &mut Vec::new(),
+            &crate::logs::TerminalLogSink::new(Vec::new()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::RunError::Config(crate::config::ConfigError::SecretCollidesWithEnv { .. })
+        ));
+
+        let valid_secret_file = temp.path().join("valid.secrets");
+        std::fs::write(&valid_secret_file, "DEPLOY_TOKEN=secret_value\n").unwrap();
+        let crate::Command::RunLocal(pr_args) = crate::Command::parse([
+            "run-local",
+            temp.path().to_str().unwrap(),
+            "--event",
+            "pull_request",
+            "--secret-file",
+            valid_secret_file.to_str().unwrap(),
+        ])
+        .unwrap() else {
+            panic!("expected RunLocal");
+        };
+        let err = crate::run_local_with_sink(
+            &pr_args,
+            &mut Vec::new(),
+            &crate::logs::TerminalLogSink::new(Vec::new()),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::RunError::Pipeline(crate::pipeline::PipelineError::Step(
+                crate::step::StepError::SecretNotAllowedForPullRequest { .. }
+            ))
+        ));
+    }
+
+    #[test]
+    fn validate_config_supports_valid_and_invalid_garimpo_and_ci_toml() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-validate-cfg").unwrap();
+
+        let valid_garimpo = temp.path().join("garimpo.toml");
+        std::fs::write(
+            &valid_garimpo,
+            r#"
+[project]
+slug = "demo-project"
+repo_url = "https://github.com/example/demo-project"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "parser"
+image = "ghcr.io/example/demo-fuzz:main"
+binary = "/targets/parser"
+default_duration_seconds = 600
+cpu_millicores = 1000
+memory_mib = 512
+
+[[mutation_targets]]
+name = "demo-mutants"
+image = "ghcr.io/example/demo-mutants:main"
+tool = "cargo_mutants"
+default_duration_seconds = 1800
+default_overrun_policy = "allow_overrun"
+cpu_millicores = 2000
+memory_mib = 2048
+"#,
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        crate::run(&crate::Command::ValidateConfig { path: valid_garimpo }, &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert_eq!(rendered, "project.slug: demo-project\nfuzz_targets: 1\nmutation_targets: 1\n");
+
+        let invalid_dir = temp.path().join("invalid");
+        std::fs::create_dir_all(&invalid_dir).unwrap();
+        let invalid_garimpo = invalid_dir.join("garimpo.toml");
+        std::fs::write(
+            &invalid_garimpo,
+            r#"
+[project]
+slug = "Bad Slug!"
+repo_url = "https://github.com/example/demo-project"
+default_branch = "main"
+"#,
+        )
+        .unwrap();
+        let err =
+            crate::run(&crate::Command::ValidateConfig { path: invalid_garimpo }, &mut Vec::new())
+                .unwrap_err();
+        assert!(matches!(err, crate::RunError::ProjectConfig(_)));
+        let message = err.to_string();
+        assert!(message.contains("project.slug"));
+        assert!(message.contains("fuzz_targets"));
+
+        let valid_ci = temp.path().join("ci.toml");
+        std::fs::write(
+            &valid_ci,
+            r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "test"
+command = "echo ok"
+"#,
+        )
+        .unwrap();
+        let mut ci_out = Vec::new();
+        crate::run(&crate::Command::ValidateConfig { path: valid_ci }, &mut ci_out).unwrap();
+        let ci_rendered = String::from_utf8(ci_out).unwrap();
+        assert_eq!(ci_rendered, "nix.enabled: false\nsteps: 1\n  - test\n");
+
+        let invalid_ci = invalid_dir.join("ci.toml");
+        std::fs::write(&invalid_ci, "[[steps]]\nname = \"\"\ncommand = \"echo\"\n").unwrap();
+        let ci_err =
+            crate::run(&crate::Command::ValidateConfig { path: invalid_ci }, &mut Vec::new())
+                .unwrap_err();
+        assert!(matches!(ci_err, crate::RunError::Config(_)));
+    }
+
+    #[test]
+    fn load_secret_file_redacts_invalid_keys_and_rejects_nul_bytes() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-secret-errors").unwrap();
+
+        let malformed = temp.path().join("malformed.secrets");
+        std::fs::write(&malformed, "postgres://user:SuperSecretPass99@host/db?sslmode=require\n")
+            .unwrap();
+        let err = crate::load_secret_file(&malformed).unwrap_err();
+        assert!(matches!(err, crate::RunError::SecretFile(_)));
+        let rendered = err.to_string();
+        assert!(rendered.contains("line 1"));
+        assert!(!rendered.contains("SuperSecretPass99"));
+
+        let nul_value = temp.path().join("nul.secrets");
+        std::fs::write(&nul_value, b"API_KEY=abc\0def\n").unwrap();
+        let nul_err = crate::load_secret_file(&nul_value).unwrap_err();
+        assert!(matches!(nul_err, crate::RunError::SecretFile(_)));
+        assert!(nul_err.to_string().contains("NUL"));
+    }
+
+    #[test]
+    fn validate_config_reports_oversized_garimpo_toml_even_with_multibyte_utf8() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-oversized-cfg").unwrap();
+        let oversized = temp.path().join("garimpo.toml");
+        let mut bytes = vec![b'a'; project_config::CONFIG_BYTES_MAX];
+        bytes.extend_from_slice("é".as_bytes());
+        std::fs::write(&oversized, &bytes).unwrap();
+
+        let err = crate::run(&crate::Command::ValidateConfig { path: oversized }, &mut Vec::new())
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::RunError::ProjectConfig(ref parse_err)
+                if matches!(
+                    parse_err.first(),
+                    Some(project_config::ValidationError::ConfigTooLarge { .. })
+                )
+        ));
+    }
+
+    #[test]
+    fn run_local_step_filter_isolates_unselected_secret_collisions_and_skips_unneeded_nix() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-step-isolation").unwrap();
+        std::fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        let ci_toml = r#"
+[nix]
+enabled = true
+
+[[steps]]
+name = "safe"
+command = "echo SAFE=$DEPLOY_TOKEN"
+
+[[steps]]
+name = "deploy"
+secrets = ["DEPLOY_TOKEN"]
+command = "echo DEPLOY=$DEPLOY_TOKEN"
+"#;
+        std::fs::write(temp.path().join("ci.toml"), ci_toml).unwrap();
+
+        let parsed = crate::Command::parse([
+            "run-local",
+            temp.path().to_str().unwrap(),
+            "--step",
+            "safe",
+            "--env",
+            "DEPLOY_TOKEN=local-override",
+            "--nix-eval-jobs",
+            "/nonexistent/nix-eval-jobs",
+        ])
+        .unwrap();
+        let crate::Command::RunLocal(args) = parsed else {
+            panic!("expected RunLocal");
+        };
+
+        let sink = crate::logs::TerminalLogSink::new(Vec::new());
+        let mut out = Vec::new();
+        crate::run_local_with_sink(&args, &mut out, &sink).unwrap();
+
+        let streamed = String::from_utf8(sink.into_inner()).unwrap();
+        assert!(streamed.contains("SAFE=local-override"));
+        let report = String::from_utf8(out).unwrap();
+        assert!(report.contains("[PASS] step safe"));
+        assert!(!report.contains("deploy"));
     }
 }

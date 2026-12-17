@@ -206,6 +206,14 @@ pub mod sql_types {
     pub struct KeyCheckBlindIndex;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "kubernetes_namespace"))]
+    pub struct KubernetesNamespace;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "mcp_observability_tool"))]
+    pub struct McpObservabilityTool;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mcp_schedule_tool"))]
     pub struct McpScheduleTool;
 
@@ -270,6 +278,26 @@ pub mod sql_types {
     pub struct NonNegativeSmallint;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "observability_datasource_uid"))]
+    pub struct ObservabilityDatasourceUid;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "observability_loki_selector"))]
+    pub struct ObservabilityLokiSelector;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "observability_probe_query"))]
+    pub struct ObservabilityProbeQuery;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "observability_service_name"))]
+    pub struct ObservabilityServiceName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "observability_window_seconds"))]
+    pub struct ObservabilityWindowSeconds;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "outbox_address"))]
     pub struct OutboxAddress;
 
@@ -298,8 +326,20 @@ pub mod sql_types {
     pub struct PositiveSmallint;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "probe_threshold_comparator"))]
+    pub struct ProbeThresholdComparator;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "project_mode"))]
     pub struct ProjectMode;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "project_probe_kind"))]
+    pub struct ProjectProbeKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "project_probe_severity"))]
+    pub struct ProjectProbeSeverity;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "project_visibility"))]
@@ -883,6 +923,18 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::McpObservabilityTool;
+
+    mcp_observability_actions (admin_log_id) {
+        admin_log_id -> Int8,
+        token_id -> Int8,
+        tool -> McpObservabilityTool,
+        at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     mcp_run_actions (admin_log_id) {
         admin_log_id -> Int8,
         token_id -> Int8,
@@ -1029,6 +1081,53 @@ diesel::table! {
         consumed_at -> Nullable<Timestamptz>,
         consumed -> Nullable<Tautology>,
         machine_name -> Nullable<CiWorkerName>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::KubernetesNamespace;
+    use super::sql_types::ObservabilityLokiSelector;
+    use super::sql_types::ObservabilityServiceName;
+
+    project_observability (project_id) {
+        project_id -> Int8,
+        namespace -> KubernetesNamespace,
+        service_names -> Array<Nullable<Text>>,
+        loki_selector -> Nullable<ObservabilityLokiSelector>,
+        tempo_service -> Nullable<ObservabilityServiceName>,
+        enabled -> Bool,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::SentinelProbeName;
+    use super::sql_types::ProjectProbeKind;
+    use super::sql_types::ObservabilityDatasourceUid;
+    use super::sql_types::ObservabilityProbeQuery;
+    use super::sql_types::ProbeThresholdComparator;
+    use super::sql_types::ObservabilityWindowSeconds;
+    use super::sql_types::ProjectProbeSeverity;
+
+    project_probes (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        name -> SentinelProbeName,
+        kind -> ProjectProbeKind,
+        datasource_uid -> ObservabilityDatasourceUid,
+        query -> ObservabilityProbeQuery,
+        threshold_value -> Nullable<Float8>,
+        threshold_comparator -> Nullable<ProbeThresholdComparator>,
+        window_seconds -> ObservabilityWindowSeconds,
+        severity -> ProjectProbeSeverity,
+        enabled -> Bool,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
     }
 }
 
@@ -1348,6 +1447,8 @@ diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));
 diesel::joinable!(jobs -> targets (target_id));
 diesel::joinable!(jobs -> workers (worker_id));
+diesel::joinable!(mcp_observability_actions -> admin_logs (admin_log_id));
+diesel::joinable!(mcp_observability_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_run_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_run_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_run_actions -> runs (run_id));
@@ -1355,6 +1456,8 @@ diesel::joinable!(mcp_schedule_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_schedule_actions -> mcp_tokens (token_id));
 diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
+diesel::joinable!(project_observability -> projects (project_id));
+diesel::joinable!(project_probes -> projects (project_id));
 diesel::joinable!(project_secrets -> projects (project_id));
 diesel::joinable!(runs -> projects (project_id));
 diesel::joinable!(schedules -> projects (project_id));

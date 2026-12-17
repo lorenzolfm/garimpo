@@ -5,6 +5,7 @@ pub const LABEL_VALUE_MAX_BYTES: usize = 4_096;
 pub const LINES_MAX: usize = 5_000;
 pub const LINE_MAX_BYTES: usize = 64 * 1024;
 pub const ALERTS_MAX: usize = 5_000;
+pub const TRACES_MAX: usize = 500;
 pub const ANNOTATION_MAX_CHARS: usize = 4_096;
 
 const _: () = assert!(SERIES_MAX > 0);
@@ -135,6 +136,96 @@ impl Alert {
     pub const fn state(&self) -> AlertState {
         self.state
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceSummary {
+    pub(crate) trace_id: String,
+    pub(crate) root_service_name: Option<String>,
+    pub(crate) root_trace_name: Option<String>,
+    pub(crate) duration_ms: Option<u64>,
+}
+
+impl TraceSummary {
+    #[must_use]
+    pub fn new(
+        trace_id: String,
+        root_service_name: Option<String>,
+        root_trace_name: Option<String>,
+        duration_ms: Option<u64>,
+    ) -> Self {
+        Self { trace_id, root_service_name, root_trace_name, duration_ms }
+    }
+
+    #[must_use]
+    pub fn trace_id(&self) -> &str {
+        &self.trace_id
+    }
+
+    #[must_use]
+    pub fn root_service_name(&self) -> Option<&str> {
+        self.root_service_name.as_deref()
+    }
+
+    #[must_use]
+    pub fn root_trace_name(&self) -> Option<&str> {
+        self.root_trace_name.as_deref()
+    }
+
+    #[must_use]
+    pub const fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TempoSearchResponse {
+    #[serde(default)]
+    traces: Vec<RawTempoTrace>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawTempoTrace {
+    #[serde(rename = "traceID")]
+    trace_id: String,
+    #[serde(default)]
+    root_service_name: Option<String>,
+    #[serde(default)]
+    root_trace_name: Option<String>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
+}
+
+pub fn parse_tempo_search(body: &[u8]) -> Result<Vec<TraceSummary>, SourceError> {
+    bounded(body)?;
+    let raw: TempoSearchResponse = json(body)?;
+    if raw.traces.len() > TRACES_MAX {
+        return Err(SourceError::TooMany {
+            what: "traces",
+            count: raw.traces.len(),
+            max: TRACES_MAX,
+        });
+    }
+    let traces: Vec<TraceSummary> = raw
+        .traces
+        .into_iter()
+        .filter(|entry| !entry.trace_id.trim().is_empty())
+        .map(|entry| TraceSummary {
+            trace_id: crate::finding::one_line(&entry.trace_id, 128),
+            root_service_name: entry
+                .root_service_name
+                .map(|value| crate::finding::one_line(&value, crate::finding::SUBJECT_MAX_CHARS))
+                .filter(|value| !value.is_empty()),
+            root_trace_name: entry
+                .root_trace_name
+                .map(|value| crate::finding::one_line(&value, crate::finding::TITLE_MAX_CHARS))
+                .filter(|value| !value.is_empty()),
+            duration_ms: entry.duration_ms,
+        })
+        .collect();
+    assert!(traces.len() <= TRACES_MAX);
+    Ok(traces)
 }
 
 #[derive(serde::Deserialize)]

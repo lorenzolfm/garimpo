@@ -11,6 +11,7 @@ pub const GARIMPO_V1_FILES: &[&str] = &[
     "garimpo/v1/runs.proto",
     "garimpo/v1/schedules.proto",
     "garimpo/v1/sentinel.proto",
+    "garimpo/v1/observability.proto",
 ];
 
 pub const GARIMPO_V1_SKIP_DEBUG: &[&str] = &[

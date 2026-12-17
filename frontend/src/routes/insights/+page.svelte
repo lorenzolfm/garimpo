@@ -1,17 +1,31 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { enhance } from "$app/forms";
+  import { goto } from "$app/navigation";
   import InsightCard from "$lib/components/insights/InsightCard.svelte";
-  import { AlertBanner, Button, PageHeader, SurfaceCard } from "$lib/components/ui";
+  import { AlertBanner, Button, PageHeader, SelectField, SurfaceCard } from "$lib/components/ui";
   import {
+    armCardDismiss,
+    cancelCardDismiss,
+    canDismissStage,
+    canHandoffStage,
+    reconcileCardSelection,
     safeEvidenceHref,
     SIGNAL_FILTER_TABS,
+    STAGE_FILTER_PILLS,
+    stepCardSelection,
+    stitchStage,
+    type CardSelection,
     type InsightsProjectOption,
     type SignalFilterId,
+    type StageFilterId,
   } from "$lib/insights";
   import type { PageProps } from "./$types";
 
   let { data, form }: PageProps = $props();
   let sweeping = $state(false);
+  let selection = $state<CardSelection>({ kind: "none" });
+  const effectiveSelection = $derived(reconcileCardSelection(selection, data.insights));
 
   const projectById = $derived(
     new Map<string, InsightsProjectOption>(data.projects.map((project) => [project.id, project])),
@@ -25,14 +39,17 @@
   function buildQuery(overrides: {
     project?: string | null;
     signal?: SignalFilterId;
+    stage?: StageFilterId;
     dismissed?: boolean;
   }): string {
     const params = new URLSearchParams();
     const project = overrides.project !== undefined ? overrides.project : data.selectedProjectSlug;
     const signal = overrides.signal !== undefined ? overrides.signal : data.selectedSignal;
+    const stage = overrides.stage !== undefined ? overrides.stage : data.selectedStage;
     const dismissed = overrides.dismissed !== undefined ? overrides.dismissed : data.showDismissed;
     if (project) params.set("project", project);
     if (signal && signal !== "all") params.set("signal", signal);
+    if (stage && stage !== "all") params.set("stage", stage);
     if (dismissed) params.set("dismissed", "1");
     return params.toString();
   }
@@ -40,6 +57,7 @@
   function hrefWith(overrides: {
     project?: string | null;
     signal?: SignalFilterId;
+    stage?: StageFilterId;
     dismissed?: boolean;
   }): string {
     const query = buildQuery(overrides);
@@ -50,12 +68,124 @@
   const activeTabLabel = $derived(
     SIGNAL_FILTER_TABS.find((t) => t.id === data.selectedSignal)?.label ?? data.selectedSignal,
   );
+  const activeStageLabel = $derived(
+    STAGE_FILTER_PILLS.find((p) => p.id === data.selectedStage)?.label ?? data.selectedStage,
+  );
   const handoffBanner = $derived(
     form && form.action === "handoff" && "githubIssueNumber" in form && form.githubIssueNumber
       ? { number: form.githubIssueNumber, url: safeEvidenceHref(form.issueUrl) }
       : null,
   );
+
+  let lastFilterKey: string | null = null;
+
+  $effect(() => {
+    const filterKey = JSON.stringify([
+      data.selectedProjectSlug,
+      data.selectedSignal,
+      data.selectedStage,
+      data.showDismissed,
+    ]);
+    const insights = data.insights;
+    untrack(() => {
+      if (lastFilterKey !== null && filterKey !== lastFilterKey) {
+        selection = { kind: "none" };
+      } else {
+        const reconciled = reconcileCardSelection(selection, insights);
+        if (reconciled !== selection) {
+          selection = reconciled;
+        }
+      }
+    });
+    lastFilterKey = filterKey;
+  });
+
+  function isEditableTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false;
+    const tag = target.tagName;
+    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return true;
+    if (target instanceof HTMLElement && target.isContentEditable) return true;
+    return (
+      target.closest(
+        '[contenteditable=""], [contenteditable="true"], [contenteditable="plaintext-only"]',
+      ) !== null
+    );
+  }
+
+  function scrollCardIntoView(insightId: string) {
+    document.getElementById(`insight-card-${insightId}`)?.scrollIntoView({
+      block: "nearest",
+    });
+  }
+
+  function submitCardAction(insightId: string, action: "handoff" | "dismiss") {
+    const card = document.getElementById(`insight-card-${insightId}`);
+    const actionForm = card?.querySelector(`form[data-action="${action}"]`);
+    if (!(actionForm instanceof HTMLFormElement)) return;
+    const submitButton = actionForm.querySelector('button[type="submit"]:not(:disabled)');
+    if (submitButton instanceof HTMLButtonElement) {
+      actionForm.requestSubmit(submitButton);
+    }
+  }
+
+  function handleKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.isComposing) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+
+    if (event.key === "Escape" && effectiveSelection.kind === "dismiss_armed") {
+      event.preventDefault();
+      selection = cancelCardDismiss(effectiveSelection);
+      return;
+    }
+
+    if (isEditableTarget(event.target)) return;
+    if (data.insights.length === 0) return;
+
+    if (event.key === "j" || event.key === "k") {
+      event.preventDefault();
+      const next = stepCardSelection(
+        effectiveSelection,
+        data.insights,
+        event.key === "j" ? "next" : "prev",
+      );
+      if (next !== selection) {
+        selection = next;
+      }
+      if (next.kind !== "none") {
+        scrollCardIntoView(next.insightId);
+      }
+      return;
+    }
+
+    if (event.repeat || effectiveSelection.kind === "none") return;
+    const focusedInsight = data.insights.find((item) => item.id === effectiveSelection.insightId);
+    if (!focusedInsight) return;
+
+    const stage = stitchStage(focusedInsight);
+
+    if (event.key === "f") {
+      if (canHandoffStage(stage)) {
+        event.preventDefault();
+        selection = cancelCardDismiss(effectiveSelection);
+        submitCardAction(focusedInsight.id, "handoff");
+      }
+      return;
+    }
+
+    if (event.key === "d") {
+      if (canDismissStage(stage)) {
+        event.preventDefault();
+        if (effectiveSelection.kind === "dismiss_armed") {
+          submitCardAction(focusedInsight.id, "dismiss");
+        } else {
+          selection = armCardDismiss(focusedInsight);
+        }
+      }
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleKeydown} />
 
 <div class="space-y-6">
   <PageHeader title="Insights">
@@ -160,30 +290,31 @@
 
       <div class="flex flex-wrap items-center gap-3">
         {#if data.projects.length > 0}
-          <form method="GET" action="/insights" class="flex flex-wrap items-center gap-2">
-            {#if data.selectedSignal !== "all"}
-              <input type="hidden" name="signal" value={data.selectedSignal} />
-            {/if}
-            {#if data.showDismissed}
-              <input type="hidden" name="dismissed" value="1" />
-            {/if}
+          <div class="flex flex-wrap items-center gap-2">
             <label for="insights-project" class="text-xs font-medium text-fg-secondary">
               Project
             </label>
-            <select
-              id="insights-project"
-              name="project"
-              value={data.selectedProjectSlug ?? ""}
-              class="rounded-control border border-border-default bg-surface-elevated px-3 py-1.5
-                     text-xs font-medium text-fg-primary"
-            >
-              <option value="">All projects</option>
-              {#each data.projects as project (project.id)}
-                <option value={project.slug}>{project.slug}</option>
-              {/each}
-            </select>
-            <Button type="submit" variant="secondary" size="sm">Apply</Button>
-          </form>
+            <div class="min-w-36">
+              <SelectField
+                id="insights-project"
+                name="project"
+                size="sm"
+                value={data.selectedProjectSlug ?? ""}
+                class="bg-surface-elevated font-medium"
+                onchange={(event) => {
+                  const value = event.currentTarget.value;
+                  void goto(hrefWith({ project: value || null })).catch((caught) => {
+                    console.error("Insights navigation failed:", caught);
+                  });
+                }}
+              >
+                <option value="">All projects</option>
+                {#each data.projects as project (project.id)}
+                  <option value={project.slug}>{project.slug}</option>
+                {/each}
+              </SelectField>
+            </div>
+          </div>
         {/if}
 
         <a
@@ -195,6 +326,59 @@
         </a>
       </div>
     </div>
+
+    <div
+      class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3"
+    >
+      <nav aria-label="Stitch stages" class="flex flex-wrap items-center gap-1.5">
+        {#each STAGE_FILTER_PILLS as pill (pill.id)}
+          {@const active = data.selectedStage === pill.id}
+          {@const count = data.stageCounts[pill.id]}
+          <a
+            href={hrefWith({ stage: pill.id })}
+            aria-current={active ? "page" : undefined}
+            class={[
+              "inline-flex items-center gap-1.5 rounded-control border px-2.5 py-1 text-xs",
+              "font-medium transition-colors",
+              active
+                ? "border-accent bg-accent/15 text-fg-primary"
+                : [
+                    "border-border-subtle bg-surface-subtle text-fg-secondary",
+                    "hover:border-border-strong hover:text-fg-primary",
+                  ],
+            ]}
+          >
+            <span>{pill.label}</span>
+            <span
+              class={[
+                "rounded-full px-1.5 py-0.5 font-mono text-[11px]",
+                active ? "bg-accent/20 text-accent-hover" : "bg-surface-elevated text-fg-secondary",
+              ]}
+            >
+              {count}
+            </span>
+          </a>
+        {/each}
+      </nav>
+
+      <p class="hidden font-mono text-[11px] text-fg-muted sm:block">
+        <kbd class="rounded border border-border-subtle bg-surface-subtle px-1 text-fg-secondary">
+          j
+        </kbd>/<kbd
+          class="rounded border border-border-subtle bg-surface-subtle px-1 text-fg-secondary"
+        >
+          k
+        </kbd>
+        focus ·
+        <kbd class="rounded border border-border-subtle bg-surface-subtle px-1 text-fg-secondary">
+          f
+        </kbd>
+        file ·
+        <kbd class="rounded border border-border-subtle bg-surface-subtle px-1 text-fg-secondary">
+          d
+        </kbd> dismiss
+      </p>
+    </div>
   </SurfaceCard>
 
   {#if data.insights.length > 0}
@@ -204,15 +388,30 @@
           {insight}
           project={projectById.get(insight.projectId) ?? null}
           actionQuery={currentQuery}
+          focused={effectiveSelection.kind !== "none" &&
+            effectiveSelection.insightId === insight.id}
+          dismissArmed={effectiveSelection.kind === "dismiss_armed" &&
+            effectiveSelection.insightId === insight.id}
+          onArmDismiss={() => {
+            selection = armCardDismiss(insight);
+          }}
+          onCancelDismiss={() => {
+            selection = cancelCardDismiss(effectiveSelection, insight.id);
+          }}
         />
       {/each}
     </section>
   {:else}
     <SurfaceCard as="section" padding="lg" class="space-y-2 text-center">
       <p class="text-sm font-medium text-fg-primary">
-        {data.selectedSignal === "all"
-          ? "No insights available yet."
-          : `No ${activeTabLabel} insights found.`}
+        {#if data.selectedStage !== "all"}
+          No {data.selectedSignal === "all" ? "" : `${activeTabLabel} `}insights in
+          {activeStageLabel} stage.
+        {:else if data.selectedSignal === "all"}
+          No insights available yet.
+        {:else}
+          No {activeTabLabel} insights found.
+        {/if}
       </p>
       <p class="text-xs text-fg-secondary">
         Run a signal sweep to synthesize recommendations from fuzzing, mutation testing, CI metrics,

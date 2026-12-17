@@ -75,10 +75,17 @@ impl SentinelRuntime {
         let tests = features::sentinel::signals::load(pool, &self.config, true)
             .await
             .map_err(features::sentinel::SweepError::Ledger)?;
-        let (mut observed, ledger_result) = tokio::join!(
+        let (mut observed, project_observed, ledger_result) = tokio::join!(
             crate::sentinel::sweep::observe(&self.config, &self.grafana, now),
+            crate::sentinel::sweep::observe_project_probes(
+                tests.project_probes,
+                &self.grafana,
+                now,
+            ),
             crate::sentinel::sweep::fetch_ledger(&self.config, &self.github, login, tests.repos),
         );
+        observed.findings.extend(project_observed.findings);
+        observed.failures.extend(project_observed.failures);
         observed.findings.extend(tests.findings);
         observed.failures.extend(tests.failures);
         let (_, repo_ledgers) = ledger_result

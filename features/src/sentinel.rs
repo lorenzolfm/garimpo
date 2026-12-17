@@ -1,3 +1,4 @@
+pub mod observability;
 pub mod signals;
 pub mod webhook;
 
@@ -244,6 +245,9 @@ pub const fn to_db_kind(
             database::types::sentinel::SentinelProbeKind::Mutants
         },
         sentinel::finding::ProbeKind::Crash => database::types::sentinel::SentinelProbeKind::Crash,
+        sentinel::finding::ProbeKind::Traces => {
+            database::types::sentinel::SentinelProbeKind::Traces
+        },
     }
 }
 
@@ -264,6 +268,9 @@ pub const fn from_db_kind(
             sentinel::finding::ProbeKind::Mutants
         },
         database::types::sentinel::SentinelProbeKind::Crash => sentinel::finding::ProbeKind::Crash,
+        database::types::sentinel::SentinelProbeKind::Traces => {
+            sentinel::finding::ProbeKind::Traces
+        },
     }
 }
 

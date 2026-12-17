@@ -4,6 +4,7 @@ pub enum PipelineError {
     Nix(crate::nix::NixError),
     Step(crate::step::StepError),
     SecretMasker(crate::secrets::SecretMaskerError),
+    UnknownStep(String),
 }
 
 impl std::fmt::Display for PipelineError {
@@ -13,6 +14,7 @@ impl std::fmt::Display for PipelineError {
             Self::Nix(error) => std::fmt::Display::fmt(error, f),
             Self::Step(error) => std::fmt::Display::fmt(error, f),
             Self::SecretMasker(error) => std::fmt::Display::fmt(error, f),
+            Self::UnknownStep(name) => write!(f, "unknown step: {name}"),
         }
     }
 }
@@ -24,8 +26,70 @@ impl std::error::Error for PipelineError {
             Self::Nix(error) => Some(error),
             Self::Step(error) => Some(error),
             Self::SecretMasker(error) => Some(error),
+            Self::UnknownStep(_) => None,
         }
     }
+}
+
+pub fn filter_steps_for_targets(
+    config: &crate::config::CiConfig,
+    requested: &[crate::config::StepName],
+) -> Result<crate::config::CiConfig, PipelineError> {
+    if requested.is_empty() {
+        return Ok(config.clone());
+    }
+
+    let mut name_to_index = std::collections::BTreeMap::new();
+    for (index, step) in config.steps.iter().enumerate() {
+        name_to_index.insert(step.name.as_str(), index);
+    }
+    assert_eq!(name_to_index.len(), config.steps.len(), "step names must be unique");
+
+    let mut included = vec![false; config.steps.len()];
+    let mut stack = Vec::with_capacity(config.steps.len());
+    for target in requested {
+        let Some(&index) = name_to_index.get(target.as_str()) else {
+            return Err(PipelineError::UnknownStep(target.as_str().to_owned()));
+        };
+        if !included[index] {
+            included[index] = true;
+            stack.push(index);
+        }
+    }
+
+    let mut has_external_dep = false;
+    let mut visited: usize = 0;
+    while let Some(index) = stack.pop() {
+        visited += 1;
+        assert!(visited <= config.steps.len(), "each step can be visited at most once");
+        for dep in &config.steps[index].needs {
+            if let Some(&dep_index) = name_to_index.get(dep.as_str()) {
+                if !included[dep_index] {
+                    included[dep_index] = true;
+                    stack.push(dep_index);
+                }
+            } else {
+                has_external_dep = true;
+            }
+        }
+    }
+
+    let steps: Vec<crate::config::StepConfig> = config
+        .steps
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| included[index])
+        .map(|(_, step)| step.clone())
+        .collect();
+    assert!(!steps.is_empty(), "non-empty target selection must include at least one step");
+    assert!(steps.len() <= config.steps.len());
+
+    let mut nix = config.nix.clone();
+    if !has_external_dep {
+        nix.enabled = false;
+    }
+
+    Ok(crate::config::CiConfig { nix, steps })
 }
 
 #[derive(Debug, Clone)]
@@ -1117,5 +1181,85 @@ command = "touch '{}/publish.ran'"
                 "lint".to_owned(),
             )),
         );
+    }
+
+    #[test]
+    fn filter_steps_for_targets_keeps_requested_and_transitive_dependencies() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "prepare"
+command = "echo prepare"
+
+[[steps]]
+name = "build"
+needs = ["prepare"]
+command = "echo build"
+
+[[steps]]
+name = "deploy"
+needs = ["build"]
+command = "echo deploy"
+
+[[steps]]
+name = "unrelated"
+command = "echo unrelated"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+
+        let empty = crate::pipeline::filter_steps_for_targets(&config, &[]).unwrap();
+        assert_eq!(empty.steps.len(), 4);
+
+        let deploy = crate::config::StepName::parse("deploy").unwrap();
+        let filtered =
+            crate::pipeline::filter_steps_for_targets(&config, std::slice::from_ref(&deploy))
+                .unwrap();
+        let names: Vec<&str> = filtered.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["prepare", "build", "deploy"]);
+
+        let duplicate =
+            crate::pipeline::filter_steps_for_targets(&config, &[deploy.clone(), deploy]).unwrap();
+        let dup_names: Vec<&str> = duplicate.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(dup_names, vec!["prepare", "build", "deploy"]);
+    }
+
+    #[test]
+    fn filter_steps_for_targets_preserves_external_dependencies_and_rejects_unknown_steps() {
+        let toml = r#"
+[nix]
+enabled = true
+
+[[steps]]
+name = "after-nix"
+needs = ["clippy"]
+command = "echo after-nix"
+
+[[steps]]
+name = "other"
+command = "echo other"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+
+        let after_nix = crate::config::StepName::parse("after-nix").unwrap();
+        let filtered = crate::pipeline::filter_steps_for_targets(&config, &[after_nix]).unwrap();
+        let names: Vec<&str> = filtered.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["after-nix"]);
+        assert!(filtered.nix.enabled);
+
+        let other = crate::config::StepName::parse("other").unwrap();
+        let filtered_other = crate::pipeline::filter_steps_for_targets(&config, &[other]).unwrap();
+        let other_names: Vec<&str> = filtered_other.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(other_names, vec!["other"]);
+        assert!(!filtered_other.nix.enabled);
+
+        let unknown = crate::config::StepName::parse("missing-step").unwrap();
+        let err = crate::pipeline::filter_steps_for_targets(&config, &[unknown]).unwrap_err();
+        let is_unknown = matches!(
+            err,
+            crate::pipeline::PipelineError::UnknownStep(name) if name == "missing-step"
+        );
+        assert!(is_unknown);
     }
 }

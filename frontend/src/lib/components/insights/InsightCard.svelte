@@ -2,6 +2,8 @@
   import { enhance } from "$app/forms";
   import { Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import {
+    canDismissStage,
+    canHandoffStage,
     defaultOptionIndex,
     effortLabel,
     formatConfidence,
@@ -18,16 +20,38 @@
   } from "$lib/insights";
   import { formatMetricValue, formatScope, metricLabel } from "$lib/performance";
 
-  interface Props {
+  type DismissControlProps =
+    | {
+        dismissArmed?: undefined;
+        onArmDismiss?: undefined;
+        onCancelDismiss?: undefined;
+      }
+    | {
+        dismissArmed: boolean;
+        onArmDismiss: () => void;
+        onCancelDismiss: () => void;
+      };
+
+  type Props = {
     insight: StitchInsightView;
     project?: InsightsProjectOption | null;
     actionQuery?: string;
-  }
+    focused?: boolean;
+  } & DismissControlProps;
 
-  let { insight, project = null, actionQuery = "" }: Props = $props();
+  let {
+    insight,
+    project = null,
+    actionQuery = "",
+    focused = false,
+    dismissArmed,
+    onArmDismiss,
+    onCancelDismiss,
+  }: Props = $props();
 
   let selectedOptionIndex = $state<number | null>(null);
   let submitting = $state<"handoff" | "dismiss" | null>(null);
+  let localDismissArmed = $state(false);
 
   const chosenIndex = $derived(
     selectedOptionIndex !== null && selectedOptionIndex < insight.options.length
@@ -38,17 +62,49 @@
   const reflectSummary = $derived(formatReflectSummary(insight));
   const evidenceHref = $derived(safeEvidenceHref(insight.evidence.link));
   const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
-  const canHandoff = $derived(stage === "open");
-  const canDismiss = $derived(stage === "open" || stage === "issue_filed");
+  const canHandoff = $derived(canHandoffStage(stage));
+  const canDismiss = $derived(canDismissStage(stage));
+  const isDismissArmed = $derived(canDismiss && (dismissArmed ?? localDismissArmed));
   const githubIssueUrl = $derived(
     insight.githubIssueNumber !== null && project !== null
       ? `https://github.com/${project.repository}/issues/${insight.githubIssueNumber}`
       : null,
   );
   const querySuffix = $derived(actionQuery.length > 0 ? `&${actionQuery}` : "");
+
+  function armDismiss() {
+    if (!canDismiss) return;
+    if (onArmDismiss) {
+      onArmDismiss();
+    } else {
+      localDismissArmed = true;
+    }
+  }
+
+  function cancelDismiss() {
+    if (onCancelDismiss) {
+      onCancelDismiss();
+    } else {
+      localDismissArmed = false;
+    }
+  }
+
+  function handleConfirmKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelDismiss();
+    }
+  }
 </script>
 
-<SurfaceCard as="article" padding="md" class="space-y-4">
+<SurfaceCard
+  as="article"
+  id={`insight-card-${insight.id}`}
+  padding="md"
+  class={["space-y-4 transition-colors", focused && "border-accent outline-2 outline-accent/80"]
+    .filter(Boolean)
+    .join(" ")}
+>
   <header class="flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0 flex-1 space-y-1.5">
       <div class="flex flex-wrap items-center gap-2">
@@ -65,12 +121,14 @@
           live={false}
         />
         {#if project}
-          <span
-            class="rounded-control border border-border-subtle bg-surface-subtle px-2 py-0.5
-                   font-mono text-xs text-fg-secondary"
+          <a
+            href={`/projects/${encodeURIComponent(project.slug)}`}
+            class="inline-flex items-center rounded-control border border-border-subtle
+                   bg-surface-subtle px-2 py-0.5 font-mono text-xs text-fg-secondary
+                   transition-colors hover:border-border-strong hover:text-fg-primary"
           >
             {project.slug}
-          </span>
+          </a>
         {/if}
         <span class="font-mono text-xs text-fg-muted">
           {formatConfidence(insight.confidence)}
@@ -266,8 +324,14 @@
         <form
           method="POST"
           action={`?/handoff${querySuffix}`}
-          use:enhance={() => {
+          data-action="handoff"
+          use:enhance={({ cancel }) => {
+            if (submitting !== null || !canHandoff) {
+              cancel();
+              return;
+            }
             submitting = "handoff";
+            cancelDismiss();
             return async ({ update }) => {
               try {
                 await update();
@@ -290,21 +354,56 @@
         <form
           method="POST"
           action={`?/dismiss${querySuffix}`}
-          use:enhance={() => {
+          data-action="dismiss"
+          class="flex flex-wrap items-center gap-2"
+          use:enhance={({ cancel }) => {
+            if (submitting !== null || !isDismissArmed) {
+              cancel();
+              return;
+            }
             submitting = "dismiss";
             return async ({ update }) => {
               try {
                 await update();
               } finally {
                 submitting = null;
+                cancelDismiss();
               }
             };
           }}
         >
           <input type="hidden" name="insightId" value={insight.id} />
-          <Button type="submit" variant="secondary" size="sm" disabled={submitting !== null}>
-            {submitting === "dismiss" ? "Dismissing…" : "Dismiss"}
-          </Button>
+          {#if isDismissArmed}
+            <Button
+              type="submit"
+              variant="danger"
+              size="sm"
+              disabled={submitting !== null}
+              onkeydown={handleConfirmKeydown}
+            >
+              {submitting === "dismiss" ? "Dismissing…" : "Confirm dismiss"}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={submitting !== null}
+              onclick={cancelDismiss}
+              onkeydown={handleConfirmKeydown}
+            >
+              Cancel
+            </Button>
+          {:else}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={submitting !== null}
+              onclick={armDismiss}
+            >
+              Dismiss
+            </Button>
+          {/if}
         </form>
       {/if}
     </div>

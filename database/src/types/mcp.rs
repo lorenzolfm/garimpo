@@ -177,6 +177,82 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::McpScheduleTool, die
     }
 }
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::McpObservabilityTool)]
+pub enum McpObservabilityTool {
+    SetProjectObservability,
+    UpsertProjectProbe,
+    DeleteProjectProbe,
+}
+
+impl McpObservabilityTool {
+    pub const ALL: &[Self] =
+        &[Self::SetProjectObservability, Self::UpsertProjectProbe, Self::DeleteProjectProbe];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SetProjectObservability => "set_project_observability",
+            Self::UpsertProjectProbe => "upsert_project_probe",
+            Self::DeleteProjectProbe => "delete_project_probe",
+        }
+    }
+}
+
+impl std::fmt::Display for McpObservabilityTool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for McpObservabilityTool {
+    type Err = McpTokenValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "set_project_observability" => Ok(Self::SetProjectObservability),
+            "upsert_project_probe" => Ok(Self::UpsertProjectProbe),
+            "delete_project_probe" => Ok(Self::DeleteProjectProbe),
+            _ => Err(McpTokenValueError(
+                "observability tool must be 'set_project_observability', \
+                 'upsert_project_probe', or 'delete_project_probe'",
+            )),
+        }
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::McpObservabilityTool, diesel::pg::Pg>
+    for McpObservabilityTool
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        out.write_all(self.as_str().as_bytes())?;
+        Ok(diesel::serialize::IsNull::No)
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::McpObservabilityTool, diesel::pg::Pg>
+    for McpObservabilityTool
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let text = std::str::from_utf8(bytes.as_bytes())?;
+        text.parse::<Self>().map_err(Into::into)
+    }
+}
+
 const fn is_mcp_token_name(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes.len() > MCP_TOKEN_NAME_SIZE_MAX {

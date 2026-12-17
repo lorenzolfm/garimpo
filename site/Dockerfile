@@ -4,7 +4,5 @@ COPY --chown=101:101 --chmod=0444 index.html /usr/share/nginx/html/index.html
 COPY --chown=101:101 --chmod=0444 styles.css /usr/share/nginx/html/styles.css
 COPY --chown=101:101 --chmod=0444 app.js /usr/share/nginx/html/app.js
 COPY --chown=101:101 --chmod=0444 favicon.svg /usr/share/nginx/html/favicon.svg
-COPY --chown=101:101 --chmod=0444 fonts/geist-latin.woff2 /usr/share/nginx/html/fonts/geist-latin.woff2
-COPY --chown=101:101 --chmod=0444 fonts/geist-mono-latin.woff2 /usr/share/nginx/html/fonts/geist-mono-latin.woff2
-COPY --chown=101:101 --chmod=0444 fonts/instrument-serif-regular.woff2 /usr/share/nginx/html/fonts/instrument-serif-regular.woff2
-COPY --chown=101:101 --chmod=0444 fonts/instrument-serif-italic.woff2 /usr/share/nginx/html/fonts/instrument-serif-italic.woff2
+COPY --chown=101:101 --chmod=0444 mine.webp /usr/share/nginx/html/mine.webp
+COPY --chmod=a=rX fonts/*.woff2 /usr/share/nginx/html/fonts/
