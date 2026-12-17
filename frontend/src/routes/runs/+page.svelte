@@ -25,6 +25,9 @@
   import type { PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
+  const SHADOW_MODE_HINT =
+    "Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating " +
+    "projects.";
 
   const runColumns: DataTableColumns = [
     { label: "run" },
@@ -61,7 +64,9 @@
       !data.projects.some((project) => project.id === data.filters.projectId),
   );
   const activeProjectSlug = $derived(
-    data.filters.projectId !== null ? (data.slugs[data.filters.projectId] ?? null) : null,
+    data.filters.projectId !== null
+      ? (data.projectSummaries[data.filters.projectId]?.slug ?? null)
+      : null,
   );
 
   function runsUrl(next: {
@@ -320,6 +325,7 @@
     {:else}
       <DataTable caption="Runs" columns={runColumns} density="compact">
         {#each visibleRuns as run (run.id)}
+          {@const project = data.projectSummaries[run.projectId]}
           <tr class="transition-colors hover:bg-surface-subtle">
             <td class="px-4 py-2.5 font-mono">
               <a
@@ -339,7 +345,18 @@
               />
             </td>
             <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
-              {data.slugs[run.projectId] ?? run.projectId}
+              <span class="inline-flex items-center gap-1.5">
+                <span>{project?.slug ?? run.projectId}</span>
+                {#if project?.mode === "shadow"}
+                  <span
+                    title={SHADOW_MODE_HINT}
+                    class="rounded-control border border-status-info-border bg-status-info-bg
+                           px-1.5 py-0.5 font-mono text-[10px] uppercase text-status-info-text"
+                  >
+                    shadow
+                  </span>
+                {/if}
+              </span>
             </td>
             <td class="px-4 py-2.5 font-mono text-xs text-fg-primary">
               {run.refName.replace(/^refs\/heads\//, "")}

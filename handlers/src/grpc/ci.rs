@@ -489,6 +489,7 @@ fn proto_project(
         last_run_has_x86_64_linux_checks,
         mode: mode.into(),
         cache_name: project.cache_name.as_ref().map(|name| name.as_str().to_owned()),
+        default_branch: (*project.default_branch).to_owned(),
     }
 }
 
@@ -2404,13 +2405,40 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .map(database::types::nix_cache::NixCacheName::parse)
             .transpose()
             .map_err(|error| tonic::Status::invalid_argument(format!("cache_name: {error}")))?;
+        let mode = match request.mode {
+            Some(crate::proto::ProjectMode::Shadow) => Some(database::types::ProjectMode::Shadow),
+            Some(crate::proto::ProjectMode::Gate) => Some(database::types::ProjectMode::Gate),
+            Some(crate::proto::ProjectMode::Unspecified) | None => None,
+        };
+        let default_branch = request
+            .default_branch
+            .map(|raw| {
+                let branch = raw.trim();
+                let invalid =
+                    || tonic::Status::invalid_argument("default_branch: invalid branch name");
+                database::types::GitRefName::try_from(format!("refs/heads/{branch}"))
+                    .map_err(|_| invalid())?;
+                if branch.starts_with('-')
+                    || branch.ends_with('.')
+                    || branch
+                        .split('/')
+                        .any(|part| part.starts_with('.') || part.as_bytes().ends_with(b".lock"))
+                {
+                    return Err(invalid());
+                }
+                database::types::NonEmptyText::try_from(branch.to_owned()).map_err(|_| invalid())
+            })
+            .transpose()?;
         let input = database::queries::ci_projects::UpsertProjectInput {
             slug,
             github_owner,
             github_repo,
             github_repo_id,
             installation_id,
+            default_branch,
+            create_only: request.create_only,
             visibility,
+            mode,
             trust_policy,
             default_labels,
             config_override_toml,
@@ -2425,6 +2453,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 Ok(tonic::Response::new(crate::proto::UpsertProjectResponse {
                     project: Some(proto_project(&project, None)),
                 }))
+            },
+            database::queries::ci_projects::UpsertProjectOutcome::SlugConflict => {
+                Err(tonic::Status::already_exists("project slug is taken; choose another slug"))
             },
             database::queries::ci_projects::UpsertProjectOutcome::RepoConflict => {
                 Err(tonic::Status::already_exists(

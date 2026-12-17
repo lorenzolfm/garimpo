@@ -941,6 +941,9 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
             config_override_toml: None,
             enabled: true,
             cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()
@@ -1223,6 +1226,9 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
             config_override_toml: None,
             enabled: true,
             cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()
@@ -1439,6 +1445,9 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
             config_override_toml: None,
             enabled: true,
             cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()

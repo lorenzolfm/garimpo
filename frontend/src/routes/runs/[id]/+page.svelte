@@ -459,6 +459,15 @@
       )}
       {#if run.cancelReason}· cancel reason: {runCancelReasonLabel(run.cancelReason)}{/if}
     </span>
+    {#if data.project?.mode === "shadow"}
+      <span
+        class="mt-2 inline-block rounded-control border border-status-info-border
+               bg-status-info-bg px-2.5 py-1 text-xs text-status-info-text"
+      >
+        Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating
+        projects.
+      </span>
+    {/if}
 
     {#snippet status()}
       <div class="flex flex-wrap items-center gap-3">
@@ -466,6 +475,9 @@
           tone={runTone}
           label={incomplete ? jobStateLabel("incomplete") : runStateLabel(run.state)}
         />
+        {#if data.project?.mode === "shadow"}
+          <StatusBadge tone="info" label="shadow" size="sm" live={false} />
+        {/if}
         {#if connection === "ended"}
           <span class="font-mono text-xs text-fg-muted">stream ended</span>
         {:else if connection === "disconnected"}

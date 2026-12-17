@@ -202,7 +202,7 @@ describe("runs page rendering", () => {
         data: {
           pageTitle: "Runs",
           runs: [sampleRunView("2"), sampleRunView("1")],
-          slugs: { 1: "garimpo" },
+          projectSummaries: { 1: { slug: "garimpo", mode: "gate" } },
           projects: [],
           filters: { projectId: null, state: null },
           show: 100,
@@ -221,7 +221,7 @@ describe("runs page rendering", () => {
         data: {
           pageTitle: "Runs",
           runs: [sampleRunView("2"), sampleRunView("1")],
-          slugs: { 1: "garimpo" },
+          projectSummaries: { 1: { slug: "garimpo", mode: "gate" } },
           projects: [],
           filters: { projectId: null, state: null },
           show: RUNS_SHOW_MAX,
@@ -241,7 +241,7 @@ describe("runs page rendering", () => {
         data: {
           pageTitle: "Runs",
           runs: [sampleRunView("1")],
-          slugs: { 1: "garimpo" },
+          projectSummaries: { 1: { slug: "garimpo", mode: "gate" } },
           projects: [],
           filters: { projectId: null, state: null },
           show: 100,
@@ -257,7 +257,7 @@ describe("runs page rendering", () => {
         data: {
           pageTitle: "Runs",
           runs: [sampleRunView("2"), sampleRunView("1")],
-          slugs: { 1: "garimpo" },
+          projectSummaries: { 1: { slug: "garimpo", mode: "gate" } },
           projects: [],
           filters: { projectId: null, state: null },
           show: 100,

@@ -502,7 +502,7 @@ describe("runs route accessibility", () => {
           problem: null,
           show: 50,
           paging: { state: "complete" },
-          slugs: { 1: "garimpo" },
+          projectSummaries: { 1: { slug: "garimpo", mode: "gate" } },
           projects: [],
           filters: { projectId: null, state: null },
           runs: [
@@ -570,6 +570,7 @@ describe("projects route accessibility", () => {
               repository: "lorenzolfm/garimpo",
               githubRepoId: "1001",
               visibility: "public",
+              defaultBranch: "main",
               mode: "gate",
               labels: ["nix"],
               trustedAuthors: ["lorenzolfm"],
@@ -586,6 +587,7 @@ describe("projects route accessibility", () => {
               repository: "lorenzolfm/elo",
               githubRepoId: "1002",
               visibility: "public",
+              defaultBranch: "main",
               mode: "gate",
               labels: [],
               trustedAuthors: ["lorenzolfm"],
@@ -603,8 +605,13 @@ describe("projects route accessibility", () => {
     });
 
     const fieldsets = extractElements(body, "fieldset");
-    assert.equal(fieldsets.length, 2, "expected one run fieldset per project");
+    assert.equal(
+      fieldsets.length,
+      3,
+      "expected one run fieldset per project plus local project mode fieldset",
+    );
     assertProjectFieldset(fieldsets[0], "garimpo");
     assertProjectFieldset(fieldsets[1], "elo");
+    assert.match(fieldsets[2], /<legend[^>]*>Mode<\/legend>/);
   });
 });

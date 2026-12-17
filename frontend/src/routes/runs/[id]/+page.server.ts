@@ -6,6 +6,7 @@ import {
   listProjects,
   listWorkers,
   parseId,
+  projectMode,
   runView,
 } from "$lib/server/ci";
 import { mutationReports } from "$lib/server/mutants";
@@ -68,7 +69,11 @@ export const load: PageServerLoad = async ({ params, url }) => {
       project:
         project === undefined
           ? null
-          : { slug: project.slug, repository: `${project.githubOwner}/${project.githubRepo}` },
+          : {
+              slug: project.slug,
+              repository: `${project.githubOwner}/${project.githubRepo}`,
+              mode: projectMode(project.mode),
+            },
     };
   } catch (caught) {
     if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {

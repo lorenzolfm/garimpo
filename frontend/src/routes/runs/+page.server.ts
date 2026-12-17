@@ -5,7 +5,15 @@ import {
   type RunStateFilter,
   type RunsPaging,
 } from "$lib/runs";
-import { collectRunsPages, grpcProblem, listProjects, parseId, runView } from "$lib/server/ci";
+import {
+  collectRunsPages,
+  grpcProblem,
+  listProjects,
+  mapProjectSummaries,
+  parseId,
+  runView,
+  type ProjectSummary,
+} from "$lib/server/ci";
 import { control, invariant, unary } from "$lib/server/grpc";
 import type { Project } from "$lib/proto/garimpo/v1/types";
 import type { PageServerLoad } from "./$types";
@@ -22,15 +30,13 @@ export type RunsFilters = {
 
 function projectMetadata(listed: readonly Project[]): {
   projects: ProjectOption[];
-  slugs: Record<string, string>;
+  projectSummaries: Record<string, ProjectSummary>;
 } {
   const projects: ProjectOption[] = listed
     .map((project) => ({ id: project.id.toString(), slug: project.slug }))
     .sort((a, b) => a.slug.localeCompare(b.slug));
-  const slugs: Record<string, string> = Object.fromEntries(
-    projects.map((project) => [project.id, project.slug]),
-  );
-  return { projects, slugs };
+  const projectSummaries = mapProjectSummaries(listed);
+  return { projects, projectSummaries };
 }
 
 export const load: PageServerLoad = async ({ depends, url }) => {
@@ -80,11 +86,11 @@ export const load: PageServerLoad = async ({ depends, url }) => {
         );
       }
     }
-    const { projects, slugs } = projectMetadata(listed);
+    const { projects, projectSummaries } = projectMetadata(listed);
     const paging: RunsPaging = runsPaging(show, hasOlder);
     return {
       runs: runs.map(runView),
-      slugs,
+      projectSummaries,
       projects,
       filters,
       show,
@@ -94,11 +100,11 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     };
   } catch (caught) {
     console.error("ListRuns failed:", caught);
-    const slugs: Record<string, string> = {};
+    const projectSummaries: Record<string, ProjectSummary> = {};
     const projects: ProjectOption[] = [];
     return {
       runs: [],
-      slugs,
+      projectSummaries,
       projects,
       filters,
       show,

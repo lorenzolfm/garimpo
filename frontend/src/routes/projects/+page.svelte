@@ -1,6 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import {
     AlertBanner,
     Button,
@@ -22,7 +22,23 @@
   } from "$lib/projects";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
+  const SHADOW_MODE_HINT =
+    "Shadow mode: posts neutral GitHub checks immediately and yields worker priority to gating " +
+    "projects.";
+
   let { data, form }: { data: PageData; form: ActionData } = $props();
+
+  const initialUpsert = untrack(() => (form?.action === "upsert" ? form.values : null));
+
+  const initialAdvanced = untrack(
+    () =>
+      form?.action === "upsert" &&
+      Boolean(
+        form.advancedNeeded ||
+        (form.values?.repoId && form.values.repoId.length > 0) ||
+        (form.values?.installationId && form.values.installationId.length > 0),
+      ),
+  );
 
   type Pending = { action: "run"; projectId: string } | { action: "upsert" };
   let pending = $state<Pending | null>(null);
@@ -45,11 +61,75 @@
     };
   }
 
-  let upsertOpen = $derived(form?.action === "upsert" && Boolean(form.problem));
   let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
+  let localFormOpen = $state(
+    initialUpsert !== null || untrack(() => form?.action === "upsert" && Boolean(form.problem)),
+  );
+  let advancedOpen = $state(initialAdvanced);
+  let localFormDetails = $state<HTMLDetailsElement | undefined>(undefined);
+  let slugValue = $state(initialUpsert?.slug ?? "");
+  let ownerValue = $state(initialUpsert?.owner ?? "");
+  let repoValue = $state(initialUpsert?.repo ?? "");
+  let repoIdValue = $state(initialUpsert?.repoId ?? "");
+  let installationIdValue = $state(initialUpsert?.installationId ?? "");
+  let defaultBranchValue = $state(initialUpsert?.defaultBranch ?? "main");
+  let isPrivateValue = $state(initialUpsert?.isPrivate ?? false);
+  let createOnly = $state(initialUpsert?.createOnly ?? false);
+  let modeValue = $state<"gate" | "shadow">(initialUpsert?.mode ?? "gate");
   let invisibleDeclared = $derived(
     data.projects.filter((project) => project.enabled && !project.appVisible),
   );
+
+  $effect(() => {
+    if (form?.action === "upsert") {
+      if (form.problem) {
+        localFormOpen = true;
+      }
+      if (form.values) {
+        localFormOpen = true;
+        advancedOpen = Boolean(
+          form.advancedNeeded ||
+          form.values.repoId.length > 0 ||
+          form.values.installationId.length > 0,
+        );
+        slugValue = form.values.slug;
+        ownerValue = form.values.owner;
+        repoValue = form.values.repo;
+        repoIdValue = form.values.repoId;
+        installationIdValue = form.values.installationId;
+        defaultBranchValue = form.values.defaultBranch ?? "main";
+        isPrivateValue = form.values.isPrivate;
+        modeValue = form.values.mode ?? "gate";
+        createOnly = form.values.createOnly;
+      }
+    }
+  });
+
+  function prefillLocalForm(repo: {
+    suggestedSlug: string;
+    githubOwner: string;
+    githubRepo: string;
+    githubRepoId: string;
+    installationId: string;
+    defaultBranch: string;
+    visibility: string;
+  }) {
+    createOnly = true;
+    modeValue = "gate";
+    slugValue = repo.suggestedSlug;
+    ownerValue = repo.githubOwner;
+    repoValue = repo.githubRepo;
+    repoIdValue = repo.githubRepoId;
+    installationIdValue = repo.installationId;
+    defaultBranchValue = repo.defaultBranch || "main";
+    isPrivateValue = repo.visibility === "private";
+    localFormOpen = true;
+    advancedOpen = true;
+    queueMicrotask(() => {
+      localFormDetails?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      localFormDetails?.querySelector<HTMLInputElement>("#project-slug")?.focus();
+    });
+  }
 
   const copyController = createCopyController({
     flushTick: () => tick(),
@@ -66,15 +146,6 @@
   function copySnippet(repository: string, snippet: string) {
     void copyController.copy(repository, snippet);
   }
-  const upsertValues = $derived(form?.action === "upsert" ? form.values : null);
-  const showAdvanced = $derived(
-    form?.action === "upsert" &&
-      Boolean(
-        form.advancedNeeded ||
-        (form.values?.repoId && form.values.repoId.length > 0) ||
-        (form.values?.installationId && form.values.installationId.length > 0),
-      ),
-  );
 </script>
 
 <div class="space-y-6">
@@ -150,7 +221,9 @@
                   </a>
                   <StatusBadge tone={status.tone} label={status.label} size="sm" live={false} />
                   {#if project.mode === "shadow"}
-                    <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
+                    <span title={SHADOW_MODE_HINT} class="inline-flex">
+                      <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
+                    </span>
                   {/if}
                   <a
                     href={`/projects/${project.slug}/fuzzing`}
@@ -189,6 +262,15 @@
                     </span>
                   {/if}
                 </div>
+                {#if project.mode === "shadow"}
+                  <p
+                    class="inline-block rounded-control border border-status-info-border
+                           bg-status-info-bg px-2.5 py-1 text-[11px] text-status-info-text"
+                  >
+                    Shadow mode: posts neutral GitHub checks immediately and yields worker priority
+                    to gating projects.
+                  </p>
+                {/if}
                 {#if status.kind === "app_access_needed"}
                   <p class="text-xs text-status-error-text">
                     Install the GitHub App on
@@ -220,8 +302,8 @@
                     name="branch"
                     label="Branch"
                     defaultValue={form?.action === "run" && form.projectId === project.id
-                      ? (form.values?.branch ?? "main")
-                      : "main"}
+                      ? (form.values?.branch ?? (project.defaultBranch || "main"))
+                      : project.defaultBranch || "main"}
                     required
                     size="sm"
                     mono
@@ -271,7 +353,7 @@
         <code class="font-mono text-fg-primary">projects.toml</code>. Config stays in git. Paste an
         entry into the
         <code class="font-mono text-fg-primary">projects.toml</code>
-        repository to onboard it.
+        repository to onboard it, or use the local form below.
       </p>
     </div>
 
@@ -314,15 +396,26 @@
                       <StatusBadge tone="neutral" label="archived" size="sm" live={false} />
                     {/if}
                   </div>
-                  <Button
-                    type="button"
-                    variant={copyButtonVariant(copyFeedback, repo.repository)}
-                    size="sm"
-                    aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
-                    onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
-                  >
-                    {copyButtonLabel(copyFeedback, repo.repository)}
-                  </Button>
+                  <div class="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={pending !== null}
+                      onclick={() => prefillLocalForm(repo)}
+                    >
+                      Use in local form
+                    </Button>
+                    <Button
+                      type="button"
+                      variant={copyButtonVariant(copyFeedback, repo.repository)}
+                      size="sm"
+                      aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
+                      onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
+                    >
+                      {copyButtonLabel(copyFeedback, repo.repository)}
+                    </Button>
+                  </div>
                 </div>
                 <pre
                   class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3
@@ -341,7 +434,7 @@
   </div>
 
   <SurfaceCard as="section" padding="sm">
-    <details bind:open={upsertOpen}>
+    <details bind:this={localFormDetails} bind:open={localFormOpen}>
       <summary class="cursor-pointer text-sm font-medium text-fg-primary">
         Add or update a local project
       </summary>
@@ -355,6 +448,13 @@
         class="mt-4 space-y-4"
         use:enhance={submit({ action: "upsert" })}
       >
+        {#if createOnly}
+          <input type="hidden" name="createOnly" value="on" />
+          <p class="text-xs text-fg-secondary">
+            Creating a new project. Choose an unused slug.
+            <a class="underline" href="/projects" data-sveltekit-reload>Clear form</a>
+          </p>
+        {/if}
         <div class="grid gap-3 sm:grid-cols-2">
           <TextInput
             id="project-slug"
@@ -362,7 +462,7 @@
             label="Project slug"
             required
             placeholder="my-service"
-            value={upsertValues?.slug ?? ""}
+            bind:value={slugValue}
             size="sm"
             mono
           />
@@ -372,7 +472,7 @@
             label="GitHub owner"
             required
             placeholder="lorenzolfm"
-            value={upsertValues?.owner ?? ""}
+            bind:value={ownerValue}
             size="sm"
             mono
           />
@@ -382,20 +482,84 @@
             label="Repository name"
             required
             placeholder="garimpo-docs"
-            value={upsertValues?.repo ?? ""}
+            bind:value={repoValue}
             size="sm"
             mono
           />
-          <label class="flex items-center gap-2 self-end pb-1.5 text-xs text-fg-secondary">
+          <TextInput
+            id="project-default-branch"
+            name="defaultBranch"
+            label="Default branch"
+            required
+            placeholder="main"
+            bind:value={defaultBranchValue}
+            size="sm"
+            mono
+          />
+          <label class="flex items-center gap-2 text-xs text-fg-secondary sm:col-span-2">
             <input
               type="checkbox"
               name="private"
-              checked={upsertValues?.isPrivate ?? false}
+              bind:checked={isPrivateValue}
               class="accent-accent"
             />
             Private repository
           </label>
         </div>
+
+        <fieldset class="space-y-2">
+          <legend class="text-xs text-fg-secondary">Mode</legend>
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label
+              class={`cursor-pointer rounded-card border p-3 transition-colors
+                      focus-within:outline-2 focus-within:outline-accent ${
+                        modeValue === "gate"
+                          ? "border-accent/70 bg-accent/10"
+                          : "border-border-subtle bg-canvas hover:border-border-default " +
+                            "hover:bg-surface-subtle"
+                      }`}
+            >
+              <input type="radio" name="mode" value="gate" bind:group={modeValue} class="sr-only" />
+              <span
+                class={`block font-mono text-xs font-semibold ${
+                  modeValue === "gate" ? "text-accent" : "text-fg-primary"
+                }`}
+              >
+                Gate (default)
+              </span>
+              <span class="mt-1 block text-xs text-fg-secondary">
+                Blocks PR checks and gets priority worker leases.
+              </span>
+            </label>
+            <label
+              class={`cursor-pointer rounded-card border p-3 transition-colors
+                      focus-within:outline-2 focus-within:outline-accent ${
+                        modeValue === "shadow"
+                          ? "border-status-info-border bg-status-info-bg"
+                          : "border-border-subtle bg-canvas hover:border-border-default " +
+                            "hover:bg-surface-subtle"
+                      }`}
+            >
+              <input
+                type="radio"
+                name="mode"
+                value="shadow"
+                bind:group={modeValue}
+                class="sr-only"
+              />
+              <span
+                class={`block font-mono text-xs font-semibold ${
+                  modeValue === "shadow" ? "text-status-info-text" : "text-fg-primary"
+                }`}
+              >
+                Shadow
+              </span>
+              <span class="mt-1 block text-xs text-fg-secondary">
+                Posts neutral checks immediately and yields worker priority.
+              </span>
+            </label>
+          </div>
+        </fieldset>
 
         <p class="text-xs text-fg-muted">
           For new projects, enter the GitHub App installation ID under Advanced. Public repository
@@ -403,7 +567,7 @@
           trust policy "trusted authors only: the owner, no forks".
         </p>
 
-        <details class="border-t border-border-subtle pt-3" open={showAdvanced}>
+        <details class="border-t border-border-subtle pt-3" bind:open={advancedOpen}>
           <summary
             class="cursor-pointer text-xs font-medium text-fg-secondary hover:text-fg-primary"
           >
@@ -416,7 +580,7 @@
               label="Repository ID"
               inputmode="numeric"
               placeholder="e.g. 849201924"
-              value={upsertValues?.repoId ?? ""}
+              bind:value={repoIdValue}
               size="sm"
               mono
             />
@@ -426,7 +590,7 @@
               label="Installation ID"
               inputmode="numeric"
               placeholder="e.g. 51209481"
-              value={upsertValues?.installationId ?? ""}
+              bind:value={installationIdValue}
               size="sm"
               mono
             />

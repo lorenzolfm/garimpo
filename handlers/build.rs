@@ -380,9 +380,15 @@ fn whole_package(
                         Value::Message(name.to_owned())
                     }
                 },
-                prost_types::field_descriptor_proto::Type::Enum
-                | prost_types::field_descriptor_proto::Type::Group => {
-                    let said = format!("{}: a request holds no enum or group", field.name());
+                prost_types::field_descriptor_proto::Type::Enum => {
+                    let Some(name) = paths.local(field.type_name()) else {
+                        let package = paths.package;
+                        return Err(format!("{}: an enum of {package}", field.name()).into());
+                    };
+                    Value::Enum(name.to_owned())
+                },
+                prost_types::field_descriptor_proto::Type::Group => {
+                    let said = format!("{}: a request holds no group", field.name());
                     return Err(said.into());
                 },
             };
@@ -479,6 +485,7 @@ enum Value {
     Empty,
     WellKnown(&'static str),
     Message(String),
+    Enum(String),
 }
 
 impl Value {
@@ -487,6 +494,7 @@ impl Value {
             Self::Scalar(rust) | Self::WellKnown(rust) => (*rust).to_owned(),
             Self::Empty => "()".to_owned(),
             Self::Message(name) => format!("{}::{name}", paths.whole),
+            Self::Enum(name) => format!("{}::{name}", paths.proto),
         }
     }
 }
@@ -604,6 +612,29 @@ fn whole_impl(out: &mut String, paths: &Paths<'_>, described: &Described<'_>) ->
                 let set = format!("{HELPERS}::required({rust_name}, \"{proto_name}\")?");
                 format!("{rust_name}: {}?", within(&set, proto_name))
             },
+            Value::Enum(enum_name) if field.proto3_optional() => {
+                let err = format!(
+                    "{HELPERS}::Unset::new(\"{proto_name}\", \"a request sets a known value\")"
+                );
+                let parsed = format!("{proto}::{enum_name}::try_from(value).map_err(|_| {err})");
+                format!("{rust_name}: {rust_name}.map(|value| {parsed}).transpose()?")
+            },
+            Value::Enum(enum_name) if repeated(field) => {
+                let err = format!(
+                    "{HELPERS}::Unset::new(\"{proto_name}\", \"a request sets a known value\")"
+                );
+                let parsed = format!("{proto}::{enum_name}::try_from(value).map_err(|_| {err})");
+                let all = "collect::<Result<Vec<_>, _>>()?";
+                format!("{rust_name}: {rust_name}.into_iter().map(|value| {parsed}).{all}")
+            },
+            Value::Enum(enum_name) => {
+                let err = format!(
+                    "{HELPERS}::Unset::new(\"{proto_name}\", \"a request sets a known value\")"
+                );
+                format!(
+                    "{rust_name}: {proto}::{enum_name}::try_from({rust_name}).map_err(|_| {err})?"
+                )
+            },
         };
         writeln!(out, "            {made},")?;
     }
@@ -618,6 +649,16 @@ fn whole_impl(out: &mut String, paths: &Paths<'_>, described: &Described<'_>) ->
                 Value::Scalar(_) | Value::WellKnown(_) => ("value".to_owned(), "value".to_owned()),
                 Value::Message(_) => {
                     ("value".to_owned(), format!("{}?", within("value", field.name())))
+                },
+                Value::Enum(enum_name) => {
+                    let err = format!(
+                        "{HELPERS}::Unset::new(\"{}\", \"a request sets a known value\")",
+                        field.name()
+                    );
+                    (
+                        "value".to_owned(),
+                        format!("{proto}::{enum_name}::try_from(value).map_err(|_| {err})?"),
+                    )
                 },
             };
             let from = format!("{proto}::{module}::{enum_name}::{arm}({bound})");

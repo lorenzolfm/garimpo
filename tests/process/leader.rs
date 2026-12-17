@@ -566,6 +566,9 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
             config_override_toml: None,
             enabled: true,
             cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
         })
         .await
         .unwrap()

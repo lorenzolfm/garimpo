@@ -136,7 +136,10 @@ pub struct UpsertProjectInput {
     pub github_repo: crate::types::GithubRepoName,
     pub github_repo_id: crate::types::PositiveBigint,
     pub installation_id: crate::types::PositiveBigint,
+    pub default_branch: Option<crate::types::NonEmptyText>,
+    pub create_only: bool,
     pub visibility: crate::types::ProjectVisibility,
+    pub mode: Option<crate::types::ProjectMode>,
     pub trust_policy: crate::types::ci::TrustPolicy,
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ConfigToml>,
@@ -149,6 +152,7 @@ pub struct UpsertProjectInput {
 pub enum UpsertProjectOutcome {
     Upserted(Box<Project>),
     RepoConflict,
+    SlugConflict,
     ManagedInGit,
 }
 
@@ -223,12 +227,14 @@ pub async fn upsert_project(
     }
     let now = connection.now();
     let public_id = crate::types::Uuidv7::new(now);
-    let default_branch =
-        crate::types::NonEmptyText::try_from("main".to_owned()).unwrap_or_else(|_| unreachable!());
     let trusted_authors_only = input.trust_policy.trusted_authors_only();
     let trusted_authors = input.trust_policy.stored_authors();
     let allow_forks = input.trust_policy.allow_forks();
-    let upsert = diesel::insert_into(crate::schema::projects::table)
+    let default_branch = input.default_branch.clone().unwrap_or_else(|| {
+        crate::types::NonEmptyText::try_from("main".to_owned()).unwrap_or_else(|_| unreachable!())
+    });
+    let mode = input.mode.unwrap_or(crate::types::ProjectMode::Gate);
+    let insert = diesel::insert_into(crate::schema::projects::table)
         .values((
             crate::schema::projects::public_id.eq(public_id),
             crate::schema::projects::slug.eq(&input.slug),
@@ -247,27 +253,43 @@ pub async fn upsert_project(
             crate::schema::projects::cache_name.eq(input.cache_name.as_ref()),
             crate::schema::projects::enabled.eq(input.enabled),
             crate::schema::projects::managed_in_git.eq(None::<crate::types::Tautology>),
-            crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Gate)),
+            crate::schema::projects::mode.eq(Some(mode)),
             crate::schema::projects::created_at.eq(now),
             crate::schema::projects::updated_at.eq(now),
         ))
-        .on_conflict(crate::schema::projects::slug)
-        .do_update()
-        .set((
-            crate::schema::projects::github_owner.eq(&input.github_owner),
-            crate::schema::projects::github_repo.eq(&input.github_repo),
-            crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)),
-            crate::schema::projects::installation_id.eq(Some(input.installation_id)),
-            crate::schema::projects::visibility.eq(input.visibility),
-            crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
-            crate::schema::projects::trusted_authors.eq(&trusted_authors),
-            crate::schema::projects::allow_forks.eq(allow_forks),
-            crate::schema::projects::default_labels.eq(&input.default_labels),
-            crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
-            crate::schema::projects::cache_name.eq(input.cache_name.as_ref()),
-            crate::schema::projects::enabled.eq(input.enabled),
-            crate::schema::projects::updated_at.eq(now),
-        ));
+        .on_conflict(crate::schema::projects::slug);
+    if input.create_only {
+        let row: Option<ProjectRow> = insert
+            .do_nothing()
+            .returning(ProjectRow::as_select())
+            .get_at_most_one(connection)
+            .await
+            .map_err(map_project_repo_conflict)?;
+        return match row {
+            Some(row) => Ok(UpsertProjectOutcome::Upserted(Box::new(Project::from_row(row)?))),
+            None => Ok(UpsertProjectOutcome::SlugConflict),
+        };
+    }
+    let upsert = insert.do_update().set((
+        crate::schema::projects::github_owner.eq(&input.github_owner),
+        crate::schema::projects::github_repo.eq(&input.github_repo),
+        crate::schema::projects::github_repo_id.eq(Some(input.github_repo_id)),
+        crate::schema::projects::installation_id.eq(Some(input.installation_id)),
+        input
+            .default_branch
+            .as_ref()
+            .map(|branch| crate::schema::projects::default_branch.eq(branch)),
+        crate::schema::projects::visibility.eq(input.visibility),
+        input.mode.map(|mode| crate::schema::projects::mode.eq(Some(mode))),
+        crate::schema::projects::trusted_authors_only.eq(trusted_authors_only),
+        crate::schema::projects::trusted_authors.eq(&trusted_authors),
+        crate::schema::projects::allow_forks.eq(allow_forks),
+        crate::schema::projects::default_labels.eq(&input.default_labels),
+        crate::schema::projects::config_override_toml.eq(input.config_override_toml.as_ref()),
+        crate::schema::projects::cache_name.eq(input.cache_name.as_ref()),
+        crate::schema::projects::enabled.eq(input.enabled),
+        crate::schema::projects::updated_at.eq(now),
+    ));
     let row: Option<ProjectRow> = diesel::query_dsl::methods::FilterDsl::filter(
         upsert,
         crate::schema::projects::managed_in_git.is_null(),
