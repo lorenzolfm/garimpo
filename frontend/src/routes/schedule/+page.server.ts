@@ -234,11 +234,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
   } catch (caught) {
     console.error("Loading schedule page failed:", caught);
     const { message } = scheduleProblem(caught);
-    const emptyPrefill: ScheduleQueryPrefill = {
-      openBooking: false,
-      projectPublicId: null,
-      kind: null,
-    };
+    const emptyPrefill: ScheduleQueryPrefill = { openBooking: false };
     return {
       problem: message,
       loadedAt: now.toISOString(),

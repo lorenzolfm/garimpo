@@ -117,6 +117,9 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
+    if (onClose !== undefined) {
+      return;
+    }
     if (event.key === "Escape" && confirmingCancel && pendingAction !== "cancel") {
       event.preventDefault();
       event.stopPropagation();
@@ -202,7 +205,14 @@
       data-sveltekit-reset="false"
       aria-label="Close slot details"
       onclick={(event) => {
-        if (onClose) {
+        if (
+          onClose &&
+          event.button === 0 &&
+          !event.metaKey &&
+          !event.ctrlKey &&
+          !event.shiftKey &&
+          !event.altKey
+        ) {
           event.preventDefault();
           onClose();
         }

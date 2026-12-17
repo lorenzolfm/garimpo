@@ -22,6 +22,7 @@
     checkBookingConflicts,
     enabledTargetsForKind,
     everyNightDays,
+    findWorkerByName,
     formatMinuteOfDay,
     formatSliceDuration,
     formatWorkerOptionLabel,
@@ -243,9 +244,7 @@
     buildMachineChoices(workers, [...existingSlots.map((slot) => slot.capacityUnit), capacityUnit]),
   );
 
-  const selectedWorker = $derived(
-    workers.find((worker) => worker.name === capacityUnit.trim()) ?? null,
-  );
+  const selectedWorker = $derived(findWorkerByName(workers, capacityUnit));
   const selectedWorkerBadges = $derived(workerMetadataBadges(selectedWorker));
   const selectedWorkerWarning = $derived(workerBookingWarning(selectedWorker, batchKind));
 
@@ -262,7 +261,7 @@
     const key = modeKey(mode, resetKey);
     if (key !== initializedKey) {
       initializedKey = key;
-      const next = resolveInitialState();
+      const next = untrack(resolveInitialState);
       projectPublicId = next.projectPublicId;
       batchKind = next.batchKind;
       capacityUnit = next.capacityUnit;
@@ -498,7 +497,12 @@
             {#if machineChoices.length > 0}
               <button
                 type="button"
-                onclick={() => (customMachineMode = !customMachineMode)}
+                onclick={() => {
+                  if (customMachineMode) {
+                    capacityUnit = capacityUnit.trim();
+                  }
+                  customMachineMode = !customMachineMode;
+                }}
                 class="text-[11px] text-accent underline underline-offset-2 hover:text-accent-hover"
               >
                 {customMachineMode ? "Pick paired" : "Type custom"}

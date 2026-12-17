@@ -26,7 +26,8 @@
     now: Date;
     selectedSlotId: string | null;
     slotHref: (slotPublicId: string) => string;
-    onSelectOpenSlot?: (dateKey: string, startMinute: number, trigger: HTMLElement) => void;
+    onSelectOpenSlot: (dateKey: string, startMinute: number, trigger: HTMLElement) => void;
+    onSelectSlot?: (trigger: HTMLElement) => void;
   }
 
   const HOUR_HEIGHT_PX = 36;
@@ -42,6 +43,7 @@
     selectedSlotId,
     slotHref,
     onSelectOpenSlot,
+    onSelectSlot,
   }: Props = $props();
 
   const days = $derived(weekDateKeys(weekStart));
@@ -51,13 +53,12 @@
 
   let focusedDayIndex = $state(0);
   let focusedHourIndex = $state(0);
-  const cellButtons: Array<HTMLButtonElement | undefined> = [];
-
-  function cellIndex(dayIndex: number, hourIndex: number): number {
-    return dayIndex * CALENDAR_HOURS.length + hourIndex;
-  }
+  let gridContainer = $state<HTMLDivElement | undefined>(undefined);
 
   function handleCellKeydown(dayIndex: number, hourIndex: number, event: KeyboardEvent) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+      return;
+    }
     const next = nextGridCell(dayIndex, hourIndex, event.key, days.length, CALENDAR_HOURS.length);
     if (!next) {
       return;
@@ -65,7 +66,13 @@
     event.preventDefault();
     focusedDayIndex = next.dayIndex;
     focusedHourIndex = next.hourIndex;
-    cellButtons[cellIndex(next.dayIndex, next.hourIndex)]?.focus();
+    const targetDate = days[next.dayIndex];
+    const targetHour = CALENDAR_HOURS[next.hourIndex];
+    gridContainer
+      ?.querySelector<HTMLButtonElement>(
+        `button[data-date="${targetDate}"][data-hour="${targetHour}"]`,
+      )
+      ?.focus();
   }
 
   function segmentStyle(segment: SlotCalendarSegment): string {
@@ -130,7 +137,7 @@
       {/each}
     </div>
 
-    <div class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))]">
+    <div bind:this={gridContainer} class="grid grid-cols-[3.5rem_repeat(7,minmax(0,1fr))]">
       <div class="relative bg-surface-subtle" style={`height: ${DAY_HEIGHT_PX}px;`}>
         {#each HOUR_MARKS as hour (hour)}
           <div
@@ -155,7 +162,6 @@
             {@const startMinute = gridCellStartMinute(hour)}
             {@const isFocusedCell = dayIndex === focusedDayIndex && hourIndex === focusedHourIndex}
             <button
-              bind:this={cellButtons[cellIndex(dayIndex, hourIndex)]}
               type="button"
               tabindex={isFocusedCell ? 0 : -1}
               data-date={dateKey}
@@ -166,7 +172,7 @@
                 focusedHourIndex = hourIndex;
               }}
               onkeydown={(event) => handleCellKeydown(dayIndex, hourIndex, event)}
-              onclick={(event) => onSelectOpenSlot?.(dateKey, startMinute, event.currentTarget)}
+              onclick={(event) => onSelectOpenSlot(dateKey, startMinute, event.currentTarget)}
               class={[
                 "absolute inset-x-0 z-10 cursor-pointer border-t text-left transition-colors ",
                 "hover:bg-accent/10 focus-visible:z-30 focus-visible:bg-accent/12",
@@ -200,6 +206,7 @@
               data-sveltekit-reset="false"
               aria-current={selected ? "true" : undefined}
               aria-label={blockAriaLabel(segment)}
+              onclick={(event) => onSelectSlot?.(event.currentTarget)}
               style={segmentStyle(segment)}
               class={[
                 "absolute z-20 flex flex-col justify-between overflow-hidden border px-2 py-1 ",
@@ -307,7 +314,7 @@
             type="button"
             aria-label={`Book slot on ${header.fullLabel}`}
             onclick={(event) =>
-              onSelectOpenSlot?.(dateKey, DEFAULT_MOBILE_BOOK_MINUTE, event.currentTarget)}
+              onSelectOpenSlot(dateKey, DEFAULT_MOBILE_BOOK_MINUTE, event.currentTarget)}
             class="inline-flex min-h-9 items-center rounded-control border border-border-default
                    bg-surface-elevated px-2.5 text-xs font-medium text-fg-primary transition-colors
                    hover:border-accent/60 hover:text-accent-hover"
@@ -337,6 +344,7 @@
                   data-sveltekit-reset="false"
                   aria-current={selected ? "true" : undefined}
                   aria-label={blockAriaLabel(segment)}
+                  onclick={(event) => onSelectSlot?.(event.currentTarget)}
                   class={[
                     "block min-h-11 rounded-md border px-3 py-2.5 transition-colors",
                     visual.blockClass,

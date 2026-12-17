@@ -1,3 +1,4 @@
+import type { WorkerStatusName } from "$lib/machines";
 import type {
   ListDomainProjectsResponse,
   ProjectWithTargets,
@@ -170,10 +171,25 @@ function projectScheduleOption(item: ProjectWithTargets): ProjectScheduleOption 
   };
 }
 
+function workerStatusName(status: WorkerStatus): WorkerStatusName {
+  switch (status) {
+    case WorkerStatus.ONLINE:
+      return "online";
+    case WorkerStatus.OFFLINE:
+      return "offline";
+    case WorkerStatus.DRAINING:
+      return "draining";
+    case WorkerStatus.REVOKED:
+      return "revoked";
+    default:
+      return "unknown";
+  }
+}
+
 function workerOption(worker: Worker): WorkerOption {
   return {
     name: worker.name,
-    status: enumName(WorkerStatus, worker.status),
+    status: workerStatusName(worker.status),
     arch: enumName(WorkerArch, worker.arch),
     fuzzCapable: worker.capabilities?.fuzz ?? false,
     paused: worker.paused,
