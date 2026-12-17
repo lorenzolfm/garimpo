@@ -51,6 +51,15 @@ Default-branch pushes still run CI and sync the manifest. A tag with the same na
 In `ci.toml`, use `when.event = ["tag"]` for tag steps and `when.event = ["push"]` for branch
 steps. To limit a step to particular tags, use a full ref such as `when.branch = ["refs/tags/v*"]`.
 
+Each step gets one attempt by default. Set `max_attempts` from 1 to 100 to retry failures and
+timeouts. The limit includes the first attempt. With `allow_failure = true`, an exhausted failure
+or timeout stays visible and counts as success for dependencies and the run.
+
+By default, `when.status = "on_success"` requires successful dependencies. Use `"on_failure"`
+to run after at least one dependency fails, or `"always"` to run after all dependencies finish
+regardless of outcome. A skipped failure hook does not trigger another failure hook. Branch and
+event filters still apply to the step and its dependencies.
+
 Pull requests report the aggregate check `garimpo / all`. Branch and tag pushes report
 `garimpo (push) / all`. Use the PR check for pull request rules. If two PRs share a head commit,
 the linked run shows the PR ref, and its `GetRun` response includes the base SHA. History steps

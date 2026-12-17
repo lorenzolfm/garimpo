@@ -843,6 +843,13 @@ pub struct StepConfig {
     pub sandbox: SandboxMode,
 }
 
+impl StepConfig {
+    pub(crate) fn matches_context(&self, context: &RunContext) -> bool {
+        self.when.matches(context)
+            && (self.when.status != StepWhenStatus::OnFailure || !self.needs.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CiConfig {
     pub nix: NixConfig,

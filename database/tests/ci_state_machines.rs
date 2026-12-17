@@ -6245,388 +6245,374 @@ async fn rerun_refuses_to_reopen_unleasable_dependency_graphs() {
     }
 }
 
+fn ci_step(
+    name: &str,
+    needs: Vec<&str>,
+    attempts: i16,
+    mut spec: serde_json::Value,
+) -> Result<database::queries::ci_runs::NewJobSpec, Box<dyn std::error::Error>> {
+    let mut job = job_spec(name, database::types::JobKind::Step, needs, attempts)?;
+    spec["ci_toml_step"] = serde_json::json!(name);
+    job.spec_json = database::types::ci::JobSpecJson::try_new(spec)?;
+    Ok(job)
+}
+
+async fn finish_step(
+    pool: &database::Pool,
+    worker: database::types::WorkerId,
+    lease: &database::queries::ci_runs::LeasedJob,
+    completion: database::queries::ci_runs::JobCompletion,
+) -> Result<database::queries::ci_runs::CompleteJobOutcome, database::Error> {
+    pool.write(async |connection| {
+        database::queries::ci_runs::complete_job(
+            connection,
+            worker,
+            lease.job.id,
+            lease.lease_id,
+            &completion,
+            None,
+        )
+        .await
+    })
+    .await
+}
+
 #[tokio::test]
-async fn step_retries_allow_failure_and_when_status_reconcile_correctly() {
+async fn step_retries_allow_failure_and_when_status_reconcile_correctly()
+-> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
-    let project = create_sample_project(&setup.database).await.unwrap();
-    let (worker, _) =
-        pair_named_worker(&setup.database, "step-worker", vec!["nix".to_owned()], 4).await.unwrap();
-    let lease_ttl =
-        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
-
-    let step_spec =
-        |name: &str, depends_on: Vec<&str>, max_attempts: i16, spec_json: serde_json::Value| {
-            let mut spec =
-                job_spec(name, database::types::JobKind::Step, depends_on, max_attempts).unwrap();
-            spec.spec_json = database::types::ci::JobSpecJson::try_new(spec_json).unwrap();
-            spec
-        };
-
-    let retry_run_input = database::queries::ci_runs::CreateRunInput {
-        project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
-        ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
-        head_sha: database::types::Commit::try_from("1".repeat(40)).unwrap(),
-        actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
-        jobs: vec![step_spec("flaky", vec![], 3, serde_json::json!({ "ci_toml_step": "flaky" }))],
-    };
-    let database::queries::ci_runs::CreateRunOutcome::Created(_) = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::create_run(connection, &retry_run_input).await
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected Created for retry run");
-    };
-
-    let database::queries::ci_runs::LeaseJobOutcome::Leased(attempt1) = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected attempt 1 lease");
-    };
-    assert_eq!(*attempt1.job.attempt, 1);
-
-    let fail_attempt1 = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::complete_job(
-                connection,
-                worker.id,
-                attempt1.job.id,
-                attempt1.lease_id,
-                &database::queries::ci_runs::JobCompletion::Failed {
-                    exit_code: std::num::NonZeroI32::new(1),
-                    summary_markdown: None,
-                },
-                None,
-            )
-            .await
-        })
-        .await
-        .unwrap();
-    let database::queries::ci_runs::CompleteJobOutcome::Requeued { job: requeued, run: mid_run } =
-        fail_attempt1
-    else {
-        panic!("expected Requeued for step attempt 1 of 3, got {fail_attempt1:?}");
-    };
-    assert_eq!(requeued.lifecycle.state(), database::types::JobState::Queued);
-    assert_eq!(mid_run.lifecycle.state(), database::types::RunState::Running);
-
-    let database::queries::ci_runs::LeaseJobOutcome::Leased(attempt2) = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected attempt 2 lease");
-    };
-    assert_eq!(*attempt2.job.attempt, 2);
-
-    drop(
-        setup
-            .database
-            .write(async |connection| {
-                database::queries::ci_runs::renew_lease(
-                    connection,
-                    worker.id,
-                    attempt2.job.id,
-                    attempt2.lease_id,
-                    lease_ttl,
-                    true,
-                )
-                .await
-            })
-            .await
-            .unwrap(),
-    );
-    let pass_attempt2 = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::complete_job(
-                connection,
-                worker.id,
-                attempt2.job.id,
-                attempt2.lease_id,
-                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
-                None,
-            )
-            .await
-        })
-        .await
-        .unwrap();
-    let database::queries::ci_runs::CompleteJobOutcome::Completed { run: retry_done, .. } =
-        pass_attempt2
-    else {
-        panic!("expected Completed on attempt 2, got {pass_attempt2:?}");
-    };
-    assert_eq!(retry_done.lifecycle.state(), database::types::RunState::Succeeded);
-
-    let allow_fail_input = database::queries::ci_runs::CreateRunInput {
-        project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
-        ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
-        head_sha: database::types::Commit::try_from("2".repeat(40)).unwrap(),
-        actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
-        jobs: vec![
-            step_spec(
-                "advisory",
-                vec![],
-                1,
-                serde_json::json!({ "ci_toml_step": "advisory", "allow_failure": true }),
-            ),
-            step_spec(
-                "downstream",
-                vec!["advisory"],
-                1,
-                serde_json::json!({ "ci_toml_step": "downstream" }),
-            ),
-            step_spec(
-                "on-fail",
-                vec!["advisory"],
-                1,
-                serde_json::json!({ "ci_toml_step": "on-fail", "when_status": "on_failure" }),
-            ),
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "retry", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(
+        database::queries::ci_runs::LEASE_TTL_DEFAULT,
+    )?;
+    let run = create_run_with_jobs(
+        pool,
+        project.id,
+        1,
+        vec![
+            ci_step("flaky", vec![], 3, serde_json::json!({}))?,
+            ci_step("report", vec!["flaky"], 1, serde_json::json!({"when_status":"on_failure"}))?,
+            ci_step("follow", vec!["report"], 1, serde_json::json!({}))?,
+            ci_step("nested", vec!["follow"], 1, serde_json::json!({"when_status":"on_failure"}))?,
+            ci_step("cleanup", vec!["nested"], 1, serde_json::json!({"when_status":"always"}))?,
         ],
+    )
+    .await?;
+    let first = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(*first.job.attempt, 1);
+    let failure = database::queries::ci_runs::JobCompletion::Failed {
+        exit_code: std::num::NonZeroI32::new(1),
+        summary_markdown: None,
     };
-    let database::queries::ci_runs::CreateRunOutcome::Created(_) = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::create_run(connection, &allow_fail_input).await
-        })
-        .await
-        .unwrap()
+    let database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run: active } =
+        finish_step(pool, worker.id, &first, failure.clone()).await?
     else {
-        panic!("expected Created for allow_failure run");
+        panic!("expected a retry");
     };
-
-    let database::queries::ci_runs::LeaseJobOutcome::Leased(adv_lease) = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected advisory lease");
-    };
-    assert_eq!(adv_lease.job.name.as_str(), "advisory");
-
-    let adv_done = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::complete_job(
-                connection,
-                worker.id,
-                adv_lease.job.id,
-                adv_lease.lease_id,
-                &database::queries::ci_runs::JobCompletion::Failed {
-                    exit_code: std::num::NonZeroI32::new(2),
-                    summary_markdown: None,
-                },
-                None,
-            )
-            .await
-        })
-        .await
-        .unwrap();
-    let database::queries::ci_runs::CompleteJobOutcome::Completed {
-        run: mid_adv_run,
-        cascaded,
-        ..
-    } = adv_done
-    else {
-        panic!("expected Completed for advisory");
-    };
-    assert_eq!(mid_adv_run.lifecycle.state(), database::types::RunState::Running);
-    assert_eq!(cascaded.len(), 1);
-    assert_eq!(cascaded[0].job_name.as_str(), "on-fail");
-
-    let database::queries::ci_runs::LeaseJobOutcome::Leased(down_lease) = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected downstream lease after allow_failure step");
-    };
-    assert_eq!(down_lease.job.name.as_str(), "downstream");
-
-    drop(
-        setup
-            .database
-            .write(async |connection| {
-                database::queries::ci_runs::renew_lease(
-                    connection,
-                    worker.id,
-                    down_lease.job.id,
-                    down_lease.lease_id,
-                    lease_ttl,
-                    true,
-                )
-                .await
-            })
-            .await
-            .unwrap(),
+    assert_eq!(job.lifecycle.state(), database::types::JobState::Queued);
+    assert_eq!(active.lifecycle.state(), database::types::RunState::Running);
+    let second = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(*second.job.attempt, 2);
+    assert_eq!(second.job.id, first.job.id);
+    assert!(second.lease_id > first.lease_id);
+    assert_eq!(
+        finish_step(pool, worker.id, &first, failure).await?,
+        database::queries::ci_runs::CompleteJobOutcome::StaleLease,
     );
-    let down_done = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::complete_job(
-                connection,
-                worker.id,
-                down_lease.job.id,
-                down_lease.lease_id,
-                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
-                None,
-            )
-            .await
-        })
-        .await
+    succeed_leased_job(pool, worker.id, second.job.id, second.lease_id, ttl).await?;
+    let cleanup = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(cleanup.job.name.as_str(), "cleanup");
+    succeed_leased_job(pool, worker.id, cleanup.job.id, cleanup.lease_id, ttl).await?;
+    let stored = pool
+        .read(async |connection| database::queries::ci_runs::get_run(connection, run.run.id).await)
+        .await?
         .unwrap();
-    let database::queries::ci_runs::CompleteJobOutcome::Completed { run: final_adv_run, .. } =
-        down_done
-    else {
-        panic!("expected Completed for downstream");
-    };
-    assert_eq!(final_adv_run.lifecycle.state(), database::types::RunState::Succeeded);
-
-    let hooks_fail_input = database::queries::ci_runs::CreateRunInput {
-        project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
-        ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
-        head_sha: database::types::Commit::try_from("3".repeat(40)).unwrap(),
-        actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
-        jobs: vec![
-            step_spec("test", vec![], 1, serde_json::json!({ "ci_toml_step": "test" })),
-            step_spec("deploy", vec!["test"], 1, serde_json::json!({ "ci_toml_step": "deploy" })),
-            step_spec(
-                "on-fail",
-                vec!["test"],
-                1,
-                serde_json::json!({ "ci_toml_step": "on-fail", "when_status": "on_failure" }),
-            ),
-            step_spec(
-                "cleanup",
-                vec!["test"],
-                1,
-                serde_json::json!({ "ci_toml_step": "cleanup", "when_status": "always" }),
-            ),
-        ],
-    };
-    let database::queries::ci_runs::CreateRunOutcome::Created(_) = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::create_run(connection, &hooks_fail_input).await
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected Created for hooks_fail run");
-    };
-
-    let database::queries::ci_runs::LeaseJobOutcome::Leased(test_lease) = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("expected test lease");
-    };
-    let test_failed = setup
-        .database
-        .write(async |connection| {
-            database::queries::ci_runs::complete_job(
-                connection,
-                worker.id,
-                test_lease.job.id,
-                test_lease.lease_id,
-                &database::queries::ci_runs::JobCompletion::Failed {
-                    exit_code: std::num::NonZeroI32::new(1),
-                    summary_markdown: None,
-                },
-                None,
-            )
-            .await
-        })
-        .await
-        .unwrap();
-    let database::queries::ci_runs::CompleteJobOutcome::Completed {
-        run: mid_hooks_run,
-        cascaded: hooks_cascaded,
-        ..
-    } = test_failed
-    else {
-        panic!("expected Completed for test");
-    };
-    assert_eq!(mid_hooks_run.lifecycle.state(), database::types::RunState::Running);
-    assert_eq!(hooks_cascaded.len(), 1);
-    assert_eq!(hooks_cascaded[0].job_name.as_str(), "deploy");
-
-    let mut hook_names = Vec::new();
-    let mut final_hooks_state = None;
-    for _ in 0..2 {
-        let database::queries::ci_runs::LeaseJobOutcome::Leased(hook_lease) = setup
-            .database
-            .write(async |connection| {
-                database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
-            })
-            .await
-            .unwrap()
-        else {
-            panic!("expected hook job to be leased after test failure");
-        };
-        hook_names.push(hook_lease.job.name.as_str().to_owned());
-        drop(
-            setup
-                .database
-                .write(async |connection| {
-                    database::queries::ci_runs::renew_lease(
-                        connection,
-                        worker.id,
-                        hook_lease.job.id,
-                        hook_lease.lease_id,
-                        lease_ttl,
-                        true,
-                    )
-                    .await
-                })
-                .await
-                .unwrap(),
-        );
-        let hook_done = setup
-            .database
-            .write(async |connection| {
-                database::queries::ci_runs::complete_job(
-                    connection,
-                    worker.id,
-                    hook_lease.job.id,
-                    hook_lease.lease_id,
-                    &database::queries::ci_runs::JobCompletion::Succeeded {
-                        summary_markdown: None,
-                    },
-                    None,
-                )
-                .await
-            })
-            .await
-            .unwrap();
-        if let database::queries::ci_runs::CompleteJobOutcome::Completed { run, .. } = hook_done {
-            final_hooks_state = Some(run.lifecycle.state());
-        }
+    assert_eq!(stored.run.lifecycle.state(), database::types::RunState::Succeeded);
+    for job in &stored.jobs[1..4] {
+        assert!(matches!(job.lifecycle, database::queries::ci_runs::JobLifecycle::Skipped { .. }));
+        assert_eq!(*job.attempt, 0);
     }
-    assert_eq!(hook_names, vec!["on-fail".to_owned(), "cleanup".to_owned()]);
-    assert_eq!(final_hooks_state, Some(database::types::RunState::Failed));
+    let failed_only = pool
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                run.run.id,
+                database::queries::ci_runs::RerunRunMode::FailedOnly,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(failed_only, database::queries::ci_runs::RerunRunOutcome::NoFailedJobs);
+
+    let all = pool
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                run.run.id,
+                database::queries::ci_runs::RerunRunMode::All,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(all, database::queries::ci_runs::RerunRunOutcome::Requeued(_)));
+    let last = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(*last.job.attempt, 3);
+    let timeout = database::queries::ci_runs::JobCompletion::TimedOut { summary_markdown: None };
+    let database::queries::ci_runs::CompleteJobOutcome::Completed { job, cascaded, .. } =
+        finish_step(pool, worker.id, &last, timeout).await?
+    else {
+        panic!("expected the final attempt to fail");
+    };
+    assert_eq!(cascaded, []);
+    assert_eq!(job.lifecycle.state(), database::types::JobState::TimedOut);
+    let report = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(report.job.name.as_str(), "report");
+    Ok(())
+}
+
+#[tokio::test]
+async fn allowed_failures_unblock_dependents_and_skip_hooks_only_after_exhaustion()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "advisory", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(
+        database::queries::ci_runs::LEASE_TTL_DEFAULT,
+    )?;
+    for (index, completion) in [
+        database::queries::ci_runs::JobCompletion::Failed {
+            exit_code: std::num::NonZeroI32::new(2),
+            summary_markdown: None,
+        },
+        database::queries::ci_runs::JobCompletion::TimedOut { summary_markdown: None },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = create_run_with_jobs(
+            pool,
+            project.id,
+            index + 1,
+            vec![
+                ci_step("advisory", vec![], 2, serde_json::json!({"allow_failure":true}))?,
+                ci_step("downstream", vec!["advisory"], 1, serde_json::json!({}))?,
+                ci_step(
+                    "on-fail",
+                    vec!["advisory"],
+                    1,
+                    serde_json::json!({"when_status":"on_failure"}),
+                )?,
+            ],
+        )
+        .await?;
+        let first = lease_ready_job(pool, worker.id, ttl).await?;
+        assert_eq!(first.job.name.as_str(), "advisory");
+        assert!(matches!(
+            finish_step(pool, worker.id, &first, completion.clone()).await?,
+            database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+        ));
+        let last = lease_ready_job(pool, worker.id, ttl).await?;
+        assert_eq!(last.job.id, first.job.id);
+        assert_eq!(*last.job.attempt, 2);
+        let database::queries::ci_runs::CompleteJobOutcome::Completed {
+            job,
+            run: active,
+            cascaded,
+        } = finish_step(pool, worker.id, &last, completion).await?
+        else {
+            panic!("expected the second attempt to be final");
+        };
+        assert!(job.is_allowed_failure());
+        assert_eq!(active.lifecycle.state(), database::types::RunState::Running);
+        assert_eq!(cascaded.len(), 1);
+        assert_eq!(cascaded[0].job_name.as_str(), "on-fail");
+        let downstream = lease_ready_job(pool, worker.id, ttl).await?;
+        assert_eq!(downstream.job.name.as_str(), "downstream");
+        succeed_leased_job(pool, worker.id, downstream.job.id, downstream.lease_id, ttl).await?;
+        let stored = pool
+            .read(async |connection| {
+                database::queries::ci_runs::get_run(connection, run.run.id).await
+            })
+            .await?
+            .unwrap();
+        assert_eq!(stored.run.lifecycle.state(), database::types::RunState::Succeeded);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn failure_hooks_wait_for_every_dependency_and_can_rerun_after_failure()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "hooks", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(
+        database::queries::ci_runs::LEASE_TTL_DEFAULT,
+    )?;
+    let run = create_run_with_jobs(
+        pool,
+        project.id,
+        3,
+        vec![
+            ci_step("test", vec![], 1, serde_json::json!({}))?,
+            ci_step("deploy", vec!["test"], 1, serde_json::json!({}))?,
+            ci_step("other", vec![], 1, serde_json::json!({}))?,
+            ci_step("skip", vec!["other"], 1, serde_json::json!({"when_status":"on_failure"}))?,
+            ci_step(
+                "on-fail",
+                vec!["skip", "test"],
+                1,
+                serde_json::json!({"when_status":"on_failure"}),
+            )?,
+            ci_step("cleanup", vec!["test"], 1, serde_json::json!({"when_status":"always"}))?,
+        ],
+    )
+    .await?;
+    let test = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(test.job.name.as_str(), "test");
+    let failure = database::queries::ci_runs::JobCompletion::Failed {
+        exit_code: std::num::NonZeroI32::new(1),
+        summary_markdown: None,
+    };
+    let database::queries::ci_runs::CompleteJobOutcome::Completed { run: active, cascaded, .. } =
+        finish_step(pool, worker.id, &test, failure.clone()).await?
+    else {
+        panic!("expected test failure");
+    };
+    assert_eq!(active.lifecycle.state(), database::types::RunState::Running);
+    assert_eq!(cascaded.len(), 1);
+    assert_eq!(cascaded[0].job_name.as_str(), "deploy");
+    let other = lease_ready_job(pool, worker.id, ttl).await?;
+    let cleanup = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(cleanup.job.name.as_str(), "cleanup");
+    succeed_leased_job(pool, worker.id, cleanup.job.id, cleanup.lease_id, ttl).await?;
+    succeed_leased_job(pool, worker.id, other.job.id, other.lease_id, ttl).await?;
+    let hook = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(hook.job.name.as_str(), "on-fail");
+    let database::queries::ci_runs::CompleteJobOutcome::Completed { run: failed, .. } =
+        finish_step(pool, worker.id, &hook, failure.clone()).await?
+    else {
+        panic!("expected hook failure");
+    };
+    assert_eq!(failed.lifecycle.state(), database::types::RunState::Failed);
+    let skipped = pool
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_job(connection, run.jobs[3].id).await
+        })
+        .await?;
+    assert_eq!(skipped, database::queries::ci_runs::RerunJobOutcome::BlockedByDependency);
+    let retry = pool
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_job(connection, hook.job.id).await
+        })
+        .await?;
+    assert!(matches!(retry, database::queries::ci_runs::RerunJobOutcome::Requeued { .. }));
+    let retried = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(retried.job.id, hook.job.id);
+    assert!(matches!(
+        finish_step(pool, worker.id, &retried, failure).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+    let parent = pool
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_job(connection, test.job.id).await
+        })
+        .await?;
+    let database::queries::ci_runs::RerunJobOutcome::Requeued { requeued_dependents, .. } = parent
+    else {
+        panic!("expected a parent rerun");
+    };
+    assert_eq!(requeued_dependents.len(), 2);
+    let fixed = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(fixed.job.id, test.job.id);
+    succeed_leased_job(pool, worker.id, fixed.job.id, fixed.lease_id, ttl).await?;
+    let deploy = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(deploy.job.name.as_str(), "deploy");
+    succeed_leased_job(pool, worker.id, deploy.job.id, deploy.lease_id, ttl).await?;
+    let stored = pool
+        .read(async |connection| database::queries::ci_runs::get_run(connection, run.run.id).await)
+        .await?
+        .unwrap();
+    assert_eq!(stored.run.lifecycle.state(), database::types::RunState::Succeeded);
+    assert!(matches!(
+        stored.jobs[4].lifecycle,
+        database::queries::ci_runs::JobLifecycle::Skipped { .. }
+    ));
+    Ok(())
+}
+
+#[test]
+fn only_ci_steps_can_set_valid_recovery_policies() -> Result<(), Box<dyn std::error::Error>> {
+    for invalid in [
+        serde_json::json!({"when_status": "never"}),
+        serde_json::json!({"when_status": null}),
+        serde_json::json!({"when_status": "on_failure"}),
+        serde_json::json!({"allow_failure": "true"}),
+        serde_json::json!({"allow_failure": true, "command": ["echo"]}),
+    ] {
+        assert!(!ci_step("invalid", vec![], 1, invalid)?.valid_step_policy());
+    }
+    let mut job = ci_step("build", vec![], 1, serde_json::json!({"allow_failure":true}))?;
+    assert!(job.valid_step_policy());
+    job.kind = database::types::JobKind::NixBuild;
+    assert!(!job.valid_step_policy());
+    job.kind = database::types::JobKind::Step;
+    job.spec_json =
+        database::types::ci::JobSpecJson::parse_str(r#"{"when_status":"always"}"#).unwrap();
+    assert!(!job.valid_step_policy());
+    Ok(())
+}
+
+#[tokio::test]
+async fn stored_step_policies_and_skips_are_constrained() -> Result<(), Box<dyn std::error::Error>>
+{
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let run = create_run_with_jobs(
+        pool,
+        project.id,
+        1,
+        vec![ci_step("build", vec![], 1, serde_json::json!({}))?],
+    )
+    .await?;
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let id = *run.jobs[0].id;
+    let skipped = client
+        .execute("UPDATE jobs SET condition_skipped = TRUE WHERE id = $1", &[&id])
+        .await
+        .unwrap_err();
+    assert_eq!(skipped.as_db_error().unwrap().constraint(), Some("jobs_condition_skipped"));
+    let invalid = client
+        .execute(
+            r#"INSERT INTO jobs (
+                public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+                spec_json, state, attempt, max_attempts, lease_id, summary_json,
+                created_at, updated_at
+            ) SELECT '01950000-0000-7000-8000-000000000009', run_id, 'hook', kind, depends_on,
+                required_arch, required_labels,
+                '{"ci_toml_step":"hook","when_status":"on_failure"}',
+                state, attempt, max_attempts, lease_id, summary_json, created_at, updated_at
+              FROM jobs WHERE id = $1"#,
+            &[&id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.as_db_error().unwrap().constraint(), Some("jobs_step_policy"));
+    let policy: bool = client
+        .query_one(
+            r#"SELECT job_step_policy('nix_build',
+                '{"ci_toml_step":"build","allow_failure":true}') = '{}'"#,
+            &[],
+        )
+        .await?
+        .get(0);
+    assert!(policy);
+    Ok(())
 }

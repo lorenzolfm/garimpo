@@ -234,6 +234,7 @@ impl PipelineOutcome {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TargetState {
+    Filtered,
     Succeeded,
     Skipped,
     Failed,
@@ -242,6 +243,7 @@ enum TargetState {
 impl TargetState {
     const fn merge(self, other: Self) -> Self {
         match (self, other) {
+            (Self::Filtered, _) | (_, Self::Filtered) => Self::Filtered,
             (Self::Failed, _) | (_, Self::Failed) => Self::Failed,
             (Self::Skipped, _) | (_, Self::Skipped) => Self::Skipped,
             (Self::Succeeded, Self::Succeeded) => Self::Succeeded,
@@ -521,15 +523,10 @@ pub async fn run_pipeline(
             assert!(unlocked_processed <= total_steps, "each DAG step unlocks at most once");
             assert_eq!(remaining_step_deps[step_index], 0);
             let step = &config.steps[step_index];
-            if let Some(skip_reason) = check_dependencies(step, &completed_targets) {
-                let mut outcome = crate::step::skipped_outcome(step.name.as_str(), skip_reason);
-                outcome.allow_failure = step.allow_failure;
-                let state = match &outcome.status {
-                    crate::step::StepStatus::Skipped(
-                        crate::step::StepSkipReason::DependencyFailed(_),
-                    ) => TargetState::Failed,
-                    _ => TargetState::Skipped,
-                };
+            if let Some((skip_reason, state)) =
+                check_dependencies(step, context, &completed_targets)
+            {
+                let outcome = crate::step::skipped_step(step, skip_reason);
                 completed_targets.insert(step.name.as_str().to_owned(), state);
                 completed_outcomes.push((slot_of_step[step_index], outcome));
                 for &child in &dependents[step_index] {
@@ -622,54 +619,51 @@ pub async fn run_pipeline(
 
 fn check_dependencies(
     step: &crate::config::StepConfig,
+    context: &crate::config::RunContext,
     completed: &std::collections::BTreeMap<String, TargetState>,
-) -> Option<crate::step::StepSkipReason> {
+) -> Option<(crate::step::StepSkipReason, TargetState)> {
+    if !step.matches_context(context) {
+        return Some((crate::step::StepSkipReason::ConditionNotMet, TargetState::Filtered));
+    }
+    let mut failed = None;
+    let mut skipped = None;
+    for dep in &step.needs {
+        let name = dep.as_str();
+        match completed.get(name) {
+            Some(TargetState::Succeeded) => {},
+            Some(TargetState::Failed) => {
+                failed.get_or_insert(name);
+            },
+            Some(TargetState::Skipped) => {
+                skipped.get_or_insert(name);
+            },
+            Some(TargetState::Filtered) | None => {
+                return Some((
+                    crate::step::StepSkipReason::DependencySkipped(name.to_owned()),
+                    TargetState::Filtered,
+                ));
+            },
+        }
+    }
     match step.when.status {
         crate::config::StepWhenStatus::OnSuccess => {
-            for dep in &step.needs {
-                match completed.get(dep.as_str()) {
-                    Some(TargetState::Succeeded) => {},
-                    Some(TargetState::Failed) => {
-                        return Some(crate::step::StepSkipReason::DependencyFailed(
-                            dep.as_str().to_owned(),
-                        ));
-                    },
-                    Some(TargetState::Skipped) | None => {
-                        return Some(crate::step::StepSkipReason::DependencySkipped(
-                            dep.as_str().to_owned(),
-                        ));
-                    },
-                }
+            if let Some(name) = failed {
+                return Some((
+                    crate::step::StepSkipReason::DependencyFailed(name.to_owned()),
+                    TargetState::Failed,
+                ));
             }
-            None
+            skipped.map(|name| {
+                (
+                    crate::step::StepSkipReason::DependencySkipped(name.to_owned()),
+                    TargetState::Skipped,
+                )
+            })
         },
-        crate::config::StepWhenStatus::Always => {
-            for dep in &step.needs {
-                if !completed.contains_key(dep.as_str()) {
-                    return Some(crate::step::StepSkipReason::DependencySkipped(
-                        dep.as_str().to_owned(),
-                    ));
-                }
-            }
-            None
+        crate::config::StepWhenStatus::OnFailure if failed.is_none() => {
+            Some((crate::step::StepSkipReason::ConditionNotMet, TargetState::Skipped))
         },
-        crate::config::StepWhenStatus::OnFailure => {
-            let mut any_failed = false;
-            for dep in &step.needs {
-                match completed.get(dep.as_str()) {
-                    Some(TargetState::Failed) => {
-                        any_failed = true;
-                    },
-                    Some(TargetState::Succeeded | TargetState::Skipped) => {},
-                    None => {
-                        return Some(crate::step::StepSkipReason::DependencySkipped(
-                            dep.as_str().to_owned(),
-                        ));
-                    },
-                }
-            }
-            if any_failed { None } else { Some(crate::step::StepSkipReason::ConditionNotMet) }
-        },
+        crate::config::StepWhenStatus::OnFailure | crate::config::StepWhenStatus::Always => None,
     }
 }
 
@@ -1403,6 +1397,29 @@ name = "main-only-cleanup"
 needs = ["test"]
 when = { branch = ["main"], status = "always" }
 command = "echo main-cleanup"
+
+[[steps]]
+name = "after-filter"
+needs = ["main-only-cleanup"]
+when = { status = "always" }
+command = "echo should-skip"
+
+[[steps]]
+name = "unneeded"
+needs = ["cleanup"]
+when = { status = "on_failure" }
+command = "echo should-skip"
+
+[[steps]]
+name = "mixed"
+needs = ["unneeded", "test"]
+command = "echo should-skip"
+
+[[steps]]
+name = "after-mixed"
+needs = ["mixed"]
+when = { status = "on_failure" }
+command = "echo failed"
 "#;
         let failing_cfg = crate::config::CiConfig::parse_toml(failing_toml).unwrap();
         let fail_outcome = crate::pipeline::run_pipeline(
@@ -1426,6 +1443,15 @@ command = "echo main-cleanup"
             fail_by_name["main-only-cleanup"],
             &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::ConditionNotMet),
         );
+
+        assert_eq!(
+            fail_by_name["after-filter"],
+            &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::DependencySkipped(
+                "main-only-cleanup".to_owned()
+            )),
+        );
+        assert!(fail_by_name["unneeded"].is_skipped());
+        assert_eq!(fail_by_name["after-mixed"], &crate::step::StepStatus::Succeeded);
 
         let passing_toml = r#"
 [nix]

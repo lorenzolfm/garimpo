@@ -38,12 +38,19 @@ pub mod sentinel;
 
 pub(crate) mod sql_functions {
     diesel::define_sql_function! {
+        fn job_step_policy(
+            kind: crate::schema::sql_types::JobKind,
+            spec_json: diesel::sql_types::Jsonb,
+        ) -> diesel::sql_types::Jsonb;
+    }
+
+    diesel::define_sql_function! {
         fn job_queued_at(
             run_id: diesel::sql_types::BigInt,
             dependencies: diesel::sql_types::Array<
                 diesel::sql_types::Nullable<diesel::sql_types::Text>,
             >,
-            spec_json: diesel::sql_types::Jsonb,
+            policy: diesel::sql_types::Jsonb,
             attempts: crate::schema::sql_types::NonNegativeSmallint,
             check_id: diesel::sql_types::Nullable<crate::schema::sql_types::PositiveBigint>,
             created: diesel::sql_types::Timestamptz,

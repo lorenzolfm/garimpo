@@ -259,7 +259,7 @@ pub fn check_step_eligibility(
     context: &crate::config::RunContext,
     config: &StepExecutorConfig,
 ) -> Option<StepSkipReason> {
-    if !step.when.matches(context) {
+    if !step.matches_context(context) {
         return Some(StepSkipReason::ConditionNotMet);
     }
     if let Some(required) = step.arch
@@ -300,9 +300,7 @@ pub(crate) async fn execute_step_with_masker(
     log_sink: &dyn crate::logs::LogSink,
 ) -> Result<StepOutcome, StepError> {
     if let Some(reason) = check_step_eligibility(step, context, config) {
-        let mut outcome = skipped_outcome(step.name.as_str(), reason);
-        outcome.allow_failure = step.allow_failure;
-        return Ok(outcome);
+        return Ok(skipped_step(step, reason));
     }
 
     if context.event == crate::config::TriggerEvent::PullRequest
@@ -345,11 +343,10 @@ pub(crate) async fn execute_step_with_masker(
     assert!(max_attempts >= 1, "StepMaxAttempts must be at least 1");
 
     let started = std::time::Instant::now();
-    let mut attempts = 0_u32;
-    let mut status = StepStatus::Failed { exit_code: None };
-
-    for attempt in 1..=max_attempts {
-        attempts = attempt;
+    let mut attempt = 0;
+    let status = loop {
+        assert!(attempt < max_attempts);
+        attempt += 1;
         if attempt == 1 {
             recorder.push_system_line(masker, &format!("running step {}", step.name));
         } else {
@@ -382,10 +379,11 @@ pub(crate) async fn execute_step_with_masker(
                 &invocation.args,
                 Some(repo_dir),
                 &scrubbed,
-                crate::process::ProcessGroup::Inherit,
+                crate::process::ProcessGroup::New,
             )
             .map_err(StepError::Io)?;
 
+        let group = crate::process::ProcessGroupGuard::from_child(&child);
         let exit = crate::logs::record_child_output(
             &mut child,
             stdout,
@@ -396,7 +394,8 @@ pub(crate) async fn execute_step_with_masker(
         )
         .await
         .map_err(|error| StepError::Io(error.to_string()))?;
-        status = match exit {
+        drop(group);
+        let status = match exit {
             crate::logs::ChildExit::Exited(exit_status) => {
                 if exit_status.success() {
                     StepStatus::Succeeded
@@ -412,17 +411,18 @@ pub(crate) async fn execute_step_with_masker(
                 StepStatus::TimedOut
             },
         };
-        if status.is_success() {
-            break;
+        if status.is_success() || attempt == max_attempts {
+            break status;
         }
-    }
+    };
+    assert!((1..=max_attempts).contains(&attempt));
 
     let duration = started.elapsed();
     let log_summary = recorder.finish();
     let summary_markdown = format_step_check_run_summary(
         step.name.as_str(),
         &status,
-        attempts,
+        attempt,
         duration,
         &log_summary,
         masker,
@@ -431,12 +431,19 @@ pub(crate) async fn execute_step_with_masker(
     Ok(StepOutcome {
         name: step.name.as_str().to_owned(),
         status,
-        attempts,
+        attempts: attempt,
         allow_failure: step.allow_failure,
         duration,
         log_summary,
         summary_markdown,
     })
+}
+
+pub(crate) fn skipped_step(
+    step: &crate::config::StepConfig,
+    reason: StepSkipReason,
+) -> StepOutcome {
+    StepOutcome { allow_failure: step.allow_failure, ..skipped_outcome(step.name.as_str(), reason) }
 }
 
 #[must_use]
@@ -917,7 +924,15 @@ command = "echo x >> '{path}'; test $(wc -l < '{path}') -ge 2"
 name = "always-times-out"
 timeout_secs = 1
 max_attempts = 2
-command = "sleep 5"
+command = """
+if test ! -f started; then
+  touch started
+  (sleep 1.5; touch leaked) &
+  wait
+else
+  sleep 5
+fi
+"""
 "#,
             path = counter_path.display(),
         );
@@ -955,5 +970,7 @@ command = "sleep 5"
         .unwrap();
         assert_eq!(timed_out.status, crate::step::StepStatus::TimedOut);
         assert_eq!(timed_out.attempts, 2);
+        assert!(temp.path().join("started").exists());
+        assert!(!temp.path().join("leaked").exists());
     }
 }

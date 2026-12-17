@@ -2833,7 +2833,7 @@ fn plan_eval_jobs(
     for index in order {
         let step = &config.steps[index];
         let step_name = step.name.as_str();
-        if !step.when.matches(run_context) {
+        if !step.matches_context(run_context) {
             skipped_steps.insert(step_name.to_owned());
             skipped_list.push(step_name.to_owned());
             continue;
@@ -6112,6 +6112,10 @@ mod tests {
             "[nix]\n",
             "enabled = false\n",
             "[[steps]]\n",
+            "name = \"no-deps\"\n",
+            "when = { status = \"on_failure\" }\n",
+            "command = \"echo unreachable\"\n",
+            "[[steps]]\n",
             "name = \"flaky\"\n",
             "max_attempts = 3\n",
             "allow_failure = true\n",
@@ -6130,6 +6134,7 @@ mod tests {
         .unwrap();
         let recovery_planned =
             crate::job::plan_eval_jobs(&eval_job, &[], &recovery_cfg, &pr_ctx).unwrap();
+        assert_eq!(recovery_planned.skipped_steps, ["no-deps"]);
         let flaky = recovery_planned.jobs.iter().find(|job| job.name == "flaky").unwrap();
         assert_eq!(flaky.max_attempts, Some(3));
         let flaky_spec: serde_json::Value = serde_json::from_str(&flaky.spec_json).unwrap();
