@@ -35,6 +35,7 @@ import {
   JobKind,
   JobLogStream,
   JobState,
+  ProjectMode,
   RunCancelReason,
   RunPriority,
   RunState,
@@ -68,7 +69,7 @@ const GITHUB_TIMEOUT_MS = 10_000;
 const DEV_RUN_ACTOR = "garimpo-ui";
 const ID_PATTERN = /^[1-9][0-9]{0,18}$/;
 const COMMIT_PATTERN = /^[0-9a-f]{40}$/;
-const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,200}$/;
+const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,244}$/;
 const ACTOR_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 
@@ -195,6 +196,9 @@ export function parseBranch(raw: string): string | null {
     !BRANCH_PATTERN.test(branch) ||
     branch.includes("..") ||
     branch.includes("//") ||
+    branch.startsWith("-") ||
+    branch.endsWith(".") ||
+    branch.split("/").some((part) => part.startsWith(".") || part.endsWith(".lock")) ||
     branch.startsWith("/") ||
     branch.endsWith("/")
   ) {
@@ -574,6 +578,41 @@ export function workerView(worker: Worker): WorkerView {
     lastHeartbeatAt: iso(worker.lastHeartbeatAt),
     revokedAt: iso(worker.revokedAt),
   };
+}
+
+export type ProjectModeName = "gate" | "shadow";
+
+export type ProjectSummary = {
+  slug: string;
+  mode: ProjectModeName;
+};
+
+export function projectMode(mode: ProjectMode): ProjectModeName {
+  switch (mode) {
+    case ProjectMode.SHADOW:
+      return "shadow";
+    case ProjectMode.GATE:
+    case ProjectMode.UNSPECIFIED:
+      return "gate";
+    default:
+      throw new Error(`unexpected ProjectMode enum value: ${String(mode)}`);
+  }
+}
+
+export function mapProjectSummaries(
+  projects: readonly Pick<Project, "id" | "slug" | "mode">[],
+): Record<string, ProjectSummary> {
+  invariant(projects.length <= PROJECTS_LIMIT, "ListProjects exceeded its requested limit");
+  const summaries: Record<string, ProjectSummary> = {};
+  for (const project of projects) {
+    const id = project.id.toString();
+    invariant(!Object.hasOwn(summaries, id), `ListProjects repeated project #${id}`);
+    summaries[id] = {
+      slug: project.slug,
+      mode: projectMode(project.mode),
+    };
+  }
+  return summaries;
 }
 
 function requireIso(timestamp: Timestamp | undefined, field: string): string {

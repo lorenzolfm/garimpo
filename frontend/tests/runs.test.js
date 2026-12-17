@@ -223,7 +223,10 @@ describe("runs list page", () => {
         data: {
           pageTitle: "Runs",
           runs: sampleRuns,
-          slugs: { 1: "garimpo", 2: "elo" },
+          projectSummaries: {
+            1: { slug: "garimpo", mode: "gate" },
+            2: { slug: "elo", mode: "gate" },
+          },
           projects: [
             { id: "2", slug: "elo" },
             { id: "1", slug: "garimpo" },
@@ -250,7 +253,7 @@ describe("runs list page", () => {
         data: {
           pageTitle: "Runs",
           runs: [],
-          slugs: { 1: "garimpo" },
+          projectSummaries: { 1: { slug: "garimpo", mode: "gate" } },
           projects: [{ id: "1", slug: "garimpo" }],
           filters: { projectId: "999", state: null },
           show: 100,
@@ -286,7 +289,7 @@ describe("run detail page", () => {
         data: {
           pageTitle: "Run #142",
           run: baseRun,
-          project: { slug: "garimpo", repository: "lorenzolfm/garimpo" },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
           workerNames: { 7: "homelab-nix-01" },
           jobs: [
             {

@@ -195,7 +195,7 @@ describe("monitoring routes adopt LiveRefreshControl", () => {
           pageTitle: "Runs",
           problem: null,
           runs: [],
-          slugs: {},
+          projectSummaries: {},
           projects: [],
           filters: { projectId: null, state: null },
           show: 50,
@@ -214,7 +214,7 @@ describe("monitoring routes adopt LiveRefreshControl", () => {
       props: {
         data: {
           pageTitle: "Run #42",
-          project: { slug: "api-service", repository: "lorenzolfm/api-service" },
+          project: { slug: "api-service", repository: "lorenzolfm/api-service", mode: "gate" },
           workerNames: {},
           run: {
             id: "42",

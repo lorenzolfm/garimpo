@@ -157,6 +157,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 config_override_toml: None,
                 enabled: true,
                 cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
             },
             &admin_token,
         ))
@@ -559,6 +562,9 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
                 config_override_toml: None,
                 enabled: true,
                 cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
             },
             &admin_token,
         ))
@@ -720,6 +726,9 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
                 config_override_toml: None,
                 enabled: true,
                 cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
             },
             &admin_token,
         ))
@@ -890,6 +899,9 @@ default_labels = [\"nix\"]
                 config_override_toml: None,
                 enabled: true,
                 cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
             },
             &admin_token,
         ))
@@ -1045,6 +1057,9 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
                 config_override_toml: None,
                 enabled: true,
                 cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
             },
             &admin_token,
         ))
@@ -1638,6 +1653,9 @@ async fn control_grpc_returns_project_performance_and_insights() {
                 config_override_toml: None,
                 enabled: true,
                 cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
             },
             &admin_token,
         ))
@@ -1934,6 +1952,9 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
                 config_override_toml: None,
                 enabled: true,
                 cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
             },
             &admin_token,
         ))
@@ -2040,6 +2061,165 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
 }
 
 #[tokio::test]
+async fn upsert_project_persists_mode_and_default_branch_and_defaults_when_omitted() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let (mut control, admin_token) = connect_control(&served).await;
+
+    let defaulted = control
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "legacy-client".to_owned(),
+                github_owner: "acme".to_owned(),
+                github_repo: "legacy-client".to_owned(),
+                github_repo_id: 50_001,
+                installation_id: 60_001,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(()),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    assert_eq!(defaulted.mode, i32::from(crate::proto::ProjectMode::Gate));
+    assert_eq!(defaulted.default_branch, "main");
+
+    let request = crate::proto::UpsertProjectRequest {
+        slug: "docs-flake".to_owned(),
+        github_owner: "acme".to_owned(),
+        github_repo: "docs-flake".to_owned(),
+        github_repo_id: 50_002,
+        installation_id: 60_001,
+        visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+        trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+        enabled: true,
+        ..Default::default()
+    };
+    let shadow = control
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                create_only: true,
+                mode: Some(i32::from(crate::proto::ProjectMode::Shadow)),
+                default_branch: Some("trunk".to_owned()),
+                ..request.clone()
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    assert_eq!(shadow.mode, i32::from(crate::proto::ProjectMode::Shadow));
+    assert_eq!(shadow.default_branch, "trunk");
+
+    let collision = control
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                create_only: true,
+                github_owner: "other".to_owned(),
+                github_repo_id: 50_003,
+                ..request.clone()
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(collision.code(), tonic::Code::AlreadyExists);
+
+    let legacy = control
+        .upsert_project(bearer_request(request.clone(), &admin_token))
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    assert_eq!(legacy.id, shadow.id);
+    assert_eq!(legacy.mode, shadow.mode);
+    assert_eq!(legacy.default_branch, shadow.default_branch);
+
+    let listed = control
+        .list_projects(bearer_request(
+            crate::proto::ListProjectsRequest { limit: Some(10) },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
+    let listed_shadow = listed.iter().find(|project| project.slug == "docs-flake").unwrap();
+    assert_eq!(listed_shadow.mode, i32::from(crate::proto::ProjectMode::Shadow));
+    assert_eq!(listed_shadow.default_branch, "trunk");
+
+    let promoted = control
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                mode: Some(i32::from(crate::proto::ProjectMode::Gate)),
+                ..request.clone()
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    assert_eq!(promoted.mode, i32::from(crate::proto::ProjectMode::Gate));
+    assert_eq!(promoted.default_branch, "trunk");
+
+    let renamed = control
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                default_branch: Some("release/v2".to_owned()),
+                ..request.clone()
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    assert_eq!(renamed.mode, promoted.mode);
+    assert_eq!(renamed.default_branch, "release/v2");
+
+    for branch in ["   ", "a..b", "a//b", ".hidden", "a/b.lock", "bad name", "-a", "a."] {
+        let error = control
+            .upsert_project(bearer_request(
+                crate::proto::UpsertProjectRequest {
+                    default_branch: Some(branch.to_owned()),
+                    ..request.clone()
+                },
+                &admin_token,
+            ))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{branch}");
+        assert!(error.message().contains("default_branch"));
+    }
+    let unknown = control
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest { mode: Some(999), ..request },
+            &admin_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.code(), tonic::Code::InvalidArgument);
+    assert!(unknown.message().contains("mode"));
+}
+
+#[tokio::test]
 async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor() {
     let served = crate::testing::Served::start().await.unwrap();
     let (mut control, admin_token) = connect_control(&served).await;
@@ -2076,6 +2256,9 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
                 config_override_toml: None,
                 enabled: true,
                 cache_name: None,
+                create_only: false,
+                mode: None,
+                default_branch: None,
             },
             &admin_token,
         ))

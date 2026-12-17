@@ -575,6 +575,9 @@ impl CacheGrpcHarness {
                     config_override_toml: None,
                     enabled: true,
                     cache_name: cache_name.map(str::to_owned),
+                    create_only: false,
+                    mode: None,
+                    default_branch: None,
                 },
                 &self.admin_token,
             ))

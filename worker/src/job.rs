@@ -5123,6 +5123,7 @@ mod tests {
                 last_run_has_x86_64_linux_checks: None,
                 mode: i32::from(crate::proto::ProjectMode::Gate),
                 cache_name: None,
+                default_branch: "main".to_owned(),
             }),
             clone_token: None,
             cache_push_name: None,
@@ -5392,6 +5393,7 @@ mod tests {
             managed_in_git: true,
             last_run_has_x86_64_linux_checks: None,
             cache_name: None,
+            default_branch: "main".to_owned(),
         };
         let run = crate::proto::Run {
             id: 10,
@@ -5694,6 +5696,7 @@ mod tests {
             managed_in_git: true,
             last_run_has_x86_64_linux_checks: None,
             cache_name: None,
+            default_branch: "main".to_owned(),
         };
         let run = crate::proto::Run {
             id: 11,
@@ -6310,6 +6313,7 @@ mod tests {
             managed_in_git: true,
             last_run_has_x86_64_linux_checks: None,
             cache_name: None,
+            default_branch: "main".to_owned(),
         };
         let run = crate::proto::Run {
             id: 1,

@@ -235,6 +235,9 @@ describe("projects form state preservation", () => {
             repo: "garimpo-web",
             repoId: "4242",
             installationId: "99",
+            createOnly: true,
+            defaultBranch: "trunk",
+            mode: "shadow",
             isPrivate: true,
           },
         },
@@ -242,6 +245,9 @@ describe("projects form state preservation", () => {
     });
     assert.match(body, /<details[^>]*\bopen\b/);
     assert.match(body, /value="Garimpo_Web"/);
+    assert.match(body, /name="createOnly" value="on"/);
+    assert.match(body, /value="trunk"/);
+    assert.match(body, /name="mode"[^>]*value="shadow"[^>]*checked/);
     assert.match(body, /value="lorenzolfm"/);
     assert.match(body, /value="garimpo-web"/);
     assert.match(body, /type="checkbox"[^>]*name="private"[^>]*checked/);

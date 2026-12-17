@@ -207,7 +207,10 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
                 github_repo_id: database::types::PositiveBigint::try_from(REPO_ID).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
                     .unwrap(),
+                create_only: false,
+                default_branch: None,
                 visibility: database::types::ProjectVisibility::Public,
+                mode: None,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
                         "lorenzolfm".to_owned(),
@@ -710,7 +713,10 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
                 github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 1).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
                     .unwrap(),
+                create_only: false,
+                default_branch: None,
                 visibility: database::types::ProjectVisibility::Public,
+                mode: None,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
                         "lorenzolfm".to_owned(),
@@ -966,7 +972,10 @@ async fn dag_child_queue_wait_excludes_upstream_runtime() {
                 github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 2).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
                     .unwrap(),
+                create_only: false,
+                default_branch: None,
                 visibility: database::types::ProjectVisibility::Public,
+                mode: None,
                 trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
                     authors: database::types::ci::TrustedAuthors::parse(vec![
                         "lorenzolfm".to_owned(),
@@ -1178,7 +1187,10 @@ async fn overdue_job_leases_past_a_minute_record_gauge_and_warn_in_logs() {
                 github_repo_id: database::types::PositiveBigint::try_from(REPO_ID + 3).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
                     .unwrap(),
+                create_only: false,
+                default_branch: None,
                 visibility: database::types::ProjectVisibility::Public,
+                mode: None,
                 trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
                 default_labels: database::types::ci::Labels::empty(),
                 config_override_toml: None,

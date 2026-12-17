@@ -7,12 +7,20 @@ import {
   parseBranch,
   parseCommit,
   parseId,
+  projectMode,
   resolveCommit,
   resolveGitHubRepoId,
   runActor,
+  type ProjectModeName,
 } from "$lib/server/ci";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
-import { authMetadata, control, unary } from "$lib/server/grpc";
+import {
+  authMetadata,
+  control,
+  describeGrpcError,
+  grpcStatusToHttp,
+  unary,
+} from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
@@ -20,21 +28,12 @@ const SLUG_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const REPO_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
 
-function projectMode(mode: ProjectMode): "gate" | "shadow" {
-  switch (mode) {
-    case ProjectMode.SHADOW:
-      return "shadow";
-    case ProjectMode.GATE:
-    case ProjectMode.UNSPECIFIED:
-      return "gate";
-    default:
-      throw new Error(`unexpected ProjectMode enum value: ${String(mode)}`);
-  }
-}
-
 type UndeclaredRepoView = {
   repository: string;
+  githubOwner: string;
+  githubRepo: string;
   githubRepoId: string;
+  installationId: string;
   visibility: string;
   defaultBranch: string;
   archived: boolean;
@@ -59,7 +58,10 @@ async function loadUndeclaredState(sessionToken: string): Promise<UndeclaredStat
           kind: "listed",
           repos: outcome.listed.repos.map((repo) => ({
             repository: `${repo.githubOwner}/${repo.githubRepo}`,
+            githubOwner: repo.githubOwner,
+            githubRepo: repo.githubRepo,
             githubRepoId: repo.githubRepoId.toString(),
+            installationId: repo.installationId.toString(),
             visibility: repo.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
             defaultBranch: repo.defaultBranch,
             archived: repo.archived,
@@ -90,8 +92,9 @@ export const load: PageServerLoad = async ({ locals, url }) => {
     slug: string;
     repository: string;
     githubRepoId: string | null;
+    defaultBranch: string;
     visibility: string;
-    mode: "gate" | "shadow";
+    mode: ProjectModeName;
     labels: string[];
     trustedAuthors: string[];
     allowForks: boolean;
@@ -113,6 +116,7 @@ export const load: PageServerLoad = async ({ locals, url }) => {
         slug: project.slug,
         repository: `${project.githubOwner}/${project.githubRepo}`,
         githubRepoId,
+        defaultBranch: project.defaultBranch || "main",
         visibility: project.visibility === ProjectVisibility.PRIVATE ? "private" : "public",
         mode: projectMode(project.mode),
         labels: project.defaultLabels,
@@ -144,7 +148,10 @@ type UpsertValues = {
   repo: string;
   repoId: string;
   installationId: string;
+  defaultBranch: string;
   isPrivate: boolean;
+  mode: ProjectModeName;
+  createOnly: boolean;
 };
 
 type RunValues = {
@@ -289,14 +296,22 @@ export const actions: Actions = {
     const repo = text(form, "repo").trim();
     const repoIdRaw = text(form, "repoId").trim();
     const installationIdRaw = text(form, "installationId").trim();
+    const rawDefaultBranch = text(form, "defaultBranch").trim();
+    const defaultBranch = form.has("defaultBranch") ? parseBranch(rawDefaultBranch) : undefined;
     const isPrivate = form.get("private") === "on";
+    const rawMode = text(form, "mode").trim();
+    const mode: ProjectModeName | null =
+      !form.has("mode") || rawMode === "gate" ? "gate" : rawMode === "shadow" ? "shadow" : null;
     const values: UpsertValues = {
       slug,
       owner,
       repo,
       repoId: repoIdRaw,
       installationId: installationIdRaw,
+      defaultBranch: form.has("defaultBranch") ? rawDefaultBranch : "main",
+      createOnly: form.has("createOnly"),
       isPrivate,
+      mode: mode ?? "gate",
     };
     if (!SLUG_PATTERN.test(slug) || slug.length > 64) {
       return upsertFail(
@@ -320,6 +335,17 @@ export const actions: Actions = {
         values,
         "Enter a valid GitHub repository name (letters, numbers, dots, underscores, or hyphens).",
       );
+    }
+    if (defaultBranch === null) {
+      return upsertFail(
+        400,
+        values,
+        "Enter a valid branch name (letters, numbers, dots, underscores, hyphens, " +
+          "or slashes, without '..' or leading/trailing slashes).",
+      );
+    }
+    if (mode === null) {
+      return upsertFail(400, values, "Pick gate or shadow mode.");
     }
 
     let repoId: bigint;
@@ -399,12 +425,19 @@ export const actions: Actions = {
           },
           defaultLabels: [],
           enabled: true,
+          createOnly: values.createOnly,
+          mode: form.has("mode")
+            ? mode === "shadow"
+              ? ProjectMode.SHADOW
+              : ProjectMode.GATE
+            : undefined,
+          defaultBranch,
         },
         { metadata: authMetadata(session.token) },
       );
     } catch (caught) {
-      console.error("UpsertProject failed:", caught);
-      return upsertFail(502, values, grpcProblem(caught));
+      const error = describeGrpcError(caught, { service: "control" });
+      return upsertFail(grpcStatusToHttp(error.code), values, error.message);
     }
     redirect(303, "/projects");
   },

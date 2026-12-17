@@ -224,6 +224,7 @@ message Project {
   optional bool last_run_has_x86_64_linux_checks = 15;
   ProjectMode mode = 16;
   optional string cache_name = 17;
+  string default_branch = 18;
 }
 
 message ProjectSecretMeta {
