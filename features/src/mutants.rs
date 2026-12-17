@@ -31,27 +31,15 @@ pub struct Comparison {
     pub newly_missed: std::collections::BTreeSet<artifacts::mutants::MutantKey>,
 }
 
-pub(crate) async fn load_report(
-    connection: &mut database::ReadConnection<'_>,
+fn parse_validated_report(
     job: &database::queries::runs::JobRow,
-) -> Result<Option<artifacts::mutants::MutationReport>, database::Error> {
-    let Some(path) = job.summary_json["report_path"].as_str() else {
-        return Ok(None);
-    };
-    let Ok(path) = path.parse::<database::types::ArtifactRelativePath>() else {
-        tracing::warn!(job_id = *job.id, "invalid mutation report path");
-        return Ok(None);
-    };
-    let Some(bytes) =
-        database::queries::runs::mutation_report_payload(connection, job.id, &path).await?
-    else {
-        return Ok(None);
-    };
-    let report = match serde_json::from_slice::<artifacts::mutants::MutationReport>(&bytes) {
+    bytes: &[u8],
+) -> Option<artifacts::mutants::MutationReport> {
+    let report = match serde_json::from_slice::<artifacts::mutants::MutationReport>(bytes) {
         Ok(report) => report,
         Err(error) => {
             tracing::warn!(job_id = *job.id, %error, "invalid mutation report");
-            return Ok(None);
+            return None;
         },
     };
     let tested = report.total();
@@ -60,9 +48,60 @@ pub(crate) async fn load_report(
         || job.summary_json["total"].as_u64().is_some_and(|total| tested > total)
     {
         tracing::warn!(job_id = *job.id, "inconsistent mutation counts");
+        return None;
+    }
+    Some(report)
+}
+
+fn report_path(
+    job: &database::queries::runs::JobRow,
+) -> Option<database::types::ArtifactRelativePath> {
+    let path = job.summary_json["report_path"].as_str()?;
+    let Ok(parsed) = path.parse::<database::types::ArtifactRelativePath>() else {
+        tracing::warn!(job_id = *job.id, "invalid mutation report path");
+        return None;
+    };
+    Some(parsed)
+}
+
+pub(crate) async fn load_report_within(
+    connection: &mut database::ReadConnection<'_>,
+    job: &database::queries::runs::JobRow,
+    max_bytes: u64,
+) -> Result<Option<(artifacts::mutants::MutationReport, u64)>, database::Error> {
+    if max_bytes == 0 {
         return Ok(None);
     }
-    Ok(Some(report))
+    let Some(path) = report_path(job) else {
+        return Ok(None);
+    };
+    let cap_i64 = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+    let cap = database::types::NonNegativeBigint::try_from(cap_i64)
+        .unwrap_or_else(|_| unreachable!("positive u64 capped to i64::MAX is non-negative"));
+    let Some(bytes) =
+        database::queries::runs::mutation_report_payload_if_within(connection, job.id, &path, cap)
+            .await?
+    else {
+        return Ok(None);
+    };
+    let bytes_len =
+        u64::try_from(bytes.len()).unwrap_or_else(|_| unreachable!("payload len fits in u64"));
+    Ok(parse_validated_report(job, &bytes).map(|report| (report, bytes_len)))
+}
+
+pub(crate) async fn load_report(
+    connection: &mut database::ReadConnection<'_>,
+    job: &database::queries::runs::JobRow,
+) -> Result<Option<artifacts::mutants::MutationReport>, database::Error> {
+    let Some(path) = report_path(job) else {
+        return Ok(None);
+    };
+    let Some(bytes) =
+        database::queries::runs::mutation_report_payload(connection, job.id, &path).await?
+    else {
+        return Ok(None);
+    };
+    Ok(parse_validated_report(job, &bytes))
 }
 
 #[must_use]

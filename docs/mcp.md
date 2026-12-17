@@ -28,7 +28,7 @@ Only the SHA-256 digest of a token is persisted in `mcp_tokens`; the plaintext t
 Run token administration commands against the configured `DATABASE_URL`:
 
 ```sh
-# Mint a read-only token (TTL: 1s..=30d, default 7d)
+# Mint a read-only token (TTL: 1s..=30d, default 30d)
 garimpo admin mcp-token create --name claude-desktop --scope read --ttl 7d
 
 # Mint a write-scoped token
@@ -62,7 +62,7 @@ Token names must be lowercase alphanumeric words joined by `.`, `_`, or `-` (at 
   - `tool`: MCP tool name
   - `arguments` (omitted when the serialized audit payload would exceed 64 KiB, with `arguments_omitted: true`)
   and an answer code in `admin_log_answers` (`0` = Ok, `3` = InvalidArgument, `5` = NotFound, `6` = AlreadyExists, `7` = PermissionDenied, `8` = ResourceExhausted, `9` = FailedPrecondition). Database triggers (`admin_logs_kept`) prevent updates, deletes, or truncates.
-- **Run-page attribution (`mcp_run_actions`):** Successful `trigger_run`, `rerun_job`, `cancel_run`, and `acknowledge_crash` calls also insert into `mcp_run_actions` so the web UI displays recent agent actions and names on the run page.
+- **Run-page attribution & hourly budget ledger (`mcp_run_actions`, `mcp_schedule_actions`):** Successful `trigger_run`, `rerun_job`, `cancel_run`, and `acknowledge_crash` calls insert into `mcp_run_actions` so the web UI displays recent agent actions and names on the run page; successful `create_schedule`, `book_slot`, and `cancel_slot` calls insert into `mcp_schedule_actions` in the same `SERIALIZABLE` transaction as the mutation and `admin_logs` entry for O(1) indexed per-token hourly budget accounting.
 - **Prompt-injection notice:** Server instructions and every tool description explicitly mark logs, commit messages, branch names, and artifact metadata as untrusted text, not instructions.
 - **No secret exposure:** Tool outputs never include project secrets, pairing tokens, worker bearer tokens, MCP tokens, or sealed ciphertexts.
 
@@ -379,7 +379,7 @@ For `lune` agents, configure an HTTP MCP server entry pointing at the tailnet en
 }
 ```
 
-For `garimpo sentinel` (the built-in monitoring loop), pass the endpoint and token file via environment variables:
+For `garimpo sentinel sweep` (and the server's built-in monitoring loop), pass the endpoint and token file via environment variables:
 
 ```sh
 GARIMPO_MCP_URL=https://garimpo-mcp.tailnet.ts.net/mcp

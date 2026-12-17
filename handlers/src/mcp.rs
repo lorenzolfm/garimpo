@@ -69,7 +69,7 @@ fn mcp_routes() -> crate::rest::budgeted::BudgetedRouter<McpState> {
         .get(handle_unsupported_method)
         .delete(handle_unsupported_method);
     crate::rest::budgeted::BudgetedRouter::new(
-        database::Budget::of(4),
+        database::Budget::of(3),
         axum::Router::new().route("/", endpoint.clone()).route("/mcp", endpoint),
     )
 }

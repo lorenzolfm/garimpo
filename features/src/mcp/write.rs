@@ -1,10 +1,6 @@
-use seal::Open as _;
 use seal::Seal as _;
 
 pub const RUNS_PER_HOUR_DEFAULT: std::num::NonZeroU16 = std::num::NonZeroU16::new(10).unwrap();
-const SCHEDULE_AUDIT_PAGES_MAX: usize = 16;
-
-const _: () = assert!(SCHEDULE_AUDIT_PAGES_MAX > 0);
 
 #[derive(Clone)]
 pub struct WriteSettings {
@@ -56,6 +52,26 @@ impl WriteTool {
         }
     }
 
+    const fn schedule_tool(self) -> Option<database::types::mcp::McpScheduleTool> {
+        match self {
+            Self::CreateSchedule => Some(database::types::mcp::McpScheduleTool::CreateSchedule),
+            Self::BookSlot => Some(database::types::mcp::McpScheduleTool::BookSlot),
+            Self::CancelSlot => Some(database::types::mcp::McpScheduleTool::CancelSlot),
+            Self::TriggerRun | Self::RerunJob | Self::CancelRun | Self::AcknowledgeCrash => None,
+        }
+    }
+
+    const fn consumes_budget(self) -> bool {
+        matches!(
+            self,
+            Self::TriggerRun
+                | Self::RerunJob
+                | Self::CreateSchedule
+                | Self::BookSlot
+                | Self::CancelSlot
+        )
+    }
+
     fn method(self) -> database::queries::admin_logs::Method {
         let name = match self {
             Self::TriggerRun => "McpTriggerRun",
@@ -69,14 +85,6 @@ impl WriteTool {
         database::queries::admin_logs::Method::new(database::queries::admin_logs::SERVICE, name)
             .unwrap_or_else(|_| unreachable!("static MCP admin log method"))
     }
-}
-
-fn schedule_write_methods() -> [database::queries::admin_logs::Method; 3] {
-    [
-        WriteTool::CreateSchedule.method(),
-        WriteTool::BookSlot.method(),
-        WriteTool::CancelSlot.method(),
-    ]
 }
 
 #[derive(Debug, Clone)]
@@ -96,8 +104,7 @@ pub struct BookSlotWrite {
     pub project: crate::mcp::ProjectFilter,
     pub kind: database::types::BatchKind,
     pub capacity_unit: database::types::CapacityUnitId,
-    pub starts_at: time::OffsetDateTime,
-    pub ends_at: time::OffsetDateTime,
+    pub window: scheduler::TimeWindow,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -151,8 +158,7 @@ pub enum WriteOutcome {
     Conflict(crate::schedules::SlotConflict),
     NotFound(&'static str),
     Denied,
-    Invalid,
-    InvalidDetail(String),
+    Invalid(Option<String>),
     Exhausted,
     Refused(String),
 }
@@ -167,75 +173,11 @@ impl WriteOutcome {
             Self::Conflict(_) => database::queries::admin_logs::Code::AlreadyExists,
             Self::NotFound(_) => database::queries::admin_logs::Code::NotFound,
             Self::Denied => database::queries::admin_logs::Code::PermissionDenied,
-            Self::Invalid | Self::InvalidDetail(_) => {
-                database::queries::admin_logs::Code::InvalidArgument
-            },
+            Self::Invalid(_) => database::queries::admin_logs::Code::InvalidArgument,
             Self::Exhausted => database::queries::admin_logs::Code::ResourceExhausted,
             Self::Refused(_) => database::queries::admin_logs::Code::FailedPrecondition,
         }
     }
-}
-
-#[derive(serde::Deserialize)]
-struct AuditTokenRecord {
-    token_id: Option<String>,
-}
-
-async fn budget_available(
-    connection: &mut database::ReadConnection<'_>,
-    cipher: &seal::Cipher,
-    token_id: database::types::McpTokenId,
-    token_public_id: database::types::Uuidv7,
-    limit: std::num::NonZeroU16,
-    exclude_log: Option<database::types::AdminLogId>,
-) -> Result<bool, database::Error> {
-    let limit_i64 = i64::from(limit.get());
-    let mut used =
-        database::queries::mcp_actions::run_action_budget_used(connection, token_id).await?;
-    if used >= limit_i64 {
-        return Ok(false);
-    }
-    let methods = schedule_write_methods();
-    let expected_token = token_public_id.to_string();
-    let mut after_id: Option<database::types::AdminLogId> = None;
-    for _ in 0..SCHEDULE_AUDIT_PAGES_MAX {
-        let page = database::queries::mcp_actions::list_recent_schedule_audit_bodies(
-            connection,
-            &methods,
-            after_id,
-            exclude_log,
-        )
-        .await?;
-        let next_after = page.more_after().map(|row| row.id);
-        for row in page.into_rows() {
-            let Some(sealed) = row.body else {
-                continue;
-            };
-            let Ok(plaintext) = cipher.open::<seal::AdminLog, Vec<u8>, _>(&*sealed) else {
-                tracing::warn!(admin_log_id = *row.id, "failed to open MCP schedule audit log");
-                continue;
-            };
-            let Ok(record) = serde_json::from_slice::<AuditTokenRecord>(&plaintext) else {
-                tracing::warn!(admin_log_id = *row.id, "failed to parse MCP schedule audit log");
-                continue;
-            };
-            if record.token_id.as_deref() == Some(expected_token.as_str()) {
-                used += 1;
-                if used >= limit_i64 {
-                    return Ok(false);
-                }
-            }
-        }
-        let Some(cursor) = next_after else {
-            return Ok(true);
-        };
-        after_id = Some(cursor);
-    }
-    tracing::warn!(
-        token_public_id = %*token_public_id,
-        "MCP schedule audit budget scan reached page limit; failing closed"
-    );
-    Ok(false)
 }
 
 enum Prepared {
@@ -243,6 +185,23 @@ enum Prepared {
     Rerun(crate::mcp::JobLookup),
     Cancel(crate::mcp::RunLookup),
     Acknowledge(database::types::Uuidv7),
+    CreateSchedule(Box<CreateScheduleWrite>),
+    BookSlot(Box<BookSlotWrite>),
+    CancelSlot(CancelSlotWrite),
+}
+
+impl Prepared {
+    fn conflict_capacity_unit(&self) -> Option<database::types::CapacityUnitId> {
+        match self {
+            Self::CreateSchedule(request) => Some(request.capacity_unit.clone()),
+            Self::BookSlot(request) => Some(request.capacity_unit.clone()),
+            Self::Trigger(_)
+            | Self::Rerun(_)
+            | Self::Cancel(_)
+            | Self::Acknowledge(_)
+            | Self::CancelSlot(_) => None,
+        }
+    }
 }
 
 struct Resolved {
@@ -254,18 +213,15 @@ struct Resolved {
 
 async fn resolve(
     pool: &database::Pool,
-    cipher: &std::sync::Arc<seal::Cipher>,
     settings: &WriteSettings,
     filter: crate::mcp::ProjectFilter,
     requested: RequestedRef,
     token_id: database::types::McpTokenId,
-    token_public_id: database::types::Uuidv7,
 ) -> Result<Result<Prepared, WriteOutcome>, database::Error> {
     let limit = settings.runs_per_hour;
-    let cipher = std::sync::Arc::clone(cipher);
     let project = pool
         .read(async move |connection| {
-            if !budget_available(connection, &cipher, token_id, token_public_id, limit, None)
+            if !database::queries::mcp_actions::budget_available(connection, token_id, limit)
                 .await?
             {
                 return Ok(Err(WriteOutcome::Exhausted));
@@ -358,6 +314,7 @@ async fn trigger(
 async fn apply(
     connection: &mut database::WriteConnection<'_>,
     request: &Prepared,
+    actor: &str,
     events: &mut Vec<crate::metrics::TerminalJobEvent>,
 ) -> Result<WriteOutcome, database::Error> {
     match request {
@@ -439,130 +396,34 @@ async fn apply(
             };
             Ok(WriteOutcome::Applied(run))
         },
-    }
-}
-
-enum ScheduleWriteAction {
-    CreateSchedule(Box<CreateScheduleWrite>),
-    BookSlot(Box<BookSlotWrite>),
-    CancelSlot(CancelSlotWrite),
-}
-
-enum ScheduleGate {
-    Proceed {
-        log_id: database::types::AdminLogId,
-        project_public_id: Option<database::types::Uuidv7>,
-    },
-    ShortCircuit(WriteOutcome),
-}
-
-async fn execute_schedule_write(
-    pool: &database::Pool,
-    cipher: &std::sync::Arc<seal::Cipher>,
-    settings: &WriteSettings,
-    token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
-    tool: WriteTool,
-    body: seal::Ciphertext<database::queries::admin_logs::BodyClass>,
-    actor: String,
-    action: ScheduleWriteAction,
-) -> Result<WriteOutcome, crate::admin_logs::Error> {
-    let limit = settings.runs_per_hour;
-    let token_id = token.id;
-    let token_public_id = token.public_id;
-    let cipher = std::sync::Arc::clone(cipher);
-    let project_filter = match &action {
-        ScheduleWriteAction::CreateSchedule(req) => Some(req.project.clone()),
-        ScheduleWriteAction::BookSlot(req) => Some(req.project.clone()),
-        ScheduleWriteAction::CancelSlot(_) => None,
-    };
-    let gate = pool
-        .write(async move |connection| {
-            let log = database::queries::admin_logs::create(
-                connection,
-                database::queries::admin_logs::NewLog {
-                    admin_session_id: None,
-                    method: tool.method(),
-                    body: Some(&body),
-                    commit: crate::admin_logs::COMMIT,
-                    trace_id: None,
-                },
-            )
-            .await?;
-            if !database::queries::mcp_actions::active_writer(connection, token_id).await? {
-                database::queries::admin_logs::answer(
-                    connection,
-                    log,
-                    database::queries::admin_logs::Code::PermissionDenied,
-                )
-                .await?;
-                return Ok(ScheduleGate::ShortCircuit(WriteOutcome::Denied));
-            }
-            if !budget_available(connection, &cipher, token_id, token_public_id, limit, Some(log))
-                .await?
-            {
-                database::queries::admin_logs::answer(
-                    connection,
-                    log,
-                    database::queries::admin_logs::Code::ResourceExhausted,
-                )
-                .await?;
-                return Ok(ScheduleGate::ShortCircuit(WriteOutcome::Exhausted));
-            }
-            let project_public_id = match &project_filter {
-                None => None,
-                Some(filter) => {
-                    let Some(found) =
-                        crate::mcp::resolve_project_filter(connection, filter).await?
-                    else {
-                        database::queries::admin_logs::answer(
-                            connection,
-                            log,
-                            database::queries::admin_logs::Code::NotFound,
-                        )
-                        .await?;
-                        return Ok(ScheduleGate::ShortCircuit(WriteOutcome::NotFound(
-                            "project not found",
-                        )));
-                    };
-                    Some(found.public_id)
-                },
+        Prepared::CreateSchedule(req) => {
+            let Some(project) =
+                crate::mcp::resolve_project_filter(connection, &req.project).await?
+            else {
+                return Ok(WriteOutcome::NotFound("project not found"));
             };
-            Ok(ScheduleGate::Proceed { log_id: log, project_public_id })
-        })
-        .await
-        .map_err(crate::admin_logs::Error::Database)?;
-
-    let (log_id, project_public_id) = match gate {
-        ScheduleGate::ShortCircuit(outcome) => return Ok(outcome),
-        ScheduleGate::Proceed { log_id, project_public_id } => (log_id, project_public_id),
-    };
-
-    let result: Result<WriteOutcome, database::Error> = match action {
-        ScheduleWriteAction::CreateSchedule(req) => {
-            let project_public_id = project_public_id
-                .unwrap_or_else(|| unreachable!("create_schedule resolves project_public_id"));
-            crate::schedules::create_schedule(
-                pool,
-                crate::schedules::CreateScheduleRequest {
-                    project_public_id,
+            let outcome = crate::schedules::create_schedule_in_tx(
+                connection,
+                &crate::schedules::CreateScheduleRequest {
+                    project_public_id: project.public_id,
                     kind: req.kind,
-                    capacity_unit: req.capacity_unit,
+                    capacity_unit: req.capacity_unit.clone(),
                     days_of_week: req.days_of_week,
                     start_minute_of_day: req.start_minute_of_day,
-                    time_zone: req.time_zone,
+                    time_zone: req.time_zone.clone(),
                     duration_seconds: req.duration_seconds,
                     enabled: req.enabled,
                 },
             )
-            .await
-            .map(|outcome| match outcome {
+            .await?;
+            Ok(match outcome {
                 crate::schedules::CreateScheduleOutcome::Created {
                     schedule,
                     materialized_slots,
                 } => WriteOutcome::ScheduleCreated {
                     schedule: Box::new(schedule),
                     materialized_slots,
-                    actor,
+                    actor: actor.to_owned(),
                 },
                 crate::schedules::CreateScheduleOutcome::ProjectNotFound => {
                     WriteOutcome::NotFound("project not found")
@@ -571,30 +432,30 @@ async fn execute_schedule_write(
                     WriteOutcome::Refused("project disabled".to_owned())
                 },
                 crate::schedules::CreateScheduleOutcome::InvalidTimeZone => {
-                    WriteOutcome::InvalidDetail("time_zone: unknown IANA time zone".to_owned())
+                    WriteOutcome::Invalid(Some("time_zone: unknown IANA time zone".to_owned()))
                 },
                 crate::schedules::CreateScheduleOutcome::Conflict(conflict) => {
                     WriteOutcome::Conflict(conflict)
                 },
             })
         },
-        ScheduleWriteAction::BookSlot(req) => {
-            let project_public_id = project_public_id
-                .unwrap_or_else(|| unreachable!("book_slot resolves project_public_id"));
-            crate::schedules::book_slot(
-                pool,
-                crate::schedules::BookSlotRequest {
-                    project_public_id,
-                    kind: req.kind,
-                    capacity_unit: req.capacity_unit,
-                    starts_at: req.starts_at,
-                    ends_at: req.ends_at,
-                },
+        Prepared::BookSlot(req) => {
+            let Some(project) =
+                crate::mcp::resolve_project_filter(connection, &req.project).await?
+            else {
+                return Ok(WriteOutcome::NotFound("project not found"));
+            };
+            let outcome = crate::schedules::book_slot_in_tx(
+                connection,
+                project.public_id,
+                req.kind,
+                &req.capacity_unit,
+                req.window,
             )
-            .await
-            .map(|outcome| match outcome {
+            .await?;
+            Ok(match outcome {
                 crate::schedules::BookSlotOutcome::Booked(slot) => {
-                    WriteOutcome::SlotBooked { slot, actor }
+                    WriteOutcome::SlotBooked { slot, actor: actor.to_owned() }
                 },
                 crate::schedules::BookSlotOutcome::ProjectNotFound => {
                     WriteOutcome::NotFound("project not found")
@@ -602,66 +463,35 @@ async fn execute_schedule_write(
                 crate::schedules::BookSlotOutcome::ProjectDisabled => {
                     WriteOutcome::Refused("project disabled".to_owned())
                 },
-                crate::schedules::BookSlotOutcome::InvalidWindow(error) => {
-                    WriteOutcome::InvalidDetail(error.to_string())
+                crate::schedules::BookSlotOutcome::InvalidWindow(_) => {
+                    unreachable!("BookSlotWrite holds a validated TimeWindow")
                 },
                 crate::schedules::BookSlotOutcome::WindowInPast => {
-                    WriteOutcome::InvalidDetail("ends_at: slot window is in the past".to_owned())
+                    WriteOutcome::Invalid(Some("ends_at: slot window is in the past".to_owned()))
                 },
                 crate::schedules::BookSlotOutcome::Conflict(conflict) => {
                     WriteOutcome::Conflict(conflict)
                 },
             })
         },
-        ScheduleWriteAction::CancelSlot(req) => {
-            crate::schedules::cancel_slot(pool, req.slot_public_id).await.map(|outcome| {
-                match outcome {
-                    crate::schedules::CancelSlotOutcome::Cancelled(slot) => {
-                        WriteOutcome::SlotCancelled { slot, actor }
-                    },
-                    crate::schedules::CancelSlotOutcome::AlreadyTerminal(slot) => {
-                        WriteOutcome::Refused(format!(
-                            "slot is already terminal ({})",
-                            slot.slot.status.as_str()
-                        ))
-                    },
-                    crate::schedules::CancelSlotOutcome::NotFound => {
-                        WriteOutcome::NotFound("slot not found")
-                    },
-                }
+        Prepared::CancelSlot(req) => {
+            let (outcome, terminal) =
+                crate::schedules::cancel_slot_in_tx(connection, req.slot_public_id).await?;
+            *events = terminal;
+            Ok(match outcome {
+                crate::schedules::CancelSlotOutcome::Cancelled(slot) => {
+                    WriteOutcome::SlotCancelled { slot, actor: actor.to_owned() }
+                },
+                crate::schedules::CancelSlotOutcome::AlreadyTerminal(slot) => {
+                    WriteOutcome::Refused(format!(
+                        "slot is already terminal ({})",
+                        slot.slot.status.as_str()
+                    ))
+                },
+                crate::schedules::CancelSlotOutcome::NotFound => {
+                    WriteOutcome::NotFound("slot not found")
+                },
             })
-        },
-    };
-
-    match result {
-        Ok(outcome) => {
-            let code = outcome.code();
-            pool.write(async move |connection| {
-                database::queries::admin_logs::answer(connection, log_id, code).await
-            })
-            .await
-            .map_err(crate::admin_logs::Error::Database)?;
-            Ok(outcome)
-        },
-        Err(error) => {
-            if let Err(answer_error) = pool
-                .write(async move |connection| {
-                    database::queries::admin_logs::answer(
-                        connection,
-                        log_id,
-                        database::queries::admin_logs::Code::Internal,
-                    )
-                    .await
-                })
-                .await
-            {
-                tracing::error!(
-                    %answer_error,
-                    admin_log_id = *log_id,
-                    "failed to answer MCP schedule audit log after database error"
-                );
-            }
-            Err(crate::admin_logs::Error::Database(error))
         },
     }
 }
@@ -691,79 +521,43 @@ pub async fn execute_write(
     let oversized = body.len() > crate::admin_logs::BODY_BYTES_MAX;
     let body = if oversized { audit(None) } else { body };
     assert!(body.len() <= crate::admin_logs::BODY_BYTES_MAX);
-    let body = cipher.seal(body.as_bytes()).map_err(crate::admin_logs::Error::Seal)?;
+    let body =
+        std::sync::Arc::new(cipher.seal(body.as_bytes()).map_err(crate::admin_logs::Error::Seal)?);
 
     let allowed = token.scope.allows(database::types::mcp::McpTokenScope::Write);
     let prepared = if !allowed {
         Err(WriteOutcome::Denied)
     } else if oversized {
-        Err(WriteOutcome::Invalid)
+        Err(WriteOutcome::Invalid(None))
     } else {
         match request {
-            WriteRequest::CreateSchedule(req) => {
-                return execute_schedule_write(
-                    pool,
-                    cipher,
-                    settings,
-                    token,
-                    tool,
-                    body,
-                    actor,
-                    ScheduleWriteAction::CreateSchedule(req),
-                )
-                .await;
-            },
-            WriteRequest::BookSlot(req) => {
-                return execute_schedule_write(
-                    pool,
-                    cipher,
-                    settings,
-                    token,
-                    tool,
-                    body,
-                    actor,
-                    ScheduleWriteAction::BookSlot(req),
-                )
-                .await;
-            },
-            WriteRequest::CancelSlot(req) => {
-                return execute_schedule_write(
-                    pool,
-                    cipher,
-                    settings,
-                    token,
-                    tool,
-                    body,
-                    actor,
-                    ScheduleWriteAction::CancelSlot(req),
-                )
-                .await;
-            },
-            WriteRequest::Invalid(_, Some(detail)) => Err(WriteOutcome::InvalidDetail(detail)),
-            WriteRequest::Invalid(_, None) => Err(WriteOutcome::Invalid),
+            WriteRequest::Invalid(_, detail) => Err(WriteOutcome::Invalid(detail)),
             WriteRequest::Trigger(filter, requested) => {
-                resolve(pool, cipher, settings, filter, requested, token.id, token.public_id)
+                resolve(pool, settings, filter, requested, token.id)
                     .await
                     .map_err(crate::admin_logs::Error::Database)?
             },
             WriteRequest::Rerun(job) => Ok(Prepared::Rerun(job)),
             WriteRequest::Cancel(run) => Ok(Prepared::Cancel(run)),
             WriteRequest::Acknowledge(id) => Ok(Prepared::Acknowledge(id)),
+            WriteRequest::CreateSchedule(req) => Ok(Prepared::CreateSchedule(req)),
+            WriteRequest::BookSlot(req) => Ok(Prepared::BookSlot(req)),
+            WriteRequest::CancelSlot(req) => Ok(Prepared::CancelSlot(req)),
         }
     };
 
     let limit = settings.runs_per_hour;
     let token_id = token.id;
-    let token_public_id = token.public_id;
-    let cipher = std::sync::Arc::clone(cipher);
-    let (outcome, events) = pool
+    let conflict_unit = prepared.as_ref().ok().and_then(Prepared::conflict_capacity_unit);
+    let write_body = std::sync::Arc::clone(&body);
+    let result = pool
         .write(async move |connection| {
             let log = database::queries::admin_logs::create(
                 connection,
                 database::queries::admin_logs::NewLog {
                     admin_session_id: None,
                     method: tool.method(),
-                    body: Some(&body),
+                    body: Some(&write_body),
                     commit: crate::admin_logs::COMMIT,
                     trace_id: None,
                 },
@@ -774,26 +568,83 @@ pub async fn execute_write(
                 .await?
             {
                 WriteOutcome::Denied
-            } else if matches!(prepared, Ok(Prepared::Trigger(_) | Prepared::Rerun(_)))
-                && !budget_available(connection, &cipher, token_id, token_public_id, limit, None)
+            } else if prepared.is_ok()
+                && tool.consumes_budget()
+                && !database::queries::mcp_actions::budget_available(connection, token_id, limit)
                     .await?
             {
                 WriteOutcome::Exhausted
             } else {
                 match &prepared {
                     Err(error) => error.clone(),
-                    Ok(action) => apply(connection, action, &mut events).await?,
+                    Ok(action) => apply(connection, action, &actor, &mut events).await?,
                 }
             };
             database::queries::admin_logs::answer(connection, log, outcome.code()).await?;
-            if let WriteOutcome::Applied(run) = outcome {
-                database::queries::mcp_actions::record(connection, log, token_id, run, tool.name())
+            match &outcome {
+                WriteOutcome::Applied(run) => {
+                    database::queries::mcp_actions::record(
+                        connection,
+                        log,
+                        token_id,
+                        *run,
+                        tool.name(),
+                    )
                     .await?;
+                },
+                WriteOutcome::ScheduleCreated { .. }
+                | WriteOutcome::SlotBooked { .. }
+                | WriteOutcome::SlotCancelled { .. } => {
+                    let Some(schedule_tool) = tool.schedule_tool() else {
+                        unreachable!("schedule write outcome always has a schedule tool");
+                    };
+                    database::queries::mcp_actions::record_schedule(
+                        connection,
+                        log,
+                        token_id,
+                        schedule_tool,
+                    )
+                    .await?;
+                },
+                WriteOutcome::Conflict(_)
+                | WriteOutcome::NotFound(_)
+                | WriteOutcome::Denied
+                | WriteOutcome::Invalid(_)
+                | WriteOutcome::Exhausted
+                | WriteOutcome::Refused(_) => {},
             }
             Ok((outcome, events))
         })
-        .await
-        .map_err(crate::admin_logs::Error::Database)?;
-    crate::metrics::record_terminal_events(&events);
-    Ok(outcome)
+        .await;
+
+    match result {
+        Ok((outcome, events)) => {
+            crate::metrics::record_terminal_events(&events);
+            Ok(outcome)
+        },
+        Err(error) if database::queries::schedules::is_slots_conflict(&error) => {
+            let outcome = WriteOutcome::Conflict(crate::schedules::conflict_without_details(
+                conflict_unit.as_ref(),
+            ));
+            let code = outcome.code();
+            pool.write(async move |connection| {
+                let log = database::queries::admin_logs::create(
+                    connection,
+                    database::queries::admin_logs::NewLog {
+                        admin_session_id: None,
+                        method: tool.method(),
+                        body: Some(&body),
+                        commit: crate::admin_logs::COMMIT,
+                        trace_id: None,
+                    },
+                )
+                .await?;
+                database::queries::admin_logs::answer(connection, log, code).await
+            })
+            .await
+            .map_err(crate::admin_logs::Error::Database)?;
+            Ok(outcome)
+        },
+        Err(error) => Err(crate::admin_logs::Error::Database(error)),
+    }
 }

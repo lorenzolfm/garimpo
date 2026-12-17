@@ -840,7 +840,7 @@ pub async fn list_jobs_by_kind_filtered(
         .order(crate::schema::jobs::id.desc())
         .into_boxed();
     if let Some(pid) = project_id {
-        query = query.filter(crate::schema::projects::id.eq(pid));
+        query = query.filter(crate::schema::runs::project_id.eq(pid));
     }
     if let Some(cursor) = before_job_id {
         query = query.filter(crate::schema::jobs::id.lt(cursor));

@@ -1,3 +1,4 @@
+pub use scheduler::TimeWindow;
 pub use scheduler::TimeWindowError;
 
 pub const MATERIALIZE_HORIZON_DAYS: usize = 35;
@@ -325,7 +326,7 @@ fn conflict_from_scheduler(
     }
 }
 
-fn conflict_without_details(
+pub(crate) fn conflict_without_details(
     capacity_unit: Option<&database::types::CapacityUnitId>,
 ) -> SlotConflict {
     SlotConflict { capacity_unit: capacity_unit.cloned(), conflicting_slot: None }
@@ -608,108 +609,103 @@ pub async fn get_schedule(
     .await
 }
 
+pub(crate) async fn create_schedule_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    request: &CreateScheduleRequest,
+) -> Result<CreateScheduleOutcome, database::Error> {
+    let now = connection.now().get();
+    let Some(project) =
+        database::queries::projects::get_by_public_id(connection, request.project_public_id)
+            .await?
+    else {
+        return Ok(CreateScheduleOutcome::ProjectNotFound);
+    };
+    if !project.enabled {
+        return Ok(CreateScheduleOutcome::ProjectDisabled);
+    }
+    if !database::queries::schedules::is_valid_time_zone(connection, &request.time_zone).await? {
+        return Ok(CreateScheduleOutcome::InvalidTimeZone);
+    }
+
+    let planned = if request.enabled {
+        let today = database::queries::schedules::local_date_in_time_zone(
+            connection,
+            now,
+            &request.time_zone,
+        )
+        .await?;
+        let candidate_dates =
+            build_candidate_dates(today, request.days_of_week, MATERIALIZE_HORIZON_DAYS);
+        let empty_dates = std::collections::BTreeSet::new();
+        let planned = plan_schedule_occurrences_for_dates(
+            connection,
+            now,
+            &candidate_dates,
+            request.start_minute_of_day,
+            &request.time_zone,
+            request.duration_seconds,
+            &empty_dates,
+        )
+        .await?;
+        if let Err(conflict) =
+            check_planned_occurrences_conflicts(connection, &request.capacity_unit, &planned, None)
+                .await?
+        {
+            return Ok(CreateScheduleOutcome::Conflict(conflict));
+        }
+        planned
+    } else {
+        Vec::new()
+    };
+
+    let new_schedule = database::queries::schedules::NewSchedule {
+        project_id: project.id,
+        kind: request.kind,
+        capacity_unit: request.capacity_unit.clone(),
+        days_of_week: request.days_of_week,
+        start_minute_of_day: request.start_minute_of_day,
+        time_zone: request.time_zone.clone(),
+        duration_seconds: request.duration_seconds,
+        enabled: request.enabled,
+    };
+    let schedule = database::queries::schedules::insert_schedule(connection, &new_schedule).await?;
+    let mut materialized = Vec::with_capacity(planned.len());
+    for occurrence in planned {
+        let slot = database::queries::schedules::insert_slot(
+            connection,
+            &database::queries::schedules::NewSlot {
+                origin: database::queries::schedules::SlotOrigin::Schedule {
+                    schedule_id: schedule.id,
+                    schedule_date: occurrence.schedule_date,
+                },
+                project_id: project.id,
+                kind: schedule.kind,
+                capacity_unit: schedule.capacity_unit.clone(),
+                starts_at: occurrence.starts_at,
+                ends_at: occurrence.ends_at,
+            },
+        )
+        .await?;
+        materialized.push(slot);
+    }
+    let materialized_slots = enrich_slot_views(connection, materialized).await?;
+    Ok(CreateScheduleOutcome::Created {
+        schedule: ScheduleView {
+            schedule,
+            project_public_id: project.public_id,
+            project_slug: project.slug,
+        },
+        materialized_slots,
+    })
+}
+
 pub async fn create_schedule(
     pool: &database::Pool,
     request: CreateScheduleRequest,
 ) -> Result<CreateScheduleOutcome, database::Error> {
     let capacity_unit_for_err = request.capacity_unit.clone();
-    let result = pool
-        .write(async move |connection| {
-            let now = connection.now().get();
-            let Some(project) = database::queries::projects::get_by_public_id(
-                connection,
-                request.project_public_id,
-            )
-            .await?
-            else {
-                return Ok(CreateScheduleOutcome::ProjectNotFound);
-            };
-            if !project.enabled {
-                return Ok(CreateScheduleOutcome::ProjectDisabled);
-            }
-            if !database::queries::schedules::is_valid_time_zone(connection, &request.time_zone)
-                .await?
-            {
-                return Ok(CreateScheduleOutcome::InvalidTimeZone);
-            }
-
-            let planned = if request.enabled {
-                let today = database::queries::schedules::local_date_in_time_zone(
-                    connection,
-                    now,
-                    &request.time_zone,
-                )
-                .await?;
-                let candidate_dates =
-                    build_candidate_dates(today, request.days_of_week, MATERIALIZE_HORIZON_DAYS);
-                let empty_dates = std::collections::BTreeSet::new();
-                let planned = plan_schedule_occurrences_for_dates(
-                    connection,
-                    now,
-                    &candidate_dates,
-                    request.start_minute_of_day,
-                    &request.time_zone,
-                    request.duration_seconds,
-                    &empty_dates,
-                )
-                .await?;
-                if let Err(conflict) = check_planned_occurrences_conflicts(
-                    connection,
-                    &request.capacity_unit,
-                    &planned,
-                    None,
-                )
-                .await?
-                {
-                    return Ok(CreateScheduleOutcome::Conflict(conflict));
-                }
-                planned
-            } else {
-                Vec::new()
-            };
-
-            let new_schedule = database::queries::schedules::NewSchedule {
-                project_id: project.id,
-                kind: request.kind,
-                capacity_unit: request.capacity_unit.clone(),
-                days_of_week: request.days_of_week,
-                start_minute_of_day: request.start_minute_of_day,
-                time_zone: request.time_zone.clone(),
-                duration_seconds: request.duration_seconds,
-                enabled: request.enabled,
-            };
-            let schedule =
-                database::queries::schedules::insert_schedule(connection, &new_schedule).await?;
-            let mut materialized = Vec::with_capacity(planned.len());
-            for occurrence in planned {
-                let slot = database::queries::schedules::insert_slot(
-                    connection,
-                    &database::queries::schedules::NewSlot {
-                        origin: database::queries::schedules::SlotOrigin::Schedule {
-                            schedule_id: schedule.id,
-                            schedule_date: occurrence.schedule_date,
-                        },
-                        project_id: project.id,
-                        kind: schedule.kind,
-                        capacity_unit: schedule.capacity_unit.clone(),
-                        starts_at: occurrence.starts_at,
-                        ends_at: occurrence.ends_at,
-                    },
-                )
-                .await?;
-                materialized.push(slot);
-            }
-            let materialized_slots = enrich_slot_views(connection, materialized).await?;
-            Ok(CreateScheduleOutcome::Created {
-                schedule: ScheduleView {
-                    schedule,
-                    project_public_id: project.public_id,
-                    project_slug: project.slug,
-                },
-                materialized_slots,
-            })
-        })
-        .await;
+    let result =
+        pool.write(async move |connection| create_schedule_in_tx(connection, &request).await).await;
     match result {
         Ok(outcome) => Ok(outcome),
         Err(error) if database::queries::schedules::is_slots_conflict(&error) => Ok(
@@ -1046,6 +1042,63 @@ pub async fn get_slot(
     .await
 }
 
+pub(crate) async fn book_slot_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    project_public_id: database::types::Uuidv7,
+    kind: database::types::BatchKind,
+    capacity_unit: &database::types::CapacityUnitId,
+    window: scheduler::TimeWindow,
+) -> Result<BookSlotOutcome, database::Error> {
+    let now = connection.now().get();
+    if window.ends_at() <= now {
+        return Ok(BookSlotOutcome::WindowInPast);
+    }
+    let Some(project) =
+        database::queries::projects::get_by_public_id(connection, project_public_id).await?
+    else {
+        return Ok(BookSlotOutcome::ProjectNotFound);
+    };
+    if !project.enabled {
+        return Ok(BookSlotOutcome::ProjectDisabled);
+    }
+    let existing: Vec<database::queries::schedules::SlotRow> =
+        database::queries::schedules::find_first_overlapping_holding_slot(
+            connection,
+            capacity_unit,
+            window.starts_at(),
+            window.ends_at(),
+            None,
+            None,
+        )
+        .await?
+        .into_iter()
+        .collect();
+    let booked: Vec<scheduler::BookedSlot> = existing.iter().map(to_scheduler_slot).collect();
+    let candidate = scheduler::BookingCandidate::new(to_scheduler_unit(capacity_unit), window);
+    if let Err(conflict) = scheduler::can_book(&booked, &candidate) {
+        return Ok(BookSlotOutcome::Conflict(conflict_from_scheduler(
+            capacity_unit,
+            &conflict,
+            &existing,
+        )));
+    }
+    let slot = database::queries::schedules::insert_slot(
+        connection,
+        &database::queries::schedules::NewSlot {
+            origin: database::queries::schedules::SlotOrigin::AdHoc,
+            project_id: project.id,
+            kind,
+            capacity_unit: capacity_unit.clone(),
+            starts_at: window.starts_at(),
+            ends_at: window.ends_at(),
+        },
+    )
+    .await?;
+    let mut views = enrich_slot_views(connection, vec![slot]).await?;
+    let view = views.pop().unwrap_or_else(|| unreachable!("one slot produces one view"));
+    Ok(BookSlotOutcome::Booked(Box::new(view)))
+}
+
 pub async fn book_slot(
     pool: &database::Pool,
     request: BookSlotRequest,
@@ -1057,59 +1110,14 @@ pub async fn book_slot(
     let capacity_unit_for_err = request.capacity_unit.clone();
     let result = pool
         .write(async move |connection| {
-            let now = connection.now().get();
-            if window.ends_at() <= now {
-                return Ok(BookSlotOutcome::WindowInPast);
-            }
-            let Some(project) = database::queries::projects::get_by_public_id(
+            book_slot_in_tx(
                 connection,
                 request.project_public_id,
+                request.kind,
+                &request.capacity_unit,
+                window,
             )
-            .await?
-            else {
-                return Ok(BookSlotOutcome::ProjectNotFound);
-            };
-            if !project.enabled {
-                return Ok(BookSlotOutcome::ProjectDisabled);
-            }
-            let existing: Vec<database::queries::schedules::SlotRow> =
-                database::queries::schedules::find_first_overlapping_holding_slot(
-                    connection,
-                    &request.capacity_unit,
-                    window.starts_at(),
-                    window.ends_at(),
-                    None,
-                    None,
-                )
-                .await?
-                .into_iter()
-                .collect();
-            let booked: Vec<scheduler::BookedSlot> =
-                existing.iter().map(to_scheduler_slot).collect();
-            let candidate =
-                scheduler::BookingCandidate::new(to_scheduler_unit(&request.capacity_unit), window);
-            if let Err(conflict) = scheduler::can_book(&booked, &candidate) {
-                return Ok(BookSlotOutcome::Conflict(conflict_from_scheduler(
-                    &request.capacity_unit,
-                    &conflict,
-                    &existing,
-                )));
-            }
-            let slot = database::queries::schedules::insert_slot(
-                connection,
-                &database::queries::schedules::NewSlot {
-                    origin: database::queries::schedules::SlotOrigin::AdHoc,
-                    project_id: project.id,
-                    kind: request.kind,
-                    capacity_unit: request.capacity_unit.clone(),
-                    starts_at: window.starts_at(),
-                    ends_at: window.ends_at(),
-                },
-            )
-            .await?;
-            let mut views = enrich_slot_views(connection, vec![slot]).await?;
-            let view = views.pop().unwrap_or_else(|| unreachable!("one slot produces one view"));
-            Ok(BookSlotOutcome::Booked(Box::new(view)))
+            .await
         })
         .await;
     match result {
@@ -1196,117 +1204,113 @@ pub async fn update_slot(
     }
 }
 
+pub(crate) async fn cancel_slot_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    public_id: database::types::Uuidv7,
+) -> Result<(CancelSlotOutcome, Vec<crate::metrics::TerminalJobEvent>), database::Error> {
+    let Some(existing) =
+        database::queries::schedules::get_slot_by_public_id(connection, public_id).await?
+    else {
+        return Ok((CancelSlotOutcome::NotFound, Vec::new()));
+    };
+    match existing.status {
+        database::types::SlotStatus::Cancelled => {
+            let mut views = enrich_slot_views(connection, vec![existing]).await?;
+            let view = views.pop().unwrap_or_else(|| unreachable!());
+            return Ok((CancelSlotOutcome::Cancelled(Box::new(view)), Vec::new()));
+        },
+        database::types::SlotStatus::Completed | database::types::SlotStatus::Missed => {
+            let mut views = enrich_slot_views(connection, vec![existing]).await?;
+            let view = views.pop().unwrap_or_else(|| unreachable!());
+            return Ok((CancelSlotOutcome::AlreadyTerminal(Box::new(view)), Vec::new()));
+        },
+        database::types::SlotStatus::Scheduled => {},
+        database::types::SlotStatus::Active => {
+            if let Some(run_id) = existing.run_id {
+                let runs =
+                    database::queries::schedules::list_runs_by_ids(connection, &[run_id]).await?;
+                let run_terminal = runs.first().is_some_and(|run| {
+                    matches!(
+                        run.state,
+                        database::types::RunState::Succeeded
+                            | database::types::RunState::Failed
+                            | database::types::RunState::Cancelled
+                    )
+                });
+                if run_terminal {
+                    let completed =
+                        database::queries::schedules::complete_slot(connection, existing.id)
+                            .await?
+                            .unwrap_or_else(|| unreachable!());
+                    let mut views = enrich_slot_views(connection, vec![completed]).await?;
+                    let view = views.pop().unwrap_or_else(|| unreachable!());
+                    return Ok((CancelSlotOutcome::AlreadyTerminal(Box::new(view)), Vec::new()));
+                }
+            }
+        },
+    }
+
+    let Some(cancelled_slot) =
+        database::queries::schedules::cancel_slot(connection, existing.id).await?
+    else {
+        unreachable!("non-terminal slot in serializable write always cancels");
+    };
+
+    let mut events = Vec::new();
+    if let Some(run_id) = cancelled_slot.run_id {
+        let mut runs =
+            database::queries::schedules::list_runs_by_ids(connection, &[run_id]).await?;
+        if let Some(run) = runs.pop()
+            && let database::queries::runs::CancelRunResult::Cancelled {
+                run, newly_cancelled, ..
+            } = database::queries::runs::cancel_run(
+                connection,
+                run.public_id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await?
+        {
+            let lookups: Vec<crate::metrics::TerminalJobLookup> = newly_cancelled
+                .iter()
+                .map(|job| {
+                    let Some(finished_at) = job.finished_at else {
+                        unreachable!("cancelled job has finished_at");
+                    };
+                    let worker = job.worker_id.map(|worker_id| {
+                        database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at: job.started_at,
+                        }
+                    });
+                    crate::metrics::TerminalJobLookup {
+                        check_name: job.name.clone(),
+                        state: database::types::TerminalJobState::Cancelled,
+                        worker,
+                        finished_at,
+                    }
+                })
+                .collect();
+            database::queries::schedules::notify_run_changed(connection, run.id).await?;
+            events = crate::metrics::resolve_project_terminal_events(
+                connection,
+                run.project_id,
+                &lookups,
+            )
+            .await?;
+        }
+    }
+
+    let mut views = enrich_slot_views(connection, vec![cancelled_slot]).await?;
+    let view = views.pop().unwrap_or_else(|| unreachable!());
+    Ok((CancelSlotOutcome::Cancelled(Box::new(view)), events))
+}
+
 pub async fn cancel_slot(
     pool: &database::Pool,
     public_id: database::types::Uuidv7,
 ) -> Result<CancelSlotOutcome, database::Error> {
-    let (outcome, events) = pool
-        .write(async move |connection| {
-            let Some(existing) =
-                database::queries::schedules::get_slot_by_public_id(connection, public_id).await?
-            else {
-                return Ok((CancelSlotOutcome::NotFound, Vec::new()));
-            };
-            match existing.status {
-                database::types::SlotStatus::Cancelled => {
-                    let mut views = enrich_slot_views(connection, vec![existing]).await?;
-                    let view = views.pop().unwrap_or_else(|| unreachable!());
-                    return Ok((CancelSlotOutcome::Cancelled(Box::new(view)), Vec::new()));
-                },
-                database::types::SlotStatus::Completed | database::types::SlotStatus::Missed => {
-                    let mut views = enrich_slot_views(connection, vec![existing]).await?;
-                    let view = views.pop().unwrap_or_else(|| unreachable!());
-                    return Ok((CancelSlotOutcome::AlreadyTerminal(Box::new(view)), Vec::new()));
-                },
-                database::types::SlotStatus::Scheduled => {},
-                database::types::SlotStatus::Active => {
-                    if let Some(run_id) = existing.run_id {
-                        let runs =
-                            database::queries::schedules::list_runs_by_ids(connection, &[run_id])
-                                .await?;
-                        let run_terminal = runs.first().is_some_and(|run| {
-                            matches!(
-                                run.state,
-                                database::types::RunState::Succeeded
-                                    | database::types::RunState::Failed
-                                    | database::types::RunState::Cancelled
-                            )
-                        });
-                        if run_terminal {
-                            let completed = database::queries::schedules::complete_slot(
-                                connection,
-                                existing.id,
-                            )
-                            .await?
-                            .unwrap_or_else(|| unreachable!());
-                            let mut views = enrich_slot_views(connection, vec![completed]).await?;
-                            let view = views.pop().unwrap_or_else(|| unreachable!());
-                            return Ok((
-                                CancelSlotOutcome::AlreadyTerminal(Box::new(view)),
-                                Vec::new(),
-                            ));
-                        }
-                    }
-                },
-            }
-
-            let Some(cancelled_slot) =
-                database::queries::schedules::cancel_slot(connection, existing.id).await?
-            else {
-                unreachable!("non-terminal slot in serializable write always cancels");
-            };
-
-            let mut events = Vec::new();
-            if let Some(run_id) = cancelled_slot.run_id {
-                let mut runs =
-                    database::queries::schedules::list_runs_by_ids(connection, &[run_id]).await?;
-                if let Some(run) = runs.pop()
-                    && let database::queries::runs::CancelRunResult::Cancelled {
-                        run,
-                        newly_cancelled,
-                        ..
-                    } = database::queries::runs::cancel_run(
-                        connection,
-                        run.public_id,
-                        database::types::RunCancelReason::UserRequested,
-                    )
-                    .await?
-                {
-                    let lookups: Vec<crate::metrics::TerminalJobLookup> = newly_cancelled
-                        .iter()
-                        .map(|job| {
-                            let Some(finished_at) = job.finished_at else {
-                                unreachable!("cancelled job has finished_at");
-                            };
-                            let worker = job.worker_id.map(|worker_id| {
-                                database::queries::ci_runs::TerminatedJobWorker {
-                                    worker_id,
-                                    started_at: job.started_at,
-                                }
-                            });
-                            crate::metrics::TerminalJobLookup {
-                                check_name: job.name.clone(),
-                                state: database::types::TerminalJobState::Cancelled,
-                                worker,
-                                finished_at,
-                            }
-                        })
-                        .collect();
-                    database::queries::schedules::notify_run_changed(connection, run.id).await?;
-                    events = crate::metrics::resolve_project_terminal_events(
-                        connection,
-                        run.project_id,
-                        &lookups,
-                    )
-                    .await?;
-                }
-            }
-
-            let mut views = enrich_slot_views(connection, vec![cancelled_slot]).await?;
-            let view = views.pop().unwrap_or_else(|| unreachable!());
-            Ok((CancelSlotOutcome::Cancelled(Box::new(view)), events))
-        })
-        .await?;
+    let (outcome, events) =
+        pool.write(async move |connection| cancel_slot_in_tx(connection, public_id).await).await?;
     crate::metrics::record_terminal_events(&events);
     Ok(outcome)
 }

@@ -103,6 +103,80 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::McpTokenScope, diese
     }
 }
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::McpScheduleTool)]
+pub enum McpScheduleTool {
+    CreateSchedule,
+    BookSlot,
+    CancelSlot,
+}
+
+impl McpScheduleTool {
+    pub const ALL: &[Self] = &[Self::CreateSchedule, Self::BookSlot, Self::CancelSlot];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CreateSchedule => "create_schedule",
+            Self::BookSlot => "book_slot",
+            Self::CancelSlot => "cancel_slot",
+        }
+    }
+}
+
+impl std::fmt::Display for McpScheduleTool {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for McpScheduleTool {
+    type Err = McpTokenValueError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "create_schedule" => Ok(Self::CreateSchedule),
+            "book_slot" => Ok(Self::BookSlot),
+            "cancel_slot" => Ok(Self::CancelSlot),
+            _ => Err(McpTokenValueError(
+                "schedule tool must be 'create_schedule', 'book_slot', or 'cancel_slot'",
+            )),
+        }
+    }
+}
+
+impl diesel::serialize::ToSql<crate::schema::sql_types::McpScheduleTool, diesel::pg::Pg>
+    for McpScheduleTool
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        out.write_all(self.as_str().as_bytes())?;
+        Ok(diesel::serialize::IsNull::No)
+    }
+}
+
+impl diesel::deserialize::FromSql<crate::schema::sql_types::McpScheduleTool, diesel::pg::Pg>
+    for McpScheduleTool
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let text = std::str::from_utf8(bytes.as_bytes())?;
+        text.parse::<Self>().map_err(Into::into)
+    }
+}
+
 const fn is_mcp_token_name(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes.len() > MCP_TOKEN_NAME_SIZE_MAX {
@@ -316,6 +390,13 @@ mod tests {
         );
         for bad in ["", "admin", "READ"] {
             assert!(bad.parse::<crate::types::mcp::McpTokenScope>().is_err(), "{bad:?}");
+        }
+
+        for tool in crate::types::mcp::McpScheduleTool::ALL {
+            assert_eq!(tool.as_str().parse::<crate::types::mcp::McpScheduleTool>(), Ok(*tool));
+        }
+        for bad in ["", "trigger_run", "BookSlot"] {
+            assert!(bad.parse::<crate::types::mcp::McpScheduleTool>().is_err(), "{bad:?}");
         }
 
         assert_eq!(

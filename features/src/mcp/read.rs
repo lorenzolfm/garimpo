@@ -2,6 +2,7 @@ pub const SCHEDULE_HORIZON_DAYS_DEFAULT: u16 = 7;
 pub const SCHEDULE_HORIZON_DAYS_MAX: u16 = 90;
 pub const SURVIVORS_PER_RUN_DEFAULT: u16 = 10;
 pub const SURVIVORS_PER_RUN_MAX: u16 = 25;
+const MUTATION_REPORT_PAYLOAD_BYTES_PER_CALL_MAX: u64 = 16 * 1024 * 1024;
 
 const _: () = assert!(
     SCHEDULE_HORIZON_DAYS_DEFAULT >= 1
@@ -9,44 +10,52 @@ const _: () = assert!(
 );
 const _: () =
     assert!(SURVIVORS_PER_RUN_DEFAULT >= 1 && SURVIVORS_PER_RUN_DEFAULT <= SURVIVORS_PER_RUN_MAX);
+const _: () = assert!(MUTATION_REPORT_PAYLOAD_BYTES_PER_CALL_MAX > 0);
+
+const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
+    match std::num::NonZeroU16::new(value) {
+        Some(non_zero) => non_zero,
+        None => unreachable!(),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ScheduleHorizonDays(u16);
+pub struct ScheduleHorizonDays(std::num::NonZeroU16);
 
 impl ScheduleHorizonDays {
-    pub const DEFAULT: Self = Self(SCHEDULE_HORIZON_DAYS_DEFAULT);
+    pub const DEFAULT: Self = Self(nonzero_u16(SCHEDULE_HORIZON_DAYS_DEFAULT));
 
     #[must_use]
     pub const fn try_new(days: u16) -> Option<Self> {
         if days == 0 || days > SCHEDULE_HORIZON_DAYS_MAX {
             return None;
         }
-        Some(Self(days))
+        Some(Self(nonzero_u16(days)))
     }
 
     #[must_use]
     pub const fn days(self) -> u16 {
-        self.0
+        self.0.get()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SurvivorsPerRun(u16);
+pub struct SurvivorsPerRun(std::num::NonZeroU16);
 
 impl SurvivorsPerRun {
-    pub const DEFAULT: Self = Self(SURVIVORS_PER_RUN_DEFAULT);
+    pub const DEFAULT: Self = Self(nonzero_u16(SURVIVORS_PER_RUN_DEFAULT));
 
     #[must_use]
     pub const fn try_new(count: u16) -> Option<Self> {
         if count == 0 || count > SURVIVORS_PER_RUN_MAX {
             return None;
         }
-        Some(Self(count))
+        Some(Self(nonzero_u16(count)))
     }
 
     #[must_use]
     pub fn get(self) -> usize {
-        usize::from(self.0)
+        usize::from(self.0.get())
     }
 }
 
@@ -168,18 +177,11 @@ fn resolve_target_name(
     raw.strip_prefix(prefix).unwrap_or(raw).to_owned()
 }
 
-fn extract_fuzz_metrics(
+fn extract_fuzz_metrics_with_unacked(
     job: &database::queries::runs::JobRow,
     job_artifacts: &[&database::queries::runs::JobArtifactRow],
 ) -> (crate::fuzz::FuzzMetrics, u32) {
-    let corpus_artifact = job_artifacts
-        .iter()
-        .copied()
-        .find(|artifact| artifact.kind == database::types::ArtifactKind::CorpusSummary);
-    let crash_artifact_count = job_artifacts
-        .iter()
-        .filter(|artifact| artifact.kind == database::types::ArtifactKind::Crash)
-        .count();
+    let metrics = crate::fuzz::extract_fuzz_metrics(job, job_artifacts);
     let unacked_count = job_artifacts
         .iter()
         .filter(|artifact| {
@@ -187,41 +189,9 @@ fn extract_fuzz_metrics(
                 && artifact.acknowledged_at.is_none()
         })
         .count();
-    let summary_crash_count =
-        json_u64(&job.summary_json, "crash_count").and_then(|v| usize::try_from(v).ok());
-    let crashes_found = u32::try_from(crash_artifact_count.max(summary_crash_count.unwrap_or(0)))
-        .unwrap_or(u32::MAX);
     let unacknowledged_crashes = u32::try_from(unacked_count).unwrap_or(u32::MAX);
-
-    let executions = json_u64(&job.summary_json, "executions")
-        .or_else(|| corpus_artifact.and_then(|a| json_u64(&a.metadata_json, "executions")));
-    let execs_per_sec = json_u64(&job.summary_json, "execs_per_sec")
-        .or_else(|| corpus_artifact.and_then(|a| json_u64(&a.metadata_json, "execs_per_sec")));
-    let coverage_edges = json_u64(&job.summary_json, "coverage_edges")
-        .or_else(|| corpus_artifact.and_then(|a| json_u64(&a.metadata_json, "coverage_edges")));
-    let features = json_u64(&job.summary_json, "features")
-        .or_else(|| corpus_artifact.and_then(|a| json_u64(&a.metadata_json, "features")));
-    let corpus_files = json_u64(&job.summary_json, "corpus_files")
-        .or_else(|| corpus_artifact.and_then(|a| json_u64(&a.metadata_json, "files")));
-    let corpus_total_bytes = json_u64(&job.summary_json, "corpus_total_bytes")
-        .or_else(|| corpus_artifact.and_then(|a| json_u64(&a.metadata_json, "total_bytes")))
-        .or_else(|| corpus_artifact.and_then(|a| u64::try_from(*a.size_bytes).ok()));
-    let peak_rss_mb = json_u64(&job.summary_json, "peak_rss_mb")
-        .or_else(|| corpus_artifact.and_then(|a| json_u64(&a.metadata_json, "peak_rss_mb")));
-
-    (
-        crate::fuzz::FuzzMetrics {
-            crashes_found,
-            executions,
-            execs_per_sec,
-            coverage_edges,
-            features,
-            corpus_files,
-            corpus_total_bytes,
-            peak_rss_mb,
-        },
-        unacknowledged_crashes,
-    )
+    assert!(unacknowledged_crashes <= metrics.crashes_found);
+    (metrics, unacknowledged_crashes)
 }
 
 pub async fn list_schedules(
@@ -347,11 +317,18 @@ pub async fn list_schedules(
                 else {
                     unreachable!("slots.project_id references an existing project");
                 };
-                let schedule_public_id = slot
-                    .schedule_id
-                    .and_then(|schedule_id| schedule_public_ids.get(&schedule_id).copied());
-                let run_public_id =
-                    slot.run_id.and_then(|run_id| run_public_ids.get(&run_id).copied());
+                let schedule_public_id = slot.schedule_id.map(|schedule_id| {
+                    let Some(&public_id) = schedule_public_ids.get(&schedule_id) else {
+                        unreachable!("slots.schedule_id references an existing schedule");
+                    };
+                    public_id
+                });
+                let run_public_id = slot.run_id.map(|run_id| {
+                    let Some(&public_id) = run_public_ids.get(&run_id) else {
+                        unreachable!("slots.run_id references an existing run");
+                    };
+                    public_id
+                });
                 AgendaSlotSummary {
                     slot,
                     project_public_id: *project_public_id,
@@ -442,7 +419,8 @@ pub async fn list_fuzz_targets_and_runs(
             .into_iter()
             .map(|row| {
                 let job_arts = artifacts_by_job.get(&row.job.id).map_or(&[][..], Vec::as_slice);
-                let (metrics, unacknowledged_crashes) = extract_fuzz_metrics(&row.job, job_arts);
+                let (metrics, unacknowledged_crashes) =
+                    extract_fuzz_metrics_with_unacked(&row.job, job_arts);
                 let target_name = resolve_target_name(&row.job, &targets_by_id, "fuzz:");
                 FuzzRunSummary {
                     job: row.job,
@@ -513,11 +491,24 @@ pub async fn list_mutation_runs(
                 .collect();
 
         let cap = survivors_per_run.get();
+        let mut remaining_report_bytes = MUTATION_REPORT_PAYLOAD_BYTES_PER_CALL_MAX;
         let mut runs = Vec::with_capacity(job_rows.len());
         for row in job_rows {
             let target_name = resolve_target_name(&row.job, &targets_by_id, "mutation:");
-            let report = if row.job.state.is_terminal() {
-                crate::mutants::load_report(connection, &row.job).await?
+            let report = if row.job.state.is_terminal() && remaining_report_bytes > 0 {
+                match crate::mutants::load_report_within(
+                    connection,
+                    &row.job,
+                    remaining_report_bytes,
+                )
+                .await?
+                {
+                    Some((report, bytes_read)) => {
+                        remaining_report_bytes = remaining_report_bytes.saturating_sub(bytes_read);
+                        Some(report)
+                    },
+                    None => None,
+                }
             } else {
                 None
             };
@@ -531,26 +522,26 @@ pub async fn list_mutation_runs(
                 baseline_failed,
                 top_surviving_mutants,
                 surviving_mutants_truncated,
-            ) = match report {
-                Some(report) => {
-                    let surviving_count = report.missed();
-                    let tested_count = report.total();
-                    let truncated = report.missed_mutants.len() > cap;
-                    let top = report.missed_mutants.into_iter().take(cap).collect();
-                    (
-                        Some(report.caught),
-                        Some(surviving_count),
-                        Some(report.timeout),
-                        Some(report.unviable),
-                        Some(tested_count),
-                        Some(report.baseline_failed),
-                        top,
-                        truncated,
-                    )
-                },
-                None => (
+            ) = if let Some(report) = report {
+                let surviving_count = report.missed();
+                let tested_count = report.total();
+                let truncated = report.missed_mutants.len() > cap;
+                let top = report.missed_mutants.into_iter().take(cap).collect();
+                (
+                    Some(report.caught),
+                    Some(surviving_count),
+                    Some(report.timeout),
+                    Some(report.unviable),
+                    Some(tested_count),
+                    Some(report.baseline_failed),
+                    top,
+                    truncated,
+                )
+            } else {
+                let surviving = json_u64(&row.job.summary_json, "missed");
+                (
                     json_u64(&row.job.summary_json, "caught"),
-                    json_u64(&row.job.summary_json, "missed"),
+                    surviving,
                     json_u64(&row.job.summary_json, "timeout"),
                     json_u64(&row.job.summary_json, "unviable"),
                     json_u64(&row.job.summary_json, "tested"),
@@ -559,9 +550,15 @@ pub async fn list_mutation_runs(
                         .get("baseline_failed")
                         .and_then(serde_json::Value::as_bool),
                     Vec::new(),
-                    false,
-                ),
+                    surviving.is_some_and(|count| count > 0),
+                )
             };
+            assert!(top_surviving_mutants.len() <= cap);
+            if !surviving_mutants_truncated && let Some(count) = surviving {
+                let returned = u64::try_from(top_surviving_mutants.len())
+                    .unwrap_or_else(|_| unreachable!("bounded by SURVIVORS_PER_RUN_MAX"));
+                assert!(returned >= count);
+            }
             runs.push(MutationRunSummary {
                 job: row.job,
                 run_public_id: row.run_public_id,

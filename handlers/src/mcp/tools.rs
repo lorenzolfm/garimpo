@@ -134,35 +134,24 @@ pub(crate) fn tool_description(spec: ToolSpec) -> String {
     format!("{} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
 }
 
+fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
+    let properties: serde_json::Map<String, serde_json::Value> =
+        keys.iter().map(|key| ((*key).to_owned(), serde_json::json!({"type":"string"}))).collect();
+    serde_json::json!({
+        "type":"object",
+        "additionalProperties":false,
+        "required": keys,
+        "properties":properties,
+    })
+}
+
 pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     match kind {
         ToolKind::Write(tool) => match tool {
-            features::mcp::WriteTool::TriggerRun
-            | features::mcp::WriteTool::RerunJob
-            | features::mcp::WriteTool::CancelRun
-            | features::mcp::WriteTool::AcknowledgeCrash => {
-                let keys: &[&str] = match tool {
-                    features::mcp::WriteTool::TriggerRun => &["project", "ref"],
-                    features::mcp::WriteTool::RerunJob => &["job_id"],
-                    features::mcp::WriteTool::CancelRun => &["run_id"],
-                    features::mcp::WriteTool::AcknowledgeCrash => &["artifact_id"],
-                    features::mcp::WriteTool::CreateSchedule
-                    | features::mcp::WriteTool::BookSlot
-                    | features::mcp::WriteTool::CancelSlot => {
-                        unreachable!("schedule write tools have custom schemas")
-                    },
-                };
-                let properties: serde_json::Map<String, serde_json::Value> = keys
-                    .iter()
-                    .map(|key| ((*key).to_owned(), serde_json::json!({"type":"string"})))
-                    .collect();
-                serde_json::json!({
-                    "type":"object",
-                    "additionalProperties":false,
-                    "required": keys,
-                    "properties":properties,
-                })
-            },
+            features::mcp::WriteTool::TriggerRun => simple_write_schema(&["project", "ref"]),
+            features::mcp::WriteTool::RerunJob => simple_write_schema(&["job_id"]),
+            features::mcp::WriteTool::CancelRun => simple_write_schema(&["run_id"]),
+            features::mcp::WriteTool::AcknowledgeCrash => simple_write_schema(&["artifact_id"]),
             features::mcp::WriteTool::CreateSchedule => serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -2113,12 +2102,13 @@ fn parse_write(
                 .map_err(|error| Some(format!("capacity_unit: {error}")))?;
             let starts_at = parse_rfc3339_timestamp("starts_at", &args.starts_at).map_err(Some)?;
             let ends_at = parse_rfc3339_timestamp("ends_at", &args.ends_at).map_err(Some)?;
+            let window = features::schedules::TimeWindow::new(starts_at, ends_at)
+                .map_err(|error| Some(error.to_string()))?;
             Ok(features::mcp::WriteRequest::BookSlot(Box::new(features::mcp::BookSlotWrite {
                 project,
                 kind,
                 capacity_unit,
-                starts_at,
-                ends_at,
+                window,
             })))
         },
         features::mcp::WriteTool::CancelSlot => {
@@ -2203,6 +2193,10 @@ async fn execute_write(
             materialized_slots,
             actor,
         }) => {
+            const {
+                assert!(features::schedules::MATERIALIZE_HORIZON_DAYS + 2 <= 50);
+                assert!(features::mcp::PAGE_LIMIT_MAX >= 50);
+            }
             let materialized_slots_count = materialized_slots.len();
             let slots: Vec<McpSlotOutput> = materialized_slots
                 .iter()
@@ -2217,6 +2211,7 @@ async fn execute_write(
                     )
                 })
                 .collect();
+            assert_eq!(slots.len(), materialized_slots_count);
             let output = CreateScheduleOutput {
                 schedule: map_schedule_row(
                     &schedule.schedule,
@@ -2269,11 +2264,11 @@ async fn execute_write(
             Err(ToolCallError::NotFound(message.to_owned()))
         },
         Ok(features::mcp::WriteOutcome::Denied) => Err(ToolCallError::Forbidden),
-        Ok(features::mcp::WriteOutcome::Invalid) => {
-            Err(ToolCallError::InvalidArguments(format!("invalid arguments for {}", tool.name())))
-        },
-        Ok(features::mcp::WriteOutcome::InvalidDetail(message)) => {
+        Ok(features::mcp::WriteOutcome::Invalid(Some(message))) => {
             Err(ToolCallError::InvalidArguments(message))
+        },
+        Ok(features::mcp::WriteOutcome::Invalid(None)) => {
+            Err(ToolCallError::InvalidArguments(format!("invalid arguments for {}", tool.name())))
         },
         Ok(features::mcp::WriteOutcome::Refused(message)) => Err(ToolCallError::Refused(message)),
         Ok(features::mcp::WriteOutcome::Exhausted) => Err(ToolCallError::Refused(format!(

@@ -1318,6 +1318,10 @@ async fn schedule_create_slot_booking_conflict_cancellation_and_audit_attributio
     }
     assert!(saw_cancel_audit);
 
+    let recorded_schedule_actions: i64 =
+        client.query_one("SELECT count(*) FROM mcp_schedule_actions", &[]).await.unwrap().get(0);
+    assert_eq!(recorded_schedule_actions, 5);
+
     closer.close();
 }
 
@@ -1420,6 +1424,31 @@ async fn shared_hourly_budget_enforced_across_schedule_writes_and_recovers_after
         .unwrap()
         .get(0);
     assert_eq!(exhausted_logs, 1);
+
+    let invalid_window = call_tool(
+        &router,
+        &writer,
+        "book_slot",
+        serde_json::json!({
+            "project": "garimpo",
+            "kind": "fuzz",
+            "capacity_unit": "desktop-2",
+            "starts_at": rfc3339(e1),
+            "ends_at": rfc3339(s1),
+        }),
+    )
+    .await;
+    assert_eq!(invalid_window["result"]["isError"], serde_json::json!(true), "{invalid_window}");
+    assert!(
+        !invalid_window.to_string().contains("hourly budget exhausted"),
+        "invalid TimeWindow must fail at boundary before budget check: {invalid_window}"
+    );
+    let invalid_logs: i64 = client
+        .query_one("SELECT count(*) FROM admin_log_answers WHERE code = 3", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(invalid_logs, 1);
 
     let other_router = handlers::mcp::router(
         handlers::mcp::McpState::new(pool.clone(), cipher.clone())
@@ -1939,6 +1968,27 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
     )
     .await;
     assert_eq!(missing_proj["result"]["isError"], serde_json::json!(true));
+
+    client
+        .execute(
+            "DELETE FROM job_artifact_payloads WHERE artifact_id = $1",
+            &[&*report_artifact.id],
+        )
+        .await
+        .unwrap();
+    let mutations_without_payload = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "list_mutation_runs",
+            serde_json::json!({ "project": "garimpo" }),
+        )
+        .await,
+    );
+    let mrun_fallback = &mutations_without_payload["runs"][0];
+    assert_eq!(mrun_fallback["surviving"], serde_json::json!(3));
+    assert_eq!(mrun_fallback["top_surviving_mutants"], serde_json::json!([]));
+    assert_eq!(mrun_fallback["surviving_mutants_truncated"], serde_json::json!(true));
 
     closer.close();
 }
