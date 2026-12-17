@@ -4,10 +4,10 @@
     ALL_INSIGHT_METRICS,
     buildScopeOptions,
     metricLabel,
+    type CreateInsightFailure,
     type InsightMetricName,
   } from "$lib/performance";
   import { flushSync, onMount, tick, untrack } from "svelte";
-  import type { CreateInsightFailure } from "../../../routes/performance/+page.server";
 
   type Props = {
     projectSlug: string;
@@ -15,17 +15,33 @@
     machineNames: readonly string[];
     initialMetric: InsightMetricName;
     initialScope: string;
+    allowedMetrics?: readonly InsightMetricName[];
+    initialTitle?: string;
+    initialAction?: string;
+    formAction?: string;
     onclose: () => void;
   };
 
-  let { projectSlug, checkNames, machineNames, initialMetric, initialScope, onclose }: Props =
-    $props();
+  let {
+    projectSlug,
+    checkNames,
+    machineNames,
+    initialMetric,
+    initialScope,
+    allowedMetrics = ALL_INSIGHT_METRICS,
+    initialTitle = "",
+    initialAction = "",
+    formAction = "?/createInsight",
+    onclose,
+  }: Props = $props();
 
   let dialog: HTMLDialogElement;
   let metricSelectEl: HTMLSelectElement;
   let problemEl: HTMLParagraphElement | undefined = $state();
   let metric = $state(untrack(() => initialMetric));
   let scope = $state(untrack(() => initialScope));
+  let title = $state(untrack(() => initialTitle));
+  let action = $state(untrack(() => initialAction));
   let baselineDays = $state<number | undefined>(30);
   let thresholdPercent = $state<number | undefined>(10);
   let reflectWindowDays = $state<number | undefined>(7);
@@ -34,6 +50,17 @@
   let submitting = $state(false);
   let failure = $state<CreateInsightFailure>();
   const fieldErrors = $derived(failure?.fieldErrors ?? {});
+  const metricOptions = $derived.by(() => {
+    if (allowedMetrics.length === 0) {
+      throw new Error("Invariant violation: allowedMetrics must be non-empty");
+    }
+    if (!allowedMetrics.includes(initialMetric)) {
+      throw new Error(
+        `Invariant violation: initialMetric ${initialMetric} is not in allowedMetrics`,
+      );
+    }
+    return allowedMetrics;
+  });
   const scopeOptions = $derived(buildScopeOptions(metric, projectSlug, checkNames, machineNames));
 
   type FieldName = keyof CreateInsightFailure["fieldErrors"];
@@ -137,7 +164,7 @@
   <form
     id="create-insight-form"
     method="POST"
-    action="?/createInsight"
+    action={formAction}
     use:enhance={submit}
     oninvalidcapture={(event) => {
       if (event.target instanceof HTMLInputElement && event.target.type === "number") {
@@ -176,7 +203,7 @@
           class="w-full rounded-control border border-border-default bg-canvas px-3 py-2 text-sm
                  text-fg-primary focus:border-accent"
         >
-          {#each ALL_INSIGHT_METRICS as m (m)}
+          {#each metricOptions as m (m)}
             <option value={m}>{metricLabel(m)}</option>
           {/each}
         </select>
@@ -224,6 +251,7 @@
         <input
           id="insight-title"
           {...fieldAttributes("title")}
+          bind:value={title}
           type="text"
           required
           maxlength={200}
@@ -244,6 +272,7 @@
         <textarea
           id="insight-action"
           {...fieldAttributes("action")}
+          bind:value={action}
           rows={3}
           required
           maxlength={1024}

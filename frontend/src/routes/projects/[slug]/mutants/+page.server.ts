@@ -1,7 +1,8 @@
 import { requireAuthenticatedSession } from "$lib/server/auth";
+import { handleCreateInsightAction } from "$lib/server/insights";
 import { mutationReports } from "$lib/server/mutants";
 import { listProjectMutationSchedules } from "$lib/server/schedule";
-import type { PageServerLoad } from "./$types";
+import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ locals, parent, url }) => {
   const session = requireAuthenticatedSession(locals);
@@ -14,4 +15,11 @@ export const load: PageServerLoad = async ({ locals, parent, url }) => {
     }),
   ]);
   return { pageTitle: `${project.slug} · Mutants`, reports, schedules };
+};
+
+export const actions: Actions = {
+  createInsight: async ({ locals, request, params }) => {
+    const session = requireAuthenticatedSession(locals);
+    return handleCreateInsightAction(session.token, request, { pinnedProjectSlug: params.slug });
+  },
 };

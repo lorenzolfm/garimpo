@@ -58,6 +58,41 @@ export type ResolvedMutationClusters = {
   cosmeticCount: number;
 };
 
+export const PRIORITY_TIER_FILTERS = [
+  "all",
+  "configured",
+  "security",
+  "core",
+  "standard",
+] as const satisfies readonly ("all" | PriorityTierName)[];
+
+export type PriorityTierFilter = (typeof PRIORITY_TIER_FILTERS)[number];
+
+export type MutantClusterFilterState = {
+  priorityTier: PriorityTierFilter;
+  newlyMissedOnly: boolean;
+};
+
+export const DEFAULT_MUTANT_CLUSTER_FILTER: MutantClusterFilterState = Object.freeze({
+  priorityTier: "all",
+  newlyMissedOnly: false,
+});
+
+export type FilteredMutationClusters = {
+  actionable: MutantClusterView[];
+  cosmetic: MutantClusterView[];
+  visibleClusterCount: number;
+  totalClusterCount: number;
+  hasActiveFilter: boolean;
+};
+
+export type MutationClusterInsightDraft = {
+  metric: "mutation_cluster_survivors";
+  scope: "project";
+  title: string;
+  action: string;
+};
+
 function escapeRegexLiteral(raw: string): string {
   return raw.replace(/[\\.+*?()|[\]{}^$]/g, "\\$&");
 }
@@ -325,5 +360,152 @@ export function resolveMutationClusters(
     cosmetic,
     actionableCount: actionable.reduce((sum, item) => sum + item.survivorCount, 0),
     cosmeticCount: cosmetic.reduce((sum, item) => sum + item.survivorCount, 0),
+  };
+}
+
+export function firstClusterSampleDiff(cluster: MutantClusterView): string | null {
+  for (const diff of cluster.sampleDiffs) {
+    if (diff.trim().length > 0) {
+      return diff;
+    }
+  }
+  for (const mutant of cluster.mutants) {
+    if (mutant.diff !== null && mutant.diff.trim().length > 0) {
+      return mutant.diff;
+    }
+  }
+  return null;
+}
+
+export function priorityTierFilterLabel(tier: PriorityTierFilter): string {
+  return tier === "all" ? "All priorities" : priorityTierLabel(tier);
+}
+
+export function matchesMutantClusterFilter(
+  cluster: MutantClusterView,
+  filter: MutantClusterFilterState,
+): boolean {
+  if (filter.priorityTier !== "all" && cluster.priorityTier !== filter.priorityTier) {
+    return false;
+  }
+  if (filter.newlyMissedOnly && cluster.newlyMissedCount <= 0) {
+    return false;
+  }
+  return true;
+}
+
+export function filterMutationClusters(
+  clustered: ResolvedMutationClusters,
+  filter: MutantClusterFilterState,
+): FilteredMutationClusters {
+  const actionable = clustered.actionable.filter((cluster) =>
+    matchesMutantClusterFilter(cluster, filter),
+  );
+  const cosmetic = clustered.cosmetic.filter((cluster) =>
+    matchesMutantClusterFilter(cluster, filter),
+  );
+  const visibleClusterCount = actionable.length + cosmetic.length;
+  const totalClusterCount = clustered.actionable.length + clustered.cosmetic.length;
+  if (visibleClusterCount > totalClusterCount) {
+    throw new Error("Invariant violation: visible clusters exceed total clusters");
+  }
+  const hasActiveFilter = filter.priorityTier !== "all" || filter.newlyMissedOnly;
+  return {
+    actionable,
+    cosmetic,
+    visibleClusterCount,
+    totalClusterCount,
+    hasActiveFilter,
+  };
+}
+
+const UTF8_ENCODER = new TextEncoder();
+const INSIGHT_TITLE_MAX_BYTES = 200;
+const INSIGHT_ACTION_MAX_BYTES = 1024;
+const ELLIPSIS = "…";
+const ELLIPSIS_BYTES = UTF8_ENCODER.encode(ELLIPSIS).length;
+
+function sanitizeSingleLine(raw: string): string {
+  return raw.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+}
+
+function sanitizeActionText(raw: string): string {
+  return raw
+    .replace(/\r\n?/g, "\n")
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")
+    .trim();
+}
+
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (!Number.isInteger(maxBytes) || maxBytes < ELLIPSIS_BYTES) {
+    throw new Error(`Invariant violation: invalid maxBytes ${String(maxBytes)}`);
+  }
+  if (UTF8_ENCODER.encode(text).length <= maxBytes) {
+    return text;
+  }
+  const budget = maxBytes - ELLIPSIS_BYTES;
+  let used = 0;
+  let out = "";
+  for (const ch of text) {
+    const size = UTF8_ENCODER.encode(ch).length;
+    if (used + size > budget) {
+      break;
+    }
+    out += ch;
+    used += size;
+  }
+  const result = `${out.trimEnd()}${ELLIPSIS}`;
+  if (UTF8_ENCODER.encode(result).length > maxBytes) {
+    throw new Error("Invariant violation: truncated UTF-8 text exceeded maxBytes");
+  }
+  return result;
+}
+
+export function buildClusterInsightDraft(
+  cluster: MutantClusterView,
+  target?: string,
+): MutationClusterInsightDraft {
+  const heading = sanitizeSingleLine(formatClusterHeading(cluster.file, cluster.functionName));
+  const safePackage = sanitizeSingleLine(cluster.packageName);
+  const safeTarget = target ? sanitizeSingleLine(target) : "";
+  const survivorWord = cluster.survivorCount === 1 ? "survivor" : "survivors";
+  const rawTitle = `Kill ${cluster.survivorCount} ${survivorWord} in ${heading}`;
+
+  const summaryParts = [
+    `Package: ${safePackage}`,
+    safeTarget.length > 0 ? `Target: ${safeTarget}` : null,
+    `Priority: ${priorityTierLabel(cluster.priorityTier)}`,
+    `${cluster.survivorCount} ${survivorWord}`,
+    cluster.newlyMissedCount > 0 ? `${cluster.newlyMissedCount} newly missed` : null,
+  ].filter((part): part is string => part !== null);
+
+  const lines = [
+    `Add targeted behavioural tests covering surviving mutants in ${heading}.`,
+    summaryParts.join(" · "),
+  ];
+  if (cluster.mutantKinds.length > 0) {
+    const kindsSummary = cluster.mutantKinds
+      .map((entry) => `${sanitizeSingleLine(entry.kind)} x${entry.count}`)
+      .join(", ");
+    lines.push(`Mutant kinds: ${kindsSummary}`);
+  }
+  const firstDiff = firstClusterSampleDiff(cluster);
+  if (firstDiff !== null) {
+    const cleanDiff = sanitizeActionText(firstDiff);
+    if (cleanDiff.length > 0) {
+      lines.push(`Sample diff:\n${cleanDiff}`);
+    }
+  }
+
+  const title = truncateUtf8(rawTitle, INSIGHT_TITLE_MAX_BYTES);
+  const action = truncateUtf8(sanitizeActionText(lines.join("\n")), INSIGHT_ACTION_MAX_BYTES);
+  if (title.length === 0 || action.length === 0) {
+    throw new Error("Invariant violation: cluster insight draft must be non-empty");
+  }
+  return {
+    metric: "mutation_cluster_survivors",
+    scope: "project",
+    title,
+    action,
   };
 }
