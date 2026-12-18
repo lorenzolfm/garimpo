@@ -41,15 +41,15 @@
     type RunSnapshot,
     type RunView,
   } from "$lib/runs";
+  import { stripAnsi } from "$lib/ansi";
+  import { formatJobLineHash, type JobLineSelection } from "$lib/log-line-links";
   import {
     appendSegment,
-    formatLineFragment,
     groupByJob,
     hasJobLogOutput,
     joinJobLogText,
     LogChunkDecoder,
     type JobLog,
-    type LogLineFragment,
   } from "$lib/run-log";
   import {
     COPY_FEEDBACK_DURATION_MS,
@@ -101,6 +101,7 @@
     commands: CargoTiming[];
     activeCommands: readonly CargoTiming[];
   };
+  type LineTarget = JobLineSelection & { pending: boolean };
   type LogViewerHandle = {
     focusSearch(): void;
     nextMatch(): void;
@@ -125,7 +126,7 @@
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
-  let lineTarget = $state<(LogLineFragment & { pending: boolean }) | null>(null);
+  let lineTarget = $state<LineTarget | null>(null);
   let logViewer = $state<LogViewerHandle | undefined>(undefined);
   let userSelectedJobId = $state<string | null>(null);
   let jobFilter = $state<JobListFilter>("all");
@@ -213,7 +214,7 @@
       }
       const log = logs[jobId];
       for (const segment of delta.segments) {
-        log.commands.push(...log.cargo.append(segment));
+        log.commands.push(...log.cargo.append({ ...segment, text: stripAnsi(segment.text) }));
         appendSegment(log.segments, segment.stream, segment.text);
       }
       log.activeCommands = log.cargo.activeTimings();
@@ -273,7 +274,15 @@
     }
     const { search, hash } = window.location;
     const resolution = resolvePopStateJobId(jobs, search, hash);
-    lineTarget = resolution.kind === "line" ? { ...resolution, pending: true } : null;
+    lineTarget =
+      resolution.kind === "line"
+        ? {
+            jobId: resolution.jobId,
+            startLine: resolution.line,
+            endLine: resolution.endLine ?? resolution.line,
+            pending: true,
+          }
+        : null;
     userSelectedJobId =
       resolution.kind === "line" || resolution.kind === "select"
         ? resolution.jobId
@@ -569,13 +578,16 @@
     heading?.focus({ preventScroll: true });
   }
 
-  function selectLine(jobId: string, line: number) {
-    lineTarget = { jobId, line, pending: false };
-    syncJobUrl(jobId, formatLineFragment(jobId, line));
+  function selectLines(selection: JobLineSelection) {
+    lineTarget = { ...selection, pending: false };
+    syncJobUrl(
+      selection.jobId,
+      formatJobLineHash(selection.jobId, selection.startLine, selection.endLine),
+    );
   }
 
   function clearRevealedLine(jobId: string, line: number) {
-    if (lineTarget?.jobId === jobId && lineTarget.line === line) {
+    if (lineTarget?.jobId === jobId && lineTarget.startLine === line) {
       lineTarget.pending = false;
     }
   }
@@ -645,7 +657,15 @@
     options: { announce: boolean; hashOnly?: boolean },
   ) {
     const resolution = resolvePopStateJobId(jobs, search, hash, options.hashOnly);
-    lineTarget = resolution.kind === "line" ? { ...resolution, pending: true } : null;
+    lineTarget =
+      resolution.kind === "line"
+        ? {
+            jobId: resolution.jobId,
+            startLine: resolution.line,
+            endLine: resolution.endLine ?? resolution.line,
+            pending: true,
+          }
+        : null;
     if (resolution.kind === "keep") {
       return;
     }
@@ -1380,12 +1400,18 @@
               {log}
               {connection}
               pinnedPage={pinnedPages[selectedJob.id] ?? null}
-              activeLine={lineTarget?.jobId === selectedJob.id ? lineTarget.line : null}
+              selectedLines={lineTarget?.jobId === selectedJob.id
+                ? {
+                    jobId: lineTarget.jobId,
+                    startLine: lineTarget.startLine,
+                    endLine: lineTarget.endLine,
+                  }
+                : null}
               pendingScrollLine={lineTarget?.jobId === selectedJob.id && lineTarget.pending
-                ? lineTarget.line
+                ? lineTarget.startLine
                 : null}
               onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
-              onSelectLine={(line) => selectLine(selectedJob.id, line)}
+              onSelectLines={selectLines}
               onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
             />
           {/key}

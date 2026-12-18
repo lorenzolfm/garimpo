@@ -63,12 +63,32 @@ describe("LogChunkDecoder", () => {
     assert.deepEqual(second, { jobId: "1", stream: "stdout", text: "é✓", bytes: 4 });
   });
 
-  it("strips ANSI escape sequences", () => {
+  it("preserves ANSI SGR sequences while stripping non-SGR CSI and OSC sequences", () => {
     const decoder = new runLog.LogChunkDecoder();
     const decoded = decoder.decode(
-      chunk("1", "stderr", new TextEncoder().encode("\x1b[1;31merror\x1b[0m: boom")),
+      chunk(
+        "1",
+        "stderr",
+        new TextEncoder().encode(
+          "\x1b]0;build title\x07\x1b[2K\x1b[1;31merror\x1b[0m: \x1b[1Aboom",
+        ),
+      ),
     );
-    assert.equal(decoded.text, "error: boom");
+    assert.equal(decoded.text, "\x1b[1;31merror\x1b[0m: boom");
+  });
+
+  it("buffers incomplete ANSI escape sequences split across chunks per job and stream", () => {
+    const decoder = new runLog.LogChunkDecoder();
+    const first = decoder.decode(chunk("1", "stderr", new TextEncoder().encode("before \x1b[3")));
+    const otherStream = decoder.decode(
+      chunk("1", "stdout", new TextEncoder().encode("stdout line\n")),
+    );
+    const second = decoder.decode(
+      chunk("1", "stderr", new TextEncoder().encode("1merror\x1b[0m\n")),
+    );
+    assert.equal(first.text, "before ");
+    assert.equal(otherStream.text, "stdout line\n");
+    assert.equal(second.text, "\x1b[31merror\x1b[0m\n");
   });
 });
 
