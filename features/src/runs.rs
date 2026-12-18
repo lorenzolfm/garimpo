@@ -166,12 +166,6 @@ pub(crate) fn enrich_batch_spec(
             if missing_or_null(&object, "scope") && !config.scope().is_empty() {
                 object.insert("scope".to_owned(), serde_json::json!(config.scope()));
             }
-            if missing_or_null(&object, "overrun_policy") {
-                object.insert(
-                    "overrun_policy".to_owned(),
-                    serde_json::json!(config.default_overrun_policy()),
-                );
-            }
         }
     } else if let Some(config) =
         project.fuzz_targets().iter().find(|item| item.name() == &*target.name)
