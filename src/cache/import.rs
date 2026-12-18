@@ -418,20 +418,31 @@ fn dump_and_compress_into_file(
 
 pub async fn import_closure(
     pool: &database::Pool,
-    cipher: &impl seal::Seal,
+    cipher: &(impl seal::Seal + seal::Open),
     store: &crate::cache::store::LocalNarStore,
     cache_name: &database::types::nix_cache::NixCacheName,
     paths: &[String],
+    signing_key_file: Option<&std::path::Path>,
 ) -> Result<ImportSummary, String> {
     store.ensure_ready()?;
+    let key = match signing_key_file {
+        Some(path) => Some(
+            crate::cache::read_signing_key(path)
+                .await
+                .map_err(|error| format!("CACHE_SIGNING_KEY_FILE: {error}"))?,
+        ),
+        None => None,
+    };
     let guard = store
         .lock(crate::cache::store::LockMode::Shared)
         .await
         .map_err(|error| error.to_string())?;
-    let cache = database::within(
-        database::Budget::of(1),
-        features::nix_cache::ensure_cache(pool, cipher, cache_name),
-    )
+    let cache = database::within(database::Budget::of(1), async {
+        match key {
+            Some(key) if key.name() == cache_name => key.ensure_cache(pool, cipher).await,
+            _ => features::nix_cache::ensure_cache(pool, cipher, cache_name).await,
+        }
+    })
     .await
     .map_err(|error| format!("ensuring cache '{cache_name}': {error}"))?;
     let public_key = features::nix_cache::format_public_key(&cache.name, &cache.signing_public_key);

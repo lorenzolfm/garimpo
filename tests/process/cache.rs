@@ -11,6 +11,12 @@ const UNKNOWN_PATH: &str = "/nix/store/00000000000000000000000000000000-garimpo-
 const NIX_CONFIG_WITHOUT_SUBSTITUTERS: &str = "substituters =";
 const WRONG_PUBLIC_KEY: &str = "main:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
+const CACHE_SECRET_KEY: &str = concat!(
+    "main:rt3ZzTYR67EyqkBvIwkVJvFWCGOUUHbd+G41uJNFbB+",
+    "OxjGuOll0Kax8sVOtsqOub8IFQM+qOfTTthelpEpGGA==\n",
+);
+const CACHE_PUBLIC_KEY: &str = "main:jsYxrjpZdCmsfLFTrbKjrm/CBUDPqjn007YXpaRKRhg=";
+
 struct WritableCleanupDir(std::path::PathBuf);
 
 impl WritableCleanupDir {
@@ -552,6 +558,8 @@ async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() 
 
     let root_nar_sha256 = seed_local_nix_store(&src_store, &env).await;
 
+    std::fs::write(cli_dir.join("cache-key"), CACHE_SECRET_KEY).unwrap();
+    std::fs::write(cli_dir.join(".env"), "CACHE_SIGNING_KEY_FILE=cache-key\n").unwrap();
     let import_out = run_admin_cache(
         &cli_dir,
         test_database.url(),
@@ -566,7 +574,8 @@ async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() 
     assert!(import_out.contains("skipped: 0\n"), "{import_out}");
     let public_key =
         import_out.lines().find_map(|line| line.strip_prefix("public_key: ")).unwrap().to_owned();
-    assert!(public_key.starts_with("main:"), "{public_key}");
+    assert_eq!(public_key, CACHE_PUBLIC_KEY);
+    std::fs::remove_file(cli_dir.join(".env")).unwrap();
 
     let repeat_out = run_admin_cache(
         &cli_dir,
@@ -772,10 +781,16 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     )
     .unwrap();
 
+    let key_path = work.path().join("cache-key");
+    std::fs::write(&key_path, CACHE_SECRET_KEY).unwrap();
     let booted = crate::booted::Booted::start(
         name,
         test_database.url(),
-        &[("CACHE_SOCKET", "127.0.0.1:0"), ("CACHE_DIR", &cache_dir_str)],
+        &[
+            ("CACHE_SOCKET", "127.0.0.1:0"),
+            ("CACHE_DIR", &cache_dir_str),
+            ("CACHE_SIGNING_KEY_FILE", key_path.to_str().unwrap()),
+        ],
     )
     .await;
     let listening = booted.line("cache listening address=").await;
@@ -987,7 +1002,7 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     .await
     .trim()
     .to_owned();
-    assert!(public_key.starts_with("main:"), "{public_key}");
+    assert_eq!(public_key, CACHE_PUBLIC_KEY);
 
     let dst_store = work.path().join("dst-machine");
     std::fs::create_dir_all(&dst_store).unwrap();

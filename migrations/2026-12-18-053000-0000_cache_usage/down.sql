@@ -1,0 +1,1 @@
+DROP FUNCTION nix_cache_bytes(TIMESTAMPTZ);
