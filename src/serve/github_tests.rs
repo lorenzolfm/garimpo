@@ -5974,9 +5974,13 @@ github_repo_id = 7003
     )
     .await
     .unwrap();
-    let features::projects::GetProjectOutcome::Found { targets: elo_targets, .. } = elo else {
+    let features::projects::GetProjectOutcome::Found { project: elo_proj, targets: elo_targets } =
+        elo
+    else {
         panic!("expected elo project");
     };
+    assert_eq!(elo_proj.config_sync_error, None);
+    assert_eq!(elo_proj.config_sync_error_at, None);
     let elo_names: std::collections::BTreeSet<&str> =
         elo_targets.iter().filter(|t| t.enabled).map(|t| &*t.name).collect();
     assert_eq!(elo_names, std::collections::BTreeSet::from(["block", "frame"]));
@@ -5988,10 +5992,23 @@ github_repo_id = 7003
         )
         .await
         .unwrap();
-        let features::projects::GetProjectOutcome::Found { targets, .. } = found else {
+        let features::projects::GetProjectOutcome::Found { project, targets } = found else {
             panic!("expected {slug} project");
         };
         assert!(targets.is_empty(), "{slug} should have no targets, got {targets:?}");
+        if slug == "broken" {
+            assert!(
+                project.config_sync_error.is_some(),
+                "broken project should persist garimpo.toml parse error",
+            );
+            assert!(
+                project.config_sync_error_at.is_some(),
+                "broken project should persist garimpo.toml error timestamp",
+            );
+        } else {
+            assert_eq!(project.config_sync_error, None);
+            assert_eq!(project.config_sync_error_at, None);
+        }
     }
 }
 
@@ -6535,18 +6552,86 @@ async fn default_branch_push_syncs_garimpo_toml_retries_and_keeps_valid_config()
     })
     .await
     .expect("invalid garimpo.toml fetch ran");
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let after_invalid = projects
-        .get_project(crate::proto::GetProjectRequest {
-            lookup: Some(crate::proto::get_project_request::Lookup::Slug("garimpo".to_owned())),
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let after_invalid = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let resp = projects
+                .get_project(crate::proto::GetProjectRequest {
+                    lookup: Some(crate::proto::get_project_request::Lookup::Slug(
+                        "garimpo".to_owned(),
+                    )),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if resp.project.as_ref().and_then(|p| p.config_sync_error.as_deref()).is_some() {
+                break resp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("invalid garimpo.toml error persisted on project");
     assert_eq!(
         after_invalid.project.as_ref().and_then(|p| p.synced_config_toml.as_deref()),
         Some(config_v2.as_str())
     );
+    let persisted_error = after_invalid
+        .project
+        .as_ref()
+        .and_then(|p| p.config_sync_error.as_deref())
+        .expect("config_sync_error should be set");
+    assert!(
+        persisted_error.contains("does not match target project slug"),
+        "unexpected config_sync_error: {persisted_error}",
+    );
+    assert!(
+        after_invalid.project.as_ref().and_then(|p| p.config_sync_error_at.as_ref()).is_some(),
+        "config_sync_error_at should be set",
+    );
+
+    harness.mock_state.files.lock().await.insert(
+        ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+        config_v2.clone(),
+    );
+    let main_push_4 = push_payload(REPO_ID, "lorenzolfm", "main", &"5".repeat(40));
+    let (status_4, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-config-main-4"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &main_push_4)),
+        ],
+        main_push_4,
+    )
+    .await;
+    assert_eq!(status_4, http::StatusCode::ACCEPTED);
+
+    let after_recovery = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let resp = projects
+                .get_project(crate::proto::GetProjectRequest {
+                    lookup: Some(crate::proto::get_project_request::Lookup::Slug(
+                        "garimpo".to_owned(),
+                    )),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if resp.project.as_ref().and_then(|p| p.config_sync_error.as_deref()).is_none() {
+                break resp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("restoring valid garimpo.toml clears config_sync_error");
+    assert_eq!(
+        after_recovery.project.as_ref().and_then(|p| p.synced_config_toml.as_deref()),
+        Some(config_v2.as_str())
+    );
+    assert_eq!(after_recovery.project.as_ref().and_then(|p| p.config_sync_error_at.as_ref()), None);
 }
 
 #[tokio::test]

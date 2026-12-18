@@ -356,18 +356,37 @@ pub async fn sync_repo_config_by_id(
             return Ok(SyncRepoConfigOutcome::ProjectDisabled { installation_updated });
         }
         match prepared.as_ref() {
-            None => Ok(SyncRepoConfigOutcome::NotFound { installation_updated }),
-            Some(Err(reason)) => Ok(SyncRepoConfigOutcome::InvalidConfig {
-                reason: reason.clone(),
-                installation_updated,
-            }),
+            None => {
+                database::queries::projects::clear_config_sync_error(connection, existing.id)
+                    .await?;
+                Ok(SyncRepoConfigOutcome::NotFound { installation_updated })
+            },
+            Some(Err(reason)) => {
+                database::queries::projects::record_config_sync_error(
+                    connection,
+                    existing.id,
+                    reason,
+                )
+                .await?;
+                Ok(SyncRepoConfigOutcome::InvalidConfig {
+                    reason: reason.clone(),
+                    installation_updated,
+                })
+            },
             Some(Ok(prepared_config)) => {
                 if prepared_config.slug != *existing.slug {
+                    let reason = format!(
+                        "config project.slug '{}' does not match target project slug '{}'",
+                        prepared_config.slug, &*existing.slug,
+                    );
+                    database::queries::projects::record_config_sync_error(
+                        connection,
+                        existing.id,
+                        &reason,
+                    )
+                    .await?;
                     return Ok(SyncRepoConfigOutcome::InvalidConfig {
-                        reason: format!(
-                            "config project.slug '{}' does not match target project slug '{}'",
-                            prepared_config.slug, &*existing.slug,
-                        ),
+                        reason,
                         installation_updated,
                     });
                 }

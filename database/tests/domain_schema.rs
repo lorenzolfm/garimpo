@@ -343,3 +343,113 @@ async fn extended_batch_job_states_and_kind_invariants_are_enforced_in_postgres(
         .get(0);
     assert!(crash_artifact_id > 0);
 }
+
+#[tokio::test]
+#[expect(
+    clippy::disallowed_types,
+    reason = "integration test builds a database_runtime pool to exercise project queries"
+)]
+async fn project_config_sync_error_lifecycle_and_truncation() {
+    let (test_db, client) = connect().await.unwrap();
+    let (project_id_raw, _, _, _) = seed_project_and_worker(&client).await.unwrap();
+    let project_id = database::types::ProjectId::try_from(project_id_raw).unwrap();
+    let (db, _close) = database_runtime::Database::build_with_budgeting(
+        test_db.database_url(),
+        database_runtime::PoolOptions::new(
+            "test",
+            std::num::NonZeroU16::new(2).unwrap(),
+            database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+        ),
+        database::Budgeting::WhenScoped,
+    );
+    let pool = db.pool();
+
+    let valid_toml: database::types::ConfigToml = "[project]\nslug = \"elo\"\n".parse().unwrap();
+    let synced = database::within(
+        database::Budget::of(1),
+        pool.write({
+            let valid_toml = valid_toml.clone();
+            async move |connection| {
+                database::queries::projects::save_synced_config(connection, project_id, &valid_toml)
+                    .await
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(synced.synced_config_toml.as_ref(), Some(&valid_toml));
+    assert_eq!(synced.config_sync_error, None);
+    assert_eq!(synced.config_sync_error_at, None);
+
+    let oversized =
+        format!("{}é", "x".repeat(database::queries::projects::CONFIG_SYNC_ERROR_BYTES_MAX - 1));
+    let errored = database::within(
+        database::Budget::of(1),
+        pool.write({
+            let oversized = oversized.clone();
+            async move |connection| {
+                database::queries::projects::record_config_sync_error(
+                    connection, project_id, &oversized,
+                )
+                .await
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(errored.synced_config_toml.as_ref(), Some(&valid_toml));
+    assert_eq!(
+        errored.config_sync_error.as_deref().map(str::len),
+        Some(database::queries::projects::CONFIG_SYNC_ERROR_BYTES_MAX - 1),
+    );
+    assert!(errored.config_sync_error_at.is_some());
+
+    let cleared = database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            database::queries::projects::clear_config_sync_error(connection, project_id).await
+        }),
+    )
+    .await
+    .unwrap()
+    .expect("clearing an existing error returns updated row");
+    assert_eq!(cleared.synced_config_toml.as_ref(), Some(&valid_toml));
+    assert_eq!(cleared.config_sync_error, None);
+    assert_eq!(cleared.config_sync_error_at, None);
+
+    let already_clear = database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            database::queries::projects::clear_config_sync_error(connection, project_id).await
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(already_clear.is_none());
+
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            database::queries::projects::record_config_sync_error(
+                connection,
+                project_id,
+                "unknown field `foo`",
+            )
+            .await
+        }),
+    )
+    .await
+    .unwrap();
+
+    let recovered = database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            database::queries::projects::save_synced_config(connection, project_id, &valid_toml)
+                .await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.config_sync_error, None);
+    assert_eq!(recovered.config_sync_error_at, None);
+}

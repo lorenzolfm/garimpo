@@ -101,6 +101,8 @@ export type ProjectHeaderView = {
   mode: "gate" | "shadow";
   enabled: boolean;
   managedInGit: boolean;
+  configSyncError: string | null;
+  configSyncErrorAt: string | null;
 };
 
 export type ProjectFuzzingView = {

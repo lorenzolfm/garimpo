@@ -7,6 +7,21 @@ use diesel::query_dsl::QueryDsl as _;
 pub const LIST_LIMIT_MAX: u16 = 100;
 pub const TARGETS_PER_PROJECT_MAX: u16 = 128;
 pub const CONFIG_SYNC_SCAN_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(256).unwrap();
+pub const CONFIG_SYNC_ERROR_BYTES_MAX: usize = 1024;
+
+#[must_use]
+pub fn truncate_config_sync_error(error: &str) -> &str {
+    let trimmed = error.trim();
+    if trimmed.is_empty() {
+        return "unknown garimpo.toml sync error";
+    }
+    if trimmed.len() <= CONFIG_SYNC_ERROR_BYTES_MAX {
+        return trimmed;
+    }
+    let end = trimmed.floor_char_boundary(CONFIG_SYNC_ERROR_BYTES_MAX);
+    assert!(end <= CONFIG_SYNC_ERROR_BYTES_MAX);
+    &trimmed[..end]
+}
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
@@ -28,6 +43,8 @@ pub struct ProjectRow {
     pub default_labels: Vec<Option<String>>,
     pub synced_config_toml: Option<crate::types::ConfigToml>,
     pub config_override_toml: Option<crate::types::ConfigToml>,
+    pub config_sync_error: Option<String>,
+    pub config_sync_error_at: Option<time::OffsetDateTime>,
     pub enabled: bool,
     pub managed_in_git: Option<crate::types::Tautology>,
     pub mode: Option<crate::types::ProjectMode>,
@@ -367,11 +384,53 @@ pub async fn save_synced_config(
     diesel::update(crate::schema::projects::table.find(project_id))
         .set((
             crate::schema::projects::synced_config_toml.eq(Some(config_toml)),
+            crate::schema::projects::config_sync_error.eq(Option::<&str>::None),
+            crate::schema::projects::config_sync_error_at.eq(Option::<time::OffsetDateTime>::None),
             crate::schema::projects::updated_at.eq(now),
         ))
         .returning(ProjectRow::as_returning())
         .get_one(connection)
         .await
+}
+
+pub async fn record_config_sync_error(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    error: &str,
+) -> Result<ProjectRow, crate::Error> {
+    let now = connection.now();
+    let truncated = truncate_config_sync_error(error);
+    diesel::update(crate::schema::projects::table.find(project_id))
+        .set((
+            crate::schema::projects::config_sync_error.eq(Some(truncated)),
+            crate::schema::projects::config_sync_error_at.eq(Some(now)),
+            crate::schema::projects::updated_at.eq(now),
+        ))
+        .returning(ProjectRow::as_returning())
+        .get_one(connection)
+        .await
+}
+
+pub async fn clear_config_sync_error(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Option<ProjectRow>, crate::Error> {
+    let now = connection.now();
+    diesel::update(
+        crate::schema::projects::table.filter(crate::schema::projects::id.eq(project_id)).filter(
+            crate::schema::projects::config_sync_error
+                .is_not_null()
+                .or(crate::schema::projects::config_sync_error_at.is_not_null()),
+        ),
+    )
+    .set((
+        crate::schema::projects::config_sync_error.eq(Option::<&str>::None),
+        crate::schema::projects::config_sync_error_at.eq(Option::<time::OffsetDateTime>::None),
+        crate::schema::projects::updated_at.eq(now),
+    ))
+    .returning(ProjectRow::as_returning())
+    .get_at_most_one(connection)
+    .await
 }
 
 pub async fn upsert_target(
@@ -483,4 +542,24 @@ pub async fn set_target_enabled(
     .returning(TargetRow::as_returning())
     .get_at_most_one(connection)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn truncate_config_sync_error_handles_short_empty_and_multibyte_boundaries() {
+        assert_eq!(super::truncate_config_sync_error("  "), "unknown garimpo.toml sync error");
+        assert_eq!(super::truncate_config_sync_error("  bad toml  "), "bad toml");
+
+        let exact = "a".repeat(super::CONFIG_SYNC_ERROR_BYTES_MAX);
+        assert_eq!(
+            super::truncate_config_sync_error(&exact).len(),
+            super::CONFIG_SYNC_ERROR_BYTES_MAX
+        );
+
+        let over = format!("{}é", "a".repeat(super::CONFIG_SYNC_ERROR_BYTES_MAX - 1));
+        let truncated = super::truncate_config_sync_error(&over);
+        assert_eq!(truncated.len(), super::CONFIG_SYNC_ERROR_BYTES_MAX - 1);
+        assert!(truncated.chars().all(|ch| ch == 'a'));
+    }
 }

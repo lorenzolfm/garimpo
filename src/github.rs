@@ -343,6 +343,23 @@ enum SyncProjectConfigAction {
         github_repo: database::types::GithubRepoName,
         update: InstallationIdUpdate,
     },
+    RecordConfigError {
+        project_id: database::types::ProjectId,
+        slug: database::types::ProjectSlug,
+        github_owner: database::types::GithubLogin,
+        github_repo: database::types::GithubRepoName,
+        default_branch: database::types::NonEmptyText,
+        error: String,
+        installation_update: Option<InstallationIdUpdate>,
+    },
+    ClearConfigError {
+        project_id: database::types::ProjectId,
+        slug: database::types::ProjectSlug,
+        github_owner: database::types::GithubLogin,
+        github_repo: database::types::GithubRepoName,
+        default_branch: database::types::NonEmptyText,
+        installation_update: Option<InstallationIdUpdate>,
+    },
     Apply {
         project_id: database::types::ProjectId,
         slug: database::types::ProjectSlug,
@@ -466,9 +483,17 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                     repo = repo_full_name.as_str(),
                     branch = &*project.default_branch,
                     %reason,
-                    "ignoring unreadable garimpo.toml response from GitHub"
+                    "recording unreadable garimpo.toml response from GitHub"
                 );
-                return Ok(SyncProjectConfigPlan(SyncProjectConfigAction::NoOp));
+                return Ok(SyncProjectConfigPlan(SyncProjectConfigAction::RecordConfigError {
+                    project_id,
+                    slug: project.slug,
+                    github_owner: project.github_owner,
+                    github_repo: project.github_repo,
+                    default_branch: project.default_branch,
+                    error: reason,
+                    installation_update: None,
+                }));
             },
             Err(error) => return Err(error.into()),
         };
@@ -488,6 +513,27 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 None => SyncProjectConfigAction::NoOp,
             };
 
+        let has_config_sync_error =
+            project.config_sync_error.is_some() || project.config_sync_error_at.is_some();
+        let clear_or_fallback_action =
+            |slug: database::types::ProjectSlug,
+             github_owner: database::types::GithubLogin,
+             github_repo: database::types::GithubRepoName,
+             default_branch: database::types::NonEmptyText| {
+                if has_config_sync_error {
+                    SyncProjectConfigAction::ClearConfigError {
+                        project_id,
+                        slug,
+                        github_owner,
+                        github_repo,
+                        default_branch,
+                        installation_update,
+                    }
+                } else {
+                    fallback_action(github_owner, github_repo)
+                }
+            };
+
         let action = match fetched.file {
             crate::github::client::RepoFileLookup::NotFound => {
                 tracing::info!(
@@ -497,7 +543,12 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                     branch = &*project.default_branch,
                     "garimpo.toml not found on default branch; skipping config sync"
                 );
-                fallback_action(project.github_owner, project.github_repo)
+                clear_or_fallback_action(
+                    project.slug,
+                    project.github_owner,
+                    project.github_repo,
+                    project.default_branch,
+                )
             },
             crate::github::client::RepoFileLookup::Found(contents) => {
                 if project.synced_config_toml.as_deref() == Some(contents.as_str()) {
@@ -508,7 +559,12 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                         branch = &*project.default_branch,
                         "garimpo.toml unchanged; skipping config write"
                     );
-                    fallback_action(project.github_owner, project.github_repo)
+                    clear_or_fallback_action(
+                        project.slug,
+                        project.github_owner,
+                        project.github_repo,
+                        project.default_branch,
+                    )
                 } else {
                     match features::projects::prepare_config_for_slug(&project.slug, &contents) {
                         Ok(prepared) => SyncProjectConfigAction::Apply {
@@ -530,7 +586,15 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                                 %reason,
                                 "ignored invalid garimpo.toml from GitHub"
                             );
-                            fallback_action(project.github_owner, project.github_repo)
+                            SyncProjectConfigAction::RecordConfigError {
+                                project_id,
+                                slug: project.slug,
+                                github_owner: project.github_owner,
+                                github_repo: project.github_repo,
+                                default_branch: project.default_branch,
+                                error: reason,
+                                installation_update,
+                            }
                         },
                     }
                 }
@@ -603,6 +667,77 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 }
                 persist_refreshed_installation_id(connection, *project_id, *update).await
             },
+            SyncProjectConfigAction::RecordConfigError {
+                project_id,
+                slug,
+                github_owner,
+                github_repo,
+                default_branch,
+                error,
+                installation_update,
+            } => {
+                let Some(current) =
+                    database::queries::projects::get_by_id(connection, *project_id).await?
+                else {
+                    return Ok(());
+                };
+                assert_eq!(current.id, *project_id);
+                if !current.enabled
+                    || current.slug != *slug
+                    || !repo_matches_current(&current, github_owner, github_repo)
+                    || current.default_branch != *default_branch
+                {
+                    tracing::info!(
+                        project_id = **project_id,
+                        slug = &*current.slug,
+                        "project metadata changed during config sync; skipping stale error write"
+                    );
+                    return Ok(());
+                }
+                if let Some(update) = *installation_update {
+                    persist_refreshed_installation_id(connection, *project_id, update).await?;
+                }
+                database::queries::projects::record_config_sync_error(
+                    connection,
+                    *project_id,
+                    error,
+                )
+                .await?;
+                Ok(())
+            },
+            SyncProjectConfigAction::ClearConfigError {
+                project_id,
+                slug,
+                github_owner,
+                github_repo,
+                default_branch,
+                installation_update,
+            } => {
+                let Some(current) =
+                    database::queries::projects::get_by_id(connection, *project_id).await?
+                else {
+                    return Ok(());
+                };
+                assert_eq!(current.id, *project_id);
+                if !current.enabled
+                    || current.slug != *slug
+                    || !repo_matches_current(&current, github_owner, github_repo)
+                    || current.default_branch != *default_branch
+                {
+                    tracing::info!(
+                        project_id = **project_id,
+                        slug = &*current.slug,
+                        "project metadata changed during config sync; skipping stale error clear"
+                    );
+                    return Ok(());
+                }
+                if let Some(update) = *installation_update {
+                    persist_refreshed_installation_id(connection, *project_id, update).await?;
+                }
+                database::queries::projects::clear_config_sync_error(connection, *project_id)
+                    .await?;
+                Ok(())
+            },
             SyncProjectConfigAction::Apply {
                 project_id,
                 slug,
@@ -635,6 +770,14 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                     persist_refreshed_installation_id(connection, *project_id, update).await?;
                 }
                 if current.synced_config_toml.as_ref() == Some(prepared.config_toml()) {
+                    if current.config_sync_error.is_some() || current.config_sync_error_at.is_some()
+                    {
+                        database::queries::projects::clear_config_sync_error(
+                            connection,
+                            *project_id,
+                        )
+                        .await?;
+                    }
                     return Ok(());
                 }
                 if current.synced_config_toml != *expected_previous_config {

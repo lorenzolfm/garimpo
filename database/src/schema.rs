@@ -1263,6 +1263,8 @@ diesel::table! {
         mode -> Nullable<ProjectMode>,
         cache_name -> Nullable<NixCacheName>,
         cache_push_branches -> Nullable<Array<Nullable<Text>>>,
+        config_sync_error -> Nullable<Text>,
+        config_sync_error_at -> Nullable<Timestamptz>,
     }
 }
 
