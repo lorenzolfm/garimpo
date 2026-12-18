@@ -11,6 +11,7 @@ pub const DEFAULT_EPHEMERAL_STORAGE_MIB: std::num::NonZeroU32 = crate::spec::non
 pub const DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS: u32 = 30;
 pub const ACTIVE_DEADLINE_GRACE_SECONDS: u32 = 120;
 pub const ACTIVE_DEADLINE_SECONDS_MAX: u32 = crate::spec::DEFAULT_MAX_DEADLINE_SECONDS.get();
+pub const IMAGE_PULL_SECRETS_MAX: usize = 8;
 
 pub const APP_LABEL: &str = "app";
 pub const APP_JOB_VALUE: &str = "garimpo-job";
@@ -35,6 +36,7 @@ const _: () = assert!(ACTIVE_DEADLINE_GRACE_SECONDS > 0);
 const _: () = assert!(ACTIVE_DEADLINE_GRACE_SECONDS > DEFAULT_TERMINATION_GRACE_PERIOD_SECONDS);
 const _: () = assert!(ACTIVE_DEADLINE_SECONDS_MAX == 86_400);
 const _: () = assert!(ACTIVE_DEADLINE_GRACE_SECONDS < ACTIVE_DEADLINE_SECONDS_MAX);
+const _: () = assert!(IMAGE_PULL_SECRETS_MAX > 0);
 
 #[must_use]
 pub const fn active_deadline_seconds(
@@ -83,6 +85,8 @@ pub struct K8sRunnerConfig {
     #[serde(default = "crate::spec::mutation_tmp_limit")]
     pub mutation_tmp_size_limit_mib: std::num::NonZeroU32,
     pub image_pull_policy: ImagePullPolicy,
+    #[serde(default)]
+    pub image_pull_secrets: Vec<String>,
     pub budget: crate::spec::ResourceBudget,
 }
 
@@ -98,6 +102,7 @@ impl Default for K8sRunnerConfig {
             mutation_tmp_size_limit_mib: crate::spec::mutation_tmp_limit(),
             tmp_size_limit_mib: DEFAULT_TMP_SIZE_LIMIT_MIB,
             image_pull_policy: ImagePullPolicy::Always,
+            image_pull_secrets: Vec::new(),
             budget: crate::spec::ResourceBudget::default(),
         }
     }
@@ -122,6 +127,26 @@ impl K8sRunnerConfig {
                 field: "pvc_name",
                 reason: reason.to_owned(),
             });
+        }
+        if self.image_pull_secrets.len() > IMAGE_PULL_SECRETS_MAX {
+            return Err(crate::error::RunnerError::InvalidConfig {
+                field: "image_pull_secrets",
+                reason: format!("must name at most {IMAGE_PULL_SECRETS_MAX} secrets"),
+            });
+        }
+        for (index, secret) in self.image_pull_secrets.iter().enumerate() {
+            if let Err(reason) = crate::spec::validate_dns_subdomain(secret) {
+                return Err(crate::error::RunnerError::InvalidConfig {
+                    field: "image_pull_secrets",
+                    reason: reason.to_owned(),
+                });
+            }
+            if self.image_pull_secrets[..index].contains(secret) {
+                return Err(crate::error::RunnerError::InvalidConfig {
+                    field: "image_pull_secrets",
+                    reason: format!("names `{secret}` more than once"),
+                });
+            }
         }
         if self.ttl_seconds_after_finished > TTL_SECONDS_AFTER_FINISHED_MAX {
             return Err(crate::error::RunnerError::InvalidConfig {
@@ -293,6 +318,10 @@ pub fn build_job_manifest(
         ]),
     );
 
+    let image_pull_secrets: Vec<serde_json::Value> =
+        config.image_pull_secrets.iter().map(|name| serde_json::json!({ "name": name })).collect();
+    assert!(image_pull_secrets.len() <= IMAGE_PULL_SECRETS_MAX);
+
     Ok(serde_json::json!({
         "apiVersion": "batch/v1",
         "kind": "Job",
@@ -335,6 +364,7 @@ pub fn build_job_manifest(
                             "type": "RuntimeDefault",
                         },
                     },
+                    "imagePullSecrets": image_pull_secrets,
                     "containers": [serde_json::Value::Object(container)],
                     "volumes": [
                         {
@@ -415,6 +445,7 @@ mod tests {
         assert_eq!(pod_spec["automountServiceAccountToken"], false);
         assert_eq!(pod_spec["enableServiceLinks"], false);
         assert_eq!(pod_spec["nodeSelector"]["kubernetes.io/hostname"], "homelab-2");
+        assert_eq!(pod_spec["imagePullSecrets"], serde_json::json!([]));
 
         let pod_security = &pod_spec["securityContext"];
         assert_eq!(pod_security["runAsNonRoot"], true);
@@ -498,6 +529,55 @@ mod tests {
         assert!(sanitized.len() <= 63);
         assert!(sanitized.chars().next().unwrap().is_ascii_alphanumeric());
         assert!(sanitized.chars().last().unwrap().is_ascii_alphanumeric());
+    }
+
+    #[test]
+    fn manifest_lets_job_pods_pull_private_images_through_named_secrets() {
+        let config = crate::k8s_manifest::K8sRunnerConfig {
+            image_pull_secrets: vec!["ghcr-pull".to_owned(), "mirror.pull".to_owned()],
+            ..crate::k8s_manifest::K8sRunnerConfig::default()
+        };
+        let manifest = crate::k8s_manifest::build_job_manifest(&sample_spec(), &config).unwrap();
+        assert_eq!(
+            manifest["spec"]["template"]["spec"]["imagePullSecrets"],
+            serde_json::json!([{ "name": "ghcr-pull" }, { "name": "mirror.pull" }]),
+        );
+
+        let too_many = crate::k8s_manifest::K8sRunnerConfig {
+            image_pull_secrets: (0..=crate::k8s_manifest::IMAGE_PULL_SECRETS_MAX)
+                .map(|index| format!("pull-{index}"))
+                .collect(),
+            ..crate::k8s_manifest::K8sRunnerConfig::default()
+        };
+        for rejected in [
+            vec!["Bad_Secret".to_owned()],
+            vec![String::new()],
+            vec!["ghcr-pull".to_owned(), "ghcr-pull".to_owned()],
+        ]
+        .into_iter()
+        .map(|image_pull_secrets| crate::k8s_manifest::K8sRunnerConfig {
+            image_pull_secrets,
+            ..crate::k8s_manifest::K8sRunnerConfig::default()
+        })
+        .chain([too_many])
+        {
+            assert!(matches!(
+                rejected.validate(),
+                Err(crate::error::RunnerError::InvalidConfig { field: "image_pull_secrets", .. }),
+            ));
+        }
+
+        let legacy = serde_json::to_value(crate::k8s_manifest::K8sRunnerConfig::default())
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.as_str() != "image_pull_secrets")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect::<serde_json::Map<_, _>>();
+        let parsed: crate::k8s_manifest::K8sRunnerConfig =
+            serde_json::from_value(serde_json::Value::Object(legacy)).unwrap();
+        assert_eq!(parsed, crate::k8s_manifest::K8sRunnerConfig::default());
     }
 
     #[test]
