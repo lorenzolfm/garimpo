@@ -130,6 +130,7 @@ fn format_http_response(reply: &MockReply, connection_header: Option<&str>) -> S
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        406 => "Not Acceptable",
         _ => "Error",
     };
     let conn_line = match connection_header {
@@ -335,6 +336,15 @@ async fn k8s_client_drives_full_submit_poll_logs_and_cancel_lifecycle() {
     let container_security =
         &submitted["spec"]["template"]["spec"]["containers"][0]["securityContext"];
     assert_eq!(container_security["readOnlyRootFilesystem"], true);
+
+    assert_eq!(recorded[5].method, "GET");
+    assert_eq!(recorded[5].headers.get("accept").map(String::as_str), Some("application/json"));
+    assert_eq!(recorded[6].method, "GET");
+    assert_eq!(
+        recorded[6].path,
+        format!("/api/v1/namespaces/garimpo/pods/{pod_name}/log?container=runner"),
+    );
+    assert_eq!(recorded[6].headers.get("accept").map(String::as_str), Some("*/*"));
 
     assert_eq!(recorded[7].method, "DELETE");
     assert_eq!(
@@ -1215,4 +1225,122 @@ async fn k8s_client_bypasses_cache_for_running_pods_errors_and_evicts_on_cancel(
 
     let recorded = server.await.unwrap().unwrap().recorded;
     assert_eq!(recorded.len(), 11);
+}
+
+fn k8s_log_accept_allowed(accept: Option<&str>) -> bool {
+    let Some(raw) = accept else {
+        return true;
+    };
+    raw.split(',').any(|entry| {
+        let media = entry.split(';').next().unwrap_or("").trim();
+        matches!(
+            media,
+            "*/*" | "application/json" | "application/yaml" | "application/vnd.kubernetes.protobuf"
+        )
+    })
+}
+
+#[tokio::test]
+async fn k8s_client_read_logs_accept_header_passes_server_rejecting_text_plain_with_406() {
+    let spec = sample_k8s_spec();
+    let handle = runner::JobHandle::for_run(spec.run_id);
+    let pod_name = format!("{}-fuzz", handle.as_str());
+    let log_path = format!("/api/v1/namespaces/garimpo/pods/{pod_name}/log?container=runner");
+    let expected_log = concat!(
+        "#2\tINITED cov: 12 ft: 24 corp: 2/16b lim: 4 exec/s: 0 rss: 32Mb\n",
+        "#1024\tpulse  cov: 64 ft: 128 corp: 4/32b lim: 64 exec/s: 512 rss: 36Mb\n",
+        "#4096\tDONE   cov: 128 ft: 256 corp: 6/48b lim: 4096 exec/s: 2048 rss: 40Mb\n",
+    );
+    let pod_list_reply = MockReply {
+        status: 200,
+        content_type: "application/json",
+        body: serde_json::json!({
+            "items": [{ "metadata": { "name": pod_name }, "status": { "phase": "Succeeded" } }]
+        })
+        .to_string(),
+    };
+    let not_acceptable_reply = MockReply {
+        status: 406,
+        content_type: "application/json",
+        body: serde_json::json!({
+            "reason": "NotAcceptable",
+            "message": concat!(
+                "only the following media types are accepted: ",
+                "application/json, application/yaml, application/vnd.kubernetes.protobuf",
+            ),
+        })
+        .to_string(),
+    };
+    let ok_log_reply =
+        MockReply { status: 200, content_type: "text/plain", body: expected_log.to_owned() };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let mut recorded = Vec::new();
+        while recorded.len() < 3 {
+            let (mut stream, _) = listener.accept().await?;
+            while recorded.len() < 3 {
+                let Some(req) = read_http_request(&mut stream).await? else {
+                    break;
+                };
+                let close = req
+                    .headers
+                    .get("connection")
+                    .is_some_and(|val| val.eq_ignore_ascii_case("close"));
+                let reply = if req.path.contains("/pods?") {
+                    &pod_list_reply
+                } else if k8s_log_accept_allowed(req.headers.get("accept").map(String::as_str)) {
+                    &ok_log_reply
+                } else {
+                    &not_acceptable_reply
+                };
+                recorded.push(req);
+                let response =
+                    format_http_response(reply, if close { Some("close") } else { None });
+                stream.write_all(response.as_bytes()).await?;
+                stream.flush().await?;
+                if close {
+                    stream.shutdown().await?;
+                    break;
+                }
+            }
+        }
+        Ok::<Vec<RecordedRequest>, TestError>(recorded)
+    });
+
+    let mut probe = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let raw_request = format!(
+        "GET {log_path} HTTP/1.1\r\nHost: {addr}\r\nAccept: text/plain\r\nConnection: close\r\n\r\n"
+    );
+    probe.write_all(raw_request.as_bytes()).await.unwrap();
+    let mut probe_response = String::new();
+    probe.read_to_string(&mut probe_response).await.unwrap();
+    assert!(probe_response.starts_with("HTTP/1.1 406 Not Acceptable\r\n"), "{probe_response}");
+    assert!(probe_response.contains("NotAcceptable"), "{probe_response}");
+
+    let config = runner::K8sRunnerConfig {
+        namespace: "garimpo".to_owned(),
+        ..runner::K8sRunnerConfig::default()
+    };
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        config,
+    )
+    .unwrap();
+
+    let chunk = client.read_logs(&handle, 0, 65_536).await.unwrap();
+    assert_eq!(chunk.text_lossy(), expected_log);
+    assert!(chunk.complete);
+
+    let recorded = server.await.unwrap().unwrap();
+    assert_eq!(recorded.len(), 3);
+    assert_eq!(recorded[0].headers.get("accept").map(String::as_str), Some("text/plain"));
+    assert_eq!(recorded[1].headers.get("accept").map(String::as_str), Some("application/json"));
+    assert_eq!(recorded[2].method, "GET");
+    assert_eq!(recorded[2].path, log_path);
+    assert_eq!(recorded[2].headers.get("accept").map(String::as_str), Some("*/*"));
 }
