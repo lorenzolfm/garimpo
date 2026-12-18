@@ -14,6 +14,7 @@ const JOB_CONDITIONS_MAX: usize = 64;
 const JOB_PODS_MAX: usize = 64;
 const POD_CONTAINERS_MAX: usize = 32;
 const ACTIVE_JOBS_LIST_MAX: usize = 1_024;
+const DEADLINE_EXCEEDED_REASON: &str = "DeadlineExceeded";
 const POOL_IDLE_MAX: usize = 4;
 const POOL_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -501,8 +502,9 @@ impl K8sClient {
             let is_terminal = job_status.conditions.iter().take(JOB_CONDITIONS_MAX).any(|cond| {
                 cond.status == "True"
                     && matches!(cond.condition_type.as_str(), "Complete" | "Failed")
-            }) || job_status.succeeded.unwrap_or(0) > 0
-                || job_status.failed.unwrap_or(0) > 0;
+            }) || (job_status.active.unwrap_or(0) == 0
+                && job_status.terminating.unwrap_or(0) == 0
+                && (job_status.succeeded.unwrap_or(0) > 0 || job_status.failed.unwrap_or(0) > 0));
             if !is_terminal {
                 active = active.saturating_add(1);
             }
@@ -625,50 +627,57 @@ impl crate::spec::Runner for K8sClient {
         }
 
         let job_status = job.status.unwrap_or_default();
+        let mut is_complete = false;
+        let mut failed_condition: Option<&K8sJobCondition> = None;
+        let mut failure_target: Option<&K8sJobCondition> = None;
         for condition in job_status.conditions.iter().take(JOB_CONDITIONS_MAX) {
             if condition.status != "True" {
                 continue;
             }
             match condition.condition_type.as_str() {
-                "Complete" => return Ok(crate::spec::JobState::Succeeded),
+                "Complete" => is_complete = true,
                 "Failed" => {
-                    if condition.reason.as_deref() == Some("DeadlineExceeded") {
-                        return Ok(crate::spec::JobState::TimedOut);
-                    }
-                    let pods = self.list_job_pods(handle).await?;
-                    let (exit_code, pod_reason) = extract_pod_failure(&pods);
-                    let reason = pod_reason
-                        .or_else(|| condition.reason.clone())
-                        .or_else(|| condition.message.clone())
-                        .unwrap_or_else(|| "JobFailed".to_owned());
-                    return Ok(crate::spec::JobState::Failed { exit_code, reason });
+                    failed_condition.get_or_insert(condition);
+                },
+                "FailureTarget" => {
+                    failure_target.get_or_insert(condition);
                 },
                 _ => {},
             }
         }
 
+        if is_complete {
+            return Ok(crate::spec::JobState::Succeeded);
+        }
+        let deadline_exceeded = failed_condition
+            .into_iter()
+            .chain(failure_target)
+            .any(|condition| condition.reason.as_deref() == Some(DEADLINE_EXCEEDED_REASON));
+        let still_active =
+            job_status.active.unwrap_or(0) > 0 || job_status.terminating.unwrap_or(0) > 0;
+        if deadline_exceeded {
+            if failed_condition.is_some() || !still_active {
+                return Ok(crate::spec::JobState::TimedOut);
+            }
+            let pods = self.list_job_pods(handle).await?;
+            return Ok(pod_active_state(&pods));
+        }
+        if let Some(condition) = failed_condition {
+            let pods = self.list_job_pods(handle).await?;
+            let (exit_code, pod_reason) = extract_pod_failure(&pods);
+            let reason = pod_reason
+                .or_else(|| condition.reason.clone())
+                .or_else(|| condition.message.clone())
+                .unwrap_or_else(|| "JobFailed".to_owned());
+            return Ok(crate::spec::JobState::Failed { exit_code, reason });
+        }
+
         if job_status.succeeded.unwrap_or(0) > 0 {
             return Ok(crate::spec::JobState::Succeeded);
         }
-        if job_status.failed.unwrap_or(0) > 0 {
+        if still_active {
             let pods = self.list_job_pods(handle).await?;
-            let (exit_code, pod_reason) = extract_pod_failure(&pods);
-            return Ok(crate::spec::JobState::Failed {
-                exit_code,
-                reason: pod_reason.unwrap_or_else(|| "JobFailed".to_owned()),
-            });
-        }
-        if job_status.active.unwrap_or(0) > 0 {
-            let pods = self.list_job_pods(handle).await?;
-            let running = pods.iter().any(|pod| {
-                pod.status.as_ref().and_then(|pod_status| pod_status.phase.as_deref())
-                    == Some("Running")
-            });
-            return Ok(if running {
-                crate::spec::JobState::Running
-            } else {
-                crate::spec::JobState::Pending
-            });
+            return Ok(pod_active_state(&pods));
         }
 
         Ok(crate::spec::JobState::Pending)
@@ -970,6 +979,13 @@ fn parse_api_error(status: http::StatusCode, body: &[u8]) -> crate::error::Runne
     }
 }
 
+fn pod_active_state(pods: &[K8sPod]) -> crate::spec::JobState {
+    let running = pods.iter().take(JOB_PODS_MAX).any(|pod| {
+        pod.status.as_ref().and_then(|pod_status| pod_status.phase.as_deref()) == Some("Running")
+    });
+    if running { crate::spec::JobState::Running } else { crate::spec::JobState::Pending }
+}
+
 fn extract_pod_failure(pods: &[K8sPod]) -> (Option<i32>, Option<String>) {
     let mut fallback_terminated: Option<(Option<i32>, Option<String>)> = None;
     let mut fallback_pod_reason: Option<String> = None;
@@ -1032,6 +1048,7 @@ struct K8sJob {
 #[derive(Default, serde::Deserialize)]
 struct K8sJobStatus {
     active: Option<u32>,
+    terminating: Option<u32>,
     succeeded: Option<u32>,
     failed: Option<u32>,
     #[serde(default)]

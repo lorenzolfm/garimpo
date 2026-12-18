@@ -84,6 +84,7 @@ struct Given {
     batch_namespace: Option<String>,
     batch_node_name: Option<String>,
     batch_pvc_name: Option<String>,
+    batch_image_pull_secrets: Vec<String>,
     podman_bin: Option<String>,
 }
 
@@ -147,6 +148,7 @@ impl RunOptions {
                 "--batch-namespace" => "--batch-namespace",
                 "--batch-node-name" => "--batch-node-name",
                 "--batch-pvc-name" => "--batch-pvc-name",
+                "--batch-image-pull-secret" => "--batch-image-pull-secret",
                 "--podman-bin" => "--podman-bin",
                 _ => return Err(OptionError::Unknown(flag)),
             };
@@ -171,6 +173,7 @@ impl RunOptions {
                 "--batch-namespace" => set_once(&mut given.batch_namespace, name, value)?,
                 "--batch-node-name" => set_once(&mut given.batch_node_name, name, value)?,
                 "--batch-pvc-name" => set_once(&mut given.batch_pvc_name, name, value)?,
+                "--batch-image-pull-secret" => given.batch_image_pull_secrets.push(value),
                 "--podman-bin" => set_once(&mut given.podman_bin, name, value)?,
                 _ => unreachable!("{name} is matched above"),
             }
@@ -207,6 +210,7 @@ impl RunOptions {
             given.batch_namespace,
             given.batch_node_name,
             given.batch_pvc_name,
+            given.batch_image_pull_secrets,
             given.podman_bin.as_deref(),
             &name,
             &state_dir,
@@ -327,7 +331,7 @@ impl RunOptions {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "parses the six CLI batch flags alongside worker name and state dir"
+    reason = "parses the seven CLI batch flags alongside worker name and state dir"
 )]
 fn parse_batch_config(
     batch_backend: Option<&str>,
@@ -335,6 +339,7 @@ fn parse_batch_config(
     batch_namespace: Option<String>,
     batch_node_name: Option<String>,
     batch_pvc_name: Option<String>,
+    batch_image_pull_secrets: Vec<String>,
     podman_bin: Option<&str>,
     worker_name: &str,
     state_dir: &std::path::Path,
@@ -345,6 +350,7 @@ fn parse_batch_config(
             ("--batch-namespace", batch_namespace.is_some()),
             ("--batch-node-name", batch_node_name.is_some()),
             ("--batch-pvc-name", batch_pvc_name.is_some()),
+            ("--batch-image-pull-secret", !batch_image_pull_secrets.is_empty()),
             ("--podman-bin", podman_bin.is_some()),
         ] {
             if present {
@@ -387,13 +393,31 @@ fn parse_batch_config(
                     reason: "must not be empty",
                 });
             }
-            crate::batch::BatchBackend::Kubernetes { namespace, node_name, pvc_name }
+            if batch_image_pull_secrets.len() > runner::k8s_manifest::IMAGE_PULL_SECRETS_MAX {
+                return Err(OptionError::Invalid {
+                    flag: "--batch-image-pull-secret",
+                    reason: "at most 8 secrets",
+                });
+            }
+            if batch_image_pull_secrets.iter().any(|secret| secret.trim().is_empty()) {
+                return Err(OptionError::Invalid {
+                    flag: "--batch-image-pull-secret",
+                    reason: "must not be empty",
+                });
+            }
+            crate::batch::BatchBackend::Kubernetes {
+                namespace,
+                node_name,
+                pvc_name,
+                image_pull_secrets: batch_image_pull_secrets,
+            }
         },
         "podman" => {
             for (flag, present) in [
                 ("--batch-namespace", batch_namespace.is_some()),
                 ("--batch-node-name", batch_node_name.is_some()),
                 ("--batch-pvc-name", batch_pvc_name.is_some()),
+                ("--batch-image-pull-secret", !batch_image_pull_secrets.is_empty()),
             ] {
                 if present {
                     return Err(OptionError::Invalid {
@@ -416,6 +440,7 @@ fn parse_batch_config(
                 ("--batch-namespace", batch_namespace.is_some()),
                 ("--batch-node-name", batch_node_name.is_some()),
                 ("--batch-pvc-name", batch_pvc_name.is_some()),
+                ("--batch-image-pull-secret", !batch_image_pull_secrets.is_empty()),
                 ("--podman-bin", podman_bin.is_some()),
             ] {
                 if present {
@@ -600,6 +625,10 @@ mod tests {
             "worker-node-1",
             "--batch-pvc-name",
             "fuzz-pvc",
+            "--batch-image-pull-secret",
+            "ghcr-pull",
+            "--batch-image-pull-secret",
+            "mirror-pull",
         ]);
         let k8s = parse(&k8s_args).unwrap();
         assert_eq!(
@@ -609,6 +638,7 @@ mod tests {
                     namespace: "fuzz-ns".to_owned(),
                     node_name: "worker-node-1".to_owned(),
                     pvc_name: "fuzz-pvc".to_owned(),
+                    image_pull_secrets: vec!["ghcr-pull".to_owned(), "mirror-pull".to_owned()],
                 },
                 data_dir: std::path::PathBuf::from("/var/lib/w/batch-data"),
             })
@@ -631,6 +661,10 @@ mod tests {
             &["--batch-backend", "podman", "--podman-bin", "   "][..],
             &["--batch-backend", "k8s", "--podman-bin", "podman"][..],
             &["--batch-backend", "k8s", "--batch-namespace", "   "][..],
+            &["--batch-image-pull-secret", "ghcr-pull"][..],
+            &["--batch-backend", "local", "--batch-image-pull-secret", "ghcr-pull"][..],
+            &["--batch-backend", "podman", "--batch-image-pull-secret", "ghcr-pull"][..],
+            &["--batch-backend", "k8s", "--batch-image-pull-secret", " "][..],
         ] {
             assert!(
                 matches!(refused(extra), crate::options::OptionError::Invalid { .. }),

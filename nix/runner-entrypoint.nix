@@ -23,6 +23,13 @@ let
       readonly CORPUS_FILES_MAX=100000
       readonly MUTATION_DIFFS_MAX=100000
       readonly WAIT_INTERRUPTS_MAX=1024
+      readonly FUZZ_MERGE_RESERVE_MAX_SECONDS=30
+      readonly FUZZ_CHILD_GRACE_MIN_SECONDS=2
+      readonly FUZZ_CHILD_GRACE_MAX_SECONDS=15
+      readonly FUZZ_KILL_GRACE_MIN_SECONDS=2
+      readonly FUZZ_KILL_GRACE_MAX_SECONDS=5
+      readonly FUZZ_MERGE_MARGIN_SECONDS=15
+      readonly LIBFUZZER_INTERRUPTED_EXIT=72
 
       die() {
         local code="$1"
@@ -307,8 +314,8 @@ let
 
       merge_corpus() {
         local LC_ALL=C
-        local work_dir="$1" dest_dir="$2"
-        local entry input sha dest_path list_file hashes_file count=0
+        local work_dir="$1" dest_dir="$2" deadline="''${3:-}"
+        local entry input sha dest_path list_file hashes_file count=0 copied=0
         [ -d "$work_dir" ] && [ ! -L "$work_dir" ] ||
           die 1 "internal invariant: invalid work_dir: $work_dir"
         [ -d "$dest_dir" ] && [ ! -L "$dest_dir" ] ||
@@ -339,7 +346,13 @@ let
               die 1 "destination path is not a regular file: $dest_path"
             fi
             if [ ! -f "$dest_path" ]; then
+              if [ -n "$deadline" ] && [ "$SECONDS" -ge "$deadline" ]; then
+                printf 'garimpo-job-run: corpus merge stopped at deadline after %d new files\n' \
+                  "$copied" >&2
+                break
+              fi
               atomic_copy "$input" "$dest_path"
+              copied=$((copied + 1))
             fi
           done < "$hashes_file"
         fi
@@ -492,6 +505,7 @@ let
       esac
 
       child_pid=""
+      watchdog_pid=""
       tee_pid=""
       diag_pid=""
       termination_signal=""
@@ -500,7 +514,51 @@ let
       child_exit=0
       cleanup_paths=()
 
+      compute_fuzz_schedule() {
+        local total="$1" reserve
+        reserve=$((total / 10))
+        if [ "$reserve" -gt "$FUZZ_MERGE_RESERVE_MAX_SECONDS" ]; then
+          reserve="$FUZZ_MERGE_RESERVE_MAX_SECONDS"
+        fi
+        if [ "$reserve" -ge "$total" ]; then
+          reserve=0
+        fi
+        fuzz_budget=$((total - reserve))
+        [ "$fuzz_budget" -ge 1 ] || die 1 "internal invariant: non-positive fuzz_budget"
+        [ "$fuzz_budget" -le "$total" ] || die 1 "internal invariant: fuzz_budget exceeds budget"
+
+        fuzz_child_grace="$reserve"
+        if [ "$fuzz_child_grace" -lt "$FUZZ_CHILD_GRACE_MIN_SECONDS" ]; then
+          fuzz_child_grace="$FUZZ_CHILD_GRACE_MIN_SECONDS"
+        fi
+        if [ "$fuzz_child_grace" -gt "$FUZZ_CHILD_GRACE_MAX_SECONDS" ]; then
+          fuzz_child_grace="$FUZZ_CHILD_GRACE_MAX_SECONDS"
+        fi
+
+        fuzz_kill_grace="$reserve"
+        if [ "$fuzz_kill_grace" -lt "$FUZZ_KILL_GRACE_MIN_SECONDS" ]; then
+          fuzz_kill_grace="$FUZZ_KILL_GRACE_MIN_SECONDS"
+        fi
+        if [ "$fuzz_kill_grace" -gt "$FUZZ_KILL_GRACE_MAX_SECONDS" ]; then
+          fuzz_kill_grace="$FUZZ_KILL_GRACE_MAX_SECONDS"
+        fi
+
+        fuzz_term_after=$((fuzz_budget + fuzz_child_grace))
+        fuzz_merge_deadline=$((SECONDS + total + FUZZ_MERGE_MARGIN_SECONDS))
+      }
+
+      stop_watchdog() {
+        if [ -n "$watchdog_pid" ]; then
+          kill -TERM "$watchdog_pid" 2>/dev/null || true
+          set +o errexit
+          wait "$watchdog_pid" 2>/dev/null
+          set -o errexit
+          watchdog_pid=""
+        fi
+      }
+
       cleanup() {
+        stop_watchdog
         if [ -n "$child_pid" ]; then
           kill -TERM "$child_pid" 2>/dev/null || true
         fi
@@ -592,6 +650,9 @@ let
         log_file="$run_tmp/fuzzer.log"
         mkfifo "$log_fifo" "$diag_fifo"
 
+        compute_fuzz_schedule "$budget"
+        budget_marker="$run_tmp/budget-expired"
+
         fuzzer_args=("$work_corpus" "$corpus_dir")
         if [ -n "$seed_corpus" ]; then
           if [ -L "$seed_corpus" ]; then
@@ -602,7 +663,7 @@ let
           fi
         fi
         fuzzer_args+=(
-          "-max_total_time=$budget"
+          "-max_total_time=$fuzz_budget"
           "-artifact_prefix=$crash_tmp/"
           "$@"
         )
@@ -633,8 +694,49 @@ let
           kill "-$termination_signal" "$child_pid" 2>/dev/null || true
         fi
 
+        (
+          sleep_pid=""
+          on_watchdog_stop() {
+            if [ -n "$sleep_pid" ]; then
+              kill -TERM "$sleep_pid" 2>/dev/null || true
+            fi
+            exit 0
+          }
+          trap on_watchdog_stop TERM INT
+          sleep "$fuzz_term_after" &
+          sleep_pid=$!
+          wait "$sleep_pid" 2>/dev/null || exit 0
+          sleep_pid=""
+          if kill -0 "$child_pid" 2>/dev/null; then
+            printf 'garimpo-job-run: fuzz child %s exceeded %ss budget; sending SIGTERM\n' \
+              "$child_pid" "$budget" >&2
+            : > "$budget_marker"
+            kill -TERM "$child_pid" 2>/dev/null || true
+            sleep "$fuzz_kill_grace" &
+            sleep_pid=$!
+            wait "$sleep_pid" 2>/dev/null || exit 0
+            sleep_pid=""
+            if kill -0 "$child_pid" 2>/dev/null; then
+              printf 'garimpo-job-run: fuzz child %s ignored SIGTERM; sending SIGKILL\n' \
+                "$child_pid" >&2
+              kill -KILL "$child_pid" 2>/dev/null || true
+            fi
+          fi
+        ) &
+        watchdog_pid=$!
+
         wait_for_child "$child_pid"
         child_pid=""
+        stop_watchdog
+        if [ -f "$budget_marker" ] && [ -z "$termination_signal" ]; then
+          case "$child_exit" in
+            "$LIBFUZZER_INTERRUPTED_EXIT" | 143)
+              printf 'garimpo-job-run: fuzz child stopped at its budget (exit %s)\n' \
+                "$child_exit" >&2
+              child_exit=0
+              ;;
+          esac
+        fi
 
         wait_for_helper "$tee_pid"
         tee_pid=""
@@ -642,7 +744,7 @@ let
         diag_pid=""
 
         harvest_crashes "$crash_tmp" "$crashes_dir" "$log_file"
-        merge_corpus "$work_corpus" "$corpus_dir"
+        merge_corpus "$work_corpus" "$corpus_dir" "$fuzz_merge_deadline"
 
         exit "$child_exit"
       fi
@@ -801,6 +903,34 @@ let
         printf '%s\n' '#50 DONE cov: 10 ft: 12 corp: 1/15b exec/s: 100 rss: 20Mb'
         exit 0
         ;;
+      overrun_term)
+        stop_requested=0
+        on_term() {
+          stop_requested=1
+        }
+        trap on_term TERM
+        step=0
+        while [ "$stop_requested" -eq 0 ] && [ "$step" -lt 400 ]; do
+          step=$((step + 1))
+          sleep 0.05
+        done
+        if [ "$stop_requested" -eq 1 ]; then
+          printf 'flushed-on-budget' > "$work_corpus/budget_flushed"
+          : > "$MOCK_TERM_FILE"
+          exit 72
+        fi
+        exit 0
+        ;;
+      overrun_kill)
+        trap "" TERM
+        printf 'before-budget-kill' > "$work_corpus/before_kill"
+        step=0
+        while [ "$step" -lt 400 ]; do
+          step=$((step + 1))
+          sleep 0.05
+        done
+        exit 0
+        ;;
       *)
         exit 99
         ;;
@@ -950,7 +1080,7 @@ let
             garimpo-job-run ${mockFuzz} -max_len=4096 || status=$?
 
           assert_eq "$status" "0" "fuzz normal exit code"
-          grep --quiet --fixed-strings "budget=45" "$args_log" || fail "missing max_total_time"
+          grep --quiet --fixed-strings "budget=41" "$args_log" || fail "missing max_total_time"
           grep --quiet --extended-regexp "^prefix=$tmp/garimpo-run\.[^/]+/crashes/$" "$args_log" ||
             fail "missing isolated artifact_prefix"
           grep --quiet --fixed-strings \
@@ -1107,6 +1237,91 @@ let
           s_flushed="$(printf 'flushed-on-term' | sha256sum | cut --delimiter=' ' --fields=1)"
           [ -f "$data/projects/elo/corpus/utxo/$s_flushed" ] ||
             fail "corpus flushed during SIGTERM was not merged"
+        }
+
+        test_fuzz_budget_watchdog_and_merge_reserve() {
+          local root data tmp args_log term_seen t0 t1 elapsed status=0
+          root="$(mktemp --directory "$NIX_BUILD_TOP/fuzz-budget.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          args_log="$root/args.log"
+          term_seen="$root/term-seen"
+          mkdir --parents "$data" "$tmp"
+
+          t0="$SECONDS"
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="run-budget-term" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="watchdog" \
+          GARIMPO_KIND="fuzz" \
+          GARIMPO_COMMIT_SHA="1234567" \
+          GARIMPO_DATA_DIR="$data" \
+          GARIMPO_TIME_BUDGET_SECONDS="2" \
+          MOCK_MODE="overrun_term" \
+          MOCK_ARGS_LOG="$args_log" \
+          MOCK_TERM_FILE="$term_seen" \
+            garimpo-job-run ${mockFuzz} || status=$?
+          t1="$SECONDS"
+          elapsed=$((t1 - t0))
+
+          assert_eq "$status" "0" "budget watchdog SIGTERM exit code"
+          grep --quiet --fixed-strings "budget=2" "$args_log" ||
+            fail "small budget should pass full max_total_time"
+          [ -f "$term_seen" ] || fail "watchdog did not deliver SIGTERM to overrun fuzz child"
+          if [ "$elapsed" -gt 10 ]; then
+            fail "overrun_term child outlived budget margin: elapsed=''${elapsed}s"
+          fi
+          local s_term
+          s_term="$(printf 'flushed-on-budget' | sha256sum | cut --delimiter=' ' --fields=1)"
+          [ -f "$data/projects/elo/corpus/watchdog/$s_term" ] ||
+            fail "corpus flushed on budget SIGTERM was not merged"
+
+          status=0
+          t0="$SECONDS"
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="run-budget-kill" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="watchdog" \
+          GARIMPO_KIND="fuzz" \
+          GARIMPO_COMMIT_SHA="1234567" \
+          GARIMPO_DATA_DIR="$data" \
+          GARIMPO_TIME_BUDGET_SECONDS="2" \
+          MOCK_MODE="overrun_kill" \
+            garimpo-job-run ${mockFuzz} || status=$?
+          t1="$SECONDS"
+          elapsed=$((t1 - t0))
+
+          assert_eq "$status" "137" "budget watchdog SIGKILL exit code"
+          if [ "$elapsed" -gt 12 ]; then
+            fail "overrun_kill child outlived budget margin: elapsed=''${elapsed}s"
+          fi
+          local s_kill
+          s_kill="$(printf 'before-budget-kill' | sha256sum | cut --delimiter=' ' --fields=1)"
+          [ -f "$data/projects/elo/corpus/watchdog/$s_kill" ] ||
+            fail "corpus written before budget SIGKILL was not merged"
+
+          status=0
+          t0="$SECONDS"
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="run-budget-reserve" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="watchdog" \
+          GARIMPO_KIND="fuzz" \
+          GARIMPO_COMMIT_SHA="1234567" \
+          GARIMPO_DATA_DIR="$data" \
+          GARIMPO_TIME_BUDGET_SECONDS="400" \
+          MOCK_MODE="normal" \
+          MOCK_ARGS_LOG="$args_log" \
+            garimpo-job-run ${mockFuzz} || status=$?
+          t1="$SECONDS"
+          elapsed=$((t1 - t0))
+
+          assert_eq "$status" "0" "large budget normal exit code"
+          grep --quiet --fixed-strings "budget=370" "$args_log" ||
+            fail "large budget did not reserve 30s for post-fuzz merge"
+          if [ "$elapsed" -gt 5 ]; then
+            fail "fast exit on large budget waited for watchdog: elapsed=''${elapsed}s"
+          fi
         }
 
         test_mutation_outputs_and_cargo_subcommand() {
@@ -1388,6 +1603,7 @@ let
         test_fuzz_normal_and_corpus_merge
         test_fuzz_crashes_hashing_and_classification
         test_fuzz_sigterm_forwarding
+        test_fuzz_budget_watchdog_and_merge_reserve
         test_mutation_outputs_and_cargo_subcommand
         test_mutation_sigterm_forwarding
         test_mutation_staged_source_and_cargo_home

@@ -346,6 +346,7 @@ let
         tmp_dir="$TMPDIR/tmp"
         mkdir -p "$data_dir" "$tmp_dir"
         for smoke_target in cbor_reader garimpo_toml; do
+          smoke_start="$SECONDS"
           GARIMPO_RUN_ID="smoke-$smoke_target" \
           GARIMPO_PROJECT="garimpo" \
           GARIMPO_TARGET="$smoke_target" \
@@ -357,6 +358,11 @@ let
           TMPDIR="$tmp_dir" \
           HOME="$tmp_dir" \
             garimpo-job-run "${fuzzTargets}/targets/$smoke_target" -max_len=8192 -timeout=10
+          smoke_elapsed=$((SECONDS - smoke_start))
+          if [ "$smoke_elapsed" -gt 20 ]; then
+            echo "garimpo-job-run smoke run exceeded 20s for $smoke_target: ''${smoke_elapsed}s" >&2
+            exit 1
+          fi
           corpus_out="$data_dir/projects/garimpo/corpus/$smoke_target"
           if [ -z "$(find "$corpus_out" -type f -print -quit)" ]; then
             echo "garimpo-job-run smoke run left no corpus files for $smoke_target" >&2

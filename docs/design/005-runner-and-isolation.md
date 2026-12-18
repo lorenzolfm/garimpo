@@ -92,10 +92,17 @@ Every generated `batch/v1` `Job` enforces the following invariants (verified by 
 5. **Bounded execution and zero retries:** `backoffLimit: 0`, `restartPolicy: Never`,
    `activeDeadlineSeconds` set from the run's configured deadline, and `ttlSecondsAfterFinished`
    for automatic Job/Pod garbage collection.
+   A Job whose `FailureTarget` or `Failed` condition has reason `DeadlineExceeded` is reported as
+   timed out once its Pod stops terminating. A failed Pod without a Job condition yet waits for
+   the Job's verdict, so a deadline kill is never reported as a generic `JobFailed`.
 6. **Hard resource boundaries:** Both `resources.requests` and `resources.limits` set for `cpu` and
    `memory`, with `requests.memory == limits.memory` so a memory bug hits the container cgroup
    limit cleanly instead of jeopardizing `bitcoind` or `lnd`.
-7. **Deterministic labels:** `app: garimpo-job`, `app.kubernetes.io/managed-by: garimpo`,
+7. **Private images through named pull secrets:** `imagePullSecrets` lists each
+   `--batch-image-pull-secret` given to the worker (none by default). The Secret must exist in the
+   jobs namespace. Without it a private image such as `garimpo-fuzz` never pulls, and the Pod waits
+   in `ImagePullBackOff` until `activeDeadlineSeconds` ends the Job as timed out.
+8. **Deterministic labels:** `app: garimpo-job`, `app.kubernetes.io/managed-by: garimpo`,
    `garimpo.io/run-id`, `garimpo.io/project`, `garimpo.io/target`, and `garimpo.io/kind` on both
    Job metadata and Pod template metadata.
 

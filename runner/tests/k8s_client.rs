@@ -425,6 +425,85 @@ async fn k8s_client_maps_deadline_exceeded_and_pod_termination_failure() {
 }
 
 #[tokio::test]
+async fn k8s_client_waits_for_the_job_verdict_before_classifying_a_failed_pod() {
+    let spec = sample_k8s_spec();
+    let handle = runner::JobHandle::for_run(spec.run_id);
+    let pod_name = format!("{}-pod", handle.as_str());
+    let job = |status: serde_json::Value| MockReply {
+        status: 200,
+        content_type: "application/json",
+        body: serde_json::json!({ "status": status }).to_string(),
+    };
+    let pods = |items: serde_json::Value| MockReply {
+        status: 200,
+        content_type: "application/json",
+        body: serde_json::json!({ "items": items }).to_string(),
+    };
+    let deadline_target = serde_json::json!({
+        "type": "FailureTarget",
+        "status": "True",
+        "reason": "DeadlineExceeded",
+    });
+
+    let replies = vec![
+        job(serde_json::json!({ "terminating": 1, "conditions": [deadline_target] })),
+        pods(serde_json::json!([{
+            "metadata": { "name": pod_name },
+            "status": { "phase": "Running" },
+        }])),
+        job(serde_json::json!({ "failed": 1 })),
+        job(serde_json::json!({ "failed": 1, "conditions": [deadline_target] })),
+        job(serde_json::json!({
+            "failed": 1,
+            "conditions": [
+                deadline_target,
+                { "type": "Failed", "status": "True", "reason": "DeadlineExceeded" },
+            ],
+        })),
+        job(serde_json::json!({
+            "failed": 1,
+            "conditions": [{
+                "type": "Failed",
+                "status": "True",
+                "reason": "BackoffLimitExceeded",
+            }],
+        })),
+        pods(serde_json::json!([{
+            "metadata": { "name": pod_name },
+            "status": {
+                "phase": "Failed",
+                "containerStatuses": [{
+                    "name": "runner",
+                    "state": { "terminated": { "exitCode": 1, "reason": "Error" } },
+                }],
+            },
+        }])),
+    ];
+
+    let (addr, server) = spawn_mock_k8s(replies).await.unwrap();
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+
+    assert_eq!(client.poll(&handle).await.unwrap(), runner::JobState::Running);
+    assert_eq!(client.poll(&handle).await.unwrap(), runner::JobState::Pending);
+    assert_eq!(client.poll(&handle).await.unwrap(), runner::JobState::TimedOut);
+    assert_eq!(client.poll(&handle).await.unwrap(), runner::JobState::TimedOut);
+    assert_eq!(
+        client.poll(&handle).await.unwrap(),
+        runner::JobState::Failed { exit_code: Some(1), reason: "Error".to_owned() },
+    );
+
+    let stats = server.await.unwrap().unwrap();
+    assert_eq!(stats.recorded.len(), 7);
+    assert_eq!(stats.accepted_connections, 1);
+}
+
+#[tokio::test]
 async fn k8s_client_rejects_path_traversal_pod_name_and_propagates_pod_list_errors() {
     let spec = sample_k8s_spec();
     let handle = runner::JobHandle::for_run(spec.run_id);
@@ -576,7 +655,13 @@ async fn k8s_client_poll_and_logs_handle_status_variants_and_streaming() {
         MockReply {
             status: 200,
             content_type: "application/json",
-            body: serde_json::json!({ "status": { "failed": 1 } }).to_string(),
+            body: serde_json::json!({
+                "status": {
+                    "failed": 1,
+                    "conditions": [{ "type": "Failed", "status": "True" }]
+                }
+            })
+            .to_string(),
         },
         MockReply {
             status: 200,

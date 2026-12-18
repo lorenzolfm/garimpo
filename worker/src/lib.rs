@@ -77,6 +77,9 @@ options (run):
   --batch-namespace <ns>      Kubernetes namespace (--batch-backend k8s)
   --batch-node-name <node>    Kubernetes node name (--batch-backend k8s, default: --name)
   --batch-pvc-name <pvc>      Kubernetes PVC name (--batch-backend k8s)
+  --batch-image-pull-secret <secret>
+                              Kubernetes Secret job pods pull private images with
+                              (--batch-backend k8s, repeatable)
   --podman-bin <path>         path to podman binary (--batch-backend podman)
 
 options (eval-nix / run-local):
@@ -99,6 +102,7 @@ options (run-batch):
   --namespace <ns>              Kubernetes namespace (--backend k8s)
   --node-name <node>            Kubernetes node name (--backend k8s)
   --pvc-name <pvc>              Kubernetes PVC name (--backend k8s)
+  --image-pull-secret <secret>  Kubernetes Secret for private images (--backend k8s, repeatable)
   --podman-bin <path>           path to podman binary (--backend podman)";
 
 const CLI_ARGS_MAX: usize = 64;
@@ -539,6 +543,7 @@ where
     let mut namespace: Option<String> = None;
     let mut node_name: Option<String> = None;
     let mut pvc_name: Option<String> = None;
+    let mut image_pull_secrets: Vec<String> = Vec::new();
 
     let mut seen_args = 0_usize;
     while let Some(arg) = iter.next() {
@@ -581,6 +586,9 @@ where
                 let value = next_utf8(&mut iter, "--pvc-name")?;
                 set_unique_option(&mut pvc_name, "--pvc-name", value)?;
             },
+            "--image-pull-secret" => {
+                image_pull_secrets.push(next_utf8(&mut iter, "--image-pull-secret")?);
+            },
             other => return Err(UsageError::UnexpectedArgument(other.to_owned())),
         }
     }
@@ -599,12 +607,18 @@ where
                     .unwrap_or_else(|| runner::k8s_manifest::DEFAULT_NODE_NAME.to_owned()),
                 pvc_name: pvc_name
                     .unwrap_or_else(|| runner::k8s_manifest::DEFAULT_PVC_NAME.to_owned()),
+                image_pull_secrets,
             }
         },
         Some("podman") => {
-            if namespace.is_some() || node_name.is_some() || pvc_name.is_some() {
+            if namespace.is_some()
+                || node_name.is_some()
+                || pvc_name.is_some()
+                || !image_pull_secrets.is_empty()
+            {
                 return Err(UsageError::InvalidOption(
-                    "--namespace, --node-name, and --pvc-name are only valid with --backend k8s"
+                    "--namespace, --node-name, --pvc-name, and --image-pull-secret are only \
+                     valid with --backend k8s"
                         .to_owned(),
                 ));
             }
@@ -619,6 +633,7 @@ where
                 || namespace.is_some()
                 || node_name.is_some()
                 || pvc_name.is_some()
+                || !image_pull_secrets.is_empty()
             {
                 return Err(UsageError::InvalidOption(
                     "k8s/podman flags are not valid with --backend local".to_owned(),
