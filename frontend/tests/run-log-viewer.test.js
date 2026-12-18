@@ -190,6 +190,28 @@ ${external.repeat(200)}${finished}3m 04.5s
     assert.match(body, /184\.5s/);
   });
 
+  it("includes multi-package checks in the warning without a per-crate subtotal", async () => {
+    assert.ok(vite);
+    const component = (await vite.ssrLoadModule("/src/lib/components/CargoTimings.svelte")).default;
+    const timings = new CargoLog().append({
+      stream: "stderr",
+      text: `copying cargo artifacts from /nix/store/project-deps/target to target
+cargo check -p api -pshared
+    Checking serde v1.0.230
+    Finished \`dev\` profile [unoptimized] target(s) in 2s
+cargo check -p worker -pshared
+    Checking libc v0.2.191
+    Finished \`dev\` profile [unoptimized] target(s) in 3s
+`,
+    });
+    const body = render(component, { props: { timings } }).body.replace(/\s+/g, " ");
+    assert.match(body, /2 external crate builds or checks/);
+    assert.match(body, /5s in total/);
+    assert.doesNotMatch(body, /per-crate commands/);
+    assert.match(body, /cargo check -p api -pshared/);
+    assert.match(body, /cargo check -p worker -pshared/);
+  });
+
   it("renders the final test and the slowdown from main", async () => {
     assert.ok(vite);
     const component = (await vite.ssrLoadModule("/src/lib/components/TestTimings.svelte")).default;

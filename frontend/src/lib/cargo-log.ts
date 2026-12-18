@@ -29,14 +29,24 @@ export function hasCacheMiss(timing: CargoTiming): boolean {
 
 type PackageGroup = Omit<CargoTiming, "restoreId"> & { commands: number };
 
+const PACKAGE_SELECTION = /\s(?:--(?:workspace|all|package)(?=[=\s]|$)|-[qrv]*p)/g;
+const NAMED_PACKAGE = /\s(?:-p(?:=|\s+)?|--package(?:=|\s+))\w[\w-]*(?:[@:][\w.+-]+)?(?=\s|$)/;
+
+function singlePackagePattern(command: string): string | null {
+  const args = command.split(/\s--(?:\s|$)/, 1)[0];
+  if (/['"\\]/.test(args)) return null;
+  if (args.match(PACKAGE_SELECTION)?.length !== 1) return null;
+  const selected = NAMED_PACKAGE.exec(args);
+  if (!selected) return null;
+  return command.replace(selected[0], " -p <crate>");
+}
+
 export function perPackageMisses(timings: CargoTiming[]): PackageGroup[] {
   const groups = new Map<string, PackageGroup>();
   for (const timing of timings) {
     if (timing.restoreId === null) continue;
-    const args = timing.command.split(" -- ", 1)[0];
-    const packages = args.match(/ (?:-p |--package[ =])[\w-]+(?= |$)/g);
-    if (packages?.length !== 1) continue;
-    const pattern = timing.command.replace(packages[0], " -p <crate>");
+    const pattern = singlePackagePattern(timing.command);
+    if (pattern === null) continue;
     const key = `${timing.restoreId}:${pattern}`;
     let group = groups.get(key);
     if (!group) {

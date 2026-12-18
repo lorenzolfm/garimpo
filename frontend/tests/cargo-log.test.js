@@ -75,15 +75,8 @@ garimpo-clippy> ${finished}2.16s
   ]);
 });
 
-it("groups single package flags only in the Cargo arguments", () => {
-  const commands = [
-    "cargo check --package=a",
-    "cargo check --package b",
-    "cargo check -p a -p shared",
-    "cargo check -p b -p shared",
-    "cargo run -- -p a",
-    "cargo run -- -p b",
-  ];
+/** @param {string[]} commands */
+function restoredCommands(commands) {
   const text =
     restore +
     commands
@@ -95,11 +88,58 @@ garimpo-clippy> ${finished}1s
 `,
       )
       .join("");
-  const timings = new CargoLog().append({ stream: "stderr", text });
-  const groups = perPackageMisses(timings);
-  assert.equal(groups.length, 1);
-  assert.equal(groups[0].commands, 2);
-  assert.equal(groups[0].command, "cargo check -p <crate>");
+  return new CargoLog().append({ stream: "stderr", text });
+}
+
+it("groups equivalent package selectors and preserves forwarded arguments", () => {
+  const timings = restoredCommands([
+    "cargo check --package=a",
+    "cargo check --package b",
+    "cargo check -pc",
+    "cargo check -p=d",
+    "cargo check -p e@0.1.0",
+    "cargo test -p a -- -p shared",
+    "cargo test -p b -- -p shared",
+  ]);
+  assert.equal(timings.length, 7);
+  assert.deepEqual(perPackageMisses(timings), [
+    {
+      derivation: "garimpo-clippy",
+      command: "cargo check -p <crate>",
+      commands: 5,
+      external: 5,
+      seconds: 5,
+    },
+    {
+      derivation: "garimpo-clippy",
+      command: "cargo test -p <crate> -- -p shared",
+      commands: 2,
+      external: 2,
+      seconds: 2,
+    },
+  ]);
+});
+
+it("keeps ambiguous and multi-package commands out of per-crate subtotals", () => {
+  for (const args of [
+    "-p {} -p shared",
+    "-p {} -pshared",
+    "-p {} -qpshared",
+    "--package=shared@0.1.0 -p {}",
+    "-p {} --workspace",
+    "--all -p {}",
+    "-p {} --package 'shared-*'",
+    `--config 'env.FLAGS=" -p {} --lib"'`,
+    `-p {} --config 'env.FLAGS=" -- "' -p shared`,
+    "-- -p {}",
+    "--\t-p {}",
+  ]) {
+    const timings = restoredCommands(
+      ["a", "b"].map((name) => `cargo test ${args.replace("{}", name)}`),
+    );
+    assert.deepEqual(timings.map(hasCacheMiss), [true, true], args);
+    assert.deepEqual(perPackageMisses(timings), [], args);
+  }
 });
 
 it("counts Git and registry dependencies in Lune output without assuming a cache", () => {
