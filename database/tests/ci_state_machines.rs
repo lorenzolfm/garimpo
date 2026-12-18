@@ -6974,3 +6974,130 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
 
     Ok(())
 }
+
+#[tokio::test]
+async fn jobs_state_transition_allows_fuzz_duration_update_only_on_lease()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "trigger-worker", vec![], 1).await?;
+    let (fuzz_id, step_id) = pool
+        .write(async |connection| {
+            let run = database::queries::runs::insert_run(
+                connection,
+                &database::queries::runs::NewRun {
+                    project_id: project.id,
+                    trigger_event: database::types::RunTriggerEvent::Manual,
+                    ref_name: "refs/heads/main".parse().unwrap(),
+                    head_sha: "1".repeat(40).parse().unwrap(),
+                    base_sha: None,
+                    pr_number: None,
+                    actor: "lorenzolfm".parse().unwrap(),
+                },
+            )
+            .await?;
+            let jobs = database::queries::runs::insert_jobs(
+                connection,
+                &[
+                    database::queries::runs::NewJob {
+                        run_id: run.id,
+                        target_id: None,
+                        name: "fuzz:reader".parse().unwrap(),
+                        kind: database::types::JobKind::Fuzz,
+                        depends_on: Vec::new(),
+                        required_arch: database::types::WorkerArch::X86_64,
+                        required_labels: Vec::new(),
+                        spec_json: serde_json::json!({"binary": "/bin/reader"}),
+                        max_attempts: database::types::PositiveSmallint::try_from(2).unwrap(),
+                    },
+                    database::queries::runs::NewJob {
+                        run_id: run.id,
+                        target_id: None,
+                        name: "step-job".parse().unwrap(),
+                        kind: database::types::JobKind::Step,
+                        depends_on: Vec::new(),
+                        required_arch: database::types::WorkerArch::X86_64,
+                        required_labels: Vec::new(),
+                        spec_json: serde_json::json!({}),
+                        max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                    },
+                ],
+            )
+            .await?;
+            Ok((*jobs[0].id, *jobs[1].id))
+        })
+        .await?;
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let worker_id = *worker.id;
+
+    let step_mutated = client
+        .execute(
+            "UPDATE jobs
+             SET state = 'leased', attempt = 1, lease_id = 1, worker_id = $1,
+                 lease_expires_at = updated_at + INTERVAL '60 seconds',
+                 spec_json = '{\"duration_seconds\": 120}'::jsonb
+             WHERE id = $2",
+            &[&worker_id, &step_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(step_mutated.as_db_error().unwrap().constraint(), Some("jobs_state_transition"));
+
+    let bad_key = client
+        .execute(
+            "UPDATE jobs
+             SET state = 'leased', attempt = 1, lease_id = 1, worker_id = $1,
+                 lease_expires_at = updated_at + INTERVAL '60 seconds',
+                 spec_json = '{\"binary\": \"/bin/evil\", \"duration_seconds\": 120}'::jsonb
+             WHERE id = $2",
+            &[&worker_id, &fuzz_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_key.as_db_error().unwrap().constraint(), Some("jobs_state_transition"));
+
+    let zero_duration = client
+        .execute(
+            "UPDATE jobs
+             SET state = 'leased', attempt = 1, lease_id = 1, worker_id = $1,
+                 lease_expires_at = updated_at + INTERVAL '60 seconds',
+                 spec_json = '{\"binary\": \"/bin/reader\", \"duration_seconds\": 0}'::jsonb
+             WHERE id = $2",
+            &[&worker_id, &fuzz_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(zero_duration.as_db_error().unwrap().constraint(), Some("jobs_state_transition"));
+
+    let leased_rows = client
+        .execute(
+            "UPDATE jobs
+             SET state = 'leased', attempt = 1, lease_id = 1, worker_id = $1,
+                 lease_expires_at = updated_at + INTERVAL '60 seconds',
+                 spec_json = '{\"binary\": \"/bin/reader\", \"duration_seconds\": 120}'::jsonb
+             WHERE id = $2",
+            &[&worker_id, &fuzz_id],
+        )
+        .await?;
+    assert_eq!(leased_rows, 1);
+
+    let mutated_after_lease = client
+        .execute(
+            "UPDATE jobs
+             SET state = 'running', started_at = updated_at,
+                 spec_json = '{\"binary\": \"/bin/reader\", \"duration_seconds\": 90}'::jsonb
+             WHERE id = $1",
+            &[&fuzz_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        mutated_after_lease.as_db_error().unwrap().constraint(),
+        Some("jobs_state_transition")
+    );
+    Ok(())
+}

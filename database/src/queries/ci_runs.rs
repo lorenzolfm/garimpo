@@ -16,6 +16,8 @@ pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::github_ru
 pair_not_equal!(crate::schema::jobs::table, crate::schema::targets::table);
 pair_not_equal!(crate::schema::runs::table, crate::schema::targets::table);
 pair_not_equal!(crate::schema::projects::table, crate::schema::targets::table);
+pair_not_equal!(crate::schema::slots::table, crate::schema::runs::table);
+pair_not_equal!(crate::schema::slots::table, crate::schema::jobs::table);
 
 pub const LEASE_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1);
@@ -1914,10 +1916,18 @@ fn job_queued_at() -> JobQueuedAt {
     )
 }
 
+const FUZZ_LEASE_OVERHEAD_SECONDS: u32 = scheduler::DEFAULT_FUZZ_OVERHEAD_SECONDS;
+
+fn fuzz_lease_grace_period() -> scheduler::GracePeriod {
+    scheduler::GracePeriod::from_seconds(scheduler::DEFAULT_GRACE_PERIOD_SECONDS)
+        .unwrap_or_else(|_| unreachable!("default grace period is valid"))
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 struct EligibleJob {
     id: crate::types::JobId,
+    kind: crate::types::JobKind,
     attempt: crate::types::NonNegativeSmallint,
     lease_id: crate::types::NonNegativeBigint,
     #[diesel(embed)]
@@ -1927,6 +1937,20 @@ struct EligibleJob {
         select_expression_type = diesel::dsl::AssumeNotNull<JobQueuedAt>,
     )]
     queued_at: time::OffsetDateTime,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::slots, check_for_backend(diesel::pg::Pg))]
+struct ActiveFuzzSlotWindow {
+    starts_at: time::OffsetDateTime,
+    ends_at: time::OffsetDateTime,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct JobSpecRow {
+    spec_json: serde_json::Value,
+    target_id: Option<crate::types::TargetId>,
 }
 
 #[expect(
@@ -1959,7 +1983,7 @@ const BATCH_CONCURRENCY_MAX: usize = 1;
 
 enum LeaseQueue {
     Ci,
-    Batch,
+    Batch { yield_to_ready_ci: bool },
 }
 
 async fn find_eligible_job(
@@ -1979,11 +2003,13 @@ async fn find_eligible_job(
             crate::types::JobKind::Fuzz | crate::types::JobKind::Mutation => false,
         })
         .collect();
-    let shadow = diesel::dsl::exists(
-        crate::schema::projects::table
-            .filter(crate::schema::projects::id.eq(crate::schema::runs::project_id))
-            .filter(crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Shadow))),
-    );
+    let shadow = || {
+        diesel::dsl::exists(
+            crate::schema::projects::table
+                .filter(crate::schema::projects::id.eq(crate::schema::runs::project_id))
+                .filter(crate::schema::projects::mode.eq(Some(crate::types::ProjectMode::Shadow))),
+        )
+    };
     let priority = diesel::dsl::case_when(
         job_queued_at().lt(connection.now().get() - time::Duration::HOUR),
         crate::types::ci::RunPriority::High.into_sql::<crate::schema::sql_types::RunPriority>(),
@@ -2005,14 +2031,14 @@ async fn find_eligible_job(
             )
     };
     let ci = eligible().filter(crate::schema::jobs::kind.eq_any(supported));
-    let order = (
-        shadow.asc(),
-        priority.asc(),
-        crate::schema::jobs::created_at.asc(),
-        crate::schema::jobs::id.asc(),
-    );
     let mut rows = match queue {
         LeaseQueue::Ci => {
+            let order = (
+                shadow().asc(),
+                priority.asc(),
+                crate::schema::jobs::created_at.asc(),
+                crate::schema::jobs::id.asc(),
+            );
             ci.order(order)
                 .select(EligibleJob::as_select())
                 .for_update()
@@ -2020,18 +2046,50 @@ async fn find_eligible_job(
                 .load_up_to(connection, std::num::NonZeroU16::MIN)
                 .await?
         },
-        LeaseQueue::Batch => {
+        LeaseQueue::Batch { yield_to_ready_ci } => {
             assert_eq!(worker.cap_fuzz, Some(true));
-            let ready_ci = ci.select(crate::schema::jobs::id).into_boxed::<diesel::pg::Pg>();
-            eligible()
+            let min_budget_window = fuzz_lease_grace_period().as_duration()
+                + time::Duration::seconds(i64::from(FUZZ_LEASE_OVERHEAD_SECONDS) + 1);
+            let min_slot_end = connection.now().get() + min_budget_window;
+            let expired_fuzz_slot = crate::schema::slots::table
+                .filter(crate::schema::slots::run_id.eq(crate::schema::runs::id.nullable()))
+                .filter(crate::schema::slots::status.eq(crate::types::SlotStatus::Active))
+                .filter(crate::schema::slots::kind.eq(crate::types::BatchKind::Fuzz))
+                .filter(crate::schema::slots::ends_at.lt(min_slot_end));
+            let batch_priority = diesel::dsl::case_when(
+                crate::schema::runs::created_at.lt(connection.now().get() - time::Duration::HOUR),
+                crate::types::ci::RunPriority::High
+                    .into_sql::<crate::schema::sql_types::RunPriority>(),
+            )
+            .otherwise(crate::schema::runs::priority);
+            let batch_order = (
+                shadow().asc(),
+                batch_priority.asc(),
+                crate::schema::jobs::created_at.asc(),
+                crate::schema::jobs::id.asc(),
+            );
+            let batch = eligible()
                 .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::BATCH))
-                .filter(diesel::dsl::not(diesel::dsl::exists(ready_ci)))
-                .order(order)
-                .select(EligibleJob::as_select())
-                .for_update()
-                .skip_locked()
-                .load_up_to(connection, std::num::NonZeroU16::MIN)
-                .await?
+                .filter(diesel::dsl::not(diesel::dsl::exists(expired_fuzz_slot)));
+            if yield_to_ready_ci {
+                let ready_ci = ci.select(crate::schema::jobs::id).into_boxed::<diesel::pg::Pg>();
+                batch
+                    .filter(diesel::dsl::not(diesel::dsl::exists(ready_ci)))
+                    .order(batch_order)
+                    .select(EligibleJob::as_select())
+                    .for_update()
+                    .skip_locked()
+                    .load_up_to(connection, std::num::NonZeroU16::MIN)
+                    .await?
+            } else {
+                batch
+                    .order(batch_order)
+                    .select(EligibleJob::as_select())
+                    .for_update()
+                    .skip_locked()
+                    .load_up_to(connection, std::num::NonZeroU16::MIN)
+                    .await?
+            }
         },
     };
     assert!(rows.len() <= 1);
@@ -2095,7 +2153,12 @@ pub async fn lease_next_job(
         None
     };
     if chosen.is_none() && has_batch_capacity {
-        chosen = find_eligible_job(connection, &worker, LeaseQueue::Batch).await?;
+        chosen = find_eligible_job(
+            connection,
+            &worker,
+            LeaseQueue::Batch { yield_to_ready_ci: has_ci_capacity },
+        )
+        .await?;
     }
 
     let Some(candidate) = chosen else {
@@ -2110,6 +2173,72 @@ pub async fn lease_next_job(
         run_row.state,
         crate::types::RunState::Pending | crate::types::RunState::Running
     ));
+    let leased_spec = if candidate.kind == crate::types::JobKind::Fuzz {
+        let active_slot: Option<ActiveFuzzSlotWindow> = crate::schema::slots::table
+            .filter(crate::schema::slots::run_id.eq(Some(run_row.id)))
+            .filter(crate::schema::slots::status.eq(crate::types::SlotStatus::Active))
+            .filter(crate::schema::slots::kind.eq(crate::types::BatchKind::Fuzz))
+            .select(ActiveFuzzSlotWindow::as_select())
+            .load_at_most_one(connection)
+            .await?;
+        let JobSpecRow { mut spec_json, target_id } = crate::schema::jobs::table
+            .find(candidate.id)
+            .select(JobSpecRow::as_select())
+            .load_one(connection)
+            .await?;
+        let Some(object) = spec_json.as_object_mut() else {
+            unreachable!("jobs_spec_json_object guarantees spec_json is a JSON object");
+        };
+        let duration_seconds: Option<u32> = if let Some(slot) = active_slot {
+            let remaining_raw: i64 = crate::schema::jobs::table
+                .filter(crate::schema::jobs::run_id.eq(run_row.id))
+                .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Fuzz))
+                .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
+                .count()
+                .load_one(connection)
+                .await?;
+            assert!(remaining_raw >= 1, "candidate job must be counted among queued fuzz jobs");
+            let remaining_targets = u32::try_from(remaining_raw)
+                .unwrap_or_else(|_| unreachable!("bounded JOBS_PER_RUN_MAX fits in u32"));
+            let window = scheduler::TimeWindow::new(slot.starts_at, slot.ends_at)
+                .unwrap_or_else(|error| unreachable!("stored slot window is valid: {error}"));
+            let Some(budget) = scheduler::lease_fuzz_budget(
+                window,
+                now.get(),
+                fuzz_lease_grace_period(),
+                FUZZ_LEASE_OVERHEAD_SECONDS,
+                remaining_targets,
+            ) else {
+                return Ok(LeaseJobOutcome::NoEligibleJob);
+            };
+            Some(budget.get())
+        } else if let Some(target_id) = target_id
+            && object.get("duration_seconds").is_none_or(serde_json::Value::is_null)
+            && object.get("deadline_seconds").is_none_or(serde_json::Value::is_null)
+        {
+            let default_duration: crate::types::PositiveInteger = crate::schema::targets::table
+                .find(target_id)
+                .select(crate::schema::targets::default_duration_seconds)
+                .load_one(connection)
+                .await?;
+            Some(
+                u32::try_from(*default_duration)
+                    .unwrap_or_else(|_| unreachable!("PositiveInteger is positive")),
+            )
+        } else {
+            None
+        };
+        if let Some(seconds) = duration_seconds {
+            assert!(seconds > 0);
+            object.insert("duration_seconds".to_owned(), serde_json::json!(seconds));
+            Some(spec_json)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let queued_at = candidate.queued_at;
     let next_lease_raw = (*candidate.lease_id).checked_add(1).ok_or_else(|| {
         crate::Error::Query(diesel::result::Error::DeserializationError("lease_id overflow".into()))
@@ -2125,23 +2254,38 @@ pub async fn lease_next_job(
         .unwrap_or_else(|_| unreachable!());
     let lease_expires_at = now.get() + lease_ttl.get();
 
-    let leased_row: Option<JobRow> = diesel::update(
-        crate::schema::jobs::table
-            .filter(crate::schema::jobs::id.eq(candidate.id))
-            .filter(crate::schema::jobs::lease_id.eq(candidate.lease_id))
-            .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued)),
-    )
-    .set((
-        crate::schema::jobs::state.eq(crate::types::JobState::Leased),
-        crate::schema::jobs::attempt.eq(next_attempt),
-        crate::schema::jobs::worker_id.eq(Some(worker_id)),
-        crate::schema::jobs::lease_id.eq(next_lease_stored),
-        crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
-        crate::schema::jobs::updated_at.eq(now),
-    ))
-    .returning(JobRow::as_select())
-    .get_at_most_one(connection)
-    .await?;
+    let update_target = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(candidate.id))
+        .filter(crate::schema::jobs::lease_id.eq(candidate.lease_id))
+        .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued));
+    let leased_row: Option<JobRow> = if let Some(ref spec_json) = leased_spec {
+        diesel::update(update_target)
+            .set((
+                crate::schema::jobs::state.eq(crate::types::JobState::Leased),
+                crate::schema::jobs::attempt.eq(next_attempt),
+                crate::schema::jobs::worker_id.eq(Some(worker_id)),
+                crate::schema::jobs::lease_id.eq(next_lease_stored),
+                crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
+                crate::schema::jobs::spec_json.eq(spec_json),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .returning(JobRow::as_select())
+            .get_at_most_one(connection)
+            .await?
+    } else {
+        diesel::update(update_target)
+            .set((
+                crate::schema::jobs::state.eq(crate::types::JobState::Leased),
+                crate::schema::jobs::attempt.eq(next_attempt),
+                crate::schema::jobs::worker_id.eq(Some(worker_id)),
+                crate::schema::jobs::lease_id.eq(next_lease_stored),
+                crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .returning(JobRow::as_select())
+            .get_at_most_one(connection)
+            .await?
+    };
 
     let Some(leased_row) = leased_row else {
         return Ok(LeaseJobOutcome::NoEligibleJob);

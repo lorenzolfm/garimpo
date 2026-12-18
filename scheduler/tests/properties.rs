@@ -574,3 +574,164 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
         })
         .unwrap();
 }
+
+#[test]
+fn lease_fuzz_budget_fits_within_window_with_overhead_delays_and_releases() {
+    let target_events = proptest::collection::vec((0_u32..=40, 0_u32..=120, 0_u8..=100), 1..=25);
+    let strategy = (60_u32..=14_400, 0_u32..=60, 0_u32..=40, target_events);
+
+    runner()
+        .run(&strategy, |(window_secs, grace_secs, overhead_secs, events)| {
+            let grace_clamped = grace_secs.min(window_secs.saturating_sub(1));
+            let window = scheduler::TimeWindow::new(ts(0), ts(i64::from(window_secs))).unwrap();
+            let grace = scheduler::GracePeriod::from_seconds(grace_clamped).unwrap();
+            let stop_at = window.graceful_stop_at(grace);
+            let target_count = u32::try_from(events.len()).unwrap();
+
+            let mut now = ts(0);
+            let mut remaining = target_count;
+            let mut leased_count = 0_u32;
+            let mut total_budget_plus_overhead = 0_u64;
+            let mut released_once = false;
+
+            for (raw_overhead, raw_delay, outcome_roll) in &events {
+                let actual_overhead = (*raw_overhead).min(overhead_secs);
+                now += time::Duration::seconds(i64::from(*raw_delay));
+
+                let remaining_before_grace = (stop_at - now).whole_seconds().max(0);
+                let budget =
+                    scheduler::lease_fuzz_budget(window, now, grace, overhead_secs, remaining);
+                if remaining_before_grace > i64::from(overhead_secs) {
+                    let budget =
+                        budget.expect("must lease while remaining time fits overhead + 1s");
+                    let leased_secs = budget.get();
+                    proptest::prop_assert!(
+                        i64::from(leased_secs) + i64::from(overhead_secs) <= remaining_before_grace
+                    );
+
+                    if !released_once && *outcome_roll < 15 && leased_secs > 1 {
+                        released_once = true;
+                        let partial = leased_secs / 2;
+                        let step = u64::from(partial) + u64::from(actual_overhead);
+                        now += time::Duration::seconds(i64::try_from(step).unwrap());
+                        total_budget_plus_overhead += step;
+
+                        let re_remaining = (stop_at - now).whole_seconds().max(0);
+                        let re_budget = scheduler::lease_fuzz_budget(
+                            window,
+                            now,
+                            grace,
+                            overhead_secs,
+                            remaining,
+                        );
+                        if re_remaining > i64::from(overhead_secs) {
+                            let re_budget =
+                                re_budget.expect("released job must re-lease while time remains");
+                            let re_step = u64::from(re_budget.get()) + u64::from(actual_overhead);
+                            now += time::Duration::seconds(i64::try_from(re_step).unwrap());
+                            total_budget_plus_overhead += re_step;
+                            proptest::prop_assert!(now <= stop_at);
+                            leased_count += 1;
+                            remaining -= 1;
+                        } else {
+                            proptest::prop_assert!(re_budget.is_none());
+                            break;
+                        }
+                        continue;
+                    }
+
+                    let actual_run = if *outcome_roll >= 85 && leased_secs > 1 {
+                        leased_secs / 3
+                    } else {
+                        leased_secs
+                    };
+                    let step = u64::from(actual_run) + u64::from(actual_overhead);
+                    now += time::Duration::seconds(i64::try_from(step).unwrap());
+                    total_budget_plus_overhead += step;
+                    proptest::prop_assert!(now <= stop_at);
+                    leased_count += 1;
+                    remaining -= 1;
+                } else {
+                    proptest::prop_assert!(budget.is_none());
+                    break;
+                }
+            }
+
+            let usable_window = u64::from(window_secs.saturating_sub(grace_clamped));
+            proptest::prop_assert_eq!(leased_count + remaining, target_count);
+            proptest::prop_assert!(total_budget_plus_overhead <= usable_window);
+            proptest::prop_assert!(total_budget_plus_overhead <= u64::from(window_secs));
+
+            let initial_delay = u64::from(events[0].1);
+            let min_needed_for_all =
+                u64::from(target_count) * (u64::from(overhead_secs) + 1) + initial_delay;
+            if min_needed_for_all <= usable_window {
+                let mut steady_now = ts(i64::try_from(initial_delay).unwrap());
+                let mut steady_remaining = target_count;
+                let mut steady_total = 0_u64;
+                for (raw_overhead, _, _) in &events {
+                    let actual_overhead = (*raw_overhead).min(overhead_secs);
+                    let budget = scheduler::lease_fuzz_budget(
+                        window,
+                        steady_now,
+                        grace,
+                        overhead_secs,
+                        steady_remaining,
+                    )
+                    .expect("all targets must lease when initial delay + N*(overhead+1) fits");
+                    let step = u64::from(budget.get()) + u64::from(actual_overhead);
+                    steady_now += time::Duration::seconds(i64::try_from(step).unwrap());
+                    steady_total += step;
+                    proptest::prop_assert!(steady_now <= stop_at);
+                    steady_remaining -= 1;
+                }
+                proptest::prop_assert_eq!(steady_remaining, 0);
+                proptest::prop_assert!(steady_total <= usable_window);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn order_fuzz_targets_for_slot_rotates_all_targets_across_short_windows() {
+    let strategy = (1_usize..=24, 1_usize..=24);
+
+    runner()
+        .run(&strategy, |(target_count, raw_per_night)| {
+            let per_night = raw_per_night.min(target_count);
+            let mut history: Vec<scheduler::FuzzTargetHistory> = (1..=target_count)
+                .map(|index| scheduler::FuzzTargetHistory {
+                    target_id: scheduler::TargetId::new(i64::try_from(index).unwrap()),
+                    last_run_id: None,
+                    last_elapsed_seconds: 0,
+                })
+                .collect();
+
+            let nights_to_cover = target_count.div_ceil(per_night);
+            let mut ever_ran = std::collections::BTreeSet::new();
+
+            for night in 1..=nights_to_cover {
+                let mut reversed = history.clone();
+                reversed.reverse();
+                let ordered = scheduler::order_fuzz_targets_for_slot(&history);
+                proptest::prop_assert_eq!(
+                    &ordered,
+                    &scheduler::order_fuzz_targets_for_slot(&reversed)
+                );
+                proptest::prop_assert_eq!(ordered.len(), target_count);
+
+                let run_id = scheduler::RunId::new(i64::try_from(night).unwrap());
+                for &ran_id in ordered.iter().take(per_night) {
+                    ever_ran.insert(ran_id);
+                    let entry = history.iter_mut().find(|item| item.target_id == ran_id).unwrap();
+                    entry.last_run_id = Some(run_id);
+                    entry.last_elapsed_seconds = 120;
+                }
+            }
+
+            proptest::prop_assert_eq!(ever_ran.len(), target_count);
+            Ok(())
+        })
+        .unwrap();
+}

@@ -493,6 +493,7 @@ dependencies = [
  "opentelemetry_sdk",
  "password",
  "proptest",
+ "scheduler",
  "seal",
  "serde_json",
  "sha2",
