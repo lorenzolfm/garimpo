@@ -663,12 +663,6 @@ pub async fn complete_job_with_summary(
                     )
                     .await?;
                 }
-                if job.kind.is_batch() {
-                    database::queries::ci_workers::clear_blocked_ci_slots_if_no_active_batch(
-                        connection, worker_id,
-                    )
-                    .await?;
-                }
                 let (state, worker, finished_at) = match job.lifecycle {
                     database::queries::ci_runs::JobLifecycle::Succeeded {
                         worker_id,
@@ -814,6 +808,12 @@ pub async fn complete_job_with_summary(
             Ok((outcome, completed_metrics))
         })
         .await?;
+    if let database::queries::ci_runs::CompleteJobOutcome::Completed { ref job, .. }
+    | database::queries::ci_runs::CompleteJobOutcome::Requeued { ref job, .. } = outcome
+        && job.kind.is_batch()
+    {
+        clear_blocked_ci_slots_after_batch(pool, worker_id).await;
+    }
     if let Some((events, worker_target)) = completed_metrics {
         if let database::queries::ci_runs::CompleteJobOutcome::Completed {
             ref job, ref run, ..
@@ -852,6 +852,28 @@ pub async fn report_run_flake_checks(
     .await
 }
 
+async fn clear_blocked_ci_slots_after_batch(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+) {
+    let cleared = pool
+        .write(async move |connection| {
+            database::queries::ci_workers::clear_blocked_ci_slots_if_no_active_batch(
+                connection, worker_id,
+            )
+            .await
+        })
+        .await;
+    if let Err(error) = cleared {
+        tracing::warn!(
+            worker_id = *worker_id,
+            %error,
+            "the worker's held CI slots weren't cleared after its batch job ended; \
+             its next heartbeat reports them"
+        );
+    }
+}
+
 pub async fn release_lease(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
@@ -863,15 +885,6 @@ pub async fn release_lease(
             let outcome =
                 database::queries::ci_runs::release_lease(connection, worker_id, job_id, lease_id)
                     .await?;
-            if let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, .. }
-            | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost { job, .. } = &outcome
-                && job.kind.is_batch()
-            {
-                database::queries::ci_workers::clear_blocked_ci_slots_if_no_active_batch(
-                    connection, worker_id,
-                )
-                .await?;
-            }
             let (project_slug, events) = match &outcome {
                 database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { run, .. } => {
                     let slug =
@@ -947,6 +960,12 @@ pub async fn release_lease(
             Ok((outcome, project_slug, events))
         })
         .await?;
+    if let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { ref job, .. }
+    | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost { ref job, .. } = outcome
+        && job.kind.is_batch()
+    {
+        clear_blocked_ci_slots_after_batch(pool, worker_id).await;
+    }
     if let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { ref run, .. }
     | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost { ref run, .. } = outcome
     {

@@ -2661,4 +2661,79 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             .assignment;
         assert!(next_ci.is_some(), "all 4 CI slots must be leasable after batch lease release");
     }
+
+    control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "d".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "mutation:retried".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Mutation(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab".to_owned()],
+                spec_json: r#"{"target":"retried","memory_mib":4096}"#.to_owned(),
+                max_attempts: Some(2),
+            }],
+        })
+        .await
+        .unwrap();
+
+    for (name, expected_state) in [
+        ("mutation:garimpo-mutants", crate::proto::JobState::WorkerLost),
+        ("mutation:retried", crate::proto::JobState::Queued),
+    ] {
+        let leased = worker_client
+            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .unwrap();
+        let leased_job = leased.job.unwrap();
+        assert_eq!(leased_job.name, name);
+        let held = worker_client
+            .heartbeat(make_hb(3, Some(name)))
+            .await
+            .unwrap()
+            .into_inner()
+            .worker
+            .unwrap();
+        assert_eq!(held.blocked_ci_slots, 3);
+        let completed = worker_client
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: leased_job.id,
+                    lease_id: leased.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::InfraFailed(
+                        crate::proto::JobInfraFailedInput { summary_markdown: None },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(completed.job.unwrap().state, i32::from(expected_state));
+        let listed = control
+            .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+            .await
+            .unwrap()
+            .into_inner()
+            .workers;
+        let listed_worker = listed.iter().find(|w| w.id == worker_id).unwrap();
+        assert_eq!(listed_worker.blocked_ci_slots, 0, "{name} must clear its held CI slots");
+        assert_eq!(listed_worker.blocked_ci_slots_by, None);
+    }
 }
