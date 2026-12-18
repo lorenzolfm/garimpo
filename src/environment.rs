@@ -27,6 +27,8 @@ pub(crate) struct GithubAppSettings {
 pub(crate) struct CacheSettings {
     pub(crate) url: Option<String>,
     pub(crate) max_bytes: i64,
+    pub(crate) target_bytes: i64,
+    pub(crate) signing_key_file: Option<std::path::PathBuf>,
     pub(crate) max_age: time::Duration,
     pub(crate) socket: Option<std::net::SocketAddr>,
     pub(crate) dir: std::path::PathBuf,
@@ -352,6 +354,7 @@ trait Public: std::str::FromStr<Err: std::fmt::Display> {}
 
 #[cfg(feature = "testing")]
 impl Public for bool {}
+impl Public for u64 {}
 impl Public for std::net::SocketAddr {}
 impl Public for std::num::NonZeroU8 {}
 impl Public for std::num::NonZeroU64 {}
@@ -664,8 +667,19 @@ impl<P: Process> Sources<P> {
         let max_bytes = self
             .maybe_parse::<std::num::NonZeroU64>("CACHE_MAX_BYTES")?
             .map_or(100 * 1024 * 1024 * 1024, std::num::NonZeroU64::get);
+        let target_bytes = self
+            .maybe_parse::<u64>("CACHE_TARGET_BYTES")?
+            .unwrap_or(max_bytes - max_bytes.div_ceil(5));
         let max_bytes =
             i64::try_from(max_bytes).map_err(|_| "CACHE_MAX_BYTES: exceeds signed 64-bit range")?;
+        let target_bytes = i64::try_from(target_bytes)
+            .map_err(|_| "CACHE_TARGET_BYTES: exceeds signed 64-bit range")?;
+        if target_bytes >= max_bytes {
+            return Err("CACHE_TARGET_BYTES: must be below CACHE_MAX_BYTES".into());
+        }
+        let signing_key_file = self
+            .maybe_take("CACHE_SIGNING_KEY_FILE")?
+            .map(|raw| std::path::PathBuf::from(raw.as_str()));
         let days = self
             .maybe_parse::<std::num::NonZeroU16>("CACHE_MAX_AGE_DAYS")?
             .map_or(14, std::num::NonZeroU16::get);
@@ -679,10 +693,21 @@ impl<P: Process> Sources<P> {
             },
             None => None,
         };
+        if signing_key_file.is_some() && dir.is_none() {
+            return Err("CACHE_SIGNING_KEY_FILE: requires CACHE_DIR".into());
+        }
         match (socket, dir) {
             (None, None) => Ok(None),
             (Some(_), None) => Err("CACHE_DIR: required when CACHE_SOCKET is set".to_owned()),
-            (socket, Some(dir)) => Ok(Some(CacheSettings { url, max_bytes, max_age, socket, dir })),
+            (socket, Some(dir)) => Ok(Some(CacheSettings {
+                url,
+                max_bytes,
+                target_bytes,
+                signing_key_file,
+                max_age,
+                socket,
+                dir,
+            })),
         }
     }
 
@@ -1688,6 +1713,7 @@ D=postgres://host/db?options=-c%20x=y
         let cache = dir_only.cache.unwrap();
         assert_eq!(cache.socket, None);
         assert_eq!(cache.max_bytes, 100 * 1024 * 1024 * 1024);
+        assert_eq!(cache.target_bytes, 80 * 1024 * 1024 * 1024);
         assert_eq!(cache.max_age, time::Duration::days(14));
         assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
 
@@ -1699,6 +1725,7 @@ D=postgres://host/db?options=-c%20x=y
                 ("CACHE_DIR", "/var/lib/garimpo/cache"),
                 ("CACHE_URL", "https://cache.example/"),
                 ("CACHE_MAX_BYTES", "1234"),
+                ("CACHE_TARGET_BYTES", "900"),
                 ("CACHE_MAX_AGE_DAYS", "7"),
             ]),
         })
@@ -1706,6 +1733,7 @@ D=postgres://host/db?options=-c%20x=y
         let cache = both.cache.unwrap();
         assert_eq!(cache.url.as_deref(), Some("https://cache.example"));
         assert_eq!(cache.max_bytes, 1234);
+        assert_eq!(cache.target_bytes, 900);
         assert_eq!(cache.max_age, time::Duration::days(7));
         assert_eq!(cache.socket, Some("127.0.0.1:8082".parse().unwrap()));
         assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
@@ -1722,6 +1750,8 @@ D=postgres://host/db?options=-c%20x=y
             ("CACHE_URL", "https://cache.example/path"),
             ("CACHE_URL", "https://cache.example?trusted=1"),
             ("CACHE_MAX_BYTES", "0"),
+            ("CACHE_TARGET_BYTES", "-1"),
+            ("CACHE_TARGET_BYTES", "107374182400"),
             ("CACHE_MAX_BYTES", "9223372036854775808"),
             ("CACHE_MAX_AGE_DAYS", "0"),
         ] {

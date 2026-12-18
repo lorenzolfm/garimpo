@@ -247,10 +247,9 @@ async fn serve(
             let sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> = cloned;
             sweeper
         });
-    let retention = cache
-        .as_ref()
-        .zip(cache_store.clone())
-        .map(|(settings, store)| (store, settings.max_age, settings.max_bytes));
+    let retention = cache.as_ref().zip(cache_store.clone()).map(|(settings, store)| {
+        (store, settings.max_age, settings.max_bytes, settings.target_bytes)
+    });
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -325,6 +324,13 @@ async fn serve(
         match checked {
             Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
             Err(error) => break 'ran failed(&error),
+        }
+        if let Some(path) = cache.as_ref().and_then(|settings| settings.signing_key_file.as_ref())
+            && let Err(error) =
+                garimpo::cache::bootstrap(&databases.public.pool(), state.cipher.as_ref(), path)
+                    .await
+        {
+            break 'ran failed(&format!("CACHE_SIGNING_KEY_FILE: {error}"));
         }
         let projects_watch = match projects_file {
             Some(path) => {
@@ -436,10 +442,10 @@ async fn serve(
             }
         }
         let mut tasks = stop::Tasks::new();
-        if let Some((store, max_age, max_bytes)) = retention {
+        if let Some((store, max_age, max_bytes, target_bytes)) = retention {
             let pool = databases.public.pool();
             tasks.spawn("cache retention", |stop| {
-                garimpo::cache::retention::run(pool, store, max_age, max_bytes, stop)
+                garimpo::cache::retention::run(pool, store, max_age, max_bytes, target_bytes, stop)
             });
         }
         let (draining, drain) = stop::Draining::within(&tasks);

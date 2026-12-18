@@ -22,7 +22,15 @@ async fn remove_locked(
     let store = store.clone();
     tokio::task::spawn_blocking(move || {
         for hash in hashes {
-            ignore_missing(std::fs::remove_file(store.nar_path(&hash)))?;
+            let path = store.nar_path(&hash);
+            let Some(file) = ignore_missing(std::fs::File::open(&path))? else { continue };
+            match file.try_lock() {
+                Ok(()) => {
+                    ignore_missing(std::fs::remove_file(path))?;
+                },
+                Err(std::fs::TryLockError::WouldBlock) => {},
+                Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+            }
         }
         drop(lock);
         Ok(())
@@ -98,19 +106,31 @@ pub async fn collect(
     store: &crate::cache::store::LocalNarStore,
     max_age: time::Duration,
     max_bytes: i64,
+    target_bytes: i64,
 ) -> Result<usize, stop::Error> {
     assert!(max_age.is_positive());
     assert!(max_bytes > 0);
+    assert!((0..max_bytes).contains(&target_bytes));
+    let mut budget = None;
     let mut removed = 0_usize;
     for _ in 0..PRUNE_BATCHES_MAX {
         let lock = store.lock(crate::cache::store::LockMode::Exclusive).await?;
-        let victims = database::within(
+        let (limit, victims) = database::within(
             database::Budget::of(1),
             pool.write(async move |connection| {
-                database::queries::nix_cache::prune(connection, max_age, max_bytes).await
+                let limit = if let Some(limit) = budget {
+                    limit
+                } else {
+                    let bytes = database::queries::nix_cache::cache_bytes(connection).await?;
+                    if bytes > max_bytes { target_bytes } else { max_bytes }
+                };
+                let victims =
+                    database::queries::nix_cache::prune(connection, max_age, limit).await?;
+                Ok((limit, victims))
             }),
         )
         .await?;
+        budget = Some(limit);
         let count = victims.len();
         remove_locked(store, lock, victims).await?;
         removed += count;
@@ -122,6 +142,15 @@ pub async fn collect(
         tracing::warn!(removed, "Nix cache cleanup reached its batch limit");
     }
     tokio::time::timeout(RECONCILE_TIMEOUT, reconcile(pool, store)).await??;
+    let bytes = database::within(
+        database::Budget::of(1),
+        pool.read(async |connection| database::queries::nix_cache::cache_bytes(connection).await),
+    )
+    .await?;
+    if bytes > max_bytes {
+        tracing::warn!(bytes, max_bytes, "Nix cache still above high watermark after cleanup");
+    }
+    tracing::info!(removed, bytes, max_bytes, target_bytes, "collected Nix cache");
     Ok(removed)
 }
 
@@ -130,6 +159,7 @@ pub async fn run(
     store: std::sync::Arc<crate::cache::store::LocalNarStore>,
     max_age: time::Duration,
     max_bytes: i64,
+    target_bytes: i64,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
     const { assert!(RECONCILE_TIMEOUT.as_secs() < INTERVAL.as_secs()) };
@@ -142,8 +172,8 @@ pub async fn run(
         }
         tokio::select! {
             () = stop.closed() => return Ok(()),
-            result = collect(&pool, &store, max_age, max_bytes) => match result {
-                Ok(removed) => tracing::info!(removed, "collected Nix cache"),
+            result = collect(&pool, &store, max_age, max_bytes, target_bytes) => match result {
+                Ok(_) => {},
                 Err(error) => tracing::error!(%error, "Nix cache cleanup failed"),
             },
         }

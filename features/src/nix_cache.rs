@@ -47,7 +47,10 @@ pub enum NarReadMode {
 
 pub enum NarBody {
     Empty,
-    Stream(tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>),
+    Stream {
+        chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+        guard: StoreGuard,
+    },
 }
 
 pub struct OpenedNar {
@@ -738,12 +741,45 @@ pub async fn ensure_cache(
 ) -> Result<database::queries::nix_cache::NixCacheRow, Error> {
     let mut seed = zeroize::Zeroizing::new([0_u8; ED25519_SEED_BYTES]);
     getrandom::fill(&mut *seed).map_err(Error::Random)?;
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    let key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    ensure_cache_with_key(pool, cipher, name, &key).await
+}
+
+pub async fn bootstrap_cache(
+    pool: &database::Pool,
+    cipher: &(impl seal::Seal + seal::Open),
+    secret: &str,
+) -> Result<(), Error> {
+    let invalid = || Error::CorruptSigningKey("expected a Nix Ed25519 secret key");
+    let (name, encoded) = secret.trim_end().split_once(':').ok_or_else(invalid)?;
+    let name = database::types::nix_cache::NixCacheName::parse(name).map_err(|_| invalid())?;
+    let mut bytes = zeroize::Zeroizing::new([0_u8; 64]);
+    let len = base64::engine::general_purpose::STANDARD
+        .decode_slice(encoded, &mut *bytes)
+        .map_err(|_| invalid())?;
+    if len != bytes.len() {
+        return Err(invalid());
+    }
+    let key = ed25519_dalek::SigningKey::from_keypair_bytes(&bytes).map_err(|_| invalid())?;
+    let cache = ensure_cache_with_key(pool, cipher, &name, &key).await?;
+    if key.verifying_key().as_bytes() != cache.signing_public_key.as_bytes() {
+        return Err(Error::CorruptSigningKey("configured key differs from stored public key"));
+    }
+    unseal_signing_key(cipher, &cache.signing_key_ciphertext, &cache.signing_public_key)?;
+    Ok(())
+}
+
+async fn ensure_cache_with_key(
+    pool: &database::Pool,
+    cipher: &impl seal::Seal,
+    name: &database::types::nix_cache::NixCacheName,
+    signing_key: &ed25519_dalek::SigningKey,
+) -> Result<database::queries::nix_cache::NixCacheRow, Error> {
     let public_key = database::types::nix_cache::Ed25519PublicKey::from_bytes(
         signing_key.verifying_key().to_bytes(),
     );
     let ciphertext: seal::Ciphertext<seal::Sensitive> =
-        cipher.seal(seed.as_slice()).map_err(Error::Seal)?;
+        cipher.seal(signing_key.as_bytes().as_slice()).map_err(Error::Seal)?;
     let sealed = database::types::SealedBytea::from(&ciphertext);
     let priority = database::types::PositiveInteger::try_from(
         database::types::nix_cache::NIX_CACHE_PRIORITY_DEFAULT,

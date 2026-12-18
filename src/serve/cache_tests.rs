@@ -183,6 +183,13 @@ async fn serves_signed_narinfo_deduplicated_nars_and_rejects_unknown_and_tampere
     let nar_row_count: i64 =
         client.query_one("SELECT count(*) FROM nix_cache_nars", &[]).await.unwrap().get(0);
     assert_eq!(nar_row_count, 1);
+    let bytes = database::within(
+        database::Budget::of(1),
+        pool.read(async |connection| database::queries::nix_cache::cache_bytes(connection).await),
+    )
+    .await
+    .unwrap();
+    assert_eq!(bytes, i64::try_from(compressed_nar.len()).unwrap());
 
     let mismatched_nar = database::queries::nix_cache::RecordNarinfoInput {
         cache_id: cache.id,
@@ -1478,7 +1485,7 @@ async fn cache_retention_keeps_each_latest_closure_including_reused_paths() {
         .unwrap();
     let (job, lease) = harness.running_push(one.id, &bearer, "release").await;
     let release_hash = harness.stage_path(&bearer, job, lease, release, &[]).await;
-    let removed = garimpo::cache::retention::collect(&pool, &store, time::Duration::days(30), 1)
+    let removed = garimpo::cache::retention::collect(&pool, &store, time::Duration::days(30), 1, 0)
         .await
         .unwrap();
     assert_eq!(removed, 2);
@@ -1494,7 +1501,7 @@ async fn cache_retention_keeps_each_latest_closure_including_reused_paths() {
         .await
         .unwrap();
     let removed =
-        garimpo::cache::retention::collect(&pool, &store, time::Duration::days(14), i64::MAX)
+        garimpo::cache::retention::collect(&pool, &store, time::Duration::days(14), i64::MAX, 0)
             .await
             .unwrap();
     assert_eq!(removed, 1);
@@ -1557,7 +1564,7 @@ async fn cache_upload_refuses_a_stale_lease_even_if_it_ends_mid_stream() {
     assert_eq!(rows, 0);
     let store = garimpo::cache::store::LocalNarStore::new(harness.cache_dir.clone().unwrap());
     let (pool, closer, client) = pool_of(&harness.test_database).await;
-    garimpo::cache::retention::collect(&pool, &store, time::Duration::days(14), i64::MAX)
+    garimpo::cache::retention::collect(&pool, &store, time::Duration::days(14), i64::MAX, 0)
         .await
         .unwrap();
     assert!(!store.nar_exists(&sha256(raw)).unwrap());
@@ -1582,7 +1589,7 @@ async fn cache_retention_preserves_the_last_success_across_a_failed_rerun() {
     let rerun =
         crate::proto::RerunRunRequest { run_id, mode: i32::from(crate::proto::RerunRunMode::All) };
     let collect = async || {
-        garimpo::cache::retention::collect(&pool, &store, time::Duration::days(14), 1)
+        garimpo::cache::retention::collect(&pool, &store, time::Duration::days(14), 1, 0)
             .await
             .unwrap()
     };
@@ -1643,6 +1650,7 @@ async fn cache_retention_excludes_failed_uploads_from_the_byte_budget() {
         &store,
         time::Duration::days(14),
         i64::try_from(size).unwrap(),
+        0,
     )
     .await
     .unwrap();
@@ -1691,7 +1699,7 @@ async fn cache_retention_stops_advertising_paths_that_lost_a_dependency() {
         1
     );
     let removed =
-        garimpo::cache::retention::collect(&pool, &store, time::Duration::days(14), i64::MAX)
+        garimpo::cache::retention::collect(&pool, &store, time::Duration::days(14), i64::MAX, 0)
             .await
             .unwrap();
     assert_eq!(removed, 3);
@@ -1737,4 +1745,116 @@ async fn cache_branch_policy_is_checked_in_storage_and_at_publication() {
         .unwrap()
         .get(0);
     assert_eq!(count, 0);
+}
+
+#[tokio::test]
+async fn cache_retention_evicts_to_target_by_last_get_and_defers_unlink_until_body_drops() {
+    let mut harness =
+        CacheGrpcHarness::start("cache-lru", true, features::nix_cache::RunUploadLimiter::new())
+            .await;
+    let bearer = harness.pair_worker("worker-a").await;
+    let project = harness.upsert_project("one", 5101, Some("main")).await;
+    let store = garimpo::cache::store::LocalNarStore::new(harness.cache_dir.clone().unwrap());
+    let (pool, closer, client) = pool_of(&harness.test_database).await;
+    client
+        .execute(
+            "UPDATE projects SET cache_push_branches = ARRAY['release'] WHERE id = $1",
+            &[&project.id],
+        )
+        .await
+        .unwrap();
+    let (job, lease) = harness.running_push(project.id, &bearer, "release").await;
+    let mut hashes = Vec::new();
+    let mut bytes = 0_i64;
+    for index in 1..=3 {
+        let path = format!("/nix/store/{index:032}-output");
+        let hash = harness.stage_path(&bearer, job, lease, &path, &[]).await;
+        bytes += i64::try_from(std::fs::metadata(store.nar_path(&hash)).unwrap().len()).unwrap();
+        hashes.push(hash);
+    }
+    harness.finish_job(&bearer, job, lease, true).await;
+    client
+        .execute("UPDATE nix_cache_access SET accessed_at = now() - interval '1 day'", &[])
+        .await
+        .unwrap();
+    let name = database::types::nix_cache::NixCacheName::parse("main").unwrap();
+    let response = database::within(
+        database::Budget::of(1),
+        features::nix_cache::open_cached_nar(
+            &pool,
+            &store,
+            &name,
+            &hashes[0],
+            features::nix_cache::NarReadMode::Get,
+        ),
+    )
+    .await
+    .unwrap();
+    let features::nix_cache::NarDownloadOutcome::Found(opened) = response else {
+        panic!("missing NAR")
+    };
+    let age = time::Duration::days(14);
+    let target = i64::try_from(opened.size_bytes).unwrap();
+    let collect = async |high, low| {
+        garimpo::cache::retention::collect(&pool, &store, age, high, low).await.unwrap()
+    };
+    assert_eq!(collect(bytes, target).await, 0);
+    assert_eq!(collect(bytes - 1, target).await, 2);
+    assert!(store.nar_exists(&hashes[0]).unwrap());
+    assert!(!store.nar_exists(&hashes[1]).unwrap());
+    assert!(!store.nar_exists(&hashes[2]).unwrap());
+
+    assert_eq!(collect(1, 0).await, 1);
+    assert!(store.nar_exists(&hashes[0]).unwrap());
+    let features::nix_cache::NarBody::Stream { mut chunks, guard } = opened.body else {
+        panic!("empty NAR")
+    };
+    let data = chunks.recv().await.unwrap().unwrap();
+    assert_eq!(sha256(&zstd::decode_all(data.as_slice()).unwrap()), hashes[0]);
+    assert!(chunks.recv().await.is_none());
+    drop(guard);
+    assert_eq!(collect(1, 0).await, 0);
+    assert!(!store.nar_exists(&hashes[0]).unwrap());
+    drop(closer);
+}
+
+#[tokio::test]
+async fn cache_bootstrap_rejects_invalid_or_conflicting_keys_without_replacing_a_cache() {
+    let database = database::testing::test_database().await;
+    let (pool, _closer, _client) = pool_of(&database).await;
+    let cipher = seal::testing::cipher();
+    let dir = temp_cache_dir("bootstrap");
+    let path = dir.join("key");
+    let secret = concat!(
+        "main:rt3ZzTYR67EyqkBvIwkVJvFWCGOUUHbd+G41uJNFbB+",
+        "OxjGuOll0Kax8sVOtsqOub8IFQM+qOfTTthelpEpGGA==",
+    );
+    for invalid in
+        ["main:bogus", &secret[..80], &secret.replace("GGA==", "GGE=="), &"a".repeat(257)]
+    {
+        std::fs::write(&path, invalid).unwrap();
+        let error = garimpo::cache::bootstrap(&pool, &cipher, &path).await.unwrap_err();
+        assert!(!error.to_string().contains(invalid));
+    }
+    std::fs::write(&path, secret).unwrap();
+    garimpo::cache::bootstrap(&pool, &cipher, &path).await.unwrap();
+    garimpo::cache::bootstrap(&pool, &cipher, &path).await.unwrap();
+    let other = database::types::nix_cache::NixCacheName::parse("other").unwrap();
+    let original = database::within(
+        database::Budget::of(1),
+        features::nix_cache::ensure_cache(&pool, &cipher, &other),
+    )
+    .await
+    .unwrap();
+    std::fs::write(&path, secret.replace("main:", "other:")).unwrap();
+    let error = garimpo::cache::bootstrap(&pool, &cipher, &path).await.unwrap_err();
+    assert!(error.to_string().contains("differs from stored public key"));
+    let unchanged = database::within(
+        database::Budget::of(1),
+        features::nix_cache::ensure_cache(&pool, &cipher, &other),
+    )
+    .await
+    .unwrap();
+    assert_eq!(original, unchanged);
+    std::fs::remove_dir_all(dir).unwrap();
 }

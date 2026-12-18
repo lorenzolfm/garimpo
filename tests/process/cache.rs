@@ -754,10 +754,23 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     )
     .unwrap();
 
+    let key_path = work.path().join("cache-key");
+    std::fs::write(
+        &key_path,
+        concat!(
+            "main:rt3ZzTYR67EyqkBvIwkVJvFWCGOUUHbd+G41uJNFbB+",
+            "OxjGuOll0Kax8sVOtsqOub8IFQM+qOfTTthelpEpGGA==\n",
+        ),
+    )
+    .unwrap();
     let mut booted = crate::booted::Booted::start(
         "cache_worker_push_server",
         test_database.url(),
-        &[("CACHE_SOCKET", "127.0.0.1:0"), ("CACHE_DIR", &cache_dir_str)],
+        &[
+            ("CACHE_SOCKET", "127.0.0.1:0"),
+            ("CACHE_DIR", &cache_dir_str),
+            ("CACHE_SIGNING_KEY_FILE", key_path.to_str().unwrap()),
+        ],
     )
     .await;
     let listening = booted.line("cache listening address=").await;
@@ -922,7 +935,7 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     .await
     .trim()
     .to_owned();
-    assert!(public_key.starts_with("main:"), "{public_key}");
+    assert_eq!(public_key, "main:jsYxrjpZdCmsfLFTrbKjrm/CBUDPqjn007YXpaRKRhg=");
 
     let dst_store = work.path().join("dst-machine");
     std::fs::create_dir_all(&dst_store).unwrap();
