@@ -755,6 +755,7 @@ diesel::table! {
         delivery_id -> NonEmptyText,
         event_name -> NonEmptyText,
         received_at -> Timestamptz,
+        deduplicated_run_id -> Nullable<Int8>,
     }
 }
 
@@ -1254,6 +1255,7 @@ diesel::table! {
     use super::sql_types::RunCancelReason;
     use super::sql_types::PositiveBigint;
     use super::sql_types::RunPriority;
+    use super::sql_types::Tautology;
 
     runs (id) {
         id -> Int8,
@@ -1275,6 +1277,7 @@ diesel::table! {
         root_flake_has_x86_64_linux_checks -> Nullable<Bool>,
         github_check_run_id -> Nullable<PositiveBigint>,
         priority -> RunPriority,
+        webhook_claim -> Nullable<Tautology>,
     }
 }
 
@@ -1494,6 +1497,7 @@ diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(github_ref_heads -> projects (project_id));
 diesel::joinable!(github_run_refs -> runs (run_id));
+diesel::joinable!(github_webhook_deliveries -> runs (deduplicated_run_id));
 diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));

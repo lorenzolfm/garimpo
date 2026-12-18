@@ -1,6 +1,7 @@
 use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::query_dsl::QueryDsl as _;
 
 pub const DELIVERY_ID_BYTES_MAX: usize = 128;
 pub const EVENT_NAME_BYTES_MAX: usize = 64;
@@ -114,4 +115,15 @@ pub async fn record_delivery(
         },
         None => RecordDeliveryOutcome::Duplicate,
     })
+}
+
+pub async fn record_deduplication(
+    connection: &mut crate::WriteConnection<'_>,
+    delivery_id: &WebhookDeliveryId,
+    run_id: crate::types::RunId,
+) -> Result<(), crate::Error> {
+    diesel::update(crate::schema::github_webhook_deliveries::table.find(&delivery_id.0))
+        .set(crate::schema::github_webhook_deliveries::deduplicated_run_id.eq(Some(run_id)))
+        .execute_exact(connection, 1)
+        .await
 }

@@ -78,6 +78,18 @@ const FIXTURES: &str = "
 
 const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
+        "two webhook runs claiming the same project and commit",
+        "UPDATE runs SET webhook_claim = TRUE;
+         INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+           actor, state, version, created_at, updated_at, webhook_claim
+         )
+         SELECT uuidv7(), project_id, 'pull_request', 'refs/pull/1/head', head_sha,
+                repeat('b', 40), 1, actor, 'pending', 1, created_at, updated_at, TRUE
+         FROM runs",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
         "pull request with both a branch and an independent head",
         "INSERT INTO github_ref_heads (project_id, ref_name, source_ref, head_sha)
          SELECT id, 'refs/heads/main', 'refs/heads/main', repeat('a', 40) FROM projects;
