@@ -20,9 +20,10 @@ for workers and a separate HTTPS endpoint on the tailnet for developers.
 
 ```sh
 CACHE_DIR=/var/lib/garimpo/cache
-CACHE_SOCKET=0.0.0.0:8082
-CACHE_URL=http://garimpo.default.svc.cluster.local:8082
+CACHE_SOCKET=0.0.0.0:8083
+CACHE_URL=http://garimpo.default.svc.cluster.local:8083
 CACHE_MAX_BYTES=107374182400
+CACHE_TARGET_BYTES=85899345920
 CACHE_MAX_AGE_DAYS=14
 ```
 
@@ -42,9 +43,21 @@ Daemon settings apply to every job on the host, including projects that disable
 uploads. Use separate Nix daemons and stores for mutually untrusted producers.
 Separate cache names alone cannot isolate paths already in the local store.
 
+### Pinning the signing key before deployment
+
+To configure clients before the first lease, generate one key with
+`nix key generate-secret --key-name main`. Pipe the output directly to your
+secret manager and derive the public key with `nix key convert-secret-to-public`.
+Mount the secret as a read-only file on the server and set `CACHE_SIGNING_KEY_FILE`
+to its path. Keep the secret off workers and out of the Nix store. Set the same
+variable for `garimpo admin cache import` if you import before the first server
+boot. Both startup and import use the file for the cache named in the key, seal
+the seed in Postgres on first use and reject a conflict with the stored key.
+Removing this setting leaves the stored key in use.
+
 ### Workers and developers
 
-The first lease with an advertised cache creates the key if needed. You can also
+The first lease with an advertised cache creates a random key if needed. You can also
 initialize a cache with `garimpo admin cache import main /nix/store/…`. Get the public
 key from `garimpo admin cache public-key main` on the server. Back up the database,
 sealing keys and cache volume together.
@@ -88,13 +101,22 @@ failure appears in the worker log and leaves the command result intact.
 
 Garimpo checks retention at startup and hourly. The defaults above expire NARs after
 14 days without a download or successful publication and evict least recently used
-NARs above 100 GiB of compressed data. Identical NARs count once across caches.
+NARs when compressed usage exceeds 100 GiB. A cleanup that crosses this threshold
+aims for 80 GiB. `CACHE_TARGET_BYTES` defaults to 80% of `CACHE_MAX_BYTES` and must
+be between zero and one byte below the maximum. Identical NARs count once across
+caches. A live download holds a shared file lock until its response body drops.
+Cleanup can stop advertising that NAR immediately. The orphan sweep unlinks the
+file once the lock is free.
+
 Active uploads and each project's newest successful default-branch cache closure
 are protected, even if all paths were cache hits. Rerunning a job keeps the previous
 closure pinned until a successful replacement. Protected data can exceed the limit.
 Allow extra space for it and for in-flight transfers. Evicting a dependency removes
-the narinfos that require it. Each pass deletes up to 65,536 tracked NAR files and
+the narinfos that require it. Each pass removes up to 65,536 NARs from the index and
 also checks the disk for files left by interrupted transfers or failed commits.
+The cleanup log reports indexed compressed bytes after each pass and warns when
+they still exceed the high watermark. Check volume usage separately for temporary
+files and downloads awaiting cleanup.
 
 ## Container image (`.#workerImage`)
 

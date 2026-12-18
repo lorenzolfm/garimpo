@@ -486,6 +486,8 @@ mod sql {
             finished: diesel::sql_types::Timestamptz,
         ) -> Void;
 
+        fn nix_cache_bytes(at_time: diesel::sql_types::Timestamptz) -> diesel::sql_types::BigInt;
+
         fn prune_nix_cache(
             at_time: diesel::sql_types::Timestamptz,
             cutoff: diesel::sql_types::Timestamptz,
@@ -503,6 +505,12 @@ pub(super) async fn publish_uploads(
     diesel::select(sql::publish_nix_cache_uploads(job_id, lease_id.get(), connection.now()))
         .execute_one(connection)
         .await
+}
+
+pub async fn cache_bytes(connection: &mut crate::ReadConnection<'_>) -> Result<i64, crate::Error> {
+    let bytes = diesel::select(sql::nix_cache_bytes(connection.now())).load_one(connection).await?;
+    assert!(bytes >= 0);
+    Ok(bytes)
 }
 
 pub const PRUNE_BATCH: u16 = 1024;

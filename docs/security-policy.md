@@ -47,9 +47,14 @@ flowchart TD
 | Workflow uses `pull_request_target`, `issue_comment`, or `workflow_run` | Bypasses `github.event_name != 'pull_request'` checks; executes untrusted code with repo secrets | Layer 2 (explicit event allowlist + ban on dangerous triggers), Layer 3 (event allowlist on `workflow_run.event`) |
 | `generate-jitconfig` queued-job race on a shared repo label | An untrusted queued job steals a JIT runner spawned for a concurrent trusted job | Layer 1 (blocks untrusted runs from queuing), Layer 3 (pre-spawn check refuses/cancels when untrusted queued runs exist) |
 | Secret theft in CI | GitHub or cluster compromise | No PAT, App key or service account token |
-| Lateral movement from runner pod to LAN, cluster services, or Tailscale | Access to Bitcoin/LND, Postgres, Immich, Jellyfin, or `homelab-2` LAN | Layer 4 (Calico `NetworkPolicy` blocking RFC1918 + `100.64.0.0/10` + `169.254.0.0/16`, allowing only DNS, Garimpo `:8082`, and public HTTPS `:443`) |
+| Runner lateral movement | Internal service access | [Layer 4 egress rules][runner-egress] |
 | Resource exhaustion / DoS on `homelab-2` (fork bombs, disk fill, parallel flood) | Starves homelab services or fills `/mnt/data` NVMe | Layer 2 (`concurrency` + `timeout-minutes`), Layer 3 (global & per-repo concurrency caps), Layer 4 (pod CPU/RAM/`ephemeral-storage` limits, lower `PriorityClass`, `activeDeadlineSeconds`) |
 | Binary cache poisoning | Tainted build outputs | [Restrict uploads](#garimpo-cache-uploads) |
+
+[runner-egress]: #hardened-calico-networkpolicy-manifests
+
+The Layer 4 policy protects LAN, cluster and Tailscale services such as Bitcoin/LND, Postgres,
+Immich and Jellyfin. It limits the runner to DNS, public HTTPS and the Garimpo cache listener.
 
 ### Garimpo cache uploads
 
@@ -474,8 +479,13 @@ Inspecting `lorenzolfm/homelab`'s current `apps/github-runner/app.yaml` and `app
 | Non-root & dropped caps | `runAsNonRoot: true` (`1001:1001`), `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault` | **Keep** (mandatory). |
 | ServiceAccount token | `automountServiceAccountToken: false` | **Keep** (mandatory — no k8s API access). |
 | **Gap 1: Runner PAT in job container** | `github-runner-pat` mounted at `/secrets/token` (mode `0440`, GID `1001`) **directly inside the runner container** where CI jobs run. Any job can `cat /secrets/token`. | **Fix:** Remove `github-runner-pat` from the runner pod entirely; use a separate JIT webhook dispatcher calling `generate-jitconfig` (short-lived single-use config only). Never mount PATs or App private keys in a job container. |
-| **Gap 2: Incomplete `NetworkPolicy` egress `except` CIDRs** | `netpol.yaml` blocks `10.244.0.0/16`, `10.96.0.0/12`, `10.0.1.0/24`, leaving `10.0.0.0/8` (other subnets), `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (Tailscale CGNAT), and `169.254.0.0/16` reachable on TCP 443. | **Fix:** Exclude all RFC1918 + Tailscale CGNAT + link-local + loopback ranges; add explicit pod-selector egress to `default`/`app: garimpo` TCP `8082` (and matching ingress). |
+| **Gap 2** | Incomplete egress exclusions | [Restrict runner egress][runner-egress] |
 | **Gap 3: Persistent runner loop & missing hard job cap** | `Deployment` with `while true` loop registered directly to `lorenzolfm/homelab`; no `PriorityClass` or `activeDeadlineSeconds`. | **Fix:** Ephemeral Kubernetes `Job` per JIT dispatch (`backoffLimit: 0`, `activeDeadlineSeconds: 2400`, lower `PriorityClass` than core homelab workloads, bounded `ephemeral-storage` and `emptyDir.sizeLimit`). |
+
+For gap 2, `netpol.yaml` blocks `10.244.0.0/16`, `10.96.0.0/12` and `10.0.1.0/24`.
+Other private subnets, Tailscale CGNAT and link-local addresses remain reachable on TCP 443.
+Exclude all RFC1918, CGNAT, link-local and loopback ranges from public HTTPS egress.
+Use matching pod selectors for cache egress and ingress on TCP 8083. Port 8082 serves MCP.
 
 ### Prohibited Mounts & Secrets
 
@@ -585,7 +595,7 @@ spec:
 
 Restricts the runner to **zero ingress** and egress to **only**:
 - In-cluster CoreDNS (`kube-system` / `kube-dns` port `53`)
-- In-cluster LAN Garimpo (`default` / `app: garimpo` TCP `8082`)
+- In-cluster LAN Garimpo (`default` / `app: garimpo` TCP `8083`)
 - Public internet HTTPS (TCP `443`), explicitly blocking all RFC1918 private networks, Tailscale CGNAT (`100.64.0.0/10`), link-local (`169.254.0.0/16`), and loopback (`127.0.0.0/8`).
 
 ```yaml
@@ -628,7 +638,7 @@ spec:
               app: garimpo
       ports:
         - protocol: TCP
-          port: 8082
+          port: 8083
     # 3. Public HTTPS only (GitHub API/Actions, cache.nixos.org, crates.io, etc.)
     - to:
         - ipBlock:
@@ -660,7 +670,7 @@ the Garimpo pods. Adjust the selector for a separate daemon deployment.
               app: github-runner
       ports:
         - protocol: TCP
-          port: 8082
+          port: 8083
 ```
 
 #### Optional Layer-7 Egress Allowlist Proxy (Strict GitHub-Only Egress)
@@ -730,8 +740,12 @@ If we ever decide to run **third-party / fork PRs** on self-hosted hardware (for
 - [ ] **Layer 3 (`homelab#520` / Issue #5 & #6):** Implement the scale-to-zero JIT webhook dispatcher (or `buildbot-nix`/Checks daemon) with all fail-closed `workflow_run` checks and queued-job race protection. Confirm **zero** persistent runners are attached to public repos.
 - [ ] **Layer 4 (`homelab#520`):**
   - [ ] Remove `/secrets/token` PAT mount from the runner container.
-  - [ ] Update `apps/github-runner/netpol.yaml` with full RFC1918 + `100.64.0.0/10` + `169.254.0.0/16` exclusions and explicit Garimpo `:8082` egress.
-  - [ ] Update `apps/garimpo/netpol.yaml` with matching `github-runner` ingress on `:8082`.
+  - [ ] In `apps/github-runner/netpol.yaml`, exclude RFC1918, `100.64.0.0/10`, `169.254.0.0/16`
+        and loopback from HTTPS egress. Allow cache traffic to Garimpo on TCP 8083.
+  - [ ] Update `apps/garimpo/netpol.yaml` with matching `github-runner` ingress on `:8083`.
   - [ ] Add `PriorityClass`, `activeDeadlineSeconds`, and bounded `ephemeral-storage` / `emptyDir.sizeLimit`.
-  - [ ] Verify from a test runner pod that: DNS works, `http://garimpo.default.svc.cluster.local:8082/cache/main/nix-cache-info` works, `https://api.github.com` works, and connections to `10.0.1.0/24`, `100.64.0.0/10`, Postgres `:5432`, and Kubernetes API `:443` are **blocked**.
+  - [ ] From a test runner pod, verify DNS and access to `https://api.github.com` and
+        `http://garimpo.default.svc.cluster.local:8083/cache/main/nix-cache-info`.
+        Verify that connections to `10.0.1.0/24`, `100.64.0.0/10`, Postgres on TCP 5432 and the
+        Kubernetes API on TCP 443 are **blocked**.
 - [ ] **Layer 5 (Deferred):** Revisit `microvm.nix` / Firecracker or Kata Containers only if we decide to allow third-party/fork PRs on self-hosted hardware.

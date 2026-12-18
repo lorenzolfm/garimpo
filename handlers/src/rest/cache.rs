@@ -142,7 +142,10 @@ async fn handle_narinfo(
     }
 }
 
-struct NarChunkStream(tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>);
+struct NarChunkStream {
+    chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+    _guard: features::nix_cache::StoreGuard,
+}
 
 impl tonic::codegen::tokio_stream::Stream for NarChunkStream {
     type Item = Result<Vec<u8>, std::io::Error>;
@@ -151,7 +154,7 @@ impl tonic::codegen::tokio_stream::Stream for NarChunkStream {
         mut self: std::pin::Pin<&mut Self>,
         context: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Option<Self::Item>> {
-        self.0.poll_recv(context)
+        self.chunks.poll_recv(context)
     }
 }
 
@@ -193,8 +196,8 @@ async fn handle_nar(
             let length = axum::http::HeaderValue::from(opened.size_bytes);
             let body = match opened.body {
                 features::nix_cache::NarBody::Empty => axum::body::Body::empty(),
-                features::nix_cache::NarBody::Stream(chunks) => {
-                    axum::body::Body::from_stream(NarChunkStream(chunks))
+                features::nix_cache::NarBody::Stream { chunks, guard } => {
+                    axum::body::Body::from_stream(NarChunkStream { chunks, _guard: guard })
                 },
             };
             let mut response = (axum::http::StatusCode::OK, body).into_response();

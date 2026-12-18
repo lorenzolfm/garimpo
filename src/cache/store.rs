@@ -323,9 +323,19 @@ impl features::nix_cache::NarReader for LocalNarStore {
             let body = match mode {
                 features::nix_cache::NarReadMode::Head => features::nix_cache::NarBody::Empty,
                 features::nix_cache::NarReadMode::Get => {
+                    let guard = file.into_std().await;
+                    guard.try_lock_shared().map_err(|error| {
+                        features::nix_cache::NarStoreError::Io(error.to_string())
+                    })?;
+                    let file = tokio::fs::File::from_std(guard.try_clone().map_err(|error| {
+                        features::nix_cache::NarStoreError::Io(error.to_string())
+                    })?);
                     let (sender, receiver) = tokio::sync::mpsc::channel(CHANNEL_BUFFER_CHUNKS);
                     tokio::spawn(stream_nar_file(file, expected_size_bytes, sender));
-                    features::nix_cache::NarBody::Stream(receiver)
+                    features::nix_cache::NarBody::Stream {
+                        chunks: receiver,
+                        guard: Box::new(guard),
+                    }
                 },
             };
             Ok(features::nix_cache::OpenNarOutcome::Opened(features::nix_cache::OpenedNar {
