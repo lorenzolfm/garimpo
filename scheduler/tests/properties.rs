@@ -308,6 +308,7 @@ fn plan_tick_transitions_cleanly_through_lifecycle_without_exceeding_capacity() 
                                     preemption_requested: false,
                                 },
                                 window: slot.window,
+                                overrun_policy: scheduler::OverrunPolicy::KillAtEnd,
                             });
                             lifecycle_stages.entry(slot.id).or_default().push("scheduled");
                         },
@@ -386,7 +387,10 @@ fn plan_tick_transitions_cleanly_through_lifecycle_without_exceeding_capacity() 
 #[test]
 fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
     let strategy = (
-        proptest::collection::vec((unit_strategy(), 0_i64..=300, 30_i64..=120), 0..8),
+        proptest::collection::vec(
+            (unit_strategy(), 0_i64..=300, 30_i64..=120, proptest::bool::ANY),
+            0..8,
+        ),
         proptest::collection::vec(
             (unit_strategy(), 1_i64..=10, 0_i64..=300, 60_i64..=200, 0_u32..=20),
             1..8,
@@ -398,7 +402,13 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
         .run(&strategy, |(booked_specs, idle_specs, grace_secs)| {
             let grace_period = scheduler::GracePeriod::from_seconds(grace_secs).unwrap();
             let mut booked_slots: Vec<scheduler::BookedSlot> = Vec::new();
-            for (index, (unit_id, start, len)) in booked_specs.into_iter().enumerate() {
+            let mut policies: std::collections::BTreeMap<
+                scheduler::SlotId,
+                scheduler::OverrunPolicy,
+            > = std::collections::BTreeMap::new();
+            for (index, (unit_id, start, len, allow_overrun)) in
+                booked_specs.into_iter().enumerate()
+            {
                 let candidate = scheduler::BookedSlot {
                     id: scheduler::SlotId::new(i64::try_from(index + 1).unwrap()),
                     capacity_unit_id: unit_id,
@@ -408,6 +418,12 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                     status: scheduler::SlotStatus::Scheduled,
                 };
                 if scheduler::can_book(&booked_slots, &candidate.booking_candidate()).is_ok() {
+                    let policy = if allow_overrun {
+                        scheduler::OverrunPolicy::AllowOverrun
+                    } else {
+                        scheduler::OverrunPolicy::KillAtEnd
+                    };
+                    policies.insert(candidate.id, policy);
                     booked_slots.push(candidate);
                 }
             }
@@ -454,6 +470,7 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                                     preemption_requested: false,
                                 },
                                 window: slot.window,
+                                overrun_policy: policies[&slot.id],
                             });
                             next_run_id += 1;
                         },
@@ -474,6 +491,7 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                                     preemption_requested: false,
                                 },
                                 window,
+                                overrun_policy: scheduler::OverrunPolicy::KillAtEnd,
                             });
                             next_run_id += 1;
                         },
@@ -491,6 +509,12 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                             let index =
                                 active_runs.iter().position(|run| run.id == run_id).unwrap();
                             let run = active_runs.remove(index);
+                            if run.allows_overrun() {
+                                proptest::prop_assert_eq!(
+                                    reason,
+                                    scheduler::StopReason::BookedSlotPreemption
+                                );
+                            }
                             let terminal = match reason {
                                 scheduler::StopReason::ManualPreemption
                                 | scheduler::StopReason::BookedSlotPreemption => {
@@ -518,6 +542,19 @@ fn plan_tick_with_idle_never_exceeds_capacity_and_preempts_for_booked_slots() {
                                     .unwrap();
                             }
                         },
+                    }
+                }
+
+                for run in &active_runs {
+                    if run.allows_overrun() {
+                        let blocks_booked_slot = booked_slots.iter().any(|slot| {
+                            slot.capacity_unit_id == run.capacity_unit_id
+                                && slot.status == scheduler::SlotStatus::Scheduled
+                                && slot.window.contains(now)
+                        });
+                        proptest::prop_assert!(!blocks_booked_slot);
+                    } else {
+                        proptest::prop_assert!(now < run.window.ends_at());
                     }
                 }
 

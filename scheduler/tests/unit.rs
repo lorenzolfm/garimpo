@@ -580,6 +580,7 @@ fn plan_tick_full_lifecycle_and_adjacent_slot_handoff() {
         project_id: s1.project_id,
         state: scheduler::ActiveRunState::Running { preemption_requested: false },
         window: s1.window,
+        overrun_policy: scheduler::OverrunPolicy::KillAtEnd,
     };
     let booked_after_start = vec![
         slot(
@@ -703,6 +704,7 @@ fn plan_tick_manual_preemption_respects_grace_and_slot_end() {
         project_id: scheduler::ProjectId::new(1),
         state: scheduler::ActiveRunState::Running { preemption_requested: true },
         window: window(1000, 5000),
+        overrun_policy: scheduler::OverrunPolicy::KillAtEnd,
     };
 
     assert_eq!(
@@ -874,6 +876,7 @@ fn plan_tick_with_idle_starts_trims_and_preempts_for_booked_slots() {
         project_id: scheduler::ProjectId::new(2),
         state: scheduler::ActiveRunState::Running { preemption_requested: false },
         window: window(1000, 4000),
+        overrun_policy: scheduler::OverrunPolicy::KillAtEnd,
     };
 
     assert_eq!(
@@ -966,6 +969,7 @@ fn plan_tick_zero_grace_force_kills_directly_at_slot_end() {
         project_id: scheduler::ProjectId::new(1),
         state: scheduler::ActiveRunState::Running { preemption_requested: false },
         window: window(1000, 2000),
+        overrun_policy: scheduler::OverrunPolicy::KillAtEnd,
     };
 
     assert_eq!(
@@ -1005,8 +1009,304 @@ fn plan_tick_rejects_duplicate_run_ids() {
         project_id: scheduler::ProjectId::new(1),
         state: scheduler::ActiveRunState::Running { preemption_requested: false },
         window: window(1000, 2000),
+        overrun_policy: scheduler::OverrunPolicy::KillAtEnd,
     };
     let _ = scheduler::plan_tick(ts(1100), grace(60), &[], &[run.clone(), run]);
+}
+
+#[test]
+fn plan_tick_allow_overrun_continues_past_window_and_preempts_for_booked_slot() {
+    let grace_period = grace(30);
+    let active_slot = slot(
+        1,
+        "unit-a",
+        10,
+        scheduler::TestKind::Mutation,
+        1000,
+        2000,
+        scheduler::SlotStatus::Active,
+    );
+    let other_unit_slot = slot(
+        2,
+        "unit-b",
+        11,
+        scheduler::TestKind::Fuzz,
+        2000,
+        3000,
+        scheduler::SlotStatus::Scheduled,
+    );
+    let mut run = scheduler::ActiveRun {
+        id: scheduler::RunId::new(200),
+        origin: scheduler::RunOrigin::Booked {
+            slot_id: active_slot.id,
+            kind: scheduler::TestKind::Mutation,
+        },
+        capacity_unit_id: unit("unit-a"),
+        project_id: active_slot.project_id,
+        state: scheduler::ActiveRunState::Running { preemption_requested: false },
+        window: active_slot.window,
+        overrun_policy: scheduler::OverrunPolicy::AllowOverrun,
+    };
+
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(1970),
+            grace_period,
+            std::slice::from_ref(&active_slot),
+            std::slice::from_ref(&run),
+        ),
+        Vec::new(),
+    );
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2000),
+            grace_period,
+            &[active_slot.clone(), other_unit_slot.clone()],
+            std::slice::from_ref(&run),
+        ),
+        vec![scheduler::ScheduleAction::StartSlot(other_unit_slot.id)],
+    );
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2500),
+            grace_period,
+            std::slice::from_ref(&active_slot),
+            std::slice::from_ref(&run),
+        ),
+        Vec::new(),
+    );
+
+    let idle_candidate = scheduler::IdleCandidate {
+        capacity_unit_id: unit("unit-a"),
+        project_id: scheduler::ProjectId::new(99),
+        window: window(2500, 4000),
+        priority: 10,
+    };
+    assert_eq!(
+        scheduler::plan_tick_with_idle(
+            ts(2500),
+            grace_period,
+            std::slice::from_ref(&active_slot),
+            std::slice::from_ref(&run),
+            &[idle_candidate],
+        ),
+        Vec::new(),
+    );
+
+    let arriving_slot = slot(
+        3,
+        "unit-a",
+        12,
+        scheduler::TestKind::Fuzz,
+        2600,
+        3600,
+        scheduler::SlotStatus::Scheduled,
+    );
+    let booked_with_arriving = vec![active_slot, arriving_slot.clone()];
+
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2569),
+            grace_period,
+            &booked_with_arriving,
+            std::slice::from_ref(&run),
+        ),
+        Vec::new(),
+    );
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2570),
+            grace_period,
+            &booked_with_arriving,
+            std::slice::from_ref(&run),
+        ),
+        vec![scheduler::ScheduleAction::RequestGracefulStop {
+            run_id: run.id,
+            reason: scheduler::StopReason::BookedSlotPreemption,
+        }],
+    );
+
+    run.state = scheduler::ActiveRunState::Stopping {
+        started_at: ts(2570),
+        reason: scheduler::StopReason::BookedSlotPreemption,
+    };
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2599),
+            grace_period,
+            &booked_with_arriving,
+            std::slice::from_ref(&run),
+        ),
+        Vec::new(),
+    );
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2600),
+            grace_period,
+            &booked_with_arriving,
+            std::slice::from_ref(&run),
+        ),
+        vec![scheduler::ScheduleAction::ForceKill {
+            run_id: run.id,
+            reason: scheduler::StopReason::BookedSlotPreemption,
+        }],
+    );
+    assert_eq!(
+        scheduler::plan_tick(ts(2600), grace_period, &[arriving_slot], &[]),
+        vec![scheduler::ScheduleAction::StartSlot(scheduler::SlotId::new(3))],
+    );
+}
+
+#[test]
+fn plan_tick_allow_overrun_handles_back_to_back_and_manual_preemption() {
+    let grace_period = grace(30);
+    let active_slot = slot(
+        1,
+        "unit-a",
+        10,
+        scheduler::TestKind::Mutation,
+        1000,
+        2000,
+        scheduler::SlotStatus::Active,
+    );
+    let back_to_back = slot(
+        2,
+        "unit-a",
+        11,
+        scheduler::TestKind::Fuzz,
+        2000,
+        3000,
+        scheduler::SlotStatus::Scheduled,
+    );
+    let run = scheduler::ActiveRun {
+        id: scheduler::RunId::new(201),
+        origin: scheduler::RunOrigin::Booked {
+            slot_id: active_slot.id,
+            kind: scheduler::TestKind::Mutation,
+        },
+        capacity_unit_id: unit("unit-a"),
+        project_id: active_slot.project_id,
+        state: scheduler::ActiveRunState::Running { preemption_requested: false },
+        window: active_slot.window,
+        overrun_policy: scheduler::OverrunPolicy::AllowOverrun,
+    };
+
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(1970),
+            grace_period,
+            &[active_slot.clone(), back_to_back.clone()],
+            std::slice::from_ref(&run),
+        ),
+        vec![scheduler::ScheduleAction::RequestGracefulStop {
+            run_id: run.id,
+            reason: scheduler::StopReason::BookedSlotPreemption,
+        }],
+    );
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2000),
+            scheduler::GracePeriod::ZERO,
+            &[active_slot.clone(), back_to_back],
+            std::slice::from_ref(&run),
+        ),
+        vec![scheduler::ScheduleAction::ForceKill {
+            run_id: run.id,
+            reason: scheduler::StopReason::BookedSlotPreemption,
+        }],
+    );
+
+    let mut manual_run = run;
+    manual_run.state = scheduler::ActiveRunState::Running { preemption_requested: true };
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2200),
+            grace_period,
+            std::slice::from_ref(&active_slot),
+            std::slice::from_ref(&manual_run),
+        ),
+        vec![scheduler::ScheduleAction::RequestGracefulStop {
+            run_id: manual_run.id,
+            reason: scheduler::StopReason::ManualPreemption,
+        }],
+    );
+    manual_run.state = scheduler::ActiveRunState::Stopping {
+        started_at: ts(2200),
+        reason: scheduler::StopReason::ManualPreemption,
+    };
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2229),
+            grace_period,
+            std::slice::from_ref(&active_slot),
+            std::slice::from_ref(&manual_run),
+        ),
+        Vec::new(),
+    );
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2230),
+            grace_period,
+            std::slice::from_ref(&active_slot),
+            std::slice::from_ref(&manual_run),
+        ),
+        vec![scheduler::ScheduleAction::ForceKill {
+            run_id: manual_run.id,
+            reason: scheduler::StopReason::ManualPreemption,
+        }],
+    );
+}
+
+#[test]
+fn plan_tick_allow_overrun_never_extends_a_run_that_has_not_started() {
+    let grace_period = grace(30);
+    let active_slot = slot(
+        1,
+        "unit-a",
+        10,
+        scheduler::TestKind::Mutation,
+        1000,
+        2000,
+        scheduler::SlotStatus::Active,
+    );
+    let run = scheduler::ActiveRun {
+        id: scheduler::RunId::new(202),
+        origin: scheduler::RunOrigin::Booked {
+            slot_id: active_slot.id,
+            kind: scheduler::TestKind::Mutation,
+        },
+        capacity_unit_id: unit("unit-a"),
+        project_id: active_slot.project_id,
+        state: scheduler::ActiveRunState::Scheduled { preemption_requested: false },
+        window: active_slot.window,
+        overrun_policy: scheduler::OverrunPolicy::AllowOverrun,
+    };
+    assert!(!run.allows_overrun());
+
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(1970),
+            grace_period,
+            std::slice::from_ref(&active_slot),
+            std::slice::from_ref(&run),
+        ),
+        vec![scheduler::ScheduleAction::RequestGracefulStop {
+            run_id: run.id,
+            reason: scheduler::StopReason::SlotEnding,
+        }],
+    );
+    assert_eq!(
+        scheduler::plan_tick(
+            ts(2000),
+            grace_period,
+            std::slice::from_ref(&active_slot),
+            std::slice::from_ref(&run),
+        ),
+        vec![scheduler::ScheduleAction::ForceKill {
+            run_id: run.id,
+            reason: scheduler::StopReason::SlotEnded,
+        }],
+    );
 }
 
 #[test]

@@ -1810,6 +1810,41 @@ async fn materialize_enabled_schedules_in_tx(
     Ok(created_total)
 }
 
+fn job_overrun_policy(job: &database::queries::runs::JobRow) -> scheduler::OverrunPolicy {
+    if job.kind != database::types::JobKind::Mutation {
+        return scheduler::OverrunPolicy::KillAtEnd;
+    }
+    let declared = job.spec_json.get("overrun_policy").and_then(|value| {
+        <project_config::OverrunPolicy as serde::Deserialize>::deserialize(value).ok()
+    });
+    match declared {
+        Some(project_config::OverrunPolicy::AllowOverrun) => scheduler::OverrunPolicy::AllowOverrun,
+        Some(
+            project_config::OverrunPolicy::KillAtEnd | project_config::OverrunPolicy::PushNext,
+        )
+        | None => scheduler::OverrunPolicy::KillAtEnd,
+    }
+}
+
+fn run_overrun_policy(
+    slot_kind: database::types::BatchKind,
+    active_jobs: Option<&[&database::queries::runs::JobRow]>,
+) -> scheduler::OverrunPolicy {
+    if slot_kind != database::types::BatchKind::Mutation {
+        return scheduler::OverrunPolicy::KillAtEnd;
+    }
+    let Some(jobs) = active_jobs else {
+        return scheduler::OverrunPolicy::KillAtEnd;
+    };
+    if !jobs.is_empty()
+        && jobs.iter().all(|job| job_overrun_policy(job) == scheduler::OverrunPolicy::AllowOverrun)
+    {
+        scheduler::OverrunPolicy::AllowOverrun
+    } else {
+        scheduler::OverrunPolicy::KillAtEnd
+    }
+}
+
 pub(crate) async fn tick_schedules_in_tx(
     connection: &mut database::WriteConnection<'_>,
     grace_period: scheduler::GracePeriod,
@@ -1919,23 +1954,30 @@ pub(crate) async fn tick_schedules_in_tx(
         );
         let window = scheduler::TimeWindow::new(slot.starts_at, slot.ends_at)
             .unwrap_or_else(|error| unreachable!("stored slot window is valid: {error}"));
+        let overrun_policy =
+            run_overrun_policy(slot.kind, jobs_by_run.get(&run_id).map(Vec::as_slice));
         let all_active_stopping = jobs_by_run.get(&run_id).is_some_and(|jobs| {
             !jobs.is_empty()
                 && jobs.iter().all(|job| job.state == database::types::JobState::Stopping)
         });
-        let earliest_stopping =
-            if all_active_stopping && now >= window.graceful_stop_at(grace_period) {
-                jobs_by_run
-                    .get(&run_id)
-                    .and_then(|jobs| jobs.iter().filter_map(|job| job.stopping_at).min())
-            } else {
-                None
-            };
+        let earliest_stopping = if all_active_stopping
+            && (overrun_policy == scheduler::OverrunPolicy::AllowOverrun
+                || now >= window.graceful_stop_at(grace_period))
+        {
+            jobs_by_run
+                .get(&run_id)
+                .and_then(|jobs| jobs.iter().filter_map(|job| job.stopping_at).min())
+        } else {
+            None
+        };
         let state = if let Some(started_at) = earliest_stopping {
-            scheduler::ActiveRunState::Stopping {
-                started_at,
-                reason: scheduler::StopReason::SlotEnding,
-            }
+            let reason = match overrun_policy {
+                scheduler::OverrunPolicy::KillAtEnd => scheduler::StopReason::SlotEnding,
+                scheduler::OverrunPolicy::AllowOverrun => {
+                    scheduler::StopReason::BookedSlotPreemption
+                },
+            };
+            scheduler::ActiveRunState::Stopping { started_at, reason }
         } else if run.state == database::types::RunState::Running {
             scheduler::ActiveRunState::Running { preemption_requested: false }
         } else {
@@ -1951,6 +1993,7 @@ pub(crate) async fn tick_schedules_in_tx(
             },
             window,
             state,
+            overrun_policy,
         });
     }
 
@@ -3542,5 +3585,332 @@ memory_mib = 4096
         assert_eq!(prev_for_1, None);
         assert_eq!(prev_for_2.map(|row| row.id), Some(job_0.id));
         assert_eq!(prev_for_ad_hoc, None);
+    }
+
+    async fn sync_allow_overrun_mutation_config(harness: &Harness) {
+        let toml = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "alpha"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/usr/local/bin/fuzz_alpha"
+default_duration_seconds = 60
+cpu_millicores = 1000
+memory_mib = 1024
+
+[[mutation_targets]]
+name = "mut-overrun"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+tool = "cargo_mutants"
+package = "core"
+scope = ["--jobs", "2"]
+default_duration_seconds = 3600
+default_overrun_policy = "allow_overrun"
+cpu_millicores = 2000
+memory_mib = 4096
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), toml)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+    }
+
+    #[tokio::test]
+    async fn allow_overrun_mutation_continues_past_window_and_preempts_for_booked_slot() {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
+        sync_allow_overrun_mutation_config(&harness).await;
+
+        let token = crate::ci_workers::create_pairing_token(
+            &harness.pool,
+            &database::types::ci::Labels::empty(),
+            None,
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                crate::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let paired = crate::ci_workers::pair_worker(
+            &harness.pool,
+            &token.token,
+            database::types::WorkerName::try_from("worker-overrun".to_owned()).unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(8192).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(10_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Absent,
+                true,
+                false,
+            )
+            .with_fuzz(true),
+            database::types::ci::Labels::empty(),
+            database::types::ci::MaxConcurrency::try_new(1).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let crate::ci_workers::PairOutcome::Paired { worker, .. } = paired else {
+            panic!("expected worker paired");
+        };
+
+        let booked_mut = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Mutation,
+                capacity_unit: "unit-overrun".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 17, 2, 0, 0),
+                ends_at: utc(2026, time::Month::December, 17, 3, 0, 0),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::BookSlotOutcome::Booked(mut_slot) = booked_mut else {
+            panic!("expected mutation slot booked");
+        };
+
+        harness.set_now(utc(2026, time::Month::December, 17, 2, 0, 0));
+        let started = harness.tick().await;
+        assert_eq!(started.slots_started, 1);
+
+        let detail =
+            match crate::schedules::get_slot(&harness.pool, mut_slot.slot.public_id).await.unwrap()
+            {
+                crate::schedules::GetSlotOutcome::Found(detail) => detail,
+                crate::schedules::GetSlotOutcome::NotFound => panic!("slot missing"),
+            };
+        assert_eq!(detail.jobs.len(), 1);
+        assert_eq!(detail.jobs[0].spec_json["overrun_policy"], "allow_overrun");
+        let run = detail.run.expect("active slot links to run");
+
+        harness
+            .client
+            .batch_execute(&format!(
+                "UPDATE runs
+                 SET state = 'running',
+                     version = version + 1,
+                     started_at = '2026-12-17 02:01:00+00',
+                     updated_at = '2026-12-17 02:01:00+00'
+                 WHERE id = {};
+                 UPDATE jobs
+                 SET state = 'leased',
+                     worker_id = {},
+                     lease_id = 1,
+                     lease_expires_at = '2026-12-17 06:00:00+00',
+                     attempt = 1,
+                     updated_at = '2026-12-17 02:00:30+00'
+                 WHERE id = {};
+                 UPDATE jobs
+                 SET state = 'running',
+                     started_at = '2026-12-17 02:01:00+00',
+                     updated_at = '2026-12-17 02:01:00+00'
+                 WHERE id = {};",
+                *run.id, *worker.id, *detail.jobs[0].id, *detail.jobs[0].id,
+            ))
+            .await
+            .unwrap();
+
+        harness.set_now(utc(2026, time::Month::December, 17, 2, 59, 30));
+        let at_grace = harness.tick().await;
+        assert_eq!(at_grace.moved_to_stopping, 0);
+        assert_eq!(at_grace.preempted, 0);
+        assert_eq!(at_grace.slots_completed, 0);
+
+        harness.set_now(utc(2026, time::Month::December, 17, 3, 0, 0));
+        let at_end = harness.tick().await;
+        assert_eq!(at_end.moved_to_stopping, 0);
+        assert_eq!(at_end.preempted, 0);
+        assert_eq!(at_end.slots_completed, 0);
+
+        harness.set_now(utc(2026, time::Month::December, 17, 3, 30, 0));
+        let overrunning = harness.tick().await;
+        assert_eq!(overrunning.moved_to_stopping, 0);
+        assert_eq!(overrunning.preempted, 0);
+        assert_eq!(overrunning.slots_completed, 0);
+
+        let other_unit = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "unit-other".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 17, 3, 31, 0),
+                ends_at: utc(2026, time::Month::December, 17, 4, 31, 0),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(other_unit, crate::schedules::BookSlotOutcome::Booked(_)));
+
+        harness.set_now(utc(2026, time::Month::December, 17, 3, 31, 0));
+        let other_started = harness.tick().await;
+        assert_eq!(other_started.slots_started, 1);
+        assert_eq!(other_started.moved_to_stopping, 0);
+        assert_eq!(other_started.preempted, 0);
+
+        let next_same_unit = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "unit-overrun".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 17, 4, 0, 0),
+                ends_at: utc(2026, time::Month::December, 17, 5, 0, 0),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::BookSlotOutcome::Booked(next_slot) = next_same_unit else {
+            panic!("expected next slot on same unit booked");
+        };
+
+        harness.set_now(utc(2026, time::Month::December, 17, 3, 59, 29));
+        let before_preempt = harness.tick().await;
+        assert_eq!(before_preempt.moved_to_stopping, 0);
+        assert_eq!(before_preempt.preempted, 0);
+
+        harness.set_now(utc(2026, time::Month::December, 17, 3, 59, 30));
+        let preempt_grace = harness.tick().await;
+        assert_eq!(preempt_grace.moved_to_stopping, 1);
+        assert_eq!(preempt_grace.preempted, 0);
+        assert_eq!(preempt_grace.slots_completed, 0);
+
+        harness.set_now(utc(2026, time::Month::December, 17, 3, 59, 45));
+        let mid_grace = harness.tick().await;
+        assert_eq!(mid_grace.moved_to_stopping, 0);
+        assert_eq!(mid_grace.preempted, 0);
+        assert_eq!(mid_grace.slots_completed, 0);
+
+        harness.set_now(utc(2026, time::Month::December, 17, 4, 0, 0));
+        let force_killed = harness.tick().await;
+        assert_eq!(force_killed.preempted, 1);
+        assert_eq!(force_killed.slots_completed, 1);
+
+        let next_tick = harness.tick().await;
+        assert_eq!(next_tick.slots_started, 1);
+        let next_detail = match crate::schedules::get_slot(&harness.pool, next_slot.slot.public_id)
+            .await
+            .unwrap()
+        {
+            crate::schedules::GetSlotOutcome::Found(detail) => detail,
+            crate::schedules::GetSlotOutcome::NotFound => panic!("next slot missing"),
+        };
+        assert_eq!(next_detail.slot.slot.status, database::types::SlotStatus::Active);
+    }
+
+    #[tokio::test]
+    async fn kill_at_end_mutation_still_stops_at_grace_and_force_kills_at_window_end() {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
+        sync_mutation_config(&harness).await;
+
+        let token = crate::ci_workers::create_pairing_token(
+            &harness.pool,
+            &database::types::ci::Labels::empty(),
+            None,
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                crate::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let paired = crate::ci_workers::pair_worker(
+            &harness.pool,
+            &token.token,
+            database::types::WorkerName::try_from("worker-kill".to_owned()).unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(8192).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(10_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Absent,
+                true,
+                false,
+            )
+            .with_fuzz(true),
+            database::types::ci::Labels::empty(),
+            database::types::ci::MaxConcurrency::try_new(1).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let crate::ci_workers::PairOutcome::Paired { worker, .. } = paired else {
+            panic!("expected worker paired");
+        };
+
+        let booked = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Mutation,
+                capacity_unit: "unit-kill".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 17, 2, 0, 0),
+                ends_at: utc(2026, time::Month::December, 17, 3, 0, 0),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::BookSlotOutcome::Booked(slot) = booked else {
+            panic!("expected mutation slot booked");
+        };
+
+        harness.set_now(utc(2026, time::Month::December, 17, 2, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+
+        let detail =
+            match crate::schedules::get_slot(&harness.pool, slot.slot.public_id).await.unwrap() {
+                crate::schedules::GetSlotOutcome::Found(detail) => detail,
+                crate::schedules::GetSlotOutcome::NotFound => panic!("slot missing"),
+            };
+        assert_eq!(detail.jobs[0].spec_json["overrun_policy"], "kill_at_end");
+        let run = detail.run.expect("active slot links to run");
+
+        harness
+            .client
+            .batch_execute(&format!(
+                "UPDATE runs
+                 SET state = 'running',
+                     version = version + 1,
+                     started_at = '2026-12-17 02:01:00+00',
+                     updated_at = '2026-12-17 02:01:00+00'
+                 WHERE id = {};
+                 UPDATE jobs
+                 SET state = 'leased',
+                     worker_id = {},
+                     lease_id = 1,
+                     lease_expires_at = '2026-12-17 04:00:00+00',
+                     attempt = 1,
+                     updated_at = '2026-12-17 02:00:30+00'
+                 WHERE id = {};
+                 UPDATE jobs
+                 SET state = 'running',
+                     started_at = '2026-12-17 02:01:00+00',
+                     updated_at = '2026-12-17 02:01:00+00'
+                 WHERE id = {};",
+                *run.id, *worker.id, *detail.jobs[0].id, *detail.jobs[0].id,
+            ))
+            .await
+            .unwrap();
+
+        harness.set_now(utc(2026, time::Month::December, 17, 2, 59, 30));
+        let at_grace = harness.tick().await;
+        assert_eq!(at_grace.moved_to_stopping, 1);
+        assert_eq!(at_grace.preempted, 0);
+
+        harness.set_now(utc(2026, time::Month::December, 17, 3, 0, 0));
+        let at_end = harness.tick().await;
+        assert_eq!(at_end.preempted, 1);
+        assert_eq!(at_end.slots_completed, 1);
     }
 }

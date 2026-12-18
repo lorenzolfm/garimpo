@@ -36,6 +36,7 @@ pub use crate::types::MEMORY_MIB_MAX;
 pub use crate::types::MEMORY_MIB_MIN;
 pub use crate::types::MutationProgress;
 pub use crate::types::MutationProgressError;
+pub use crate::types::OverrunPolicy;
 pub use crate::types::ProjectId;
 pub use crate::types::RunId;
 pub use crate::types::RunOrigin;

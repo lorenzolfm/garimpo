@@ -45,6 +45,11 @@ impl Stopper {
         assert!(self.deadline <= previous);
     }
 
+    pub fn extend_deadline(&mut self, deadline: tokio::time::Instant) {
+        assert!(deadline >= self.deadline);
+        self.deadline = deadline;
+    }
+
     #[must_use]
     pub fn is_shutdown(&self) -> bool {
         self.shutdown.is_cancelled() || self.cause == Some(StopCause::Shutdown)

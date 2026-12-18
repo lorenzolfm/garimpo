@@ -30,6 +30,7 @@ let
       readonly FUZZ_KILL_GRACE_MAX_SECONDS=5
       readonly FUZZ_MERGE_MARGIN_SECONDS=15
       readonly LIBFUZZER_INTERRUPTED_EXIT=72
+      readonly CHILD_TERM_GRACE_POLLS=50
 
       die() {
         local code="$1"
@@ -589,9 +590,9 @@ let
 
       wait_for_child() {
         local LC_ALL=C
-        local pid="$1" status=0 before_count attempt=0
+        local pid="$1" status=0 before_count attempt=0 poll=0
         [[ "$pid" =~ ^[1-9][0-9]*$ ]] || die 1 "internal invariant: invalid child pid: $pid"
-        while [ "$attempt" -lt "$WAIT_INTERRUPTS_MAX" ]; do
+        while [ "$attempt" -lt "$WAIT_INTERRUPTS_MAX" ] && [ -z "$termination_signal" ]; do
           attempt=$((attempt + 1))
           before_count="$signal_count"
           set +o errexit
@@ -603,7 +604,25 @@ let
             return 0
           fi
         done
-        die 1 "exceeded maximum signal interrupts ($WAIT_INTERRUPTS_MAX) waiting for child $pid"
+        if [ -z "$termination_signal" ]; then
+          die 1 "exceeded maximum signal interrupts ($WAIT_INTERRUPTS_MAX) waiting for child $pid"
+        fi
+        while [ "$poll" -lt "$CHILD_TERM_GRACE_POLLS" ]; do
+          if ! kill -0 "$pid" 2>/dev/null; then
+            set +o errexit
+            wait "$pid"
+            child_exit=$?
+            set -o errexit
+            return 0
+          fi
+          poll=$((poll + 1))
+          sleep 0.1 || true
+        done
+        kill -KILL "$pid" 2>/dev/null || true
+        set +o errexit
+        wait "$pid"
+        child_exit=$?
+        set -o errexit
       }
 
       wait_for_helper() {
@@ -931,6 +950,14 @@ let
         done
         exit 0
         ;;
+      sigterm_stubborn)
+        trap "" TERM
+        mkdir --parents "$out_dir/mutants.out"
+        printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
+          > "$out_dir/mutants.out/outcomes.json"
+        : > "$MOCK_READY_FILE"
+        sleep 60
+        ;;
       *)
         exit 99
         ;;
@@ -1004,6 +1031,14 @@ let
           > "$out_dir/mutants.out/outcomes.json"
         : > "$MOCK_TERM_FILE"
         exit 143
+        ;;
+      sigterm_stubborn)
+        trap "" TERM
+        mkdir --parents "$out_dir/mutants.out"
+        printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
+          > "$out_dir/mutants.out/outcomes.json"
+        : > "$MOCK_READY_FILE"
+        sleep 60
         ;;
       *)
         exit 99
@@ -1445,6 +1480,35 @@ let
             fail "partial outcomes.json not copied on SIGTERM"
         }
 
+        test_mutation_sigterm_stubborn_child() {
+          local root data tmp ready pid status=0
+          root="$(mktemp --directory "$NIX_BUILD_TOP/mutants-stubborn.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          ready="$root/ready"
+          mkdir --parents "$data" "$tmp"
+
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-stubborn-1" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="sigterm_stubborn" \
+          MOCK_READY_FILE="$ready" \
+            garimpo-job-run ${mockMutants} &
+          pid=$!
+
+          wait_for_file "$ready"
+          kill -TERM "$pid"
+          wait "$pid" || status=$?
+
+          assert_eq "$status" "143" "stubborn mutation sigterm exit code"
+          [ -f "$data/projects/elo/reports/mut-stubborn-1/outcomes.json" ] ||
+            fail "partial outcomes.json not copied after killing stubborn child"
+        }
+
         test_mutation_staged_source_and_cargo_home() {
           local root data tmp img_ws args_log status=0
           root="$(mktemp --directory "$NIX_BUILD_TOP/mutants-staged.XXXXXX")"
@@ -1606,6 +1670,7 @@ let
         test_fuzz_budget_watchdog_and_merge_reserve
         test_mutation_outputs_and_cargo_subcommand
         test_mutation_sigterm_forwarding
+        test_mutation_sigterm_stubborn_child
         test_mutation_staged_source_and_cargo_home
         test_invalid_inputs_never_touch_data
 

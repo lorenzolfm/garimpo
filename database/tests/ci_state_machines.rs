@@ -6749,3 +6749,226 @@ async fn stored_step_policies_and_skips_are_constrained() -> Result<(), Box<dyn 
     assert!(policy);
     Ok(())
 }
+
+#[tokio::test]
+async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "mut-flush-w1", vec!["nix".to_owned()], 1).await?;
+    let (other_worker, _) =
+        pair_named_worker(pool, "mut-flush-w2", vec!["nix".to_owned()], 1).await?;
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    client
+        .execute(
+            "UPDATE workers SET cap_fuzz = TRUE WHERE id IN ($1, $2)",
+            &[&*worker.id, &*other_worker.id],
+        )
+        .await?;
+
+    let created = create_run_with_jobs(
+        pool,
+        project.id,
+        1,
+        vec![job_spec("mutation:core", database::types::JobKind::Mutation, vec![], 1)?],
+    )
+    .await?;
+    let job_id = created.jobs[0].id;
+    let run_id = created.run.id;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = pool
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, ttl).await
+        })
+        .await?
+    else {
+        panic!("expected mutation job leased");
+    };
+    assert_eq!(leased.job.id, job_id);
+    let lease_id = leased.lease_id;
+    let started = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection, worker.id, job_id, lease_id, ttl, true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(started, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let killed = pool
+        .write(async |connection| {
+            database::queries::schedules::force_kill_run_for_slot(connection, run_id).await
+        })
+        .await?;
+    assert_eq!(killed.preempted_count, 1);
+
+    let renew_within = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection, worker.id, job_id, lease_id, ttl, false,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(renew_within, database::queries::ci_runs::RenewLeaseOutcome::Cancelled);
+
+    let payload =
+        br#"{"caught":2,"unviable":0,"timeout":0,"baseline_failed":false,"missed_mutants":[]}"#;
+    let digest = database::types::Sha256Digest::try_from(vec![0x11_u8; 32])?;
+    let report_path = database::types::ArtifactRelativePath::try_from(
+        "projects/sample/reports/r1/report.json".to_owned(),
+    )?;
+    let artifact_input = database::queries::runs::NewJobArtifact {
+        job_id,
+        kind: database::types::ArtifactKind::MutationReport,
+        relative_path: report_path.clone(),
+        size_bytes: database::types::NonNegativeBigint::try_from(
+            i64::try_from(payload.len()).unwrap(),
+        )?,
+        sha256: digest,
+        metadata_json: serde_json::json!({"caught": 2, "missed": 0}),
+    };
+
+    let wrong_worker_upload = pool
+        .write(async |connection| {
+            database::queries::runs::record_job_artifact_for_lease(
+                connection,
+                other_worker.id,
+                lease_id,
+                &artifact_input,
+                Some(payload),
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(wrong_worker_upload, database::queries::runs::RecordJobArtifactOutcome::StaleLease);
+
+    let wrong_kind_input = database::queries::runs::NewJobArtifact {
+        kind: database::types::ArtifactKind::Crash,
+        ..artifact_input.clone()
+    };
+    let wrong_kind_upload = pool
+        .write(async |connection| {
+            database::queries::runs::record_job_artifact_for_lease(
+                connection,
+                worker.id,
+                lease_id,
+                &wrong_kind_input,
+                Some(payload),
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(wrong_kind_upload, database::queries::runs::RecordJobArtifactOutcome::StaleLease);
+
+    let uploaded = pool
+        .write(async |connection| {
+            database::queries::runs::record_job_artifact_for_lease(
+                connection,
+                worker.id,
+                lease_id,
+                &artifact_input,
+                Some(payload),
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(uploaded, database::queries::runs::RecordJobArtifactOutcome::Created(_)));
+
+    let summary_json = serde_json::json!({
+        "target": "core",
+        "tested": 2,
+        "total": 5,
+        "caught": 2,
+        "missed": 0,
+        "timeout": 0,
+        "unviable": 0,
+        "report_path": &*report_path,
+    });
+    let summary_md = database::types::SummaryMarkdown::try_from("2 / 5 tested".to_owned())?;
+    let recorded = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job_with_summary(
+                connection,
+                worker.id,
+                job_id,
+                lease_id,
+                &database::queries::ci_runs::JobCompletion::Incomplete {
+                    summary_markdown: Some(summary_md.clone()),
+                },
+                Some(&summary_json),
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(
+        recorded,
+        database::queries::ci_runs::CompleteJobOutcome::PartialRecorded { .. }
+    ));
+
+    let second_write = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job_with_summary(
+                connection,
+                worker.id,
+                job_id,
+                lease_id,
+                &database::queries::ci_runs::JobCompletion::Incomplete {
+                    summary_markdown: Some(summary_md.clone()),
+                },
+                Some(&summary_json),
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(second_write, database::queries::ci_runs::CompleteJobOutcome::StaleLease);
+
+    let latest = pool
+        .read(async |connection| {
+            database::queries::runs::latest_mutation_jobs(connection, project.id).await
+        })
+        .await?;
+    assert_eq!(latest.len(), 1);
+    assert_eq!(latest[0].id, job_id);
+    assert_eq!(latest[0].state, database::types::JobState::Preempted);
+    assert_eq!(latest[0].summary_json["caught"], 2);
+
+    setup.advance(std::time::Duration::from_secs(121));
+    let renew_after = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection, worker.id, job_id, lease_id, ttl, false,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(renew_after, database::queries::ci_runs::RenewLeaseOutcome::StaleLease);
+
+    let late_artifact = database::queries::runs::NewJobArtifact {
+        relative_path: database::types::ArtifactRelativePath::try_from(
+            "projects/sample/reports/r1/outcomes.json".to_owned(),
+        )?,
+        ..artifact_input
+    };
+    let late_upload = pool
+        .write(async |connection| {
+            database::queries::runs::record_job_artifact_for_lease(
+                connection,
+                worker.id,
+                lease_id,
+                &late_artifact,
+                Some(payload),
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(late_upload, database::queries::runs::RecordJobArtifactOutcome::StaleLease);
+
+    Ok(())
+}

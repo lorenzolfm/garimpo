@@ -739,6 +739,25 @@ impl BookedSlot {
 }
 
 #[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum OverrunPolicy {
+    #[default]
+    KillAtEnd,
+    AllowOverrun,
+}
+
+#[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
 pub enum StopReason {
@@ -818,6 +837,8 @@ pub struct ActiveRun {
     pub project_id: ProjectId,
     pub state: ActiveRunState,
     pub window: TimeWindow,
+    #[serde(default)]
+    pub overrun_policy: OverrunPolicy,
 }
 
 impl ActiveRun {
@@ -834,6 +855,13 @@ impl ActiveRun {
     #[must_use]
     pub const fn is_idle(&self) -> bool {
         self.origin.is_idle()
+    }
+
+    #[must_use]
+    pub const fn allows_overrun(&self) -> bool {
+        !self.is_idle()
+            && matches!(self.overrun_policy, OverrunPolicy::AllowOverrun)
+            && !matches!(self.state, ActiveRunState::Scheduled { .. })
     }
 
     #[must_use]
