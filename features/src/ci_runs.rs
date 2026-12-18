@@ -663,6 +663,12 @@ pub async fn complete_job_with_summary(
                     )
                     .await?;
                 }
+                if job.kind.is_batch() {
+                    database::queries::ci_workers::clear_blocked_ci_slots_if_no_active_batch(
+                        connection, worker_id,
+                    )
+                    .await?;
+                }
                 let (state, worker, finished_at) = match job.lifecycle {
                     database::queries::ci_runs::JobLifecycle::Succeeded {
                         worker_id,
@@ -857,6 +863,15 @@ pub async fn release_lease(
             let outcome =
                 database::queries::ci_runs::release_lease(connection, worker_id, job_id, lease_id)
                     .await?;
+            if let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, .. }
+            | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost { job, .. } = &outcome
+                && job.kind.is_batch()
+            {
+                database::queries::ci_workers::clear_blocked_ci_slots_if_no_active_batch(
+                    connection, worker_id,
+                )
+                .await?;
+            }
             let (project_slug, events) = match &outcome {
                 database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { run, .. } => {
                     let slug =

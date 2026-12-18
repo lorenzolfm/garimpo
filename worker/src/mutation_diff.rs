@@ -186,6 +186,9 @@ pub fn plan_mutation_diff_job(
     assert!(diff_cfg.timeout_seconds() <= project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX);
     spec.insert("cpu_millicores".to_owned(), serde_json::json!(target.cpu_millicores()));
     spec.insert("memory_mib".to_owned(), serde_json::json!(target.memory_mib()));
+    if let Some(weight) = target.ci_slot_weight() {
+        spec.insert("ci_slot_weight".to_owned(), serde_json::json!(weight));
+    }
     spec.insert("duration_seconds".to_owned(), serde_json::json!(diff_cfg.timeout_seconds()));
     spec.insert("fail_on_survivor".to_owned(), serde_json::json!(diff_cfg.fail_on_survivor()));
     spec.insert("base_sha".to_owned(), serde_json::json!(base_sha));

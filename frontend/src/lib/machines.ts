@@ -14,6 +14,8 @@ export type WorkerView = {
   capabilities: string[];
   labels: string[];
   maxConcurrency: number;
+  blockedCiSlots?: number;
+  blockedCiSlotsBy?: string | null;
   paused: boolean;
   acceptingWork: boolean;
   lastHeartbeatAt: string | null;
@@ -580,6 +582,31 @@ export function buildSopsTokenCommand(machineName: string): string {
   return command;
 }
 
+export function effectiveBlockedCiSlots(
+  worker: Pick<WorkerView, "status" | "maxConcurrency" | "blockedCiSlots">,
+): number {
+  if (worker.status !== "online" && worker.status !== "draining") {
+    return 0;
+  }
+  const raw = worker.blockedCiSlots ?? 0;
+  if (!Number.isSafeInteger(raw) || raw <= 0) {
+    return 0;
+  }
+  const maxBlocked = Math.max(0, worker.maxConcurrency - 1);
+  return Math.min(raw, maxBlocked);
+}
+
+export function formatBlockedCiSlots(
+  worker: Pick<WorkerView, "status" | "maxConcurrency" | "blockedCiSlots" | "blockedCiSlotsBy">,
+): string | null {
+  const blocked = effectiveBlockedCiSlots(worker);
+  if (blocked <= 0) {
+    return null;
+  }
+  const holder = worker.blockedCiSlotsBy?.trim() || "batch job";
+  return `${blocked} of ${worker.maxConcurrency} CI slots held by ${holder}`;
+}
+
 export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
   assertInvariant(
     workers.length <= FLEET_SUMMARY_WORKERS_MAX,
@@ -605,7 +632,7 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
         }
         totalSlots += worker.maxConcurrency;
         if (!worker.paused && worker.acceptingWork) {
-          readySlots += worker.maxConcurrency;
+          readySlots += Math.max(0, worker.maxConcurrency - effectiveBlockedCiSlots(worker));
         }
         break;
       case "draining":

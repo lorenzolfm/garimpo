@@ -186,6 +186,7 @@ async fn start_worker(
         nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
         nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -2097,6 +2098,7 @@ esac
         nix_binary: nix_eval_stub.to_string_lossy().into_owned(),
         nix_eval_jobs_binary: nix_eval_stub.to_string_lossy().into_owned(),
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Podman { binary: podman },
             data_dir: temp.path().join("data"),
@@ -2646,6 +2648,342 @@ esac
     assert_eq!(listed[0].job_id, preempted_job.id);
     assert_eq!(listed[0].run_id, preempted_run.id);
     assert_eq!(listed[0].state, i32::from(crate::proto::JobState::Preempted));
+
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn heavy_batch_job_blocks_ci_slots_until_it_ends_and_reports_via_heartbeat() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut projects = ProjectsClient::new(channel.clone());
+    let mut runs = RunsClient::new(channel);
+
+    let temp = TempDir::new("slot-weight");
+    let git_root = temp.path().join("git");
+    std::fs::create_dir_all(&git_root).unwrap();
+    let head_sha = create_local_bare_repo(&git_root, "lorenzolfm", "fuzzdemo");
+
+    let upserted = projects
+        .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
+            slug: "fuzzdemo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "fuzzdemo".to_owned(),
+            github_repo_id: 90_356,
+            installation_id: 42,
+            default_branch: "main".to_owned(),
+            visibility: Some(crate::proto::ProjectVisibilityChoice {
+                visibility: Some(crate::proto::project_visibility_choice::Visibility::Private(())),
+            }),
+            trust_policy: Some(crate::proto::TrustPolicyChoice {
+                policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+            }),
+            default_labels: vec!["homelab".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    let synced = projects
+        .sync_project_config(crate::proto::SyncProjectConfigRequest {
+            slug: upserted.slug.clone(),
+            config_toml: r#"
+[project]
+slug = "fuzzdemo"
+repo_url = "https://github.com/lorenzolfm/fuzzdemo"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "garimpo-mutants"
+image = "ghcr.io/lorenzolfm/fuzzdemo-mutants:main"
+tool = "cargo_mutants"
+default_duration_seconds = 60
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 4096
+ci_slot_weight = 3
+"#
+            .to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let target = synced.targets.into_iter().next().unwrap();
+
+    let batch_started = temp.path().join("batch-started");
+    let batch_release = temp.path().join("batch-release");
+    let batch_script = temp.path().join("heavy-batch.sh");
+    write_executable(
+        &batch_script,
+        &format!(
+            "#!/bin/sh\nset -eu\n\
+             REPORTS=\"$GARIMPO_DATA_DIR/projects/$GARIMPO_PROJECT/reports/$GARIMPO_RUN_ID\"\n\
+             mkdir -p \"$REPORTS\"\n\
+             : > {}\n\
+             while [ ! -e {} ]; do sleep 0.05; done\n\
+             printf '%s\\n' '{{\"outcomes\":[]}}' > \"$REPORTS/outcomes.json\"\n",
+            batch_started.display(),
+            batch_release.display(),
+        ),
+    );
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: Some("slot-weight-worker".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let state_dir = temp.path().join("worker-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let token_file = state_dir.join("pairing-token");
+    std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
+
+    let options = garimpo_worker::options::RunOptions {
+        server: served.grpc_url.clone(),
+        name: "slot-weight-worker".to_owned(),
+        state_dir,
+        token_file: Some(token_file),
+        github_token_file: None,
+        max_concurrency: std::num::NonZeroU16::new(4).unwrap(),
+        labels: Vec::new(),
+        command: vec!["true".to_owned()],
+        git_base_url: format!("file://{}", git_root.display()),
+        lease_ttl: std::time::Duration::from_secs(6),
+        job_timeout: std::time::Duration::from_secs(60),
+        nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
+        nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
+        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        ci_slot_memory_mib: std::num::NonZeroU32::new(2_048).unwrap(),
+        batch: Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Local,
+            data_dir: temp.path().join("batch-data"),
+        }),
+    };
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        options,
+        local_worker_env(),
+        std::time::Duration::from_millis(50),
+        shutdown.clone(),
+    ));
+
+    let env = serde_json::json!({ "PATH": local_worker_env().path });
+    let batch_run = runs
+        .trigger_run(crate::proto::RunsServiceTriggerRunRequest {
+            project_public_id: upserted.public_id.clone(),
+            trigger_event: Some(crate::proto::RunTriggerEventChoice {
+                event: Some(crate::proto::run_trigger_event_choice::Event::Manual(())),
+            }),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: head_sha.clone(),
+            base_sha: None,
+            pr_number: None,
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::TriggerJobInput {
+                name: "mutation:garimpo-mutants".to_owned(),
+                kind: Some(crate::proto::JobKindChoice {
+                    kind: Some(crate::proto::job_kind_choice::Kind::Mutation(())),
+                }),
+                target_public_id: Some(target.public_id.clone()),
+                required_arch: Some(crate::proto::WorkerArchChoice {
+                    arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab".to_owned()],
+                spec_json: serde_json::json!({
+                    "command": [batch_script.to_string_lossy()],
+                    "env": env,
+                    "duration_seconds": 30,
+                })
+                .to_string(),
+                ..Default::default()
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+
+    let wait_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if batch_started.exists() {
+            let workers = control
+                .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+                .await
+                .unwrap()
+                .into_inner()
+                .workers;
+            if workers.iter().any(|worker| {
+                worker.name == "slot-weight-worker"
+                    && worker.blocked_ci_slots == 3
+                    && worker.blocked_ci_slots_by.as_deref() == Some("mutation:garimpo-mutants")
+            }) {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < wait_deadline,
+            "worker did not start batch job and report 3 blocked CI slots in time"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let during_dir = temp.path().join("during");
+    std::fs::create_dir_all(&during_dir).unwrap();
+    let during_jobs: Vec<crate::proto::TriggerJobInput> = (0..4)
+        .map(|index| {
+            let cmd = format!(
+                "f=\"{}/active-{index}\"; : > \"$f\"; \
+                 c=$(ls -1 \"{}\" | grep -c '^active-'); \
+                 printf '%s\\n' \"$c\" > \"{}/obs-{index}\"; \
+                 sleep 0.15; rm -f \"$f\"",
+                during_dir.display(),
+                during_dir.display(),
+                during_dir.display(),
+            );
+            crate::proto::TriggerJobInput {
+                name: format!("ci-during-{index}"),
+                kind: Some(crate::proto::JobKindChoice {
+                    kind: Some(crate::proto::job_kind_choice::Kind::Step(())),
+                }),
+                required_arch: Some(crate::proto::WorkerArchChoice {
+                    arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab".to_owned()],
+                spec_json: serde_json::json!({ "command": ["sh", "-c", cmd] }).to_string(),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let during_run = runs
+        .trigger_run(crate::proto::RunsServiceTriggerRunRequest {
+            project_public_id: upserted.public_id.clone(),
+            trigger_event: Some(crate::proto::RunTriggerEventChoice {
+                event: Some(crate::proto::run_trigger_event_choice::Event::Manual(())),
+            }),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: head_sha.clone(),
+            base_sha: None,
+            pr_number: None,
+            actor: "lorenzolfm".to_owned(),
+            jobs: during_jobs,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+    let during_done =
+        wait_for_run_terminal(&mut runs, &during_run.public_id, std::time::Duration::from_secs(20))
+            .await;
+    assert_eq!(
+        during_done.run.as_ref().unwrap().state,
+        i32::from(crate::proto::RunState::Succeeded)
+    );
+    for index in 0..4 {
+        let observed: u32 = std::fs::read_to_string(during_dir.join(format!("obs-{index}")))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            observed, 1,
+            "with max_concurrency=4 and batch weight 3, at most 1 CI job may run at once"
+        );
+    }
+
+    std::fs::write(&batch_release, b"done\n").unwrap();
+    let batch_done =
+        wait_for_run_terminal(&mut runs, &batch_run.public_id, std::time::Duration::from_secs(20))
+            .await;
+    assert_eq!(
+        batch_done.run.as_ref().unwrap().state,
+        i32::from(crate::proto::RunState::Succeeded)
+    );
+
+    let clear_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let workers = control
+            .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+            .await
+            .unwrap()
+            .into_inner()
+            .workers;
+        if workers.iter().any(|worker| {
+            worker.name == "slot-weight-worker"
+                && worker.blocked_ci_slots == 0
+                && worker.blocked_ci_slots_by.is_none()
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < clear_deadline,
+            "worker did not clear blocked CI slots after batch job finished"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    let after_dir = temp.path().join("after");
+    std::fs::create_dir_all(&after_dir).unwrap();
+    let after_jobs: Vec<crate::proto::TriggerJobInput> = (0..4)
+        .map(|index| {
+            let cmd = format!(
+                ": > \"{}/ready-{index}\"; \
+                 while [ $(ls -1 \"{}\" | grep -c '^ready-') -lt 4 ]; do sleep 0.05; done",
+                after_dir.display(),
+                after_dir.display(),
+            );
+            crate::proto::TriggerJobInput {
+                name: format!("ci-after-{index}"),
+                kind: Some(crate::proto::JobKindChoice {
+                    kind: Some(crate::proto::job_kind_choice::Kind::Step(())),
+                }),
+                required_arch: Some(crate::proto::WorkerArchChoice {
+                    arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab".to_owned()],
+                spec_json: serde_json::json!({ "command": ["sh", "-c", cmd] }).to_string(),
+                ..Default::default()
+            }
+        })
+        .collect();
+    let after_run = runs
+        .trigger_run(crate::proto::RunsServiceTriggerRunRequest {
+            project_public_id: upserted.public_id.clone(),
+            trigger_event: Some(crate::proto::RunTriggerEventChoice {
+                event: Some(crate::proto::run_trigger_event_choice::Event::Manual(())),
+            }),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha,
+            base_sha: None,
+            pr_number: None,
+            actor: "lorenzolfm".to_owned(),
+            jobs: after_jobs,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+    let after_done =
+        wait_for_run_terminal(&mut runs, &after_run.public_id, std::time::Duration::from_secs(20))
+            .await;
+    assert_eq!(
+        after_done.run.as_ref().unwrap().state,
+        i32::from(crate::proto::RunState::Succeeded)
+    );
 
     shutdown.cancel();
     worker_task.await.unwrap().unwrap();

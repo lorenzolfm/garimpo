@@ -8,12 +8,25 @@ pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1
 pub const JOB_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_hours(3);
 pub const JOB_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 pub const MAX_CONCURRENCY_MAX: u16 = 256;
+pub const CI_SLOT_MEMORY_MIB_DEFAULT: u32 = 2_048;
+pub const CI_SLOT_MEMORY_MIB_MIN: u32 = 64;
+pub const CI_SLOT_MEMORY_MIB_MAX: u32 = 1_048_576;
+pub const BATCH_SLOT_BASELINE_MEMORY_MIB: u32 = 1_024;
 pub const LABELS_MAX: usize = 32;
 pub const COMMAND_ARGS_MAX: usize = 64;
 
 const _: () = assert!(LEASE_TTL_MIN.as_secs() <= LEASE_TTL_DEFAULT.as_secs());
 const _: () = assert!(LEASE_TTL_DEFAULT.as_secs() <= LEASE_TTL_MAX.as_secs());
 const _: () = assert!(JOB_TIMEOUT_DEFAULT.as_secs() <= JOB_TIMEOUT_MAX.as_secs());
+const _: () = assert!(CI_SLOT_MEMORY_MIB_MIN > 0);
+const _: () = assert!(CI_SLOT_MEMORY_MIB_MIN <= CI_SLOT_MEMORY_MIB_DEFAULT);
+const _: () = assert!(CI_SLOT_MEMORY_MIB_DEFAULT <= CI_SLOT_MEMORY_MIB_MAX);
+const _: () = assert!(BATCH_SLOT_BASELINE_MEMORY_MIB > 0);
+
+pub const CI_SLOT_MEMORY_DEFAULT: std::num::NonZeroU32 =
+    std::num::NonZeroU32::MIN.saturating_add(CI_SLOT_MEMORY_MIB_DEFAULT - 1);
+
+const _: () = assert!(CI_SLOT_MEMORY_DEFAULT.get() == CI_SLOT_MEMORY_MIB_DEFAULT);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchConfig {
@@ -37,6 +50,7 @@ pub struct RunOptions {
     pub nix_binary: String,
     pub nix_eval_jobs_binary: String,
     pub memory_ceiling_mib: std::num::NonZeroU32,
+    pub ci_slot_memory_mib: std::num::NonZeroU32,
     pub batch: Option<BatchConfig>,
 }
 
@@ -79,6 +93,7 @@ struct Given {
     nix_binary: Option<String>,
     nix_eval_jobs_binary: Option<String>,
     memory_ceiling_mib: Option<String>,
+    ci_slot_memory_mib: Option<String>,
     batch_backend: Option<String>,
     batch_data_dir: Option<String>,
     batch_namespace: Option<String>,
@@ -143,6 +158,7 @@ impl RunOptions {
                 "--nix-binary" => "--nix-binary",
                 "--nix-eval-jobs" => "--nix-eval-jobs",
                 "--memory-ceiling-mib" => "--memory-ceiling-mib",
+                "--ci-slot-memory-mib" => "--ci-slot-memory-mib",
                 "--batch-backend" => "--batch-backend",
                 "--batch-data-dir" => "--batch-data-dir",
                 "--batch-namespace" => "--batch-namespace",
@@ -168,6 +184,7 @@ impl RunOptions {
                 "--nix-binary" => set_once(&mut given.nix_binary, name, value)?,
                 "--nix-eval-jobs" => set_once(&mut given.nix_eval_jobs_binary, name, value)?,
                 "--memory-ceiling-mib" => set_once(&mut given.memory_ceiling_mib, name, value)?,
+                "--ci-slot-memory-mib" => set_once(&mut given.ci_slot_memory_mib, name, value)?,
                 "--batch-backend" => set_once(&mut given.batch_backend, name, value)?,
                 "--batch-data-dir" => set_once(&mut given.batch_data_dir, name, value)?,
                 "--batch-namespace" => set_once(&mut given.batch_namespace, name, value)?,
@@ -309,6 +326,19 @@ impl RunOptions {
                     reason: "must be whole MiB >= 512",
                 })?,
         };
+        let ci_slot_memory_mib = match given.ci_slot_memory_mib {
+            None => CI_SLOT_MEMORY_DEFAULT,
+            Some(raw) => raw
+                .parse::<std::num::NonZeroU32>()
+                .ok()
+                .filter(|mib| {
+                    (CI_SLOT_MEMORY_MIB_MIN..=CI_SLOT_MEMORY_MIB_MAX).contains(&mib.get())
+                })
+                .ok_or(OptionError::Invalid {
+                    flag: "--ci-slot-memory-mib",
+                    reason: "must be whole MiB in 64..=1048576",
+                })?,
+        };
         Ok(Self {
             server,
             name,
@@ -324,6 +354,7 @@ impl RunOptions {
             nix_binary,
             nix_eval_jobs_binary,
             memory_ceiling_mib,
+            ci_slot_memory_mib,
             batch,
         })
     }
@@ -488,6 +519,7 @@ mod tests {
         assert_eq!(options.nix_binary, "nix");
         assert_eq!(options.nix_eval_jobs_binary, "nix-eval-jobs");
         assert_eq!(options.memory_ceiling_mib, crate::nix::HOMELAB_2_NIX_DAEMON_CEILING);
+        assert_eq!(options.ci_slot_memory_mib, crate::options::CI_SLOT_MEMORY_DEFAULT);
     }
 
     #[test]
@@ -518,6 +550,8 @@ mod tests {
             "/run/current-system/sw/bin/nix-eval-jobs",
             "--memory-ceiling-mib",
             "4096",
+            "--ci-slot-memory-mib",
+            "1024",
         ]);
         let options = parse(&arguments).unwrap();
         assert_eq!(options.max_concurrency.get(), 2);
@@ -530,6 +564,7 @@ mod tests {
         assert_eq!(options.nix_binary, "/run/current-system/sw/bin/nix");
         assert_eq!(options.nix_eval_jobs_binary, "/run/current-system/sw/bin/nix-eval-jobs");
         assert_eq!(options.memory_ceiling_mib.get(), 4096);
+        assert_eq!(options.ci_slot_memory_mib.get(), 1024);
     }
 
     #[test]
@@ -567,6 +602,10 @@ mod tests {
             ["--memory-ceiling-mib", "0"],
             ["--memory-ceiling-mib", "511"],
             ["--memory-ceiling-mib", "not-a-number"],
+            ["--ci-slot-memory-mib", "0"],
+            ["--ci-slot-memory-mib", "63"],
+            ["--ci-slot-memory-mib", "1048577"],
+            ["--ci-slot-memory-mib", "not-a-number"],
         ] {
             assert!(
                 matches!(refused(&extra), crate::options::OptionError::Invalid { .. }),

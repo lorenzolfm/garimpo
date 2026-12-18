@@ -166,6 +166,11 @@ pub(crate) fn enrich_batch_spec(
             if missing_or_null(&object, "scope") && !config.scope().is_empty() {
                 object.insert("scope".to_owned(), serde_json::json!(config.scope()));
             }
+            if missing_or_null(&object, "ci_slot_weight")
+                && let Some(weight) = config.ci_slot_weight()
+            {
+                object.insert("ci_slot_weight".to_owned(), serde_json::json!(weight));
+            }
         }
     } else if let Some(config) =
         project.fuzz_targets().iter().find(|item| item.name() == &*target.name)
@@ -194,6 +199,11 @@ pub(crate) fn enrich_batch_spec(
         }
         if missing_or_null(&object, "stop_on_crash") {
             object.insert("stop_on_crash".to_owned(), serde_json::json!(config.stop_on_crash()));
+        }
+        if missing_or_null(&object, "ci_slot_weight")
+            && let Some(weight) = config.ci_slot_weight()
+        {
+            object.insert("ci_slot_weight".to_owned(), serde_json::json!(weight));
         }
     }
     serde_json::Value::Object(object)

@@ -22,4 +22,5 @@ migrations = [
   "2026-12-18-040000-0000_cache_retention",
   "2026-12-18-080710-0000_webhook_commit_deduplication",
   "2026-12-18-090500-0000_webhook_supersession",
+  "2026-12-18-103000-0000_worker_blocked_ci_slots",
 ]

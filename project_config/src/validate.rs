@@ -19,6 +19,7 @@ pub const CPU_MILLICORES_MIN: u32 = 100;
 pub const CPU_MILLICORES_MAX: u32 = 16_000;
 pub const MEMORY_MIB_MIN: u32 = 64;
 pub const MEMORY_MIB_MAX: u32 = 16_384;
+pub const CI_SLOT_WEIGHT_MAX: u32 = 255;
 pub const DURATION_SECONDS_MIN: u32 = 10;
 pub const DURATION_SECONDS_MAX: u32 = 86_400;
 pub const MAX_LEN_MIN: u32 = 1;
@@ -55,6 +56,7 @@ const _: () = assert!(CPU_MILLICORES_MIN > 0);
 const _: () = assert!(CPU_MILLICORES_MIN <= CPU_MILLICORES_MAX);
 const _: () = assert!(MEMORY_MIB_MIN > 0);
 const _: () = assert!(MEMORY_MIB_MIN <= MEMORY_MIB_MAX);
+const _: () = assert!(CI_SLOT_WEIGHT_MAX > 0);
 const _: () = assert!(DURATION_SECONDS_MIN > 0);
 const _: () = assert!(DURATION_SECONDS_MIN <= DURATION_SECONDS_MAX);
 const _: () = assert!(MAX_LEN_MIN > 0);
@@ -146,6 +148,7 @@ pub(crate) fn validate(
                 default_duration_seconds: target.default_duration_seconds,
                 cpu_millicores: target.cpu_millicores,
                 memory_mib: target.memory_mib,
+                ci_slot_weight: target.ci_slot_weight,
                 idle_eligible: target.idle_eligible,
                 stop_on_crash: target.stop_on_crash,
             })
@@ -164,6 +167,7 @@ pub(crate) fn validate(
                 default_overrun_policy: target.default_overrun_policy,
                 cpu_millicores: target.cpu_millicores,
                 memory_mib: target.memory_mib,
+                ci_slot_weight: target.ci_slot_weight,
             })
             .collect(),
         mutation_diff: raw.mutation_diff.map(|diff| crate::schema::MutationDiffConfig {
@@ -305,6 +309,7 @@ fn validate_fuzz_target(
         target.default_duration_seconds,
         target.cpu_millicores,
         target.memory_mib,
+        target.ci_slot_weight,
         errors,
     );
 }
@@ -363,6 +368,7 @@ fn validate_mutation_target(
         target.default_duration_seconds,
         target.cpu_millicores,
         target.memory_mib,
+        target.ci_slot_weight,
         errors,
     );
 }
@@ -485,6 +491,7 @@ fn validate_resource_bounds(
     duration_seconds: u32,
     cpu_millicores: u32,
     memory_mib: u32,
+    ci_slot_weight: Option<u32>,
     errors: &mut Vec<crate::error::ValidationError>,
 ) {
     assert_ne!(prefix, "");
@@ -509,6 +516,9 @@ fn validate_resource_bounds(
         MEMORY_MIB_MAX,
         errors,
     );
+    if let Some(weight) = ci_slot_weight {
+        check_bounds(&format!("{prefix}.ci_slot_weight"), weight, 0, CI_SLOT_WEIGHT_MAX, errors);
+    }
 }
 
 fn check_bounds(
