@@ -414,26 +414,30 @@ impl LogReadFailures {
     }
 
     fn record(&mut self, error: BatchError) {
-        let count = if let Some(existing) = &mut self.summary {
-            existing.count = existing.count.saturating_add(1);
-            existing.last_error = error;
-            existing.count
-        } else {
-            let count = std::num::NonZeroUsize::MIN;
-            self.summary = Some(LogReadFailureSummary { count, last_error: error });
-            count
+        let summary = match &mut self.summary {
+            Some(existing) => {
+                existing.count = existing.count.saturating_add(1);
+                existing.last_error = error;
+                existing
+            },
+            None => self.summary.insert(LogReadFailureSummary {
+                count: std::num::NonZeroUsize::MIN,
+                last_error: error,
+            }),
         };
-        if let Some(existing) = &self.summary {
-            tracing::debug!(
-                error = %existing.last_error,
-                handle = %self.handle,
-                failures = count.get(),
-                "batch log read failed",
-            );
-        }
+        tracing::debug!(
+            error = %summary.last_error,
+            handle = %self.handle,
+            failures = summary.count.get(),
+            "batch log read failed",
+        );
     }
 
-    fn emit(&mut self) {
+    fn emit(mut self) {
+        self.flush();
+    }
+
+    fn flush(&mut self) {
         if let Some(summary) = self.summary.take() {
             tracing::warn!(
                 error = %summary.last_error,
@@ -447,7 +451,7 @@ impl LogReadFailures {
 
 impl Drop for LogReadFailures {
     fn drop(&mut self) {
-        self.emit();
+        self.flush();
     }
 }
 
@@ -1558,6 +1562,7 @@ mod tests {
     enum ScriptedLogRead {
         Ok(Vec<u8>, bool),
         Err406,
+        Err503,
     }
 
     struct ScriptedBatchRunner {
@@ -1669,6 +1674,11 @@ mod tests {
                         reason: "NotAcceptable".to_owned(),
                         message: "only application/json accepted".to_owned(),
                     }),
+                    Some(ScriptedLogRead::Err503) => Err(runner::RunnerError::KubernetesApi {
+                        status: 503,
+                        reason: "ServiceUnavailable".to_owned(),
+                        message: "apiserver unavailable".to_owned(),
+                    }),
                     None => Ok(runner::LogChunk {
                         bytes: Vec::new(),
                         next_offset: offset,
@@ -1704,7 +1714,7 @@ mod tests {
                 ScriptedPoll::State(runner::JobState::Succeeded),
             ],
             vec![
-                ScriptedLogRead::Err406,
+                ScriptedLogRead::Err503,
                 ScriptedLogRead::Err406,
                 ScriptedLogRead::Err406,
                 ScriptedLogRead::Err406,
@@ -1716,7 +1726,7 @@ mod tests {
         let lines = CapturedLines::default();
         let subscriber = crate::logging::subscriber(
             crate::logging::LogFormat::Json,
-            tracing_subscriber::EnvFilter::new("warn"),
+            tracing_subscriber::EnvFilter::new("garimpo_worker::batch=debug"),
             lines.clone(),
         );
         let report = crate::batch::execute_leased_batch_job(
@@ -1732,16 +1742,30 @@ mod tests {
         .unwrap();
         assert_eq!(report.state, runner::JobState::Succeeded);
         let events = lines.json_lines();
-        assert_eq!(events.len(), 1, "{events:?}");
-        assert_eq!(events[0]["level"], "WARN");
-        assert_eq!(events[0]["target"], "garimpo_worker::batch");
-        assert_eq!(events[0]["message"], "batch log read failed");
-        assert_eq!(events[0]["handle"], expected_handle.as_str());
-        assert_eq!(events[0]["failures"], 5);
+        let debug_events: Vec<&serde_json::Value> =
+            events.iter().filter(|event| event["level"] == "DEBUG").collect();
+        let warn_events: Vec<&serde_json::Value> =
+            events.iter().filter(|event| event["level"] == "WARN").collect();
+        assert_eq!(debug_events.len(), 5, "{events:?}");
+        assert_eq!(debug_events[0]["failures"], 1);
         assert!(
-            events[0]["error"].as_str().is_some_and(|msg| msg.contains("406 (NotAcceptable)")),
+            debug_events[0]["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("503 (ServiceUnavailable)")),
             "{:?}",
-            events[0],
+            debug_events[0],
+        );
+        assert_eq!(debug_events[4]["failures"], 5);
+        assert_eq!(warn_events.len(), 1, "{events:?}");
+        assert_eq!(warn_events[0]["level"], "WARN");
+        assert_eq!(warn_events[0]["target"], "garimpo_worker::batch");
+        assert_eq!(warn_events[0]["message"], "batch log read failed");
+        assert_eq!(warn_events[0]["handle"], expected_handle.as_str());
+        assert_eq!(warn_events[0]["failures"], 5);
+        assert!(
+            warn_events[0]["error"].as_str().is_some_and(|msg| msg.contains("406 (NotAcceptable)")),
+            "{:?}",
+            warn_events[0],
         );
 
         let final_only_spec = sample_spec(30);
