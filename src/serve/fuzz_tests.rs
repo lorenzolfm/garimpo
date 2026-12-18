@@ -1644,7 +1644,8 @@ esac
         assert!(args.contains("--network=none"));
         assert!(args.contains("--tmpfs=/tmp:rw,exec,nosuid,nodev,size=2048m"));
         assert!(args.contains("CARGO_NET_OFFLINE=true"));
-        assert!(args.contains("elo-mutants:main cargo mutants --package elo --jobs 2"), "{args}");
+        let mutants = "elo-mutants:main cargo mutants --package elo";
+        assert!(args.contains(&format!("{mutants} --jobs 1 -- --test-threads=2")), "{args}");
         let raw =
             done.artifacts.iter().find(|a| a.relative_path.ends_with("/outcomes.json")).unwrap();
         assert_eq!(read_artifact_payload(&mut runs, &raw.public_id).await.1, results.as_bytes());
@@ -1829,8 +1830,9 @@ esac
     .await;
     assert_eq!(sharded_done.jobs[0].state, i32::from(crate::proto::JobState::Incomplete));
     let sharded_args = std::fs::read_to_string(temp.path().join("args")).unwrap();
+    let mutants = "elo-mutants:main cargo mutants --package elo";
     assert!(
-        sharded_args.contains("elo-mutants:main cargo mutants --package elo --shard 0/7 --jobs 2"),
+        sharded_args.contains(&format!("{mutants} --shard 0/7 --jobs 1 -- --test-threads=2")),
         "{sharded_args}",
     );
     let sharded_listed = runs

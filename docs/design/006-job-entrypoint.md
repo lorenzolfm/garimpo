@@ -206,10 +206,11 @@ Use the [Elo example](../../examples/elo-garimpo.toml) for the package, scope an
 The worker runs the source in the image. Rebuild and update the tag when changing revisions.
 
 After syncing the config, book a **Mutation** slot on **Schedule**. The worker runs
-`garimpo-job-run cargo mutants --package elo --jobs 2` with Cargo offline. Podman uses
-`--network=none`. Kubernetes requires the batch namespace's deny-egress policy described in
-[runner isolation](005-runner-and-isolation.md). Both use a read-only root and a writable
-memory-backed scratch volume sized at 2 GiB by default for mutation builds.
+`garimpo-job-run cargo mutants --package elo --jobs 1 -- --test-threads=2` with Cargo offline.
+Two test threads keep Elo's slow simulation tests under their nextest timeout on two CPUs.
+Podman uses `--network=none`. Kubernetes requires the batch namespace's deny-egress policy
+described in [runner isolation](005-runner-and-isolation.md). Both use a read-only root and a
+writable memory-backed scratch volume sized at 2 GiB by default for mutation builds.
 
 Open the linked run or the project's **Mutants** tab for counts, surviving diffs and the
 comparison with the previous result for the target. A stopped job reports `incomplete`.
