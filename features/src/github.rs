@@ -778,7 +778,7 @@ pub const fn run_conclusion_for(
             Some(CheckRunConclusion::Failure)
         },
         database::queries::ci_runs::RunLifecycle::Cancelled {
-            reason: database::types::RunCancelReason::Timeout,
+            reason: database::queries::ci_runs::RunCancellation::Timeout,
             ..
         } => Some(CheckRunConclusion::TimedOut),
         database::queries::ci_runs::RunLifecycle::Cancelled { .. } => {
@@ -805,7 +805,6 @@ pub fn run_check_run_output(
     let mut incomplete = 0_usize;
     let mut failed = 0_usize;
     let mut cancelled = 0_usize;
-    let mut superseded_by = None;
     let mut timed_out = 0_usize;
     let mut allowed = 0_usize;
     let mut skipped = 0_usize;
@@ -823,23 +822,8 @@ pub fn run_check_run_output(
             database::queries::ci_runs::JobLifecycle::Failed { .. }
             | database::queries::ci_runs::JobLifecycle::WorkerLost { .. }
             | database::queries::ci_runs::JobLifecycle::Crashed { .. } => failed += 1,
-            database::queries::ci_runs::JobLifecycle::Cancelled {
-                finished_at,
-                ref summary_markdown,
-                ..
-            } => {
-                cancelled += 1;
-                if let database::queries::ci_runs::RunLifecycle::Cancelled {
-                    reason: database::types::RunCancelReason::Superseded,
-                    finished_at: run_finished_at,
-                    ..
-                } = context.run.lifecycle
-                    && finished_at == run_finished_at
-                {
-                    superseded_by = summary_markdown.as_ref();
-                }
-            },
-            database::queries::ci_runs::JobLifecycle::Preempted { .. } => cancelled += 1,
+            database::queries::ci_runs::JobLifecycle::Cancelled { .. }
+            | database::queries::ci_runs::JobLifecycle::Preempted { .. } => cancelled += 1,
             database::queries::ci_runs::JobLifecycle::TimedOut { .. } => timed_out += 1,
             database::queries::ci_runs::JobLifecycle::Queued { .. }
             | database::queries::ci_runs::JobLifecycle::Leased { .. }
@@ -942,7 +926,7 @@ pub fn run_check_run_output(
             }
         },
         database::queries::ci_runs::RunLifecycle::Cancelled {
-            reason: database::types::RunCancelReason::Timeout,
+            reason: database::queries::ci_runs::RunCancellation::Timeout,
             ..
         } => match mode {
             database::types::ProjectMode::Gate => (
@@ -984,9 +968,10 @@ pub fn run_check_run_output(
         },
     };
 
-    if let Some(reason) = superseded_by {
-        summary.push(' ');
-        summary.push_str(reason.as_str());
+    if let Some(replacement) = context.run.lifecycle.superseded_by() {
+        use std::fmt::Write as _;
+        write!(summary, " Superseded by run #{}.", *replacement)
+            .unwrap_or_else(|_| unreachable!("writing to a String cannot fail"));
     }
     let clean_summary = truncate_prefix_utf8(&strip_ansi(&summary), CHECK_RUN_OUTPUT_BYTES_MAX);
     let text = if include_table {
@@ -1936,6 +1921,41 @@ async fn ingest_github_webhook_inner(
             assert_eq!(create_input.project_id, project.id);
             assert!(is_github_triggered(create_input.trigger.event()));
 
+            let (source_ref, before) = match event {
+                project_config::WebhookEvent::Push(_) => {
+                    (None, create_input.trigger.base_sha().copied())
+                },
+                project_config::WebhookEvent::PullRequest(pr) => {
+                    assert!(pr.is_same_repository());
+                    let source = pr.head_branch().map(|name| format!("refs/heads/{name}"));
+                    let before = pr.before_sha().map(|sha| {
+                        database::types::Commit::try_from(sha)
+                            .unwrap_or_else(|_| unreachable!("validated PR before SHA"))
+                    });
+                    (source, before)
+                },
+                project_config::WebhookEvent::CheckRerun(_) => unreachable!("handled above"),
+            };
+            let Some(update) = database::queries::ci_runs::prepare_webhook_ref(
+                connection,
+                project.id,
+                &create_input.ref_name,
+                source_ref.as_deref(),
+                create_input.head_sha,
+                before,
+            )
+            .await?
+            else {
+                return Ok((
+                    IngestWebhookOutcome::Ignored {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason: "the ref has already moved past this commit".to_owned(),
+                    },
+                    project_slug,
+                    Vec::new(),
+                ));
+            };
+
             if let Some(existing_run_id) =
                 database::queries::ci_runs::find_matching_webhook_run(connection, &create_input)
                     .await?
@@ -1959,8 +1979,7 @@ async fn ingest_github_webhook_inner(
                     enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
                 }
                 let superseded_events =
-                    observe_webhook_ref(connection, existing_run_id, event, &create_input.ref_name)
-                        .await?;
+                    observe_webhook_ref(connection, existing_run_id, update).await?;
                 return Ok((
                     IngestWebhookOutcome::Deduplicated {
                         delivery_id: delivery_id_ref.as_str().to_owned(),
@@ -2002,13 +2021,8 @@ async fn ingest_github_webhook_inner(
             if sync_config {
                 enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
             }
-            let superseded_events = observe_webhook_ref(
-                connection,
-                run_with_jobs.run.id,
-                event,
-                &create_input.ref_name,
-            )
-            .await?;
+            let superseded_events =
+                observe_webhook_ref(connection, run_with_jobs.run.id, update).await?;
             tracing::info!(
                 delivery_id = delivery_id_ref.as_str(),
                 event = event_name_ref.as_str(),
@@ -2054,31 +2068,40 @@ async fn ingest_github_webhook_inner(
 async fn observe_webhook_ref(
     connection: &mut database::WriteConnection<'_>,
     replacing_run_id: database::types::RunId,
-    event: &project_config::WebhookEvent,
-    event_ref: &database::types::GitRefName,
+    update: database::queries::ci_runs::WebhookRefUpdate,
 ) -> Result<Vec<crate::metrics::TerminalJobEvent>, database::Error> {
-    let source_ref = match event {
-        project_config::WebhookEvent::PullRequest(pr) if pr.is_same_repository() => {
-            pr.head_branch().map(|name| format!("refs/heads/{name}"))
-        },
-        _ => None,
-    };
-    let superseded = database::queries::ci_runs::observe_webhook_ref(
+    let mut reporter = SupersessionReporter { events: Vec::new() };
+    database::queries::ci_runs::observe_webhook_ref(
         connection,
         replacing_run_id,
-        event_ref,
-        source_ref.as_deref(),
+        update,
+        &mut reporter,
     )
     .await?;
-    let mut events = Vec::with_capacity(superseded.len());
-    for cancelled in &superseded {
+    Ok(reporter.events)
+}
+
+struct SupersessionReporter {
+    events: Vec<crate::metrics::TerminalJobEvent>,
+}
+
+impl database::queries::ci_runs::SupersessionReporter for SupersessionReporter {
+    async fn report(
+        &mut self,
+        connection: &mut database::WriteConnection<'_>,
+        cancelled: database::queries::ci_runs::SupersededRun,
+    ) -> Result<(), database::Error> {
+        let Some(replacing_run_id) = cancelled.run.run.lifecycle.superseded_by() else {
+            unreachable!("a superseded webhook run has a replacement");
+        };
+        assert_ne!(cancelled.run.run.id, replacing_run_id);
         tracing::info!(
             run_id = *cancelled.run.run.id,
             replacing_run_id = *replacing_run_id,
             ref_name = cancelled.run.run.ref_name.as_str(),
             "cancelled run superseded by a newer commit"
         );
-        events.extend(
+        self.events.extend(
             crate::ci_runs::conclude_cancelled_run(
                 connection,
                 &cancelled.run,
@@ -2086,8 +2109,8 @@ async fn observe_webhook_ref(
             )
             .await?,
         );
+        Ok(())
     }
-    Ok(events)
 }
 
 async fn handle_check_rerun_in_tx(

@@ -4221,6 +4221,80 @@ async fn default_branch_supersedes_pending_runs_and_finishes_the_running_one() {
 }
 
 #[tokio::test]
+async fn discovering_the_default_branch_of_a_running_pull_request_preserves_its_lease() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let first =
+        accepted_run_id(&synchronize_pull_request(&harness, 9, None, &"1".repeat(40)).await);
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    assert_eq!(leased.run.unwrap().id, first);
+    let job_id = leased.job.unwrap().id;
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
+
+    let next = accepted_run_id(
+        &synchronize_pull_request(&harness, 9, Some("main"), &"2".repeat(40)).await,
+    );
+    assert_run_queued(&mut control, next).await;
+    succeed_push_job(&mut worker, &bearer, job_id, leased.lease_id, None).await;
+}
+
+#[tokio::test]
+async fn a_delayed_push_cannot_cancel_its_successor_but_a_reset_can() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let push = |before: &str, after: &str| {
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&push_payload(REPO_ID, "lorenzolfm", "main", after)).unwrap();
+        body["before"] = serde_json::json!(before);
+        deliver_webhook(&harness, "push", serde_json::to_vec(&body).unwrap())
+    };
+    let first = "1".repeat(40);
+    let second = "2".repeat(40);
+    let third = "3".repeat(40);
+    let running = accepted_run_id(&push(&first, &second).await);
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    assert_eq!(leased.run.unwrap().id, running);
+    let job_id = leased.job.unwrap().id;
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
+
+    let pending = accepted_run_id(&push(&second, &third).await);
+    assert_ignored(&push(&first, &second).await);
+    assert_run_queued(&mut control, pending).await;
+    assert_deduplicated(&push(&third, &second).await, running);
+    assert_run_superseded(&mut control, pending).await;
+    wait_for_superseded_checks(&harness, pending, running).await;
+    succeed_push_job(&mut worker, &bearer, job_id, leased.lease_id, None).await;
+}
+
+#[tokio::test]
+async fn a_delayed_synchronize_cannot_cancel_the_newer_pull_request_run() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project = harness.register_garimpo_project(&mut control).await;
+    let repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
+    let synchronize = |before: &str, after: &str| {
+        let body =
+            pr_payload(REPO_ID, &repo, "lorenzolfm", "lorenzolfm", 7, after, &"9".repeat(40));
+        let mut payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        payload["action"] = serde_json::json!("synchronize");
+        payload["before"] = serde_json::json!(before);
+        payload["pull_request"]["head"]["ref"] = serde_json::json!("topic");
+        deliver_webhook(&harness, "pull_request", serde_json::to_vec(&payload).unwrap())
+    };
+    let first = "1".repeat(40);
+    let second = "2".repeat(40);
+    let third = "3".repeat(40);
+    let latest = accepted_run_id(&synchronize(&second, &third).await);
+    assert_deduplicated(&synchronize_pull_request(&harness, 7, None, &third).await, latest);
+    assert_ignored(&synchronize(&first, &second).await);
+    assert_run_queued(&mut control, latest).await;
+    assert_eq!(harness.count_runs(&mut control, project).await, 1);
+    let reset = accepted_run_id(&synchronize(&third, &second).await);
+    assert_run_superseded(&mut control, latest).await;
+    assert_run_queued(&mut control, reset).await;
+}
+
+#[tokio::test]
 async fn concurrent_pushes_supersede_exactly_one_run_and_leave_other_refs_alone() {
     let harness = WalkingHarness::start(false).await;
     let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();

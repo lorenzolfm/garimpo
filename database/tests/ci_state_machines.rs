@@ -3834,6 +3834,19 @@ async fn lease_next_job_orders_by_priority_then_age_and_promotes_after_one_hour(
     Ok(())
 }
 
+struct SupersededRuns(Vec<database::queries::ci_runs::SupersededRun>);
+
+impl database::queries::ci_runs::SupersessionReporter for SupersededRuns {
+    fn report(
+        &mut self,
+        _: &mut database::WriteConnection<'_>,
+        cancelled: database::queries::ci_runs::SupersededRun,
+    ) -> impl Future<Output = Result<(), database::Error>> + Send {
+        self.0.push(cancelled);
+        std::future::ready(Ok(()))
+    }
+}
+
 async fn supersede(
     pool: &database::Pool,
     replacing_run_id: database::types::RunId,
@@ -3843,13 +3856,29 @@ async fn supersede(
     let event_ref = database::types::GitRefName::try_from(event_ref)?;
     Ok(pool
         .write(async |connection| {
+            let replacing = database::queries::ci_runs::get_run(connection, replacing_run_id)
+                .await?
+                .unwrap_or_else(|| unreachable!("replacement run exists"))
+                .run;
+            let update = database::queries::ci_runs::prepare_webhook_ref(
+                connection,
+                replacing.project_id,
+                &event_ref,
+                head_branch,
+                replacing.head_sha,
+                None,
+            )
+            .await?
+            .unwrap_or_else(|| unreachable!("no previous SHA in this delivery"));
+            let mut reporter = SupersededRuns(Vec::new());
             database::queries::ci_runs::observe_webhook_ref(
                 connection,
                 replacing_run_id,
-                &event_ref,
-                head_branch,
+                update,
+                &mut reporter,
             )
-            .await
+            .await?;
+            Ok(reporter.0)
         })
         .await?)
 }
@@ -3892,6 +3921,21 @@ async fn supersede_clears_a_default_branch_backlog_larger_than_one_page()
     let newest = create_triggered_run(pool, project.id, push_trigger(), branch, 66).await?;
     let cancelled = supersede(pool, newest.run.id, branch, None).await?;
     assert_eq!(cancelled.iter().map(|old| old.run.run.id).collect::<Vec<_>>(), backlog);
+    let reopened = pool
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                backlog[0],
+                database::queries::ci_runs::RerunRunMode::All,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::RerunRunOutcome::Requeued(run) = reopened else {
+        panic!("expected the superseded run to reopen");
+    };
+    assert_eq!(run.run.lifecycle, database::queries::ci_runs::RunLifecycle::Pending);
+    assert_eq!(run.run.id, backlog[0]);
     Ok(())
 }
 
@@ -3944,14 +3988,12 @@ async fn supersede_cancels_only_older_webhook_runs_on_the_given_refs() {
     let superseded_ids: Vec<_> = superseded.iter().map(|cancelled| cancelled.run.run.id).collect();
     assert_eq!(superseded_ids, [leased.run.id, queued_push.run.id, queued_pull_request.run.id]);
     for cancelled in &superseded {
-        let database::queries::ci_runs::RunLifecycle::Cancelled {
-            started_at,
-            reason: database::types::RunCancelReason::Superseded,
-            ..
-        } = cancelled.run.run.lifecycle
+        let database::queries::ci_runs::RunLifecycle::Cancelled { started_at, .. } =
+            cancelled.run.run.lifecycle
         else {
             panic!("expected a superseded run, got {cancelled:?}");
         };
+        assert_eq!(cancelled.run.run.lifecycle.superseded_by(), Some(replacing.run.id));
         assert_eq!(started_at.is_some(), cancelled.run.run.id == leased.run.id);
         assert_eq!(cancelled.newly_cancelled, cancelled.run.jobs);
         let [ref job] = cancelled.newly_cancelled[..] else {
@@ -3991,6 +4033,24 @@ async fn supersede_cancels_only_older_webhook_runs_on_the_given_refs() {
         supersede(pool, replacing.run.id, pull_request_ref, Some(branch)).await.unwrap(),
         []
     );
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    for (run, replacement, constraint) in [
+        (queued_push.run.id, manual_run.run.id, "runs_check_supersession"),
+        (queued_push.run.id, queued_push.run.id, "runs_check_supersession"),
+        (newer.run.id, replacing.run.id, "runs_superseded_by"),
+    ] {
+        let error = client
+            .execute(
+                "UPDATE runs SET superseded_by_run_id = $1 WHERE id = $2",
+                &[&*replacement, &*run],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.as_db_error().unwrap().constraint(), Some(constraint));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4027,8 +4087,7 @@ async fn supersede_racing_a_default_branch_lease_preserves_the_running_run() {
         .unwrap();
 
         let barrier = tokio::sync::Barrier::new(2);
-        let lease = async {
-            barrier.wait().await;
+        let lease_once = async || {
             setup
                 .database
                 .write(async |connection| {
@@ -4038,16 +4097,27 @@ async fn supersede_racing_a_default_branch_lease_preserves_the_running_run() {
                 .await
                 .unwrap()
         };
+        let lease = async {
+            barrier.wait().await;
+            lease_once().await
+        };
         let cancel = async {
             barrier.wait().await;
             supersede(&setup.database, replacing.run.id, branch, None).await.unwrap()
         };
         let (lease, superseded) = tokio::join!(lease, cancel);
-        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = lease else {
-            panic!("one of the two queued runs must be leased, got {lease:?}");
-        };
         let superseded_ids: Vec<_> =
             superseded.iter().map(|cancelled| cancelled.run.run.id).collect();
+        let lease = match lease {
+            database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob => {
+                assert_eq!(superseded_ids, [older.run.id], "round {round}: both runs locked");
+                lease_once().await
+            },
+            outcome => outcome,
+        };
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = lease else {
+            panic!("round {round}: expected a lease after both transactions, got {lease:?}");
+        };
         if leased.run.id == older.run.id {
             assert_eq!(superseded_ids, [], "round {round}: a leased run must not be cancelled");
             let leftover = setup

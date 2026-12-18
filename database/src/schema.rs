@@ -726,6 +726,7 @@ diesel::table! {
         ref_name -> Text,
         source_ref -> Text,
         head_sha -> Nullable<GitCommit>,
+        previous_sha -> Nullable<GitCommit>,
     }
 }
 
@@ -1282,6 +1283,7 @@ diesel::table! {
         github_check_run_id -> Nullable<PositiveBigint>,
         priority -> RunPriority,
         webhook_role -> Nullable<WebhookRole>,
+        superseded_by_run_id -> Nullable<Int8>,
     }
 }
 

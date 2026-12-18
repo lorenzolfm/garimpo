@@ -73,6 +73,11 @@ that has already started finishes. On other refs, workers stop superseded jobs w
 their leases. A shared run stays live while another ref still points to its commit. Cancelled
 GitHub checks identify the replacement run.
 
+When GitHub sends the previous tip in `before`, Garimpo can recognize a reset to an earlier
+commit and ignore a delayed update to the current tip's immediate predecessor. Without this
+history, new runs follow delivery order. A repeated delivery for a ref already associated with
+a run can then cancel only runs with lower IDs.
+
 The first eligible delivery determines the ref, event filters and comparison base. History steps
 receive the PR target SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch or tag
 has no previous tip. If a push runs first, a later PR at that commit skips PR-only steps and
