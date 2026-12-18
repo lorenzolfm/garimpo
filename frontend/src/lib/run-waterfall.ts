@@ -1,54 +1,34 @@
 import type { StatusTone } from "$lib/components/ui";
-import { formatDuration as formatDurationSeconds } from "$lib/format";
+import { formatDuration } from "$lib/format";
+import { isFailingJobState } from "$lib/run-job-selection";
 import { isTerminalRun, stateTone, type JobView, type RunView } from "$lib/runs";
 
-const ERROR_JOB_STATES = new Set(["failed", "crashed", "timed_out", "worker_lost"]);
-const AUTO_COLLAPSE_THRESHOLD = 4;
+type Segment = {
+  leftPct: number;
+  widthPct: number;
+  label: string;
+};
 
-export type WaterfallRow = {
+type WaterfallRow = {
   job: JobView;
   tone: StatusTone;
   isError: boolean;
-  waitLeftPct: number;
-  waitWidthPct: number;
-  execLeftPct: number;
-  execWidthPct: number;
-  waitLabel: string;
-  execLabel: string;
-  hasWait: boolean;
-  hasExec: boolean;
-  dependsOn: string[];
+  wait: Segment | null;
+  exec: Segment | null;
 };
 
 export type WaterfallTimeline = {
   totalLabel: string;
-  totalMs: number;
   rows: WaterfallRow[];
 };
-
-export function isErrorJobState(state: string): boolean {
-  return ERROR_JOB_STATES.has(state);
-}
-
-export function firstFailedJob(jobs: readonly JobView[]): JobView | null {
-  return jobs.find((job) => isErrorJobState(job.state)) ?? null;
-}
-
-export function defaultJobCollapsed(job: JobView, totalJobs: number): boolean {
-  if (totalJobs <= AUTO_COLLAPSE_THRESHOLD) {
-    return false;
-  }
-  return job.state === "succeeded";
-}
 
 export function nextWaterfallIndex(
   currentIndex: number,
   key: string,
   count: number,
 ): number | null {
-  if (count <= 0) {
-    return null;
-  }
+  if (!Number.isInteger(count) || count <= 0) return null;
+  if (!Number.isInteger(currentIndex) || currentIndex < 0 || currentIndex >= count) return null;
   switch (key) {
     case "ArrowDown":
       return Math.min(count - 1, currentIndex + 1);
@@ -64,22 +44,28 @@ export function nextWaterfallIndex(
 }
 
 function parseMs(iso: string | null | undefined): number | null {
-  if (!iso) {
-    return null;
-  }
-  const value = new Date(iso).getTime();
+  if (!iso) return null;
+  const value = Date.parse(iso);
   return Number.isNaN(value) ? null : value;
 }
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function formatMs(ms: number | null): string {
-  if (ms === null || !Number.isFinite(ms) || ms < 0) {
-    return "—";
+function waitStartMs(
+  job: JobView,
+  created: number | null,
+  finishedByName: ReadonlyMap<string, number>,
+): number | null {
+  // A lease overwrites updatedAt. The original creation time predates all retries.
+  if (job.state !== "queued" && job.attempt > 0) {
+    if (job.attempt > 1 || job.workerId === null) return null;
   }
-  return formatDurationSeconds(Math.floor(ms / 1000));
+  let start = job.state === "queued" && job.attempt > 0 ? parseMs(job.updatedAt) : created;
+  if (start === null) return null;
+  for (const name of job.dependsOn ?? []) {
+    const finished = finishedByName.get(name);
+    if (finished === undefined) return null;
+    start = Math.max(start, finished);
+  }
+  return start;
 }
 
 export function buildWaterfallTimeline(
@@ -88,76 +74,41 @@ export function buildWaterfallTimeline(
   now: Date,
 ): WaterfallTimeline {
   const nowMs = now.getTime();
-  const startCandidates: number[] = [];
-  const endCandidates: number[] = [];
-
-  const runCreated = parseMs(run.createdAt);
-  const runStarted = parseMs(run.startedAt);
-  const runFinished = parseMs(run.finishedAt);
-
-  if (runCreated !== null) startCandidates.push(runCreated);
-  if (runStarted !== null) startCandidates.push(runStarted);
-  if (runFinished !== null) endCandidates.push(runFinished);
-
-  let anyActive = !isTerminalRun(run.state);
-
-  for (const job of jobs) {
+  let axisStart = parseMs(run.createdAt) ?? parseMs(run.startedAt) ?? nowMs;
+  let axisEnd = isTerminalRun(run.state) ? (parseMs(run.finishedAt) ?? axisStart) : nowMs;
+  const finishedByName = new Map<string, number>();
+  const times = jobs.map((job) => {
     const created = parseMs(job.createdAt);
     const started = parseMs(job.startedAt);
     const finished = parseMs(job.finishedAt);
-    if (created !== null) startCandidates.push(created);
-    if (started !== null) startCandidates.push(started);
-    if (finished !== null) {
-      endCandidates.push(finished);
-    } else if (job.state === "queued" || job.state === "leased" || job.state === "running") {
-      anyActive = true;
-    }
-  }
-
-  const axisStartMs = startCandidates.length > 0 ? Math.min(...startCandidates) : nowMs;
-  if (anyActive || endCandidates.length === 0) {
-    endCandidates.push(nowMs);
-  }
-  const axisEndMs = Math.max(axisStartMs, ...endCandidates);
-  const totalMs = Math.max(0, axisEndMs - axisStartMs);
+    if (created !== null) axisStart = Math.min(axisStart, created);
+    if (started !== null) axisStart = Math.min(axisStart, started);
+    if (finished !== null) finishedByName.set(job.name, finished);
+    axisEnd = Math.max(axisEnd, finished ?? nowMs);
+    return { job, created, started, finished };
+  });
+  const totalMs = Math.max(0, axisEnd - axisStart);
   const spanMs = Math.max(1, totalMs);
 
-  const rows: WaterfallRow[] = jobs.map((job) => {
-    const jobCreated = parseMs(job.createdAt) ?? runCreated;
-    const jobStarted = parseMs(job.startedAt);
-    const jobFinished = parseMs(job.finishedAt);
+  function segment(start: number | null, end: number): Segment | null {
+    if (start === null || end < start) return null;
+    const durationMs = end - start;
+    return {
+      leftPct: ((start - axisStart) / spanMs) * 100,
+      widthPct: (durationMs / spanMs) * 100,
+      label: formatDuration(Math.floor(durationMs / 1000)),
+    };
+  }
 
-    const waitEndRaw = jobStarted ?? jobFinished ?? nowMs;
-    const hasWait = jobCreated !== null;
-    const waitStartClamped = hasWait ? clamp(jobCreated, axisStartMs, axisEndMs) : axisStartMs;
-    const waitEndClamped = hasWait ? clamp(waitEndRaw, waitStartClamped, axisEndMs) : axisStartMs;
-    const waitMs = hasWait ? Math.max(0, waitEndRaw - jobCreated) : null;
-
-    const hasExec = jobStarted !== null;
-    const execEndRaw = jobFinished ?? nowMs;
-    const execStartClamped = hasExec ? clamp(jobStarted, axisStartMs, axisEndMs) : axisStartMs;
-    const execEndClamped = hasExec ? clamp(execEndRaw, execStartClamped, axisEndMs) : axisStartMs;
-    const execMs = hasExec ? Math.max(0, execEndRaw - jobStarted) : null;
-
+  const rows = times.map(({ job, created, started, finished }) => {
+    const queued = waitStartMs(job, created, finishedByName);
     return {
       job,
       tone: stateTone(job.state),
-      isError: isErrorJobState(job.state),
-      waitLeftPct: hasWait ? ((waitStartClamped - axisStartMs) / spanMs) * 100 : 0,
-      waitWidthPct: hasWait ? ((waitEndClamped - waitStartClamped) / spanMs) * 100 : 0,
-      execLeftPct: hasExec ? ((execStartClamped - axisStartMs) / spanMs) * 100 : 0,
-      execWidthPct: hasExec ? ((execEndClamped - execStartClamped) / spanMs) * 100 : 0,
-      waitLabel: formatMs(waitMs),
-      execLabel: formatMs(execMs),
-      hasWait,
-      hasExec,
-      dependsOn: job.dependsOn ?? [],
+      isError: isFailingJobState(job.state),
+      wait: segment(queued, started ?? finished ?? nowMs),
+      exec: segment(started, finished ?? nowMs),
     };
   });
-
-  return {
-    totalLabel: formatMs(totalMs),
-    totalMs,
-    rows,
-  };
+  return { totalLabel: formatDuration(Math.floor(totalMs / 1000)), rows };
 }

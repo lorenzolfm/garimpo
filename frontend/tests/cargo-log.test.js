@@ -4,6 +4,8 @@ import {
   CargoLog,
   MAX_CRATES_PER_COMMAND,
   hasCacheMiss,
+  combineCargoTimings,
+  externalWork,
   perPackageMisses,
   summarizeRunCargoCache,
 } from "../src/lib/cargo-log.ts";
@@ -307,6 +309,11 @@ it("exposes live in-progress cache misses and caps stored crate names per comman
   assert.equal(active[0].crates[0], "crate-0");
   assert.equal(active[0].crates[MAX_CRATES_PER_COMMAND - 1], `crate-${MAX_CRATES_PER_COMMAND - 1}`);
 
+  const sample = summarizeRunCargoCache([{ id: "1", name: "clippy" }], { 1: active });
+  assert.equal(sample?.crates.length, 8);
+  assert.equal(sample?.extraCratesCount, null);
+  assert.equal(sample?.totalExternal, MAX_CRATES_PER_COMMAND + 16);
+
   const completed = parser.append({
     stream: "stderr",
     text: `garimpo-clippy> ${finished}12.5s\n`,
@@ -372,13 +379,11 @@ it("summarizes run Cargo cache rebuilds across jobs with deduplication", () => {
   assert.deepEqual(summary, {
     totalExternal: 5,
     jobs: [
-      { jobId: "2", jobName: "clippy", external: 3, crates: ["zeroize", "serde_json", "tokio"] },
-      { jobId: "3", jobName: "test", external: 2, crates: ["tokio", "diesel"] },
+      { job: jobs[1], external: 3 },
+      { job: jobs[2], external: 2 },
     ],
     crates: ["zeroize", "serde_json", "tokio"],
     extraCratesCount: 1,
-    firstJobId: "2",
-    firstJobName: "clippy",
   });
 });
 
@@ -409,4 +414,82 @@ it("bounds active derivations and frees finished uncached builds", () => {
   const [last] = parser.append({ stream: "stderr", text: next });
   assert.equal(last.derivation, "job-64");
   assert.equal(last.command, "cargo check");
+});
+
+it("keeps evidence without claiming that a terminal or truncated command is running", () => {
+  const parser = new CargoLog();
+  parser.append({ stream: "stderr", text: restore + "garimpo-clippy> Checking serde v1.0.0\n" });
+  const active = parser.activeTimings();
+  assert.equal(combineCargoTimings("running", [], active)[0].status, "running");
+  for (const state of ["succeeded", "cancelled", "timed_out", "queued", "leased", "failed"]) {
+    const [timing] = combineCargoTimings(state, [], active);
+    assert.equal(timing.status, "incomplete");
+    assert.equal(timing.seconds, null);
+    assert.equal(hasCacheMiss(timing), true);
+    assert.deepEqual(timing.crates, ["serde"]);
+  }
+  assert.equal(active[0].status, "running");
+  parser.append({ stream: "stderr", text: "x".repeat(2 ** 21) });
+  assert.equal(parser.activeTimings()[0].status, "incomplete");
+});
+
+it("shares the rendered command budget between live and completed commands", () => {
+  const parser = new CargoLog();
+  const text = "a> cargo check\nb> cargo build\n" + (finished + "1s\n").repeat(255);
+  assert.equal(parser.append({ stream: "stderr", text }).length, 255);
+  assert.equal(parser.activeTimings().length, 1);
+  assert.equal(parser.append({ stream: "stderr", text: finished + "1s\n" }).length, 1);
+  assert.deepEqual(parser.activeTimings(), []);
+});
+
+it("counts work, not unique crates, and leaves partial per-package durations unknown", () => {
+  const parser = new CargoLog();
+  const text =
+    restore +
+    `garimpo-clippy> ${isolated("one")}
+garimpo-clippy> Checking serde v1.0.0
+garimpo-clippy> ${finished}2s
+garimpo-clippy> ${isolated("two")}
+garimpo-clippy> Compiling serde v1.0.0
+`;
+  const timings = parser.append({ stream: "stderr", text });
+  const group = perPackageMisses([...timings, ...parser.activeTimings()])[0];
+  assert.equal(group.commands, 2);
+  assert.equal(group.seconds, null);
+  assert.equal(externalWork(group.external), "2 external crate builds or checks");
+  const failed = parser.append({
+    stream: "stderr",
+    text: "garimpo-clippy> error: could not compile crate\n".repeat(2),
+  });
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].status, "failed");
+  assert.equal(perPackageMisses([...timings, ...failed])[0].seconds, null);
+});
+
+it("recognizes untraced local-only failures without warning about the cache", () => {
+  const parser = new CargoLog();
+  parser.append({
+    stream: "stderr",
+    text: restore + "garimpo-clippy> Checking local v1.0.0 (/build/source)\n",
+  });
+  const active = parser.activeTimings();
+  assert.equal(active.length, 1);
+  assert.equal(hasCacheMiss(active[0]), false);
+  const [failed] = parser.append({
+    stream: "stderr",
+    text: "garimpo-clippy> error: could not compile local\n",
+  });
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.external, 0);
+  assert.deepEqual(parser.activeTimings(), []);
+  assert.equal(summarizeRunCargoCache([{ id: "1", name: "job" }], { 1: [failed] }), null);
+});
+
+it("rejects inconsistent command and crate budgets", () => {
+  const parser = new CargoLog();
+  const commands = parser.append({ stream: "stdout", text: (finished + "1s\n").repeat(256) });
+  assert.throws(() => combineCargoTimings("running", commands, [commands[0]]), /budget/);
+  for (const limit of [0, -1, 1.5, Infinity, MAX_CRATES_PER_COMMAND + 1]) {
+    assert.throws(() => summarizeRunCargoCache([], {}, limit), /limit/);
+  }
 });

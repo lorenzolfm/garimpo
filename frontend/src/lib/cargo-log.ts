@@ -1,34 +1,27 @@
 import type { LogSegment } from "$lib/run-log";
 
-export type CargoTimingStatus = "running" | "failed" | "finished";
-
 export type CargoTiming = {
   derivation: string;
   command: string;
-  seconds: number | null;
   external: number;
   restoreId: number | null;
-  status: CargoTimingStatus;
   crates: string[];
-};
+} & (
+  | { status: "finished"; seconds: number }
+  | { status: "running" | "failed" | "incomplete"; seconds: null }
+);
 
-export type RunCargoCacheJobSummary = {
-  jobId: string;
-  jobName: string;
-  external: number;
-  crates: string[];
-};
+type CacheJob = { id: string; name: string };
 
-export type RunCargoCacheSummary = {
+type RunCargoCacheSummary<Job extends CacheJob> = {
   totalExternal: number;
-  jobs: RunCargoCacheJobSummary[];
+  jobs: { job: Job; external: number }[];
   crates: string[];
-  extraCratesCount: number;
-  firstJobId: string;
-  firstJobName: string;
+  extraCratesCount: number | null;
 };
 
-type Build = Pick<CargoTiming, "restoreId" | "command" | "external"> & {
+type Build = Pick<CargoTiming, "restoreId" | "external"> & {
+  command: string | null;
   crates: Set<string>;
 };
 
@@ -47,7 +40,7 @@ const CRATE = /^(?:Compiling|Checking) ([\w-]+) v\d+\.\d+\.\d+[\w.+-]*(?: \((.+)
 const FINISHED =
   /^Finished `[^`]+` profile \[[^\]]+\] target\(s\) in (?:(\d{1,5})m )?(\d{1,6}(?:\.\d+)?)s$/;
 
-function createBuild(restoreId: number | null, command: string): Build {
+function createBuild(restoreId: number | null, command: string | null): Build {
   return { restoreId, command, external: 0, crates: new Set<string>() };
 }
 
@@ -67,7 +60,7 @@ type PackageGroup = {
   command: string;
   commands: number;
   external: number;
-  seconds: number;
+  seconds: number | null;
 };
 
 const PACKAGE_SELECTION = /\s(?:--(?:workspace|all|package)(?=[=\s]|$)|-[qrv]*p)/g;
@@ -102,7 +95,11 @@ export function perPackageMisses(timings: CargoTiming[]): PackageGroup[] {
     }
     group.commands++;
     group.external += timing.external;
-    group.seconds += timing.seconds ?? 0;
+    if (timing.seconds === null) {
+      group.seconds = null;
+    } else if (group.seconds !== null) {
+      group.seconds += timing.seconds;
+    }
   }
   return [...groups.values()].filter((group) => group.commands > 1 && group.external > 0);
 }
@@ -113,6 +110,7 @@ export class CargoLog {
   #restores = 0;
   #tails = new Map<LogSegment["stream"], string>();
   #builds = new Map<string, Build>();
+  #active: readonly CargoTiming[] | undefined;
 
   append({ stream, text }: LogSegment): CargoTiming[] {
     const timings: CargoTiming[] = [];
@@ -121,6 +119,7 @@ export class CargoLog {
     }
     const chunk = text.slice(0, this.#remaining);
     this.#remaining -= chunk.length;
+    if (this.#remaining === 0) this.#active = undefined;
     const buffer = (this.#tails.get(stream) ?? "") + chunk;
     let start = 0;
     while (start < buffer.length && this.#completed < MAX_COMMANDS) {
@@ -145,10 +144,12 @@ export class CargoLog {
     return timings;
   }
 
-  activeTimings(): CargoTiming[] {
+  activeTimings(): readonly CargoTiming[] {
+    if (this.#active) return this.#active;
     const active: CargoTiming[] = [];
     for (const [derivation, build] of this.#builds) {
-      if (build.external === 0 && build.command === "cargo") {
+      if (this.#completed + active.length >= MAX_COMMANDS) break;
+      if (build.command === null) {
         continue;
       }
       active.push({
@@ -157,11 +158,18 @@ export class CargoLog {
         seconds: null,
         external: build.external,
         restoreId: build.restoreId,
-        status: "running",
+        status: this.#remaining === 0 ? "incomplete" : "running",
         crates: [...build.crates],
       });
     }
+    this.#active = active;
     return active;
+  }
+
+  #setBuild(derivation: string, build: Build | null) {
+    this.#active = undefined;
+    if (build === null) this.#builds.delete(derivation);
+    else this.#builds.set(derivation, build);
   }
 
   #line(stream: LogSegment["stream"], line: string): CargoTiming | undefined {
@@ -171,6 +179,7 @@ export class CargoLog {
         line.startsWith("[garimpo-worker] building derivation `") ||
         line.startsWith("[garimpo-worker] fetching ")
       ) {
+        this.#active = undefined;
         this.#builds.clear();
         this.#tails.clear();
         const command = WORKER_COMMAND.exec(line);
@@ -185,7 +194,7 @@ export class CargoLog {
     const derivation = prefix?.[1] ?? "";
     const body = line.slice(prefix?.[0].length ?? 0);
     if (body.startsWith("cargoArtifacts not set") || body === "Running phase: unpackPhase") {
-      this.#builds.delete(derivation);
+      this.#setBuild(derivation, null);
       return;
     }
     const build = this.#builds.get(derivation);
@@ -193,26 +202,25 @@ export class CargoLog {
 
     if (RESTORE.test(body)) {
       const restoreId = /(?:^|-)deps(?:-|$)/.test(derivation) ? null : ++this.#restores;
-      this.#builds.set(derivation, createBuild(restoreId, "cargo"));
+      this.#setBuild(derivation, createBuild(restoreId, null));
       return;
     }
 
     const restoreId = build?.restoreId ?? null;
     const command = COMMAND.exec(body);
     if (command) {
-      this.#builds.set(derivation, createBuild(restoreId, command[1]));
+      this.#setBuild(derivation, createBuild(restoreId, command[1]));
       return;
     }
 
     const crate = CRATE.exec(body);
     if (crate) {
-      if (!crate[2] || /^(?:https?|ssh|git):\/\//.test(crate[2])) {
-        const target = build ?? createBuild(restoreId, "cargo");
-        if (!build) {
-          this.#builds.set(derivation, target);
-        }
-        recordExternalCrate(target, crate[1]);
-      }
+      const external = !crate[2] || /^(?:https?|ssh|git):\/\//.test(crate[2]);
+      if (!external && build?.command) return;
+      const target = build ?? createBuild(restoreId, "cargo");
+      target.command ??= "cargo";
+      if (external) recordExternalCrate(target, crate[1]);
+      this.#setBuild(derivation, target);
       return;
     }
 
@@ -220,87 +228,86 @@ export class CargoLog {
     const failed = !finished && body.startsWith("error: could not compile ");
     if (!finished && !failed) return;
 
+    if (failed && !build?.command) return;
+
     const external = build?.external ?? 0;
     const commandName = build?.command ?? "cargo";
     const crates = build ? [...build.crates] : [];
 
-    if (restoreId !== null) {
-      this.#builds.set(derivation, createBuild(restoreId, "cargo"));
-    } else {
-      this.#builds.delete(derivation);
-    }
+    this.#setBuild(derivation, restoreId === null ? null : createBuild(restoreId, null));
 
-    return {
-      derivation,
-      command: commandName,
-      seconds: finished ? Number(finished[1] ?? 0) * 60 + Number(finished[2]) : null,
-      external,
-      restoreId,
-      status: finished ? "finished" : "failed",
-      crates,
-    };
+    const timing = { derivation, command: commandName, external, restoreId, crates };
+    if (!finished) return { ...timing, status: "failed", seconds: null };
+    const seconds = Number(finished[1] ?? 0) * 60 + Number(finished[2]);
+    return { ...timing, status: "finished", seconds };
   }
 }
 
-export function summarizeRunCargoCache(
-  jobs: ReadonlyArray<{ id: string; name: string }>,
+export function combineCargoTimings(
+  state: string,
+  commands: CargoTiming[],
+  active: readonly CargoTiming[],
+): CargoTiming[] {
+  if (commands.length + active.length > MAX_COMMANDS) {
+    throw new Error("Invariant violation: Cargo timings exceed the per-job command budget");
+  }
+  if (active.length === 0) return commands;
+  if (state === "running" || state === "stopping") return [...commands, ...active];
+  return [
+    ...commands,
+    ...active.map((timing): CargoTiming => ({
+      ...timing,
+      status: "incomplete",
+      seconds: null,
+    })),
+  ];
+}
+
+export function externalWork(count: number): string {
+  return count === 1
+    ? "1 external crate build or check"
+    : `${count} external crate builds or checks`;
+}
+
+export function addCrateNames(names: Set<string>, timing: CargoTiming) {
+  if (names.size === MAX_CRATES_PER_COMMAND) return;
+  for (const crate of timing.crates) {
+    names.add(crate);
+    if (names.size === MAX_CRATES_PER_COMMAND) break;
+  }
+}
+
+export function summarizeRunCargoCache<Job extends CacheJob>(
+  jobs: readonly Job[],
   timingsByJob: Readonly<Record<string, readonly CargoTiming[] | undefined>>,
   maxCrates: number = DEFAULT_RUN_SUMMARY_CRATES_MAX,
-): RunCargoCacheSummary | null {
-  const affectedJobs: RunCargoCacheJobSummary[] = [];
-  const uniqueCrates: string[] = [];
-  const seenCrates = new Set<string>();
+): RunCargoCacheSummary<Job> | null {
+  if (!Number.isInteger(maxCrates) || maxCrates < 1 || maxCrates > MAX_CRATES_PER_COMMAND) {
+    throw new Error("Invariant violation: invalid Cargo summary crate limit");
+  }
+  const affectedJobs: RunCargoCacheSummary<Job>["jobs"] = [];
+  const names = new Set<string>();
   let totalExternal = 0;
 
   for (const job of jobs) {
-    const jobTimings = timingsByJob[job.id];
-    if (!jobTimings || jobTimings.length === 0) {
-      continue;
+    let external = 0;
+    for (const timing of timingsByJob[job.id] ?? []) {
+      if (!hasCacheMiss(timing)) continue;
+      external += timing.external;
+      addCrateNames(names, timing);
     }
-    let jobExternal = 0;
-    const jobCrates: string[] = [];
-    const jobSeen = new Set<string>();
-    for (const timing of jobTimings) {
-      if (!hasCacheMiss(timing)) {
-        continue;
-      }
-      jobExternal += timing.external;
-      for (const crate of timing.crates ?? []) {
-        if (!jobSeen.has(crate)) {
-          jobSeen.add(crate);
-          jobCrates.push(crate);
-        }
-        if (!seenCrates.has(crate)) {
-          seenCrates.add(crate);
-          uniqueCrates.push(crate);
-        }
-      }
-    }
-    if (jobExternal > 0) {
-      totalExternal += jobExternal;
-      affectedJobs.push({
-        jobId: job.id,
-        jobName: job.name,
-        external: jobExternal,
-        crates: jobCrates,
-      });
+    if (external > 0) {
+      totalExternal += external;
+      affectedJobs.push({ job, external });
     }
   }
 
-  if (affectedJobs.length === 0) {
-    return null;
-  }
-
-  const limit = Math.max(1, maxCrates);
-  const crates = uniqueCrates.slice(0, limit);
-  const extraCratesCount = Math.max(0, uniqueCrates.length - crates.length);
-
+  if (affectedJobs.length === 0) return null;
+  const crates = [...names].slice(0, maxCrates);
   return {
     totalExternal,
     jobs: affectedJobs,
     crates,
-    extraCratesCount,
-    firstJobId: affectedJobs[0].jobId,
-    firstJobName: affectedJobs[0].jobName,
+    extraCratesCount: names.size === MAX_CRATES_PER_COMMAND ? null : names.size - crates.length,
   };
 }

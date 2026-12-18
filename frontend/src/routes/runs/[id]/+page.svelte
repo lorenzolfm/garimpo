@@ -3,7 +3,13 @@
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
   import { onDestroy, tick } from "svelte";
-  import { CargoLog, summarizeRunCargoCache, type CargoTiming } from "$lib/cargo-log";
+  import {
+    CargoLog,
+    externalWork,
+    combineCargoTimings,
+    summarizeRunCargoCache,
+    type CargoTiming,
+  } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
@@ -21,7 +27,6 @@
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
-  import { isEditableTarget } from "$lib/keyboard-shortcuts";
   import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     formatDuration,
@@ -62,7 +67,7 @@
     type CopyFeedback,
     type StreamConnection,
   } from "$lib/run-detail-controls";
-  import { firstFailedJob } from "$lib/run-waterfall";
+  import { buildWaterfallTimeline } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
     filterJobs,
@@ -94,7 +99,7 @@
   type LiveLog = JobLog & {
     cargo: CargoLog;
     commands: CargoTiming[];
-    activeCommands: CargoTiming[];
+    activeCommands: readonly CargoTiming[];
   };
   type LogViewerHandle = {
     focusSearch(): void;
@@ -136,7 +141,8 @@
   );
   const selectedJobEntry = $derived(resolveSelectedJob(jobs, selectedJobId));
 
-  const failedJob = $derived(firstFailedJob(jobs));
+  const failedJob = $derived(failingJobs[0] ?? null);
+  const timeline = $derived(buildWaterfallTimeline(run, jobs, now));
 
   const cargoTimingsByJob = $derived.by(() => {
     const byJob: Record<string, CargoTiming[]> = {};
@@ -145,7 +151,7 @@
       if (!log) {
         continue;
       }
-      const combined = [...log.commands, ...log.activeCommands];
+      const combined = combineCargoTimings(job.state, log.commands, log.activeCommands);
       if (combined.length > 0) {
         byJob[job.id] = combined;
       }
@@ -726,20 +732,14 @@
     if (cancelState !== "idle") {
       return;
     }
-    if (
-      event.key === "f" &&
-      !event.isComposing &&
-      !event.metaKey &&
-      !event.ctrlKey &&
-      !event.altKey &&
-      !isEditableTarget(event.target) &&
-      failedJob !== null
-    ) {
-      event.preventDefault();
-      void jumpToJob(failedJob, "failure");
+    const shortcut = matchRunDetailShortcut(event);
+    if (shortcut === "first_failure") {
+      if (failedJob !== null) {
+        event.preventDefault();
+        void jumpToJob(failedJob, "failure");
+      }
       return;
     }
-    const shortcut = matchRunDetailShortcut(event);
     if (shortcut === null) {
       return;
     }
@@ -1004,43 +1004,41 @@
     <AlertBanner tone="error">{streamProblem}</AlertBanner>
   {/if}
   {#if cargoCacheSummary}
-    {@const firstCacheJob = jobs.find((item) => item.id === cargoCacheSummary.firstJobId)}
-    {@const crateWord = cargoCacheSummary.totalExternal === 1 ? "crate" : "crates"}
+    {@const firstCacheJob = cargoCacheSummary.jobs[0].job}
+    {@const work = externalWork(cargoCacheSummary.totalExternal)}
+    {@const extra = cargoCacheSummary.extraCratesCount}
     {@const affectedJobsText = cargoCacheSummary.jobs
-      .map((item) => `${item.jobName} (${item.external})`)
+      .map((item) => `${item.job.name} (${item.external})`)
       .join(", ")}
-    <AlertBanner tone="warning" title="Cargo dependency cache rebuild detected">
+    <AlertBanner tone="warning" title="Possible Cargo dependency cache miss" class="wrap-anywhere">
       <p>
-        Cargo rebuilt {cargoCacheSummary.totalExternal} external {crateWord} across
-        {affectedJobsText}.
+        Logs show {work} after a cache restore across {affectedJobsText}.
       </p>
       {#if cargoCacheSummary.crates.length > 0}
         <p class="mt-1 font-mono text-xs text-fg-secondary">
-          Crates: {cargoCacheSummary.crates.join(", ")}{#if cargoCacheSummary.extraCratesCount > 0}
-            {" "}(+{cargoCacheSummary.extraCratesCount} more){/if}
+          Crates: {cargoCacheSummary.crates.join(", ")}{#if extra === null}…{:else if extra > 0}
+            {" "}(+{extra} more){/if}
         </p>
       {/if}
       {#snippet action()}
-        {#if firstCacheJob}
-          <Button
-            type="button"
-            variant="secondary"
-            size="sm"
-            class="min-h-9"
-            onclick={() => void jumpToJob(firstCacheJob, "cache")}
-          >
-            Jump to {firstCacheJob.name}
-          </Button>
-        {/if}
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          class="min-h-9"
+          aria-label={`Jump to ${firstCacheJob.name}`}
+          onclick={() => void jumpToJob(firstCacheJob, "cache")}
+        >
+          <span class="max-w-40 truncate">Jump to {firstCacheJob.name}</span>
+        </Button>
       {/snippet}
     </AlertBanner>
   {/if}
 
   {#if jobs.length > 0}
     <RunWaterfall
-      {run}
-      {jobs}
-      {now}
+      {timeline}
+      {failedJob}
       selectedJobId={selectedJobEntry?.job.id ?? null}
       onJumpToJob={(job, reason) => void jumpToJob(job, reason)}
       onAnnounce={(message) => {
@@ -1198,12 +1196,7 @@
     {@const fuzzSummary = data.fuzzSummaries?.[selectedJob.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(selectedJob.workerId, data.workerNames)}
-    {@const jobWait = formatDuration(
-      selectedJob.createdAt ?? null,
-      selectedJob.startedAt ?? selectedJob.finishedAt,
-      now,
-    )}
-    {@const jobExec = formatDuration(selectedJob.startedAt, selectedJob.finishedAt, now)}
+    {@const row = timeline.rows[selectedJobEntry.index]}
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">
@@ -1306,7 +1299,7 @@
               <div class="font-mono text-xs text-fg-muted">
                 attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
                 {#if workerLabel !== null}· {workerLabel}{/if}
-                · wait {jobWait} · exec {jobExec}
+                · wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
                 {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
               </div>
               <button

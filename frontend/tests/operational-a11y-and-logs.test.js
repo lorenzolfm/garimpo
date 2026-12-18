@@ -540,9 +540,12 @@ describe("run detail live log and cancel controls state machine", () => {
       { tagName: "SPAN", closest: () => ({}) },
     ]) {
       assert.equal(matchRunDetailShortcut({ key: "j", target }), null);
+      assert.equal(matchRunDetailShortcut({ key: "f", target }), null);
     }
     assert.equal(matchRunDetailShortcut({ key: "n", target: divTarget, isComposing: true }), null);
 
+    assert.equal(matchRunDetailShortcut({ key: "f", target: divTarget }), "first_failure");
+    assert.equal(matchRunDetailShortcut({ key: "f", ctrlKey: true, target: divTarget }), null);
     assert.equal(matchRunDetailShortcut({ key: "/", target: divTarget }), "focus_search");
     assert.equal(matchRunDetailShortcut({ key: "n", target: divTarget }), "next_match");
     assert.equal(matchRunDetailShortcut({ key: "N", target: divTarget }), "prev_match");

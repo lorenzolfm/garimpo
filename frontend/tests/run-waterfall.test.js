@@ -70,6 +70,7 @@ function makeJob(overrides) {
     exitCode: 0,
     summary: null,
     leaseExpiresAt: null,
+    updatedAt: null,
     createdAt: "2026-12-15T10:00:00.000Z",
     startedAt: "2026-12-15T10:00:10.000Z",
     finishedAt: "2026-12-15T10:00:30.000Z",
@@ -109,41 +110,71 @@ describe("run waterfall helpers", () => {
     assert.equal(timeline.totalLabel, "1m 40s");
     assert.equal(timeline.rows.length, 2);
 
-    assert.equal(timeline.rows[0].waitLeftPct, 0);
-    assert.equal(timeline.rows[0].waitWidthPct, 10);
-    assert.equal(timeline.rows[0].execLeftPct, 10);
-    assert.equal(timeline.rows[0].execWidthPct, 20);
-    assert.equal(timeline.rows[0].waitLabel, "10s");
-    assert.equal(timeline.rows[0].execLabel, "20s");
+    assert.deepEqual(timeline.rows[0].wait, { leftPct: 0, widthPct: 10, label: "10s" });
+    assert.deepEqual(timeline.rows[0].exec, { leftPct: 10, widthPct: 20, label: "20s" });
     assert.equal(timeline.rows[0].isError, false);
-
-    assert.equal(timeline.rows[1].waitLeftPct, 30);
-    assert.equal(timeline.rows[1].waitWidthPct, 10);
-    assert.equal(timeline.rows[1].execLeftPct, 40);
-    assert.equal(timeline.rows[1].execWidthPct, 60);
-    assert.equal(timeline.rows[1].waitLabel, "10s");
-    assert.equal(timeline.rows[1].execLabel, "1m");
+    assert.deepEqual(timeline.rows[1].wait, { leftPct: 30, widthPct: 10, label: "10s" });
+    assert.deepEqual(timeline.rows[1].exec, { leftPct: 40, widthPct: 60, label: "1m" });
     assert.equal(timeline.rows[1].isError, true);
   });
 
-  it("identifies error states, first failed job, keyboard nav, and collapse defaults", () => {
-    const jobs = [
-      makeJob({ id: "1", name: "a", state: "succeeded" }),
-      makeJob({ id: "2", name: "b", state: "running", finishedAt: null }),
-      makeJob({ id: "3", name: "c", state: "timed_out" }),
-      makeJob({ id: "4", name: "d", state: "failed" }),
-      makeJob({ id: "5", name: "e", state: "succeeded" }),
-    ];
+  it("excludes blocked time and earlier attempts from queue wait", () => {
+    const build = makeJob({});
+    const test = makeJob({
+      id: "2",
+      name: "test",
+      dependsOn: [build.name],
+      startedAt: null,
+      finishedAt: null,
+      state: "queued",
+      attempt: 0,
+    });
+    const now = new Date("2026-12-15T10:01:40.000Z");
+    const run = { ...sampleRun, state: "running", finishedAt: null };
+    const { rows } = waterfall.buildWaterfallTimeline(run, [build, test], now);
+    assert.deepEqual(rows[1].wait, { leftPct: 30, widthPct: 70, label: "1m 10s" });
+    assert.equal(rows[1].exec, null);
 
-    assert.equal(waterfall.firstFailedJob(jobs)?.id, "3");
-    assert.equal(waterfall.firstFailedJob([jobs[0], jobs[1]]), null);
+    const running = { ...build, state: "running", finishedAt: null };
+    const blocked = waterfall.buildWaterfallTimeline(run, [running, test], now);
+    assert.equal(blocked.rows[0].exec?.label, "1m 30s");
+    assert.equal(blocked.rows[1].wait, null);
+    assert.equal(blocked.rows[1].exec, null);
 
-    assert.equal(waterfall.defaultJobCollapsed(jobs[0], 4), false);
-    assert.equal(waterfall.defaultJobCollapsed(jobs[0], 5), true);
-    assert.equal(waterfall.defaultJobCollapsed(jobs[1], 5), false);
-    assert.equal(waterfall.defaultJobCollapsed(jobs[2], 5), false);
-    assert.equal(waterfall.defaultJobCollapsed(jobs[3], 5), false);
+    const requeued = { ...test, attempt: 1, updatedAt: "2026-12-15T10:01:30.000Z" };
+    const retry = waterfall.buildWaterfallTimeline(run, [build, requeued], now);
+    assert.deepEqual(retry.rows[1].wait, { leftPct: 90, widthPct: 10, label: "10s" });
+    const second = waterfall.buildWaterfallTimeline(run, [{ ...running, attempt: 2 }], now);
+    assert.equal(second.rows[0].wait, null);
+    assert.equal(second.rows[0].exec?.label, "1m 30s");
+    const cancelled = {
+      ...requeued,
+      state: "cancelled",
+      workerId: null,
+      finishedAt: now.toISOString(),
+    };
+    const stopped = waterfall.buildWaterfallTimeline(run, [build, cancelled], now);
+    assert.equal(stopped.rows[1].wait, null);
+    assert.equal(stopped.rows[1].exec, null);
+  });
 
+  it("keeps missing timestamps distinct from zero-length segments", () => {
+    const job = makeJob({
+      createdAt: null,
+      startedAt: sampleRun.finishedAt,
+      finishedAt: sampleRun.finishedAt,
+      state: "incomplete",
+    });
+    const { rows } = waterfall.buildWaterfallTimeline(sampleRun, [job], new Date());
+    assert.equal(rows[0].wait, null);
+    assert.deepEqual(rows[0].exec, { leftPct: 100, widthPct: 0, label: "0s" });
+    assert.equal(rows[0].isError, true);
+  });
+
+  it("bounds waterfall keyboard navigation", () => {
+    assert.equal(waterfall.nextWaterfallIndex(-1, "ArrowUp", 5), null);
+    assert.equal(waterfall.nextWaterfallIndex(5, "Home", 5), null);
+    assert.equal(waterfall.nextWaterfallIndex(0, "End", 0), null);
     assert.equal(waterfall.nextWaterfallIndex(0, "ArrowDown", 5), 1);
     assert.equal(waterfall.nextWaterfallIndex(4, "ArrowDown", 5), 4);
     assert.equal(waterfall.nextWaterfallIndex(2, "ArrowUp", 5), 1);
@@ -162,17 +193,15 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     ];
     const { body } = render(runWaterfallComponent, {
       props: {
-        run: sampleRun,
-        jobs,
-        now: new Date("2026-12-15T10:02:00.000Z"),
-        anyCollapsed: false,
+        timeline: waterfall.buildWaterfallTimeline(sampleRun, jobs, new Date()),
+        failedJob: jobs[1],
+        selectedJobId: jobs[1].id,
         onJumpToJob: () => {},
-        onToggleAll: () => {},
       },
     });
     assert.match(body, /Job timeline \(2\)/);
     assert.match(body, /Jump to first failure/);
-    assert.match(body, /Collapse all/);
+    assert.match(body, /aria-current="true"/);
     assert.match(body, /Queue wait/);
     assert.match(body, /Execution/);
     assert.match(body, /tabindex="0"/);
@@ -193,6 +222,15 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
             crates: ["zeroize", "serde_json"],
           },
           {
+            derivation: "garimpo-clippy",
+            command: "cargo check",
+            seconds: 9,
+            external: 1,
+            restoreId: 1,
+            status: "finished",
+            crates: ["serde_json"],
+          },
+          {
             derivation: "garimpo-test",
             command: "cargo nextest run",
             seconds: null,
@@ -207,6 +245,9 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /zeroize, serde_json/);
     assert.match(body, /Failed/);
     assert.match(body, /Running/);
+    assert.match(body, /9s/);
+    assert.match(body, /4 external crate builds or checks/);
+    assert.doesNotMatch(body, /in total/);
     assert.match(body, /text-status-warning-text/);
     assert.doesNotMatch(body, /border-zinc-800/);
     assert.doesNotMatch(body, /text-amber-300/);
@@ -218,7 +259,7 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
       makeJob({ id: "2", name: "job-b", state: "succeeded" }),
       makeJob({ id: "3", name: "job-c", state: "succeeded" }),
       makeJob({ id: "4", name: "job-d", state: "succeeded" }),
-      makeJob({ id: "5", name: "job-fail", state: "failed", exitCode: 1 }),
+      makeJob({ id: "5", name: "job-fail", state: "incomplete", exitCode: null }),
     ];
     const { body } = render(runDetailPage, {
       props: {
