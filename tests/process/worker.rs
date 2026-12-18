@@ -43,9 +43,23 @@ pub(super) fn spawn_worker(
     tokio_util::sync::CancellationToken,
     tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
 ) {
+    spawn_named_worker("test-worker", grpc_url, state_dir, token_file, git_root, command)
+}
+
+pub(super) fn spawn_named_worker(
+    name: &str,
+    grpc_url: &str,
+    state_dir: &std::path::Path,
+    token_file: Option<std::path::PathBuf>,
+    git_root: &std::path::Path,
+    command: Vec<String>,
+) -> (
+    tokio_util::sync::CancellationToken,
+    tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
+) {
     let options = garimpo_worker::options::RunOptions {
         server: grpc_url.to_owned(),
-        name: "test-worker".to_owned(),
+        name: name.to_owned(),
         state_dir: state_dir.to_path_buf(),
         token_file,
         github_token_file: None,

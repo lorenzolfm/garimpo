@@ -1,0 +1,151 @@
+const PRUNE_BATCHES_MAX: usize = 64;
+const RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(30);
+const INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
+
+fn ignore_missing<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn remove_locked(
+    store: &crate::cache::store::LocalNarStore,
+    lock: std::fs::File,
+    hashes: Vec<database::types::Sha256Digest>,
+) -> Result<(), stop::Error> {
+    assert!(hashes.len() <= usize::from(database::queries::nix_cache::PRUNE_BATCH));
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        for hash in hashes {
+            ignore_missing(std::fs::remove_file(store.nar_path(&hash)))?;
+        }
+        drop(lock);
+        Ok(())
+    })
+    .await?
+}
+
+async fn remove_orphans(
+    pool: &database::Pool,
+    store: &crate::cache::store::LocalNarStore,
+    mut hashes: Vec<database::types::Sha256Digest>,
+) -> Result<(), stop::Error> {
+    let lock = store.lock(crate::cache::store::LockMode::Exclusive).await?;
+    let query = hashes.clone();
+    let known = database::within(
+        database::Budget::of(1),
+        pool.read(async move |connection| {
+            database::queries::nix_cache::known_nars(connection, &query).await
+        }),
+    )
+    .await?;
+    let known: std::collections::BTreeSet<_> = known.into_iter().collect();
+    hashes.retain(|hash| !known.contains(hash));
+    remove_locked(store, lock, hashes).await
+}
+
+async fn reconcile(
+    pool: &database::Pool,
+    store: &crate::cache::store::LocalNarStore,
+) -> Result<(), stop::Error> {
+    let mut hashes = Vec::with_capacity(usize::from(database::queries::nix_cache::PRUNE_BATCH));
+    let mut dirs = tokio::fs::read_dir(store.root().join("nar")).await?;
+    while let Some(dir) = dirs.next_entry().await? {
+        let name = dir.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let temporary = name == ".tmp";
+        if !(temporary || name.len() == 2 && name.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            || !dir.file_type().await?.is_dir()
+        {
+            continue;
+        }
+        let mut entries = tokio::fs::read_dir(dir.path()).await?;
+        while let Some(file) = entries.next_entry().await? {
+            let filename = file.file_name();
+            let Some(filename) = filename.to_str() else { continue };
+            if temporary {
+                if filename.starts_with("nar.")
+                    && file.path().extension().is_some_and(|ext| ext == "tmp")
+                    && let Some(meta) = ignore_missing(file.metadata().await)?
+                    && time::OffsetDateTime::from(meta.modified()?) < pool.now().get() - INTERVAL
+                {
+                    ignore_missing(tokio::fs::remove_file(file.path()).await)?;
+                }
+            } else if let Some(hex) = filename.strip_suffix(".nar.zst")
+                && let Ok(hash) = database::types::nix_cache::decode_hex_sha256(hex)
+                && file.path() == store.nar_path(&hash)
+            {
+                hashes.push(hash);
+                if hashes.len() == usize::from(database::queries::nix_cache::PRUNE_BATCH) {
+                    remove_orphans(pool, store, std::mem::take(&mut hashes)).await?;
+                }
+            }
+        }
+    }
+    if !hashes.is_empty() {
+        remove_orphans(pool, store, hashes).await?;
+    }
+    Ok(())
+}
+
+pub async fn collect(
+    pool: &database::Pool,
+    store: &crate::cache::store::LocalNarStore,
+    max_age: time::Duration,
+    max_bytes: i64,
+) -> Result<usize, stop::Error> {
+    assert!(max_age.is_positive());
+    assert!(max_bytes > 0);
+    let mut removed = 0_usize;
+    for _ in 0..PRUNE_BATCHES_MAX {
+        let lock = store.lock(crate::cache::store::LockMode::Exclusive).await?;
+        let victims = database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                database::queries::nix_cache::prune(connection, max_age, max_bytes).await
+            }),
+        )
+        .await?;
+        let count = victims.len();
+        remove_locked(store, lock, victims).await?;
+        removed += count;
+        if count < usize::from(database::queries::nix_cache::PRUNE_BATCH) {
+            break;
+        }
+    }
+    if removed == PRUNE_BATCHES_MAX * usize::from(database::queries::nix_cache::PRUNE_BATCH) {
+        tracing::warn!(removed, "Nix cache cleanup reached its batch limit");
+    }
+    tokio::time::timeout(RECONCILE_TIMEOUT, reconcile(pool, store)).await??;
+    Ok(removed)
+}
+
+pub async fn run(
+    pool: database::Pool,
+    store: std::sync::Arc<crate::cache::store::LocalNarStore>,
+    max_age: time::Duration,
+    max_bytes: i64,
+    stop: stop::Stop,
+) -> Result<(), stop::Error> {
+    const { assert!(RECONCILE_TIMEOUT.as_secs() < INTERVAL.as_secs()) };
+    let mut timer = tokio::time::interval(INTERVAL);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            () = stop.closed() => return Ok(()),
+            _ = timer.tick() => {}
+        }
+        tokio::select! {
+            () = stop.closed() => return Ok(()),
+            result = collect(&pool, &store, max_age, max_bytes) => match result {
+                Ok(removed) => tracing::info!(removed, "collected Nix cache"),
+                Err(error) => tracing::error!(%error, "Nix cache cleanup failed"),
+            },
+        }
+    }
+}

@@ -182,7 +182,7 @@ fn logs_are_flagged_when_new_or_spiking_and_never_when_steady() {
         sentinel::sources::Sample::new(labels(&[("service_name", service)]), value)
     };
     let current = [
-        count("attic", 26.0),
+        count("atlas", 26.0),
         count("grafana", 253.0),
         count("quiet", 5.0),
         count("steady", 100.0),
@@ -194,7 +194,7 @@ fn logs_are_flagged_when_new_or_spiking_and_never_when_steady() {
     assert_eq!(
         flagged,
         [
-            ("attic", sentinel::finding::LogVerdict::New),
+            ("atlas", sentinel::finding::LogVerdict::New),
             ("grafana", sentinel::finding::LogVerdict::Spike),
         ]
     );
@@ -206,19 +206,19 @@ fn a_log_finding_carries_templates_and_both_queries() {
     let probe = &config.log_probes()[0];
     let flags = sentinel::detect::log_flags(
         probe,
-        &[sentinel::sources::Sample::new(labels(&[("service_name", "attic")]), 30.0)],
+        &[sentinel::sources::Sample::new(labels(&[("service_name", "atlas")]), 30.0)],
         &[],
     );
     let body = br#"{"status":"success","data":{"resultType":"streams","result":[
         {"stream":{},"values":[
-          ["3","ERROR attic_server::error: Database error: Connection pool timed out"],
+          ["3","ERROR atlas_server::error: Database error: Connection pool timed out"],
           ["2","ERROR response failed latency=171521 ms"],
-          ["1","ERROR attic_server::error: Database error: Connection pool timed out"]]}]}}"#;
+          ["1","ERROR atlas_server::error: Database error: Connection pool timed out"]]}]}}"#;
     let lines = sentinel::sources::parse_streams(body).unwrap();
     let finding = sentinel::detect::log_finding(probe, &flags[0], &lines);
     assert_eq!(
         finding.title(),
-        "started logging errors: ERROR attic_server::error: Database error: Connection pool timed \
+        "started logging errors: ERROR atlas_server::error: Database error: Connection pool timed \
          out"
     );
     let sentinel::finding::Evidence::Logs(logs) = finding.evidence() else {
@@ -229,7 +229,7 @@ fn a_log_finding_carries_templates_and_both_queries() {
     let levels = r#"| detected_level=~"error|critical|fatal""#;
     assert_eq!(
         logs.lines_query(),
-        format!(r#"{{namespace="default", service_name="attic"}} {levels}"#)
+        format!(r#"{{namespace="default", service_name="atlas"}} {levels}"#)
     );
     assert_eq!(
         logs.volume_query(),

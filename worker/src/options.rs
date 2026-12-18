@@ -515,8 +515,8 @@ mod tests {
             Err(crate::options::OptionError::MissingValue("--server"))
         );
         assert_eq!(
-            parse(&["--attic-cache", "main"]),
-            Err(crate::options::OptionError::Unknown("--attic-cache".to_owned()))
+            parse(&["--unknown-option", "main"]),
+            Err(crate::options::OptionError::Unknown("--unknown-option".to_owned()))
         );
         let refused = |extra: &[&str]| {
             let mut arguments = REQUIRED.to_vec();

@@ -47,29 +47,26 @@ flowchart TD
 | Workflow uses `pull_request_target`, `issue_comment`, or `workflow_run` | Bypasses `github.event_name != 'pull_request'` checks; executes untrusted code with repo secrets | Layer 2 (explicit event allowlist + ban on dangerous triggers), Layer 3 (event allowlist on `workflow_run.event`) |
 | `generate-jitconfig` queued-job race on a shared repo label | An untrusted queued job steals a JIT runner spawned for a concurrent trusted job | Layer 1 (blocks untrusted runs from queuing), Layer 3 (pre-spawn check refuses/cancels when untrusted queued runs exist) |
 | Secret theft in CI | GitHub or cluster compromise | No PAT, App key or service account token |
-| Lateral movement from runner pod to LAN, cluster services, or Tailscale | Access to Bitcoin/LND, Postgres, Immich, Jellyfin, or `homelab-2` LAN | Layer 4 (Calico `NetworkPolicy` blocking RFC1918 + `100.64.0.0/10` + `169.254.0.0/16`, allowing only DNS, Attic `:8080`, and public HTTPS `:443`) |
+| Lateral movement from runner pod to LAN, cluster services, or Tailscale | Access to Bitcoin/LND, Postgres, Immich, Jellyfin, or `homelab-2` LAN | Layer 4 (Calico `NetworkPolicy` blocking RFC1918 + `100.64.0.0/10` + `169.254.0.0/16`, allowing only DNS, Garimpo `:8082`, and public HTTPS `:443`) |
 | Resource exhaustion / DoS on `homelab-2` (fork bombs, disk fill, parallel flood) | Starves homelab services or fills `/mnt/data` NVMe | Layer 2 (`concurrency` + `timeout-minutes`), Layer 3 (global & per-repo concurrency caps), Layer 4 (pod CPU/RAM/`ephemeral-storage` limits, lower `PriorityClass`, `activeDeadlineSeconds`) |
 | Binary cache poisoning | Tainted build outputs | [Restrict uploads](#garimpo-cache-uploads) |
 
 ### Garimpo cache uploads
 
-Garimpo signs its own Nix cache on the server. Only a push to an enabled project's default
-branch can grant a worker a cache target in its [job lease](worker.md#binary-cache-uploads).
-Pull requests never qualify, even from trusted authors. Neither a self-hosted runner label
-nor a workflow secret grants write access.
+Garimpo signs narinfos with a sealed server key for each named cache. Limit read
+access to authorized tailnet devices and Nix daemons. Treat every project that can
+upload to the same cache as a trusted producer. Restrict writes to protected branches.
 
-The lease tells the worker which cache to use. For both `QueryMissingPaths` and `UploadNar`,
-Garimpo authenticates the worker and looks up the job by ID. It checks that this worker
-completed the job successfully and that the push and cache name still match the enabled
-project's current settings. Disabling the project or changing its cache can therefore
-prevent an upload after the lease was issued. Keep signing keys and worker credentials
-out of job environments.
+Only pushes to an enabled project's default branch and explicitly configured additional
+branches qualify. Pull requests, including those from trusted authors, cannot publish.
+For `QueryMissingPaths` and `UploadNar`, Garimpo authenticates the worker, matches the
+live job and lease IDs, and checks expiry, branch and cache. It rechecks authorization
+when the stream finishes. A successful job completion publishes the staged metadata
+atomically. An expired, superseded or cancelled lease cannot publish.
 
-Garimpo workers upload over their existing gRPC connection. The Attic network rules below
-cover Homelab GitHub Actions runners for repositories that use that separate service.
-For those repositories, keep PR access read-only. Scope write credentials to the target
-cache and pass them only to the publishing step on pushes to `main`. Never inject them
-into the runner pod at startup.
+Workers upload over their existing gRPC connection. Secure that channel because it
+delivers the trusted public key and cache origin. Keep worker credentials and sealing
+keys out of job environments. See [worker setup](worker.md#binary-cache-uploads).
 
 ---
 
@@ -257,7 +254,7 @@ For jobs safe to run on same-repo PRs, use the broader event allowlist below.
 3. **Anti-DoS concurrency & timeouts:** Every workflow must set `concurrency:` with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` and an explicit `timeout-minutes:` (e.g., `15`–`30` min for PR checks).
 4. **Pin third-party Actions by full commit SHA:** Pin external `uses:` references to 40-character commit SHAs (with a version comment), not mutable tags (`@v4`).
 5. **Cache writes.** Keep PR jobs read-only on shared caches. Garimpo workers handle uploads
-   after job completion without a workflow login or push step.
+   under a live lease without a workflow login or push step.
 
 ---
 
@@ -477,7 +474,7 @@ Inspecting `lorenzolfm/homelab`'s current `apps/github-runner/app.yaml` and `app
 | Non-root & dropped caps | `runAsNonRoot: true` (`1001:1001`), `allowPrivilegeEscalation: false`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault` | **Keep** (mandatory). |
 | ServiceAccount token | `automountServiceAccountToken: false` | **Keep** (mandatory — no k8s API access). |
 | **Gap 1: Runner PAT in job container** | `github-runner-pat` mounted at `/secrets/token` (mode `0440`, GID `1001`) **directly inside the runner container** where CI jobs run. Any job can `cat /secrets/token`. | **Fix:** Remove `github-runner-pat` from the runner pod entirely; use a separate JIT webhook dispatcher calling `generate-jitconfig` (short-lived single-use config only). Never mount PATs or App private keys in a job container. |
-| **Gap 2: Incomplete `NetworkPolicy` egress `except` CIDRs** | `netpol.yaml` blocks `10.244.0.0/16`, `10.96.0.0/12`, `10.0.1.0/24`, leaving `10.0.0.0/8` (other subnets), `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (Tailscale CGNAT), and `169.254.0.0/16` reachable on TCP 443. | **Fix:** Exclude all RFC1918 + Tailscale CGNAT + link-local + loopback ranges; add explicit pod-selector egress to `default`/`app: attic` TCP `8080` (and matching ingress on `attic-allow`). |
+| **Gap 2: Incomplete `NetworkPolicy` egress `except` CIDRs** | `netpol.yaml` blocks `10.244.0.0/16`, `10.96.0.0/12`, `10.0.1.0/24`, leaving `10.0.0.0/8` (other subnets), `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` (Tailscale CGNAT), and `169.254.0.0/16` reachable on TCP 443. | **Fix:** Exclude all RFC1918 + Tailscale CGNAT + link-local + loopback ranges; add explicit pod-selector egress to `default`/`app: garimpo` TCP `8082` (and matching ingress). |
 | **Gap 3: Persistent runner loop & missing hard job cap** | `Deployment` with `while true` loop registered directly to `lorenzolfm/homelab`; no `PriorityClass` or `activeDeadlineSeconds`. | **Fix:** Ephemeral Kubernetes `Job` per JIT dispatch (`backoffLimit: 0`, `activeDeadlineSeconds: 2400`, lower `PriorityClass` than core homelab workloads, bounded `ephemeral-storage` and `emptyDir.sizeLimit`). |
 
 ### Prohibited Mounts & Secrets
@@ -514,7 +511,7 @@ spec:
       restartPolicy: Never
       nodeSelector:
         kubernetes.io/hostname: homelab-2
-      priorityClassName: ci-runner-low # Lower priority than Attic, Postgres, Bitcoin/LND, Immich
+      priorityClassName: ci-runner-low # Lower priority than Garimpo, Postgres, Bitcoin/LND, Immich
       automountServiceAccountToken: false
       hostNetwork: false
       hostPID: false
@@ -588,7 +585,7 @@ spec:
 
 Restricts the runner to **zero ingress** and egress to **only**:
 - In-cluster CoreDNS (`kube-system` / `kube-dns` port `53`)
-- In-cluster LAN Attic (`default` / `app: attic` TCP `8080`)
+- In-cluster LAN Garimpo (`default` / `app: garimpo` TCP `8082`)
 - Public internet HTTPS (TCP `443`), explicitly blocking all RFC1918 private networks, Tailscale CGNAT (`100.64.0.0/10`), link-local (`169.254.0.0/16`), and loopback (`127.0.0.0/8`).
 
 ```yaml
@@ -621,17 +618,17 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
-    # 2. In-cluster LAN Attic binary cache (no WAN / Tailscale hop)
+    # 2. In-cluster LAN Garimpo binary cache (no WAN / Tailscale hop)
     - to:
         - namespaceSelector:
             matchLabels:
               kubernetes.io/metadata.name: default
           podSelector:
             matchLabels:
-              app: attic
+              app: garimpo
       ports:
         - protocol: TCP
-          port: 8080
+          port: 8082
     # 3. Public HTTPS only (GitHub API/Actions, cache.nixos.org, crates.io, etc.)
     - to:
         - ipBlock:
@@ -648,9 +645,10 @@ spec:
           port: 443
 ```
 
-#### 2. Required Matching Ingress Rule on `apps/attic/netpol.yaml`
+#### 2. Required Matching Ingress Rule on `apps/garimpo/netpol.yaml`
 
-Because `attic-allow` currently accepts ingress only from `tailscale-attic`, add one tightly scoped ingress rule so `github-runner` pods can reach `attic:8080` directly over the cluster network:
+If the runner hosts its Nix daemon, permit it to read only the cache listener on
+the Garimpo pods. Adjust the selector for a separate daemon deployment.
 
 ```yaml
     - from:
@@ -662,7 +660,7 @@ Because `attic-allow` currently accepts ingress only from `tailscale-attic`, add
               app: github-runner
       ports:
         - protocol: TCP
-          port: 8080
+          port: 8082
 ```
 
 #### Optional Layer-7 Egress Allowlist Proxy (Strict GitHub-Only Egress)
@@ -672,7 +670,7 @@ Standard Kubernetes `NetworkPolicy` (and Calico OSS) filters by IP/CIDR, not DNS
    - `github.com`, `api.github.com`, `*.github.com`, `*.githubusercontent.com`, `*.actions.githubusercontent.com`, `pipelines.actions.githubusercontent.com`
    - `cache.nixos.org`, `channels.nixos.org`
    - `crates.io`, `index.crates.io`, `static.crates.io`
-2. Change `github-runner-allow` egress rule #3 from `0.0.0.0/0:443` to only `podSelector: app=ci-egress-proxy` TCP `3128`, and set `HTTPS_PROXY=http://ci-egress-proxy.default.svc.cluster.local:3128` + `NO_PROXY=attic.default.svc.cluster.local,.svc.cluster.local`.
+2. Change `github-runner-allow` egress rule #3 from `0.0.0.0/0:443` to only `podSelector: app=ci-egress-proxy` TCP `3128`, and set `HTTPS_PROXY=http://ci-egress-proxy.default.svc.cluster.local:3128` + `NO_PROXY=garimpo.default.svc.cluster.local,.svc.cluster.local`.
 
 ### Persistent `/nix/store` Isolation Rules
 
@@ -710,7 +708,7 @@ If we ever decide to run **third-party / fork PRs** on self-hosted hardware (for
    - Each job boots a fresh minimal NixOS microVM (~125–500ms on Firecracker / Cloud Hypervisor), runs exactly one CI job, and is destroyed immediately on exit along with its overlay disk.
    - A kernel exploit inside the guest compromises only the disposable guest kernel, not `homelab-2`.
 3. **Network & secret boundaries:**
-   - Each microVM attaches to an isolated TAP device on the host with an `nftables` policy allowing **only** a host-side HTTP `CONNECT` allowlist proxy (GitHub + `cache.nixos.org` + `crates.io`) and read-only Attic (`GET` only, no `PUT`/JWT).
+   - Each microVM attaches to an isolated TAP device on the host with an `nftables` policy allowing **only** a host-side HTTP `CONNECT` allowlist proxy (GitHub + `cache.nixos.org` + `crates.io`) and read-only Garimpo cache (`GET` only, no `PUT`/JWT).
    - Zero secrets injected into untrusted fork jobs.
 4. **Operational tradeoffs:**
    - Running `microvm.nix` directly on `homelab-2` sits outside the existing k8s/ArgoCD deployment pipeline (or requires integrating Kata Containers into k8s containerd on `homelab-2`).
@@ -732,8 +730,8 @@ If we ever decide to run **third-party / fork PRs** on self-hosted hardware (for
 - [ ] **Layer 3 (`homelab#520` / Issue #5 & #6):** Implement the scale-to-zero JIT webhook dispatcher (or `buildbot-nix`/Checks daemon) with all fail-closed `workflow_run` checks and queued-job race protection. Confirm **zero** persistent runners are attached to public repos.
 - [ ] **Layer 4 (`homelab#520`):**
   - [ ] Remove `/secrets/token` PAT mount from the runner container.
-  - [ ] Update `apps/github-runner/netpol.yaml` with full RFC1918 + `100.64.0.0/10` + `169.254.0.0/16` exclusions and explicit Attic `:8080` egress.
-  - [ ] Update `apps/attic/netpol.yaml` with matching `github-runner` ingress on `:8080`.
+  - [ ] Update `apps/github-runner/netpol.yaml` with full RFC1918 + `100.64.0.0/10` + `169.254.0.0/16` exclusions and explicit Garimpo `:8082` egress.
+  - [ ] Update `apps/garimpo/netpol.yaml` with matching `github-runner` ingress on `:8082`.
   - [ ] Add `PriorityClass`, `activeDeadlineSeconds`, and bounded `ephemeral-storage` / `emptyDir.sizeLimit`.
-  - [ ] Verify from a test runner pod that: DNS works, `http://attic.default.svc.cluster.local:8080` works, `https://api.github.com` works, and connections to `10.0.1.0/24`, `100.64.0.0/10`, Postgres `:5432`, and Kubernetes API `:443` are **blocked**.
+  - [ ] Verify from a test runner pod that: DNS works, `http://garimpo.default.svc.cluster.local:8082/cache/main/nix-cache-info` works, `https://api.github.com` works, and connections to `10.0.1.0/24`, `100.64.0.0/10`, Postgres `:5432`, and Kubernetes API `:443` are **blocked**.
 - [ ] **Layer 5 (Deferred):** Revisit `microvm.nix` / Firecracker or Kata Containers only if we decide to allow third-party/fork PRs on self-hosted hardware.

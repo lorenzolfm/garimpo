@@ -764,6 +764,9 @@ mod tests {
 
         let mut config = crate::local::LocalRunnerConfig::new(base_dir.clone());
         config.shared_data_dir = Some(shared_data_dir.clone());
+        #[expect(clippy::disallowed_methods, reason = "the sandbox provides coreutils on PATH")]
+        let path = std::env::var("PATH").unwrap();
+        config.path = Some(path);
         let local = crate::local::LocalRunner::new(config).unwrap();
 
         let ready_file = base_dir.join("ready");

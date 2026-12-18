@@ -428,6 +428,7 @@ in
     };
 
   config = lib.mkIf cfg.enable {
+    nix.settings = common.cacheSettings cfg;
     services.garimpo-worker = lib.mkMerge [
       (common.sharedPresetConfig cfg)
       (lib.mkIf (cfg.preset == "dedicated") {

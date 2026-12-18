@@ -89,7 +89,13 @@ impl std::fmt::Display for NarStoreError {
 
 impl std::error::Error for NarStoreError {}
 
+pub type StoreGuard = Box<dyn Send + Sync>;
+
 pub trait NarReader: Send + Sync + 'static {
+    fn read_guard(
+        &self,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<StoreGuard, NarStoreError>> + Send + '_>>;
+
     fn open_nar<'a>(
         &'a self,
         nar_sha256: &'a database::types::Sha256Digest,
@@ -105,8 +111,8 @@ pub enum NarUploadChunk {
     Finish,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StagedNar {
+    pub guard: StoreGuard,
     pub file_sha256: database::types::Sha256Digest,
     pub file_size: database::types::PositiveBigint,
 }
@@ -270,24 +276,7 @@ impl RunUploadLimiter {
         Self { limits, tracker: std::sync::Mutex::new(RunUploadTracker::new(capacity)) }
     }
 
-    pub fn check_query_paths(
-        &self,
-        run_id: database::types::RunId,
-        path_count: u32,
-    ) -> Result<(), RunUploadLimitExceeded> {
-        let guard = self.tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = guard.usage.get(&run_id).map_or(0, |usage| usage.queried_paths);
-        let next = current.saturating_add(path_count);
-        if next > self.limits.max_queried_paths {
-            return Err(RunUploadLimitExceeded::QueriedPaths {
-                attempted: next,
-                max: self.limits.max_queried_paths,
-            });
-        }
-        Ok(())
-    }
-
-    pub fn record_query_paths(
+    fn record_query_paths(
         &self,
         run_id: database::types::RunId,
         path_count: u32,
@@ -385,7 +374,10 @@ pub fn is_trusted_for_cache_push(
 ) -> bool {
     project.enabled
         && matches!(run.trigger, database::queries::ci_runs::RunTrigger::Push { .. })
-        && run.ref_name.as_str().strip_prefix("refs/heads/") == Some(&*project.default_branch)
+        && run.ref_name.as_str().strip_prefix("refs/heads/").is_some_and(|branch| {
+            branch == &*project.default_branch
+                || project.cache_push_branches.as_slice().iter().any(|allowed| allowed == branch)
+        })
 }
 
 #[must_use]
@@ -414,6 +406,7 @@ pub enum QueryMissingPathsOutcome {
 pub enum AuthorizeUploadOutcome {
     Authorized { run_id: database::types::RunId, cache_id: Option<database::types::NixCacheId> },
     AlreadyPresent { run_id: database::types::RunId },
+    LimitExceeded(RunUploadLimitExceeded),
     JobNotFound,
     NotAllowed(&'static str),
 }
@@ -432,6 +425,7 @@ pub enum RecordUploadedNarinfoOutcome {
 pub struct RecordUploadedNarinfoInput {
     pub worker_id: database::types::WorkerId,
     pub job_id: database::types::JobId,
+    pub lease_id: database::types::LeaseId,
     pub cache_name: database::types::nix_cache::NixCacheName,
     pub existing_cache_id: Option<database::types::NixCacheId>,
     pub store_path: database::types::nix_cache::NixStorePath,
@@ -838,10 +832,21 @@ pub async fn open_cached_nar(
 ) -> Result<NarDownloadOutcome, Error> {
     let query_cache = cache_name.clone();
     let query_hash = *nar_sha256;
+    let guard = reader.read_guard().await?;
     let found = pool
-        .read(async move |connection| {
-            database::queries::nix_cache::find_nar_in_cache(connection, &query_cache, &query_hash)
-                .await
+        .write(async move |connection| {
+            let found = database::queries::nix_cache::find_nar_in_cache(
+                connection,
+                &query_cache,
+                &query_hash,
+            )
+            .await?;
+            if mode == NarReadMode::Get
+                && let Some(nar) = &found
+            {
+                database::queries::nix_cache::touch_nar(connection, nar.id).await?;
+            }
+            Ok(found)
         })
         .await?;
     let Some(nar) = found else {
@@ -855,7 +860,9 @@ pub async fn open_cached_nar(
             max_bytes: CACHE_NAR_BYTES_MAX,
         }));
     }
-    match reader.open_nar(&nar.nar_sha256, expected_size, CACHE_NAR_BYTES_MAX, mode).await? {
+    let opened = reader.open_nar(&nar.nar_sha256, expected_size, CACHE_NAR_BYTES_MAX, mode).await?;
+    drop(guard);
+    match opened {
         OpenNarOutcome::Opened(opened) => Ok(NarDownloadOutcome::Found(opened)),
         OpenNarOutcome::NotFound => Err(Error::Store(NarStoreError::Missing {
             nar_sha256: database::types::nix_cache::encode_hex_sha256(&nar.nar_sha256),
@@ -918,15 +925,24 @@ pub async fn record_narinfo(
 fn verify_job_cache_access(
     context: &database::queries::ci_runs::JobCheckContext,
     worker_id: database::types::WorkerId,
+    lease_id: database::types::LeaseId,
+    now: time::OffsetDateTime,
     cache_name: &database::types::nix_cache::NixCacheName,
 ) -> Result<(), &'static str> {
-    match context.job.lifecycle {
-        database::queries::ci_runs::JobLifecycle::Succeeded { worker_id: owner, .. }
-            if owner == worker_id => {},
-        database::queries::ci_runs::JobLifecycle::Succeeded { .. } => {
-            return Err("job was not executed by this worker");
-        },
-        _ => return Err("cache uploads are only permitted after a job succeeds"),
+    let database::queries::ci_runs::JobLifecycle::Running {
+        worker_id: owner,
+        lease_id: current,
+        lease_expires_at,
+        ..
+    } = context.job.lifecycle
+    else {
+        return Err("cache uploads require a running job");
+    };
+    if owner != worker_id || lease_id != current || lease_expires_at <= now {
+        return Err("stale cache upload lease");
+    }
+    if context.job.kind.is_batch() {
+        return Err("batch jobs cannot publish cache entries");
     }
     let Some(allowed_cache) = cache_push_target(&context.project, &context.run) else {
         return Err("cache uploads are not enabled or run is not trusted for this project");
@@ -942,6 +958,7 @@ pub async fn query_missing_paths_for_job(
     limiter: &std::sync::Arc<RunUploadLimiter>,
     worker_id: database::types::WorkerId,
     job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
     cache_name: &database::types::nix_cache::NixCacheName,
     store_paths: Vec<database::types::nix_cache::NixStorePath>,
 ) -> Result<QueryMissingPathsOutcome, database::Error> {
@@ -956,69 +973,88 @@ pub async fn query_missing_paths_for_job(
             unique_paths.push(path);
         }
     }
-    let shared =
-        std::sync::Arc::new((cache_name.clone(), unique_paths, std::sync::Arc::clone(limiter)));
-    let outcome = pool
-        .read(async move |connection| {
-            let shared = std::sync::Arc::clone(&shared);
-            let (cache_name, unique_paths, limiter) = &*shared;
-            let Some(context) =
-                database::queries::ci_runs::get_job_check_context(connection, job_id).await?
-            else {
-                return Ok(QueryMissingPathsOutcome::JobNotFound);
-            };
-            if let Err(reason) = verify_job_cache_access(&context, worker_id, cache_name) {
-                return Ok(QueryMissingPathsOutcome::NotAllowed(reason));
-            }
-            if let Err(exceeded) = limiter.check_query_paths(context.run.id, raw_query_count) {
-                return Ok(QueryMissingPathsOutcome::LimitExceeded(exceeded));
-            }
-            let hashes: Vec<database::types::nix_cache::NixStoreHash> = unique_paths
-                .iter()
-                .map(database::types::nix_cache::NixStorePath::store_hash)
-                .collect();
-            let present = database::queries::nix_cache::find_present_store_hashes(
-                connection, cache_name, &hashes,
+    let cache_name = cache_name.clone();
+    let limiter = std::sync::Arc::clone(limiter);
+    let charge = std::sync::OnceLock::new();
+    pool.write(async move |connection| {
+        let cache_name = &cache_name;
+        let Some(context) = database::queries::nix_cache::lock_job(connection, job_id).await?
+        else {
+            return Ok(QueryMissingPathsOutcome::JobNotFound);
+        };
+        if let Err(reason) = verify_job_cache_access(
+            &context,
+            worker_id,
+            lease_id,
+            connection.now().get(),
+            cache_name,
+        ) {
+            return Ok(QueryMissingPathsOutcome::NotAllowed(reason));
+        }
+        if let Err(exceeded) =
+            *charge.get_or_init(|| limiter.record_query_paths(context.run.id, raw_query_count))
+        {
+            return Ok(QueryMissingPathsOutcome::LimitExceeded(exceeded));
+        }
+        let hashes: Vec<database::types::nix_cache::NixStoreHash> =
+            unique_paths.iter().map(database::types::nix_cache::NixStorePath::store_hash).collect();
+        let mut present = Vec::new();
+        if let Some(cache) =
+            database::queries::nix_cache::find_cache_by_name(connection, cache_name).await?
+        {
+            present = database::queries::nix_cache::find_present_store_hashes(
+                connection, cache.id, &hashes,
             )
             .await?;
-            let present_set: std::collections::BTreeSet<database::types::nix_cache::NixStoreHash> =
-                present.into_iter().collect();
-            let missing_store_paths: Vec<database::types::nix_cache::NixStorePath> = unique_paths
-                .iter()
-                .filter(|path| !present_set.contains(&path.store_hash()))
-                .cloned()
-                .collect();
-            assert!(missing_store_paths.len() <= unique_paths.len());
-            Ok(QueryMissingPathsOutcome::Missing { run_id: context.run.id, missing_store_paths })
-        })
-        .await?;
-    match outcome {
-        QueryMissingPathsOutcome::Missing { run_id, missing_store_paths } => {
-            if let Err(exceeded) = limiter.record_query_paths(run_id, raw_query_count) {
-                return Ok(QueryMissingPathsOutcome::LimitExceeded(exceeded));
-            }
-            Ok(QueryMissingPathsOutcome::Missing { run_id, missing_store_paths })
-        },
-        other => Ok(other),
-    }
+            database::queries::nix_cache::remember_paths(
+                connection, job_id, lease_id, cache.id, &present,
+            )
+            .await?;
+            present.extend(
+                database::queries::nix_cache::staged_hashes(
+                    connection, job_id, lease_id, cache.id, &hashes,
+                )
+                .await?,
+            );
+        }
+        let present_set: std::collections::BTreeSet<database::types::nix_cache::NixStoreHash> =
+            present.into_iter().collect();
+        let missing_store_paths: Vec<database::types::nix_cache::NixStorePath> = unique_paths
+            .iter()
+            .filter(|path| !present_set.contains(&path.store_hash()))
+            .cloned()
+            .collect();
+        assert!(missing_store_paths.len() <= unique_paths.len());
+        Ok(QueryMissingPathsOutcome::Missing { run_id: context.run.id, missing_store_paths })
+    })
+    .await
 }
 
 pub async fn authorize_upload_for_job(
     pool: &database::Pool,
+    limiter: &std::sync::Arc<RunUploadLimiter>,
     worker_id: database::types::WorkerId,
     job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
     cache_name: &database::types::nix_cache::NixCacheName,
     store_hash: &database::types::nix_cache::NixStoreHash,
 ) -> Result<AuthorizeUploadOutcome, database::Error> {
     let cache_name = cache_name.clone();
     let store_hash = store_hash.clone();
-    pool.read(async move |connection| {
-        let Some(context) =
-            database::queries::ci_runs::get_job_check_context(connection, job_id).await?
+    let limiter = std::sync::Arc::clone(limiter);
+    let charge = std::sync::OnceLock::new();
+    pool.write(async move |connection| {
+        let Some(context) = database::queries::nix_cache::lock_job(connection, job_id).await?
         else {
             return Ok(AuthorizeUploadOutcome::JobNotFound);
         };
-        if let Err(reason) = verify_job_cache_access(&context, worker_id, &cache_name) {
+        if let Err(reason) = verify_job_cache_access(
+            &context,
+            worker_id,
+            lease_id,
+            connection.now().get(),
+            &cache_name,
+        ) {
             return Ok(AuthorizeUploadOutcome::NotAllowed(reason));
         }
         let existing_cache =
@@ -1031,7 +1067,25 @@ pub async fn authorize_upload_for_job(
         };
         let present =
             database::queries::nix_cache::has_store_hash(connection, cache.id, &store_hash).await?;
+        let hashes = std::slice::from_ref(&store_hash);
         if present {
+            if let Err(exceeded) =
+                *charge.get_or_init(|| limiter.record_query_paths(context.run.id, 1))
+            {
+                return Ok(AuthorizeUploadOutcome::LimitExceeded(exceeded));
+            }
+            database::queries::nix_cache::remember_paths(
+                connection, job_id, lease_id, cache.id, hashes,
+            )
+            .await?;
+            return Ok(AuthorizeUploadOutcome::AlreadyPresent { run_id: context.run.id });
+        }
+        if !database::queries::nix_cache::staged_hashes(
+            connection, job_id, lease_id, cache.id, hashes,
+        )
+        .await?
+        .is_empty()
+        {
             return Ok(AuthorizeUploadOutcome::AlreadyPresent { run_id: context.run.id });
         }
         Ok(AuthorizeUploadOutcome::Authorized { run_id: context.run.id, cache_id: Some(cache.id) })
@@ -1074,11 +1128,17 @@ pub async fn record_uploaded_narinfo(
 
     pool.write(async move |connection| {
         let Some(context) =
-            database::queries::ci_runs::get_job_check_context(connection, input.job_id).await?
+            database::queries::nix_cache::lock_job(connection, input.job_id).await?
         else {
             return Ok(RecordUploadedNarinfoOutcome::JobNotFound);
         };
-        if let Err(reason) = verify_job_cache_access(&context, input.worker_id, &input.cache_name) {
+        if let Err(reason) = verify_job_cache_access(
+            &context,
+            input.worker_id,
+            input.lease_id,
+            connection.now().get(),
+            &input.cache_name,
+        ) {
             return Ok(RecordUploadedNarinfoOutcome::NotAllowed(reason));
         }
         let cache_id = match &cache_target {
@@ -1108,8 +1168,13 @@ pub async fn record_uploaded_narinfo(
             signatures: input.signatures.clone(),
             ca: input.ca.clone(),
         };
-        let outcome =
-            database::queries::nix_cache::record_narinfo(connection, &record_input).await?;
+        let outcome = database::queries::nix_cache::stage_upload(
+            connection,
+            &record_input,
+            input.job_id,
+            input.lease_id,
+        )
+        .await?;
         Ok(match outcome {
             database::queries::nix_cache::RecordNarinfoOutcome::Inserted => {
                 RecordUploadedNarinfoOutcome::Inserted
@@ -1225,6 +1290,7 @@ mod tests {
     ) -> database::queries::ci_projects::Project {
         let now = time::OffsetDateTime::UNIX_EPOCH;
         database::queries::ci_projects::Project {
+            cache_push_branches: database::types::ci::CachePushBranches::default(),
             id: database::types::ProjectId::try_from(1).unwrap(),
             slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
             github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
@@ -1271,7 +1337,7 @@ mod tests {
     }
 
     #[test]
-    fn trust_gate_allows_only_default_branch_pushes() {
+    fn trust_gate_allows_only_configured_branch_pushes() {
         let trusted_authors =
             database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()]).unwrap();
         let strict_policy = database::types::ci::TrustPolicy::TrustedAuthorsOnly {
@@ -1315,6 +1381,10 @@ mod tests {
             "lorenzolfm",
         );
         assert!(!crate::nix_cache::is_trusted_for_cache_push(&project, &push_feature));
+        let mut configured = project.clone();
+        configured.cache_push_branches =
+            database::types::ci::CachePushBranches::parse(vec!["feature".to_owned()]).unwrap();
+        assert!(crate::nix_cache::is_trusted_for_cache_push(&configured, &push_feature));
 
         let push_tag = test_run(
             database::queries::ci_runs::RunTrigger::Push { base_sha: None },
@@ -1401,7 +1471,6 @@ mod tests {
 
         assert_eq!(limiter.record_query_paths(run2, 5), Ok(()));
         assert_eq!(limiter.record_query_paths(run3, 5), Ok(()));
-        assert_eq!(limiter.check_query_paths(run1, 5), Ok(()));
         assert_eq!(limiter.record_query_paths(run1, 1), Ok(()));
 
         let stale_reservation = limiter.reserve_upload(run1, 80).unwrap();

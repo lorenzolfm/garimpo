@@ -137,7 +137,7 @@ async fn handle_narinfo(
         Ok(Err(error)) => cache_error_response(&error),
         Ok(Ok(features::nix_cache::NarinfoOutcome::NotFound)) => not_found_response(),
         Ok(Ok(features::nix_cache::NarinfoOutcome::Found(body))) => {
-            text_response(CONTENT_TYPE_NARINFO, "public, max-age=3600", body)
+            text_response(CONTENT_TYPE_NARINFO, "no-cache", body)
         },
     }
 }
@@ -205,7 +205,7 @@ async fn handle_nar(
             );
             headers.insert(
                 axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+                axum::http::HeaderValue::from_static("no-cache"),
             );
             headers.insert(axum::http::header::CONTENT_LENGTH, length);
             response

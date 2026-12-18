@@ -4,30 +4,97 @@
 
 ## Binary cache uploads
 
-Garimpo hosts and signs its own Nix binary cache. Set `CACHE_DIR` on the server to enable
-storage. Set `CACHE_SOCKET` if you also want to serve the cache over HTTP.
+Garimpo serves a read-only HTTP substituter for each named cache. The server signs
+narinfo responses with a per-cache Ed25519 key sealed in Postgres. The worker receives
+the URL and public key in its job lease. Neither the signing key nor an upload token
+goes into a job.
 
-In [projects.toml](gitops-runbook.md#field-reference), set `cache` under `[defaults]` or
-for an individual project. Use `cache = ""` under `[[projects]]` to opt out of an inherited
-cache.
+### Server setup
 
-Garimpo authorizes the worker to attempt an upload by setting `cache_push_name` in the
-job lease. Only pushes to an enabled project's default branch qualify. Pull requests
-(even from trusted authors), tags, other branches, and batch jobs receive no upload target.
-Local runs have no lease and skip uploads.
+When upgrading, drain workers and stop old server instances before migrating.
+The migration drops a worker capability column that older servers read.
+Upgrade workers before resuming jobs so their upload requests include the lease ID.
 
-The worker checks the lease against the job, run, project, and ref. The upload target must
-match the project's configured cache. Once Garimpo accepts the job as successful, the
-worker looks for Nix outputs. If it finds any, it queries Garimpo for missing paths in
-their closure and streams those paths over its existing gRPC connection.
-Garimpo [checks access on each request](security-policy.md#garimpo-cache-uploads).
-The worker needs no separate cache token or endpoint. An upload failure appears in the
-worker log and leaves the job successful.
+Set the following on the Garimpo server. The example uses a private cluster service
+for workers and a separate HTTPS endpoint on the tailnet for developers.
 
-Before upgrading from Attic, remove the branch allowlist from `[nix]` in `ci.toml` and any
-inline CI overrides in `config_override_toml`. The worker rejects unknown fields. Remove
-the entire Attic option group under `services.garimpo-worker` before evaluating the updated
-NixOS or nix-darwin module.
+```sh
+CACHE_DIR=/var/lib/garimpo/cache
+CACHE_SOCKET=0.0.0.0:8082
+CACHE_URL=http://garimpo.default.svc.cluster.local:8082
+CACHE_MAX_BYTES=107374182400
+CACHE_MAX_AGE_DAYS=14
+```
+
+Mount a persistent volume at `CACHE_DIR`. The server uses hard links and file locks
+on that volume. `CACHE_SOCKET` enables HTTP. Set `CACHE_URL` to the HTTP(S) origin
+reachable by **the Nix daemon** when binding a wildcard address or using a proxy.
+Otherwise Garimpo advertises the concrete listener address. Keep the cache listener
+private. Anyone who can reach it can read build outputs. Route the tailnet HTTPS
+endpoint to this listener, preserving `/cache/<name>/` and allowing GET and HEAD.
+Allow the daemon through network policy and restrict ingress to workers and the
+tailnet proxy.
+
+In [projects.toml](gitops-runbook.md#field-reference), set `cache = "main"` under
+`[defaults]` or an individual project. An empty project value disables inheritance.
+A project allowed to publish can supply paths to all consumers of that cache.
+Daemon settings apply to every job on the host, including projects that disable
+uploads. Use separate Nix daemons and stores for mutually untrusted producers.
+Separate cache names alone cannot isolate paths already in the local store.
+
+### Workers and developers
+
+The first lease with an advertised cache creates the key if needed. You can also
+initialize a cache with `garimpo admin cache import main /nix/store/…`. Get the public
+key from `garimpo admin cache public-key main` on the server. Back up the database,
+sealing keys and cache volume together.
+
+The worker supplies the leased substituter and key to Nix in a job-specific
+`NIX_CONFIG`, including for pull requests. It keeps signature verification enabled.
+Use an authenticated private connection to the control plane. For a multi-user Nix
+daemon, also install the URL and public key on the daemon host so unprivileged
+workers can substitute. Both NixOS and nix-darwin worker modules support this.
+
+```nix
+services.garimpo-worker.caches = [
+  {
+    url = "https://cache.example.ts.net/cache/main";
+    publicKey = "main:<base64 from the server>";
+  }
+];
+```
+
+For a standalone daemon or developer machine, add these settings to `nix.conf` with
+the appropriate reachable URL and the same public key, then restart the daemon.
+
+```ini
+extra-substituters = https://cache.example.ts.net/cache/main
+extra-trusted-public-keys = main:<base64 from the server>
+```
+
+Verify a published store path on a second machine with
+`nix copy --from https://cache.example.ts.net/cache/main /nix/store/…`.
+Check the endpoint with `curl -fsS https://cache.example.ts.net/cache/main/nix-cache-info`.
+
+### Publication and cleanup
+
+An enabled project grants uploads on pushes to its default branch and any explicitly
+listed `cache_push_branches`. Tags, pull requests, batch jobs and local runs cannot
+publish. Once a command succeeds, the worker discovers Nix outputs, queries the cache
+for missing closure paths, and streams only those NARs over gRPC while renewing its
+lease. Garimpo [checks the lease](security-policy.md#garimpo-cache-uploads) and
+publishes staged paths in the successful job completion transaction. An upload
+failure appears in the worker log and leaves the command result intact.
+
+Garimpo checks retention at startup and hourly. The defaults above expire NARs after
+14 days without a download or successful publication and evict least recently used
+NARs above 100 GiB of compressed data. Identical NARs count once across caches.
+Active uploads and each project's newest successful default-branch cache closure
+are protected, even if all paths were cache hits. Rerunning a job keeps the previous
+closure pinned until a successful replacement. Protected data can exceed the limit.
+Allow extra space for it and for in-flight transfers. Evicting a dependency removes
+the narinfos that require it. Each pass deletes up to 65,536 tracked NAR files and
+also checks the disk for files left by interrupted transfers or failed commits.
 
 ## Container image (`.#workerImage`)
 
@@ -40,7 +107,7 @@ Every file shipped by the image lives outside `/nix/store` (`includeStorePaths =
 - `/usr/bin/garimpo-worker` — statically linked musl binary (`<arch>-unknown-linux-musl`, `-C target-feature=+crt-static`), default `Entrypoint`.
 - `/usr/bin/git` and `/usr/libexec/git-core/git-remote-http` (plus relative symlinks `git-remote-https -> git-remote-http` and `git-upload-pack -> ../../bin/git`) — statically linked musl `git` built with `RUNTIME_PREFIX=YesPlease` against static `curlMinimal` + OpenSSL, so `git` resolves `libexec/git-core` and `share/git-core/templates` relative to `/usr/bin/git` with no `/nix/store` references.
 - `/etc/ssl/certs/ca-bundle.crt` (regular file, plus symlink `ca-certificates.crt -> ca-bundle.crt`) — Mozilla CA bundle copied into the image rather than symlinked into `/nix/store`.
-- `/etc/nix/nix.conf` — regular file setting `experimental-features = nix-command flakes`, because `garimpo-worker` clears child job environments (`ScrubbedEnv`) and does not forward `NIX_CONFIG`.
+- `/etc/nix/nix.conf` — regular file setting `experimental-features = nix-command flakes`, because `garimpo-worker` clears child job environments (`ScrubbedEnv`) and does not forward the host’s `NIX_CONFIG`.
 - Default `User`: `65532:65532` (non-root). Deployments override this when the Nix daemon's `allowed-users` requires a specific UID (such as `1001` on `homelab-2`).
 - Default `Env`:
   - `HOME=/var/lib/garimpo-worker`
@@ -67,7 +134,7 @@ Prerequisites on `homelab-2`:
   ```
 - Seal a pairing token into Secret `garimpo-worker-pairing` (key `pairing-token`). For private repositories without per-job clone tokens, pass `--github-token-file /secrets/github-token` as well.
 - Ensure `netpol.yaml` denies all ingress and allows egress only to DNS, `garimpo:50051`,
-  and public `:443` (GitHub and `cache.nixos.org`).
+  the configured cache listener, and public `:443` (GitHub and `cache.nixos.org`).
 
 ```yaml
 apiVersion: apps/v1

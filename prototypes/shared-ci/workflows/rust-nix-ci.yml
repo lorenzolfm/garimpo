@@ -12,8 +12,6 @@
 # - Draft PRs run CI unless the caller sets `skip_draft_prs: true`. A skipped job
 #   passes required checks, so a caller that sets it MUST include `ready_for_review`
 #   in `on.pull_request.types`, or un-drafting leaves the PR mergeable without CI.
-# - Attic authentication and cache pushes are gated to trusted pushes to
-#   `refs/heads/main`, keeping pull requests read-only against Attic.
 # - `dev lint` on a push compares with the tip the push moved from, so every
 #   commit a fast-forward brings in is linted. The checkout stays at depth 2 and
 #   only that one commit is fetched, at depth 1, with the job token passed to git
@@ -52,18 +50,6 @@ on:
         description: Parallel nix-eval-jobs worker count (>= 1)
         type: number
         default: 4
-      attic_cache:
-        description: >-
-          Optional Attic cache name for nix-fast-build --attic-cache
-          (trusted pushes to refs/heads/main only)
-        type: string
-        default: ""
-      attic_endpoint:
-        description: >-
-          Optional Attic server URL for trusted pushes to refs/heads/main
-          (requires attic_cache; leave empty if runner sets ATTIC_ENDPOINT or local auth)
-        type: string
-        default: ""
       skip_cached:
         description: Skip derivations already present in configured binary caches
         type: boolean
@@ -109,12 +95,6 @@ on:
         description: Timeout for the main Nix CI job (>= 1)
         type: number
         default: 30
-    secrets:
-      ATTIC_TOKEN:
-        description: >-
-          Optional Attic push token for trusted pushes to refs/heads/main only
-          (only needed if runner does not have local auth)
-        required: false
 
 jobs:
   # Defense in depth: the self-hosted runner dispatcher MUST also verify
@@ -158,17 +138,11 @@ jobs:
           SELF_HOSTED_RUNNER: ${{ inputs.self_hosted_runner }}
           EVAL_WORKERS: ${{ inputs.eval_workers }}
           TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
-          ATTIC_CACHE: ${{ inputs.attic_cache }}
-          ATTIC_ENDPOINT: ${{ inputs.attic_endpoint }}
           CHECK_MIGRATIONS_GROW: ${{ inputs.check_migrations_grow }}
           MIGRATIONS_EXCLUDE_GLOBS: ${{ inputs.migrations_exclude_globs }}
           IMAGE_SMOKE_OUTPUT: ${{ inputs.image_smoke_output }}
           IMAGE_SMOKE_SCRIPT: ${{ inputs.image_smoke_script }}
           TRUSTED_ACTOR: ${{ inputs.trusted_actor }}
-          ACTOR: ${{ github.actor }}
-          TRIGGERING_ACTOR: ${{ github.triggering_actor }}
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
         run: |
           set -euo pipefail
           if [[ -n "$SELF_HOSTED_RUNNER" ]]; then
@@ -184,22 +158,6 @@ jobs:
           if [[ ! "$TIMEOUT_MINUTES" =~ ^[1-9][0-9]*$ ]]; then
             echo "timeout_minutes must be a positive integer, got: $TIMEOUT_MINUTES" >&2
             exit 1
-          fi
-          if [[ -n "$ATTIC_CACHE" ]]; then
-            if [[ "$ATTIC_CACHE" =~ [[:space:]] || "$ATTIC_CACHE" == -* ]]; then
-              echo "attic_cache must not contain whitespace or start with '-': $ATTIC_CACHE" >&2
-              exit 1
-            fi
-          fi
-          if [[ -n "$ATTIC_ENDPOINT" ]]; then
-            if [[ -z "$ATTIC_CACHE" ]]; then
-              echo "attic_endpoint is set without attic_cache" >&2
-              exit 1
-            fi
-            if [[ ! "$ATTIC_ENDPOINT" =~ ^https?://[^[:space:]]+$ ]]; then
-              echo "attic_endpoint must be an http(s) URL without whitespace" >&2
-              exit 1
-            fi
           fi
           if [[ -n "$MIGRATIONS_EXCLUDE_GLOBS" && "$CHECK_MIGRATIONS_GROW" != "true" ]]; then
             echo "migrations_exclude_globs is set while check_migrations_grow is false" >&2
@@ -225,12 +183,6 @@ jobs:
           trust_mode="github-hosted"
           if [[ "$TRUSTED_SELF_HOSTED" == "true" ]]; then
             trust_mode="self-hosted-read-only"
-            if [[ "$EVENT_NAME" == "push" && "$REF" == "refs/heads/main" ]]; then
-              if [[ "${ACTOR,,}" == "${TRUSTED_ACTOR,,}"
-                && "${TRIGGERING_ACTOR,,}" == "${TRUSTED_ACTOR,,}" ]]; then
-                trust_mode="self-hosted-attic-push"
-              fi
-            fi
           fi
           echo "trust_mode=$trust_mode" >> "$GITHUB_OUTPUT"
 
@@ -276,37 +228,6 @@ jobs:
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 4G
 
-      - name: Authenticate Attic (optional)
-        id: attic-auth
-        if: >-
-          ${{ steps.validate.outputs.trust_mode == 'self-hosted-attic-push'
-          && inputs.attic_cache != '' }}
-        env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-          INPUT_ATTIC_ENDPOINT: ${{ inputs.attic_endpoint }}
-        run: |
-          set -euo pipefail
-          endpoint="${INPUT_ATTIC_ENDPOINT:-${ATTIC_ENDPOINT:-}}"
-          if [[ -z "$ATTIC_TOKEN" ]]; then
-            if [[ -n "$endpoint" ]]; then
-              echo "No ATTIC_TOKEN provided; assuming runner-local Attic auth."
-            fi
-            exit 0
-          fi
-          if [[ -z "$endpoint" ]]; then
-            echo "ATTIC_TOKEN is set without attic_endpoint input or runner ATTIC_ENDPOINT" >&2
-            exit 1
-          fi
-          if [[ ! "$endpoint" =~ ^https?://[^[:space:]]+$ ]]; then
-            echo "attic_endpoint must be an http(s) URL without whitespace, got: $endpoint" >&2
-            exit 1
-          fi
-          if ! command -v attic >/dev/null 2>&1; then
-            echo "attic binary not found on runner PATH" >&2
-            exit 1
-          fi
-          attic login --set-default -- ci "$endpoint" "$ATTIC_TOKEN"
-
       - name: Migrations only grow
         if: >-
           ${{ !cancelled()
@@ -348,14 +269,11 @@ jobs:
           && steps.validate.outcome == 'success'
           && steps.checkout.outcome == 'success'
           && (steps.nix-check.outputs.installed == 'true' || steps.nix-install.outcome == 'success')
-          && steps.attic-auth.outcome != 'failure' }}
+          }}
         env:
           NIX_CI_FLAKE: ${{ inputs.nix_ci_flake }}
           EXTRA_OUTPUTS: ${{ inputs.extra_outputs }}
           EVAL_WORKERS: ${{ inputs.eval_workers }}
-          ATTIC_CACHE: >-
-            ${{ steps.validate.outputs.trust_mode == 'self-hosted-attic-push'
-            && inputs.attic_cache || '' }}
           SKIP_CACHED: ${{ inputs.skip_cached }}
         run: |
           set -euo pipefail
@@ -368,9 +286,6 @@ jobs:
             args+=(--extra-output "$out")
           done
           set +f
-          if [[ -n "$ATTIC_CACHE" ]]; then
-            args+=(--attic-cache "$ATTIC_CACHE")
-          fi
           if [[ "$SKIP_CACHED" == "true" ]]; then
             args+=(--skip-cached)
           fi

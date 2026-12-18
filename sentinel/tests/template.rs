@@ -1,13 +1,13 @@
-const ATTIC_POOL: &str = "\u{1b}[2m2026-12-12T20:26:42.889348Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \
-     \u{1b}[2mattic_server::error\u{1b}[0m\u{1b}[2m:\u{1b}[0m Database error: Failed to acquire \
+const VAULT_POOL: &str = "\u{1b}[2m2026-12-12T20:26:42.889348Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \
+     \u{1b}[2matlas_server::error\u{1b}[0m\u{1b}[2m:\u{1b}[0m Database error: Failed to acquire \
      connection from pool: Connection pool timed out: Connection pool timed out\n";
 
-const ATTIC_SLOW_1: &str = "\u{1b}[2m2026-12-12T20:26:42.889374Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \
+const VAULT_SLOW_1: &str = "\u{1b}[2m2026-12-12T20:26:42.889374Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \
      \u{1b}[2mtower_http::trace::on_failure\u{1b}[0m\u{1b}[2m:\u{1b}[0m response failed \
      \u{1b}[3mclassification\u{1b}[0m\u{1b}[2m=\u{1b}[0mStatus code: 500 Internal Server Error \
      \u{1b}[3mlatency\u{1b}[0m\u{1b}[2m=\u{1b}[0m171521 ms\n";
 
-const ATTIC_SLOW_2: &str = "\u{1b}[2m2026-12-12T20:25:19.058840Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \
+const VAULT_SLOW_2: &str = "\u{1b}[2m2026-12-12T20:25:19.058840Z\u{1b}[0m \u{1b}[31mERROR\u{1b}[0m \
      \u{1b}[2mtower_http::trace::on_failure\u{1b}[0m\u{1b}[2m:\u{1b}[0m response failed \
      \u{1b}[3mclassification\u{1b}[0m\u{1b}[2m=\u{1b}[0mStatus code: 500 Internal Server Error \
      \u{1b}[3mlatency\u{1b}[0m\u{1b}[2m=\u{1b}[0m30001 ms\n";
@@ -15,27 +15,27 @@ const ATTIC_SLOW_2: &str = "\u{1b}[2m2026-12-12T20:25:19.058840Z\u{1b}[0m \u{1b}
 #[test]
 fn clean_strips_ansi_colours_and_the_leading_timestamp() {
     assert_eq!(
-        sentinel::template::clean(ATTIC_POOL),
-        "ERROR attic_server::error: Database error: Failed to acquire connection from pool: \
+        sentinel::template::clean(VAULT_POOL),
+        "ERROR atlas_server::error: Database error: Failed to acquire connection from pool: \
          Connection pool timed out: Connection pool timed out"
     );
 }
 
 #[test]
 fn two_slow_requests_share_one_template() {
-    let first = sentinel::template::template(ATTIC_SLOW_1);
+    let first = sentinel::template::template(VAULT_SLOW_1);
     assert_eq!(
         first,
         "ERROR tower_http::trace::on_failure: response failed classification=Status code: <num> \
          Internal Server Error latency=<num> ms"
     );
-    assert_eq!(first, sentinel::template::template(ATTIC_SLOW_2));
+    assert_eq!(first, sentinel::template::template(VAULT_SLOW_2));
 }
 
 #[test]
 fn identifiers_are_masked_by_shape() {
     let cases = [
-        ("pod attic-5f7f8b676b-wkbqw failed", "pod attic-<hex>-wkbqw failed"),
+        ("pod atlas-5f7f8b676b-wkbqw failed", "pod atlas-<hex>-wkbqw failed"),
         ("request 550e8400-e29b-41d4-a716-446655440000 done", "request <uuid> done"),
         ("addr 10.0.0.12:8080 refused", "addr <num> refused"),
         ("took 250ms then 3s", "took <num>ms then <num>s"),
@@ -64,7 +64,7 @@ fn invisible_and_control_characters_never_survive() {
 
 #[test]
 fn clustering_ranks_templates_by_count_and_keeps_one_example() {
-    let lines = [ATTIC_SLOW_1, ATTIC_POOL, ATTIC_SLOW_2, ATTIC_POOL, ATTIC_POOL, ""];
+    let lines = [VAULT_SLOW_1, VAULT_POOL, VAULT_SLOW_2, VAULT_POOL, VAULT_POOL, ""];
     let ranked = sentinel::template::cluster(lines, 5);
     assert_eq!(ranked.len(), 2);
     assert_eq!(ranked[0].count(), 3);
