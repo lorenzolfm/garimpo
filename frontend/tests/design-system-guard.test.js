@@ -100,8 +100,6 @@ const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "routes/runs/+page.svelte": 2,
   "routes/runs/[id]/+page.svelte": 11,
   "routes/schedule/+page.svelte": 6,
-  "routes/sentinel/+page.svelte": 7,
-  "routes/sentinel/[fingerprint]/+page.svelte": 5,
 });
 
 /**

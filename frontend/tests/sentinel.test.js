@@ -285,12 +285,27 @@ describe("Sentinel inbox", () => {
     action = { ...action, kind: 1 };
     const queued = await (await visit(findingPath)).text();
     assert.match(queued, /Queued for GitHub/);
-    assert.doesNotMatch(queued, /name="password"/);
+    assert.doesNotMatch(queued, /id="file-issue"/);
     action = { ...action, status: 4 };
     const failed = await (await visit(findingPath)).text();
     assert.match(failed, /GitHub issue filing failed/);
-    assert.match(failed, /name="password"/);
+    assert.match(failed, /id="file-issue"/);
+    assert.match(failed, /<span aria-hidden="true"[^>]*>▶<\/span>\s*File issue/);
     assert.doesNotMatch(failed, /Queued for GitHub/);
+  });
+
+  it("renders StatusBadge chips, accessible mute triggers, and CopyButton on detail", async () => {
+    const inbox = await (await visit("/sentinel")).text();
+    assert.match(inbox, /border-status-error-border[^>]*>[\s\S]*?>Critical</);
+    assert.match(inbox, /border-status-warning-border[^>]*>[\s\S]*?>Held</);
+    assert.match(inbox, /aria-label="Mute Missed jobs"/);
+
+    const detail = await (await visit(findingPath)).text();
+    assert.match(detail, /border-status-error-border[^>]*>[\s\S]*?>Critical</);
+    assert.match(detail, /border-status-warning-border[^>]*>[\s\S]*?>Held</);
+    assert.match(detail, /Copy evidence/);
+    assert.match(detail, /role="status"[^>]*aria-live="polite"/);
+    assert.match(detail, /<span aria-hidden="true"[^>]*>▶<\/span>\s*File issue/);
   });
 
   it("requires a mute reason and shows the updated finding", async () => {
@@ -304,13 +319,33 @@ describe("Sentinel inbox", () => {
   it("accepts 256 Unicode characters in a mute reason", async () => {
     const reason = "🛠".repeat(256);
     const inbox = await (await visit("/sentinel")).text();
-    assert.match(inbox, /name="reason"[^>]*maxlength="512"/);
+    assert.match(inbox, /name="reason"[^>]*maxlength="256"/);
     assert.equal(
       (await visit("/sentinel?/mute", { fingerprint, reason: reason + "x" })).status,
       400,
     );
     assert.equal((await visit("/sentinel?/mute", { fingerprint, reason })).status, 200);
     assert.equal(finding.muteReason, reason);
+  });
+
+  it("maps Sentinel severity, state, and query helpers consistently", async () => {
+    const helpers = await vite.ssrLoadModule("/src/lib/sentinel.ts");
+    assert.deepEqual(helpers.severityBadge("critical"), { tone: "error", label: "Critical" });
+    assert.deepEqual(helpers.severityBadge("warning"), { tone: "warning", label: "Warning" });
+    assert.deepEqual(helpers.severityBadge("info"), { tone: "info", label: "Info" });
+    assert.deepEqual(helpers.stateBadge("held"), { tone: "warning", label: "Held" });
+    assert.deepEqual(helpers.stateBadge("open"), { tone: "info", label: "Open" });
+    assert.deepEqual(helpers.stateBadge("closed completed"), {
+      tone: "ok",
+      label: "Closed as completed",
+    });
+    assert.deepEqual(helpers.stateBadge("muted"), { tone: "neutral", label: "Muted" });
+    assert.equal(helpers.buildSentinelUrl({}), "/sentinel");
+    assert.equal(
+      helpers.buildSentinelUrl({ state: "held", severity: "warning" }),
+      "/sentinel?state=held&severity=warning",
+    );
+    assert.equal(helpers.countCodePoints("🛠".repeat(3)), 3);
   });
 
   it("shows the sweep tally, probe failures and individual plan actions", async () => {
