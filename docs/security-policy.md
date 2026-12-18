@@ -11,7 +11,9 @@ Related tracking: [`lorenzolfm/garimpo#4`](https://github.com/lorenzolfm/garimpo
 ### Hard Invariants
 
 1. **Zero untrusted execution on self-hosted machines:** CI jobs on `homelab-2` (or any future self-hosted worker, including `garimpo` / `nixos` / `macbook`) **must never** execute code from a fork pull request. All fork PRs on public repositories (`elo`, `serialmint`, `garimpo`, `lune`, `nixos`, `wt`, etc.) must run exclusively on free GitHub-hosted `ubuntu-latest` runners. Same-repo events (`push`, `workflow_dispatch`, `schedule`, and same-repo `pull_request` where `head.repo.full_name == github.repository`) may use `homelab-2` regardless of actor (including repo-authorized bots such as `google-labs-stitch`) while `lorenzolfm` is the sole human contributor ([`#204`](https://github.com/lorenzolfm/garimpo/issues/204), [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704)); once other people contribute, [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks introducing a declared per-repo actor allowlist.
-2. **Zero host or cluster secret exposure:** Runner environments must never mount or access host/infrastructure secrets (`sops` age keys, SSH keys, cluster-admin `kubeconfig`, Tailscale admin/auth keys, long-lived GitHub PATs / App private keys, or unrestricted Attic push tokens).
+2. **Zero host or cluster secret exposure.** Keep infrastructure secrets out of runner
+   environments, including `sops` age keys, SSH keys, cluster-admin `kubeconfig`, Tailscale
+   admin/auth keys, long-lived GitHub PATs, App private keys, and cache signing keys.
 3. **No single layer is trusted alone:** Workflow YAML is attacker-controlled on pull requests. Every boundary must fail closed independently across four active layers (plus a fifth microVM layer if third-party execution is ever reconsidered).
 
 ### Defense-in-Depth Architecture
@@ -44,10 +46,26 @@ flowchart TD
 | Maintainer clicks "Approve and run" or "Re-run" on a fork PR | `github.actor` / `sender.login` becomes `lorenzolfm` while running untrusted fork code | Layer 2 (`head.repo.full_name == github.repository`), Layer 3 (`workflow_run.head_repository.id == repository.id` + same-repo PR check) |
 | Workflow uses `pull_request_target`, `issue_comment`, or `workflow_run` | Bypasses `github.event_name != 'pull_request'` checks; executes untrusted code with repo secrets | Layer 2 (explicit event allowlist + ban on dangerous triggers), Layer 3 (event allowlist on `workflow_run.event`) |
 | `generate-jitconfig` queued-job race on a shared repo label | An untrusted queued job steals a JIT runner spawned for a concurrent trusted job | Layer 1 (blocks untrusted runs from queuing), Layer 3 (pre-spawn check refuses/cancels when untrusted queued runs exist) |
-| Secret exfiltration from inside a running CI job | Compromise of GitHub PAT, Attic cache, k8s cluster, or Tailscale tailnet | Layer 4 (no PAT/App key mounted in runner pod; `automountServiceAccountToken: false`; read-only Attic on PRs) |
+| Secret theft in CI | GitHub or cluster compromise | No PAT, App key or service account token |
 | Lateral movement from runner pod to LAN, cluster services, or Tailscale | Access to Bitcoin/LND, Postgres, Immich, Jellyfin, or `homelab-2` LAN | Layer 4 (Calico `NetworkPolicy` blocking RFC1918 + `100.64.0.0/10` + `169.254.0.0/16`, allowing only DNS, Attic `:8080`, and public HTTPS `:443`) |
 | Resource exhaustion / DoS on `homelab-2` (fork bombs, disk fill, parallel flood) | Starves homelab services or fills `/mnt/data` NVMe | Layer 2 (`concurrency` + `timeout-minutes`), Layer 3 (global & per-repo concurrency caps), Layer 4 (pod CPU/RAM/`ephemeral-storage` limits, lower `PriorityClass`, `activeDeadlineSeconds`) |
-| Binary cache poisoning via Attic | Backdoored NARs served to `nixos` workstation and CI builds | Layer 4 (Attic push token never mounted in runner pod env; only passed on `push` to `main`, never on `pull_request`) |
+| Binary cache poisoning | Tainted build outputs | [Restrict uploads](#garimpo-cache-uploads) |
+
+### Garimpo cache uploads
+
+Garimpo signs its own Nix cache on the server. Only a push to an enabled project's default
+branch can grant a worker a cache target in its [job lease](worker.md#binary-cache-uploads).
+Pull requests never qualify, even from trusted authors. Neither a self-hosted runner label
+nor a workflow secret grants write access.
+
+For both `QueryMissingPaths` and `UploadNar`, Garimpo verifies that the requesting worker
+completed the job successfully, the run still qualifies, and the requested cache matches
+the project's configuration. Keep cache signing keys and upload credentials out of job
+environments.
+
+Garimpo workers upload over their existing gRPC connection. The Attic network rules below
+cover Homelab GitHub Actions runners for repositories that use that separate service.
+For those repositories, keep PR access read-only and restrict writes to pushes to `main`.
 
 ---
 
@@ -204,10 +222,10 @@ jobs:
 
 #### Option C: `if:` Guard for Self-Hosted-Only Jobs (No `ubuntu-latest` Fallback)
 
-Use this `if:` guard on jobs that **must not** run on `ubuntu-latest` and must be skipped completely on untrusted/fork PRs (for example, pushing to LAN Attic or interacting with homelab infrastructure):
+For a deployment that requires Homelab access, restrict the job to pushes to `main`.
 
 ```yaml
-  push-attic-cache:
+  deploy-homelab:
     timeout-minutes: 15
     if: >-
       github.event_name == 'push' &&
@@ -215,7 +233,7 @@ Use this `if:` guard on jobs that **must not** run on `ubuntu-latest` and must b
     runs-on: [self-hosted, linux, x64, homelab-2]
 ```
 
-If a self-hosted-only job must also run on trusted same-repo PRs (never pushing shared cache secrets):
+For jobs safe to run on same-repo PRs, use the broader event allowlist below.
 
 ```yaml
     if: >-
@@ -234,7 +252,8 @@ If a self-hosted-only job must also run on trusted same-repo PRs (never pushing 
 2. **Least-privilege `GITHUB_TOKEN`:** Declare top-level `permissions: { contents: read }` in every workflow; elevate per-job only when strictly required.
 3. **Anti-DoS concurrency & timeouts:** Every workflow must set `concurrency:` with `cancel-in-progress: ${{ github.event_name == 'pull_request' }}` and an explicit `timeout-minutes:` (e.g., `15`–`30` min for PR checks).
 4. **Pin third-party Actions by full commit SHA:** Pin external `uses:` references to 40-character commit SHAs (with a version comment), not mutable tags (`@v4`).
-5. **Attic token scoping:** Pulls from Attic are unauthenticated/read-only. Only pass `ATTIC_TOKEN` on `push` to `main` (never on `pull_request`), so a PR cannot poison cached NARs.
+5. **Cache writes.** Keep PR jobs read-only on shared caches. Garimpo workers handle uploads
+   after job completion without a workflow login or push step.
 
 ---
 
@@ -467,7 +486,7 @@ Runner pods on `homelab-2` **must never** have access to:
 - Container runtime sockets (`/var/run/docker.sock`, `/run/containerd/containerd.sock`)
 - Long-lived GitHub PATs or GitHub App private keys
 - Host root filesystem paths (`/`, `/etc`, `/var`, `/home`) — only dedicated runner volumes (`_work` `emptyDir`, isolated Nix store PVC/path)
-- Attic push tokens (`ATTIC_TOKEN`) in the runner container environment (if Attic pushes are ever performed from CI, pass a cache-scoped JWT only in `push` to `main` workflow secrets, never as a pod-level secret available to PR jobs)
+- Cache signing keys or persistent cache write tokens
 
 ### Hardened Ephemeral Runner Pod Spec (Target for `homelab#520`)
 
@@ -518,8 +537,6 @@ spec:
                 secretKeyRef:
                   name: runner-jit-<job-id> # Single-use JIT config with ownerReferences -> Job
                   key: jitconfig
-            - name: ATTIC_ENDPOINT
-              value: http://attic.default.svc.cluster.local:8080
           # actions/runner reads ACTIONS_RUNNER_INPUT_JITCONFIG directly from env and strips
           # ACTIONS_RUNNER_INPUT_* before spawning job steps. Never pass --jitconfig on argv,
           # as command-line arguments are readable by child steps via /proc/1/cmdline.
@@ -693,7 +710,7 @@ If we ever decide to run **third-party / fork PRs** on self-hosted hardware (for
    - Zero secrets injected into untrusted fork jobs.
 4. **Operational tradeoffs:**
    - Running `microvm.nix` directly on `homelab-2` sits outside the existing k8s/ArgoCD deployment pipeline (or requires integrating Kata Containers into k8s containerd on `homelab-2`).
-   - New build outputs produced inside an untrusted microVM are discarded on VM teardown (intentionally — untrusted PR outputs must never be uploaded to Attic).
+   - Discard untrusted build outputs on teardown. Never publish them to a shared cache.
 
 ### Decision
 

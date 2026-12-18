@@ -6,6 +6,13 @@
 - **Scope:** `elo`, `serialmint`, `garimpo`, `scaffold`, `lune`, `pg-state-machine`, `wt`
 - **Related Issues:** `#1` (private billing unblock), `#2` (quick workflow fixes), `#3` (`garimpo` nightly fuzz/mutants), `#4` (runner security policy), `#5` (`homelab-2` self-hosted runners), `#7` (off-hours desktop & `lune` multi-arch)
 
+> **Garimpo today.** This proposal records the shared CI design from December 2026.
+> Garimpo now runs PR checks and [hosts its own signed Nix cache](worker.md#binary-cache-uploads).
+> Only successful builds on pushes to the project's default branch can populate it. The job
+> lease authorizes the worker to upload missing paths. The GitHub-hosted fallback in
+> [ci.yml](../.github/workflows/ci.yml) caches the Nix store separately. Attic references
+> below describe Homelab infrastructure, other repositories, and the shared CI prototype.
+
 ---
 
 ## 1. Context & Hard Constraints
@@ -76,7 +83,7 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 
 | Dimension | Option 1: Reusable GHA Workflows + Shared Nix CI Flake (`lorenzolfm/nix-ci`) | Option 2: `buildbot-nix` on `homelab-2` | Option 3: Custom Nix-Native Daemon in `garimpo` (`nix-fast-build` + Checks API) |
 |---|---|---|---|
-| **Fits `homelab-2` k8s + Argo CD + PSS `restricted`?** | **High** — Reuses Issue #5 ephemeral/JIT k8s GHA runners with warm `/nix/store` + LAN Attic; zero new stateful services. | **Poor** — Maintained as a NixOS module (`services.buildbot-nix.*`); `homelab-2` is Ubuntu/Debian kubeadm k8s. Requires custom containerization or breaking GitOps with host systemd, plus Buildbot DB + worker fleet. | **Medium** — `garimpo` already runs on `homelab-2` (Rust + Postgres + k8s `batch/v1` Jobs), **but** conflicts with `garimpo`'s zero-egress (`garimpo-job-deny`) isolation model (PR CI needs GitHub, `cache.nixos.org`, Attic, RustSec, Docker). |
+| **Fit on `homelab-2`** | High (JIT runners) | Poor (NixOS module) | Medium (batch isolation) |
 | **Fork-PR Safety** | **Strong + Complete UX** — Same-repo non-fork events route to `homelab-2` (dropped the `lorenzolfm`-only actor gate in `#204`; `#203` tracks a multi-contributor allowlist); fork PRs fall back automatically to free GitHub-hosted `ubuntu-latest`. Defense-in-depth at repo setting + workflow + Issue #5 JIT dispatcher. | **Weak / Split-Brain** — Evaluates incoming PRs via `nix-eval-jobs` on self-hosted workers. Blocking forks leaves external PRs with **zero CI** unless you maintain a duplicate GHA workflow for forks. | **Strong on homelab, Split-Brain on forks** — Rust webhook handler easily rejects forks before creating k8s Jobs, **but** external fork PRs still require a duplicate GHA workflow to get CI feedback. |
 | **Impure / Docker / GHCR / Multi-Arch Coverage** | **100%** — One system runs `nix-fast-build` checks, `dev deny`, `dev lint --against HEAD^1`, Docker smoke tests, GHCR publish, weekly `security.yml` + `nixpkgs` auto-PRs, and `lune` macOS/iOS. | **~60% (Split-Brain)** — Only runs pure flake `checks.*` / `packages.*`. Every repo still needs GHA workflows for `dev deny`, `dev lint`, Docker smoke, GHCR push, `security.yml`, and `lune` macOS/iOS. | **~60% (Split-Brain)** — Same limitation unless you rebuild GitHub Actions features (Docker-in-Docker, GHCR auth, PR creation, macOS runners) inside `garimpo`. |
 | **Per-Repo YAML Boilerplate** | **~20–30 lines** per repo (down from 180–647 lines, **~88–92% reduction**); zero duplication of caching, routing, or Attic logic. | **0 lines** for pure Nix checks, **but** still 80–250+ lines per repo for impure steps + fork fallback. | **0 lines** for pure Nix checks, **but** still 80–250+ lines per repo for impure steps + fork fallback. |
@@ -96,7 +103,10 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 
 #### Why Not Option 3 (Custom `nix-fast-build` Daemon in `garimpo`)?
 `garimpo` is well-engineered for its actual job: **booked-slot, zero-egress (`garimpo-job-deny`) nightly fuzzing and full mutation sweeps** (Issue #3). Turning `garimpo` into a full PR CI engine creates three concrete problems:
-1. **Breaks `garimpo`'s security boundary.** `garimpo` intentionally blocks all network ingress/egress (including DNS) for runner `Job` pods and keeps its control plane strictly Tailscale-only (`https://garimpo.tail174781.ts.net`, no Funnel). PR CI requires public GitHub webhooks, outbound GitHub/cache/RustSec/Attic network access, and Docker/GHCR privileges — the exact opposite trust profile.
+1. **Conflicts with batch job isolation.** Garimpo blocks all network traffic, including DNS,
+   for batch runner pods. The proposed PR workflows need access to GitHub, Nix substituters,
+   RustSec, and Docker/GHCR. Garimpo's current CI workers use a separate gRPC connection
+   to upload build outputs without opening network access for batch pods.
 2. **Still doesn't eliminate GitHub Actions.** External fork PRs, Docker smoke tests, GHCR publish, `nixpkgs` auto-PRs, and `lune`'s macOS/iOS builds still stay on GHA, leaving two CI systems to maintain.
 3. **High opportunity cost.** Re-implementing GitHub App token rotation, webhook dedup/retry, merge-ref checkout, force-push Job cancellation, Check Run chunking, and re-run triggers delays fast PR CI by weeks and saddles a solo maintainer with a custom CI control plane.
 
@@ -144,7 +154,7 @@ All Rust + Nix repositories converge on a single, minimal flake interface (makin
 
 Because `lorenzolfm/nix-ci` is **public**, it must **never** contain:
 - Tailscale tailnet domains (`*.tail174781.ts.net`), OAuth client IDs, or homelab IPs (`10.0.1.x`).
-- Hardcoded Attic endpoints or public keys (configured directly in `/etc/nix/nix.conf` on `homelab-2` runners, or passed via GitHub repository/org Variables `vars.ATTIC_CACHE`).
+- Hardcoded binary cache endpoints or public keys.
 - Hardcoded internal runner labels (passed via `vars.SELF_HOSTED_RUNNER`, defaulting to `""` → `ubuntu-latest` so forks or external users calling the workflow always fall back cleanly).
 
 All reusable workflow references and third-party actions are **pinned by full 40-char commit SHA** (matching the existing convention in `pg-state-machine`, `scaffold`, `serialmint`, `garimpo`, and `lune`) and kept fresh via Renovate.
@@ -154,8 +164,18 @@ All reusable workflow references and third-party actions are **pinned by full 40
 | Layer | Enforcement | Threat Mitigated |
 |---|---|---|
 | **1. GitHub Repo Settings** (Issue #4) | Enable *"Require approval for all outside collaborators"* on every public repo (`elo`, `serialmint`, `garimpo`, `lune`, `wt`). | Blocks automatic workflow execution on external PRs before any job queues. |
-| **2. Workflow Routing** (`garimpo` / `lorenzolfm/nix-ci`) | In `garimpo` (updated in `#204`), `runs-on` routes to `fromJSON(vars.SELF_HOSTED_RUNNER)` **only on an explicit same-repo event allowlist**: `vars.SELF_HOSTED_RUNNER != '' && (github.event_name == 'push' \|\| github.event_name == 'workflow_dispatch' \|\| (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository))`; otherwise routes to `ubuntu-latest`. `scheduled-checks.yml` allowlists `schedule` or `workflow_dispatch`; Attic push stays gated to `push` on `refs/heads/main`. *(The reusable `prototypes/shared-ci` templates still enforce a single `trusted_actor` input, defaulting to `lorenzolfm`, for public multi-repo use; `#203` tracks a declared multi-contributor allowlist.)* | Ensures approved fork PRs, `pull_request_target`, and disallowed events automatically run on free, ephemeral GitHub-hosted VMs with zero homelab access. |
-| **3. Dispatcher & Runtime Isolation** (Issues #4, #5 & `homelab#704`) | Issue #5's `workflow_job` JIT webhook spawner independently verifies non-fork same-repo origin and an explicit event allowlist before calling `generate-jitconfig` (`lorenzolfm/homelab#704` dropped the `ALLOWED_ACTOR` gate in lockstep with `#204`); runner pods run non-root with Calico `NetworkPolicy` (GitHub + LAN Attic only, zero cluster/host secrets). | Prevents a malicious fork PR that edits `.github/workflows/ci.yml` from hijacking a self-hosted runner even if a maintainer clicks "Approve and run". |
+| **2. Workflow routing** | Allowlist self-hosted events | Keep fork PRs off the LAN |
+| **3. Dispatcher** | Verify event and origin before spawning a runner | Reject forged routing |
+
+Garimpo's `ci.yml` runs on pushes to `main` and manual dispatch. Its `scheduled-checks.yml`
+allows scheduled and manual runs. Neither workflow publishes to Garimpo's binary cache.
+The shared CI prototype separately checks `trusted_actor` for self-hosted jobs and falls
+back to GitHub-hosted runners for fork PRs.
+
+Before calling `generate-jitconfig`, the Homelab dispatcher checks the event allowlist and
+same-repo origin independently of workflow YAML (see `homelab#704`). The proposed GitHub
+Actions pods run as non-root users with Calico network policies and no host or cluster
+secrets. See the [runner security policy](security-policy.md) for the network rules.
 
 ---
 
@@ -208,7 +228,9 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 2. **Nested `::group::` bug caught under `GITHUB_ACTIONS=true`:** `nix-fast-build 2.1.0` automatically emits per-derivation `::group::✔ <attr> (0s)` / `::endgroup::` blocks when `GITHUB_ACTIONS=true`. Wrapping `nix-fast-build` in an outer `::group::` caused invalid nested groups in GHA; removed the outer wrapper so each check gets its own native foldable log section.
 3. **Single-derivation JSON report quirk:** When `--flake .#packages.x86_64-linux.default` targets a single derivation rather than an attrset, `nix-fast-build` emits `"attr": ""` in its JSON report. `nix-ci-run` normalizes empty `attr` back to its scope name (`packages.x86_64-linux.default`).
 4. **Deprecated `--no-link` flag:** `nix-fast-build 2.1.0` defaults to no out-links and warns on `--no-link`; omitted from `nix-ci-run`.
-5. **GitHub Actions static checks (`actionlint`):** Caught `secrets.ATTIC_TOKEN` inside a step `if:` expression (disallowed by GHA — moved check into bash `[[ -n "$ATTIC_TOKEN" ]]`) and non-standard `concurrency.queue: max` (replaced with `cancel-in-progress: false`).
+5. **GitHub Actions static checks (`actionlint`).** The prototype moved a secret check out
+   of a step's `if:` expression and into the shell. It also replaced `concurrency.queue: max`
+   with `cancel-in-progress: false`.
 
 ---
 

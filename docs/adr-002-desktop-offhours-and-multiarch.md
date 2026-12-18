@@ -57,12 +57,18 @@ Two separate capacity questions sit outside the core `homelab-2` PR CI build-out
 
 ## 3. Part A: `nixos` Desktop Policy & Off-Hours `garimpo` Worker
 
+Garimpo's [Nix binary cache](worker.md#binary-cache-uploads) accepts outputs from successful
+builds on pushes to the project's default branch. The job lease authorizes the upload.
+The off-hours fuzzing and mutation jobs proposed here receive no cache target. The Attic
+configuration in Part B belongs to `lune`'s separate multi-architecture workflow.
+
 ### 3.1 Hard Invariant: Zero Daytime PR CI on `nixos`
 
 - `nixos` will **never** register as a GitHub Actions self-hosted runner or `buildbot-nix` daytime worker.
 - Rationale:
   - PR CI triggers synchronously during Lorenzo's active coding hours, causing CPU/cache contention (`rust-analyzer`, compilers, browser, audio, video calls), fan acoustic spikes, and disk I/O jitter.
-  - `homelab-2` (always-on 24-core Intel i7, LAN-local to Attic on the same NVMe host) already delivers 1–3 min warm-store PR CI for `x86_64-linux` at $0/month (Issues #5 and #6).
+  - With a warm Nix store, the always-on 24-core Intel i7 on `homelab-2` already delivers
+    1–3 min PR CI for `x86_64-linux` at $0/month (Issues #5 and #6).
   - If `homelab-2` ever saturates for daytime PRs, the agreed escalation path in [audit-2026-12-12.md](audit-2026-12-12.md) is dedicated cloud hardware (Hetzner Server Auction), not degrading the workstation.
 
 ### 3.2 Evaluating Topology Options for an Off-Hours `garimpo` Worker

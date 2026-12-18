@@ -4,19 +4,23 @@
 
 ## Binary cache uploads
 
-Set `CACHE_DIR` on the server and choose a `cache` in
-[projects.toml](gitops-runbook.md#field-reference). Set `CACHE_SOCKET` on the server to serve
-the signed cache over HTTP.
+Garimpo hosts and signs its own Nix binary cache. Set `CACHE_DIR` on the server and choose a
+`cache` for the project in [projects.toml](gitops-runbook.md#field-reference). Use `cache = ""`
+to disable uploads for a project that inherits a default cache. Set `CACHE_SOCKET` on the
+server to serve the cache over HTTP.
 
-After Garimpo accepts a successful job on a push to the default branch, the worker queries
-Garimpo for missing paths in the build closure and streams them over its existing gRPC connection.
-The worker needs no separate cache token. Upload failures appear in the worker log and leave
-the job successful. Local runs have no lease and skip uploads.
+Only pushes to the project's default branch qualify. Garimpo authorizes uploads by naming
+the cache in the job lease. Pull requests (even from trusted authors), pushes to other
+branches, and batch jobs receive no cache target. Local runs have no lease and skip uploads.
 
-Before upgrading from Attic, remove `attic_push_branches` from the `[nix]` section of
-`ci.toml` and any inline CI overrides. The worker rejects unknown fields. Also remove
-`services.garimpo-worker.attic` from NixOS and nix-darwin configurations before evaluating
-the updated modules.
+The worker checks the lease against the job, project, and ref. Once Garimpo accepts the job
+as successful, the worker queries the cache for missing paths in the Nix output closure
+and streams only those paths over its existing gRPC connection. No separate cache token or
+worker-side endpoint is needed. Upload failures appear in the worker log and leave the job
+successful.
+
+When upgrading, remove old cache upload settings from `ci.toml`, inline CI overrides, and
+NixOS or nix-darwin worker configurations. The worker rejects unknown CI fields.
 
 ## Container image (`.#workerImage`)
 
