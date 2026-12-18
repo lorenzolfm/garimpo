@@ -244,9 +244,7 @@ let
     in
     gate.enable && path != null && lib.hasPrefix "/run/garimpo-worker/" path;
 
-  loadCredentials =
-    lib.optional (cfg.tokenFile != null) "token:${cfg.tokenFile}"
-    ++ lib.optional (cfg.attic.tokenFile != null) "attic-token:${cfg.attic.tokenFile}";
+  loadCredentials = lib.optional (cfg.tokenFile != null) "token:${cfg.tokenFile}";
 
   isNonRootUser = name: common.isUnixName name && name != "root";
 
@@ -933,7 +931,6 @@ in
             pkgs.git
             pkgs.coreutils
           ]
-          ++ lib.optional (cfg.attic.endpoint != null) pkgs.attic-client
           ++ lib.optional (
             gate.enable && (customGateExecutable == null || hasBuiltinGateChecks)
           ) builtinGateScript

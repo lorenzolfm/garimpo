@@ -74,7 +74,6 @@ let
       pkgs.git
       pkgs.coreutils
     ]
-    ++ lib.optional (cfg.attic.endpoint != null) pkgs.attic-client
     ++ cfg.extraPackages;
 
   packageBinPath = lib.makeBinPath pathEntries;
