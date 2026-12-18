@@ -2314,3 +2314,337 @@ esac
     shutdown.cancel();
     worker_task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mutation_allow_overrun_outlasts_window_and_force_kill_preserves_partial_outcomes() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut schedules = crate::proto::schedules_service_client::SchedulesServiceClient::connect(
+        served.grpc_url.clone(),
+    )
+    .await
+    .unwrap();
+    let (_, token) = super::schedules_tests::create_admin_session(&served).await;
+    let (project, _) = setup_fuzz_project(&mut projects).await;
+    let config = include_str!("../../garimpo.toml")
+        .replace("slug = \"garimpo\"", "slug = \"fuzzdemo\"")
+        .replace("github.com/lorenzolfm/garimpo", "github.com/lorenzolfm/fuzzdemo");
+    projects
+        .sync_project_config(crate::proto::SyncProjectConfigRequest {
+            slug: project.slug.clone(),
+            config_toml: config,
+        })
+        .await
+        .unwrap();
+
+    let temp = TempDir::new("mutation-overrun");
+    let binary = temp.path().join("podman");
+    write_executable(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+root=$(dirname "$0")
+case "$1" in
+  run)
+    printf '%s\n' "$*" > "$root/args"
+    for arg in "$@"; do
+      case "$arg" in GARIMPO_RUN_ID=*) id=${arg#*=} ;; esac
+    done
+    printf '%s' "$id" > "$root/current_run_id"
+    dir="$root/data/projects/fuzzdemo/reports/$id"
+    mkdir -p "$dir/diff"
+    printf '%s\n' '-a + b' '+a - b' > "$dir/diff/add.diff"
+    cp "$root/inventory" "$dir/mutants.json"
+    if ! test -f "$root/flush_on_stop"; then
+      cp "$root/results" "$dir/outcomes.json"
+    fi
+    touch "$root/ready"
+    ;;
+  inspect)
+    if test -f "$root/keep_running"; then
+      echo 'running|0|false'
+    else
+      echo 'exited|2|false'
+    fi
+    ;;
+  stop)
+    id=$(cat "$root/current_run_id")
+    dir="$root/data/projects/fuzzdemo/reports/$id"
+    cp "$root/results" "$dir/outcomes.json"
+    touch "$root/stopped"
+    ;;
+esac
+"#,
+    );
+
+    let full_results = serde_json::json!({
+        "outcomes": [
+            {"scenario": "Baseline", "summary": "Success"},
+            {
+                "scenario": {
+                    "Mutant": {
+                        "file": "src/lib.rs",
+                        "function": "add",
+                        "replacement": "-",
+                        "span": {
+                            "start": {"line": 1, "column": 2},
+                            "end": {"line": 1, "column": 3}
+                        }
+                    }
+                },
+                "summary": "CaughtMutant"
+            },
+            {
+                "scenario": {
+                    "Mutant": {
+                        "file": "src/lib.rs",
+                        "function": "add",
+                        "replacement": "*",
+                        "span": {
+                            "start": {"line": 1, "column": 2},
+                            "end": {"line": 1, "column": 3}
+                        }
+                    }
+                },
+                "summary": "MissedMutant",
+                "diff_path": "diff/add.diff"
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(temp.path().join("results"), &full_results).unwrap();
+    std::fs::write(temp.path().join("inventory"), "[{},{}]").unwrap();
+    std::fs::write(temp.path().join("keep_running"), "").unwrap();
+
+    let (shutdown, worker_task) = start_worker(
+        &mut control,
+        &served.grpc_url,
+        "mut-overrun-worker",
+        &temp.path().join("state"),
+        temp.path(),
+        Some(garimpo_worker::options::BatchConfig {
+            backend: garimpo_worker::batch::BatchBackend::Podman { binary },
+            data_dir: temp.path().join("data"),
+        }),
+        std::time::Duration::from_secs(3),
+    )
+    .await;
+    let (db, _close) = database_runtime::Database::build_with_budgeting(
+        served.test_database.database_url(),
+        crate::databases::COMMAND,
+        database::Budgeting::WhenScoped,
+    );
+
+    let now: i64 = served
+        .look()
+        .await
+        .unwrap()
+        .query_one("SELECT extract(epoch FROM now())::bigint", &[])
+        .await
+        .unwrap()
+        .get(0);
+    let slot = schedules
+        .book_slot(bearer_request(
+            crate::proto::BookSlotRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(crate::proto::BatchKindChoice {
+                    kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
+                }),
+                capacity_unit: "overrun-unit-a".to_owned(),
+                starts_at: Some(prost_types::Timestamp { seconds: now + 3600, nanos: 0 }),
+                ends_at: Some(prost_types::Timestamp { seconds: now + 3602, nanos: 0 }),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .slot
+        .unwrap();
+    let started = schedules
+        .start_slot_now(bearer_request(
+            crate::proto::StartSlotNowRequest { public_id: slot.public_id },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let overrun_run = started.run.unwrap();
+    let overrun_job = &started.jobs[0];
+
+    wait_for_file(&temp.path().join("ready"), std::time::Duration::from_secs(10)).await;
+    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+
+    let tick_past_window = features::batch::tick_batch_scheduler(&db.pool()).await.unwrap();
+    assert_eq!(tick_past_window.moved_to_stopping, 0);
+    assert_eq!(tick_past_window.preempted, 0);
+    assert_eq!(tick_past_window.slots_completed, 0);
+    assert!(!temp.path().join("stopped").exists(), "allow_overrun must not stop at window end");
+
+    let args = std::fs::read_to_string(temp.path().join("args")).unwrap();
+    assert!(
+        args.contains("--timeout=86430"),
+        "allow_overrun mutation job should use safety cap, got: {args}"
+    );
+
+    std::fs::remove_file(temp.path().join("keep_running")).unwrap();
+    let done = wait_for_run_terminal(
+        &mut runs,
+        &overrun_run.public_id,
+        std::time::Duration::from_secs(15),
+    )
+    .await;
+    assert_eq!(done.run.unwrap().state, i32::from(crate::proto::RunState::Succeeded));
+    assert_eq!(done.jobs[0].state, i32::from(crate::proto::JobState::Succeeded));
+    let full_report = runs
+        .get_mutation_report(crate::proto::GetMutationReportRequest {
+            job_id: overrun_job.id,
+            offset: 0,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((full_report.caught, full_report.missed, full_report.total), (1, 1, Some(2)));
+
+    let tick_done = features::batch::tick_batch_scheduler(&db.pool()).await.unwrap();
+    assert_eq!(tick_done.slots_completed, 1);
+
+    let partial_results = serde_json::json!({
+        "outcomes": [
+            {"scenario": "Baseline", "summary": "Success"},
+            {
+                "scenario": {
+                    "Mutant": {
+                        "file": "src/lib.rs",
+                        "function": "sub",
+                        "replacement": "+",
+                        "span": {
+                            "start": {"line": 2, "column": 2},
+                            "end": {"line": 2, "column": 3}
+                        }
+                    }
+                },
+                "summary": "CaughtMutant"
+            },
+            {
+                "scenario": {
+                    "Mutant": {
+                        "file": "src/lib.rs",
+                        "function": "sub",
+                        "replacement": "/",
+                        "span": {
+                            "start": {"line": 2, "column": 2},
+                            "end": {"line": 2, "column": 3}
+                        }
+                    }
+                },
+                "summary": "CaughtMutant"
+            },
+            {
+                "scenario": {
+                    "Mutant": {
+                        "file": "src/lib.rs",
+                        "function": "sub",
+                        "replacement": "0",
+                        "span": {
+                            "start": {"line": 2, "column": 2},
+                            "end": {"line": 2, "column": 3}
+                        }
+                    }
+                },
+                "summary": "MissedMutant",
+                "diff_path": "diff/add.diff"
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(temp.path().join("results"), &partial_results).unwrap();
+    std::fs::write(temp.path().join("inventory"), "[{},{},{},{},{}]").unwrap();
+    std::fs::write(temp.path().join("keep_running"), "").unwrap();
+    std::fs::write(temp.path().join("flush_on_stop"), "").unwrap();
+    std::fs::remove_file(temp.path().join("ready")).unwrap();
+
+    let slot2 = schedules
+        .book_slot(bearer_request(
+            crate::proto::BookSlotRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(crate::proto::BatchKindChoice {
+                    kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
+                }),
+                capacity_unit: "overrun-unit-b".to_owned(),
+                starts_at: Some(prost_types::Timestamp { seconds: now + 7200, nanos: 0 }),
+                ends_at: Some(prost_types::Timestamp { seconds: now + 10800, nanos: 0 }),
+            },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .slot
+        .unwrap();
+    let started2 = schedules
+        .start_slot_now(bearer_request(
+            crate::proto::StartSlotNowRequest { public_id: slot2.public_id },
+            &token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let preempted_run = started2.run.unwrap();
+    let preempted_job = &started2.jobs[0];
+
+    wait_for_file(&temp.path().join("ready"), std::time::Duration::from_secs(10)).await;
+    let preempted_run_id = database::types::RunId::try_from(preempted_run.id).unwrap();
+    let killed = db
+        .pool()
+        .write(async move |connection| {
+            database::queries::schedules::force_kill_run_for_slot(connection, preempted_run_id)
+                .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(killed.preempted_count, 1);
+
+    wait_for_file(&temp.path().join("stopped"), std::time::Duration::from_secs(10)).await;
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let partial_report = loop {
+        match runs
+            .get_mutation_report(crate::proto::GetMutationReportRequest {
+                job_id: preempted_job.id,
+                offset: 0,
+            })
+            .await
+        {
+            Ok(resp) => break resp.into_inner(),
+            Err(_) if tokio::time::Instant::now() < deadline => {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            },
+            Err(error) => panic!("partial mutation report never recorded: {error}"),
+        }
+    };
+    assert_eq!(
+        (partial_report.caught, partial_report.missed, partial_report.total),
+        (2, 1, Some(5))
+    );
+    assert_eq!(partial_report.survivors.len(), 1);
+    assert_eq!(partial_report.survivors[0].diff.as_deref(), Some("-a + b\n+a - b\n"));
+
+    let listed = runs
+        .list_mutation_jobs(crate::proto::ListMutationJobsRequest {
+            scope: Some(crate::proto::list_mutation_jobs_request::Scope::ProjectId(project.id)),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].job_id, preempted_job.id);
+    assert_eq!(listed[0].run_id, preempted_run.id);
+    assert_eq!(listed[0].state, i32::from(crate::proto::JobState::Preempted));
+
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
+}

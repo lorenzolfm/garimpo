@@ -1517,6 +1517,15 @@ struct RawBatchJobSpec {
     shard_index: Option<u16>,
     #[serde(default)]
     shard_count: Option<u16>,
+    #[serde(default)]
+    overrun_policy: Option<project_config::OverrunPolicy>,
+}
+
+struct ParsedBatchSpec {
+    spec: runner::RunSpec,
+    diff_request: Option<MutationDiffRequest>,
+    allows_overrun: bool,
+    window_deadline_seconds: std::num::NonZeroU32,
 }
 
 struct MutationDiffRequest {
@@ -1616,7 +1625,7 @@ fn parse_batch_job_spec(
     run: &crate::proto::Run,
     project: &crate::proto::Project,
     lease_id: i64,
-) -> Result<(runner::RunSpec, Option<MutationDiffRequest>), String> {
+) -> Result<ParsedBatchSpec, String> {
     let kind = match crate::proto::JobKind::try_from(job.kind) {
         Ok(crate::proto::JobKind::Mutation) => runner::RunKind::Mutation,
         Ok(crate::proto::JobKind::Fuzz) => runner::RunKind::Fuzz,
@@ -1701,6 +1710,9 @@ fn parse_batch_job_spec(
     let memory_raw = raw.memory_mib.unwrap_or(DEFAULT_BATCH_MEMORY_MIB);
     let memory_mib = std::num::NonZeroU32::new(memory_raw)
         .ok_or_else(|| "batch job memory_mib must be positive".to_owned())?;
+    let allows_overrun = kind == runner::RunKind::Mutation
+        && !is_mutation_diff
+        && raw.overrun_policy == Some(project_config::OverrunPolicy::AllowOverrun);
     let default_deadline = if is_mutation_diff {
         project_config::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT
     } else {
@@ -1715,14 +1727,20 @@ fn parse_batch_job_spec(
             project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX,
         ));
     }
-    let deadline_seconds = std::num::NonZeroU32::new(deadline_raw)
+    let window_deadline_seconds = std::num::NonZeroU32::new(deadline_raw)
         .ok_or_else(|| "batch job duration_seconds must be positive".to_owned())?;
+    let deadline_seconds = if allows_overrun {
+        runner::spec::DEFAULT_MAX_DEADLINE_SECONDS
+    } else {
+        window_deadline_seconds
+    };
     if is_mutation_diff {
+        assert!(!allows_overrun);
         assert!(deadline_seconds.get() <= project_config::MUTATION_DIFF_TIMEOUT_SECONDS_MAX);
         assert!(diff_request.is_some());
     }
-    Ok((
-        runner::RunSpec {
+    Ok(ParsedBatchSpec {
+        spec: runner::RunSpec {
             run_id: batch_run_id(job, lease_id),
             project_slug: project.slug.clone(),
             target_name,
@@ -1739,7 +1757,9 @@ fn parse_batch_job_spec(
             seed_corpus_dir: raw.seed_corpus_dir,
         },
         diff_request,
-    ))
+        allows_overrun,
+        window_deadline_seconds,
+    })
 }
 
 #[cfg(test)]
@@ -1749,7 +1769,7 @@ fn build_batch_run_spec(
     project: &crate::proto::Project,
     lease_id: i64,
 ) -> Result<runner::RunSpec, String> {
-    parse_batch_job_spec(job, run, project, lease_id).map(|(spec, _)| spec)
+    parse_batch_job_spec(job, run, project, lease_id).map(|parsed| parsed.spec)
 }
 
 fn upload_artifact_retry_action(status: &tonic::Status, attempt: u32) -> CompleteRetryAction {
@@ -2237,10 +2257,11 @@ async fn execute_batch(
             ExecutionStats::default(),
         );
     };
-    let (mut spec, diff_request) = match parse_batch_job_spec(job, run, project, lease_id) {
-        Ok(parsed) => parsed,
-        Err(reason) => return (failed(None, reason), ExecutionStats::default()),
-    };
+    let ParsedBatchSpec { mut spec, diff_request, allows_overrun, window_deadline_seconds } =
+        match parse_batch_job_spec(job, run, project, lease_id) {
+            Ok(parsed) => parsed,
+            Err(reason) => return (failed(None, reason), ExecutionStats::default()),
+        };
 
     let mut checkout_duration = None;
     let mut staged_src_to_clean: Option<std::path::PathBuf> = None;
@@ -2402,15 +2423,37 @@ async fn execute_batch(
         crate::mutation_diff::insert_in_diff_arg(&mut spec.args, in_diff_path);
     }
 
-    logs.system(&format!(
-        "running {} target `{}` (cpu={}m, memory={}Mi, budget={}s)",
-        spec.kind, spec.target_name, spec.cpu_millicores, spec.memory_mib, spec.deadline_seconds
-    ))
-    .await;
+    if allows_overrun {
+        logs.system(&format!(
+            "running {} target `{}` (cpu={}m, memory={}Mi, window={}s, policy=allow_overrun, \
+             cap={}s)",
+            spec.kind,
+            spec.target_name,
+            spec.cpu_millicores,
+            spec.memory_mib,
+            window_deadline_seconds,
+            spec.deadline_seconds,
+        ))
+        .await;
+    } else {
+        logs.system(&format!(
+            "running {} target `{}` (cpu={}m, memory={}Mi, budget={}s)",
+            spec.kind,
+            spec.target_name,
+            spec.cpu_millicores,
+            spec.memory_mib,
+            spec.deadline_seconds
+        ))
+        .await;
+    }
     let started = tokio::time::Instant::now();
     if spec.kind == runner::RunKind::Mutation {
         let budget = std::time::Duration::from_secs(u64::from(spec.deadline_seconds.get()));
-        stopper.tighten_deadline(started + budget);
+        if allows_overrun {
+            stopper.extend_deadline(started + budget);
+        } else {
+            stopper.tighten_deadline(started + budget);
+        }
     }
     let report =
         batch.runner.execute_leased(&spec, &batch.data_dir, batch.schedule, logs, stopper).await;
@@ -8085,13 +8128,13 @@ command = \"true\"
                 "image": "ghcr.io/lorenzolfm/demo-mutants:main",
             }),
         );
-        let (spec, diff) =
-            crate::job::parse_batch_job_spec(&default_diff, &run, &project, 1).unwrap();
+        let parsed = crate::job::parse_batch_job_spec(&default_diff, &run, &project, 1).unwrap();
+        assert!(!parsed.allows_overrun);
         assert_eq!(
-            spec.deadline_seconds.get(),
+            parsed.spec.deadline_seconds.get(),
             project_config::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT,
         );
-        assert_eq!(diff.unwrap().base_sha, base_sha);
+        assert_eq!(parsed.diff_request.unwrap().base_sha, base_sha);
 
         let fuzz_with_mode = make_job(
             crate::proto::JobKind::Fuzz,
@@ -8216,5 +8259,77 @@ command = \"true\"
             let job = make_job(invalid);
             assert!(crate::job::build_batch_run_spec(&job, &run, &project, 1).is_err());
         }
+    }
+
+    #[test]
+    fn parse_batch_job_spec_honours_allow_overrun_only_for_non_diff_mutation_jobs() {
+        let project =
+            crate::proto::Project { id: 7, slug: "mutdemo".to_owned(), ..Default::default() };
+        let base_sha = "1111111111111111111111111111111111111111";
+        let run = crate::proto::Run {
+            id: 11,
+            project_id: 7,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            base_sha: Some(base_sha.to_owned()),
+            ..Default::default()
+        };
+        let make_job = |kind: crate::proto::JobKind, spec: serde_json::Value| crate::proto::Job {
+            id: 42,
+            public_id: None,
+            run_id: 11,
+            name: "mutation:core".to_owned(),
+            kind: i32::from(kind),
+            spec_json: spec.to_string(),
+            ..Default::default()
+        };
+
+        let allow = make_job(
+            crate::proto::JobKind::Mutation,
+            serde_json::json!({
+                "image": "ghcr.io/lorenzolfm/mutdemo:latest",
+                "duration_seconds": 600,
+                "overrun_policy": "allow_overrun",
+            }),
+        );
+        let parsed_allow = crate::job::parse_batch_job_spec(&allow, &run, &project, 1).unwrap();
+        assert!(parsed_allow.allows_overrun);
+        assert_eq!(parsed_allow.window_deadline_seconds.get(), 600);
+        assert_eq!(parsed_allow.spec.deadline_seconds, runner::spec::DEFAULT_MAX_DEADLINE_SECONDS,);
+
+        let kill = make_job(
+            crate::proto::JobKind::Mutation,
+            serde_json::json!({
+                "image": "ghcr.io/lorenzolfm/mutdemo:latest",
+                "duration_seconds": 600,
+                "overrun_policy": "kill_at_end",
+            }),
+        );
+        let parsed_kill = crate::job::parse_batch_job_spec(&kill, &run, &project, 1).unwrap();
+        assert!(!parsed_kill.allows_overrun);
+        assert_eq!(parsed_kill.spec.deadline_seconds.get(), 600);
+
+        let diff_with_allow = make_job(
+            crate::proto::JobKind::Mutation,
+            serde_json::json!({
+                "mode": "diff",
+                "image": "ghcr.io/lorenzolfm/mutdemo:latest",
+                "duration_seconds": 300,
+                "overrun_policy": "allow_overrun",
+            }),
+        );
+        let parsed_diff =
+            crate::job::parse_batch_job_spec(&diff_with_allow, &run, &project, 1).unwrap();
+        assert!(!parsed_diff.allows_overrun);
+        assert_eq!(parsed_diff.spec.deadline_seconds.get(), 300);
+
+        let zero_duration = make_job(
+            crate::proto::JobKind::Mutation,
+            serde_json::json!({
+                "image": "ghcr.io/lorenzolfm/mutdemo:latest",
+                "duration_seconds": 0,
+                "overrun_policy": "allow_overrun",
+            }),
+        );
+        assert!(crate::job::parse_batch_job_spec(&zero_duration, &run, &project, 1).is_err());
     }
 }

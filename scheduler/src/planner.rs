@@ -34,7 +34,7 @@ pub fn plan_tick_with_idle(
     for run in sorted_runs {
         assert!(seen_run_ids.insert(run.id));
         assert!(occupied_units.insert(&run.capacity_unit_id));
-        let next_booked = if run.is_idle() {
+        let next_booked = if run.is_idle() || run.allows_overrun() {
             next_scheduled_by_unit.get(&run.capacity_unit_id).copied()
         } else {
             None
@@ -170,8 +170,9 @@ fn evaluate_active_run(
     next_booked: Option<&crate::types::BookedSlot>,
     run: &crate::types::ActiveRun,
 ) -> Option<crate::types::ScheduleAction> {
-    if next_booked.is_some() {
-        assert!(run.is_idle());
+    if let Some(slot) = next_booked {
+        assert!(run.is_idle() || run.allows_overrun());
+        assert_ne!(Some(slot.id), run.slot_id());
     }
 
     let booked_started = next_booked.is_some_and(|slot| now >= slot.window.starts_at());
@@ -182,7 +183,7 @@ fn evaluate_active_run(
         });
     }
 
-    if now >= run.window.ends_at() {
+    if !run.allows_overrun() && now >= run.window.ends_at() {
         return Some(crate::types::ScheduleAction::ForceKill {
             run_id: run.id,
             reason: crate::types::StopReason::SlotEnded,
@@ -225,7 +226,7 @@ fn evaluate_active_run(
                     reason: crate::types::StopReason::BookedSlotPreemption,
                 });
             }
-            if now >= run.window.graceful_stop_at(grace_period) {
+            if !run.allows_overrun() && now >= run.window.graceful_stop_at(grace_period) {
                 return Some(crate::types::ScheduleAction::RequestGracefulStop {
                     run_id: run.id,
                     reason: crate::types::StopReason::SlotEnding,

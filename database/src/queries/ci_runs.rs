@@ -2213,6 +2213,13 @@ pub async fn renew_lease(
         return Ok(RenewLeaseOutcome::StaleLease);
     };
     if matches!(current.state, crate::types::JobState::Cancelled | crate::types::JobState::Stopping)
+        || (current.kind == crate::types::JobKind::Mutation
+            && current.state == crate::types::JobState::Preempted
+            && current.finished_at.is_some_and(|finished| {
+                finished
+                    .checked_add(crate::queries::runs::STOPPED_MUTATION_FLUSH_GRACE)
+                    .is_some_and(|deadline| now.get() <= deadline)
+            }))
     {
         return Ok(RenewLeaseOutcome::Cancelled);
     }
@@ -2511,6 +2518,7 @@ pub struct TerminatedJobRef {
 pub enum CompleteJobOutcome {
     Completed { job: Box<JobRecord>, run: Box<RunRecord>, cascaded: Vec<TerminatedJobRef> },
     Requeued { job: Box<JobRecord>, run: Box<RunRecord> },
+    PartialRecorded { job: Box<JobRecord>, run: Box<RunRecord> },
     StaleLease,
 }
 
@@ -2743,6 +2751,20 @@ pub async fn complete_job_with_summary(
     .get_at_most_one(connection)
     .await?;
     let Some(row) = updated else {
+        if let JobCompletion::Incomplete { summary_markdown } = completion
+            && let Some(summary_json) = summary_json
+        {
+            return record_stopped_mutation_partial(
+                connection,
+                run_row,
+                worker_id,
+                job_id,
+                lease_id,
+                summary_markdown.as_ref(),
+                summary_json,
+            )
+            .await;
+        }
         return Ok(CompleteJobOutcome::StaleLease);
     };
     let job = JobRecord::from_row(row)?;
@@ -2753,6 +2775,53 @@ pub async fn complete_job_with_summary(
     let (run, cascaded) =
         reconcile_run_state_locked(connection, run_row, root_flake_has_x86_64_linux_checks).await?;
     Ok(CompleteJobOutcome::Completed { job: Box::new(job), run: Box::new(run), cascaded })
+}
+
+async fn record_stopped_mutation_partial(
+    connection: &mut crate::WriteConnection<'_>,
+    run_row: RunRow,
+    worker_id: crate::types::WorkerId,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+    summary_markdown: Option<&crate::types::SummaryMarkdown>,
+    summary_json: &serde_json::Value,
+) -> Result<CompleteJobOutcome, crate::Error> {
+    assert!(summary_json.is_object(), "job summary_json must be a JSON object");
+    if summary_json.as_object().is_none_or(serde_json::Map::is_empty) {
+        return Ok(CompleteJobOutcome::StaleLease);
+    }
+    let now = connection.now();
+    let cutoff = now
+        .get()
+        .checked_sub(crate::queries::runs::STOPPED_MUTATION_FLUSH_GRACE)
+        .unwrap_or_else(|| unreachable!("transaction timestamp - flush grace fits"));
+    let empty_summary = serde_json::json!({});
+    let stopped_states = [crate::types::JobState::Preempted, crate::types::JobState::Cancelled];
+    let updated: Option<JobRow> = diesel::update(
+        crate::schema::jobs::table
+            .filter(crate::schema::jobs::id.eq(job_id))
+            .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+            .filter(crate::schema::jobs::lease_id.eq(lease_id))
+            .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
+            .filter(crate::schema::jobs::state.eq_any(stopped_states))
+            .filter(crate::schema::jobs::finished_at.ge(cutoff))
+            .filter(crate::schema::jobs::summary_json.eq(&empty_summary)),
+    )
+    .set((
+        crate::schema::jobs::summary_markdown.eq(summary_markdown),
+        crate::schema::jobs::summary_json.eq(summary_json),
+        crate::schema::jobs::updated_at.eq(now),
+    ))
+    .returning(JobRow::as_select())
+    .get_at_most_one(connection)
+    .await?;
+    let Some(row) = updated else {
+        return Ok(CompleteJobOutcome::StaleLease);
+    };
+    let job = JobRecord::from_row(row)?;
+    let run = RunRecord::from_row(run_row)?;
+    notify_run_changed(connection, run.id).await?;
+    Ok(CompleteJobOutcome::PartialRecorded { job: Box::new(job), run: Box::new(run) })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

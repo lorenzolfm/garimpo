@@ -1695,7 +1695,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .map_err(|error| crate::grpc::database_status(&error))?
             {
                 database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
-                | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run } => {
+                | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run }
+                | database::queries::ci_runs::CompleteJobOutcome::PartialRecorded { job, run } => {
                     if job.lifecycle.is_terminal() {
                         self.timings.job_finished(job.id, job.attempt);
                     }
