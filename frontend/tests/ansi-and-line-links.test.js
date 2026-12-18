@@ -14,8 +14,8 @@ let runLog;
 let logSearch;
 /** @type {typeof import("../src/lib/log-line-links")} */
 let lineLinks;
-/** @type {typeof import("../src/lib/log-virtualizer")} */
-let virtualizer;
+/** @type {typeof import("../src/lib/log-pages")} */
+let logPages;
 /** @type {typeof import("../src/lib/run-job-selection")} */
 let jobSelection;
 /** @type {import("svelte").Component<any>} */
@@ -40,8 +40,8 @@ before(async () => {
   lineLinks = /** @type {typeof import("../src/lib/log-line-links")} */ (
     await vite.ssrLoadModule("/src/lib/log-line-links.ts")
   );
-  virtualizer = /** @type {typeof import("../src/lib/log-virtualizer")} */ (
-    await vite.ssrLoadModule("/src/lib/log-virtualizer.ts")
+  logPages = /** @type {typeof import("../src/lib/log-pages")} */ (
+    await vite.ssrLoadModule("/src/lib/log-pages.ts")
   );
   jobSelection = /** @type {typeof import("../src/lib/run-job-selection")} */ (
     await vite.ssrLoadModule("/src/lib/run-job-selection.ts")
@@ -126,6 +126,13 @@ describe("ANSI SGR tokenizer", () => {
     assert.equal(runs[1].style.fg, "#4ade80");
   });
 
+  it("ignores underline colors without applying their parameters", () => {
+    const red = ansi.applySgrParams(ansi.DEFAULT_ANSI_STYLE, "31");
+    assert.deepEqual(ansi.applySgrParams(red, "58;2;0;1;4"), red);
+    assert.deepEqual(ansi.applySgrParams(red, "58;5;32"), red);
+    assert.deepEqual(ansi.applySgrParams(red, "58:5:32"), red);
+  });
+
   it("generates safe inline CSS and utility classes including inverse", () => {
     const style = ansi.applySgrParams(ansi.DEFAULT_ANSI_STYLE, "1;3;4;7;31");
     assert.equal(ansi.ansiStyleToCss(style), "color:#09090b;background-color:#f87171");
@@ -133,39 +140,87 @@ describe("ANSI SGR tokenizer", () => {
   });
 });
 
-describe("LogLineBuilder and plain-text projections", () => {
-  it("splits streamed output into 1-based lines while preserving per-stream SGR state", () => {
-    const builder = new runLog.LogLineBuilder();
-    builder.append("stdout", "\x1b[31merror: first line\nsecond ");
-    builder.append("stderr", "\x1b[33mwarning line\r\n");
-    builder.append("stdout", "continued\x1b[0m\nnormal line\n");
+describe("sanitizeAnsiStream", () => {
+  it("keeps newlines and following escapes after a malformed escape", () => {
+    assert.equal(ansi.sanitizeAnsiStream("a\x1b\nb").text, "a\nb");
+    assert.equal(ansi.sanitizeAnsiStream("a\x1b(\nb").text, "a\nb");
+    assert.equal(ansi.sanitizeAnsiStream("a\x1b\x1b[31mb").text, "a\x1b[31mb");
+    assert.equal(ansi.sanitizeAnsiStream("a\x1b😀b").text, "a😀b");
+    assert.equal(ansi.sanitizeAnsiStream("a\x1b(Bb\x1b#8c\x1b7d").text, "abcd");
+  });
 
-    const lines = builder.lines;
-    assert.equal(lines.length, 5);
-    assert.equal(lines[0].lineNumber, 1);
-    assert.equal(lines[0].plainText, "error: first line");
-    assert.equal(lines[0].runs[0].style.fg, "#f87171");
-    assert.equal(lines[0].badge, null);
+  it("ends an unterminated OSC sequence at the newline", () => {
+    const first = ansi.sanitizeAnsiStream("before\x1b]0;title");
+    assert.equal(first.text, "before");
+    const second = ansi.sanitizeAnsiStream(" cut\nerror: kept\n", first.pending);
+    assert.deepEqual(second, { text: "\nerror: kept\n", pending: "" });
+  });
 
-    assert.equal(lines[1].lineNumber, 2);
-    assert.equal(lines[1].plainText, "second ");
-    assert.equal(lines[1].runs[0].style.fg, "#f87171");
+  it("holds SGR codes that would open an empty line until text follows", () => {
+    const first = ansi.sanitizeAnsiStream("\x1b[31merror\n\x1b[0m");
+    assert.deepEqual(first, { text: "\x1b[31merror\n", pending: "\x1b[0m" });
+    const codeOnly = ansi.sanitizeAnsiStream("\x1b[1m\x1b[3", first.pending);
+    assert.deepEqual(codeOnly, { text: "", pending: "\x1b[0m\x1b[1m\x1b[3" });
+    const last = ansi.sanitizeAnsiStream("2mok\x1b[0m", codeOnly.pending);
+    assert.deepEqual(last, { text: "\x1b[0m\x1b[1m\x1b[32mok\x1b[0m", pending: "" });
+  });
 
-    assert.equal(lines[2].lineNumber, 3);
-    assert.equal(lines[2].stream, "stderr");
-    assert.equal(lines[2].plainText, "warning line");
-    assert.deepEqual(lines[2].badge, { stream: "stderr", label: "[stderr]" });
-    assert.equal(lines[2].runs[0].style.fg, "#facc15");
+  it("bounds held SGR codes", () => {
+    const codes = "\x1b[0m".repeat(2_000);
+    assert.deepEqual(ansi.sanitizeAnsiStream(codes), { text: codes, pending: "" });
+  });
+});
 
-    assert.equal(lines[3].lineNumber, 4);
-    assert.equal(lines[3].stream, "stdout");
-    assert.equal(lines[3].plainText, "continued");
-    assert.equal(lines[3].runs[0].style.fg, "#f87171");
+describe("log lines and plain-text projections", () => {
+  it("preserves per-stream SGR state across interleaved lines", () => {
+    const lines = runLog.indexLogLines([
+      { stream: "stdout", text: "\x1b[31merror: first line\nsecond " },
+      { stream: "stderr", text: "\x1b[33mwarning line\r\n" },
+      { stream: "stdout", text: "continued\x1b[0m\nnormal line\n" },
+    ]);
+    const { runs } = runLog.parsePageAnsiRuns(lines);
+    assert.deepEqual(
+      runs.map((line) => line.map((run) => [run.text, run.style.fg])),
+      [
+        [["error: first line", "#f87171"]],
+        [["second ", "#f87171"]],
+        [["warning line", "#facc15"]],
+        [["continued", "#f87171"]],
+        [["normal line", null]],
+      ],
+    );
+  });
 
-    assert.equal(lines[4].lineNumber, 5);
-    assert.equal(lines[4].stream, "stdout");
-    assert.equal(lines[4].plainText, "normal line");
-    assert.deepEqual(lines[4].runs[0].style, ansi.DEFAULT_ANSI_STYLE);
+  it("removes a carriage return that precedes a trailing reset", () => {
+    const lines = runLog.indexLogLines([
+      { stream: "stdout", text: "\x1b[31mred\r\x1b[0m\nplain\r\n" },
+    ]);
+    assert.deepEqual(
+      lines.map((line) => line.text),
+      ["\x1b[31mred\x1b[0m", "plain"],
+    );
+  });
+
+  it("carries SGR state per stream onto later pages while output grows", () => {
+    /** @type {import("../src/lib/run-log").LogSegment[]} */
+    const segments = [{ stream: "stdout", text: "\x1b[31m" + "red\n".repeat(1_000) }];
+    const pages = new logPages.LogPages(segments);
+    pages.update();
+    segments.push({ stream: "stderr", text: "plain\n" });
+    segments.push({ stream: "stdout", text: "red\n".repeat(1_000) + "\x1b[0mplain\n" });
+    assert.equal(pages.update().lastPage, 2);
+
+    const second = runLog.parsePageAnsiRuns(pages.read(1), pages.startStyles(1)).runs;
+    assert.equal(second[0][0].style.fg, null);
+    assert.equal(second[1][0].style.fg, "#f87171");
+    const third = runLog.parsePageAnsiRuns(pages.read(2), pages.startStyles(2)).runs;
+    assert.deepEqual(
+      third.map((line) => [line[0].text, line[0].style.fg]),
+      [
+        ["red", "#f87171"],
+        ["plain", null],
+      ],
+    );
   });
 
   it("strips ANSI codes in joinJobLogText for download and copy", () => {
@@ -192,16 +247,14 @@ describe("LogLineBuilder and plain-text projections", () => {
       { text: ": fail\n", matchIndex: null },
     ]);
 
-    const lines = runLog.buildLogLines(segments);
+    const [runs] = runLog.parsePageAnsiRuns(runLog.indexLogLines(segments)).runs;
+    const lines = [{ plainText: runs.map((run) => run.text).join("") }];
     assert.equal(logSearch.searchLogLines(lines, "31m").totalMatches, 0);
     const lineResult = logSearch.searchLogLines(lines, "error: f");
     assert.equal(lineResult.totalMatches, 1);
     assert.deepEqual(lineResult.matchLineIndices, [0]);
 
-    const highlighted = logSearch.applyLineHighlights(
-      lines[0].runs,
-      lineResult.matchesByLine.get(0),
-    );
+    const highlighted = logSearch.applyLineHighlights(runs, lineResult.matchesByLine.get(0));
     assert.equal(highlighted.map((part) => part.text).join(""), "error: fail");
     assert.equal(highlighted[0].text, "error");
     assert.equal(highlighted[0].matchIndex, 0);
@@ -268,42 +321,26 @@ describe("URL hash line links", () => {
     assert.equal(lineLinks.isLineSelected(rangeUp.selection, "202", 12), false);
   });
 
+  it("keeps the anchor across Shift-clicks and drops one outside the selection", () => {
+    const up = lineLinks.selectJobLine(
+      { jobId: "101", startLine: 15, endLine: 15 },
+      15,
+      "101",
+      9,
+      true,
+    );
+    const down = lineLinks.selectJobLine(up.selection, up.anchorLine, "101", 22, true);
+    assert.deepEqual(down.selection, { jobId: "101", startLine: 15, endLine: 22 });
+
+    const linked = { jobId: "101", startLine: 40, endLine: 50 };
+    const extended = lineLinks.selectJobLine(linked, 15, "101", 60, true);
+    assert.deepEqual(extended.selection, { jobId: "101", startLine: 40, endLine: 60 });
+  });
+
   it("extracts job IDs from line-link hashes in run-job-selection", () => {
     assert.equal(jobSelection.parseJobHash("#job-502-L12"), "502");
     assert.equal(jobSelection.parseJobHash("#job-502-L12-L20"), "502");
     assert.equal(jobSelection.parseJobHash("#job-build-rust-L7"), "build-rust");
-  });
-});
-
-describe("log virtualizer", () => {
-  it("renders all rows below threshold and windows large logs with overscan", () => {
-    const small = virtualizer.computeVirtualWindow({
-      totalRows: 50,
-      scrollTop: 0,
-      viewportHeight: 400,
-    });
-    assert.deepEqual(small, {
-      startIndex: 0,
-      endIndex: 50,
-      topPx: 0,
-      bottomPx: 0,
-      totalHeightPx: 1000,
-    });
-
-    const large = virtualizer.computeVirtualWindow({
-      totalRows: 10_000,
-      scrollTop: 20_000,
-      viewportHeight: 400,
-      rowHeight: 20,
-      overscan: 25,
-      threshold: 200,
-    });
-    assert.equal(large.startIndex, 975);
-    assert.equal(large.endIndex, 1045);
-    assert.equal(large.topPx, 19_500);
-    assert.equal(large.bottomPx, (10_000 - 1045) * 20);
-    assert.equal(large.totalHeightPx, 200_000);
-    assert.equal(virtualizer.scrollTopForLine(1000, 400, 20), 19_810);
   });
 });
 

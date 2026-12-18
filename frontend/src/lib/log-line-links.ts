@@ -76,7 +76,7 @@ export function selectJobLine(
     );
   }
   if (shiftKey && current !== null && current.jobId === jobId) {
-    const anchor = anchorLine ?? current.startLine;
+    const anchor = anchorLine === current.endLine ? current.endLine : current.startLine;
     return {
       selection: {
         jobId,

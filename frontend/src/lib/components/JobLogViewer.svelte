@@ -33,12 +33,10 @@
     job: JobView;
     log: JobLog | undefined;
     connection: StreamConnection;
-    pinnedPage?: number | null;
-    activeLine?: number | null;
+    pinnedPage: number | null;
     selectedLines?: JobLineSelection | null;
     pendingScrollLine?: number | null;
-    onPinnedPageChange?: (page: number | null) => void;
-    onSelectLine?: (line: number) => void;
+    onPinnedPageChange: (page: number | null) => void;
     onSelectLines?: (selection: JobLineSelection) => void;
     onLineRevealed?: (line: number) => void;
   }
@@ -48,12 +46,10 @@
     job,
     log,
     connection,
-    pinnedPage = null,
-    activeLine = null,
+    pinnedPage,
     selectedLines = null,
     pendingScrollLine = null,
     onPinnedPageChange,
-    onSelectLine,
     onSelectLines,
     onLineRevealed,
   }: Props = $props();
@@ -71,7 +67,6 @@
   let query = $state("");
   let requestedMatch = $state(0);
   let revealNonce = $state(0);
-  let anchorLine = $state<number | null>(null);
 
   const pages = $derived(new LogPages(log?.segments ?? []));
   const summary = $derived.by(() => {
@@ -84,12 +79,12 @@
     void summary;
     return pages.read(pageIndex);
   });
-  const pageRuns = $derived(parsePageAnsiRuns(lines));
+  const pageRuns = $derived(parsePageAnsiRuns(lines, pages.startStyles(pageIndex)).runs);
   const pagePlainLines = $derived(
     pageRuns.map((runs) => ({ plainText: runs.map((run) => run.text).join("") })),
   );
   const focusLineNumber = $derived(
-    selectedLines !== null && selectedLines.jobId === job.id ? selectedLines.startLine : activeLine,
+    selectedLines !== null && selectedLines.jobId === job.id ? selectedLines.startLine : null,
   );
   const tabLine = $derived(
     focusLineNumber !== null &&
@@ -132,14 +127,6 @@
   const canFollow = $derived(canFollowStream(connection));
 
   $effect(() => {
-    if (selectedLines !== null && selectedLines.jobId === job.id) {
-      anchorLine = selectedLines.startLine;
-    } else if (activeLine !== null) {
-      anchorLine = activeLine;
-    }
-  });
-
-  $effect(() => {
     void summary;
     if (canFollow && pane !== undefined && pinnedPage === null) {
       pane.scrollTop = pane.scrollHeight;
@@ -154,7 +141,7 @@
     void activeMatch;
     untrack(() => {
       if (activeMatch !== null && search !== null) {
-        onPinnedPageChange?.(search.matchPages[activeMatch]);
+        onPinnedPageChange(search.matchPages[activeMatch]);
         void tick().then(revealActiveMatch);
       }
     });
@@ -166,7 +153,7 @@
       return;
     }
     untrack(() => {
-      onPinnedPageChange?.(pageForLine(target));
+      onPinnedPageChange(pageForLine(target));
       void tick().then(() => {
         if (target === pendingScrollLine && revealLine(target, false)) {
           onLineRevealed?.(target);
@@ -192,9 +179,9 @@
     if (firstErrorLine === null) {
       return;
     }
-    onSelectLine?.(firstErrorLine);
     const target = firstErrorLine;
-    onPinnedPageChange?.(pageForLine(target));
+    onSelectLines?.({ jobId: job.id, startLine: target, endLine: target });
+    onPinnedPageChange(pageForLine(target));
     void tick().then(() => revealLine(target, true));
   }
 
@@ -231,32 +218,15 @@
     return true;
   }
 
-  function isLineHighlighted(lineNumber: number): boolean {
-    if (selectedLines !== null) {
-      return isLineSelected(selectedLines, job.id, lineNumber);
-    }
-    return activeLine === lineNumber;
-  }
-
   function onLineAnchorClick(event: MouseEvent, lineNumber: number) {
     if (event.ctrlKey || event.metaKey || event.altKey || event.button !== 0) {
       return;
     }
     event.preventDefault();
-    onPinnedPageChange?.(pageIndex);
-    if (onSelectLines !== undefined) {
-      const current =
-        selectedLines ??
-        (activeLine !== null
-          ? { jobId: job.id, startLine: activeLine, endLine: activeLine }
-          : null);
-      const next = selectJobLine(current, anchorLine, job.id, lineNumber, event.shiftKey);
-      anchorLine = next.anchorLine;
-      onSelectLines(next.selection);
-    } else {
-      anchorLine = lineNumber;
-      onSelectLine?.(lineNumber);
-    }
+    onPinnedPageChange(pageIndex);
+    const next = selectJobLine(selectedLines, anchorLine, job.id, lineNumber, event.shiftKey);
+    anchorLine = next.anchorLine;
+    onSelectLines?.(next.selection);
     revealLine(lineNumber, true);
   }
 
@@ -277,9 +247,10 @@
   }
 
   let pinnedScrollTop: number | null = null;
+  let anchorLine: number | null = null;
 
   function changePage(index: number) {
-    onPinnedPageChange?.(index);
+    onPinnedPageChange(index);
     if (pane !== undefined) {
       pane.scrollTop = 0;
       pinnedScrollTop = pane.scrollTop;
@@ -295,7 +266,7 @@
       pageIndex < summary.lastPage || isAutoScrollPaused(connection, element, SCROLL_SLACK_PX);
     const next = scrollPaused ? pageIndex : null;
     if (next !== pinnedPage) {
-      onPinnedPageChange?.(next);
+      onPinnedPageChange(next);
     }
   }
 
@@ -304,7 +275,7 @@
       return;
     }
     pinnedScrollTop = null;
-    onPinnedPageChange?.(null);
+    onPinnedPageChange(null);
     if (pane !== undefined) {
       pane.scrollTop = pane.scrollHeight;
       pane.focus();
@@ -529,7 +500,9 @@
     role="region"
     aria-label={`log of ${job.name}`}
     tabindex="0">{#if lines.length > 0}{#each lines as line, i (line.number)}{@const badge =
-          segmentStreamBadge(lines, i)}{@const isActive = isLineHighlighted(
+          segmentStreamBadge(lines, i)}{@const isActive = isLineSelected(
+          selectedLines,
+          job.id,
           line.number,
         )}{@const runs = pageRuns[i]}{@const lineMatches = highlights?.matchesByLine.get(i)}<span
           id={`job-${job.id}-L${line.number}`}

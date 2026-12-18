@@ -41,6 +41,7 @@
     type RunSnapshot,
     type RunView,
   } from "$lib/runs";
+  import { stripAnsi } from "$lib/ansi";
   import { formatJobLineHash, type JobLineSelection } from "$lib/log-line-links";
   import {
     appendSegment,
@@ -213,7 +214,7 @@
       }
       const log = logs[jobId];
       for (const segment of delta.segments) {
-        log.commands.push(...log.cargo.append(segment));
+        log.commands.push(...log.cargo.append({ ...segment, text: stripAnsi(segment.text) }));
         appendSegment(log.segments, segment.stream, segment.text);
       }
       log.activeCommands = log.cargo.activeTimings();
@@ -583,10 +584,6 @@
       selection.jobId,
       formatJobLineHash(selection.jobId, selection.startLine, selection.endLine),
     );
-  }
-
-  function selectLine(jobId: string, line: number) {
-    selectLines({ jobId, startLine: line, endLine: line });
   }
 
   function clearRevealedLine(jobId: string, line: number) {
@@ -1403,7 +1400,6 @@
               {log}
               {connection}
               pinnedPage={pinnedPages[selectedJob.id] ?? null}
-              activeLine={lineTarget?.jobId === selectedJob.id ? lineTarget.startLine : null}
               selectedLines={lineTarget?.jobId === selectedJob.id
                 ? {
                     jobId: lineTarget.jobId,
@@ -1415,7 +1411,6 @@
                 ? lineTarget.startLine
                 : null}
               onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
-              onSelectLine={(line) => selectLine(selectedJob.id, line)}
               onSelectLines={selectLines}
               onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
             />

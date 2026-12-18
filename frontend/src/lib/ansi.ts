@@ -90,10 +90,6 @@ export function ansiStylesEqual(a: AnsiStyle, b: AnsiStyle): boolean {
   );
 }
 
-export function isDefaultAnsiStyle(style: AnsiStyle): boolean {
-  return ansiStylesEqual(style, DEFAULT_ANSI_STYLE);
-}
-
 export function ansiStyleToCss(style: AnsiStyle): string | undefined {
   let fg = style.fg;
   let bg = style.bg;
@@ -225,14 +221,14 @@ export function applySgrParams(current: AnsiStyle, rawParams: string): AnsiStyle
       strikethrough = false;
     } else if (code >= 30 && code <= 37) {
       fg = ANSI_16_PALETTE[code - 30];
-    } else if (code === 38 || code === 48) {
+    } else if (code === 38 || code === 48 || code === 58) {
       const mode = Number.parseInt(tokens[index + 1] ?? "", 10);
       if (mode === 5 && index + 2 < tokens.length) {
         const color = ansi256Color(Number.parseInt(tokens[index + 2], 10));
         if (color !== null) {
           if (code === 38) {
             fg = color;
-          } else {
+          } else if (code === 48) {
             bg = color;
           }
         }
@@ -244,7 +240,7 @@ export function applySgrParams(current: AnsiStyle, rawParams: string): AnsiStyle
         const color = `rgb(${r}, ${g}, ${b})`;
         if (code === 38) {
           fg = color;
-        } else {
+        } else if (code === 48) {
           bg = color;
         }
         index += 4;
@@ -280,6 +276,10 @@ function isCsiIntermediateByte(code: number): boolean {
 
 function isCsiFinalByte(code: number): boolean {
   return code >= 0x40 && code <= 0x7e;
+}
+
+function isEscapeFinalByte(code: number): boolean {
+  return code >= 0x30 && code <= 0x7e;
 }
 
 function isSgrParamString(params: string): boolean {
@@ -336,6 +336,9 @@ function scanEscapeAt(input: string, escIndex: number): EscapeScanResult {
       if (code === 0x07) {
         return { kind: "strip", end: cursor + 1 };
       }
+      if (code === 0x0a) {
+        return { kind: "strip", end: cursor };
+      }
       if (code === 0x1b) {
         if (cursor + 1 >= input.length) {
           if (cursor - escIndex > MAX_PENDING_ESCAPE) {
@@ -356,14 +359,15 @@ function scanEscapeAt(input: string, escIndex: number): EscapeScanResult {
     return { kind: "incomplete" };
   }
 
-  if (nextCode === 0x28 || nextCode === 0x29 || nextCode === 0x2a || nextCode === 0x2b) {
+  if (isCsiIntermediateByte(nextCode)) {
     if (nextIndex + 1 >= input.length) {
       return { kind: "incomplete" };
     }
-    return { kind: "strip", end: nextIndex + 2 };
+    const end = isEscapeFinalByte(input.charCodeAt(nextIndex + 1)) ? nextIndex + 2 : nextIndex + 1;
+    return { kind: "strip", end };
   }
 
-  return { kind: "strip", end: nextIndex + 1 };
+  return { kind: "strip", end: isEscapeFinalByte(nextCode) ? nextIndex + 1 : nextIndex };
 }
 
 export function sanitizeAnsiStream(
@@ -375,29 +379,37 @@ export function sanitizeAnsiStream(
     return { text: "", pending: "" };
   }
 
-  let output = "";
+  let text = "";
+  let trailingSgr = "";
+  let incomplete = "";
   let cursor = 0;
 
   while (cursor < input.length) {
     const escIndex = input.indexOf("\x1b", cursor);
-    if (escIndex === -1) {
-      output += input.slice(cursor);
-      return { text: output, pending: "" };
+    const plainEnd = escIndex === -1 ? input.length : escIndex;
+    if (plainEnd > cursor) {
+      text += trailingSgr + input.slice(cursor, plainEnd);
+      trailingSgr = "";
     }
-    if (escIndex > cursor) {
-      output += input.slice(cursor, escIndex);
+    if (escIndex === -1) {
+      break;
     }
     const scanned = scanEscapeAt(input, escIndex);
     if (scanned.kind === "incomplete") {
-      return { text: output, pending: input.slice(escIndex) };
+      incomplete = input.slice(escIndex);
+      break;
     }
     if (scanned.kind === "sgr") {
-      output += input.slice(escIndex, scanned.end);
+      trailingSgr += input.slice(escIndex, scanned.end);
     }
     cursor = scanned.end;
   }
 
-  return { text: output, pending: "" };
+  const wouldOpenLine = text.length === 0 || text.endsWith("\n");
+  if (wouldOpenLine && trailingSgr.length <= MAX_PENDING_ESCAPE) {
+    return { text, pending: trailingSgr + incomplete };
+  }
+  return { text: text + trailingSgr, pending: incomplete };
 }
 
 export function stripAnsi(text: string): string {
@@ -425,8 +437,12 @@ export function stripAnsi(text: string): string {
 }
 
 export class AnsiStreamParser {
-  #style: AnsiStyle = DEFAULT_ANSI_STYLE;
+  #style: AnsiStyle;
   #pending = "";
+
+  constructor(style: AnsiStyle = DEFAULT_ANSI_STYLE) {
+    this.#style = style;
+  }
 
   get style(): AnsiStyle {
     return this.#style;
@@ -474,11 +490,6 @@ export class AnsiStreamParser {
     }
 
     return runs;
-  }
-
-  reset(): void {
-    this.#style = DEFAULT_ANSI_STYLE;
-    this.#pending = "";
   }
 }
 

@@ -1,5 +1,5 @@
 import { stripAnsi, type AnsiStyle, type StyledRun } from "$lib/ansi";
-import type { LogSegment, StyledLogLine } from "$lib/run-log";
+import type { LogSegment } from "$lib/run-log";
 import type { LogStreamName } from "$lib/runs";
 
 export type HighlightPart = {
@@ -164,7 +164,7 @@ export function searchLogSegments(
 }
 
 export function searchLogLines(
-  lines: readonly Pick<StyledLogLine, "plainText">[],
+  lines: readonly { readonly plainText: string }[],
   rawQuery: string,
   maxHighlights: number = MAX_HIGHLIGHT_MATCHES,
 ): LineSearchResult {
