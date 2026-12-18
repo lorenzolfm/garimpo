@@ -13,9 +13,11 @@ pub const ARTIFACTS_PER_JOB_MAX: i64 = 64;
 pub const ARTIFACT_PAYLOAD_BYTES_MAX: usize = 16_777_216;
 pub const BATCH_TICK_LIMIT: u16 = 64;
 pub const RETENTION_BATCH_MAX: u16 = 500;
+pub const STOPPED_MUTATION_FLUSH_GRACE: time::Duration = time::Duration::seconds(120);
 
 const _: () = assert!(ARTIFACTS_PER_JOB_MAX > 0);
 const _: () = assert!(ARTIFACT_PAYLOAD_BYTES_MAX > 0);
+const _: () = assert!(STOPPED_MUTATION_FLUSH_GRACE.whole_seconds() > 0);
 
 const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -482,21 +484,45 @@ pub async fn record_job_artifact_for_lease(
         );
     }
     let now = connection.now();
+    let cutoff = now
+        .get()
+        .checked_sub(STOPPED_MUTATION_FLUSH_GRACE)
+        .unwrap_or_else(|| unreachable!("transaction timestamp - flush grace fits"));
     let active_states = [
         crate::types::JobState::Leased,
         crate::types::JobState::Running,
         crate::types::JobState::Stopping,
     ];
-    let fenced: Option<crate::types::JobId> = crate::schema::jobs::table
-        .filter(crate::schema::jobs::id.eq(input.job_id))
-        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
-        .filter(crate::schema::jobs::lease_id.eq(lease_id))
-        .filter(crate::schema::jobs::state.eq_any(active_states))
-        .filter(crate::schema::jobs::lease_expires_at.gt(now))
-        .select(crate::schema::jobs::id)
-        .for_update()
-        .load_at_most_one(connection)
-        .await?;
+    let stopped_states = [crate::types::JobState::Preempted, crate::types::JobState::Cancelled];
+    let base_filter = crate::schema::jobs::id
+        .eq(input.job_id)
+        .and(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+        .and(crate::schema::jobs::lease_id.eq(lease_id));
+    let active_lease = crate::schema::jobs::state
+        .eq_any(active_states)
+        .and(crate::schema::jobs::lease_expires_at.gt(now));
+    let fenced: Option<crate::types::JobId> =
+        if input.kind == crate::types::ArtifactKind::MutationReport {
+            let stopped_mutation = crate::schema::jobs::kind
+                .eq(crate::types::JobKind::Mutation)
+                .and(crate::schema::jobs::state.eq_any(stopped_states))
+                .and(crate::schema::jobs::finished_at.ge(cutoff));
+            crate::schema::jobs::table
+                .filter(base_filter)
+                .filter(active_lease.or(stopped_mutation))
+                .select(crate::schema::jobs::id)
+                .for_update()
+                .load_at_most_one(connection)
+                .await?
+        } else {
+            crate::schema::jobs::table
+                .filter(base_filter)
+                .filter(active_lease)
+                .select(crate::schema::jobs::id)
+                .for_update()
+                .load_at_most_one(connection)
+                .await?
+        };
     if fenced.is_none() {
         return Ok(RecordJobArtifactOutcome::StaleLease);
     }
@@ -1041,13 +1067,38 @@ pub async fn latest_mutation_jobs(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
 ) -> Result<Vec<JobRow>, crate::Error> {
-    mutation_jobs_by_state(
-        connection,
-        project_id,
-        &[crate::types::JobState::Succeeded, crate::types::JobState::Incomplete],
-    )
-    .await
-    .map(crate::Page::into_rows)
+    let fallback_name =
+        diesel::dsl::case_when(crate::schema::jobs::target_id.is_null(), crate::schema::jobs::name);
+    let stopped_with_report = crate::schema::jobs::state
+        .eq_any([crate::types::JobState::Preempted, crate::types::JobState::Cancelled])
+        .and(
+            crate::queries::sql_functions::jsonb_extract_path_text(
+                crate::schema::jobs::summary_json,
+                "report_path",
+            )
+            .is_not_null(),
+        );
+    crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
+        .filter(
+            crate::schema::jobs::state
+                .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete])
+                .or(stopped_with_report),
+        )
+        .filter(crate::schema::runs::trigger_event.ne(crate::types::RunTriggerEvent::PullRequest))
+        .distinct_on((crate::schema::jobs::target_id, fallback_name))
+        .order((
+            crate::schema::jobs::target_id.asc(),
+            fallback_name.asc(),
+            crate::schema::jobs::run_id.desc(),
+            crate::schema::jobs::id.desc(),
+        ))
+        .select(JobRow::as_select())
+        .load_page(connection, nonzero_u16(JOBS_PER_RUN_MAX))
+        .await
+        .map(crate::Page::into_rows)
 }
 
 pub async fn latest_completed_mutation_jobs(
@@ -1108,6 +1159,15 @@ pub async fn previous_mutation_job(
     project_id: crate::types::ProjectId,
     job: &JobRow,
 ) -> Result<Option<JobRow>, crate::Error> {
+    let stopped_with_report = crate::schema::jobs::state
+        .eq_any([crate::types::JobState::Preempted, crate::types::JobState::Cancelled])
+        .and(
+            crate::queries::sql_functions::jsonb_extract_path_text(
+                crate::schema::jobs::summary_json,
+                "report_path",
+            )
+            .is_not_null(),
+        );
     let query = crate::schema::jobs::table
         .inner_join(crate::schema::runs::table)
         .filter(crate::schema::runs::project_id.eq(project_id))
@@ -1115,7 +1175,8 @@ pub async fn previous_mutation_job(
         .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Mutation))
         .filter(
             crate::schema::jobs::state
-                .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete]),
+                .eq_any([crate::types::JobState::Succeeded, crate::types::JobState::Incomplete])
+                .or(stopped_with_report),
         )
         .order((crate::schema::jobs::run_id.desc(), crate::schema::jobs::id.desc()))
         .select(JobRow::as_select())

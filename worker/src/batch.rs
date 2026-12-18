@@ -96,11 +96,8 @@ impl BatchRunner {
         local_jobs_dir: &std::path::Path,
     ) -> Result<Self, BatchError> {
         match backend {
-            BatchBackend::Kubernetes { namespace, node_name, pvc_name } => {
-                let mut config = runner::K8sRunnerConfig::default();
-                config.namespace.clone_from(namespace);
-                config.node_name.clone_from(node_name);
-                config.pvc_name.clone_from(pvc_name);
+            BatchBackend::Kubernetes { namespace, node_name, pvc_name, image_pull_secrets } => {
+                let config = k8s_config(namespace, node_name, pvc_name, image_pull_secrets);
                 let client = runner::K8sClient::in_cluster(config).map_err(BatchError::Runner)?;
                 Ok(Self::Kubernetes(client))
             },
@@ -195,9 +192,31 @@ impl std::error::Error for BatchError {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BatchBackend {
-    Kubernetes { namespace: String, node_name: String, pvc_name: String },
-    Podman { binary: std::path::PathBuf },
+    Kubernetes {
+        namespace: String,
+        node_name: String,
+        pvc_name: String,
+        image_pull_secrets: Vec<String>,
+    },
+    Podman {
+        binary: std::path::PathBuf,
+    },
     Local,
+}
+
+fn k8s_config(
+    namespace: &str,
+    node_name: &str,
+    pvc_name: &str,
+    image_pull_secrets: &[String],
+) -> runner::K8sRunnerConfig {
+    runner::K8sRunnerConfig {
+        namespace: namespace.to_owned(),
+        node_name: node_name.to_owned(),
+        pvc_name: pvc_name.to_owned(),
+        image_pull_secrets: image_pull_secrets.to_vec(),
+        ..runner::K8sRunnerConfig::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,11 +285,8 @@ pub async fn run_batch_command(
     let schedule = PollSchedule::for_backend(backend);
 
     match backend {
-        BatchBackend::Kubernetes { namespace, node_name, pvc_name } => {
-            let mut config = runner::K8sRunnerConfig::default();
-            config.namespace.clone_from(namespace);
-            config.node_name.clone_from(node_name);
-            config.pvc_name.clone_from(pvc_name);
+        BatchBackend::Kubernetes { namespace, node_name, pvc_name, image_pull_secrets } => {
+            let config = k8s_config(namespace, node_name, pvc_name, image_pull_secrets);
             let client = runner::K8sClient::in_cluster(config).map_err(BatchError::Runner)?;
             execute_batch_job_with_schedule(&client, &spec, data_dir, schedule).await
         },
@@ -1229,6 +1245,7 @@ mod tests {
                 namespace: "garimpo".to_owned(),
                 node_name: "homelab-2".to_owned(),
                 pvc_name: "garimpo-data".to_owned(),
+                image_pull_secrets: Vec::new(),
             },
         ]
     }

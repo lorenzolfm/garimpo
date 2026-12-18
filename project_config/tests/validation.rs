@@ -1233,3 +1233,43 @@ fn trigger_patterns_are_bounded_and_the_default_branch_is_concrete() {
         }]
     );
 }
+
+#[test]
+fn target_ci_slot_weight_defaults_to_none_and_enforces_bounds() {
+    let default_fuzz = project_config::parse(minimal_fuzz_config()).unwrap();
+    assert_eq!(default_fuzz.fuzz_targets()[0].ci_slot_weight(), None);
+
+    let default_mut = project_config::parse(minimal_mutation_config()).unwrap();
+    assert_eq!(default_mut.mutation_targets()[0].ci_slot_weight(), None);
+
+    let zero_fuzz = format!("{}\nci_slot_weight = 0\n", minimal_fuzz_config());
+    assert_eq!(
+        project_config::parse(&zero_fuzz).unwrap().fuzz_targets()[0].ci_slot_weight(),
+        Some(0)
+    );
+
+    let max_mut = format!(
+        "{}\nci_slot_weight = {}\n",
+        minimal_mutation_config(),
+        project_config::CI_SLOT_WEIGHT_MAX,
+    );
+    assert_eq!(
+        project_config::parse(&max_mut).unwrap().mutation_targets()[0].ci_slot_weight(),
+        Some(project_config::CI_SLOT_WEIGHT_MAX),
+    );
+
+    let over_max = format!(
+        "{}\nci_slot_weight = {}\n",
+        minimal_mutation_config(),
+        project_config::CI_SLOT_WEIGHT_MAX + 1,
+    );
+    assert_eq!(
+        project_config::parse(&over_max).unwrap_err().into_vec(),
+        vec![project_config::ValidationError::OutOfBounds {
+            path: String::from("mutation_targets[0].ci_slot_weight"),
+            value: project_config::CI_SLOT_WEIGHT_MAX + 1,
+            min: 0,
+            max: project_config::CI_SLOT_WEIGHT_MAX,
+        }],
+    );
+}

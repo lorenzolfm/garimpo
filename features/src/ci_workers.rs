@@ -161,6 +161,7 @@ pub async fn heartbeat(
     hardware: database::queries::ci_workers::WorkerHardware,
     capabilities: database::types::ci::WorkerCapabilities,
     accepting_work: bool,
+    blocked_ci_slots: Option<database::queries::ci_workers::BlockedCiSlots>,
 ) -> Result<database::queries::ci_workers::HeartbeatOutcome, database::Error> {
     pool.write(async move |connection| {
         database::queries::ci_workers::heartbeat(
@@ -169,6 +170,7 @@ pub async fn heartbeat(
             hardware,
             capabilities,
             accepting_work,
+            blocked_ci_slots.as_ref(),
         )
         .await
     })
@@ -280,7 +282,7 @@ async fn finish_revoke(
             crate::github::enqueue_run_check_run_reports(connection, &run_reports).await?;
             let events =
                 crate::metrics::resolve_terminated_events(connection, &terminated_jobs).await?;
-            Ok((database::queries::ci_workers::RevokeWorkerOutcome::Revoked(worker), events))
+            Ok((database::queries::ci_workers::RevokeWorkerOutcome::Revoked(*worker), events))
         },
         database::queries::ci_workers::RevokeWorkerDetailedOutcome::AlreadyRevoked => {
             Ok((database::queries::ci_workers::RevokeWorkerOutcome::AlreadyRevoked, Vec::new()))

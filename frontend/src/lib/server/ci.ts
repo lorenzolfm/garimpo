@@ -594,6 +594,8 @@ export function workerView(worker: Worker): WorkerView {
     capabilities: workerCapabilities(worker),
     labels: worker.labels,
     maxConcurrency: worker.maxConcurrency,
+    blockedCiSlots: worker.blockedCiSlots,
+    blockedCiSlotsBy: worker.blockedCiSlotsBy ?? null,
     paused: worker.paused,
     acceptingWork: worker.acceptingWork,
     lastHeartbeatAt: iso(worker.lastHeartbeatAt),

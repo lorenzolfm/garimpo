@@ -10,6 +10,7 @@ pub const WORKER_NIX_BUILDS: &str = "garimpo.worker.nix.builds";
 pub const WORKER_EVAL_CACHE: &str = "garimpo.worker.eval.cache";
 pub const WORKER_PHASE_DURATION: &str = "garimpo.worker.phase.duration";
 pub const WORKER_LOG_BYTES_LOST: &str = "garimpo.worker.log.bytes_lost";
+pub const WORKER_CI_SLOTS_BLOCKED: &str = "garimpo.worker.ci_slots.blocked";
 
 pub const ATTR_PROJECT_SLUG: &str = "project.slug";
 pub const ATTR_CHECK_NAME: &str = "check.name";
@@ -874,11 +875,27 @@ pub fn worker_gauge_points(
     points
 }
 
+#[must_use]
+pub fn worker_blocked_ci_slots_points(
+    workers: &[database::queries::metrics::WorkerBlockedCiSlots],
+    shown: &std::collections::BTreeSet<database::types::WorkerName>,
+) -> std::collections::BTreeMap<database::types::WorkerName, u64> {
+    assert!(workers.len() <= usize::from(database::queries::metrics::COUNTED_WORKERS_MAX));
+    let mut points: std::collections::BTreeMap<database::types::WorkerName, u64> =
+        shown.iter().map(|name| (name.clone(), 0)).collect();
+    for entry in workers {
+        points.insert(entry.worker_name.clone(), entry.blocked_ci_slots);
+    }
+    points
+}
+
 pub struct DomainGauges {
     jobs: opentelemetry::metrics::Gauge<u64>,
     leases_overdue: opentelemetry::metrics::Gauge<u64>,
     workers: opentelemetry::metrics::Gauge<u64>,
+    worker_ci_slots_blocked: opentelemetry::metrics::Gauge<u64>,
     shown_jobs: std::collections::BTreeSet<JobGaugePoint>,
+    shown_workers: std::collections::BTreeSet<database::types::WorkerName>,
 }
 
 impl Default for DomainGauges {
@@ -914,13 +931,29 @@ impl DomainGauges {
                 "Workers currently registered in the database, by status, from the leader alone",
             )
             .build();
-        Self { jobs, leases_overdue, workers, shown_jobs: std::collections::BTreeSet::new() }
+        let worker_ci_slots_blocked = meter
+            .u64_gauge(WORKER_CI_SLOTS_BLOCKED)
+            .with_unit("{slot}")
+            .with_description(
+                "CI slots currently held by a running batch job on each worker, \
+                 from the leader alone",
+            )
+            .build();
+        Self {
+            jobs,
+            leases_overdue,
+            workers,
+            worker_ci_slots_blocked,
+            shown_jobs: std::collections::BTreeSet::new(),
+            shown_workers: std::collections::BTreeSet::new(),
+        }
     }
 
     pub fn record(
         &mut self,
         jobs: database::queries::metrics::JobCounts,
         workers: &[database::queries::metrics::WorkerStatusCount],
+        blocked_slots: &[database::queries::metrics::WorkerBlockedCiSlots],
         overdue_leases: database::queries::metrics::OverdueJobLeases,
     ) {
         if jobs.more {
@@ -957,6 +990,18 @@ impl DomainGauges {
             let attributes = [opentelemetry::KeyValue::new(ATTR_WORKER_STATUS, status.as_str())];
             self.workers.record(count, &attributes);
         }
+
+        let blocked_points = worker_blocked_ci_slots_points(blocked_slots, &self.shown_workers);
+        for (worker_name, count) in &blocked_points {
+            let attributes =
+                [opentelemetry::KeyValue::new(ATTR_WORKER_NAME, (**worker_name).to_owned())];
+            self.worker_ci_slots_blocked.record(*count, &attributes);
+        }
+        self.shown_workers = blocked_slots
+            .iter()
+            .map(|entry| entry.worker_name.clone())
+            .take(usize::from(database::queries::metrics::COUNTED_WORKERS_MAX))
+            .collect();
     }
 }
 
@@ -964,19 +1009,21 @@ pub async fn sample_domain_gauges(
     pool: &database::Pool,
     gauges: &mut DomainGauges,
 ) -> Result<(), database::Error> {
-    let (jobs, workers, overdue_leases) = pool
+    let (jobs, workers, blocked_slots, overdue_leases) = pool
         .read(async move |connection| {
             let jobs = database::queries::metrics::count_jobs_by_state(connection).await?;
             let workers = database::queries::metrics::count_workers_by_status(connection).await?;
+            let blocked_slots =
+                database::queries::metrics::list_worker_blocked_ci_slots(connection).await?;
             let overdue_leases = database::queries::metrics::count_overdue_job_leases(
                 connection,
                 OVERDUE_LEASE_AFTER,
             )
             .await?;
-            Ok((jobs, workers, overdue_leases))
+            Ok((jobs, workers, blocked_slots, overdue_leases))
         })
         .await?;
-    gauges.record(jobs, &workers, overdue_leases);
+    gauges.record(jobs, &workers, &blocked_slots, overdue_leases);
     Ok(())
 }
 
@@ -1074,6 +1121,19 @@ mod tests {
                 (database::types::WorkerStatus::Revoked, 0),
             ])
         );
+    }
+
+    #[test]
+    fn worker_blocked_ci_slots_gauge_zeroes_removed_workers() {
+        let w1: database::types::WorkerName = "homelab-2".parse().unwrap();
+        let w2: database::types::WorkerName = "desktop".parse().unwrap();
+        let shown = std::collections::BTreeSet::from([w1.clone(), w2.clone()]);
+        let current = [database::queries::metrics::WorkerBlockedCiSlots {
+            worker_name: w1.clone(),
+            blocked_ci_slots: 2,
+        }];
+        let points = crate::metrics::worker_blocked_ci_slots_points(&current, &shown);
+        assert_eq!(points, std::collections::BTreeMap::from([(w1, 2), (w2, 0)]));
     }
 
     #[test]

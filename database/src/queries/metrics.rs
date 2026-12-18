@@ -14,6 +14,7 @@ pub const COUNTED_JOB_GROUPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::n
 pub const OVERDUE_AFTER_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const OVERDUE_AFTER_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 const WORKER_STATUS_COUNT_MAX: u16 = 4;
+pub const COUNTED_WORKERS_MAX: u16 = 256;
 const LOOKUP_IDS_MAX: u16 = 512;
 
 const _: () = assert!(!OVERDUE_AFTER_MIN.is_zero());
@@ -48,6 +49,12 @@ pub struct JobCounts {
 pub struct WorkerStatusCount {
     pub status: crate::types::WorkerStatus,
     pub workers: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerBlockedCiSlots {
+    pub worker_name: crate::types::WorkerName,
+    pub blocked_ci_slots: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +149,15 @@ struct WorkerIdNameRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+struct WorkerBlockedCiSlotsRow {
+    name: crate::types::WorkerName,
+    status: crate::types::WorkerStatus,
+    max_concurrency: crate::types::ci::MaxConcurrency,
+    blocked_ci_slots: Option<crate::types::PositiveSmallint>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
 struct RunProjectSlugRow {
     id: crate::types::RunId,
@@ -213,6 +229,37 @@ pub async fn count_workers_by_status(
                 u64::try_from(row.workers).unwrap_or_else(|_| unreachable!("{}", row.workers));
             assert!(workers > 0, "GROUP BY count_star is always positive");
             WorkerStatusCount { status: row.status, workers }
+        })
+        .collect())
+}
+
+pub async fn list_worker_blocked_ci_slots(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<WorkerBlockedCiSlots>, crate::Error> {
+    let rows: Vec<WorkerBlockedCiSlotsRow> = crate::schema::workers::table
+        .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
+        .select(WorkerBlockedCiSlotsRow::as_select())
+        .order(crate::schema::workers::id.asc())
+        .load_at_most(connection, COUNTED_WORKERS_MAX)
+        .await?;
+    assert!(rows.len() <= usize::from(COUNTED_WORKERS_MAX));
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let max_blocked = u64::try_from(row.max_concurrency.get())
+                .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"))
+                .saturating_sub(1);
+            let blocked_ci_slots = match row.status {
+                crate::types::WorkerStatus::Online | crate::types::WorkerStatus::Draining => row
+                    .blocked_ci_slots
+                    .map_or(0, |value| {
+                        u64::try_from(*value)
+                            .unwrap_or_else(|_| unreachable!("PositiveSmallint is positive"))
+                    })
+                    .min(max_blocked),
+                crate::types::WorkerStatus::Offline | crate::types::WorkerStatus::Revoked => 0,
+            };
+            WorkerBlockedCiSlots { worker_name: row.name, blocked_ci_slots }
         })
         .collect())
 }

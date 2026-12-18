@@ -63,21 +63,29 @@ garimpo-job-run [--] <target-command> [target-args...]
 2. Creates persistent `/data/projects/<project>/corpus/<target>` and
    `/data/projects/<project>/crashes/<run_id>`, plus an isolated per-run scratch directory
    (`$TMPDIR/garimpo-run.XXXXXX`) holding working corpus (`corpus/`) and crash staging (`crashes/`).
-3. Executes the libFuzzer binary as:
+3. Reserves post-fuzz merge headroom inside `GARIMPO_TIME_BUDGET_SECONDS`
+   (`reserve = min(30, budget / 10)`, `fuzz_budget = budget - reserve`) and executes the libFuzzer
+   binary as:
 
    ```text
    <binary> <work-corpus> <persistent-corpus> [<seed-corpus>] \
-     -max_total_time=<GARIMPO_TIME_BUDGET_SECONDS> \
+     -max_total_time=<fuzz_budget> \
      -artifact_prefix=$TMPDIR/garimpo-run.XXXXXX/crashes/ \
      [extra-args...]
    ```
 
    LibFuzzer reads seeds from `<persistent-corpus>` (and optional `<seed-corpus>` if present and
    distinct) while writing newly discovered inputs only to `<work-corpus>` in ephemeral `/tmp`.
+   A watchdog enforces the time budget if the fuzzer outlives `fuzz_budget + grace` by sending
+   `SIGTERM` and, if still alive after a short kill grace, `SIGKILL`, while stopping immediately
+   when the child exits on its own. It bounds the run even when libFuzzer overruns
+   `-max_total_time`, as on a slow seed corpus load, before the Job reaches its deadline. A
+   child that honors the watchdog's `SIGTERM` (libFuzzer exits `72`) has spent its budget and
+   exits `0`. A child killed by `SIGKILL` keeps its `137`.
    Output streams live to container logs while `tee` mirrors a bounded 1 MiB tail (`tail --bytes`)
    into a temporary log file so crash classification inspects the exact run tail without risking
    `/tmp` `emptyDir` exhaustion or hiding the child PID behind a pipeline.
-4. After the fuzzer exits (normally, on crash, or after `SIGTERM`):
+4. After the fuzzer exits (normally, on crash, on budget watchdog, or after `SIGTERM`):
    - Every discovered regular file in `<run-tmp>/crashes/` is hashed via stdin (`sha256sum < file`),
      classified into a `CrashKind` compatible with `artifacts::libfuzzer::CrashArtifactName`, and
      copied atomically (same-filesystem temp file + `mv --force --no-target-directory`) into:
@@ -93,7 +101,8 @@ garimpo-job-run [--] <target-command> [target-args...]
      otherwise `crash`), matching `artifacts::libfuzzer::parse_log`.
    - Every newly discovered regular file in `<work-corpus>` is hashed via stdin and atomically
      copied into `/data/projects/<project>/corpus/<target>/<sha256>` if not already present,
-     avoiding partial writes or name collisions across runs.
+     stopping cleanly if the post-fuzz merge deadline (`budget + 15s`) is reached so corpus
+     merging never pushes a Job into its Kubernetes `activeDeadlineSeconds`.
 
 ### Mutation Mode (`GARIMPO_KIND=mutation`)
 
@@ -197,10 +206,11 @@ Use the [Elo example](../../examples/elo-garimpo.toml) for the package, scope an
 The worker runs the source in the image. Rebuild and update the tag when changing revisions.
 
 After syncing the config, book a **Mutation** slot on **Schedule**. The worker runs
-`garimpo-job-run cargo mutants --package elo --jobs 2` with Cargo offline. Podman uses
-`--network=none`. Kubernetes requires the batch namespace's deny-egress policy described in
-[runner isolation](005-runner-and-isolation.md). Both use a read-only root and a writable
-memory-backed scratch volume sized at 2 GiB by default for mutation builds.
+`garimpo-job-run cargo mutants --package elo --jobs 1 -- --test-threads=2` with Cargo offline.
+Two test threads keep Elo's slow simulation tests under their nextest timeout on two CPUs.
+Podman uses `--network=none`. Kubernetes requires the batch namespace's deny-egress policy
+described in [runner isolation](005-runner-and-isolation.md). Both use a read-only root and a
+writable memory-backed scratch volume sized at 2 GiB by default for mutation builds.
 
 Open the linked run or the project's **Mutants** tab for counts, surviving diffs and the
 comparison with the previous result for the target. A stopped job reports `incomplete`.

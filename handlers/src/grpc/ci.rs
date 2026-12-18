@@ -385,6 +385,31 @@ fn parse_capabilities(
         .with_fuzz(capabilities.fuzz))
 }
 
+fn parse_blocked_ci_slots(
+    blocked_ci_slots: u32,
+    blocked_ci_slots_by: Option<String>,
+) -> Result<Option<database::queries::ci_workers::BlockedCiSlots>, tonic::Status> {
+    if blocked_ci_slots == 0 {
+        if blocked_ci_slots_by.is_some() {
+            return Err(tonic::Status::invalid_argument(
+                "blocked_ci_slots_by requires blocked_ci_slots > 0",
+            ));
+        }
+        return Ok(None);
+    }
+    let slots = u16::try_from(blocked_ci_slots)
+        .map_err(|_| tonic::Status::invalid_argument("blocked_ci_slots must be in 0..=255"))?;
+    let raw_by = blocked_ci_slots_by.ok_or_else(|| {
+        tonic::Status::invalid_argument("blocked_ci_slots_by is required when blocked_ci_slots > 0")
+    })?;
+    let by = database::types::JobName::try_from(raw_by).map_err(|error| {
+        tonic::Status::invalid_argument(format!("blocked_ci_slots_by: {error}"))
+    })?;
+    let hold = database::queries::ci_workers::BlockedCiSlots::try_new(slots, by)
+        .map_err(|error| tonic::Status::invalid_argument(format!("blocked_ci_slots: {error}")))?;
+    Ok(Some(hold))
+}
+
 fn parse_target(
     target: &crate::grpc::whole::public::WorkerTargetInput,
 ) -> database::types::ci::WorkerTarget {
@@ -557,6 +582,14 @@ fn proto_worker(worker: &database::queries::ci_workers::Worker) -> crate::proto:
         created_at: Some(crate::grpc::timestamp(worker.created_at)),
         last_heartbeat_at: Some(crate::grpc::timestamp(worker.last_heartbeat_at)),
         revoked_at,
+        blocked_ci_slots: worker
+            .blocked_ci_slots
+            .as_ref()
+            .map_or(0, |hold| u32::from(hold.slots().get())),
+        blocked_ci_slots_by: worker
+            .blocked_ci_slots
+            .as_ref()
+            .map(|hold| hold.by().as_str().to_owned()),
     }
 }
 
@@ -1010,12 +1043,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const RELEASE_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const RELEASE_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(
         1 + STREAM_LOGS_CHUNKS_MAX.div_ceil(database::queries::ci_runs::LOG_CHUNKS_APPEND_MAX),
     );
     const REPORT_EVAL_JOBS_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const COMPLETE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const REPORT_RUN_FLAKE_CHECKS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const QUERY_MISSING_PATHS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const UPLOAD_NAR_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -1087,10 +1120,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     ) -> Result<tonic::Response<crate::proto::HeartbeatResponse>, tonic::Status> {
         let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
         let request = request.into_inner();
+        let blocked_ci_slots =
+            parse_blocked_ci_slots(request.blocked_ci_slots, request.blocked_ci_slots_by)?;
         tracing::debug!(
             worker_id = *worker.id,
             active_jobs = request.active_jobs,
             accepting_work = request.accepting_work,
+            blocked_ci_slots = blocked_ci_slots.as_ref().map_or(0, |hold| hold.slots().get()),
+            blocked_ci_slots_by = blocked_ci_slots.as_ref().map(|hold| hold.by().as_str()),
             "worker heartbeat"
         );
         let hardware = parse_hardware(&request.hardware)?;
@@ -1101,6 +1138,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             hardware,
             capabilities,
             request.accepting_work,
+            blocked_ci_slots,
         )
         .await
         .map_err(|error| crate::grpc::database_status(&error))?;
@@ -1684,7 +1722,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .map_err(|error| crate::grpc::database_status(&error))?
             {
                 database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
-                | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run } => {
+                | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run }
+                | database::queries::ci_runs::CompleteJobOutcome::PartialRecorded { job, run } => {
                     if job.lifecycle.is_terminal() {
                         self.timings.job_finished(job.id, job.attempt);
                     }

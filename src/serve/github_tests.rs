@@ -4847,6 +4847,7 @@ async fn spawn_test_worker(
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: nix_eval_jobs_script.display().to_string(),
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
     };
     let mut runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
@@ -5418,6 +5419,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: eval_script.display().to_string(),
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
     };
     let mut worker2_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();

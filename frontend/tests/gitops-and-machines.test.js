@@ -1863,4 +1863,58 @@ describe("machines page", () => {
     assert.match(body, /--gate-cmd/);
     assert.match(body, /omit[\s\S]*user[\s\S]*nix-darwin/);
   });
+
+  it("reports held CI slots in summarizeFleet and on /machines", () => {
+    const worker = {
+      id: "1",
+      name: "homelab-2",
+      status: /** @type {const} */ ("online"),
+      os: "linux",
+      arch: "x86_64",
+      cpuCores: 8,
+      memoryMib: 32768,
+      diskFreeMib: "100000",
+      capabilities: ["nix", "fuzz"],
+      labels: ["homelab-2"],
+      maxConcurrency: 4,
+      blockedCiSlots: 2,
+      blockedCiSlotsBy: "mutation:garimpo-mutants",
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: new Date().toISOString(),
+      revokedAt: null,
+    };
+
+    assert.equal(
+      machinesLib.formatBlockedCiSlots(worker),
+      "2 of 4 CI slots held by mutation:garimpo-mutants",
+    );
+    assert.equal(
+      machinesLib.formatBlockedCiSlots({ ...worker, blockedCiSlots: 0, blockedCiSlotsBy: null }),
+      null,
+    );
+    assert.equal(machinesLib.formatBlockedCiSlots({ ...worker, status: "offline" }), null);
+    assert.equal(
+      machinesLib.formatBlockedCiSlots({ ...worker, blockedCiSlots: 10 }),
+      "3 of 4 CI slots held by mutation:garimpo-mutants",
+    );
+
+    const summary = machinesLib.summarizeFleet([worker]);
+    assert.equal(summary.totalSlots, 4);
+    assert.equal(summary.readySlots, 2);
+
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [worker],
+          workerServerUrl: "http://garimpo:50051",
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /2 of 4 CI slots held by mutation:garimpo-mutants/);
+    assert.match(body, /Ready slots[\s\S]*?>\s*2\s*</);
+  });
 });

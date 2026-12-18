@@ -42,9 +42,9 @@ fn elo_example_parses_all_seven_fuzz_targets_and_mutation_config() {
     assert_eq!(mutation.nix_flake_attr(), None);
     assert_eq!(mutation.tool(), project_config::MutationTool::CargoMutants);
     assert_eq!(mutation.package(), Some("elo"));
-    assert_eq!(mutation.scope(), ["--jobs", "2"]);
+    assert_eq!(mutation.scope(), ["--jobs", "1", "--", "--test-threads=2"]);
     assert_eq!(mutation.default_duration_seconds(), 7200);
     assert_eq!(mutation.default_overrun_policy(), project_config::OverrunPolicy::AllowOverrun);
-    assert_eq!(mutation.cpu_millicores(), 4000);
-    assert_eq!(mutation.memory_mib(), 4096);
+    assert_eq!(mutation.cpu_millicores(), 2000);
+    assert_eq!(mutation.memory_mib(), 2560);
 }

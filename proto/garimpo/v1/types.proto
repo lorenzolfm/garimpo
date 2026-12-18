@@ -217,6 +217,8 @@ message Worker {
   google.protobuf.Timestamp created_at = 12;
   google.protobuf.Timestamp last_heartbeat_at = 13;
   optional google.protobuf.Timestamp revoked_at = 14;
+  uint32 blocked_ci_slots = 15;
+  optional string blocked_ci_slots_by = 16;
 }
 
 message TrustPolicy {

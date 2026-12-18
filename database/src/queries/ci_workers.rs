@@ -82,6 +82,68 @@ impl WorkerLifecycle {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedCiSlots {
+    slots: std::num::NonZeroU16,
+    by: crate::types::JobName,
+}
+
+impl BlockedCiSlots {
+    pub fn try_new(
+        slots: u16,
+        by: crate::types::JobName,
+    ) -> Result<Self, crate::types::ci::InvalidValue> {
+        let max_blocked = u16::try_from(crate::types::ci::WORKER_MAX_CONCURRENCY_MAX)
+            .unwrap_or_else(|_| unreachable!("WORKER_MAX_CONCURRENCY_MAX fits in u16"))
+            .saturating_sub(1);
+        let Some(nonzero) = std::num::NonZeroU16::new(slots) else {
+            return Err(crate::types::ci::InvalidValue::new(
+                "blocked_ci_slots must be in 1..=255 when held",
+            ));
+        };
+        if nonzero.get() > max_blocked {
+            return Err(crate::types::ci::InvalidValue::new(
+                "blocked_ci_slots must be in 1..=255 when held",
+            ));
+        }
+        Ok(Self { slots: nonzero, by })
+    }
+
+    #[must_use]
+    pub const fn slots(&self) -> std::num::NonZeroU16 {
+        self.slots
+    }
+
+    #[must_use]
+    pub const fn by(&self) -> &crate::types::JobName {
+        &self.by
+    }
+
+    #[must_use]
+    pub fn clamp_for_concurrency(
+        &self,
+        max_concurrency: crate::types::ci::MaxConcurrency,
+    ) -> Option<Self> {
+        let max_blocked = u16::try_from(max_concurrency.get())
+            .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"))
+            .saturating_sub(1);
+        let bounded = self.slots.get().min(max_blocked);
+        std::num::NonZeroU16::new(bounded).map(|slots| Self { slots, by: self.by.clone() })
+    }
+}
+
+fn blocked_ci_slots_columns(
+    blocked: Option<&BlockedCiSlots>,
+) -> (Option<crate::types::PositiveSmallint>, Option<&crate::types::JobName>) {
+    blocked.map_or((None, None), |hold| {
+        let count = i16::try_from(hold.slots.get())
+            .ok()
+            .and_then(|value| crate::types::PositiveSmallint::try_from(value).ok())
+            .unwrap_or_else(|| unreachable!("BlockedCiSlots fits in PositiveSmallint"));
+        (Some(count), Some(&hold.by))
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Worker {
     pub id: crate::types::WorkerId,
     pub name: crate::types::WorkerName,
@@ -91,6 +153,7 @@ pub struct Worker {
     pub capabilities: crate::types::ci::WorkerCapabilities,
     pub labels: crate::types::ci::Labels,
     pub max_concurrency: crate::types::ci::MaxConcurrency,
+    pub blocked_ci_slots: Option<BlockedCiSlots>,
     pub created_at: time::OffsetDateTime,
     pub last_heartbeat_at: time::OffsetDateTime,
 }
@@ -117,6 +180,8 @@ struct WorkerRow {
     cap_fuzz: Option<bool>,
     labels: crate::types::ci::Labels,
     max_concurrency: crate::types::ci::MaxConcurrency,
+    blocked_ci_slots: Option<crate::types::PositiveSmallint>,
+    blocked_ci_slots_by: Option<crate::types::JobName>,
     paused: bool,
     accepting_work: bool,
     created_at: time::OffsetDateTime,
@@ -142,6 +207,8 @@ impl Worker {
             cap_fuzz,
             labels,
             max_concurrency,
+            blocked_ci_slots,
+            blocked_ci_slots_by,
             paused,
             accepting_work,
             created_at,
@@ -178,6 +245,23 @@ impl Worker {
                 )));
             },
         };
+        let blocked_ci_slots = match (blocked_ci_slots, blocked_ci_slots_by) {
+            (None, None) => None,
+            (Some(count), Some(by)) => {
+                let slots = u16::try_from(*count)
+                    .unwrap_or_else(|_| unreachable!("PositiveSmallint is positive"));
+                let hold = BlockedCiSlots::try_new(slots, by).map_err(|error| {
+                    corrupt(format!("worker {} has invalid blocked_ci_slots: {error}", *id))
+                })?;
+                Some(hold)
+            },
+            (count, by) => {
+                return Err(corrupt(format!(
+                    "worker {} has blocked_ci_slots={count:?} without a matching holder {by:?}",
+                    *id,
+                )));
+            },
+        };
         Ok(Self {
             id,
             name,
@@ -187,6 +271,7 @@ impl Worker {
             capabilities,
             labels,
             max_concurrency,
+            blocked_ci_slots,
             created_at,
             last_heartbeat_at,
         })
@@ -342,6 +427,8 @@ pub async fn pair_worker(
             crate::schema::workers::cap_fuzz.eq(Some(input.capabilities.fuzz())),
             crate::schema::workers::labels.eq(&merged_labels),
             crate::schema::workers::max_concurrency.eq(input.max_concurrency),
+            crate::schema::workers::blocked_ci_slots.eq(None::<crate::types::PositiveSmallint>),
+            crate::schema::workers::blocked_ci_slots_by.eq(None::<crate::types::JobName>),
             crate::schema::workers::paused.eq(false),
             crate::schema::workers::accepting_work.eq(input.accepting_work),
             crate::schema::workers::created_at.eq(now),
@@ -376,30 +463,41 @@ pub enum HeartbeatOutcome {
     Revoked,
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+struct WorkerHeartbeatRow {
+    status: crate::types::WorkerStatus,
+    max_concurrency: crate::types::ci::MaxConcurrency,
+}
+
 pub async fn heartbeat(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
     hardware: WorkerHardware,
     capabilities: crate::types::ci::WorkerCapabilities,
     accepting_work: bool,
+    blocked_ci_slots: Option<&BlockedCiSlots>,
 ) -> Result<HeartbeatOutcome, crate::Error> {
     let now = connection.now();
-    let current: Option<crate::types::WorkerStatus> = crate::schema::workers::table
+    let current: Option<WorkerHeartbeatRow> = crate::schema::workers::table
         .filter(crate::schema::workers::id.eq(worker_id))
-        .select(crate::schema::workers::status)
+        .select(WorkerHeartbeatRow::as_select())
         .for_update()
         .load_at_most_one(connection)
         .await?;
-    let Some(status) = current else {
+    let Some(current) = current else {
         return Ok(HeartbeatOutcome::NotFound);
     };
-    let (next_status, next_accepting) = match status {
+    let (next_status, next_accepting) = match current.status {
         crate::types::WorkerStatus::Online | crate::types::WorkerStatus::Offline => {
             (crate::types::WorkerStatus::Online, accepting_work)
         },
         crate::types::WorkerStatus::Draining => (crate::types::WorkerStatus::Draining, false),
         crate::types::WorkerStatus::Revoked => return Ok(HeartbeatOutcome::Revoked),
     };
+    let clamped_blocked =
+        blocked_ci_slots.and_then(|hold| hold.clamp_for_concurrency(current.max_concurrency));
+    let (blocked_count, blocked_by) = blocked_ci_slots_columns(clamped_blocked.as_ref());
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
@@ -416,12 +514,51 @@ pub async fn heartbeat(
         crate::schema::workers::cap_docker.eq(capabilities.docker()),
         crate::schema::workers::cap_fuzz.eq(Some(capabilities.fuzz())),
         crate::schema::workers::accepting_work.eq(next_accepting),
+        crate::schema::workers::blocked_ci_slots.eq(blocked_count),
+        crate::schema::workers::blocked_ci_slots_by.eq(blocked_by),
         crate::schema::workers::last_heartbeat_at.eq(now),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
     .await?;
     Ok(HeartbeatOutcome::Recorded(Worker::from_row(row)?))
+}
+
+pub async fn clear_blocked_ci_slots_if_no_active_batch(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+) -> Result<(), crate::Error> {
+    let locked: Option<crate::types::WorkerId> = crate::schema::workers::table
+        .filter(crate::schema::workers::id.eq(worker_id))
+        .select(crate::schema::workers::id)
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    if locked.is_none() {
+        return Ok(());
+    }
+    let active_batch: Option<crate::types::JobId> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+        .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::BATCH))
+        .filter(crate::schema::jobs::state.eq_any([
+            crate::types::JobState::Leased,
+            crate::types::JobState::Running,
+            crate::types::JobState::Stopping,
+        ]))
+        .select(crate::schema::jobs::id)
+        .load_at_most_one(connection)
+        .await?;
+    if active_batch.is_some() {
+        return Ok(());
+    }
+    diesel::update(crate::schema::workers::table.filter(crate::schema::workers::id.eq(worker_id)))
+        .set((
+            crate::schema::workers::blocked_ci_slots.eq(None::<crate::types::PositiveSmallint>),
+            crate::schema::workers::blocked_ci_slots_by.eq(None::<crate::types::JobName>),
+        ))
+        .execute_exact(connection, 1)
+        .await?;
+    Ok(())
 }
 
 pub async fn list_workers(
@@ -487,6 +624,11 @@ pub async fn update_worker(
         },
         (lifecycle, _) => (lifecycle.status(), lifecycle.accepting_work()),
     };
+    let next_blocked = current
+        .blocked_ci_slots
+        .as_ref()
+        .and_then(|hold| hold.clamp_for_concurrency(next_max_concurrency));
+    let (next_blocked_count, next_blocked_by) = blocked_ci_slots_columns(next_blocked.as_ref());
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
@@ -497,6 +639,8 @@ pub async fn update_worker(
         crate::schema::workers::paused.eq(next_paused),
         crate::schema::workers::accepting_work.eq(next_accepting),
         crate::schema::workers::max_concurrency.eq(next_max_concurrency),
+        crate::schema::workers::blocked_ci_slots.eq(next_blocked_count),
+        crate::schema::workers::blocked_ci_slots_by.eq(next_blocked_by),
         crate::schema::workers::labels.eq(next_labels),
     ))
     .returning(WorkerRow::as_select())
@@ -543,7 +687,7 @@ pub enum RevokeWorkerOutcome {
 #[must_use]
 pub enum RevokeWorkerDetailedOutcome {
     Revoked {
-        worker: Worker,
+        worker: Box<Worker>,
         terminated_jobs: Vec<crate::queries::ci_runs::TerminatedJobRef>,
         terminated_runs: Vec<crate::queries::ci_runs::TerminatedRunRef>,
     },
@@ -557,7 +701,9 @@ pub async fn revoke_worker(
     worker_id: crate::types::WorkerId,
 ) -> Result<RevokeWorkerOutcome, crate::Error> {
     Ok(match revoke_worker_detailed(connection, worker_id).await? {
-        RevokeWorkerDetailedOutcome::Revoked { worker, .. } => RevokeWorkerOutcome::Revoked(worker),
+        RevokeWorkerDetailedOutcome::Revoked { worker, .. } => {
+            RevokeWorkerOutcome::Revoked(*worker)
+        },
         RevokeWorkerDetailedOutcome::AlreadyRevoked => RevokeWorkerOutcome::AlreadyRevoked,
         RevokeWorkerDetailedOutcome::NotFound => RevokeWorkerOutcome::NotFound,
     })
@@ -594,6 +740,8 @@ pub async fn revoke_worker_detailed(
         crate::schema::workers::status.eq(crate::types::WorkerStatus::Revoked),
         crate::schema::workers::token_sha256.eq(None::<crate::types::ci::CiTokenDigest>),
         crate::schema::workers::accepting_work.eq(false),
+        crate::schema::workers::blocked_ci_slots.eq(None::<crate::types::PositiveSmallint>),
+        crate::schema::workers::blocked_ci_slots_by.eq(None::<crate::types::JobName>),
         crate::schema::workers::revoked_at.eq(Some(now.get())),
     ))
     .returning(WorkerRow::as_select())
@@ -602,7 +750,7 @@ pub async fn revoke_worker_detailed(
     let (terminated_jobs, terminated_runs) =
         crate::queries::ci_runs::release_worker_leases(connection, worker_id).await?;
     Ok(RevokeWorkerDetailedOutcome::Revoked {
-        worker: Worker::from_row(row)?,
+        worker: Box::new(Worker::from_row(row)?),
         terminated_jobs,
         terminated_runs,
     })
@@ -660,6 +808,8 @@ pub async fn mark_stale_workers_offline(
     .set((
         crate::schema::workers::status.eq(crate::types::WorkerStatus::Offline),
         crate::schema::workers::accepting_work.eq(false),
+        crate::schema::workers::blocked_ci_slots.eq(None::<crate::types::PositiveSmallint>),
+        crate::schema::workers::blocked_ci_slots_by.eq(None::<crate::types::JobName>),
     ))
     .execute_exact(connection, ids.len())
     .await?;

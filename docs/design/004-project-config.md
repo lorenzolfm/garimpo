@@ -123,6 +123,7 @@ When `on_push = true` and `branches` is empty, push triggers apply only to `proj
 | `default_duration_seconds` | `u32` | Required. `10..=86_400` seconds. |
 | `cpu_millicores` | `u32` | Required. `100..=16_000` millicores. |
 | `memory_mib` | `u32` | Required. `64..=16_384` MiB. |
+| `ci_slot_weight` | `u32` | Optional. `0..=255` CI slots held while the job runs (see below). |
 | `idle_eligible` | `bool` | Optional, defaults to `false`. |
 | `stop_on_crash` | `bool` | Optional, defaults to `true`. |
 
@@ -140,6 +141,15 @@ When `on_push = true` and `branches` is empty, push triggers apply only to `proj
 | `default_overrun_policy` | `string` | Required. `kill_at_end`, `allow_overrun`, or `push_next`. |
 | `cpu_millicores` | `u32` | Required. `100..=16_000` millicores. |
 | `memory_mib` | `u32` | Required. `64..=16_384` MiB. |
+| `ci_slot_weight` | `u32` | Optional. `0..=255` CI slots held while the job runs (see below). |
+
+### CI Slot Weight
+
+A batch job holds CI slots on its worker while it runs, so the worker leases less CI work until
+the job ends, however it ends. Without `ci_slot_weight`, the weight is the target's `memory_mib`
+above the 1024 MiB batch slot baseline, divided by the worker's `--ci-slot-memory-mib` (default
+2048) and rounded up. A 1 GiB fuzz target holds none. The worker caps the weight at
+`max_concurrency - 1`, so at least one CI slot always stays free.
 
 ### Cross-Field Invariants
 
@@ -160,6 +170,7 @@ manifest for `lorenzolfm/elo`, covering:
   `elo-fuzz-image`), using their container paths (`/targets/<name>` and `/corpus/<name>`),
   `-max_len = 4096`, and `-timeout = 30` matching `elo/fuzz/session.sh`.
 - One `cargo_mutants` target (`elo-mutants`) targeting package `elo` with `allow_overrun` as its
-  default overrun policy and `--jobs 2` scope matching `elo`'s CI setup.
+  default overrun policy, a `--jobs 1 -- --test-threads=2` scope, and 2 CPUs and 2,560 MiB
+  sized from the measured cargo-mutants peak (#351).
 - The `project_config` integration test suite embeds `examples/elo-garimpo.toml` via
   `include_str!` to guarantee the worked example always parses and validates cleanly.

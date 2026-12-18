@@ -15,6 +15,7 @@ pub use crate::schema::ProjectConfig;
 pub use crate::schema::ProjectMetadata;
 pub use crate::schema::TriggerPolicy;
 pub use crate::validate::BRANCH_MAX_LEN;
+pub use crate::validate::CI_SLOT_WEIGHT_MAX;
 pub use crate::validate::CONFIG_BYTES_MAX;
 pub use crate::validate::CONTAINER_PATH_MAX_LEN;
 pub use crate::validate::CPU_MILLICORES_MAX;
