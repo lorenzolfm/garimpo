@@ -2595,6 +2595,9 @@ pub async fn complete_job_with_summary(
     };
     let job = JobRecord::from_row(row)?;
     assert_eq!(job.lifecycle.state(), target_state);
+    if target_state == crate::types::JobState::Succeeded {
+        crate::queries::nix_cache::publish_uploads(connection, job_id, lease_id).await?;
+    }
     let (run, cascaded) =
         reconcile_run_state_locked(connection, run_row, root_flake_has_x86_64_linux_checks).await?;
     Ok(CompleteJobOutcome::Completed { job: Box::new(job), run: Box::new(run), cascaded })

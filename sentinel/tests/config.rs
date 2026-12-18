@@ -157,7 +157,7 @@ fn routes_match_in_order_with_wildcards_and_fall_back_to_the_default_repo() {
     assert_eq!(repo("hohoyou-backend"), "lorenzolfm/hohoyou");
     assert_eq!(repo("despesas-backend"), "lorenzolfm/despesas");
     assert_eq!(repo("eloquent"), "lorenzolfm/homelab");
-    assert_eq!(repo("attic"), "lorenzolfm/homelab");
+    assert_eq!(repo("atlas"), "lorenzolfm/homelab");
     let subject = sentinel::finding::Subject::from_label(Some("elo-testnet4"));
     let route = config.route_for(&subject);
     assert_eq!(route.evidence, sentinel::config::EvidencePolicy::Templates);

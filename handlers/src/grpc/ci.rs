@@ -381,13 +381,8 @@ fn parse_capabilities(
         capabilities.nix_eval_jobs,
     )
     .map_err(|error| tonic::Status::invalid_argument(format!("capabilities: {error}")))?;
-    Ok(database::types::ci::WorkerCapabilities::new(
-        nix,
-        capabilities.podman,
-        capabilities.docker,
-        capabilities.attic,
-    )
-    .with_fuzz(capabilities.fuzz))
+    Ok(database::types::ci::WorkerCapabilities::new(nix, capabilities.podman, capabilities.docker)
+        .with_fuzz(capabilities.fuzz))
 }
 
 fn parse_target(
@@ -552,7 +547,6 @@ fn proto_worker(worker: &database::queries::ci_workers::Worker) -> crate::proto:
             nix_eval_jobs: worker.capabilities.nix_eval_jobs(),
             podman: worker.capabilities.podman(),
             docker: worker.capabilities.docker(),
-            attic: worker.capabilities.attic(),
             fuzz: worker.capabilities.fuzz(),
         }),
         labels: worker.labels.to_strings(),
@@ -1012,7 +1006,7 @@ async fn persist_project_installation_id(
 impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(4);
+    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const RELEASE_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(
@@ -1261,7 +1255,34 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         } else {
                             None
                         };
+                    let cache_substituter = if let (Some(origin), Some(name)) =
+                        (&self.state.cache_url, &project.cache_name)
+                    {
+                        match features::nix_cache::ensure_cache(
+                            &self.state.database,
+                            self.state.cipher.as_ref(),
+                            name,
+                        )
+                        .await
+                        {
+                            Ok(cache) => Some(crate::proto::CacheSubstituter {
+                                url: format!("{origin}/cache/{name}"),
+                                public_key: features::nix_cache::format_public_key(
+                                    name,
+                                    &cache.signing_public_key,
+                                ),
+                            }),
+                            Err(error) => {
+                                tracing::warn!(%error, "could not prepare the Nix substituter");
+                                None
+                            },
+                        }
+                    } else {
+                        None
+                    };
                     Some(crate::proto::LeasedJobAssignment {
+                        cache_substituter,
+                        cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
                         job: Some(proto_job(&leased.job)),
                         run: Some(proto_run(&leased.run)),
                         lease_id: leased.lease_id.get(),
@@ -1717,6 +1738,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             ));
         }
         let request = request.into_inner();
+        let lease_id = database::types::LeaseId::try_from(request.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
         let cache_name = database::types::nix_cache::NixCacheName::parse(request.cache)
             .map_err(|error| tonic::Status::invalid_argument(format!("cache: {error}")))?;
         let job_id = database::types::JobId::try_from(request.job_id)
@@ -1740,6 +1763,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             &self.state.cache_upload_limiter,
             worker.id,
             job_id,
+            lease_id,
             &cache_name,
             store_paths,
         )
@@ -1792,6 +1816,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             ));
         };
 
+        let lease_id = database::types::LeaseId::try_from(meta.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
         let cache_name = database::types::nix_cache::NixCacheName::parse(meta.cache)
             .map_err(|error| tonic::Status::invalid_argument(format!("cache: {error}")))?;
         let job_id = database::types::JobId::try_from(meta.job_id)
@@ -1849,8 +1875,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
 
         let (run_id, existing_cache_id) = match features::nix_cache::authorize_upload_for_job(
             &self.state.database,
+            &self.state.cache_upload_limiter,
             worker.id,
             job_id,
+            lease_id,
             &cache_name,
             &store_path.store_hash(),
         )
@@ -1865,6 +1893,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     outcome: Some(crate::proto::upload_nar_response::Outcome::AlreadyPresent(())),
                     bytes_received: 0,
                 }));
+            },
+            features::nix_cache::AuthorizeUploadOutcome::LimitExceeded(error) => {
+                return Err(tonic::Status::resource_exhausted(error.to_string()));
             },
             features::nix_cache::AuthorizeUploadOutcome::JobNotFound => {
                 return Err(tonic::Status::not_found("job not found"));
@@ -2011,6 +2042,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let record_input = features::nix_cache::RecordUploadedNarinfoInput {
             worker_id: worker.id,
             job_id,
+            lease_id,
             cache_name,
             existing_cache_id,
             store_path,

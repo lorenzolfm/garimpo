@@ -252,7 +252,7 @@ pub async fn has_store_hash(
 
 pub async fn find_present_store_hashes(
     connection: &mut crate::ReadConnection<'_>,
-    cache_name: &crate::types::nix_cache::NixCacheName,
+    cache_id: crate::types::NixCacheId,
     store_hashes: &[crate::types::nix_cache::NixStoreHash],
 ) -> Result<Vec<crate::types::nix_cache::NixStoreHash>, crate::Error> {
     assert!(store_hashes.len() <= usize::from(QUERY_MISSING_PATHS_MAX));
@@ -260,11 +260,7 @@ pub async fn find_present_store_hashes(
         return Ok(Vec::new());
     }
     let present = crate::schema::nix_cache_narinfos::table
-        .inner_join(
-            crate::schema::nix_caches::table
-                .on(crate::schema::nix_cache_narinfos::cache_id.eq(crate::schema::nix_caches::id)),
-        )
-        .filter(crate::schema::nix_caches::name.eq(cache_name))
+        .filter(crate::schema::nix_cache_narinfos::cache_id.eq(cache_id))
         .filter(crate::schema::nix_cache_narinfos::store_hash.eq_any(store_hashes))
         .select(crate::schema::nix_cache_narinfos::store_hash)
         .load_at_most(connection, QUERY_MISSING_PATHS_MAX)
@@ -276,6 +272,34 @@ pub async fn find_present_store_hashes(
 pub async fn record_narinfo(
     connection: &mut crate::WriteConnection<'_>,
     input: &RecordNarinfoInput,
+) -> Result<RecordNarinfoOutcome, crate::Error> {
+    record_path(connection, input, None).await
+}
+
+pub async fn stage_upload(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &RecordNarinfoInput,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+) -> Result<RecordNarinfoOutcome, crate::Error> {
+    let outcome = record_path(connection, input, Some((job_id, lease_id))).await?;
+    if outcome != RecordNarinfoOutcome::NarMetadataMismatch {
+        remember_paths(
+            connection,
+            job_id,
+            lease_id,
+            input.cache_id,
+            &[input.store_path.store_hash()],
+        )
+        .await?;
+    }
+    Ok(outcome)
+}
+
+async fn record_path(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &RecordNarinfoInput,
+    stage: Option<(crate::types::JobId, crate::types::LeaseId)>,
 ) -> Result<RecordNarinfoOutcome, crate::Error> {
     let store_hash = input.store_path.store_hash();
     let existing_narinfo: Option<crate::types::NixCacheNarinfoId> =
@@ -319,6 +343,30 @@ pub async fn record_narinfo(
             .await
             .map_err(|error| map_unique_to_retry("nix_cache_nars_nar_sha256_unique", error))?,
     };
+    if let Some((job_id, lease_id)) = stage {
+        let inserted = diesel::insert_into(crate::schema::nix_cache_uploads::table)
+            .values((
+                crate::schema::nix_cache_uploads::job_id.eq(job_id),
+                crate::schema::nix_cache_uploads::lease_id.eq(lease_id),
+                crate::schema::nix_cache_uploads::cache_id.eq(input.cache_id),
+                crate::schema::nix_cache_uploads::nar_id.eq(nar_id),
+                crate::schema::nix_cache_uploads::store_hash.eq(&store_hash),
+                crate::schema::nix_cache_uploads::store_path.eq(&input.store_path),
+                crate::schema::nix_cache_uploads::deriver.eq(&input.deriver),
+                crate::schema::nix_cache_uploads::references_basenames
+                    .eq(&input.references_basenames),
+                crate::schema::nix_cache_uploads::signatures.eq(&input.signatures),
+                crate::schema::nix_cache_uploads::ca.eq(&input.ca),
+            ))
+            .on_conflict_do_nothing()
+            .execute_at_most_one(connection)
+            .await?;
+        return Ok(if inserted {
+            RecordNarinfoOutcome::Inserted
+        } else {
+            RecordNarinfoOutcome::AlreadyPresent
+        });
+    }
     diesel::insert_into(crate::schema::nix_cache_narinfos::table)
         .values((
             crate::schema::nix_cache_narinfos::cache_id.eq(input.cache_id),
@@ -337,4 +385,152 @@ pub async fn record_narinfo(
             map_unique_to_retry("nix_cache_narinfos_cache_store_hash_unique", error)
         })?;
     Ok(RecordNarinfoOutcome::Inserted)
+}
+
+pub async fn lock_job(
+    connection: &mut crate::WriteConnection<'_>,
+    job_id: crate::types::JobId,
+) -> Result<Option<crate::queries::ci_runs::JobCheckContext>, crate::Error> {
+    let locked: Option<crate::types::JobId> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .select(crate::schema::jobs::id)
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    if locked.is_none() {
+        return Ok(None);
+    }
+    crate::queries::ci_runs::get_job_check_context(connection, job_id).await
+}
+
+pub async fn remember_paths(
+    connection: &mut crate::WriteConnection<'_>,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+    cache_id: crate::types::NixCacheId,
+    hashes: &[crate::types::nix_cache::NixStoreHash],
+) -> Result<(), crate::Error> {
+    assert!(hashes.len() <= usize::from(QUERY_MISSING_PATHS_MAX));
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    let values: Vec<_> = hashes
+        .iter()
+        .map(|hash| {
+            (
+                crate::schema::nix_cache_job_paths::job_id.eq(job_id),
+                crate::schema::nix_cache_job_paths::lease_id.eq(lease_id),
+                crate::schema::nix_cache_job_paths::cache_id.eq(cache_id),
+                crate::schema::nix_cache_job_paths::store_hash.eq(hash),
+            )
+        })
+        .collect();
+    diesel::insert_into(crate::schema::nix_cache_job_paths::table)
+        .values(values)
+        .on_conflict_do_nothing()
+        .execute_at_most(connection, hashes.len())
+        .await?;
+    Ok(())
+}
+
+pub async fn staged_hashes(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+    cache_id: crate::types::NixCacheId,
+    hashes: &[crate::types::nix_cache::NixStoreHash],
+) -> Result<Vec<crate::types::nix_cache::NixStoreHash>, crate::Error> {
+    assert!(hashes.len() <= usize::from(QUERY_MISSING_PATHS_MAX));
+    crate::schema::nix_cache_uploads::table
+        .filter(crate::schema::nix_cache_uploads::job_id.eq(job_id))
+        .filter(crate::schema::nix_cache_uploads::lease_id.eq(lease_id))
+        .filter(crate::schema::nix_cache_uploads::cache_id.eq(cache_id))
+        .filter(crate::schema::nix_cache_uploads::store_hash.eq_any(hashes))
+        .select(crate::schema::nix_cache_uploads::store_hash)
+        .load_at_most(connection, QUERY_MISSING_PATHS_MAX)
+        .await
+}
+
+pub async fn touch_nar(
+    connection: &mut crate::WriteConnection<'_>,
+    nar_id: crate::types::NixCacheNarId,
+) -> Result<(), crate::Error> {
+    let now = connection.now();
+    diesel::insert_into(crate::schema::nix_cache_access::table)
+        .values((
+            crate::schema::nix_cache_access::nar_id.eq(nar_id),
+            crate::schema::nix_cache_access::accessed_at.eq(now),
+        ))
+        .on_conflict(crate::schema::nix_cache_access::nar_id)
+        .do_update()
+        .set(crate::schema::nix_cache_access::accessed_at.eq(
+            crate::queries::sql_functions::greatest_timestamptz(
+                crate::schema::nix_cache_access::accessed_at,
+                now,
+            ),
+        ))
+        .execute_one(connection)
+        .await
+}
+
+mod sql {
+    #[derive(diesel::sql_types::SqlType, diesel::query_builder::QueryId)]
+    #[diesel(postgres_type(oid = 2278, array_oid = 0))]
+    pub struct Void;
+
+    #[diesel::expression::functions::declare_sql_function]
+    extern "SQL" {
+        fn publish_nix_cache_uploads(
+            completed_job: diesel::sql_types::BigInt,
+            completed_lease: diesel::sql_types::BigInt,
+            finished: diesel::sql_types::Timestamptz,
+        ) -> Void;
+
+        fn prune_nix_cache(
+            at_time: diesel::sql_types::Timestamptz,
+            cutoff: diesel::sql_types::Timestamptz,
+            max_bytes: diesel::sql_types::BigInt,
+            batch_size: diesel::sql_types::Integer,
+        ) -> crate::schema::sql_types::Sha256;
+    }
+}
+
+pub(super) async fn publish_uploads(
+    connection: &mut crate::WriteConnection<'_>,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+) -> Result<(), crate::Error> {
+    diesel::select(sql::publish_nix_cache_uploads(job_id, lease_id.get(), connection.now()))
+        .execute_one(connection)
+        .await
+}
+
+pub const PRUNE_BATCH: u16 = 1024;
+
+pub async fn prune(
+    connection: &mut crate::WriteConnection<'_>,
+    max_age: time::Duration,
+    max_bytes: i64,
+) -> Result<Vec<crate::types::Sha256Digest>, crate::Error> {
+    let now = connection.now().get();
+    diesel::select(sql::prune_nix_cache(
+        now,
+        now.saturating_sub(max_age),
+        max_bytes,
+        i32::from(PRUNE_BATCH),
+    ))
+    .load_at_most(connection, PRUNE_BATCH)
+    .await
+}
+
+pub async fn known_nars(
+    connection: &mut crate::ReadConnection<'_>,
+    hashes: &[crate::types::Sha256Digest],
+) -> Result<Vec<crate::types::Sha256Digest>, crate::Error> {
+    assert!(hashes.len() <= usize::from(PRUNE_BATCH));
+    crate::schema::nix_cache_nars::table
+        .filter(crate::schema::nix_cache_nars::nar_sha256.eq_any(hashes))
+        .select(crate::schema::nix_cache_nars::nar_sha256)
+        .load_at_most(connection, PRUNE_BATCH)
+        .await
 }

@@ -2750,7 +2750,6 @@ mod tests {
             database::types::ci::NixCapability::Available { eval_jobs: false },
             false,
             false,
-            false,
         );
         let max_concurrency = database::types::ci::MaxConcurrency::try_new(2).unwrap();
 
@@ -2890,7 +2889,6 @@ mod tests {
         };
         let capabilities = database::types::ci::WorkerCapabilities::new(
             database::types::ci::NixCapability::Available { eval_jobs: false },
-            false,
             false,
             false,
         );

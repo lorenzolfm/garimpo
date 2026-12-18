@@ -310,7 +310,6 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
                         database::types::ci::NixCapability::Available { eval_jobs: true },
                         false,
                         false,
-                        true,
                     ),
                     database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
                     database::types::ci::MaxConcurrency::try_new(2).unwrap(),

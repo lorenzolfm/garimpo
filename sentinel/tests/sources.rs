@@ -56,8 +56,8 @@ fn bad_sample_values_are_refused() {
 #[test]
 fn loki_streams_flatten_newest_first() {
     let body = br#"{"status":"success","data":{"resultType":"streams","result":[
-        {"stream":{"service_name":"attic"},"values":[["1797107116489612176","older"]]},
-        {"stream":{"service_name":"attic"},"values":[["1797107202889437978","newest"],
+        {"stream":{"service_name":"atlas"},"values":[["1797107116489612176","older"]]},
+        {"stream":{"service_name":"atlas"},"values":[["1797107202889437978","newest"],
                                                      ["1797107119058902966","middle"]]}
     ]}}"#;
     let lines = sentinel::sources::parse_streams(body).unwrap();

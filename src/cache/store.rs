@@ -3,6 +3,15 @@ use std::io::Read as _;
 use std::io::Write as _;
 use tokio::io::AsyncReadExt as _;
 
+const LOCK_ATTEMPTS_MAX: u16 = 500;
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(20);
+
+#[derive(Clone, Copy)]
+pub(super) enum LockMode {
+    Shared,
+    Exclusive,
+}
+
 const TEMP_ATTEMPTS_MAX: u32 = 16;
 const TEMP_NONCE_BYTES: usize = 8;
 const CHANNEL_BUFFER_CHUNKS: usize = 4;
@@ -47,6 +56,34 @@ impl LocalNarStore {
         let nar_dir = self.root.join("nar");
         std::fs::create_dir_all(&nar_dir)
             .map_err(|error| format!("CACHE_DIR={}: {error}", self.root.display()))
+    }
+
+    fn lock_file(&self) -> std::io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.root.join("nar/.lock"))
+    }
+
+    pub(super) async fn lock(&self, mode: LockMode) -> std::io::Result<std::fs::File> {
+        let store = self.clone();
+        let file = tokio::task::spawn_blocking(move || store.lock_file()).await??;
+        for _ in 0..LOCK_ATTEMPTS_MAX {
+            let result = match mode {
+                LockMode::Shared => file.try_lock_shared(),
+                LockMode::Exclusive => file.try_lock(),
+            };
+            match result {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    tokio::time::sleep(LOCK_RETRY).await;
+                },
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out locking the NAR store"))
     }
 
     pub fn nar_exists(
@@ -203,6 +240,29 @@ fn hash_existing_nar_file(
 }
 
 impl features::nix_cache::NarReader for LocalNarStore {
+    fn read_guard(
+        &self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        features::nix_cache::StoreGuard,
+                        features::nix_cache::NarStoreError,
+                    >,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let guard = self
+                .lock(LockMode::Shared)
+                .await
+                .map_err(|error| features::nix_cache::NarStoreError::Io(error.to_string()))?;
+            let guard: features::nix_cache::StoreGuard = Box::new(guard);
+            Ok(guard)
+        })
+    }
+
     fn open_nar<'a>(
         &'a self,
         nar_sha256: &'a database::types::Sha256Digest,
@@ -477,14 +537,14 @@ fn verify_zstd_nar_file(
     Ok(())
 }
 
-fn receive_and_store_nar_blocking(
+fn receive_verified_nar(
     store: &LocalNarStore,
     nar_sha256: database::types::Sha256Digest,
     expected_nar_size: database::types::PositiveBigint,
     expected_file_sha256: database::types::Sha256Digest,
     expected_file_size: database::types::PositiveBigint,
     mut chunks: tokio::sync::mpsc::Receiver<features::nix_cache::NarUploadChunk>,
-) -> Result<features::nix_cache::StagedNar, features::nix_cache::NarWriteError> {
+) -> Result<TempFileGuard, features::nix_cache::NarWriteError> {
     let expected_nar_size_u64 = u64::try_from(*expected_nar_size)
         .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
     let expected_file_size_u64 = u64::try_from(*expected_file_size)
@@ -507,7 +567,7 @@ fn receive_and_store_nar_blocking(
     let (temp_path, mut temp_file) = store
         .allocate_temp_file()
         .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
-    let mut guard = TempFileGuard::new(temp_path);
+    let guard = TempFileGuard::new(temp_path);
 
     let mut file_hasher = sha2::Sha256::new();
     let mut chunks_received: u32 = 0;
@@ -579,19 +639,7 @@ fn receive_and_store_nar_blocking(
         guard.path.as_deref().unwrap_or_else(|| unreachable!("TempFileGuard holds temp path"));
     verify_zstd_nar_file(temp_path_ref, nar_sha256, expected_nar_size_u64)?;
 
-    let final_temp_path = guard.disarm();
-    match store
-        .place_compressed_nar_from_temp(&final_temp_path, &nar_sha256)
-        .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?
-    {
-        PlacedNar::PlacedNew => Ok(features::nix_cache::StagedNar {
-            file_sha256: expected_file_sha256,
-            file_size: expected_file_size,
-        }),
-        PlacedNar::AlreadyExisted { file_sha256, file_size } => {
-            Ok(features::nix_cache::StagedNar { file_sha256, file_size })
-        },
-    }
+    Ok(guard)
 }
 
 impl features::nix_cache::NarWriter for LocalNarStore {
@@ -615,8 +663,11 @@ impl features::nix_cache::NarWriter for LocalNarStore {
     > {
         let store = self.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || {
-                receive_and_store_nar_blocking(
+            let task_error = |error| {
+                features::nix_cache::NarWriteError::Io(format!("NAR writer task failed: {error}"))
+            };
+            let mut verified = tokio::task::spawn_blocking(move || {
+                receive_verified_nar(
                     &store,
                     nar_sha256,
                     expected_nar_size,
@@ -626,9 +677,49 @@ impl features::nix_cache::NarWriter for LocalNarStore {
                 )
             })
             .await
-            .map_err(|error| {
-                features::nix_cache::NarWriteError::Io(format!("NAR writer task failed: {error}"))
-            })?
+            .map_err(task_error)??;
+            let lock = self
+                .lock(LockMode::Shared)
+                .await
+                .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
+            let store = self.clone();
+            tokio::task::spawn_blocking(move || {
+                let placed = store
+                    .place_compressed_nar_from_temp(&verified.disarm(), &nar_sha256)
+                    .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
+                let (file_sha256, file_size) = match placed {
+                    PlacedNar::PlacedNew => (expected_file_sha256, expected_file_size),
+                    PlacedNar::AlreadyExisted { file_sha256, file_size } => {
+                        (file_sha256, file_size)
+                    },
+                };
+                Ok(features::nix_cache::StagedNar { guard: Box::new(lock), file_sha256, file_size })
+            })
+            .await
+            .map_err(task_error)?
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[tokio::test(start_paused = true)]
+    async fn cache_store_lock_times_out_on_contention_and_recovers_after_release() {
+        let root = std::env::temp_dir().join(format!("cache-lock-{}", uuid::Uuid::new_v4()));
+        let store = crate::cache::store::LocalNarStore::new(root.clone());
+        store.ensure_ready().unwrap();
+        let shared = crate::cache::store::LockMode::Shared;
+        let exclusive = crate::cache::store::LockMode::Exclusive;
+        let reader = store.lock(shared).await.unwrap();
+        drop(store.lock(shared).await.unwrap());
+        let error = store.lock(exclusive).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        drop(reader);
+        let collector = store.lock(exclusive).await.unwrap();
+        let error = store.lock(shared).await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        drop(collector);
+        drop(store.lock(shared).await.unwrap());
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

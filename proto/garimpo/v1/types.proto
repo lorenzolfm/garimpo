@@ -147,7 +147,7 @@ message WorkerCapabilities {
   bool nix_eval_jobs = 2;
   bool podman = 3;
   bool docker = 4;
-  bool attic = 5;
+  reserved 5;
   bool fuzz = 6;
 }
 

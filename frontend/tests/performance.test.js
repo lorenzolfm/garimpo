@@ -129,7 +129,7 @@ describe("performance helpers", () => {
           metric: "job_duration_p95",
           scope: { kind: "check", name: "nix-flake-check" },
           title: "Cache rust deps",
-          action: "Warm attic cache",
+          action: "Warm binary cache",
           baselineValue: 180,
           baselineWindowStart: "2026-11-10T00:00:00.000Z",
           baselineWindowEnd: "2026-12-10T00:00:00.000Z",

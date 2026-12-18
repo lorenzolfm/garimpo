@@ -58,6 +58,11 @@ message ResolvedSecret {
   bytes value = 2;
 }
 
+message CacheSubstituter {
+  string url = 1;
+  string public_key = 2;
+}
+
 message LeasedJobAssignment {
   Job job = 1;
   Run run = 2;
@@ -67,6 +72,8 @@ message LeasedJobAssignment {
   Project project = 6;
   optional string clone_token = 7;
   optional string cache_push_name = 8;
+  CacheSubstituter cache_substituter = 9;
+  repeated string cache_push_branches = 10;
 }
 
 message LeaseJobResponse {
@@ -209,6 +216,7 @@ message QueryMissingPathsRequest {
   string cache = 1;
   repeated string store_paths = 2;
   int64 job_id = 3;
+  int64 lease_id = 4;
 }
 
 message QueryMissingPathsResponse {
@@ -234,6 +242,7 @@ message UploadNarMetadata {
   optional string deriver = 10;
   repeated string signatures = 11;
   optional string ca = 12;
+  int64 lease_id = 13;
 }
 
 message UploadNarRequest {

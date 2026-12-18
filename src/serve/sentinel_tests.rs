@@ -327,6 +327,7 @@ impl SentinelHarness {
             clone_token_minter: None,
             accessible_repo_lister: None,
             issue_opener: None,
+            cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             grafana_webhook_secret: Some(std::sync::Arc::new("grafana-key".parse().unwrap())),
@@ -1406,10 +1407,10 @@ min_active_minutes = 0
          VALUES (decode(repeat('aa', 32), 'hex'), '{ci}', now(), now() + interval '1 hour', now());
          INSERT INTO workers (name, paired_from_token_id, token_sha256, status, os, arch,
             cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
-            cap_docker, cap_attic, labels, max_concurrency, paused, accepting_work,
+            cap_docker, labels, max_concurrency, paused, accepting_work,
             created_at, last_heartbeat_at)
          SELECT 'builder', id, decode(repeat('bb', 32), 'hex'), 'online', 'linux', 'x86_64',
-            4, 8192, 16384, true, true, true, false, false, '{ci}', 1, false, true,
+            4, 8192, 16384, true, true, true, false, '{ci}', 1, false, true,
             now(), now() FROM pairing_tokens;",
     )
     .await

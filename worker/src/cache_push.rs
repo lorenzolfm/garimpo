@@ -1321,6 +1321,7 @@ async fn upload_single_nar(
     client: &crate::agent::Client,
     cache_name: &str,
     job_id: i64,
+    lease_id: i64,
     info: &LocalPathInfo,
     compressed: &CompressedNar,
     timeout: std::time::Duration,
@@ -1332,6 +1333,7 @@ async fn upload_single_nar(
     let metadata = crate::proto::UploadNarMetadata {
         cache: cache_name.to_owned(),
         job_id,
+        lease_id,
         store_path: info.store_path.clone(),
         nar_sha256: info.nar_sha256.to_vec(),
         nar_size: info.nar_size,
@@ -1439,6 +1441,7 @@ pub async fn push_closure(
     client: &crate::agent::Client,
     cache_name: &str,
     job_id: i64,
+    lease_id: i64,
     invocation: &NixInvocation,
     env: &[(String, String)],
     tmp_dir: &std::path::Path,
@@ -1474,6 +1477,7 @@ pub async fn push_closure(
             cache: cache_name.to_owned(),
             store_paths: batch.iter().map(|entry| entry.store_path.clone()).collect(),
             job_id,
+            lease_id,
         });
         request.set_timeout(remaining.min(crate::agent::RPC_TIMEOUT));
         let mut rpc_client = client.clone();
@@ -1542,6 +1546,7 @@ pub async fn push_closure(
             client,
             cache_name,
             job_id,
+            lease_id,
             info,
             &compressed,
             remaining.min(UPLOAD_SINGLE_NAR_TIMEOUT),
@@ -1574,6 +1579,7 @@ pub async fn push_job_outputs(
     client: &crate::agent::Client,
     cache_name: &str,
     job_id: i64,
+    lease_id: i64,
     source: &std::path::Path,
     tmp_dir: &std::path::Path,
     command: &[String],
@@ -1593,9 +1599,18 @@ pub async fn push_job_outputs(
         return Ok(PushSummary::default());
     }
     let closure = query_closure_info(&invocation, source, env, &root_paths, shutdown).await?;
-    let mut summary =
-        push_closure(client, cache_name, job_id, &invocation, env, tmp_dir, &closure, shutdown)
-            .await?;
+    let mut summary = push_closure(
+        client,
+        cache_name,
+        job_id,
+        lease_id,
+        &invocation,
+        env,
+        tmp_dir,
+        &closure,
+        shutdown,
+    )
+    .await?;
     summary.root_paths = root_paths.len();
     tracing::info!(
         cache = cache_name,

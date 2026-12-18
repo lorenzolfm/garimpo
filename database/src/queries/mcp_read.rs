@@ -138,7 +138,6 @@ pub struct WorkerSummaryRow {
     pub cap_nix_eval_jobs: bool,
     pub cap_podman: bool,
     pub cap_docker: bool,
-    pub cap_attic: bool,
     pub labels: crate::types::ci::Labels,
     pub max_concurrency: crate::types::ci::MaxConcurrency,
     pub paused: bool,

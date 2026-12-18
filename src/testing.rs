@@ -80,6 +80,7 @@ impl Served {
             clone_token_minter: None,
             accessible_repo_lister: None,
             issue_opener: None,
+            cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             grafana_webhook_secret: None,

@@ -161,7 +161,6 @@ before(async () => {
             nixEvalJobs: true,
             podman: true,
             docker: false,
-            attic: true,
             fuzz: true,
           },
           labels: ["fuzz"],

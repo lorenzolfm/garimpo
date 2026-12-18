@@ -21,10 +21,5 @@ jobs:
     with:
       nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
       self_hosted_runner: ${{ vars.SELF_HOSTED_RUNNER }}
-      attic_cache: ${{ vars.ATTIC_CACHE }}
       skip_draft_prs: true
       run_dev_deny: true
-    secrets:
-      ATTIC_TOKEN: >-
-        ${{ github.event_name == 'push' && github.ref == 'refs/heads/main'
-        && secrets.ATTIC_TOKEN || '' }}

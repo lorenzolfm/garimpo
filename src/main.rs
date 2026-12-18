@@ -110,7 +110,8 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Cache(command)) => {
-            crate::commands::admin_cache(crate::environment::Settings::read()?, command).await?;
+            Box::pin(crate::commands::admin_cache(crate::environment::Settings::read()?, command))
+                .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(options)) => {
@@ -246,7 +247,12 @@ async fn serve(
             let sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> = cloned;
             sweeper
         });
-    let state = handlers::state::AppState {
+    let retention = cache
+        .as_ref()
+        .zip(cache_store.clone())
+        .map(|(settings, store)| (store, settings.max_age, settings.max_bytes));
+    let mut state = handlers::state::AppState {
+        cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
         cipher,
         indexes,
@@ -420,7 +426,23 @@ async fn serve(
             Err(error) => break 'ran failed(&error),
         };
 
+        if let Some((listener, _)) = &cache_listener
+            && state.cache_url.is_none()
+        {
+            let address = listener.local_addr().map_err(|error| error.to_string())?;
+            if address.ip().is_unspecified() {
+                tracing::warn!("set CACHE_URL to advertise a reachable cache origin to workers");
+            } else {
+                state.cache_url = Some(format!("http://{address}"));
+            }
+        }
         let mut tasks = stop::Tasks::new();
+        if let Some((store, max_age, max_bytes)) = retention {
+            let pool = databases.public.pool();
+            tasks.spawn("cache retention", |stop| {
+                garimpo::cache::retention::run(pool, store, max_age, max_bytes, stop)
+            });
+        }
         let (draining, drain) = stop::Draining::within(&tasks);
         let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
         tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_state, grpc_draining, stop.closed()));

@@ -13,6 +13,8 @@ let
 
   isHttpUrl = matches "https?://[^[:space:]/][^[:space:]]*";
 
+  cacheName = "[a-z0-9]+([._-][a-z0-9]+)*";
+
   isSafeIdentifier = matches "[A-Za-z0-9_][A-Za-z0-9._-]*";
 
   isSafeLabel = matches "[A-Za-z0-9_][A-Za-z0-9._:/=-]*";
@@ -179,6 +181,25 @@ let
         description = "The garimpo-worker package to run.";
       };
 
+      caches = lib.mkOption {
+        type = lib.types.listOf (
+          lib.types.submodule {
+            options = {
+              url = lib.mkOption {
+                type = lib.types.strMatching "https?://[^/?#@[:space:]]+/cache/${cacheName}";
+                description = "Garimpo cache URL reachable by the Nix daemon.";
+              };
+              publicKey = lib.mkOption {
+                type = lib.types.strMatching "${cacheName}:[A-Za-z0-9+/]{43}=";
+                description = "Public signing key from garimpo admin cache public-key.";
+              };
+            };
+          }
+        );
+        default = [ ];
+        description = "Signed Garimpo caches to trust on the worker host.";
+      };
+
       serverUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -254,6 +275,13 @@ let
       };
     };
 
+  cacheSettings =
+    cfg:
+    lib.mkIf (cfg.caches != [ ]) {
+      extra-substituters = map (cache: cache.url) cfg.caches;
+      extra-trusted-public-keys = map (cache: cache.publicKey) cfg.caches;
+    };
+
   sharedPresetConfig =
     cfg:
     assert lib.assertMsg (builtins.isAttrs cfg) "sharedPresetConfig: cfg must be an attrset";
@@ -288,6 +316,16 @@ let
       ) envNames;
     in
     [
+      {
+        assertion = lib.all (
+          cache:
+          let
+            name = builtins.baseNameOf cache.url;
+          in
+          builtins.stringLength name <= 64 && lib.hasPrefix "${name}:" cache.publicKey
+        ) cfg.caches;
+        message = "Garimpo cache names must match the public key and be at most 64 bytes.";
+      }
       {
         assertion = cfg.serverUrl != null && isHttpUrl cfg.serverUrl;
         message = ''
@@ -725,6 +763,7 @@ in
     escapeEre
     sharedOptions
     sharedPresetConfig
+    cacheSettings
     resolveWorkstationMode
     sharedAssertions
     sharedGateOptions

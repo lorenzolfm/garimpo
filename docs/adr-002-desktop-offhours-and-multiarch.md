@@ -17,28 +17,28 @@ Two separate capacity questions sit outside the core `homelab-2` PR CI build-out
    - However, it is the primary interactive work and gaming workstation and holds high-value personal secrets (`/home/lorenzo/.ssh`, `~/.gnupg`, `~/.sparrow`, `/var/lib/sops-nix/key.txt`, personal documents, host Docker daemon). It already runs scheduled maintenance (`borgmatic.timer` daily at `00:00` + up to `10m` randomized delay, `oss-board` at `:07`, `disk-cleanup` at `:17`).
    - Meanwhile, `garimpo` (`lorenzolfm/garimpo`, `docs/design/005-runner-and-isolation.md`) runs on `homelab-2` (24-core Intel i7) with a conservative default budget of **2 concurrent slots, 6 cores (`6000m`), and 8 GiB RAM (`8192Mi`)** so it never starves Kubernetes control-plane services, `postgres`, `bitcoind`, or `lnd`. As `scaffold`, `serialmint`, `garimpo`, and `elo` move nightly `libFuzzer` + full `cargo-mutants` sweeps onto `garimpo` (Issue #3), `homelab-2`'s 6-core budget may become saturated overnight.
 
-2. **Automating `lorenzolfm/lune`'s multi-arch build & Attic caching pipeline:**
+2. **Automating `lorenzolfm/lune`'s multi-arch builds and cache uploads:**
    - `lune` is a high-velocity public Rust + Nix repository (**1,485 workflow runs in 14 days**) targeting `x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, and path-filtered `ios` (`xcode-27`, Xcode `27.2` + `iPhone-17` simulator).
    - Inspection of `lune/main/.github/workflows/ci.yml`, `lune/main/flake.nix`, `lune/main/nix/ci-cache.nix`, and recent successful runs on 2026-12-12 (`49014163509`, `49012865516`, `49007761671`, `49006290816`) reveals how `lune` actually behaves today:
-     - `lune` **already** has layered `actions/cache` groups (`toolchain`, `checks`, `lint-linux`, `lint-cross`, `release`, `ios`) **and** Tailscale-connected Attic substitution + push (`attic.tail174781.ts.net/main`) on every non-fork job (except `ios`, which sets `USE_ATTIC: "false"`).
-     - Its `tested` job verifies `checks.<system>.luned` in Attic via `nix store verify --no-contents` and **skips the entire `daemon` matrix on `push` to `main`** when Attic already holds the tested outputs from the PR run (or from a manual `cache-push`).
+     - At the time of the audit, `lune` used layered GitHub Actions caches and a binary cache.
+     - Its `tested` job used `nix store verify --no-contents` to detect previously built outputs.
      - Actual wall-clock job durations on warm dependency caches (2026-12-12 runs):
 
 | Job | Runner | PR (warm deps) | `push` to `main` | Breakdown / Notes |
 |---|---|---:|---:|---|
 | `code` | `ubuntu-latest` | 5–10s | 4–6s | Diff classification |
-| `tested` | `ubuntu-latest` | **40–43s** | **39–45s** | Installs Nix + Tailscale just to probe Attic; blocks `daemon` start |
-| `lint-linux` | `ubuntu-latest` | 203–218s (~3.5m) | 77–83s | Hits Attic on `main` |
+| `tested` | `ubuntu-latest` | **40–43s** | **39–45s** | Installs Nix + Tailscale just to probe the cache; blocks `daemon` start |
+| `lint-linux` | `ubuntu-latest` | 203–218s (~3.5m) | 77–83s | Hits the cache on `main` |
 | `lint-cross` | `ubuntu-latest` | 145–147s (~2.4m) | 51–60s | Cross-clippy for `aarch64-apple-darwin` on Linux |
-| `daemon` (`x86_64-linux`) | `ubuntu-latest` (4 vCPU) | 330–332s (~5.5m) | **skipped** | 36s setup + 272s build/test + 18s Attic push |
-| `daemon` (`aarch64-linux`) | `ubuntu-24.04-arm` (4 vCPU) | 288–316s (~5.0m) | **skipped** | 31s setup + 258s build/test + 20s Attic push |
-| `daemon` (`aarch64-darwin`) | `macos-latest` (3 vCPU) | **708–804s (~12–13.4m)** | **skipped** | **106s setup + 550s build/test + 41s Attic push** — PR critical path |
+| `daemon` (`x86_64-linux`) | `ubuntu-latest` (4 vCPU) | 330–332s (~5.5m) | **skipped** | 36s setup + 272s build/test + 18s binary cache push |
+| `daemon` (`aarch64-linux`) | `ubuntu-24.04-arm` (4 vCPU) | 288–316s (~5.0m) | **skipped** | 31s setup + 258s build/test + 20s binary cache push |
+| `daemon` (`aarch64-darwin`) | `macos-latest` (3 vCPU) | **708–804s (~12–13.4m)** | **skipped** | **106s setup + 550s build/test + 41s binary cache push** — PR critical path |
 | `release` (`x86_64-linux`) | `ubuntu-latest` | skipped | 187–213s (~3.3m) | Runs on `push`/`merge_group` |
 | `release` (`aarch64-linux`) | `ubuntu-24.04-arm` | skipped | 165–170s (~2.8m) | Runs on `push`/`merge_group` |
 | `release` (`aarch64-darwin`) | `macos-latest` | skipped | **385–421s (~6.7m)** | `main` critical path |
-| `ios` | `xcode-27` | 217–269s (~4.0m) | 205–211s (~3.5m) | Path-filtered; requires exact Xcode `27.2`; `USE_ATTIC=false` |
+| `ios` | `xcode-27` | 217–269s (~4.0m) | 205–211s (~3.5m) | Path-filtered; requires exact Xcode `27.2` |
 
-   - Currently, `hosts/common/attic.nix` provides a manual `cache-push` CLI run on `nixos` (`x86_64-linux`) and `macbook` (`aarch64-darwin` + `aarch64-linux` via `hosts/macbook/linux-builder.nix`: 8 cores, 10 GiB RAM, `maxJobs = 2`, 20 GiB `nixos.qcow2`). That manual push is mainly relied upon after `Cargo.lock` / `flake.lock` / `rust-toolchain.toml` bumps or when iterating rapidly on `lune` PRs to bypass `macos-latest`'s 12–13m `daemon` job.
+   - Developers also warmed the cache manually from Linux and macOS.
    - Critically, `hosts/darwin/configuration.nix` sets `power.sleep = { display = 30; computer = 60; }` (same on battery and charger), so `macbook` sleeps after 60 minutes of inactivity and is frequently off-tailnet/on the road.
 
 ---
@@ -51,18 +51,24 @@ Two separate capacity questions sit outside the core `homelab-2` PR CI build-out
    - Continuous fail-closed local activity/gaming veto + immediate graceful preemption (`Steam`/Proton/emulators/OBS without false positives on `obsidian`, fail-closed NVIDIA GPU utilization + compute/3D client check, and manual inhibit / `systemd-inhibit` override; a separate `lorenzo` user-session Hyprland publisher is required before any future daytime expansion).
    - Strict systemd cgroup v2 resource containment (`garimpo-worker.slice`: `CPUWeight=10`, `CPUQuota=1600%`, `IOSchedulingClass=idle`, `MemoryHigh=24G`, `MemoryMax=32G`, `MemorySwapMax=0`, `OOMScoreAdjust=500`).
    - Unprivileged rootless OCI isolation (`podman --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --user=65532:65532 --userns=keep-id:uid=65532,gid=65532 --init`, never host `docker.sock`, outbound-only Tailscale connection, zero inbound firewall ports, digest-pinned `ghcr.io/lorenzolfm/*` allowlist).
-3. **Keep `lune`'s `aarch64-darwin`, `aarch64-linux`, and `ios` on free public GitHub-hosted runners as the authoritative execution path, eliminate manual `cache-push` toil with an automated GHA `cache-warm` workflow + `homelab-2` `tested`/x86_64 offload, and treat `macbook` strictly as an optional, AC-power-only opportunistic Attic pre-warmer (not a synchronous remote Nix builder).**
+3. Keep hosted runners for ARM, Darwin and iOS. Offload trusted Linux jobs to `homelab-2`
+   and use Garimpo's signed cache wherever workers can reach it.
 
 ---
 
 ## 3. Part A: `nixos` Desktop Policy & Off-Hours `garimpo` Worker
+
+CI workers stage missing paths under a [live lease](worker.md#binary-cache-uploads).
+Garimpo publishes them after successful jobs on allowed push branches.
+The off-hours fuzzing and mutation jobs proposed here receive no upload target.
 
 ### 3.1 Hard Invariant: Zero Daytime PR CI on `nixos`
 
 - `nixos` will **never** register as a GitHub Actions self-hosted runner or `buildbot-nix` daytime worker.
 - Rationale:
   - PR CI triggers synchronously during Lorenzo's active coding hours, causing CPU/cache contention (`rust-analyzer`, compilers, browser, audio, video calls), fan acoustic spikes, and disk I/O jitter.
-  - `homelab-2` (always-on 24-core Intel i7, LAN-local to Attic on the same NVMe host) already delivers 1–3 min warm-store PR CI for `x86_64-linux` at $0/month (Issues #5 and #6).
+  - With a warm Nix store, the always-on 24-core Intel i7 on `homelab-2` already delivers
+    1–3 min PR CI for `x86_64-linux` at $0/month (Issues #5 and #6).
   - If `homelab-2` ever saturates for daytime PRs, the agreed escalation path in [audit-2026-12-12.md](audit-2026-12-12.md) is dedicated cloud hardware (Hetzner Server Auction), not degrading the workstation.
 
 ### 3.2 Evaluating Topology Options for an Off-Hours `garimpo` Worker
@@ -450,12 +456,12 @@ in {
 
 ### 4.1 Diagnosing Where `lune`'s Time Actually Goes
 
-Contrary to the assumption that `lune` lacks automated Attic integration, `lune/main/.github/workflows/ci.yml` **already** wires Attic + `actions/cache` cleanly on every non-fork job and skips `daemon` via the `tested` job whenever Attic holds `checks.<system>.luned`. The real pain points revealed by inspecting `ci.yml`, `flake.nix`, and 2026-12-12 runs are:
+The 2026-12-12 audit identified four sources of build latency.
 
-1. **Cold dependency cliffs on `aarch64-darwin` and `aarch64-linux`:** Whenever `Cargo.lock`, `flake.lock`, `rust-toolchain.toml`, or `nix/profiles.nix` changes (or when Attic's 14-day GC in `homelab/apps/attic/app.yaml` evicts an unused platform's `checksDeps` / `releaseDeps`), the next PR on `macos-latest` (3 vCPU) or `ubuntu-24.04-arm` (4 vCPU) misses both `actions/cache` and Attic and pays a long cold build (compiling Rust crates + `libghostty-vt` + `whisper.cpp/ggml`). That is why Lorenzo currently runs manual `cache-push` from `macbook` (`aarch64-darwin` + `aarch64-linux` via `linux-builder`).
-2. **`macos-latest` (`aarch64-darwin`) dominates PR wall time even when deps are warm:** `daemon (macos-latest)` takes **708–804s (~12–13.4m)** (106s setup + 550s build & ~1,450 tests + 41s Attic push) compared to 316s on `ubuntu-24.04-arm` and 332s on `ubuntu-latest`.
-3. **`tested` adds ~40–45s of serial critical-path overhead** on every PR and `push` because it boots an ephemeral `ubuntu-latest` VM, installs Nix, and joins Tailscale just to run three `nix store verify --no-contents` RPCs against Attic.
-4. **All `x86_64-linux` jobs (`lint-linux`, `lint-cross`, `daemon`, `release`) still run on ephemeral 4-vCPU `ubuntu-latest` VMs** instead of `homelab-2` (warm `/nix/store`, LAN-local Attic).
+1. Changes to `Cargo.lock` or `flake.lock` cause cold builds on both ARM platforms.
+2. The macOS daemon build dominates PR wall time, even with warm dependencies.
+3. The `tested` job adds 40–45 seconds of serial work to probe the cache.
+4. Ephemeral Linux VMs repeat setup work and share no local store.
 5. **Cross-compilation cannot replace native `daemon` tests:** `lune` already runs `lint-cross` (cross-clippy for `aarch64-apple-darwin` on `x86_64-linux`), but `checks.<system>.luned` executes ~1,450 unit/integration tests and builds native `libghostty-vt` + `ggml` artifacts, which require native `aarch64-darwin` and `aarch64-linux` execution.
 
 ### 4.2 Evaluating Multi-Arch Options
@@ -464,8 +470,8 @@ Contrary to the assumption that `lune` lacks automated Attic integration, `lune/
 |---|---|---|---|---|---|
 | **1. `macbook` as a synchronous remote Nix builder** (`nix.buildMachines` from `homelab-2` over Tailscale SSH) | `homelab-2` dispatches `aarch64-darwin` and `aarch64-linux` (`linux-builder`) derivations to `macbook.tail174781.ts.net` | ~3–5m when MacBook is awake & plugged in; **timeouts/fallbacks** when asleep or off-tailnet | **High fragility:** `hosts/darwin/configuration.nix` sleeps `macbook` after 60m even on AC (`power.sleep.computer = 60`); SSH builds disrupt laptop battery/thermals/fan when Lorenzo is working on it; `linux-builder`'s 20 GiB `nixos.qcow2` disk fills rapidly under 1,485 runs/14d; `nix.buildMachines` fallback behavior mid-eval/build is brittle when the remote host drops mid-derivation | $0/mo | **Reject as synchronous CI path** |
 | **2. Self-hosted GHA runner on `macbook`** | GitHub Actions runner installed on personal MacBook | Fast when online | **Unacceptable:** queues indefinitely when MacBook is asleep/on the road; exposes personal laptop to CI execution; requires fork-PR security isolation on macOS | $0/mo | **Reject** |
-| **3. Dedicated always-on Mac mini M4 (homelab)** | Always-on Apple Silicon box on LAN with persistent `/nix/store` + LAN Attic | **~2–3m** for `aarch64-darwin` + `aarch64-linux` | High reliability, zero laptop disruption | ~$599–799 capex | **Defer** (only if `lune` PR latency on `macos-latest` becomes a daily blocker after Tier 1+2 optimizations) |
-| **4. Hybrid (Recommended): `homelab-2` for `x86_64-linux` + `tested`; Free Public GHA (`ubuntu-24.04-arm`, `macos-latest`, `xcode-27`) fed by Attic + automated `cache-warm` workflow + optional AC-idle `macbook` pre-warmer** | See §4.3 below | `x86_64-linux`: **~1–2m**; `aarch64-linux`: **~4–5m**; `aarch64-darwin`: **~10–12m** on GHA (or **0s skipped** when `macbook` pre-warms Attic); `push` to `main`: **~5–6m**; cold-dep cliffs eliminated | **Zero fragility:** every PR always passes even when `macbook` is closed/offline; zero manual `cache-push` needed; respects all fork-PR security guardrails (Issue #4) | **$0/mo** | **Recommend** |
+| **3. Dedicated always-on Mac mini M4 (homelab)** | Always-on Apple Silicon box on LAN with persistent `/nix/store` + LAN binary cache | **~2–3m** for `aarch64-darwin` + `aarch64-linux` | High reliability, zero laptop disruption | ~$599–799 capex | **Defer** (only if `lune` PR latency on `macos-latest` becomes a daily blocker after Tier 1+2 optimizations) |
+| **4. Hybrid** | Linux on site, ARM and iOS hosted | See §4.3 | Independent of laptops | $0 | Yes |
 
 ### 4.3 Concrete Recommended Plan for `lune` Multi-Arch
 
@@ -473,206 +479,44 @@ Contrary to the assumption that `lune` lacks automated Attic integration, `lune/
 
 1. **Move trusted `x86_64-linux` jobs (`tested`, `lint-linux`, `lint-cross`, `daemon[x86_64-linux]`, `release[x86_64-linux]`) to `homelab-2` (coordinated with Issues #4, #5, #6):**
    - Route to `homelab-2` **only** on allowlisted same-repo events (`github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository)`); fork PRs (even if re-run by `lorenzolfm`) fall back to `ubuntu-latest`. *(Updated per `#204` / `lorenzolfm/homelab#704` to drop the `lorenzolfm`-only actor gate while Lorenzo is the sole human contributor; `#203` tracks a multi-contributor trust policy.)*
-   - **Critical `lune` + `homelab` integration invariants (verified against `lune/ci.yml`, `lune/nix/ci-cache.nix`, and `homelab/apps/attic/app.yaml`):**
+   - **Integration constraints for `lune` and `homelab`**
      - **Never trust PR-controlled `runner` labels:** `lune`'s `tested` job currently reads `runner` strings from `.#testedTargets` in the checked-out `flake.nix`. When routing `x86_64-linux` to `homelab-2`, compute `daemon`'s `runs-on` from the workflow-side trusted guard (never allowing a PR's `flake.nix` to select a self-hosted runner), and run `tested` itself on `homelab-2` only when that same trusted guard passes.
      - **Gate ephemeral-VM bootstrap steps on `homelab-2`:** Skip `cachix/install-nix-action`, `tailscale/github-action`, and `actions/cache/(restore|save)` when running on a persistent `homelab-2` runner pod (`runner.environment != 'self-hosted'`), and update `lune/nix/ci-cache.nix`'s `workflowAuditJq` in lockstep so `checks.x86_64-linux.ci-cache` stays green.
-     - **Attic `Host` header constraint:** `homelab/apps/attic/app.yaml` sets `allowed-hosts = ["attic.tail174781.ts.net"]` (any other `Host` header returns HTTP `400`). Reaching Attic over the cluster LAN without Tailscale requires either adding the cluster-internal service hostname (e.g. `attic.default.svc.cluster.local`) to `allowed-hosts` in `homelab/apps/attic/app.yaml` or resolving `attic.tail174781.ts.net` internally to the Attic service/VIP.
+     - Configure [the daemon](worker.md#workers-and-developers) to trust the signed cache.
      - **Inotify headroom:** `homelab-2` runner pods must inherit `fs.inotify.max_user_instances >= 1280` from the host kernel (matching `ci.yml` line 608 so `sudo sysctl` is never invoked inside a non-root pod).
-   - `tested` drops from **40–45s → ~3–5s** (no Nix install, no Tailscale bootstrap, LAN-local Attic check).
-   - `lint-linux`, `lint-cross`, and `daemon[x86_64-linux]` drop from **3.5–5.5m → ~1–2m** with a persistent `/nix/store` and zero WAN NAR uploads (LAN Attic push in <2s).
+   - `tested` drops from **40–45s → ~3–5s** (no Nix install, no Tailscale bootstrap, LAN-local binary cache check).
+   - `lint-linux`, `lint-cross`, and `daemon[x86_64-linux]` drop from **3.5–5.5m → ~1–2m** with a persistent `/nix/store` and zero WAN NAR uploads (LAN binary cache push in <2s).
 
 2. **Keep `aarch64-linux`, `aarch64-darwin`, and `ios` on free public GitHub-hosted runners:**
    - `ubuntu-24.04-arm` (`aarch64-linux`): already ~5m on PR / ~2.8m on `release`, free on public repos, 4 vCPU, zero maintenance.
-   - `macos-latest` (`aarch64-darwin`): free on public repos, always available, already integrated with Attic + `actions/cache`.
+   - `macos-latest` (`aarch64-darwin`): free on public repos, always available, already integrated with binary cache + `actions/cache`.
    - `xcode-27` (`ios`): path-filtered, requires exact Xcode `27.2` + `iPhone-17` simulator runtime (`nix/ios.nix`), ~3.5–4.5m; stays untouched on GHA.
 
-3. **Add an automated `cache-warm.yml` workflow in `lorenzolfm/lune` (eliminates GC/TTL cold-dep cliffs & manual `cache-push` toil):**
-   - **Triggers (avoid duplicating `ci.yml` on `push` to `main`):**
-     - Do **not** trigger `cache-warm.yml` on `push` to `main` for `Cargo.lock`/`flake.lock` changes: `lune`'s existing `ci.yml` **already** runs `lint-linux`, `lint-cross`, `daemon`, and `release` on every non-docs `push` to `main` and exports all `actions/cache` groups (`toolchain`, `checks`, `release`, `lint-linux`, `lint-cross`) plus pushes to Attic. A duplicate `push` trigger in `cache-warm.yml` would double-run heavy `macos-latest` and `ubuntu-24.04-arm` builds concurrently with `ci.yml` and race on identical `actions/cache/save` keys.
-     - `schedule`: **twice-weekly** (`cron: '0 6 * * 1,4'`, Monday & Thursday 03:00 `America/Sao_Paulo`) — safely beats **both** GitHub Actions' **7-day unused `actions/cache` eviction TTL** (and 10 GiB repo cache LRU churn) **and** Attic's **14-day GC retention period** (`homelab/apps/attic/app.yaml`), so `checksDeps`, `releaseDeps`, `libghosttyVt`, and `toolchain` for `aarch64-darwin` and `aarch64-linux` stay continuously warm even during quiet weeks.
-     - `workflow_dispatch` (with an optional `ref` input) for one-click manual warming — e.g., pre-warming a large `Cargo.lock` / `flake.lock` bump PR branch before running the full test matrix.
-   - **Matrix:** `aarch64-linux` (`ubuntu-24.04-arm`) and `aarch64-darwin` (`macos-latest`) (plus `x86_64-linux` on `homelab-2` if desired).
-   - **Flake output & audit parity (required before wiring `cache-warm.yml`):**
-     - In `lune/flake.nix` today, `ciCache.<system>.<group>` evaluates to a **list of store path strings** (`map (drv: drv.outPath) drvs`, `nix/ci-cache.nix`), **not** a buildable flake derivation (`nix build .#ciCache.<system>.toolchain` fails). Expose buildable derivation targets (e.g., `ciCacheDrvs.<system>.{toolchain,checks,release}` or a `linkFarm` per group) so `cache-warm.yml` builds only the dependency/toolchain derivations — **not** the full test suite — then exports missing `actions/cache` groups via `ci-cache-export` and runs `attic-push`.
-     - Extend `lune/nix/ci-cache.nix`'s `workflowAuditJq` to audit `cache-warm.yml` alongside `ci.yml` so `actions/cache` keys (`hashFiles(...)` including `nix/tla.nix`, `nix/profiles.nix`, etc.) can never silently drift out of sync.
-   - **Effect:** Eliminates GC/TTL cold-dep cliffs and replaces manual `cache-push` toil at **$0/month**, ensuring PRs start with warm `checksDeps` + `toolchain` in both `actions/cache` and Attic.
+3. **Reuse successful default-branch closures.** Pair each participating host as a worker.
+   Give builders read access through the private cache endpoint. Only Garimpo jobs on
+   allowed push branches may publish. Keep the GitHub-hosted path independent of any
+   particular laptop. A MacBook can participate when on AC power and idle, with a local
+   availability gate and bounded resource use. It needs no cache credentials.
 
-4. **Trim ~30–60s of avoidable setup/push overhead on `macos-latest`:**
-   - On `macos-latest`, `attic-push` currently takes ~41s sequentially at the end of `daemon` even when only `checks.aarch64-darwin.luned` (the final tested marker + binary) is new. Verify `attic push` skips already-present `checksDeps`/`toolchain` cheaply via its NAR existence check (already true when `attic` checks remote store paths first, but passing only paths newly realized in this build or skipping `attic-push` on draft PRs further cuts tail latency).
-   - Keep `actions/cache` (`toolchain` + `checks`) enabled on `macos-latest`: restoring from GitHub's local cache takes 26s total vs. pulling multi-GB NARs over residential WAN upload from `homelab-2` Attic. **Both layers work best together:** `actions/cache` serves bulk static dependencies (`toolchain`, `checksDeps`, `releaseDeps`) at datacenter speed, while Attic serves cross-branch/cross-machine store paths (`checks.<system>.luned` for the `tested` skip gate and `nixos`/`macbook` local dev pulls).
-
-#### Tier 2 — Optional Opportunistic `macbook` Attic Pre-Warmer (Zero Hard Dependency)
-
-If 11–13m `daemon (macos-latest)` PR wait times still feel too slow during heavy `lune` sprints, use `macbook` (12 cores, 24 GiB RAM) as a **purely opportunistic, pull-initiated Attic pre-warmer** — never as a synchronous remote builder:
-
-- **Be explicit about what background `main` warming vs. explicit pre-push `cache-push` each accelerate:**
-  - **Skipping `daemon (macos-latest)` on an active PR (0s):** Requires pushing that PR's exact `checks.aarch64-darwin.luned` to Attic *before* `tested` runs — done on demand via `cache-push . luned` (or an explicit opt-in pre-push helper) while iterating on `macbook`.
-  - **Background `launchd` `lune-cache-warm` (`refs/heads/main`):** Keeps `macbook`'s local `/nix/store` and Attic continuously warm for `aarch64-darwin` `checksDeps`, `releaseDeps`, and latest `main` builds whenever `macbook` is docked and idle (note: on a normal PR merge to `main`, `checks.aarch64-darwin.luned` already hits Attic because `flake.nix` sets `LUNE_BUILT = "1"` on a content-addressed `testSrc`, whereas `packages.aarch64-darwin.luned` embeds `self.lastModified` and `release` starts immediately on `push` to `main`, typically before a 30-minute poll fires).
-- **How it works:**
-  1. `macbook` runs a lightweight user `launchd` agent gated on **all** of:
-     - **Single-instance `flock` lock:** Prevents overlap with manual invocations.
-     - **AC power only (checked at startup AND every 15s during builds):** `pmset -g batt | grep -q 'AC Power'` (never drains battery).
-     - **User idle >= 10 minutes (checked at startup AND every 15s during builds):** `ioreg -c IOHIDSystem | awk '/HIDIdleTime/ {print int($NF/1000000000); exit}'` validated as an integer `>= 600`.
-     - **Bounded CPU + mid-build preemption:** Multi-user macOS `nix-daemon` runs `_nixbld*` builders in its own root launchd daemon and **ignores** client `nice -n 19` and `ProcessType = "Background"`. Therefore `lune-cache-warm` MUST pass explicit `--max-jobs 1 --cores 4` to `nix build` and run a bounded watchdog loop (max 30m) that sends `SIGTERM` to `nix build` (cancelling the `nix-daemon` build) within <= 15s if the Mac switches to battery or the user returns.
-     - **Tailnet & Attic reachable:** `curl -sSf --max-time 3 -o /dev/null https://attic.tail174781.ts.net/main/nix-cache-info`.
-     - **macOS `aarch64-darwin` only by default:** Do **not** automatically hammer `linux-builder` (`20 GiB` `nixos.qcow2`) in a background loop — `ubuntu-24.04-arm` already runs `aarch64-linux` in ~5m for free. Keep `linux-builder` in `cache-push` strictly for manual/explicit use.
-  2. When triggered, `macbook` builds only the missing `aarch64-darwin` target(s) and pushes `lune`'s curated `.#cached.aarch64-darwin` store paths (matching `lune/flake.nix`'s `attic-push` instead of the raw `.drv` closure so Attic's 100 GiB PVC is not bloated with `src`/`testSrc`/intermediate outputs on every commit) using the existing `sops.secrets."attic-push-token"` (`hosts/common/attic.nix`).
-  3. **Seamless integration with existing `lune` CI:** Because `lune`'s `tested` job already probes `https://attic.tail174781.ts.net/main` for `checks.aarch64-darwin.luned`, **zero workflow changes are required**:
-     - If `macbook` pushed a commit's `checks.aarch64-darwin.luned` to Attic before `tested` runs (e.g. via `cache-push . luned`) → `daemon (macos-latest)` is **skipped (0s)**!
-     - If `macbook` is asleep, on battery, or offline → `tested` sees a cache miss and falls back seamlessly to free `macos-latest` on GitHub Actions!
-- **Why this beats `nix.buildMachines`:**
-  - Never blocks or times out `homelab-2` builds when `macbook` hits `power.sleep.computer = 60` or leaves home Wi-Fi.
-  - Requires no inbound SSH key from `homelab-2` to `macbook` (outbound Attic push only, reusing the existing `attic-push-token`).
-  - Does not risk filling `linux-builder`'s 20 GiB `nixos.qcow2`.
-  - If Lorenzo later adds a dedicated always-on Mac mini M4 to the homelab, the exact same Attic-backed `tested` skip mechanism (or a persistent `nix.buildMachines` entry over LAN Ethernet) drops in with zero redesign.
-
-#### Tier 2 Concrete `nix-darwin` Sketch (`hosts/macbook/lune-cache-warm.nix`, opt-in)
-
-```nix
-# hosts/macbook/lune-cache-warm.nix (draft — opt-in, AC-power + idle-only, aarch64-darwin only)
-{
-  config,
-  lib,
-  pkgs,
-  ...
-}: let
-  cfg = config.services.luneCacheWarm;
-
-  atticConfigHome = pkgs.writeTextDir "attic/config.toml" ''
-    default-server = "homelab"
-
-    [servers.homelab]
-    endpoint = "https://attic.tail174781.ts.net/"
-    token-file = "${config.sops.secrets."attic-push-token".path}"
-  '';
-
-  warmScript = pkgs.writeShellApplication {
-    name = "lune-cache-warm";
-    runtimeInputs =
-      [config.nix.package]
-      ++ (with pkgs; [attic-client coreutils curl flock gawk git gnugrep jq]);
-    text = ''
-      # Single-instance guard across launchd and manual invocations
-      exec 9>"''${TMPDIR:-/tmp}/lune-cache-warm.lock"
-      flock -n 9 || exit 0
-
-      is_ac_and_idle() {
-        local batt ioreg_out idle_secs
-        batt="$(/usr/bin/pmset -g batt)" || return 1
-        grep -q "AC Power" <<<"$batt" || return 1
-        ioreg_out="$(/usr/sbin/ioreg -c IOHIDSystem)" || return 1
-        idle_secs="$(awk '/HIDIdleTime/ {print int($NF/1000000000); exit}' <<<"$ioreg_out")"
-        [[ "$idle_secs" =~ ^[0-9]+$ ]] && [ "$idle_secs" -ge 600 ]
-      }
-
-      # 1-2. AC power only + user idle >= 10 minutes
-      is_ac_and_idle || exit 0
-
-      # 3. Attic reachable over Tailscale
-      curl -sSf --max-time 3 -o /dev/null https://attic.tail174781.ts.net/main/nix-cache-info || exit 0
-
-      # 4. Resolve latest main SHA without touching any user worktree (validate 40-hex SHA)
-      ls_remote="$(git ls-remote --refs https://github.com/lorenzolfm/lune.git refs/heads/main)"
-      sha="$(awk '$2 == "refs/heads/main" {print $1; exit}' <<<"$ls_remote")"
-      [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || exit 0
-      flake="github:lorenzolfm/lune/$sha"
-
-      # 5. Collect only targets missing from Attic (avoid re-fetching/building already-cached outputs)
-      targets=(
-        "$flake#checks.aarch64-darwin.luned"
-        "$flake#packages.aarch64-darwin.luned"
-      )
-      missing_targets=()
-      for target in "''${targets[@]}"; do
-        out_path="$(nix eval --raw "$target.outPath")"
-        if ! nix store verify --no-contents --store https://attic.tail174781.ts.net/main "$out_path" 2>/dev/null; then
-          missing_targets+=("$target")
-        fi
-      done
-      [ "''${#missing_targets[@]}" -gt 0 ] || exit 0
-
-      # 6. Build only missing targets with bounded cores; multi-user nix-daemon ignores client
-      # nice/ProcessType, so --cores and a bounded watchdog cancelling on battery/activity are required.
-      drvs_out="$(nix path-info --derivation "''${missing_targets[@]}")"
-      mapfile -t drvs <<<"$drvs_out"
-
-      nix build --no-link --max-jobs 1 --cores 4 "''${drvs[@]/%/^*}" &
-      build_pid=$!
-      cleanup() {
-        if kill -0 "$build_pid" 2>/dev/null; then
-          kill -TERM "$build_pid" 2>/dev/null || true
-          wait "$build_pid" 2>/dev/null || true
-        fi
-      }
-      trap cleanup EXIT
-
-      # Bounded watchdog: max 120 ticks * 15s = 30m build ceiling
-      ticks=0
-      while kill -0 "$build_pid" 2>/dev/null; do
-        if ! is_ac_and_idle || [ "$ticks" -ge 120 ]; then
-          kill -TERM "$build_pid" 2>/dev/null || true
-          wait "$build_pid" 2>/dev/null || true
-          exit 0
-        fi
-        sleep 15
-        ticks=$((ticks + 1))
-      done
-      wait "$build_pid"
-      trap - EXIT
-
-      # 7. Push only lune's curated cached.aarch64-darwin store paths realized locally
-      # (plain assignments so set -e catches eval/jq errors, matching hosts/common/attic.nix)
-      cached_json="$(nix eval --json "$flake#cached.aarch64-darwin")"
-      cached_lines="$(jq -er '.[]' <<<"$cached_json")"
-      mapfile -t cached_paths <<<"$cached_lines"
-      built=()
-      for path in "''${cached_paths[@]}"; do
-        if [ -e "$path" ]; then
-          built+=("$path")
-        fi
-      done
-      [ "''${#built[@]}" -gt 0 ] || exit 0
-      XDG_CONFIG_HOME=${atticConfigHome} attic push homelab:main "''${built[@]}"
-    '';
-  };
-in {
-  options.services.luneCacheWarm.enable =
-    lib.mkEnableOption "opportunistic AC-power idle aarch64-darwin Attic warmer for lune";
-
-  config = lib.mkIf cfg.enable {
-    launchd.user.agents.lune-cache-warm = {
-      serviceConfig = {
-        ProgramArguments = ["${lib.getExe warmScript}"];
-        StartInterval = 1800; # check every 30 min; exits in <1s if on battery, active, or already cached
-        ProcessType = "Background";
-        LowPriorityBackgroundIO = true;
-        Nice = 19;
-      };
-    };
-  };
-}
-```
-
----
 
 ## 5. Phased Implementation Plan & Verification Criteria
 
 | Phase | Scope | Repos Touched | Success / Verification Criteria |
 |---|---|---|---|
 | **Phase 0 (Now — Policy)** | Enforce `nixos` zero-daytime-CI rule; keep `nixos` unregistered from GHA/PR CI. | `lorenzolfm/garimpo` (this ADR) | No runner services exist on `nixos`; daytime work and gaming have 0% CI contention. |
-| **Phase 1 (Immediate — `lune` Tier 1)** | 1. Expose buildable `ciCacheDrvs.<system>.<group>` targets in `lune/flake.nix`, extend `nix/ci-cache.nix` audit, and add `cache-warm.yml` (twice-weekly Mon/Thu cron + `workflow_dispatch`) to keep `aarch64-darwin` + `aarch64-linux` deps warm across GHA's 7-day cache TTL and Attic's 14-day GC.<br>2. Once `homelab-2` runners are live (Issues #4, #5), update Attic `allowed-hosts` (or internal DNS) and route `lune`'s `tested`, `lint-linux`, `lint-cross`, `daemon[x86_64-linux]`, and `release[x86_64-linux]` to `homelab-2` for same-repo non-fork runs (gating VM-bootstrap steps and never trusting PR-supplied `runner` labels). | `lorenzolfm/lune`, `lorenzolfm/homelab` | 1. `checks.x86_64-linux.ci-cache` audits both `ci.yml` and `cache-warm.yml`; zero cold-dep cliffs after quiet weeks or manual `cache-push` toil.<br>2. `lune` `tested` job runs in <10s (down from 40–45s); `x86_64-linux` PR jobs finish in <2m.<br>3. Fork PRs still execute exclusively on GitHub-hosted runners. |
-| **Phase 2 (Optional — `macbook` Tier 2)** | Enable `hosts/macbook/lune-cache-warm.nix` (opt-in, AC + idle >= 10m + bounded `--cores 4` + 15s watchdog cancel + `aarch64-darwin` curated `cached` push) if local/Attic `main` dependency warming on `macbook` is desired alongside explicit `cache-push . luned`. | `lorenzolfm/nixos` | `lune-cache-warm` exits in <1s on battery or while active, cancels an in-flight `nix build` within <= 15s if unplugged or user resumes activity, and causes zero CI failure when MacBook is offline. |
+| **Phase 1** | Move trusted Linux checks | `lune` | Measure warm builds on `homelab-2`. |
+| **Phase 2** | Optional idle worker | `nixos` | Verify preemption on user activity. |
 | **Phase 3 (Conditional — `nixos` Off-Hours `garimpo` Worker)** | Only after Issue #3 runs on `homelab-2` for >= 2 weeks and shows overnight slot saturation: implement digest-pinned `RunSpec.image`, pull-worker lease + heartbeat + fencing (`lease_id`), and bounded artifact-delta sync in `lorenzolfm/garimpo`, then enable `hosts/desktop/garimpo-worker.nix`. | `lorenzolfm/garimpo`, `lorenzolfm/nixos` | 1. Worker never runs outside `00:30–07:00 America/Sao_Paulo` (verified across reboots with `Persistent=false`, late-night retry inside `00:30–06:30`, clean exit at `06:55` drain, and `06:59` hard stop timer).<br>2. Launching Steam/Proton/PCSX2/OBS (without false positives on Obsidian) or `garimpo-desktop pause` preempts an active job within <= 15s via `--init` `SIGTERM` forwarding and preserves partial corpora/mutant outcomes.<br>3. `garimpo-worker` containers enforce `--network=none`, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges:true`, `--userns=keep-id:uid=65532,gid=65532`, digest-pinned `ghcr.io/lorenzolfm/*` images, and zero access to `/home/lorenzo`, `/var/lib/sops-nix`, or `/var/run/docker.sock`. |
 
 ---
 
 ## 6. Risks & Open Questions
 
-1. **Attic 100 GiB NVMe PVC capacity (`homelab/apps/attic/app.yaml`):**
-   - `lune` pushes `aarch64-darwin`, `aarch64-linux`, and `x86_64-linux` closures into `homelab:main` (14-day GC retention, no hard Attic size quota). Adding automated twice-weekly `cache-warm.yml` refreshes keeps all three architectures' `checksDeps`/`releaseDeps` pinned continuously (~10–20 GiB deduplicated across zstd chunks), while pushing curated `.#cached.<system>` outputs avoids unnecessary `src`/`testSrc` churn. Monitor `/mnt/data/attic` usage on `homelab-2` (~530 GiB free on NVMe) via the existing `/` disk alert.
+1. **Storage capacity**
+   - Monitor protected closure size and disk headroom. See [retention](worker.md#publication-and-cleanup).
 2. **Hyprland idle detection & privilege split on `nixos`:**
    - `hosts/desktop/configuration.nix` does not currently run `hypridle`, and `garimpo-worker` (confined system user with `ProtectHome=true`) intentionally cannot access `/run/user/1000/hypr/`. If `garimpo-worker` ever expands beyond the strict `00:30–07:00` overnight window into daytime "away from keyboard" idle periods, installing `hypridle` plus a tiny `lorenzo` `systemd.user.services` publisher writing an atomic, timestamped state file (fail-closed when stale) into `/run/garimpo-worker/session-state` is a hard prerequisite before lifting the time-of-day restriction.
-3. **Residential upload bandwidth for `macos-latest` Attic pulls:**
-   - `lune`'s dual-layer cache (`actions/cache` for heavy static deps + Attic for incremental/tested outputs) already insulates `macos-latest` from pulling multi-GB closures over residential uplink. Keep `actions/cache` intact rather than replacing it with Attic-only on GitHub-hosted ARM/macOS runners.
+3. **Residential upload bandwidth for `macos-latest` binary cache pulls:**
+   - Keep GitHub Actions caches for large dependencies on hosted macOS and ARM runners.
 4. **Escalation threshold for a dedicated Mac mini:**
    - If `lune`'s 12–13m `daemon (macos-latest)` PR wait time remains a recurring workflow bottleneck even after `x86_64-linux` drops to ~1–2m and cold-dep cliffs are eliminated, a dedicated always-on Mac mini M4 on the homelab LAN (not the personal `macbook`) is the clean long-term solution.

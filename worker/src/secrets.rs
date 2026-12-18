@@ -675,6 +675,7 @@ pub(crate) fn floor_char_boundary(input: &str, max_bytes: usize) -> usize {
 pub struct WorkerRuntimeEnv {
     pub path: String,
     pub nix_remote: Option<String>,
+    pub nix_config: Option<String>,
     pub ssl_cert_file: Option<String>,
     pub xdg_cache_home: Option<String>,
 }
@@ -684,6 +685,7 @@ impl Default for WorkerRuntimeEnv {
         Self {
             path: DEFAULT_SAFE_PATH.to_owned(),
             nix_remote: Some("daemon".to_owned()),
+            nix_config: None,
             ssl_cert_file: None,
             xdg_cache_home: None,
         }
@@ -773,7 +775,7 @@ impl WorkerRuntimeEnv {
             read("GARIMPO_WORKER_STATE_DIR"),
             read("HOME").filter(|home| is_usable_home_dir(home)),
         );
-        Self { path, nix_remote, ssl_cert_file, xdg_cache_home }
+        Self { path, nix_remote, ssl_cert_file, xdg_cache_home, nix_config: None }
     }
 }
 
@@ -815,6 +817,9 @@ impl ScrubbedEnv {
         vars.insert("GARIMPO".to_owned(), "true".to_owned());
 
         if include_nix_vars {
+            if let Some(config) = &runtime.nix_config {
+                vars.insert("NIX_CONFIG".to_owned(), config.clone());
+            }
             if let Some(nix_remote) = &runtime.nix_remote {
                 vars.insert("NIX_REMOTE".to_owned(), nix_remote.clone());
             }

@@ -25,6 +25,9 @@ pub(crate) struct GithubAppSettings {
 }
 
 pub(crate) struct CacheSettings {
+    pub(crate) url: Option<String>,
+    pub(crate) max_bytes: i64,
+    pub(crate) max_age: time::Duration,
     pub(crate) socket: Option<std::net::SocketAddr>,
     pub(crate) dir: std::path::PathBuf,
 }
@@ -351,6 +354,7 @@ trait Public: std::str::FromStr<Err: std::fmt::Display> {}
 impl Public for bool {}
 impl Public for std::net::SocketAddr {}
 impl Public for std::num::NonZeroU8 {}
+impl Public for std::num::NonZeroU64 {}
 impl Public for std::num::NonZeroU16 {}
 impl Public for features::forwarded::TrustedProxies {}
 impl Public for telemetry::Filter {}
@@ -630,6 +634,42 @@ impl<P: Process> Sources<P> {
 
     fn cache(&mut self) -> Result<Option<CacheSettings>, String> {
         let socket = self.maybe_parse::<std::net::SocketAddr>("CACHE_SOCKET")?;
+        let url = self
+            .maybe_take("CACHE_URL")?
+            .map(|raw| {
+                let origin = raw.trim_end_matches('/');
+                let uri =
+                    origin.parse::<http::Uri>().map_err(|_| "CACHE_URL: invalid HTTP origin")?;
+                if !matches!(uri.scheme_str(), Some("http" | "https"))
+                    || uri.authority().is_none_or(|value| {
+                        value.as_str().contains('@')
+                            || value.host().is_empty()
+                            || (value.as_str() != value.host()
+                                && !matches!(value.port_u16(), Some(1..)))
+                    })
+                    || uri.path() != "/"
+                    || uri.query().is_some()
+                    || origin.contains('#')
+                {
+                    return Err(
+                        "CACHE_URL: expected an HTTP(S) origin without credentials or path",
+                    );
+                }
+                Ok(origin.to_owned())
+            })
+            .transpose()?;
+        if url.is_some() && socket.is_none() {
+            return Err("CACHE_URL: requires CACHE_SOCKET".to_owned());
+        }
+        let max_bytes = self
+            .maybe_parse::<std::num::NonZeroU64>("CACHE_MAX_BYTES")?
+            .map_or(100 * 1024 * 1024 * 1024, std::num::NonZeroU64::get);
+        let max_bytes =
+            i64::try_from(max_bytes).map_err(|_| "CACHE_MAX_BYTES: exceeds signed 64-bit range")?;
+        let days = self
+            .maybe_parse::<std::num::NonZeroU16>("CACHE_MAX_AGE_DAYS")?
+            .map_or(14, std::num::NonZeroU16::get);
+        let max_age = time::Duration::days(i64::from(days));
         let dir = match self.maybe_take("CACHE_DIR")? {
             Some(raw) => {
                 if raw.contains('\0') {
@@ -642,7 +682,7 @@ impl<P: Process> Sources<P> {
         match (socket, dir) {
             (None, None) => Ok(None),
             (Some(_), None) => Err("CACHE_DIR: required when CACHE_SOCKET is set".to_owned()),
-            (socket, Some(dir)) => Ok(Some(CacheSettings { socket, dir })),
+            (socket, Some(dir)) => Ok(Some(CacheSettings { url, max_bytes, max_age, socket, dir })),
         }
     }
 
@@ -1647,6 +1687,8 @@ D=postgres://host/db?options=-c%20x=y
         .unwrap();
         let cache = dir_only.cache.unwrap();
         assert_eq!(cache.socket, None);
+        assert_eq!(cache.max_bytes, 100 * 1024 * 1024 * 1024);
+        assert_eq!(cache.max_age, time::Duration::days(14));
         assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
 
         let both = crate::environment::Settings::from_sources(crate::environment::Sources {
@@ -1655,12 +1697,45 @@ D=postgres://host/db?options=-c%20x=y
                 ("DATABASE_URL", "postgres://localhost/garimpo"),
                 ("CACHE_SOCKET", "127.0.0.1:8082"),
                 ("CACHE_DIR", "/var/lib/garimpo/cache"),
+                ("CACHE_URL", "https://cache.example/"),
+                ("CACHE_MAX_BYTES", "1234"),
+                ("CACHE_MAX_AGE_DAYS", "7"),
             ]),
         })
         .unwrap();
         let cache = both.cache.unwrap();
+        assert_eq!(cache.url.as_deref(), Some("https://cache.example"));
+        assert_eq!(cache.max_bytes, 1234);
+        assert_eq!(cache.max_age, time::Duration::days(7));
         assert_eq!(cache.socket, Some("127.0.0.1:8082".parse().unwrap()));
         assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
+    }
+
+    #[test]
+    fn cache_settings_reject_invalid_origins_and_limits() {
+        for (name, value) in [
+            ("CACHE_URL", "file:///tmp/cache"),
+            ("CACHE_URL", "https://:8082"),
+            ("CACHE_URL", "https://cache.example:65536"),
+            ("CACHE_URL", "https://cache.example:bad"),
+            ("CACHE_URL", "https://user:password@cache.example"),
+            ("CACHE_URL", "https://cache.example/path"),
+            ("CACHE_URL", "https://cache.example?trusted=1"),
+            ("CACHE_MAX_BYTES", "0"),
+            ("CACHE_MAX_BYTES", "9223372036854775808"),
+            ("CACHE_MAX_AGE_DAYS", "0"),
+        ] {
+            let result = crate::environment::Settings::from_sources(crate::environment::Sources {
+                files: files(include_str!("../.env")),
+                process: process(&[
+                    ("DATABASE_URL", "postgres://localhost/garimpo"),
+                    ("CACHE_SOCKET", "127.0.0.1:8082"),
+                    ("CACHE_DIR", "/var/lib/garimpo/cache"),
+                    (name, value),
+                ]),
+            });
+            assert!(result.err().unwrap().contains(name));
+        }
     }
 
     #[test]
