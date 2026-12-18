@@ -1012,6 +1012,72 @@ pub async fn list_crashed_run_ids(
     Ok(crashed.into_iter().collect())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetLastRun {
+    pub target_id: crate::types::TargetId,
+    pub run_id: crate::types::RunId,
+    pub elapsed_seconds: u32,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct TargetLastRunRow {
+    target_id: Option<crate::types::TargetId>,
+    run_id: crate::types::RunId,
+    started_at: Option<time::OffsetDateTime>,
+    finished_at: Option<time::OffsetDateTime>,
+}
+
+pub async fn list_latest_scheduled_fuzz_runs_for_targets(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    target_ids: &[crate::types::TargetId],
+) -> Result<Vec<TargetLastRun>, crate::Error> {
+    if target_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(target_ids.len() <= usize::from(crate::queries::runs::JOBS_PER_RUN_MAX));
+    let count = u16::try_from(target_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by JOBS_PER_RUN_MAX"));
+    let target_opts: Vec<Option<crate::types::TargetId>> =
+        target_ids.iter().copied().map(Some).collect();
+    let rows: Vec<TargetLastRunRow> = crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
+        .filter(
+            crate::schema::runs::project_id
+                .eq(project_id)
+                .and(crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::Schedule))
+                .and(crate::schema::jobs::kind.eq(crate::types::JobKind::Fuzz))
+                .and(crate::schema::jobs::target_id.eq_any(target_opts))
+                .and(crate::schema::jobs::started_at.is_not_null())
+                .and(crate::schema::jobs::finished_at.is_not_null()),
+        )
+        .distinct_on(crate::schema::jobs::target_id)
+        .order((
+            crate::schema::jobs::target_id.asc(),
+            crate::schema::jobs::run_id.desc(),
+            crate::schema::jobs::id.desc(),
+        ))
+        .select(TargetLastRunRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Some(target_id) = row.target_id else {
+            unreachable!("filtered jobs.target_id = ANY(non-null target_ids)");
+        };
+        let (Some(started_at), Some(finished_at)) = (row.started_at, row.finished_at) else {
+            unreachable!("filtered started_at IS NOT NULL AND finished_at IS NOT NULL");
+        };
+        let elapsed_raw = (finished_at - started_at).whole_seconds().clamp(0, i64::from(u32::MAX));
+        let elapsed_seconds =
+            u32::try_from(elapsed_raw).unwrap_or_else(|_| unreachable!("clamped to 0..=u32::MAX"));
+        results.push(TargetLastRun { target_id, run_id: row.run_id, elapsed_seconds });
+    }
+    assert!(results.len() <= target_ids.len());
+    Ok(results)
+}
+
 pub async fn list_active_jobs_for_runs(
     connection: &mut crate::ReadConnection<'_>,
     run_ids: &[crate::types::RunId],

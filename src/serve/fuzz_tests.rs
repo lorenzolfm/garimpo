@@ -907,9 +907,24 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
     lock.query_one("SELECT id FROM jobs WHERE id = $1 FOR UPDATE", &[&priority_ci_run.jobs[1].id])
         .await
         .unwrap();
-    assert!(probe().await.is_none(), "a busy CI job still takes priority at capacity");
+    let batch_at_ci_cap = probe()
+        .await
+        .expect("free batch slot must lease fuzz even when CI slots are full and CI is queued");
+    let leased_fuzz_job = batch_at_ci_cap.job.as_ref().unwrap();
+    assert_eq!(leased_fuzz_job.name, "fuzz:cbor_reader");
     lock.rollback().await.unwrap();
-    assert!(probe().await.is_none(), "must not lease fuzz while a CI job is still queued");
+    assert!(probe().await.is_none(), "must not lease again once both CI and batch slots are full");
+
+    worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: leased_fuzz_job.id,
+                lease_id: batch_at_ci_cap.lease_id,
+            },
+            &probe_bearer,
+        ))
+        .await
+        .unwrap();
 
     control
         .cancel_run(crate::proto::CancelRunRequest {

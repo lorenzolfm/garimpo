@@ -127,10 +127,17 @@ fn missing_or_null(object: &serde_json::Map<String, serde_json::Value>, key: &st
     object.get(key).is_none_or(serde_json::Value::is_null)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BatchSpecBudget {
+    DefaultFromTarget,
+    DeferredToLease,
+}
+
 pub(crate) fn enrich_batch_spec(
     base_spec: &serde_json::Value,
     target: &database::queries::projects::TargetRow,
     project: Option<&project_config::ProjectConfig>,
+    budget: BatchSpecBudget,
 ) -> serde_json::Value {
     let Some(base_object) = base_spec.as_object() else {
         unreachable!("trigger_run validates spec_json as a JSON object");
@@ -144,7 +151,9 @@ pub(crate) fn enrich_batch_spec(
     {
         object.insert("image".to_owned(), serde_json::Value::String((**image).to_owned()));
     }
-    if missing_or_null(&object, "duration_seconds") && missing_or_null(&object, "deadline_seconds")
+    if budget == BatchSpecBudget::DefaultFromTarget
+        && missing_or_null(&object, "duration_seconds")
+        && missing_or_null(&object, "deadline_seconds")
     {
         object.insert(
             "duration_seconds".to_owned(),
@@ -278,8 +287,12 @@ pub async fn trigger_run(
                                 project_slug,
                             ));
                         }
-                        let spec_json =
-                            enrich_batch_spec(&job.spec_json, found, parsed_config.as_ref());
+                        let spec_json = enrich_batch_spec(
+                            &job.spec_json,
+                            found,
+                            parsed_config.as_ref(),
+                            BatchSpecBudget::DefaultFromTarget,
+                        );
                         (Some(found.id), spec_json)
                     },
                 };
