@@ -536,6 +536,7 @@ pub struct PullRequestEvent {
     head_repo_owner: Option<String>,
     head_branch: Option<String>,
     base_branch: String,
+    before_sha: Option<String>,
     base_sha: Option<String>,
     number: std::num::NonZeroU64,
     commit_sha: String,
@@ -581,6 +582,11 @@ impl PullRequestEvent {
     #[must_use]
     pub fn base_branch(&self) -> &str {
         &self.base_branch
+    }
+
+    #[must_use]
+    pub fn before_sha(&self) -> Option<&str> {
+        self.before_sha.as_deref()
     }
 
     #[must_use]
@@ -948,6 +954,7 @@ struct RawPushPayload {
 
 #[derive(serde::Deserialize)]
 struct RawPullRequestPayload {
+    before: Option<String>,
     action: String,
     number: Option<u64>,
     pull_request: Option<RawPullRequest>,
@@ -1008,6 +1015,15 @@ struct RawCheckSuite {
     head_sha: Option<String>,
 }
 
+fn parse_before_sha(before: Option<String>) -> Result<Option<String>, WebhookParseError> {
+    match before {
+        None => Ok(None),
+        Some(sha) if sha == ZERO_COMMIT_SHA => Ok(None),
+        Some(sha) if is_valid_commit_sha(&sha) => Ok(Some(sha)),
+        Some(value) => Err(WebhookParseError::InvalidCommitSha { value }),
+    }
+}
+
 fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
     assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
     let raw: RawPushPayload = serde_json::from_slice(payload)
@@ -1042,16 +1058,7 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
     if !is_valid_commit_sha(&commit_sha) {
         return Err(WebhookParseError::InvalidCommitSha { value: commit_sha });
     }
-    let before_sha = match raw.before {
-        None => None,
-        Some(ref sha) if sha == ZERO_COMMIT_SHA => None,
-        Some(sha) => {
-            if !is_valid_commit_sha(&sha) {
-                return Err(WebhookParseError::InvalidCommitSha { value: sha });
-            }
-            Some(sha)
-        },
-    };
+    let before_sha = parse_before_sha(raw.before)?;
     assert!(repo_url.starts_with(HTTPS_SCHEME));
     assert_ne!(short_name, "");
     assert!(short_name.len() <= crate::validate::BRANCH_MAX_LEN);
@@ -1130,6 +1137,12 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
     if !crate::validate::is_valid_branch(&base.git_ref) {
         return Err(WebhookParseError::InvalidBranch { value: base.git_ref });
     }
+    let before_sha = match action {
+        PullRequestAction::Synchronize => parse_before_sha(raw.before)?,
+        PullRequestAction::Opened
+        | PullRequestAction::Reopened
+        | PullRequestAction::ReadyForReview => None,
+    };
     let head_branch = head.git_ref.filter(|branch| crate::validate::is_valid_branch(branch));
     if !is_valid_commit_sha(&head.sha) {
         return Err(WebhookParseError::InvalidCommitSha { value: head.sha });
@@ -1146,6 +1159,7 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         head_repo_owner,
         head_branch,
         base_branch: base.git_ref,
+        before_sha,
         base_sha,
         number,
         commit_sha: head.sha,

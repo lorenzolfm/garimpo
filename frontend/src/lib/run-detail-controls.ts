@@ -48,7 +48,7 @@ export function buildRunEventsUrl(runId: string, lastSeq: ReadonlyMap<string, bi
 }
 
 export type RunDetailShortcut =
-  "focus_search" | "next_match" | "prev_match" | "next_job" | "prev_job";
+  "focus_search" | "next_match" | "prev_match" | "next_job" | "prev_job" | "first_failure";
 
 export interface ShortcutKeyEventLike {
   readonly key: string;
@@ -67,6 +67,8 @@ export function matchRunDetailShortcut(event: ShortcutKeyEventLike): RunDetailSh
     return null;
   }
   switch (event.key) {
+    case "f":
+      return "first_failure";
     case "/":
       return "focus_search";
     case "n":

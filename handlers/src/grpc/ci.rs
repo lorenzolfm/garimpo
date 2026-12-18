@@ -661,14 +661,16 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         ),
         database::queries::ci_runs::RunLifecycle::Cancelled { started_at, finished_at, reason } => {
             let reason = match reason {
-                database::types::RunCancelReason::UserRequested => {
+                database::queries::ci_runs::RunCancellation::UserRequested => {
                     crate::proto::RunCancelReason::UserRequested
                 },
-                database::types::RunCancelReason::Superseded => {
+                database::queries::ci_runs::RunCancellation::Superseded { .. } => {
                     crate::proto::RunCancelReason::Superseded
                 },
-                database::types::RunCancelReason::Timeout => crate::proto::RunCancelReason::Timeout,
-                database::types::RunCancelReason::Untrusted => {
+                database::queries::ci_runs::RunCancellation::Timeout => {
+                    crate::proto::RunCancelReason::Timeout
+                },
+                database::queries::ci_runs::RunCancellation::Untrusted => {
                     crate::proto::RunCancelReason::Untrusted
                 },
             };

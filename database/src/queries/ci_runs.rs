@@ -24,7 +24,7 @@ pub const RUN_JOBS_MAX: u16 = 512;
 pub const LIST_RUNS_LIMIT_MAX: u16 = 250;
 pub const LOG_CHUNKS_PAGE_MAX: u16 = 256;
 pub const LOG_CHUNKS_APPEND_MAX: u16 = 64;
-const SUPERSEDED_RUNS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
+const SUPERSEDED_RUNS_PAGE: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
 
 const _: () = assert!(LIST_RUNS_LIMIT_MAX > 0);
 
@@ -94,6 +94,14 @@ impl RunTrigger {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunCancellation {
+    UserRequested,
+    Superseded { by_run_id: Option<crate::types::RunId> },
+    Timeout,
+    Untrusted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunLifecycle {
     Pending,
     Running {
@@ -110,11 +118,19 @@ pub enum RunLifecycle {
     Cancelled {
         started_at: Option<time::OffsetDateTime>,
         finished_at: time::OffsetDateTime,
-        reason: crate::types::RunCancelReason,
+        reason: RunCancellation,
     },
 }
 
 impl RunLifecycle {
+    #[must_use]
+    pub const fn superseded_by(self) -> Option<crate::types::RunId> {
+        match self {
+            Self::Cancelled { reason: RunCancellation::Superseded { by_run_id }, .. } => by_run_id,
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub const fn state(self) -> crate::types::RunState {
         match self {
@@ -163,6 +179,7 @@ struct RunRow {
     priority: crate::types::ci::RunPriority,
     state: crate::types::RunState,
     cancel_reason: Option<crate::types::RunCancelReason>,
+    superseded_by_run_id: Option<crate::types::RunId>,
     version: crate::types::PositiveBigint,
     root_flake_has_x86_64_linux_checks: Option<bool>,
     github_check_run_id: Option<crate::types::PositiveBigint>,
@@ -186,6 +203,7 @@ impl RunRecord {
             priority,
             state,
             cancel_reason,
+            superseded_by_run_id,
             version,
             root_flake_has_x86_64_linux_checks,
             github_check_run_id,
@@ -213,7 +231,21 @@ impl RunRecord {
             (crate::types::RunTriggerEvent::Idle, None, base_sha) => RunTrigger::Idle { base_sha },
             _ => return Err(corrupt(format!("run {} has inconsistent trigger fields", *id))),
         };
-        let lifecycle = match (state, started_at, finished_at, cancel_reason) {
+        let cancellation = match (cancel_reason, superseded_by_run_id) {
+            (None, None) => None,
+            (Some(crate::types::RunCancelReason::UserRequested), None) => {
+                Some(RunCancellation::UserRequested)
+            },
+            (Some(crate::types::RunCancelReason::Superseded), by_run_id) => {
+                Some(RunCancellation::Superseded { by_run_id })
+            },
+            (Some(crate::types::RunCancelReason::Timeout), None) => Some(RunCancellation::Timeout),
+            (Some(crate::types::RunCancelReason::Untrusted), None) => {
+                Some(RunCancellation::Untrusted)
+            },
+            _ => return Err(corrupt(format!("run {} has an invalid replacement", *id))),
+        };
+        let lifecycle = match (state, started_at, finished_at, cancellation) {
             (crate::types::RunState::Pending, None, None, None) => RunLifecycle::Pending,
             (crate::types::RunState::Running, Some(started_at), None, None) => {
                 RunLifecycle::Running { started_at }
@@ -1464,15 +1496,25 @@ pub async fn cancel_run_detailed(
     run_id: crate::types::RunId,
     reason: crate::types::RunCancelReason,
 ) -> Result<CancelRunDetailedOutcome, crate::Error> {
-    cancel_run_with_summary(connection, run_id, reason, None).await
+    apply_cancellation(connection, run_id, Cancellation::Requested(reason)).await
 }
 
-async fn cancel_run_with_summary(
+enum Cancellation<'a> {
+    Requested(crate::types::RunCancelReason),
+    SupersededBy { run_id: crate::types::RunId, summary: &'a crate::types::SummaryMarkdown },
+}
+
+async fn apply_cancellation(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
-    reason: crate::types::RunCancelReason,
-    summary: Option<&crate::types::SummaryMarkdown>,
+    cancellation: Cancellation<'_>,
 ) -> Result<CancelRunDetailedOutcome, crate::Error> {
+    let (reason, replacement, summary) = match cancellation {
+        Cancellation::Requested(reason) => (reason, None, None),
+        Cancellation::SupersededBy { run_id, summary } => {
+            (crate::types::RunCancelReason::Superseded, Some(run_id), Some(summary))
+        },
+    };
     let now = connection.now();
     let run_row: Option<RunRow> = crate::schema::runs::table
         .filter(crate::schema::runs::id.eq(run_id))
@@ -1497,6 +1539,7 @@ async fn cancel_run_with_summary(
     .set((
         crate::schema::runs::state.eq(crate::types::RunState::Cancelled),
         crate::schema::runs::cancel_reason.eq(Some(reason)),
+        crate::schema::runs::superseded_by_run_id.eq(replacement),
         crate::schema::runs::finished_at.eq(Some(now.get())),
         crate::schema::runs::version.eq(next_version),
         crate::schema::runs::updated_at.eq(now),
@@ -1505,6 +1548,7 @@ async fn cancel_run_with_summary(
     .get_one(connection)
     .await?;
 
+    assert_eq!(updated_run_row.superseded_by_run_id, replacement);
     let cancelled_rows: Vec<JobRow> = diesel::update(
         crate::schema::jobs::table.filter(crate::schema::jobs::run_id.eq(run_id)).filter(
             crate::schema::jobs::state.eq_any([
@@ -1561,12 +1605,73 @@ struct WebhookRunRef {
     default_branch: crate::types::NonEmptyText,
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::github_ref_heads, check_for_backend(diesel::pg::Pg))]
+struct WebhookHead {
+    head_sha: Option<crate::types::Commit>,
+    previous_sha: Option<crate::types::Commit>,
+}
+
+pub struct WebhookRefUpdate {
+    project_id: crate::types::ProjectId,
+    event_ref: crate::types::GitRefName,
+    source: String,
+    head_sha: crate::types::Commit,
+    previous_sha: Option<crate::types::Commit>,
+    follows_tip: bool,
+}
+
+pub async fn prepare_webhook_ref(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    event_ref: &crate::types::GitRefName,
+    source_ref: Option<&str>,
+    head_sha: crate::types::Commit,
+    before: Option<crate::types::Commit>,
+) -> Result<Option<WebhookRefUpdate>, crate::Error> {
+    let name = event_ref.as_str();
+    let source = match source_ref {
+        Some(source) => source.to_owned(),
+        None if name.starts_with("refs/pull/") => crate::schema::github_ref_heads::table
+            .find((project_id, name))
+            .select(crate::schema::github_ref_heads::source_ref)
+            .load_at_most_one(connection)
+            .await?
+            .unwrap_or_else(|| name.to_owned()),
+        None => name.to_owned(),
+    };
+    let tip = crate::schema::github_ref_heads::table
+        .find((project_id, &source))
+        .select(WebhookHead::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let current = tip.as_ref().and_then(|tip| tip.head_sha);
+    let previous = tip.and_then(|tip| tip.previous_sha);
+    let before = before.filter(|sha| *sha != head_sha);
+    let follows_tip = before.is_some() && before == current;
+    if before.is_some() && !follows_tip && previous == Some(head_sha) {
+        return Ok(None);
+    }
+    let previous_sha = if current == Some(head_sha) { previous.or(before) } else { before };
+    Ok(Some(WebhookRefUpdate {
+        project_id,
+        event_ref: event_ref.clone(),
+        source,
+        head_sha,
+        previous_sha,
+        follows_tip,
+    }))
+}
+
 async fn record_webhook_ref(
     connection: &mut crate::WriteConnection<'_>,
     run: &WebhookRunRef,
-    event_ref: &str,
-    source: &str,
+    update: &WebhookRefUpdate,
 ) -> Result<bool, crate::Error> {
+    assert_eq!(run.project_id, update.project_id);
+    assert_eq!(run.head_sha, update.head_sha);
+    let event_ref = update.event_ref.as_str();
+    let source = update.source.as_str();
     let mut observed = vec![(source, Some(&run.head_sha))];
     if event_ref != source {
         observed.push((event_ref, None));
@@ -1579,6 +1684,7 @@ async fn record_webhook_ref(
                 crate::schema::github_ref_heads::ref_name.eq(name),
                 crate::schema::github_ref_heads::source_ref.eq(source),
                 crate::schema::github_ref_heads::head_sha.eq(sha),
+                crate::schema::github_ref_heads::previous_sha.eq(sha.and(update.previous_sha)),
             )
         })
         .collect();
@@ -1594,6 +1700,8 @@ async fn record_webhook_ref(
                 .eq(diesel::upsert::excluded(crate::schema::github_ref_heads::source_ref)),
             crate::schema::github_ref_heads::head_sha
                 .eq(diesel::upsert::excluded(crate::schema::github_ref_heads::head_sha)),
+            crate::schema::github_ref_heads::previous_sha
+                .eq(diesel::upsert::excluded(crate::schema::github_ref_heads::previous_sha)),
         ))
         .execute_exact(connection, tips.len())
         .await?;
@@ -1621,12 +1729,20 @@ async fn record_webhook_ref(
     Ok(added == tips.len())
 }
 
+pub trait SupersessionReporter {
+    fn report(
+        &mut self,
+        connection: &mut crate::WriteConnection<'_>,
+        cancelled: SupersededRun,
+    ) -> impl Future<Output = Result<(), crate::Error>> + Send;
+}
+
 pub async fn observe_webhook_ref(
     connection: &mut crate::WriteConnection<'_>,
     replacing_run_id: crate::types::RunId,
-    event_ref: &crate::types::GitRefName,
-    source_ref: Option<&str>,
-) -> Result<Vec<SupersededRun>, crate::Error> {
+    update: WebhookRefUpdate,
+    reporter: &mut impl SupersessionReporter,
+) -> Result<(), crate::Error> {
     let replacing = crate::schema::runs::table
         .inner_join(crate::schema::projects::table)
         .filter(crate::schema::runs::id.eq(replacing_run_id))
@@ -1637,24 +1753,47 @@ pub async fn observe_webhook_ref(
         .select(WebhookRunRef::as_select())
         .load_one(connection)
         .await?;
-    let event_ref = event_ref.as_str();
-    let remembered_source: Option<String> =
-        if source_ref.is_none() && event_ref.starts_with("refs/pull/") {
-            crate::schema::github_ref_heads::table
-                .find((replacing.project_id, event_ref))
-                .select(crate::schema::github_ref_heads::source_ref)
-                .load_at_most_one(connection)
-                .await?
-        } else {
-            None
+    let new_refs = record_webhook_ref(connection, &replacing, &update).await?;
+    let moved = new_refs || update.follows_tip;
+    let summary = crate::types::SummaryMarkdown::try_from(format!(
+        "Superseded by run #{} for newer commit `{}`.",
+        *replacing_run_id,
+        replacing.head_sha.as_str(),
+    ))
+    .unwrap_or_else(|error| unreachable!("superseded summary is short text: {error}"));
+    let mut after = None;
+    loop {
+        let page = superseded_run_ids(connection, &replacing, &update.source, moved, after).await?;
+        for &run_id in page.rows() {
+            assert!(after.is_none_or(|cursor| run_id > cursor));
+            assert_ne!(run_id, replacing.id);
+            let outcome = apply_cancellation(
+                connection,
+                run_id,
+                Cancellation::SupersededBy { run_id: replacing.id, summary: &summary },
+            )
+            .await?;
+            let CancelRunDetailedOutcome::Cancelled { run, newly_cancelled } = outcome else {
+                unreachable!("run {} was active in this serializable transaction", *run_id);
+            };
+            reporter.report(connection, SupersededRun { run, newly_cancelled }).await?;
+            after = Some(run_id);
+        }
+        let Some(last) = page.more_after() else {
+            return Ok(());
         };
-    let source = source_ref.or(remembered_source.as_deref()).unwrap_or(event_ref);
-    let all_refs_new_to_run = record_webhook_ref(connection, &replacing, event_ref, source).await?;
-    let default_ref = format!("refs/heads/{}", &*replacing.default_branch);
-    if source == default_ref {
-        return Ok(Vec::new());
+        assert_eq!(Some(*last), after);
     }
+}
 
+async fn superseded_run_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    replacing: &WebhookRunRef,
+    source: &str,
+    moved: bool,
+    after: Option<crate::types::RunId>,
+) -> Result<crate::Page<crate::types::RunId>, crate::Error> {
+    let default_ref = format!("refs/heads/{}", &*replacing.default_branch);
     let source_head = diesel::alias!(crate::schema::github_ref_heads as source_head);
     let affected_names = crate::schema::github_ref_heads::table
         .filter(crate::schema::github_ref_heads::project_id.eq(replacing.project_id))
@@ -1682,73 +1821,43 @@ pub async fn observe_webhook_ref(
             source_head
                 .field(crate::schema::github_ref_heads::head_sha)
                 .ne(crate::schema::runs::head_sha.nullable()),
+        )
+        .filter(
+            source_head
+                .field(crate::schema::github_ref_heads::ref_name)
+                .ne(default_ref)
+                .or(crate::schema::runs::state.eq(crate::types::RunState::Pending)),
         );
-    let run_refs = crate::schema::github_run_refs::table
-        .filter(crate::schema::github_run_refs::run_id.eq(crate::schema::runs::id));
-    let protected_refs = run_refs.filter(
-        crate::schema::github_run_refs::ref_name
-            .eq(default_ref)
-            .or(diesel::dsl::not(diesel::dsl::exists(moved_head))),
-    );
-    let queued_run_ids: Vec<crate::types::RunId> = crate::schema::runs::table
+    let protected_refs = crate::schema::github_run_refs::table
+        .filter(crate::schema::github_run_refs::run_id.eq(crate::schema::runs::id))
+        .filter(diesel::dsl::not(diesel::dsl::exists(moved_head)));
+    crate::schema::runs::table
         .filter(crate::schema::runs::project_id.eq(replacing.project_id))
+        .filter(crate::schema::runs::id.gt(after.as_deref().copied().unwrap_or(0)))
         .filter(crate::schema::runs::head_sha.ne(&replacing.head_sha))
         .filter(crate::schema::runs::id.eq_any(affected_runs))
         .filter(diesel::dsl::not(diesel::dsl::exists(protected_refs)))
         .filter(
-            all_refs_new_to_run
+            moved
                 .into_sql::<diesel::sql_types::Bool>()
-                .or(crate::schema::runs::id.lt(replacing_run_id)),
+                .or(crate::schema::runs::id.lt(replacing.id)),
         )
         .filter(
             crate::schema::runs::trigger_event
                 .eq_any(crate::types::RunTriggerEvent::GITHUB_WEBHOOK),
         )
         .filter(
+            crate::schema::runs::webhook_role
+                .is_distinct_from(Some(crate::types::WebhookRole::Independent)),
+        )
+        .filter(
             crate::schema::runs::state
                 .eq_any([crate::types::RunState::Pending, crate::types::RunState::Running]),
         )
-        .filter(diesel::dsl::not(diesel::dsl::exists(
-            crate::schema::jobs::table
-                .filter(crate::schema::jobs::run_id.eq(crate::schema::runs::id))
-                .filter(crate::schema::jobs::state.eq_any([
-                    crate::types::JobState::Leased,
-                    crate::types::JobState::Running,
-                    crate::types::JobState::Stopping,
-                ])),
-        )))
         .select(crate::schema::runs::id)
         .order(crate::schema::runs::id.asc())
-        .load_up_to(connection, SUPERSEDED_RUNS_MAX)
-        .await?;
-    let summary = crate::types::SummaryMarkdown::try_from(format!(
-        "Superseded by run #{} for newer commit `{}`.",
-        *replacing_run_id,
-        replacing.head_sha.as_str(),
-    ))
-    .unwrap_or_else(|error| unreachable!("superseded summary is short text: {error}"));
-    let mut superseded = Vec::with_capacity(queued_run_ids.len());
-    for run_id in queued_run_ids {
-        let outcome = cancel_run_with_summary(
-            connection,
-            run_id,
-            crate::types::RunCancelReason::Superseded,
-            Some(&summary),
-        )
-        .await?;
-        let CancelRunDetailedOutcome::Cancelled { run, newly_cancelled } = outcome else {
-            unreachable!("run {} was active earlier in this serializable transaction", *run_id);
-        };
-        for job in &newly_cancelled {
-            assert!(
-                matches!(job.lifecycle, JobLifecycle::Cancelled { leased_by: None, .. }),
-                "superseded job {} must not have been leased",
-                *job.id,
-            );
-        }
-        superseded.push(SupersededRun { run, newly_cancelled });
-    }
-    Ok(superseded)
+        .load_page(connection, SUPERSEDED_RUNS_PAGE)
+        .await
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3486,6 +3595,7 @@ async fn reopen_terminal_run_locked(
     .get_one(connection)
     .await?;
     assert_eq!(updated.state, reopened_state);
+    assert!(updated.superseded_by_run_id.is_none());
     assert_eq!(updated.version, next_version);
     Ok(updated)
 }
