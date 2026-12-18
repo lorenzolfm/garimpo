@@ -4590,6 +4590,103 @@ default_duration_seconds = 60
     }
 
     #[tokio::test]
+    async fn rerun_of_never_leased_scheduled_fuzz_job_after_slot_end_uses_target_default() {
+        let harness = Harness::new(utc(2026, time::Month::December, 18, 3, 55, 0)).await;
+        let toml = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "t1"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t1"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+
+[[fuzz_targets]]
+name = "t2"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t2"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 45
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), toml)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-rerun", 1).await;
+        let booked = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "unit-rerun".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 18, 4, 0, 0),
+                ends_at: utc(2026, time::Month::December, 18, 4, 1, 40),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::BookSlotOutcome::Booked(slot) = booked else {
+            panic!("expected slot booked");
+        };
+
+        harness.set_now(utc(2026, time::Month::December, 18, 4, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(first) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected t1 leased");
+        };
+        assert_eq!(first.job.name.as_str(), "fuzz:t1");
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &first,
+            60,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+        assert_eq!(
+            lease_fuzz_job(&harness.pool, worker_id).await,
+            database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob
+        );
+
+        harness.set_now(utc(2026, time::Month::December, 18, 4, 1, 40));
+        assert_eq!(harness.tick().await.slots_completed, 1);
+
+        let detail =
+            match crate::schedules::get_slot(&harness.pool, slot.slot.public_id).await.unwrap() {
+                crate::schedules::GetSlotOutcome::Found(detail) => detail,
+                crate::schedules::GetSlotOutcome::NotFound => panic!("slot missing"),
+            };
+        let Some(never_leased) = detail.jobs.iter().find(|job| job.name.as_str() == "fuzz:t2")
+        else {
+            panic!("fuzz:t2 job missing");
+        };
+        assert!(never_leased.state.ended_without_success());
+        assert!(never_leased.spec_json.get("duration_seconds").is_none());
+
+        let rerun = crate::ci_runs::rerun_job(&harness.pool, never_leased.id).await.unwrap();
+        assert!(matches!(rerun, database::queries::ci_runs::RerunJobOutcome::Requeued { .. }));
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(rerun_lease) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected rerun t2 leased");
+        };
+        assert_eq!(rerun_lease.job.id, never_leased.id);
+        assert_eq!(rerun_lease.job.spec_json.as_value()["duration_seconds"], 45);
+    }
+
+    #[tokio::test]
     async fn saturated_ci_slots_do_not_starve_dedicated_batch_slot_while_ci_keeps_priority() {
         let harness = Harness::new(utc(2026, time::Month::December, 18, 3, 55, 0)).await;
         let worker_id = pair_fuzz_worker(&harness.pool, "unit-batch-gap", 1).await;

@@ -1950,6 +1950,7 @@ struct ActiveFuzzSlotWindow {
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 struct JobSpecRow {
     spec_json: serde_json::Value,
+    target_id: Option<crate::types::TargetId>,
 }
 
 #[expect(
@@ -2180,7 +2181,15 @@ pub async fn lease_next_job(
             .select(ActiveFuzzSlotWindow::as_select())
             .load_at_most_one(connection)
             .await?;
-        if let Some(slot) = active_slot {
+        let JobSpecRow { mut spec_json, target_id } = crate::schema::jobs::table
+            .find(candidate.id)
+            .select(JobSpecRow::as_select())
+            .load_one(connection)
+            .await?;
+        let Some(object) = spec_json.as_object_mut() else {
+            unreachable!("jobs_spec_json_object guarantees spec_json is a JSON object");
+        };
+        let duration_seconds: Option<u32> = if let Some(slot) = active_slot {
             let remaining_raw: i64 = crate::schema::jobs::table
                 .filter(crate::schema::jobs::run_id.eq(run_row.id))
                 .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::Fuzz))
@@ -2202,17 +2211,27 @@ pub async fn lease_next_job(
             ) else {
                 return Ok(LeaseJobOutcome::NoEligibleJob);
             };
-            let mut spec = crate::schema::jobs::table
-                .find(candidate.id)
-                .select(JobSpecRow::as_select())
+            Some(budget.get())
+        } else if let Some(target_id) = target_id
+            && object.get("duration_seconds").is_none_or(serde_json::Value::is_null)
+            && object.get("deadline_seconds").is_none_or(serde_json::Value::is_null)
+        {
+            let default_duration: crate::types::PositiveInteger = crate::schema::targets::table
+                .find(target_id)
+                .select(crate::schema::targets::default_duration_seconds)
                 .load_one(connection)
-                .await?
-                .spec_json;
-            let Some(object) = spec.as_object_mut() else {
-                unreachable!("jobs_spec_json_object guarantees spec_json is a JSON object");
-            };
-            object.insert("duration_seconds".to_owned(), serde_json::json!(budget.get()));
-            Some(spec)
+                .await?;
+            Some(
+                u32::try_from(*default_duration)
+                    .unwrap_or_else(|_| unreachable!("PositiveInteger is positive")),
+            )
+        } else {
+            None
+        };
+        if let Some(seconds) = duration_seconds {
+            assert!(seconds > 0);
+            object.insert("duration_seconds".to_owned(), serde_json::json!(seconds));
+            Some(spec_json)
         } else {
             None
         }
