@@ -60,7 +60,6 @@ fn capabilities() -> database::types::ci::WorkerCapabilities {
         database::types::ci::NixCapability::Available { eval_jobs: true },
         true,
         false,
-        true,
     )
 }
 
@@ -329,9 +328,9 @@ async fn project_secrets_seal_at_rest_and_only_match_deploy_refs() {
     let setup = Setup::new().await;
     let cipher = seal::testing::cipher();
     let project = create_sample_project(&setup.database).await.unwrap();
-    let sealed: seal::Ciphertext<seal::Sensitive> = cipher.seal(b"attic-secret-jwt").unwrap();
+    let sealed: seal::Ciphertext<seal::Sensitive> = cipher.seal(b"deploy-secret-jwt").unwrap();
     let stored_bytes = database::types::SealedBytea::from(&sealed);
-    let name = database::types::ci::SecretName::parse("ATTIC_TOKEN").unwrap();
+    let name = database::types::ci::SecretName::parse("DEPLOY_TOKEN").unwrap();
     let pattern = database::types::ci::BranchPattern::parse("refs/heads/main").unwrap();
 
     let outcome = setup
@@ -380,7 +379,7 @@ async fn project_secrets_seal_at_rest_and_only_match_deploy_refs() {
         .unwrap();
     assert_eq!(matched.len(), 1);
     let opened: Vec<u8> = cipher.open(&matched[0].ciphertext).unwrap();
-    assert_eq!(opened, b"attic-secret-jwt");
+    assert_eq!(opened, b"deploy-secret-jwt");
 
     let unmatched = setup
         .database
@@ -465,7 +464,7 @@ async fn project_secrets_list_and_delete_are_project_scoped_and_metadata_only() 
     let stored_other = database::types::SealedBytea::from(&sealed_other);
 
     let z_name = database::types::ci::SecretName::parse("Z_DEPLOY_KEY").unwrap();
-    let a_name = database::types::ci::SecretName::parse("ATTIC_TOKEN").unwrap();
+    let a_name = database::types::ci::SecretName::parse("DEPLOY_TOKEN").unwrap();
     let main_pattern = database::types::ci::BranchPattern::parse("refs/heads/main").unwrap();
     let tag_pattern = database::types::ci::BranchPattern::parse("refs/tags/v*").unwrap();
 
@@ -1505,6 +1504,7 @@ fn declared_project(
         default_labels: database::types::ci::Labels::empty(),
         config_override_toml: None,
         cache_name: None,
+        cache_push_branches: Vec::new(),
         enabled: true,
     })
 }
@@ -1708,14 +1708,13 @@ async fn pairing_token_machine_name_is_immutable_and_enforced_by_store_trigger()
             "INSERT INTO workers (
                name, paired_from_token_id, token_sha256, status, os, arch,
                cpu_cores, memory_mib, disk_free_mib,
-               cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, cap_attic,
+               cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker,
                labels, max_concurrency, paused, accepting_work,
                created_at, last_heartbeat_at
              ) VALUES (
                'wrong-host', $1, decode(repeat('07', 32), 'hex'), 'online', 'linux', 'x86_64',
                4, 8192, 1000,
-               true, false, false, false, false,
-               '{}', 1, false, true,
+               true, false, false, false, '{}', 1, false, true,
                now(), now()
              )",
             &[&*created.id],
@@ -2657,7 +2656,6 @@ async fn lease_next_job_filters_by_worker_capabilities_and_labels() {
     let project = create_sample_project(&setup.database).await.unwrap();
     let limited_caps = database::types::ci::WorkerCapabilities::new(
         database::types::ci::NixCapability::Absent,
-        false,
         false,
         false,
     );

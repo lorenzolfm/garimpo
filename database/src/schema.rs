@@ -978,6 +978,26 @@ diesel::table! {
 }
 
 diesel::table! {
+    nix_cache_access (nar_id) {
+        nar_id -> Int8,
+        accessed_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::NixStoreHash;
+
+    nix_cache_job_paths (job_id, lease_id, cache_id, store_hash) {
+        job_id -> Int8,
+        lease_id -> NonNegativeBigint,
+        cache_id -> Int8,
+        store_hash -> NixStoreHash,
+    }
+}
+
+diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::NixStoreHash;
     use super::sql_types::NixStorePath;
@@ -1012,6 +1032,28 @@ diesel::table! {
         file_size -> PositiveBigint,
         compression -> NixNarCompression,
         created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::NixStoreHash;
+    use super::sql_types::NixStorePath;
+    use super::sql_types::NixDeriverName;
+    use super::sql_types::NixCa;
+
+    nix_cache_uploads (job_id, lease_id, cache_id, store_hash) {
+        job_id -> Int8,
+        lease_id -> NonNegativeBigint,
+        cache_id -> Int8,
+        nar_id -> Int8,
+        store_hash -> NixStoreHash,
+        store_path -> NixStorePath,
+        deriver -> Nullable<NixDeriverName>,
+        references_basenames -> Array<Nullable<Text>>,
+        signatures -> Array<Nullable<Text>>,
+        ca -> Nullable<NixCa>,
     }
 }
 
@@ -1186,6 +1228,7 @@ diesel::table! {
         managed_in_git -> Nullable<Tautology>,
         mode -> Nullable<ProjectMode>,
         cache_name -> Nullable<NixCacheName>,
+        cache_push_branches -> Nullable<Array<Nullable<Text>>>,
     }
 }
 
@@ -1415,7 +1458,6 @@ diesel::table! {
         cap_nix_eval_jobs -> Bool,
         cap_podman -> Bool,
         cap_docker -> Bool,
-        cap_attic -> Bool,
         labels -> Array<Nullable<Text>>,
         max_concurrency -> PositiveSmallint,
         paused -> Bool,
@@ -1456,8 +1498,14 @@ diesel::joinable!(mcp_run_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_run_actions -> runs (run_id));
 diesel::joinable!(mcp_schedule_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_schedule_actions -> mcp_tokens (token_id));
+diesel::joinable!(nix_cache_access -> nix_cache_nars (nar_id));
+diesel::joinable!(nix_cache_job_paths -> jobs (job_id));
+diesel::joinable!(nix_cache_job_paths -> nix_caches (cache_id));
 diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
+diesel::joinable!(nix_cache_uploads -> jobs (job_id));
+diesel::joinable!(nix_cache_uploads -> nix_cache_nars (nar_id));
+diesel::joinable!(nix_cache_uploads -> nix_caches (cache_id));
 diesel::joinable!(project_observability -> projects (project_id));
 diesel::joinable!(project_probes -> projects (project_id));
 diesel::joinable!(project_secrets -> projects (project_id));

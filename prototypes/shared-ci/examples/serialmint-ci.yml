@@ -21,7 +21,6 @@ jobs:
     with:
       nix_ci_flake: github:lorenzolfm/nix-ci/<PINNED_COMMIT_SHA>
       self_hosted_runner: ${{ vars.SELF_HOSTED_RUNNER }}
-      attic_cache: ${{ vars.ATTIC_CACHE }}
       skip_draft_prs: true
       extra_outputs: packages.x86_64-linux.default packages.x86_64-linux.image
       run_dev_deny: true
@@ -33,10 +32,6 @@ jobs:
         migrations/2026-11-11-190000-0000_cron_runs_deadline_and_delete/
       image_smoke_output: packages.x86_64-linux.image
       image_smoke_script: scripts/ci/smoke-image.sh
-    secrets:
-      ATTIC_TOKEN: >-
-        ${{ github.event_name == 'push' && github.ref == 'refs/heads/main'
-        && secrets.ATTIC_TOKEN || '' }}
 
   publish:
     if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

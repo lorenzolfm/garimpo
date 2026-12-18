@@ -106,12 +106,15 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
 | `[[projects]]` | `cache` | No | `[defaults]` | Cache name or `""` to disable uploads. |
+| `[[projects]]` | `cache_push_branches` | No | `[]` | Additional trusted push branches. |
 | `[[projects]]` | `config_override_toml` | No | — | Inline project or CI config. |
 
-Workers upload build outputs only for successful jobs on pushes to `default_branch`.
-Pull requests, including those from trusted authors, never populate the cache. The server must
-have cache storage enabled. It supplies the cache name in the lease and verifies that the worker
-completed the job successfully before accepting uploads.
+A named cache enables uploads for pushes to the default branch. To trust additional
+branches, set `cache_push_branches = ["release/v1", "release/v2"]` on the project.
+Use at most 64 exact branch names. Grant this only to branches protected as strictly
+as the default branch. Pull requests and tags cannot publish. Workers stage missing
+paths under a live lease and Garimpo publishes them only on successful job completion.
+See [cache and daemon setup](worker.md#binary-cache-uploads).
 
 The default branch supplies the synced `garimpo.toml`. Its [push triggers](../README.md) select
 additional branches and restrict tags. A `garimpo.toml` override replaces those triggers and

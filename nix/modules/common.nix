@@ -179,6 +179,25 @@ let
         description = "The garimpo-worker package to run.";
       };
 
+      caches = lib.mkOption {
+        type = lib.types.listOf (
+          lib.types.submodule {
+            options = {
+              url = lib.mkOption {
+                type = lib.types.strMatching "https?://[^/?#@[:space:]]+/cache/[a-z0-9._-]+";
+                description = "Garimpo cache URL reachable by the Nix daemon.";
+              };
+              publicKey = lib.mkOption {
+                type = lib.types.strMatching "[a-z0-9._-]+:[A-Za-z0-9+/]{43}=";
+                description = "Public signing key from garimpo admin cache public-key.";
+              };
+            };
+          }
+        );
+        default = [ ];
+        description = "Signed Garimpo caches to trust on the worker host.";
+      };
+
       serverUrl = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -254,6 +273,13 @@ let
       };
     };
 
+  cacheSettings =
+    cfg:
+    lib.mkIf (cfg.caches != [ ]) {
+      extra-substituters = map (cache: cache.url) cfg.caches;
+      extra-trusted-public-keys = map (cache: cache.publicKey) cfg.caches;
+    };
+
   sharedPresetConfig =
     cfg:
     assert lib.assertMsg (builtins.isAttrs cfg) "sharedPresetConfig: cfg must be an attrset";
@@ -288,6 +314,12 @@ let
       ) envNames;
     in
     [
+      {
+        assertion = lib.all (
+          cache: lib.hasPrefix "${builtins.baseNameOf cache.url}:" cache.publicKey
+        ) cfg.caches;
+        message = "Each Garimpo cache public key must name the cache in its URL.";
+      }
       {
         assertion = cfg.serverUrl != null && isHttpUrl cfg.serverUrl;
         message = ''
@@ -725,6 +757,7 @@ in
     escapeEre
     sharedOptions
     sharedPresetConfig
+    cacheSettings
     resolveWorkstationMode
     sharedAssertions
     sharedGateOptions

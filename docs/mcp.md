@@ -130,11 +130,9 @@ List CI workers, hardware capabilities, labels, online status, and active jobs.
 | `after_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_after_id`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum workers to return. |
 
-**Returns:** `{ workers: [{ id, name, online, status, os, arch, cpu_cores, memory_mib, disk_free_mib, capabilities: { nix, nix_eval_jobs, podman, docker, attic }, labels, max_concurrency, paused, accepting_work, current_jobs: [{ job_id, job_public_id, run_public_id, name, kind, state, started_at }], created_at, last_heartbeat_at }], next_after_id }`.
+**Returns:** `{ workers: [{ id, name, online, status, os, arch, cpu_cores, memory_mib, disk_free_mib, capabilities: { nix, nix_eval_jobs, podman, docker }, labels, max_concurrency, paused, accepting_work, current_jobs: [{ job_id, job_public_id, run_public_id, name, kind, state, started_at }], created_at, last_heartbeat_at }], next_after_id }`.
 
-`capabilities.attic` is a legacy field. Current workers report `false` even when they can
-[upload to Garimpo's Nix cache](worker.md#binary-cache-uploads). The job lease supplies the
-upload target. Garimpo [checks access](security-policy.md#garimpo-cache-uploads) on each request.
+The job lease supplies the [cache upload target](worker.md#binary-cache-uploads). Garimpo [checks access](security-policy.md#garimpo-cache-uploads) on each request.
 
 ### `list_crashes`
 

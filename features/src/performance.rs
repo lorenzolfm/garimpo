@@ -46,10 +46,7 @@ pub enum TargetMeasurement {
 }
 
 const CACHE_ERROR_PATTERNS: &[&str] = &[
-    "attic push failed",
-    "attic configuration error",
-    "error pushing to attic",
-    "attic: error",
+    "pushing build outputs to garimpo cache failed",
     "unable to download '",
     "error: unable to download",
     "failed to query substituter",
@@ -1214,7 +1211,7 @@ mod tests {
         assert_eq!(
             crate::performance::classify_job_outcome(
                 database::types::JobState::Failed,
-                Some("Attic push failed: HTTP 503 Service Unavailable"),
+                Some("Pushing build outputs to Garimpo cache failed: HTTP 503 Service Unavailable"),
             ),
             crate::performance::JobOutcomeClass::InfrastructureFailure(
                 crate::performance::InfraFailureReason::CacheError

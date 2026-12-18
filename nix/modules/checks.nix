@@ -40,6 +40,16 @@ let
     assert lib.assertMsg (failures != [ ]) "${label}: expected an assertion failure, got none";
     true;
 
+  testCache = {
+    url = "https://garimpo.test/cache/main";
+    publicKey = "main:jsYxrjpZdCmsfLFTrbKjrm/CBUDPqjn007YXpaRKRhg=";
+  };
+
+  hasCache =
+    config:
+    builtins.elem testCache.url config.nix.settings.extra-substituters
+    && builtins.elem testCache.publicKey config.nix.settings.extra-trusted-public-keys;
+
   darwinStubModule =
     { lib, ... }:
     {
@@ -51,6 +61,10 @@ let
         networking.hostName = lib.mkOption {
           type = lib.types.str;
           default = "macbook-test";
+        };
+        nix.settings = lib.mkOption {
+          type = lib.types.attrs;
+          default = { };
         };
         nix.package = lib.mkOption {
           type = lib.types.package;
@@ -105,6 +119,7 @@ let
 
   darwinAgentEval = assertAllPassed "darwin-agent" (evalDarwin {
     services.garimpo-worker = {
+      caches = [ testCache ];
       enable = true;
       package = fakeWorker;
       serverUrl = "https://garimpo.tail174781.ts.net";
@@ -393,6 +408,7 @@ let
   darwinDefaultPkgName = darwinDefaultPkgEval.config.services.garimpo-worker.package.pname;
 
   darwinStaticAssertions =
+    assert hasCache darwinAgentCfg;
     assert lib.assertMsg (
       darwinDefaultPkgName == "garimpo-worker"
     ) "darwin default package must be garimpo-worker";
@@ -818,6 +834,10 @@ let
               type = lib.types.nullOr lib.types.str;
               default = null;
             };
+            nix.settings = lib.mkOption {
+              type = lib.types.attrs;
+              default = { };
+            };
             nix.package = lib.mkOption {
               type = lib.types.package;
               default = pkgs.nix;
@@ -880,6 +900,7 @@ let
 
       nixosAlwaysOnEval = assertAllPassed "nixos-always-on" (evalNixos {
         services.garimpo-worker = {
+          caches = [ testCache ];
           enable = true;
           package = fakeWorker;
           serverUrl = "https://garimpo.tail174781.ts.net";
@@ -1264,6 +1285,7 @@ let
       nixosDefaultPkgName = nixosDefaultPkgEval.config.services.garimpo-worker.package.pname;
 
       nixosStaticAssertions =
+        assert hasCache nixosAlwaysOnCfg;
         assert lib.assertMsg (
           nixosDefaultPkgName == "garimpo-worker"
         ) "default package must be garimpo-worker";

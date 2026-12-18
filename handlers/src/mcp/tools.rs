@@ -991,7 +991,7 @@ pub(crate) struct McpWorkerJobOutput {
 
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "JSON DTO mirroring the five independent worker capability flags"
+    reason = "JSON DTO mirroring the four independent worker capability flags"
 )]
 #[derive(Debug, serde::Serialize)]
 pub(crate) struct McpWorkerCapabilitiesOutput {
@@ -999,7 +999,6 @@ pub(crate) struct McpWorkerCapabilitiesOutput {
     pub(crate) nix_eval_jobs: bool,
     pub(crate) podman: bool,
     pub(crate) docker: bool,
-    pub(crate) attic: bool,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1949,7 +1948,6 @@ pub(crate) async fn execute(
                             nix_eval_jobs: item.worker.cap_nix_eval_jobs,
                             podman: item.worker.cap_podman,
                             docker: item.worker.cap_docker,
-                            attic: item.worker.cap_attic,
                         },
                         labels: item.worker.labels.to_strings(),
                         max_concurrency: item.worker.max_concurrency.get(),

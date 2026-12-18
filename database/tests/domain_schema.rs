@@ -74,12 +74,12 @@ async fn seed_project_and_worker(
             "INSERT INTO workers (
                name, paired_from_token_id, token_sha256, status, os, arch,
                cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs,
-               cap_podman, cap_docker, cap_attic, labels, max_concurrency, paused,
+               cap_podman, cap_docker, labels, max_concurrency, paused,
                accepting_work, created_at, last_heartbeat_at, revoked_at
              ) VALUES (
                'homelab-2', $1, decode(repeat('bb', 32), 'hex'), 'online', 'linux', 'x86_64',
                8, 16384, 100000, true, true,
-               true, false, true, ARRAY['homelab'], 2, false,
+               true, false, ARRAY['homelab'], 2, false,
                true, now(), now(), NULL
              ) RETURNING id",
             &[&token_id],

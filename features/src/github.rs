@@ -2648,6 +2648,7 @@ mod tests {
                     default_labels: database::types::ci::Labels::empty(),
                     config_override_toml: None,
                     cache_name: None,
+                    cache_push_branches: Vec::new(),
                     enabled: true,
                     managed_in_git: true,
                     created_at: now,
@@ -2839,6 +2840,7 @@ mod tests {
         let now = time::OffsetDateTime::UNIX_EPOCH;
         let project = database::queries::ci_projects::Project {
             cache_name: None,
+            cache_push_branches: Vec::new(),
             default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
             id: database::types::ProjectId::try_from(1).unwrap(),
             slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
@@ -3362,7 +3364,6 @@ memory_mib = 512
                 database::types::ci::NixCapability::Available { eval_jobs: true },
                 false,
                 false,
-                true,
             ),
             database::types::ci::Labels::empty(),
             database::types::ci::MaxConcurrency::try_new(4).unwrap(),

@@ -403,7 +403,6 @@ impl Probe {
             nix_eval_jobs: self.nix_eval_jobs,
             podman: self.podman,
             docker: false,
-            attic: false,
             fuzz: self.fuzz,
         }
     }

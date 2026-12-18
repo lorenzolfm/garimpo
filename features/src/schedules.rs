@@ -2246,7 +2246,6 @@ memory_mib = 1024
                 database::types::ci::NixCapability::Absent,
                 true,
                 false,
-                false,
             )
             .with_fuzz(true),
             database::types::ci::Labels::empty(),
@@ -2677,7 +2676,6 @@ memory_mib = 1024
             database::types::ci::WorkerCapabilities::new(
                 database::types::ci::NixCapability::Absent,
                 true,
-                false,
                 false,
             )
             .with_fuzz(true),
@@ -3344,12 +3342,12 @@ memory_mib = 4096
                  INSERT INTO workers (
                    name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
                    memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
-                   cap_docker, cap_attic, labels, max_concurrency, paused, accepting_work,
+                   cap_docker, labels, max_concurrency, paused, accepting_work,
                    created_at, last_heartbeat_at, revoked_at
                  )
                  SELECT
                    'worker-shard-test', id, decode(repeat('55', 32), 'hex'), 'online', 'linux',
-                   'x86_64', 8, 16384, 102400, TRUE, TRUE, TRUE, FALSE, TRUE, ARRAY[]::text[],
+                   'x86_64', 8, 16384, 102400, TRUE, TRUE, TRUE, FALSE, ARRAY[]::text[],
                    4, FALSE, TRUE, '2026-12-16 00:05:00+00', '2026-12-16 00:05:00+00', NULL
                  FROM pairing_tokens WHERE consumed_at IS NOT NULL;",
             )

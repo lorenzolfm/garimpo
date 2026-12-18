@@ -77,7 +77,7 @@
 
   const yTicks = $derived([yMax, yMax / 2, 0]);
 
-  function formatTick(val: number | null): string {
+  function formatValue(val: number | null): string {
     if (val === null || !Number.isFinite(val)) return "—";
     return unit === "percent" ? formatPercent(val) : formatSeconds(val);
   }
@@ -153,7 +153,7 @@
     const date = dates[idx];
     if (!date) return "";
     const values = series
-      .map((item) => `${item.label} ${formatTick(item.values[idx] ?? null)}`)
+      .map((item) => `${item.label} ${formatValue(item.values[idx] ?? null)}`)
       .join(", ");
     const anns = annotationsByDate.get(date) ?? [];
     const annText =
@@ -206,7 +206,7 @@
       const date = dates[i];
       rows.push({
         date,
-        values: series.map((item) => formatTick(item.values[i] ?? null)),
+        values: series.map((item) => formatValue(item.values[i] ?? null)),
         annotations: annotationsByDate.get(date) ?? [],
       });
     }
@@ -514,7 +514,7 @@
         <span class="text-fg-secondary">
           {item.label}
           <span style={`color:${item.color}`}>
-            {formatTick(item.values[effectiveIndex] ?? null)}
+            {formatValue(item.values[effectiveIndex] ?? null)}
           </span>
         </span>
       {/each}
@@ -644,7 +644,7 @@
               class="absolute right-0 -translate-y-1/2 whitespace-nowrap leading-none"
               style={`top:${tickYPct(tick).toFixed(2)}%`}
             >
-              {formatTick(tick)}
+              {formatValue(tick)}
             </span>
           {/each}
         </div>

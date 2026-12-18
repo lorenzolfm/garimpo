@@ -170,16 +170,11 @@ pub enum NixCapability {
     Available { eval_jobs: bool },
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "worker capabilities represent independent runtime features"
-)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerCapabilities {
     nix: NixCapability,
     podman: bool,
     docker: bool,
-    attic: bool,
     fuzz: bool,
 }
 
@@ -205,8 +200,8 @@ impl NixCapability {
 
 impl WorkerCapabilities {
     #[must_use]
-    pub const fn new(nix: NixCapability, podman: bool, docker: bool, attic: bool) -> Self {
-        Self { nix, podman, docker, attic, fuzz: false }
+    pub const fn new(nix: NixCapability, podman: bool, docker: bool) -> Self {
+        Self { nix, podman, docker, fuzz: false }
     }
 
     #[must_use]
@@ -233,11 +228,6 @@ impl WorkerCapabilities {
     #[must_use]
     pub const fn docker(self) -> bool {
         self.docker
-    }
-
-    #[must_use]
-    pub const fn attic(self) -> bool {
-        self.attic
     }
 
     #[must_use]

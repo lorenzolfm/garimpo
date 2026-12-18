@@ -131,8 +131,8 @@ fn a_log_finding_exposes_its_window_counts_and_sample_size() {
     let probe = &config.log_probes()[0];
     let flags = sentinel::detect::log_flags(
         probe,
-        &[sample(&[("service_name", "attic")], 50.0)],
-        &[sample(&[("service_name", "attic")], 10.0)],
+        &[sample(&[("service_name", "atlas")], 50.0)],
+        &[sample(&[("service_name", "atlas")], 10.0)],
     );
     let body = br#"{"status":"success","data":{"resultType":"streams","result":[
         {"stream":{},"values":[["2","ERROR one"],["1","ERROR two"]]}]}}"#;

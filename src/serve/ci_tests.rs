@@ -47,7 +47,6 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             nix_eval_jobs: true,
             podman: true,
             docker: false,
-            attic: true,
             fuzz: false,
         }),
         labels: vec!["nix".to_owned()],
@@ -77,7 +76,6 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 nix_eval_jobs: true,
                 podman: true,
                 docker: false,
-                attic: true,
                 fuzz: false,
             }),
             accepting_work: true,
@@ -100,7 +98,6 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                     nix_eval_jobs: true,
                     podman: true,
                     docker: false,
-                    attic: true,
                     fuzz: false,
                 }),
                 accepting_work: true,
@@ -146,9 +143,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     control
         .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
             project_id: project.id,
-            name: "ATTIC_TOKEN".to_owned(),
+            name: "DEPLOY_TOKEN".to_owned(),
             branch_pattern: "refs/heads/main".to_owned(),
-            plaintext_value: b"secret-attic-value".to_vec(),
+            plaintext_value: b"secret-deploy-value".to_vec(),
         })
         .await
         .unwrap();
@@ -224,7 +221,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     let db = served.look().await.unwrap();
     let flip_tag = "UPDATE project_secrets SET ciphertext = set_byte(
         ciphertext, length(ciphertext) - 1, get_byte(ciphertext, length(ciphertext) - 1) # 1
-    ) WHERE name = 'ATTIC_TOKEN'";
+    ) WHERE name = 'DEPLOY_TOKEN'";
     assert_eq!(db.execute(flip_tag, &[]).await.unwrap(), 1);
     let Err(failed) = worker_client
         .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
@@ -245,8 +242,8 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     assert_eq!(assignment.job.as_ref().unwrap().id, eval_job.id);
     assert_eq!(assignment.lease_id, 2);
     assert_eq!(assignment.secrets.len(), 1);
-    assert_eq!(assignment.secrets[0].name, "ATTIC_TOKEN");
-    assert_eq!(assignment.secrets[0].value, b"secret-attic-value");
+    assert_eq!(assignment.secrets[0].name, "DEPLOY_TOKEN");
+    assert_eq!(assignment.secrets[0].value, b"secret-deploy-value");
 
     let mut baseline = String::from("PASS [0.005s] (1/12) lib slow_on_pr\n");
     for index in 2..12 {
@@ -459,7 +456,6 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                     nix_eval_jobs: true,
                     podman: true,
                     docker: false,
-                    attic: true,
                     fuzz: false,
                 }),
                 accepting_work: true,
@@ -623,7 +619,6 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
                 nix_eval_jobs: false,
                 podman: false,
                 docker: false,
-                attic: false,
                 fuzz: false,
             }),
             labels: Vec::new(),
@@ -841,7 +836,6 @@ default_labels = [\"nix\"]
                 nix_eval_jobs: false,
                 podman: false,
                 docker: false,
-                attic: false,
                 fuzz: false,
             }),
             labels: Vec::new(),
@@ -871,7 +865,6 @@ default_labels = [\"nix\"]
                 nix_eval_jobs: false,
                 podman: false,
                 docker: false,
-                attic: false,
                 fuzz: false,
             }),
             labels: Vec::new(),
@@ -924,7 +917,6 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
                 nix_eval_jobs: true,
                 podman: false,
                 docker: false,
-                attic: true,
                 fuzz: false,
             }),
             labels: Vec::new(),
@@ -1135,7 +1127,6 @@ async fn control_grpc_returns_project_performance_and_insights() {
                 nix_eval_jobs: true,
                 podman: true,
                 docker: false,
-                attic: true,
                 fuzz: false,
             }),
             labels: vec![],
@@ -1472,7 +1463,6 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
                 nix_eval_jobs: false,
                 podman: false,
                 docker: false,
-                attic: false,
                 fuzz: false,
             }),
             labels: Vec::new(),
@@ -2001,7 +1991,7 @@ async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
     let save = |mode, value: &[u8]| crate::proto::SaveProjectSecretRequest {
         secret: Some(crate::proto::UpsertProjectSecretRequest {
             project_id: project_a.id,
-            name: "ATTIC_TOKEN".to_owned(),
+            name: "DEPLOY_TOKEN".to_owned(),
             branch_pattern: "refs/heads/main".to_owned(),
             plaintext_value: value.to_vec(),
         }),
@@ -2024,7 +2014,7 @@ async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
         .secret
         .unwrap();
     assert_eq!(created.project_id, project_a.id);
-    assert_eq!(created.name, "ATTIC_TOKEN");
+    assert_eq!(created.name, "DEPLOY_TOKEN");
     assert_eq!(created.branch_pattern, "refs/heads/main");
     assert!(created.created_at.is_some());
     assert!(created.updated_at.is_some());
@@ -2065,7 +2055,7 @@ async fn control_project_secrets_list_rotate_and_delete_roundtrip() {
         .into_inner();
     assert_eq!(listed.secrets.len(), 1);
     assert_eq!(listed.secrets[0].id, created.id);
-    assert_eq!(listed.secrets[0].name, "ATTIC_TOKEN");
+    assert_eq!(listed.secrets[0].name, "DEPLOY_TOKEN");
     assert_eq!(listed.secrets[0].branch_pattern, "refs/heads/main");
 
     let cross_project = control
@@ -2155,7 +2145,6 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
                 nix_eval_jobs: true,
                 podman: false,
                 docker: false,
-                attic: false,
                 fuzz: false,
             }),
             labels: vec!["nix".to_owned()],

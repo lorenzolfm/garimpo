@@ -524,9 +524,6 @@ function workerCapabilities(worker: Worker): string[] {
   if (worker.capabilities?.docker) {
     caps.push("docker");
   }
-  if (worker.capabilities?.attic) {
-    caps.push("attic");
-  }
   return caps;
 }
 

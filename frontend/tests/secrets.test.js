@@ -305,7 +305,7 @@ beforeEach(() => {
     {
       id: 11n,
       projectId: 7n,
-      name: "ATTIC_TOKEN",
+      name: "DEPLOY_TOKEN",
       branchPattern: "refs/heads/main",
       createdAt: { seconds: 1_700_000_000n, nanos: 0 },
       updatedAt: { seconds: 1_700_050_000n, nanos: 0 },
@@ -343,9 +343,9 @@ after(async () => {
 
 describe("secrets validation parity", () => {
   it("validates secret names against ^[A-Z][A-Z0-9_]{0,63}$", () => {
-    assert.deepEqual(secretsLib.validateSecretName("ATTIC_TOKEN"), {
+    assert.deepEqual(secretsLib.validateSecretName("DEPLOY_TOKEN"), {
       ok: true,
-      value: "ATTIC_TOKEN",
+      value: "DEPLOY_TOKEN",
     });
     assert.deepEqual(secretsLib.validateSecretName("A"), { ok: true, value: "A" });
     assert.deepEqual(secretsLib.validateSecretName("A".repeat(64)), {
@@ -356,7 +356,7 @@ describe("secrets validation parity", () => {
     for (const invalid of [
       "",
       "   ",
-      "attic_token",
+      "deploy_token",
       "1TOKEN",
       "_TOKEN",
       "BAD-NAME",
@@ -440,7 +440,7 @@ describe("/projects/[slug]/secrets route", () => {
       /<a[^>]*href="\/projects\/demo\/secrets"[^>]*aria-current="page"[^>]*>\s*Secrets\s*<\/a>/,
     );
     assert.match(html, /2 \/ 128 secrets/);
-    assert.match(html, /ATTIC_TOKEN/);
+    assert.match(html, /DEPLOY_TOKEN/);
     assert.match(html, /refs\/heads\/main/);
     assert.match(html, /RELEASE_KEY/);
     assert.match(html, /refs\/tags\/v\*/);
@@ -489,11 +489,11 @@ describe("/projects/[slug]/secrets route", () => {
     assert.equal(Buffer.from(saveCalls[0].plaintextValue).toString("utf8"), submittedValue);
     assert.equal(storedSecrets.length, 3);
 
-    const rotatedValue = "rotated-attic-token-value-777";
+    const rotatedValue = "rotated-deploy-token-value-777";
     const rotateResponse = await postForm(`/projects/${slug}/secrets?/save`, {
       mode: "rotate",
       secretId: "11",
-      name: "ATTIC_TOKEN",
+      name: "DEPLOY_TOKEN",
       branchPattern: "refs/heads/main",
       value: rotatedValue,
     });
@@ -501,7 +501,7 @@ describe("/projects/[slug]/secrets route", () => {
     const rotateBody = await rotateResponse.text();
     assert.equal(rotateBody.includes(rotatedValue), false);
     assert.equal(storedSecrets.length, 3);
-    const rotatedRecord = storedSecrets.find((item) => item.name === "ATTIC_TOKEN");
+    const rotatedRecord = storedSecrets.find((item) => item.name === "DEPLOY_TOKEN");
     assert.ok(rotatedRecord);
     assert.equal(rotatedRecord.id, 11n);
     assert.equal(rotatedRecord.plaintext, rotatedValue);
@@ -510,7 +510,7 @@ describe("/projects/[slug]/secrets route", () => {
   it("rejects duplicate creates, stale rotations and changed projects", async () => {
     const path = `/projects/${slug}/secrets?/save`;
     const fields = {
-      name: "ATTIC_TOKEN",
+      name: "DEPLOY_TOKEN",
       branchPattern: "refs/heads/main",
       value: "uncommitted-secret",
     };
@@ -633,7 +633,7 @@ describe("/projects/[slug]/secrets route", () => {
   it("deletes a secret and returns 404 when secret does not exist", async () => {
     const deleteRes = await postForm(`/projects/${slug}/secrets?/delete`, {
       secretId: "11",
-      secretName: "ATTIC_TOKEN",
+      secretName: "DEPLOY_TOKEN",
     });
     assert.equal(deleteRes.status, 200);
     assert.deepEqual(deleteCalls, [{ projectId: 7n, secretId: 11n }]);
@@ -643,7 +643,7 @@ describe("/projects/[slug]/secrets route", () => {
 
     const missingRes = await postForm(`/projects/${slug}/secrets?/delete`, {
       secretId: "11",
-      secretName: "ATTIC_TOKEN",
+      secretName: "DEPLOY_TOKEN",
     });
     assert.equal(missingRes.status, 404);
     assert.match(await missingRes.text(), /Secret not found/);
@@ -716,7 +716,7 @@ describe("/projects/[slug]/secrets route", () => {
         mode: "rotate",
         projectId: "7",
         secretId: "11",
-        name: "ATTIC_TOKEN",
+        name: "DEPLOY_TOKEN",
         branchPattern: "refs/heads/main",
         value: "",
       }),
@@ -724,10 +724,10 @@ describe("/projects/[slug]/secrets route", () => {
     });
     assert.equal(ssrRes.status, 400);
     const html = await ssrRes.text();
-    assert.match(html, /Rotate secret ATTIC_TOKEN/);
+    assert.match(html, /Rotate secret DEPLOY_TOKEN/);
     assert.match(html, /name="secretId" value="11"/);
     assert.match(html, /name="projectId" value="7"/);
-    assert.match(html, /name="name" value="ATTIC_TOKEN"/);
+    assert.match(html, /name="name" value="DEPLOY_TOKEN"/);
     assert.match(html, /name="branchPattern" value="refs\/heads\/main"/);
     assert.match(html, /Secret value must not be empty/);
   });

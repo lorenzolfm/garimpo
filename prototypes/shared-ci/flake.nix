@@ -168,7 +168,6 @@
             pkgs.writeShellApplication {
               name = "nix-ci-run";
               runtimeInputs = [
-                pkgs.attic-client
                 pkgs.coreutils
                 pkgs.jq
                 pkgs.nix
@@ -193,7 +192,6 @@
                                           Per-worker eval memory budget in MiB (default: 4096, >= 1;
                                           workers * limit is enforced as a hard combined cap)
                   --max-jobs <n>          Max parallel Nix builds (passed as -j, >= 0)
-                  --attic-cache <name>    Push built outputs to this Attic cache
                   --skip-cached           Skip derivations already cached in substituters
                   --fail-fast             Stop on first build failure
                   --summary-file <path>   Write Markdown summary (default: $GITHUB_STEP_SUMMARY)
@@ -224,7 +222,6 @@
                 eval_workers="4"
                 eval_max_memory_size=""
                 max_jobs=""
-                attic_cache=""
                 skip_cached="false"
                 fail_fast="false"
                 summary_file="''${GITHUB_STEP_SUMMARY:-}"
@@ -265,11 +262,6 @@
                     --max-jobs)
                       require_arg "$1" "$#" "''${2:-}"
                       max_jobs="$2"
-                      shift 2
-                      ;;
-                    --attic-cache)
-                      require_arg "$1" "$#" "''${2:-}"
-                      attic_cache="$2"
                       shift 2
                       ;;
                     --skip-cached)
@@ -380,9 +372,6 @@
                 if [[ -n "$max_jobs" ]]; then
                   nfb_common+=(-j "$max_jobs")
                 fi
-                if [[ -n "$attic_cache" ]]; then
-                  nfb_common+=(--attic-cache "$attic_cache")
-                fi
                 if [[ "$skip_cached" == "true" ]]; then
                   nfb_common+=(--skip-cached)
                 fi
@@ -461,7 +450,6 @@
 
                 if [[ "$status" -ne 0 ]]; then
                   overall_status=1
-                  # Guarantee at least one failing record explains a non-zero exit (e.g. Attic upload failure or empty results).
                   if ! jq -e 'any(.[]; .success == false)' "$merged" >/dev/null; then
                     jq --arg scope "$checks_attr" --arg err "nix-fast-build exited with $status" \
                       '. + [{scope: $scope, attr: "", type: "RUN", success: false, duration: 0, error: $err}]' \
@@ -1078,7 +1066,6 @@
                       --eval-workers 1 \
                       --eval-max-memory-size 2048 \
                       --max-jobs 2 \
-                      --attic-cache ci-cache \
                       --skip-cached \
                       --fail-fast \
                       --extra-output checks.x86_64-linux \
@@ -1099,7 +1086,6 @@
                   assert_arg_pair "$combined_args" "--eval-workers" "1"
                   assert_arg_pair "$combined_args" "--eval-max-memory-size" "2048"
                   assert_arg_pair "$combined_args" "-j" "2"
-                  assert_arg_pair "$combined_args" "--attic-cache" "ci-cache"
                   grep -qxF -- "--skip-cached" "$combined_args"
                   grep -qxF -- "--fail-fast" "$combined_args"
                   grep -qxF -- "--select" "$combined_args"

@@ -42,8 +42,8 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `eval.cache.status` | `nix-eval-jobs` derivation cache status: `local`, `cached`, `not_built`, `unknown`. | `garimpo.worker.eval.cache` |
 | `worker.phase` | `checkout`, `eval`, `build`, `upload` | `garimpo.worker.phase.duration` |
 
-The `upload` phase measures time spent on log upload RPCs. Cache uploads start after job
-completion. The worker logs their elapsed time as `elapsed_ms` on successful uploads.
+The `upload` phase measures time spent on log upload RPCs. Cache uploads run before job
+completion under the active lease. The worker logs `elapsed_ms` after a successful upload.
 
 #### Histogram Buckets
 

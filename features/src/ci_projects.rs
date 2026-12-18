@@ -100,6 +100,8 @@ struct RawDeclaredProject {
     allow_forks: Option<bool>,
     config_override_toml: Option<String>,
     cache: Option<String>,
+    #[serde(default)]
+    cache_push_branches: Vec<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -267,6 +269,14 @@ pub fn parse_projects_toml(
             ),
             None => default_cache_name.clone(),
         };
+        if entry.cache_push_branches.len() > 64
+            || entry.cache_push_branches.iter().any(|name| !project_config::is_valid_branch(name))
+        {
+            return Err(invalid_field(
+                format!("{prefix}.cache_push_branches"),
+                "expected at most 64 exact branch names".to_owned(),
+            ));
+        }
         let enabled = entry.enabled.unwrap_or(true);
 
         declared.push(database::queries::ci_projects::DeclaredProject {
@@ -282,6 +292,7 @@ pub fn parse_projects_toml(
             default_labels: labels,
             config_override_toml,
             cache_name,
+            cache_push_branches: entry.cache_push_branches,
             enabled,
         });
     }
@@ -1050,6 +1061,7 @@ cache = \"main\"
 [[projects]]
 repo = \"lorenzolfm/garimpo\"
 github_repo_id = 301
+cache_push_branches = [\"release/v1\"]
 
 [[projects]]
 repo = \"lorenzolfm/lune\"
@@ -1073,5 +1085,8 @@ cache = \"\"
             Some("staging")
         );
         assert_eq!(declared[2].cache_name, None);
+        assert_eq!(declared[0].cache_push_branches, ["release/v1"]);
+        assert_eq!(declared[1].cache_push_branches, Vec::<String>::new());
+        assert!(crate::ci_projects::parse_projects_toml(&raw.replace("release/v1", "*")).is_err());
     }
 }

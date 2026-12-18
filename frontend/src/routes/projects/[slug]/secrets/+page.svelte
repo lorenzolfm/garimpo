@@ -252,7 +252,7 @@
                   name="name"
                   disabled={pending !== null}
                   value={panel.name}
-                  placeholder="ATTIC_TOKEN"
+                  placeholder="DEPLOY_TOKEN"
                   required
                   mono
                   autocomplete="off"

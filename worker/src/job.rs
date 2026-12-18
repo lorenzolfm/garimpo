@@ -3056,6 +3056,7 @@ async fn checkout_repo(
 
 async fn execute_nix_eval(
     context: &crate::agent::Context,
+    runtime_env: &crate::secrets::WorkerRuntimeEnv,
     lease_id: i64,
     clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
@@ -3072,7 +3073,7 @@ async fn execute_nix_eval(
     if let Err(ending) = prepare_scratch(scratch) {
         return (ending, stats);
     }
-    let env = job_env(&context.runtime_env, &context.options.state_dir, scratch);
+    let env = job_env(runtime_env, &context.options.state_dir, scratch);
     let source = scratch.join("src");
     let (fetched, checkout_elapsed) =
         checkout_repo(context, clone_token, run, project, None, &source, &env, logs, stopper).await;
@@ -3114,7 +3115,7 @@ async fn execute_nix_eval(
                 return (failed(None, format!("Invalid Nix eval limits: {error}.")), stats);
             },
         };
-        let mut runtime_env = context.runtime_env.clone();
+        let mut runtime_env = runtime_env.clone();
         let cache = context.options.state_dir.join(crate::agent::CACHE_DIR);
         runtime_env.xdg_cache_home = Some(cache.to_string_lossy().into_owned());
         let mut nix_exec = crate::nix::NixExecutorConfig::new(eval_limits, runtime_env);
@@ -3328,6 +3329,7 @@ async fn execute_nix_eval(
 
 async fn execute_nix_build(
     context: &crate::agent::Context,
+    runtime_env: &crate::secrets::WorkerRuntimeEnv,
     clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
     run: &crate::proto::Run,
@@ -3396,7 +3398,7 @@ async fn execute_nix_build(
         return (ending, stats);
     }
 
-    let env = job_env(&context.runtime_env, &context.options.state_dir, scratch);
+    let env = job_env(runtime_env, &context.options.state_dir, scratch);
     let drv_exists = std::path::Path::new(&spec.drv_path).exists();
     let plan = select_nix_build_plan(&spec, drv_exists);
     let (argv, cwd) = match plan {
@@ -3502,6 +3504,7 @@ async fn execute_nix_build(
 
 async fn execute_step(
     context: &crate::agent::Context,
+    runtime_env: &crate::secrets::WorkerRuntimeEnv,
     clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
     run: &crate::proto::Run,
@@ -3529,7 +3532,7 @@ async fn execute_step(
         return (ending, stats);
     }
 
-    let base_env = job_env(&context.runtime_env, &context.options.state_dir, scratch);
+    let base_env = job_env(runtime_env, &context.options.state_dir, scratch);
     let source = scratch.join("src");
     let (fetched, checkout_elapsed) = checkout_repo(
         context,
@@ -3638,7 +3641,7 @@ async fn execute_step(
                 forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
             }
             let mut step_exec =
-                crate::step::StepExecutorConfig::new(host_system, context.runtime_env.clone());
+                crate::step::StepExecutorConfig::new(host_system, runtime_env.clone());
             step_exec.nix_binary.clone_from(&context.options.nix_binary);
             let invocation = crate::step::build_step_invocation(
                 step_cfg,
@@ -3878,6 +3881,31 @@ async fn run_flake_probe(
     result
 }
 
+fn substituter_config(assignment: &crate::proto::LeasedJobAssignment) -> Option<String> {
+    use base64::Engine as _;
+    let cache = assignment.cache_substituter.as_ref()?;
+    let name = assignment.project.as_ref()?.cache_name.as_deref()?;
+    let (key_name, key) = cache.public_key.split_once(':')?;
+    let uri = cache.url.parse::<tonic::codegen::http::Uri>().ok()?;
+    if !is_valid_server_name(name, CACHE_NAME_BYTES_MAX)
+        || key_name != name
+        || key.len() != 44
+        || base64::engine::general_purpose::STANDARD.decode(key).ok()?.len() != 32
+        || !matches!(uri.scheme_str(), Some("http" | "https"))
+        || uri.authority()?.as_str().contains('@')
+        || uri.path() != format!("/cache/{name}")
+        || uri.query().is_some()
+        || cache.url.contains(['#', ' ', '\n', '\r', '\t'])
+    {
+        return None;
+    }
+    Some(format!(
+        "extra-substituters = {}\nextra-trusted-public-keys = {}\nrequire-sigs = true\n\
+         narinfo-cache-negative-ttl = 0",
+        cache.url, cache.public_key
+    ))
+}
+
 async fn execute(
     context: &crate::agent::Context,
     assignment: &crate::proto::LeasedJobAssignment,
@@ -3918,10 +3946,13 @@ async fn execute(
         ))
         .await;
     }
+    let mut runtime_env = context.runtime_env.clone();
+    runtime_env.nix_config = substituter_config(assignment);
     match crate::proto::JobKind::try_from(job.kind) {
         Ok(crate::proto::JobKind::NixEval) => {
             execute_nix_eval(
                 context,
+                &runtime_env,
                 assignment.lease_id,
                 clone_token,
                 job,
@@ -3934,10 +3965,32 @@ async fn execute(
             .await
         },
         Ok(crate::proto::JobKind::NixBuild) => {
-            execute_nix_build(context, clone_token, job, run, project, scratch, logs, stopper).await
+            execute_nix_build(
+                context,
+                &runtime_env,
+                clone_token,
+                job,
+                run,
+                project,
+                scratch,
+                logs,
+                stopper,
+            )
+            .await
         },
         Ok(crate::proto::JobKind::Step) => {
-            execute_step(context, clone_token, job, run, project, scratch, logs, stopper).await
+            execute_step(
+                context,
+                &runtime_env,
+                clone_token,
+                job,
+                run,
+                project,
+                scratch,
+                logs,
+                stopper,
+            )
+            .await
         },
         Ok(crate::proto::JobKind::Fuzz | crate::proto::JobKind::Mutation) => {
             execute_batch(
@@ -4424,7 +4477,8 @@ fn cache_push_target(assignment: crate::proto::LeasedJobAssignment) -> Option<St
     let branch = run.ref_name.strip_prefix("refs/heads/")?;
     (project.enabled
         && !branch.is_empty()
-        && branch == project.default_branch
+        && (branch == project.default_branch
+            || assignment.cache_push_branches.iter().any(|name| name == branch))
         && is_valid_server_name(&cache, CACHE_NAME_BYTES_MAX)
         && project.cache_name.as_ref() == Some(&cache))
     .then_some(cache)
@@ -4507,6 +4561,36 @@ async fn run_with_backend<B: JobBackend>(
             ending,
             Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
         );
+        if succeeded
+            && !context.shutdown.is_cancelled()
+            && let Some(cache_name) = cache_push_name
+            && let Some(executed) = exec_stats.executed
+        {
+            let tmp_dir = scratch.join("tmp");
+            let push = crate::cache_push::push_job_outputs(
+                &context.client,
+                &cache_name,
+                job.id,
+                lease_id,
+                &executed.cwd,
+                &tmp_dir,
+                &executed.argv,
+                &executed.env,
+                context.host.nix_system(),
+                &context.shutdown,
+            );
+            let result = tokio::select! {
+                result = push => result,
+                cause = stopper.wait() => Err(format!("upload stopped: {cause:?}")),
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    cache = cache_name,
+                    %error,
+                    "pushing build outputs to garimpo cache failed"
+                );
+            }
+        }
         let reported = match ending {
             Ending::Complete(outcome) => {
                 let stats = crate::proto::JobExecutionStats {
@@ -4547,33 +4631,6 @@ async fn run_with_backend<B: JobBackend>(
             Ending::Abandon(_) => false,
         };
         drop(stopper);
-        if succeeded
-            && reported
-            && !context.shutdown.is_cancelled()
-            && let Some(cache_name) = cache_push_name
-            && let Some(executed) = exec_stats.executed
-        {
-            let tmp_dir = scratch.join("tmp");
-            if let Err(error) = crate::cache_push::push_job_outputs(
-                &context.client,
-                &cache_name,
-                job.id,
-                &executed.cwd,
-                &tmp_dir,
-                &executed.argv,
-                &executed.env,
-                context.host.nix_system(),
-                &context.shutdown,
-            )
-            .await
-            {
-                tracing::warn!(
-                    cache = cache_name,
-                    %error,
-                    "pushing build outputs to garimpo cache failed"
-                );
-            }
-        }
         if let FlakeObservation::Probe(key) = flake
             && reported
             && !context.shutdown.is_cancelled()
@@ -5716,11 +5773,44 @@ mod tests {
             }),
             clone_token: None,
             cache_push_name: None,
+            cache_substituter: None,
+            cache_push_branches: Vec::new(),
         }
     }
 
     #[test]
-    fn cache_upload_requires_a_matching_lease_target_and_default_branch_push() {
+    fn cache_substitution_requires_a_matching_key_and_cache_url() {
+        use base64::Engine as _;
+        let mut lease = test_assignment(1, 2, 3, &"a".repeat(40), None);
+        lease.project.as_mut().unwrap().cache_name = Some("main".to_owned());
+        let encoded = base64::engine::general_purpose::STANDARD.encode([1; 32]);
+        let url = "https://nix.example/cache/main";
+        let key = format!("main:{encoded}");
+        let config = |url: &str, public_key: &str| {
+            let mut assignment = lease.clone();
+            assignment.cache_substituter = Some(crate::proto::CacheSubstituter {
+                url: url.to_owned(),
+                public_key: public_key.to_owned(),
+            });
+            crate::job::substituter_config(&assignment)
+        };
+        assert!(config(url, &key).unwrap().contains("require-sigs = true"));
+        for invalid in [
+            "file:///cache/main",
+            "https://user@nix.example/cache/main",
+            "https://nix.example/cache/other",
+            "https://nix.example/cache/main?trusted=1",
+            "https://nix.example/cache/main\nrequire-sigs = false",
+        ] {
+            assert_eq!(config(invalid, &key), None);
+        }
+        assert_eq!(config(url, &format!("other:{encoded}")), None);
+        assert_eq!(config(url, "main:AAAA"), None);
+        assert_eq!(config(url, &format!("{key}\nrequire-sigs = false")), None);
+    }
+
+    #[test]
+    fn cache_upload_requires_a_matching_lease_target_and_allowed_branch_push() {
         let target = |lease: &crate::proto::LeasedJobAssignment| {
             crate::job::cache_push_target(lease.clone())
         };
@@ -5734,6 +5824,14 @@ mod tests {
         assert_eq!(target(&assignment), None);
         assignment.cache_push_name = Some("builds".to_owned());
         assert_eq!(target(&assignment).as_deref(), Some("builds"));
+
+        let mut release = assignment.clone();
+        release.run.as_mut().unwrap().ref_name = "refs/heads/release/v1".to_owned();
+        assert_eq!(target(&release), None);
+        release.cache_push_branches.push("release/v1".to_owned());
+        assert_eq!(target(&release).as_deref(), Some("builds"));
+        release.run.as_mut().unwrap().ref_name = "refs/tags/release/v1".to_owned();
+        assert_eq!(target(&release), None);
 
         let mut mismatched = assignment.clone();
         mismatched.lease_id += 1;
@@ -6089,6 +6187,8 @@ mod tests {
             }],
             clone_token: None,
             cache_push_name: None,
+            cache_substituter: None,
+            cache_push_branches: Vec::new(),
         };
 
         let job_scratch = context.jobs_dir.join("step-diff");
@@ -6434,6 +6534,8 @@ mod tests {
             secrets: Vec::new(),
             clone_token: None,
             cache_push_name: None,
+            cache_substituter: None,
+            cache_push_branches: Vec::new(),
         };
         let job_scratch = context.jobs_dir.join("nix-build-fallback");
         let (logs, mut receiver) = crate::upload::channel();
@@ -7125,6 +7227,8 @@ command = \"true\"
             secrets: Vec::new(),
             clone_token: None,
             cache_push_name: None,
+            cache_substituter: None,
+            cache_push_branches: Vec::new(),
         };
         let auth_check = crate::job::clone_auth(
             &base,

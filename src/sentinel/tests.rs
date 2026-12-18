@@ -151,7 +151,7 @@ fn homelab(method: &str, target: &str, body: &str) -> (u16, String) {
             if target.contains("offset") {
                 (200, vector(&[]))
             } else {
-                (200, vector(&[("service_name", "attic", "26")]))
+                (200, vector(&[("service_name", "atlas", "26")]))
             }
         },
         ("GET", "/api/datasources/proxy/uid/loki/loki/api/v1/query_range") => (
@@ -199,10 +199,10 @@ fn homelab(method: &str, target: &str, body: &str) -> (u16, String) {
     }
 }
 
-fn attic_issue(state: &str, state_reason: Option<&str>, updated_at: &str) -> String {
+fn atlas_issue(state: &str, state_reason: Option<&str>, updated_at: &str) -> String {
     let config = sentinel::config::parse(CONFIG).unwrap();
     let probe = &config.log_probes()[0];
-    let subject = sentinel::finding::Subject::from_label(Some("attic"));
+    let subject = sentinel::finding::Subject::from_label(Some("atlas"));
     let fingerprint = sentinel::fingerprint::Fingerprint::of(
         sentinel::finding::ProbeKind::Logs,
         probe.name(),
@@ -210,7 +210,7 @@ fn attic_issue(state: &str, state_reason: Option<&str>, updated_at: &str) -> Str
         &[],
     );
     let body =
-        format!("attic logs errors\n\n{}", sentinel::ledger::marker(fingerprint, probe.name()));
+        format!("atlas logs errors\n\n{}", sentinel::ledger::marker(fingerprint, probe.name()));
     serde_json::json!([{"number": 9, "html_url": "https://github.com/lorenzolfm/homelab/issues/9",
         "body": body, "user": {"login": LOGIN}, "labels": [{"name": "sentinel"}],
         "state": state, "state_reason": state_reason,
@@ -451,7 +451,7 @@ async fn a_failing_probe_is_reported_and_the_rest_still_run() {
 async fn a_fixed_issue_that_comes_back_is_reopened_with_a_regression_comment() {
     fn route(method: &str, target: &str, body: &str) -> (u16, String) {
         with_homelab_ledger(method, target, body, || {
-            attic_issue("closed", Some("completed"), "2026-12-12T00:00:00Z")
+            atlas_issue("closed", Some("completed"), "2026-12-12T00:00:00Z")
         })
     }
     let fake = Fake::start(route).await;
@@ -474,12 +474,12 @@ async fn a_fixed_issue_that_comes_back_is_reopened_with_a_regression_comment() {
 async fn an_open_issue_quiet_for_a_day_gets_a_recurrence_comment_and_a_fresh_one_is_kept() {
     fn stale(method: &str, target: &str, body: &str) -> (u16, String) {
         with_homelab_ledger(method, target, body, || {
-            attic_issue("open", None, "2026-12-11T00:00:00Z")
+            atlas_issue("open", None, "2026-12-11T00:00:00Z")
         })
     }
     fn fresh(method: &str, target: &str, body: &str) -> (u16, String) {
         with_homelab_ledger(method, target, body, || {
-            attic_issue("open", None, "2026-12-12T23:00:00Z")
+            atlas_issue("open", None, "2026-12-12T23:00:00Z")
         })
     }
     let fake = Fake::start(stale).await;
@@ -689,7 +689,7 @@ selector = '{namespace="default"}'
                 if target.contains("offset") {
                     (200, vector(&[]))
                 } else {
-                    (200, vector(&[("service_name", "attic", "26")]))
+                    (200, vector(&[("service_name", "atlas", "26")]))
                 }
             },
             ("GET", "/api/datasources/proxy/uid/loki/loki/api/v1/query_range") => (
@@ -702,7 +702,7 @@ selector = '{namespace="default"}'
             ("GET", "/repos/lorenzolfm/garimpo/issues") => {
                 let config = sentinel::config::parse(MOVED_CONFIG).unwrap();
                 let probe = &config.log_probes()[0];
-                let subject = sentinel::finding::Subject::from_label(Some("attic"));
+                let subject = sentinel::finding::Subject::from_label(Some("atlas"));
                 let fingerprint = sentinel::fingerprint::Fingerprint::of(
                     sentinel::finding::ProbeKind::Logs,
                     probe.name(),
@@ -710,7 +710,7 @@ selector = '{namespace="default"}'
                     &[],
                 );
                 let issue_body =
-                    format!("attic\n\n{}", sentinel::ledger::marker(fingerprint, probe.name()));
+                    format!("atlas\n\n{}", sentinel::ledger::marker(fingerprint, probe.name()));
                 (
                     200,
                     serde_json::json!([{"number": 9,
@@ -1345,18 +1345,18 @@ async fn a_failing_model_falls_back_to_sentinels_plain_body_and_keeps_sweep_clea
 async fn comment_and_reopen_actions_receive_ai_triage_without_markers() {
     fn stale_open(method: &str, target: &str, body: &str) -> (u16, String) {
         with_homelab_ledger(method, target, body, || {
-            attic_issue("open", None, "2026-12-11T00:00:00Z")
+            atlas_issue("open", None, "2026-12-11T00:00:00Z")
         })
     }
     fn regressed(method: &str, target: &str, body: &str) -> (u16, String) {
         with_homelab_ledger(method, target, body, || {
-            attic_issue("closed", Some("completed"), "2026-12-12T00:00:00Z")
+            atlas_issue("closed", Some("completed"), "2026-12-12T00:00:00Z")
         })
     }
     let model_server = Fake::start(|_, _, _| {
         let reply = serde_json::json!({
             "what_is_happening": "Connection pool timeouts keep recurring.",
-            "suspected_component": "attic postgres pool",
+            "suspected_component": "atlas postgres pool",
             "next_diagnostic_step": "Inspect active connections in Grafana.",
         })
         .to_string();

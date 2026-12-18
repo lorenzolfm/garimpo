@@ -114,7 +114,6 @@ struct WorkerRow {
     cap_nix_eval_jobs: bool,
     cap_podman: bool,
     cap_docker: bool,
-    cap_attic: bool,
     cap_fuzz: Option<bool>,
     labels: crate::types::ci::Labels,
     max_concurrency: crate::types::ci::MaxConcurrency,
@@ -140,7 +139,6 @@ impl Worker {
             cap_nix_eval_jobs,
             cap_podman,
             cap_docker,
-            cap_attic,
             cap_fuzz,
             labels,
             max_concurrency,
@@ -157,9 +155,8 @@ impl Worker {
             .map_err(|error| corrupt(format!("worker {}: {error}", *id)))?;
         let nix = crate::types::ci::NixCapability::from_flags(cap_nix, cap_nix_eval_jobs)
             .map_err(|error| corrupt(format!("worker {}: {error}", *id)))?;
-        let capabilities =
-            crate::types::ci::WorkerCapabilities::new(nix, cap_podman, cap_docker, cap_attic)
-                .with_fuzz(cap_fuzz.unwrap_or(false));
+        let capabilities = crate::types::ci::WorkerCapabilities::new(nix, cap_podman, cap_docker)
+            .with_fuzz(cap_fuzz.unwrap_or(false));
         let lifecycle = match (status, accepting_work, revoked_at) {
             (crate::types::WorkerStatus::Online, accepting_work, None) => {
                 WorkerLifecycle::Online { paused, accepting_work }
@@ -342,7 +339,6 @@ pub async fn pair_worker(
             crate::schema::workers::cap_nix_eval_jobs.eq(input.capabilities.nix_eval_jobs()),
             crate::schema::workers::cap_podman.eq(input.capabilities.podman()),
             crate::schema::workers::cap_docker.eq(input.capabilities.docker()),
-            crate::schema::workers::cap_attic.eq(input.capabilities.attic()),
             crate::schema::workers::cap_fuzz.eq(Some(input.capabilities.fuzz())),
             crate::schema::workers::labels.eq(&merged_labels),
             crate::schema::workers::max_concurrency.eq(input.max_concurrency),
@@ -418,7 +414,6 @@ pub async fn heartbeat(
         crate::schema::workers::cap_nix_eval_jobs.eq(capabilities.nix_eval_jobs()),
         crate::schema::workers::cap_podman.eq(capabilities.podman()),
         crate::schema::workers::cap_docker.eq(capabilities.docker()),
-        crate::schema::workers::cap_attic.eq(capabilities.attic()),
         crate::schema::workers::cap_fuzz.eq(Some(capabilities.fuzz())),
         crate::schema::workers::accepting_work.eq(next_accepting),
         crate::schema::workers::last_heartbeat_at.eq(now),

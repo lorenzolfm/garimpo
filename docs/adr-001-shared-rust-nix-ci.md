@@ -8,21 +8,19 @@
 
 > **Garimpo today.** This proposal records the shared CI design from December 2026.
 > Garimpo now runs PR checks and [hosts its own signed Nix cache](worker.md#binary-cache-uploads).
-> CI workers upload missing paths only after a successful job on a push to the project's
-> default branch. The job lease names the cache. The GitHub-hosted fallback in
-> [ci.yml](../.github/workflows/ci.yml) caches the Nix store separately. Attic references
-> below describe Homelab infrastructure, other repositories, and the shared CI prototype.
+> The [job lease](worker.md#binary-cache-uploads) authorizes uploads on trusted pushes.
+> The GitHub-hosted fallback in [ci.yml](../.github/workflows/ci.yml) caches the store separately.
 
 ---
 
 ## 1. Context & Hard Constraints
 
-Seven active Rust + Nix repositories under `lorenzolfm` currently maintain **~2,260 lines of copy-pasted `.github/workflows/*.yml`** and **~4,600 lines of `flake.nix` / `nix/*.nix`** across four structural families. Every CI fix — removing `'**/*.rs'` from Nix cache keys, wiring LAN Attic, preventing VM over-fragmentation, hardening fork-PR routing, or bumping pinned GitHub Actions SHAs — must be manually ported across 7+ repositories and drifts immediately.
+Seven active Rust + Nix repositories under `lorenzolfm` currently maintain **~2,260 lines of copy-pasted `.github/workflows/*.yml`** and **~4,600 lines of `flake.nix` / `nix/*.nix`** across four structural families. Every CI fix — removing `'**/*.rs'` from Nix cache keys, configuring the local binary cache, preventing VM over-fragmentation, hardening fork-PR routing, or bumping pinned GitHub Actions SHAs — must be manually ported across 7+ repositories and drifts immediately.
 
 Any unified CI architecture must satisfy **four hard constraints**:
 
 1. **Homelab-first self-hosting at $0/month marginal cost:**
-   - Primary 24/7 execution host is `homelab-2` — a bare-metal amd64 Intel i7 running **Ubuntu/Debian kubeadm Kubernetes** (control-plane node, Argo CD GitOps, Calico `NetworkPolicy`, Pod Security Standards `restricted`, LAN Attic binary cache at `attic.tail174781.ts.net`, and `garimpo`). Crucially, **`homelab-2` is NOT NixOS** (only the Contabo `vps` host runs NixOS).
+   - Primary 24/7 execution host is `homelab-2` — a bare-metal amd64 Intel i7 running **Ubuntu/Debian kubeadm Kubernetes** (control-plane node, Argo CD GitOps, Calico `NetworkPolicy`, Pod Security Standards `restricted`, a LAN binary cache, and `garimpo`). Crucially, **`homelab-2` is NOT NixOS** (only the Contabo `vps` host runs NixOS).
    - The `nixos` workstation (Ryzen 9 9950X) must remain untouched during work hours.
 2. **Strict fork-PR safety:**
    - Self-hosted machines must **never** execute code (or evaluate untrusted Nix expressions) from fork PRs. *(Originally this also required PRs to be authored by `lorenzolfm`; [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) and [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704) dropped the single-actor gate so same-repo bot PRs run on `homelab-2` while Lorenzo is the sole human contributor, with a declared multi-contributor policy tracked in [`#203`](https://github.com/lorenzolfm/garimpo/issues/203).)*
@@ -48,9 +46,9 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 | `serialmint` | Public | `nightly-2026-11-04` | Raw `genAttrs` / `nixfmt` | `ci.yml` (315), `security.yml` (214) — **529 lines** | Identical 10 checks as `scaffold` | `default` (`tested` + binary), `cashu-mint`, `dev`, `image` | Same as `scaffold` (minus `fuzz` and `proptest`; plus 3 legacy migration pathspec excludes + 4-shard `mutants`) |
 | `garimpo` | Public | `nightly-2026-11-04` | Raw `genAttrs` / `nixfmt` | `ci.yml` (309), `security.yml` (251), `fuzz.yml` (87) — **647 lines** | Same 10 checks + `webCheck` (SvelteKit npm check/prettier) (11) | `default` (`tested` + binary), `garimpo`, `dev`, `image`, `web`, `webImage` | Same as `scaffold` + builds/pushes second OCI image (`garimpo-web`) |
 | `pg-state-machine` | **Private** | `nightly-2026-11-04` | Raw `genAttrs` / `nixfmt` | `ci.yml` (180) — **180 lines** | `clippy`, `fmtNix`, `fmtRust`, `lineWidth`, `test` (nextest + PG 18 + doctests) (5) | `dev` | `dev deny` (online), `mutants --in-diff`. (No Docker, no GHCR, no `security.yml` yet) |
-| `elo` | Public | `1.99.1` | `flake-parts` / `alejandra` | `ci.yaml` (243) — **243 lines** | `elo`, `elo-clippy`, `elo-comments` (`ast-grep`), `elo-fmt`, `elo-fuzz` (build + corpus replay), `elo-test` (`bitcoind`) (6) | Mirrors all 6 checks + `default`, `elo-image`, `elo-fuzz-image` | `--rebuild .#elo .#elo.cargoArtifacts`, 6-shard `cargo mutants --in-diff`, Tailscale + Attic WAN push, Docker smoke tests (`bitcoind -regtest` + fuzz image), GHCR push (`elo`, `elo-fuzz`) |
+| `elo` | Public | `1.99.1` | `flake-parts` / `alejandra` | `ci.yaml` (243) — **243 lines** | `elo`, `elo-clippy`, `elo-comments` (`ast-grep`), `elo-fmt`, `elo-fuzz` (build + corpus replay), `elo-test` (`bitcoind`) (6) | Mirrors all 6 checks + `default`, `elo-image`, `elo-fuzz-image` | `--rebuild .#elo .#elo.cargoArtifacts`, 6-shard `cargo mutants --in-diff`, Tailscale + cache WAN push, Docker smoke tests (`bitcoind -regtest` + fuzz image), GHCR push (`elo`, `elo-fuzz`) |
 | `wt` | Public | `1.98.0` | `flake-parts` / `alejandra` | `ci.yaml` (35) — **35 lines** | `wt`, `wt-clippy`, `wt-fmt`, `wt-test` (`git`) (4) | Mirrors all 4 checks + `default` | **None** — 100% pure Nix flake builds |
-| `lune` | Public | `1.99.1` | Raw `genAttrs` / `nixfmt` | `ci.yml` (895), `pr-title.yml` (24) — **919 lines** | `cached`, `ci-cache`, `clippy`, `clippy-cross`, `clippy-cross-release`, `clippy-release`, `comments`, `deadnix`, `deny` (offline), `fmt`, `ios-inputs`, `lints`, `lints-cross`, `lints-linux`, `luned` (nextest + doctests), `nextest-cleanup`, `profiles`, `statix`, `swift`, `tla`, `typescript` (21) | `default`, `dev`, `luned` | Path-based diff planner (`code`), Attic `nix store verify` skip check (`tested`), 3-arch matrix (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`), `xcode-27` iOS simulator build, online `dev.commands.deny -- advisories`, git-history `dev.commands.lint -- --breaking`, `pr-title.yml` |
+| `lune` | Public | `1.99.1` | Raw `genAttrs` / `nixfmt` | `ci.yml` (895), `pr-title.yml` (24) — **919 lines** | `cached`, `ci-cache`, `clippy`, `clippy-cross`, `clippy-cross-release`, `clippy-release`, `comments`, `deadnix`, `deny` (offline), `fmt`, `ios-inputs`, `lints`, `lints-cross`, `lints-linux`, `luned` (nextest + doctests), `nextest-cleanup`, `profiles`, `statix`, `swift`, `tla`, `typescript` (21) | `default`, `dev`, `luned` | Path-based diff planner (`code`), `nix store verify` skip check (`tested`), 3-arch matrix (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`), `xcode-27` iOS simulator build, online `dev.commands.deny -- advisories`, git-history `dev.commands.lint -- --breaking`, `pr-title.yml` |
 
 ### 2.2 Structural Families & Key Findings
 
@@ -58,7 +56,7 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
    - **Family A (`scaffold`, `serialmint`, `garimpo`):** Direct descendants of `scaffold`. They share identical `flake.nix` structure (~860–964 lines), 7 shared `nix/*.nix` helpers (`line-width.nix`, `postgres.nix`, `test-postgres.nix`, `test-only-queries.nix`, `test-postgres-check.nix`, `lgtm.nix`, `nix/dev/commands/*`), identical `security.yml` (214–251 lines), identical `fuzz.yml` (87 lines), and nearly identical `ci.yml` (286–315 lines). **All three share the exact same `'**/*.rs'` cache-key bug.**
    - **Family B (`pg-state-machine`):** Explicitly derived from `scaffold` for library crates (`flake.nix` line 4 comment), sharing `line-width.nix`, `nix/dev`, `mutants` timeout assertions, and the `'**/*.rs'` cache-key bug.
    - **Family C (`elo`, `wt`):** `flake-parts` + `crane` with `<name>-{clippy,test,fmt,...}` check attributes mirrored under `packages`. `elo` currently fragments 8 checks into 8 separate VMs + 6 uncached `mutants` VMs = **14 VMs/PR**.
-   - **Family D (`lune`):** High-velocity multi-arch desktop/mobile app (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `xcode-27` iOS). Already uses sophisticated per-group Nix caches + Attic verification + path-based change planning.
+   - **Family D (`lune`):** High-velocity multi-arch desktop/mobile app (`x86_64-linux`, `aarch64-linux`, `aarch64-darwin`, `xcode-27` iOS). Already uses sophisticated per-group Nix caches + cache verification + path-based change planning.
 
 2. **Critical Flake Convention Gap Discovered:**
    - In `scaffold`, `serialmint`, and `garimpo`, **`checks.<system>.*` does NOT include the Rust test suite or binary build!** Tests run inside an unexposed intermediate derivation (`tested`) that only builds when evaluating `packages.<system>.default`, and OCI image hygiene checks only run when building `packages.<system>.image` (and `packages.<system>.webImage` in `garimpo`).
@@ -86,7 +84,7 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 | **Fit on `homelab-2`** | High (JIT runners) | Poor (NixOS module) | Medium (batch isolation) |
 | **Fork-PR Safety** | **Strong + Complete UX** — Same-repo non-fork events route to `homelab-2` (dropped the `lorenzolfm`-only actor gate in `#204`; `#203` tracks a multi-contributor allowlist); fork PRs fall back automatically to free GitHub-hosted `ubuntu-latest`. Defense-in-depth at repo setting + workflow + Issue #5 JIT dispatcher. | **Weak / Split-Brain** — Evaluates incoming PRs via `nix-eval-jobs` on self-hosted workers. Blocking forks leaves external PRs with **zero CI** unless you maintain a duplicate GHA workflow for forks. | **Strong on homelab, Split-Brain on forks** — Rust webhook handler easily rejects forks before creating k8s Jobs, **but** external fork PRs still require a duplicate GHA workflow to get CI feedback. |
 | **Impure / Docker / GHCR / Multi-Arch Coverage** | **100%** — One system runs `nix-fast-build` checks, `dev deny`, `dev lint --against HEAD^1`, Docker smoke tests, GHCR publish, weekly `security.yml` + `nixpkgs` auto-PRs, and `lune` macOS/iOS. | **~60% (Split-Brain)** — Only runs pure flake `checks.*` / `packages.*`. Every repo still needs GHA workflows for `dev deny`, `dev lint`, Docker smoke, GHCR push, `security.yml`, and `lune` macOS/iOS. | **~60% (Split-Brain)** — Same limitation unless you rebuild GitHub Actions features (Docker-in-Docker, GHCR auth, PR creation, macOS runners) inside `garimpo`. |
-| **Per-Repo YAML Boilerplate** | **~20–30 lines** per repo (down from 180–647 lines, **~88–92% reduction**); zero duplication of caching, routing, or Attic logic. | **0 lines** for pure Nix checks, **but** still 80–250+ lines per repo for impure steps + fork fallback. | **0 lines** for pure Nix checks, **but** still 80–250+ lines per repo for impure steps + fork fallback. |
+| **Per-Repo YAML Boilerplate** | **~20–30 lines** per repo (down from 180–647 lines, **~88–92% reduction**); zero duplication of caching or routing logic. | **0 lines** for pure Nix checks, **but** still 80–250+ lines per repo for impure steps + fork fallback. | **0 lines** for pure Nix checks, **but** still 80–250+ lines per repo for impure steps + fork fallback. |
 | **Shared Nix Deduplication** | **Yes** — Public `lorenzolfm/nix-ci` flake exports `nix-ci-run` + reusable `lib.*` check builders (`fmtNix`, `vulnixWhitelist`, `checkedImage`, etc.). | No (requires a separate shared flake anyway). | No (requires a separate shared flake anyway). |
 | **PR Check & Failure Log UX** | **Excellent** — Native GitHub Actions UI, per-check foldable `::group::` logs from `nix-fast-build`, Markdown summary table in `$GITHUB_STEP_SUMMARY`, inline `::error::` annotations, native Re-run button. Zero public web UI to expose. | **Mixed** — Granular per-check GitHub Check Runs, **but** full logs live on Buildbot's web UI (must either expose Buildbot publicly via Cloudflare/VPS + OAuth, or lock logs behind Tailscale so public contributors can't read them). | **Good (with work)** — Native Check Runs with inline log snippets in `output.text` (capped at 65 KB), but requires implementing Check Run lifecycle, `rerequested` webhooks, cancellation on force-push, and public webhook ingress into `garimpo`. |
 | **GHA `$0.002/min` Fee Exposure** | **Low & Reversible** — Fee is postponed indefinitely ($0/min today). Even if revived on private repos (`scaffold`, `pg-state-machine`), ~600 min/mo = ~$1.20/mo. Standardized `checks.*` preserves zero-flake-change exit hatch. | **Zero** for pure Nix builds. | **Zero** for pure Nix builds. |
@@ -116,7 +114,7 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 
 Adopt **Option 1: Reusable GitHub Workflows + Shared Nix CI Flake**, hosted in a **new public sibling repository `lorenzolfm/nix-ci`**, paired with:
 
-- **`homelab-2` self-hosted GHA runners (Issue #5)** with a persistent warm `/nix/store` and LAN-local Attic access for same-repo non-fork runs.
+- **`homelab-2` self-hosted GHA runners (Issue #5)** with a persistent warm `/nix/store` and LAN-local cache access for same-repo non-fork runs.
 - **`nix-fast-build` (via `nix-ci-run`) inside a single consolidated CI job** per architecture, replacing 4–14 fragmented VMs per PR with one warm-store container evaluating and building all flake checks and packages in parallel.
 - **`garimpo` (Issue #3) kept strictly focused** on zero-egress nightly batch fuzzing and full mutation-testing sweeps.
 - **Keep this repository (now `lorenzolfm/garimpo` per ADR-003) private** for homelab audits,
@@ -126,7 +124,7 @@ Adopt **Option 1: Reusable GitHub Workflows + Shared Nix CI Flake**, hosted in a
   flake.
 
 ### Scope Boundary for `lune`
-`lune` has unique requirements (path-based change planner, Attic `nix store verify` pre-check, 3-arch Linux/macOS matrix, `xcode-27` iOS simulator, Swift/TLA+/TypeScript checks). Rather than complicating `rust-nix-ci.yml` with `lune`-only branches, `lune` will:
+`lune` has unique requirements (path-based change planner, `nix store verify` pre-check, 3-arch Linux/macOS matrix, `xcode-27` iOS simulator, Swift/TLA+/TypeScript checks). Rather than complicating `rust-nix-ci.yml` with `lune`-only branches, `lune` will:
 1. Consume `nix-ci-run` and shared Nix helpers from `lorenzolfm/nix-ci` for its `x86_64-linux` / `aarch64-linux` / `aarch64-darwin` Nix jobs.
 2. Adopt the standardized fork-safe self-hosted runner routing on `x86_64-linux` (`homelab-2`).
 3. Keep its specialized path-filter (`code`), multi-arch matrix orchestration, `ios` (`xcode-27`), and `pr-title.yml` in `lune/.github/workflows/` (with multi-arch caching/MacBook builder tracked in Issue #7).
@@ -238,7 +236,7 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 
 ### Prerequisites
 - **Issue #1** (unblock private repo GHA billing) and **Issue #4** (enable *"Require approval for all outside collaborators"* on all public repos).
-- **Issue #5** (`homelab-2` self-hosted runners with warm `/nix/store`, LAN Attic, and dispatcher-level non-fork enforcement) — can roll out in parallel because `rust-nix-ci.yml` defaults gracefully to `ubuntu-latest` whenever `vars.SELF_HOSTED_RUNNER` is unset!
+- **Issue #5** (`homelab-2` self-hosted runners with warm `/nix/store`, LAN cache, and dispatcher-level non-fork enforcement) — can roll out in parallel because `rust-nix-ci.yml` defaults gracefully to `ubuntu-latest` whenever `vars.SELF_HOSTED_RUNNER` is unset!
 - **Issue #3** (move scheduled `fuzz.yml` and heavy `mutants` sweeps to `garimpo`) — removes the remaining 60–273 min batch jobs from PR/cron GHA workflows.
 
 ### Phase 1: Bootstrap Public `lorenzolfm/nix-ci` Repository
@@ -268,11 +266,11 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 2. **`elo`:**
    - Extract `bitcoind -regtest` + fuzz image Docker smoke tests into `scripts/ci/smoke-elo.sh`.
    - Replace 243-line, 14-VM `ci.yaml` with ~45-line caller (`examples/elo-ci.yml`) using `rebuild_outputs: elo elo.cargoArtifacts` and `rust-nix-publish.yml` (`images_json`) for `elo` + `elo-fuzz` (after Issue #3 offloads 6-shard `mutants` to `garimpo`).
-   - Retire Tailscale-from-GHA WAN Attic pushing on `elo` (eliminating stale `github-runnervm*` Tailscale nodes and 141s WAN uploads).
+   - Retire Tailscale-from-GHA WAN cache pushing on `elo` (eliminating stale `github-runnervm*` Tailscale nodes and 141s WAN uploads).
 
 ### Phase 5: Partial Adoption on `lune`
 1. Keep `lune`'s path-based diff planner (`code`), multi-arch matrix, `xcode-27` iOS simulator, and `pr-title.yml` in `lune/.github/workflows/`.
-2. Switch `lune`'s `x86_64-linux` lint/daemon/release jobs to invoke `nix-ci-run` on `homelab-2` for same-repo non-fork runs (falling back to `ubuntu-latest` for forks), eliminating WAN Attic pushes from Linux GHA runners.
+2. Switch `lune`'s `x86_64-linux` lint/daemon/release jobs to invoke `nix-ci-run` on `homelab-2` for same-repo non-fork runs (falling back to `ubuntu-latest` for forks), eliminating WAN cache pushes from Linux GHA runners.
 
 ### Expected Impact Summary
 
@@ -292,7 +290,7 @@ Running the prototype for real surfaced **five concrete DX & correctness finding
 ## 8. Consequences, Risks & Exit Hatch
 
 ### Positive Consequences
-- **Single source of truth:** Fixing caching, runner routing, Attic auth, or pinned action SHAs happens once in `lorenzolfm/nix-ci` and propagates via Renovate SHA bumps.
+- **Single source of truth:** Fixing caching, runner routing, or pinned action SHAs happens once in `lorenzolfm/nix-ci` and propagates via Renovate SHA bumps.
 - **Zero split-brain CI:** Pure Nix checks, online `cargo-deny`, git-history lints, Docker smoke tests, GHCR pushes, and weekly `nixpkgs` auto-PRs all remain visible in one native GitHub PR UI.
 - **Zero homelab exposure to forks** while preserving full automated CI feedback for external contributors via free `ubuntu-latest`.
 - **Clean separation of concerns:** `homelab-2` runners + `nix-ci` own interactive PR CI; `garimpo` keeps its strict zero-egress security boundary for nightly fuzzing and mutation sweeps.

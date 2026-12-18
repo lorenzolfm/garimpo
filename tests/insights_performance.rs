@@ -114,7 +114,6 @@ async fn seed_project_and_worker(
                 database::types::ci::NixCapability::Available { eval_jobs: true },
                 true,
                 false,
-                true,
             ),
             database::types::ci::Labels::empty(),
             database::types::ci::MaxConcurrency::try_new(4).unwrap(),
@@ -194,7 +193,7 @@ async fn performance_signals_for_garimpo_on_homelab_2() {
             exit_code: Some(1),
             summary_markdown: Some(
                 database::types::SummaryMarkdown::try_from(
-                    "Attic push failed: HTTP 503 Service Unavailable",
+                    "Pushing build outputs to Garimpo cache failed: HTTP 503 Service Unavailable",
                 )
                 .unwrap(),
             ),

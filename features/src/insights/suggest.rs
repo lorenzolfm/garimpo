@@ -1319,7 +1319,7 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
                 false,
             ),
             make_option(
-                "Verify Attic/Nix cache push and substituter hits for deps",
+                "Verify Nix cache push and substituter hits for deps",
                 "Fixes cold-worker rebuilds if cache uploads were skipped; \
                  needs cache diagnostics.",
                 database::types::insights::OptionEffort::Low,
@@ -3013,6 +3013,7 @@ mod tests {
             default_labels: database::types::ci::Labels::empty(),
             config_override_toml: None,
             cache_name: None,
+            cache_push_branches: Vec::new(),
             enabled: true,
             managed_in_git: false,
             created_at: now,
