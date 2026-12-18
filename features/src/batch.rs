@@ -5,7 +5,7 @@ pub struct PruneOutcome {
     pub kept_bytes: u64,
 }
 
-pub const BATCH_GRACE_SECONDS: u32 = 30;
+pub const BATCH_GRACE_SECONDS: u32 = scheduler::DEFAULT_GRACE_PERIOD_SECONDS;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BatchTickSummary {

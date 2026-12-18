@@ -1506,9 +1506,46 @@ async fn start_slot_run_in_tx(
         .iter()
         .map(|target| (scheduler::TargetId::new(*target.id), *target))
         .collect();
-    let target_ids: Vec<scheduler::TargetId> = target_by_id.keys().copied().collect();
-    let slices = scheduler::allocate_fuzz_slices(remaining_seconds, &target_ids);
-    assert_eq!(slices.len(), enabled_targets.len());
+    let scheduled_targets: Vec<(scheduler::TargetId, Option<u32>)> = match slot.kind {
+        database::types::BatchKind::Fuzz => {
+            let db_target_ids: Vec<database::types::TargetId> =
+                enabled_targets.iter().map(|target| target.id).collect();
+            let latest_runs =
+                database::queries::schedules::list_latest_scheduled_fuzz_runs_for_targets(
+                    connection,
+                    project.id,
+                    &db_target_ids,
+                )
+                .await?;
+            let latest_by_target: std::collections::BTreeMap<
+                database::types::TargetId,
+                database::queries::schedules::TargetLastRun,
+            > = latest_runs.into_iter().map(|entry| (entry.target_id, entry)).collect();
+            let history: Vec<scheduler::FuzzTargetHistory> = target_by_id
+                .values()
+                .map(|target| {
+                    let prior = latest_by_target.get(&target.id);
+                    scheduler::FuzzTargetHistory {
+                        target_id: scheduler::TargetId::new(*target.id),
+                        last_run_id: prior.map(|entry| scheduler::RunId::new(*entry.run_id)),
+                        last_elapsed_seconds: prior.map_or(0, |entry| entry.elapsed_seconds),
+                    }
+                })
+                .collect();
+            scheduler::order_fuzz_targets_for_slot(&history)
+                .into_iter()
+                .map(|target_id| (target_id, None))
+                .collect()
+        },
+        database::types::BatchKind::Mutation => {
+            let target_ids: Vec<scheduler::TargetId> = target_by_id.keys().copied().collect();
+            scheduler::allocate_fuzz_slices(remaining_seconds, &target_ids)
+                .into_iter()
+                .map(|(target_id, slice_seconds)| (target_id, Some(slice_seconds.max(1))))
+                .collect()
+        },
+    };
+    assert_eq!(scheduled_targets.len(), enabled_targets.len());
 
     let parsed_config =
         project.config_override_toml.as_ref().or(project.synced_config_toml.as_ref()).and_then(
@@ -1584,17 +1621,22 @@ async fn start_slot_run_in_tx(
     )
     .await?;
 
-    let mut new_jobs = Vec::with_capacity(slices.len());
-    for (sched_target_id, slice_seconds) in slices {
+    let mut new_jobs = Vec::with_capacity(scheduled_targets.len());
+    for (sched_target_id, slice_seconds) in scheduled_targets {
         let Some(target) = target_by_id.get(&sched_target_id) else {
-            unreachable!("allocate_fuzz_slices returns only input target IDs");
+            unreachable!("scheduled_targets contains only input target IDs");
         };
-        let duration_seconds = slice_seconds.max(1);
         let raw_name = format!("{}:{}", slot.kind.as_str(), &*target.name);
         let name = raw_name
             .parse::<database::types::JobName>()
             .unwrap_or_else(|_| unreachable!("kind:target_name is always a valid job_name"));
-        let mut base = serde_json::json!({ "duration_seconds": duration_seconds });
+        let (mut base, budget_mode) = match slice_seconds {
+            Some(duration_seconds) => (
+                serde_json::json!({ "duration_seconds": duration_seconds }),
+                crate::runs::BatchSpecBudget::DefaultFromTarget,
+            ),
+            None => (serde_json::json!({}), crate::runs::BatchSpecBudget::DeferredToLease),
+        };
         if let Some(shard) = assigned_shard
             && !target_scope_has_shard_flag(target, parsed_config.as_ref())
         {
@@ -1604,7 +1646,8 @@ async fn start_slot_run_in_tx(
         if let Some(policy) = target_overrun_policy(target, parsed_config.as_ref()) {
             base["overrun_policy"] = serde_json::json!(policy);
         }
-        let spec_json = crate::runs::enrich_batch_spec(&base, target, parsed_config.as_ref());
+        let spec_json =
+            crate::runs::enrich_batch_spec(&base, target, parsed_config.as_ref(), budget_mode);
         new_jobs.push(database::queries::runs::NewJob {
             run_id: run.id,
             target_id: Some(target.id),
@@ -2277,7 +2320,7 @@ memory_mib = 1024
         names.sort_unstable();
         assert_eq!(names, vec!["fuzz:alpha", "fuzz:beta"]);
         for job in &detail.jobs {
-            assert_eq!(job.spec_json["duration_seconds"], 7200);
+            assert!(job.spec_json.get("duration_seconds").is_none());
         }
 
         harness.simulate_server_restart();
@@ -2443,7 +2486,7 @@ memory_mib = 1024
         assert_eq!(second_detail.slot.slot.status, database::types::SlotStatus::Active);
         assert_eq!(second_detail.jobs.len(), 2);
         for job in &second_detail.jobs {
-            assert_eq!(job.spec_json["duration_seconds"], 3600);
+            assert!(job.spec_json.get("duration_seconds").is_none());
         }
 
         harness.set_now(utc(2026, time::Month::December, 17, 8, 5, 0));
@@ -3991,5 +4034,752 @@ memory_mib = 4096
         let at_end = harness.tick().await;
         assert_eq!(at_end.preempted, 1);
         assert_eq!(at_end.slots_completed, 1);
+    }
+
+    async fn pair_fuzz_worker(
+        pool: &database::Pool,
+        name: &str,
+        max_concurrency: i16,
+    ) -> database::types::WorkerId {
+        let token = crate::ci_workers::create_pairing_token(
+            pool,
+            &database::types::ci::Labels::empty(),
+            None,
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                crate::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let paired = crate::ci_workers::pair_worker(
+            pool,
+            &token.token,
+            database::types::WorkerName::try_from(name.to_owned()).unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(4).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(8192).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(10_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Absent,
+                true,
+                false,
+            )
+            .with_fuzz(true),
+            database::types::ci::Labels::empty(),
+            database::types::ci::MaxConcurrency::try_new(max_concurrency).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
+        let crate::ci_workers::PairOutcome::Paired { worker, .. } = paired else {
+            panic!("expected worker paired");
+        };
+        worker.id
+    }
+
+    async fn lease_fuzz_job(
+        pool: &database::Pool,
+        worker_id: database::types::WorkerId,
+    ) -> database::queries::ci_runs::LeaseJobOutcome {
+        let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
+            .unwrap();
+        pool.write(async move |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker_id, ttl).await
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn mark_running_and_complete(
+        pool: &database::Pool,
+        clock: &std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
+        worker_id: database::types::WorkerId,
+        leased: &database::queries::ci_runs::LeasedJob,
+        elapsed_seconds: i64,
+        outcome: database::queries::ci_runs::JobCompletion,
+    ) {
+        let ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(600))
+                .unwrap();
+        let job_id = leased.job.id;
+        let lease_id = leased.lease_id;
+        let renewed = pool
+            .write(async move |connection| {
+                database::queries::ci_runs::renew_lease(
+                    connection, worker_id, job_id, lease_id, ttl, true,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+        *clock.lock().unwrap() += time::Duration::seconds(elapsed_seconds);
+
+        let completed = pool
+            .write(async move |connection| {
+                database::queries::ci_runs::complete_job_with_summary(
+                    connection, worker_id, job_id, lease_id, &outcome, None, None,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            completed,
+            database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn scheduled_fuzz_budgets_at_lease_time_with_overhead_delays_and_crash_redistribution() {
+        let harness = Harness::new(utc(2026, time::Month::December, 18, 3, 55, 0)).await;
+        let toml = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "t1"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t1"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+
+[[fuzz_targets]]
+name = "t2"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t2"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+
+[[fuzz_targets]]
+name = "t3"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t3"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+
+[[fuzz_targets]]
+name = "t4"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t4"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), toml)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-budget", 1).await;
+        let booked = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "unit-budget".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 18, 4, 0, 0),
+                ends_at: utc(2026, time::Month::December, 18, 4, 20, 0),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::BookSlotOutcome::Booked(slot) = booked else {
+            panic!("expected slot booked");
+        };
+
+        harness.set_now(utc(2026, time::Month::December, 18, 4, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+
+        let before_lease =
+            match crate::schedules::get_slot(&harness.pool, slot.slot.public_id).await.unwrap() {
+                crate::schedules::GetSlotOutcome::Found(detail) => detail,
+                crate::schedules::GetSlotOutcome::NotFound => panic!("slot missing"),
+            };
+        assert_eq!(before_lease.jobs.len(), 4);
+        for job in &before_lease.jobs {
+            assert!(job.spec_json.get("duration_seconds").is_none());
+        }
+
+        harness.set_now(utc(2026, time::Month::December, 18, 4, 2, 0));
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(first) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected first fuzz job leased");
+        };
+        assert_eq!(first.job.name.as_str(), "fuzz:t1");
+        assert_eq!(first.job.spec_json.as_value()["duration_seconds"], 237);
+
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &first,
+            30,
+            database::queries::ci_runs::JobCompletion::Crashed {
+                exit_code: Some(77),
+                summary_markdown: None,
+            },
+        )
+        .await;
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(second) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected second fuzz job leased");
+        };
+        assert_eq!(second.job.name.as_str(), "fuzz:t2");
+        assert_eq!(second.job.spec_json.as_value()["duration_seconds"], 315);
+
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &second,
+            315 + 15,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(third) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected third fuzz job leased");
+        };
+        assert_eq!(third.job.name.as_str(), "fuzz:t3");
+        assert_eq!(third.job.spec_json.as_value()["duration_seconds"], 320);
+
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &third,
+            320 + 20,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(fourth) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected fourth fuzz job leased");
+        };
+        assert_eq!(fourth.job.name.as_str(), "fuzz:t4");
+        assert_eq!(fourth.job.spec_json.as_value()["duration_seconds"], 325);
+
+        let finish_time = *harness.clock.lock().unwrap()
+            + time::Duration::seconds(325 + i64::from(scheduler::DEFAULT_FUZZ_OVERHEAD_SECONDS));
+        assert!(finish_time <= utc(2026, time::Month::December, 18, 4, 19, 30));
+
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &fourth,
+            325 + 15,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+        assert_eq!(harness.tick().await.slots_completed, 1);
+    }
+
+    #[tokio::test]
+    async fn released_scheduled_fuzz_job_re_leases_first_with_remaining_window_budget() {
+        let harness = Harness::new(utc(2026, time::Month::December, 18, 3, 55, 0)).await;
+        let toml = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "t1"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t1"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+
+[[fuzz_targets]]
+name = "t2"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t2"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+
+[[fuzz_targets]]
+name = "t3"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t3"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), toml)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-release", 1).await;
+        let booked = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "unit-release".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 18, 4, 0, 0),
+                ends_at: utc(2026, time::Month::December, 18, 6, 0, 0),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(booked, crate::schedules::BookSlotOutcome::Booked(_)));
+
+        harness.set_now(utc(2026, time::Month::December, 18, 4, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+
+        harness.set_now(utc(2026, time::Month::December, 18, 5, 25, 0));
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(first) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected t1 leased");
+        };
+        assert_eq!(first.job.name.as_str(), "fuzz:t1");
+        assert_eq!(first.job.spec_json.as_value()["duration_seconds"], 665);
+
+        let ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(600))
+                .unwrap();
+        let first_id = first.job.id;
+        let first_lease_id = first.lease_id;
+        let renewed = harness
+            .pool
+            .write(async move |connection| {
+                database::queries::ci_runs::renew_lease(
+                    connection,
+                    worker_id,
+                    first_id,
+                    first_lease_id,
+                    ttl,
+                    true,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+        harness.set_now(utc(2026, time::Month::December, 18, 5, 29, 0));
+        let released = harness
+            .pool
+            .write(async move |connection| {
+                database::queries::ci_runs::release_lease(
+                    connection,
+                    worker_id,
+                    first_id,
+                    first_lease_id,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            released,
+            database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { .. }
+        ));
+
+        harness.set_now(utc(2026, time::Month::December, 18, 5, 30, 0));
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(second_lease) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected released job t1 re-leased immediately");
+        };
+        assert_eq!(second_lease.job.id, first_id);
+        assert_eq!(second_lease.job.name.as_str(), "fuzz:t1");
+        assert_eq!(*second_lease.job.attempt, 2);
+        assert_eq!(second_lease.job.spec_json.as_value()["duration_seconds"], 565);
+    }
+
+    #[tokio::test]
+    async fn short_window_rotates_skipped_and_least_run_fuzz_targets_across_nights() {
+        let harness = Harness::new(utc(2026, time::Month::December, 18, 2, 0, 0)).await;
+        let toml = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "t1"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t1"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+
+[[fuzz_targets]]
+name = "t2"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t2"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+
+[[fuzz_targets]]
+name = "t3"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t3"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+
+[[fuzz_targets]]
+name = "t4"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t4"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), toml)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-rotate", 1).await;
+
+        let created = crate::schedules::create_schedule(
+            &harness.pool,
+            crate::schedules::CreateScheduleRequest {
+                project_public_id: harness.project_public_id,
+                kind: crate::schedules::ScheduleKindRequest::Fuzz,
+                capacity_unit: "unit-rotate".parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(4, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(100).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(created, crate::schedules::CreateScheduleOutcome::Created { .. }));
+
+        harness.set_now(utc(2026, time::Month::December, 18, 4, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(n1_first) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("night 1 first target");
+        };
+        assert_eq!(n1_first.job.name.as_str(), "fuzz:t1");
+        assert_eq!(n1_first.job.spec_json.as_value()["duration_seconds"], 10);
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &n1_first,
+            35,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(n1_second) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("night 1 second target");
+        };
+        assert_eq!(n1_second.job.name.as_str(), "fuzz:t2");
+        assert_eq!(n1_second.job.spec_json.as_value()["duration_seconds"], 10);
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &n1_second,
+            15,
+            database::queries::ci_runs::JobCompletion::Crashed {
+                exit_code: Some(77),
+                summary_markdown: None,
+            },
+        )
+        .await;
+
+        assert_eq!(
+            lease_fuzz_job(&harness.pool, worker_id).await,
+            database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob
+        );
+
+        harness.set_now(utc(2026, time::Month::December, 18, 4, 1, 40));
+        assert_eq!(harness.tick().await.slots_completed, 1);
+
+        harness.set_now(utc(2026, time::Month::December, 19, 4, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(n2_first) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("night 2 first target");
+        };
+        assert_eq!(n2_first.job.name.as_str(), "fuzz:t3");
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &n2_first,
+            35,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(n2_second) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("night 2 second target");
+        };
+        assert_eq!(n2_second.job.name.as_str(), "fuzz:t4");
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &n2_second,
+            35,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+
+        harness.set_now(utc(2026, time::Month::December, 19, 4, 1, 40));
+        assert_eq!(harness.tick().await.slots_completed, 1);
+
+        harness.set_now(utc(2026, time::Month::December, 20, 4, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(n3_first) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("night 3 first target");
+        };
+        assert_eq!(n3_first.job.name.as_str(), "fuzz:t2");
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &n3_first,
+            35,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(n3_second) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("night 3 second target");
+        };
+        assert_eq!(n3_second.job.name.as_str(), "fuzz:t1");
+    }
+
+    #[tokio::test]
+    async fn rerun_of_never_leased_scheduled_fuzz_job_after_slot_end_uses_target_default() {
+        let harness = Harness::new(utc(2026, time::Month::December, 18, 3, 55, 0)).await;
+        let toml = r#"
+[project]
+slug = "sched-fuzz"
+repo_url = "https://github.com/lorenzolfm/sched-fuzz"
+default_branch = "main"
+
+[[fuzz_targets]]
+name = "t1"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t1"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 60
+
+[[fuzz_targets]]
+name = "t2"
+image = "ghcr.io/lorenzolfm/sched-fuzz:latest"
+binary = "/bin/t2"
+cpu_millicores = 1000
+memory_mib = 1024
+default_duration_seconds = 45
+"#;
+        let synced =
+            crate::projects::sync_config(&harness.pool, "sched-fuzz".parse().unwrap(), toml)
+                .await
+                .unwrap();
+        assert!(matches!(synced, crate::projects::SyncProjectConfigOutcome::Synced { .. }));
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-rerun", 1).await;
+        let booked = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "unit-rerun".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 18, 4, 0, 0),
+                ends_at: utc(2026, time::Month::December, 18, 4, 1, 40),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::BookSlotOutcome::Booked(slot) = booked else {
+            panic!("expected slot booked");
+        };
+
+        harness.set_now(utc(2026, time::Month::December, 18, 4, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(first) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected t1 leased");
+        };
+        assert_eq!(first.job.name.as_str(), "fuzz:t1");
+        mark_running_and_complete(
+            &harness.pool,
+            &harness.clock,
+            worker_id,
+            &first,
+            60,
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+        )
+        .await;
+        assert_eq!(
+            lease_fuzz_job(&harness.pool, worker_id).await,
+            database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob
+        );
+
+        harness.set_now(utc(2026, time::Month::December, 18, 4, 1, 40));
+        assert_eq!(harness.tick().await.slots_completed, 1);
+
+        let detail =
+            match crate::schedules::get_slot(&harness.pool, slot.slot.public_id).await.unwrap() {
+                crate::schedules::GetSlotOutcome::Found(detail) => detail,
+                crate::schedules::GetSlotOutcome::NotFound => panic!("slot missing"),
+            };
+        let Some(never_leased) = detail.jobs.iter().find(|job| job.name.as_str() == "fuzz:t2")
+        else {
+            panic!("fuzz:t2 job missing");
+        };
+        assert!(never_leased.state.ended_without_success());
+        assert!(never_leased.spec_json.get("duration_seconds").is_none());
+
+        let rerun = crate::ci_runs::rerun_job(&harness.pool, never_leased.id).await.unwrap();
+        assert!(matches!(rerun, database::queries::ci_runs::RerunJobOutcome::Requeued { .. }));
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(rerun_lease) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("expected rerun t2 leased");
+        };
+        assert_eq!(rerun_lease.job.id, never_leased.id);
+        assert_eq!(rerun_lease.job.spec_json.as_value()["duration_seconds"], 45);
+    }
+
+    #[tokio::test]
+    async fn saturated_ci_slots_do_not_starve_dedicated_batch_slot_while_ci_keeps_priority() {
+        let harness = Harness::new(utc(2026, time::Month::December, 18, 3, 55, 0)).await;
+        let worker_id = pair_fuzz_worker(&harness.pool, "unit-batch-gap", 1).await;
+
+        let booked = crate::schedules::book_slot(
+            &harness.pool,
+            crate::schedules::BookSlotRequest {
+                project_public_id: harness.project_public_id,
+                kind: database::types::BatchKind::Fuzz,
+                capacity_unit: "unit-batch-gap".parse().unwrap(),
+                starts_at: utc(2026, time::Month::December, 18, 4, 0, 0),
+                ends_at: utc(2026, time::Month::December, 18, 6, 0, 0),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(booked, crate::schedules::BookSlotOutcome::Booked(_)));
+
+        harness.set_now(utc(2026, time::Month::December, 18, 4, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+
+        let project = harness
+            .pool
+            .read(async |connection| {
+                database::queries::projects::get_by_public_id(connection, harness.project_public_id)
+                    .await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        harness
+            .pool
+            .write(async move |connection| {
+                let run = database::queries::runs::insert_run(
+                    connection,
+                    &database::queries::runs::NewRun {
+                        project_id: project.id,
+                        trigger_event: database::types::RunTriggerEvent::Manual,
+                        ref_name: "refs/heads/main".parse().unwrap(),
+                        head_sha: "1".repeat(40).parse().unwrap(),
+                        base_sha: None,
+                        pr_number: None,
+                        actor: "lorenzolfm".parse().unwrap(),
+                    },
+                )
+                .await?;
+                let ci_jobs = vec![
+                    database::queries::runs::NewJob {
+                        run_id: run.id,
+                        target_id: None,
+                        name: "ci-1".parse().unwrap(),
+                        kind: database::types::JobKind::Step,
+                        depends_on: Vec::new(),
+                        required_arch: database::types::WorkerArch::X86_64,
+                        required_labels: Vec::new(),
+                        spec_json: serde_json::json!({}),
+                        max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                    },
+                    database::queries::runs::NewJob {
+                        run_id: run.id,
+                        target_id: None,
+                        name: "ci-2".parse().unwrap(),
+                        kind: database::types::JobKind::Step,
+                        depends_on: Vec::new(),
+                        required_arch: database::types::WorkerArch::X86_64,
+                        required_labels: Vec::new(),
+                        spec_json: serde_json::json!({}),
+                        max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                    },
+                ];
+                database::queries::runs::insert_jobs(connection, &ci_jobs).await
+            })
+            .await
+            .unwrap();
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(first) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("CI job must lease first while CI slot is free");
+        };
+        assert_eq!(first.job.name.as_str(), "ci-1");
+
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(second) =
+            lease_fuzz_job(&harness.pool, worker_id).await
+        else {
+            panic!("free batch slot must lease fuzz job even while CI job ci-2 is queued");
+        };
+        assert_eq!(second.job.kind, database::types::JobKind::Fuzz);
+        assert!(second.job.spec_json.as_value()["duration_seconds"].as_u64().unwrap() > 0);
+
+        assert_eq!(
+            lease_fuzz_job(&harness.pool, worker_id).await,
+            database::queries::ci_runs::LeaseJobOutcome::AtCapacity
+        );
     }
 }

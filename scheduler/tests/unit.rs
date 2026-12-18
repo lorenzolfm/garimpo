@@ -535,6 +535,88 @@ fn allocate_fuzz_slices_and_early_crash_redistribution() {
 }
 
 #[test]
+fn lease_fuzz_budget_accounts_for_grace_overhead_delays_and_short_windows() {
+    let window = scheduler::TimeWindow::new(ts(0), ts(7200)).unwrap();
+    let grace = scheduler::GracePeriod::from_seconds(30).unwrap();
+    let overhead = 25;
+
+    assert_eq!(
+        scheduler::lease_fuzz_budget(window, ts(0), grace, overhead, 21)
+            .map(std::num::NonZeroU32::get),
+        Some(316)
+    );
+    assert_eq!(
+        scheduler::lease_fuzz_budget(window, ts(-100), grace, overhead, 21)
+            .map(std::num::NonZeroU32::get),
+        Some(316)
+    );
+    assert_eq!(
+        scheduler::lease_fuzz_budget(window, ts(3600), grace, overhead, 10)
+            .map(std::num::NonZeroU32::get),
+        Some(332)
+    );
+
+    let short = scheduler::TimeWindow::new(ts(0), ts(130)).unwrap();
+    assert_eq!(
+        scheduler::lease_fuzz_budget(short, ts(0), grace, overhead, 5)
+            .map(std::num::NonZeroU32::get),
+        Some(8)
+    );
+    assert_eq!(
+        scheduler::lease_fuzz_budget(short, ts(33), grace, overhead, 4)
+            .map(std::num::NonZeroU32::get),
+        Some(8)
+    );
+    assert_eq!(
+        scheduler::lease_fuzz_budget(short, ts(66), grace, overhead, 3)
+            .map(std::num::NonZeroU32::get),
+        Some(9)
+    );
+    assert_eq!(
+        scheduler::lease_fuzz_budget(short, ts(74), grace, overhead, 2)
+            .map(std::num::NonZeroU32::get),
+        Some(1)
+    );
+    assert_eq!(scheduler::lease_fuzz_budget(short, ts(75), grace, overhead, 2), None);
+    assert_eq!(scheduler::lease_fuzz_budget(short, ts(100), grace, overhead, 1), None);
+    assert_eq!(scheduler::lease_fuzz_budget(short, ts(130), grace, overhead, 1), None);
+}
+
+#[test]
+fn order_fuzz_targets_for_slot_prioritizes_unrun_then_oldest_then_least_elapsed() {
+    let t1 = scheduler::TargetId::new(1);
+    let t2 = scheduler::TargetId::new(2);
+    let t3 = scheduler::TargetId::new(3);
+    let t4 = scheduler::TargetId::new(4);
+    let t5 = scheduler::TargetId::new(5);
+
+    let history = vec![
+        scheduler::FuzzTargetHistory {
+            target_id: t1,
+            last_run_id: Some(scheduler::RunId::new(10)),
+            last_elapsed_seconds: 300,
+        },
+        scheduler::FuzzTargetHistory {
+            target_id: t2,
+            last_run_id: Some(scheduler::RunId::new(10)),
+            last_elapsed_seconds: 45,
+        },
+        scheduler::FuzzTargetHistory {
+            target_id: t3,
+            last_run_id: Some(scheduler::RunId::new(9)),
+            last_elapsed_seconds: 350,
+        },
+        scheduler::FuzzTargetHistory { target_id: t4, last_run_id: None, last_elapsed_seconds: 0 },
+        scheduler::FuzzTargetHistory {
+            target_id: t5,
+            last_run_id: Some(scheduler::RunId::new(10)),
+            last_elapsed_seconds: 300,
+        },
+    ];
+    assert_eq!(scheduler::order_fuzz_targets_for_slot(&history), vec![t4, t3, t2, t1, t5]);
+}
+
+#[test]
 #[should_panic(expected = "state.is_terminal()")]
 fn resolve_fuzz_run_state_rejects_non_terminal_targets_when_not_preempted() {
     let _ = scheduler::resolve_fuzz_run_state(

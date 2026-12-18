@@ -1,8 +1,80 @@
+pub const DEFAULT_GRACE_PERIOD_SECONDS: u32 = 30;
+pub const DEFAULT_FUZZ_OVERHEAD_SECONDS: u32 = 25;
+
+const _: () = assert!(DEFAULT_GRACE_PERIOD_SECONDS > 0);
+const _: () = assert!(DEFAULT_FUZZ_OVERHEAD_SECONDS > 0);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FuzzTargetProgress {
     pub target_id: crate::types::TargetId,
     pub state: crate::types::TargetState,
     pub elapsed_seconds: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FuzzTargetHistory {
+    pub target_id: crate::types::TargetId,
+    pub last_run_id: Option<crate::types::RunId>,
+    pub last_elapsed_seconds: u32,
+}
+
+#[must_use]
+pub fn lease_fuzz_budget(
+    window: crate::types::TimeWindow,
+    now: time::OffsetDateTime,
+    grace_period: crate::types::GracePeriod,
+    overhead_seconds: u32,
+    remaining_targets: u32,
+) -> Option<std::num::NonZeroU32> {
+    assert!(remaining_targets >= 1);
+    assert!(usize::try_from(remaining_targets).is_ok_and(|n| n <= crate::types::TARGETS_MAX));
+
+    let effective_now = now.max(window.starts_at());
+    let stop_at = window.graceful_stop_at(grace_period);
+    if effective_now >= stop_at {
+        return None;
+    }
+
+    let remaining_raw = (stop_at - effective_now).whole_seconds();
+    assert!(remaining_raw >= 0);
+    let remaining_before_grace = u32::try_from(remaining_raw)
+        .unwrap_or_else(|_| unreachable!("TimeWindow duration fits in u32 seconds"));
+    let min_needed = u64::from(overhead_seconds) + 1;
+    let remaining_u64 = u64::from(remaining_before_grace);
+    if remaining_u64 < min_needed {
+        return None;
+    }
+
+    let max_fit = remaining_u64 / min_needed;
+    assert!(max_fit >= 1);
+    let effective_targets = u64::from(remaining_targets).min(max_fit);
+    assert!(effective_targets >= 1);
+    let total_overhead = effective_targets * u64::from(overhead_seconds);
+    assert!(total_overhead < remaining_u64);
+    let available_fuzz = remaining_u64 - total_overhead;
+    let per_target = available_fuzz / effective_targets;
+    assert!(per_target >= 1);
+    let budget_raw = u32::try_from(per_target)
+        .unwrap_or_else(|_| unreachable!("per_target <= remaining_before_grace fits in u32"));
+    let budget = std::num::NonZeroU32::new(budget_raw)
+        .unwrap_or_else(|| unreachable!("per_target >= 1 is non-zero"));
+    assert!(u64::from(budget.get()) + u64::from(overhead_seconds) <= remaining_u64);
+    Some(budget)
+}
+
+#[must_use]
+pub fn order_fuzz_targets_for_slot(targets: &[FuzzTargetHistory]) -> Vec<crate::types::TargetId> {
+    assert!(targets.len() <= crate::types::TARGETS_MAX);
+    assert_unique_target_history(targets);
+
+    let mut ordered: Vec<FuzzTargetHistory> = targets.to_vec();
+    ordered.sort_unstable_by_key(|entry| {
+        (entry.last_run_id, entry.last_elapsed_seconds, entry.target_id)
+    });
+    let ids: Vec<crate::types::TargetId> =
+        ordered.into_iter().map(|entry| entry.target_id).collect();
+    assert_eq!(ids.len(), targets.len());
+    ids
 }
 
 #[must_use]
@@ -152,6 +224,18 @@ fn assert_unique_target_progress(targets: &[FuzzTargetProgress]) {
         std::collections::BTreeSet::new();
     for target in targets {
         assert!(seen.insert(target.target_id));
+    }
+    assert_eq!(seen.len(), targets.len());
+}
+
+fn assert_unique_target_history(targets: &[FuzzTargetHistory]) {
+    let mut seen: std::collections::BTreeSet<crate::types::TargetId> =
+        std::collections::BTreeSet::new();
+    for target in targets {
+        assert!(seen.insert(target.target_id));
+        if target.last_run_id.is_none() {
+            assert_eq!(target.last_elapsed_seconds, 0);
+        }
     }
     assert_eq!(seen.len(), targets.len());
 }
