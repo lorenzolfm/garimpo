@@ -716,6 +716,15 @@ async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() 
     booted.terminate().await.well();
 }
 
+async fn job_log(client: &tokio_postgres::Client, job_id: i64) -> String {
+    let chunks = client
+        .query("SELECT data::bytea FROM job_log_chunks WHERE job_id = $1 ORDER BY seq", &[&job_id])
+        .await
+        .unwrap();
+    let bytes: Vec<_> = chunks.iter().flat_map(|row| row.get::<_, Vec<u8>>(0)).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 #[tokio::test]
 async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_builds() {
     let test_database = database::testing::test_database().await;
@@ -731,25 +740,20 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
 
     let _root_nar_sha256 = seed_local_nix_store(&src_store, &env).await;
 
-    let mut instantiate = tokio::process::Command::new("nix-instantiate");
-    env.apply(&mut instantiate);
-    instantiate.args([
-        "--store",
-        &src_store_uri,
-        "--expr",
-        &format!(
-            r#"derivation {{
-                name = "garimpo-built";
-                system = "builtin";
-                builder = "builtin:buildenv";
-                manifest = builtins.storePath "{ROOT_PATH}";
-                derivations = [];
+    let flake = work.path().join("flake");
+    std::fs::create_dir(&flake).unwrap();
+    std::fs::write(
+        flake.join("flake.nix"),
+        format!(
+            r#"{{
+                outputs = {{ self }}: {{
+                    manifest = builtins.toFile "garimpo-built" (builtins.storePath "{ROOT_PATH}");
+                }};
             }}"#
         ),
-    ]);
-    let drv = tokio::time::timeout(crate::WAIT_MAX, instantiate.output()).await.unwrap().unwrap();
-    assert!(drv.status.success(), "{}", String::from_utf8_lossy(&drv.stderr));
-    let drv = String::from_utf8(drv.stdout).unwrap();
+    )
+    .unwrap();
+
     let mut booted = crate::booted::Booted::start(
         "cache_worker_push_server",
         test_database.url(),
@@ -841,12 +845,14 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
         vec![
             "nix".to_owned(),
             "--extra-experimental-features".to_owned(),
-            "nix-command".to_owned(),
+            "nix-command flakes".to_owned(),
             "build".to_owned(),
+            "--offline".to_owned(),
+            "--impure".to_owned(),
             "--no-link".to_owned(),
             "--store".to_owned(),
             src_store_uri.clone(),
-            format!("{}^out", drv.trim()),
+            format!("path:{}#manifest", flake.display()),
             DEDUP_PATH.to_owned(),
         ],
     );
@@ -867,8 +873,9 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
             let state: &str = row.get(0);
             assert!(
                 matches!(state, "queued" | "leased" | "running" | "succeeded"),
-                "job {state}: {:?}",
-                row.get::<_, Option<String>>(1)
+                "job {state}: {:?}\n{}",
+                row.get::<_, Option<String>>(1),
+                job_log(&client, job_id).await
             );
             let narinfo_count: i64 = row.get(2);
             assert!(narinfo_count <= 4);
@@ -939,11 +946,8 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     ]);
     let copied = tokio::time::timeout(crate::WAIT_MAX, copy.output()).await.unwrap().unwrap();
     assert!(copied.status.success(), "nix copy: {}", String::from_utf8_lossy(&copied.stderr));
-    let manifest = std::path::Path::new(&built[1..]).join("manifest.nix");
-    assert_eq!(
-        std::fs::read_link(dst_store.join(&manifest)).unwrap(),
-        std::path::Path::new(ROOT_PATH)
-    );
+    let manifest = built.strip_prefix('/').unwrap();
+    assert_eq!(std::fs::read_to_string(dst_store.join(manifest)).unwrap(), ROOT_PATH);
     let fetched_leaf = dst_store
         .join("nix")
         .join("store")
@@ -992,6 +996,9 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
             "--no-link".to_owned(),
             "--max-jobs".to_owned(),
             "0".to_owned(),
+            "--option".to_owned(),
+            "substitute".to_owned(),
+            "true".to_owned(),
             "--store".to_owned(),
             format!("local?root={}", second_store.display()),
             built.clone(),
@@ -1009,7 +1016,11 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
             match row.get::<_, &str>(0) {
                 "succeeded" => break,
                 "queued" | "leased" | "running" => {},
-                state => panic!("second worker {state}: {:?}", row.get::<_, Option<String>>(1)),
+                state => panic!(
+                    "second worker {state}: {:?}\n{}",
+                    row.get::<_, Option<String>>(1),
+                    job_log(&client, second_job).await
+                ),
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
@@ -1029,9 +1040,6 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
         format!("refs {LEAF_PATH}\n")
     );
 
-    assert_eq!(
-        std::fs::read_link(second_store.join(&manifest)).unwrap(),
-        std::path::Path::new(ROOT_PATH)
-    );
+    assert_eq!(std::fs::read_to_string(second_store.join(manifest)).unwrap(), ROOT_PATH);
     booted.terminate().await.well();
 }
