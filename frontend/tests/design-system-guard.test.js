@@ -62,7 +62,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
   "routes/projects/[slug]/+page.svelte": 7,
   "routes/projects/[slug]/crashes/[artifactId]/+page.svelte": 61,
   "routes/projects/[slug]/fuzzing/+page.svelte": 46,
-  "routes/projects/[slug]/observability/+page.svelte": 1,
   "routes/schedule/+page.svelte": 16,
 });
 
@@ -96,7 +95,7 @@ const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "routes/projects/+page.svelte": 5,
   "routes/projects/[slug]/crashes/[artifactId]/+page.svelte": 1,
   "routes/projects/[slug]/fuzzing/+page.svelte": 2,
-  "routes/projects/[slug]/observability/+page.svelte": 7,
+  "routes/projects/[slug]/observability/+page.svelte": 2,
   "routes/runs/+page.svelte": 2,
   "routes/runs/[id]/+page.svelte": 11,
   "routes/schedule/+page.svelte": 6,
