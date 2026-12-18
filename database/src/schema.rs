@@ -1460,6 +1460,7 @@ diesel::table! {
     use super::sql_types::PositiveInteger;
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::PositiveSmallint;
+    use super::sql_types::JobName;
 
     workers (id) {
         id -> Int8,
@@ -1485,6 +1486,8 @@ diesel::table! {
         last_heartbeat_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
         cap_fuzz -> Nullable<Bool>,
+        blocked_ci_slots -> Nullable<PositiveSmallint>,
+        blocked_ci_slots_by -> Nullable<JobName>,
     }
 }
 

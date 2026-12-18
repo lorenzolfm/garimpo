@@ -1944,6 +1944,7 @@ struct WorkerLeaseEligibilityRow {
     cap_fuzz: Option<bool>,
     labels: crate::types::ci::Labels,
     max_concurrency: crate::types::ci::MaxConcurrency,
+    blocked_ci_slots: Option<crate::types::PositiveSmallint>,
     paused: bool,
     accepting_work: bool,
 }
@@ -2071,8 +2072,20 @@ pub async fn lease_next_job(
         .await?;
     let active_ci_leases = active_kinds.iter().filter(|row| !row.kind.is_batch()).count();
     let active_batch_leases = active_kinds.iter().filter(|row| row.kind.is_batch()).count();
-    let ci_limit = usize::try_from(worker.max_concurrency.get())
+    let max_ci = usize::try_from(worker.max_concurrency.get())
         .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
+    let blocked_ci = if active_batch_leases > 0 {
+        worker
+            .blocked_ci_slots
+            .map_or(0, |value| {
+                usize::try_from(*value)
+                    .unwrap_or_else(|_| unreachable!("PositiveSmallint is positive"))
+            })
+            .min(max_ci.saturating_sub(1))
+    } else {
+        0
+    };
+    let ci_limit = max_ci.saturating_sub(blocked_ci).max(1);
     let has_ci_capacity = active_ci_leases < ci_limit;
     let has_batch_capacity =
         worker.cap_fuzz.unwrap_or(false) && active_batch_leases < BATCH_CONCURRENCY_MAX;

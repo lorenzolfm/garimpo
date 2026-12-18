@@ -1500,6 +1500,8 @@ struct RawBatchJobSpec {
     #[serde(default)]
     memory_mib: Option<u32>,
     #[serde(default)]
+    ci_slot_weight: Option<u32>,
+    #[serde(default)]
     duration_seconds: Option<u32>,
     #[serde(default)]
     deadline_seconds: Option<u32>,
@@ -1620,6 +1622,68 @@ fn batch_run_id(job: &crate::proto::Job, lease_id: i64) -> uuid::Uuid {
     derived
 }
 
+#[derive(serde::Deserialize)]
+struct BatchSlotWeightHints {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    memory_mib: Option<u32>,
+    #[serde(default)]
+    ci_slot_weight: Option<u32>,
+}
+
+fn is_valid_job_holder_name(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 128
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes.iter().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+        })
+}
+
+pub(crate) fn batch_slot_hold_for_assignment(
+    assignment: &crate::proto::LeasedJobAssignment,
+    ci_slot_memory_mib: std::num::NonZeroU32,
+    max_concurrency: std::num::NonZeroU16,
+) -> Option<(u16, String)> {
+    let job = assignment.job.as_ref()?;
+    let kind = match crate::proto::JobKind::try_from(job.kind) {
+        Ok(crate::proto::JobKind::Mutation) => runner::RunKind::Mutation,
+        Ok(crate::proto::JobKind::Fuzz) => runner::RunKind::Fuzz,
+        _ => return None,
+    };
+    let Ok(hints) = serde_json::from_str::<BatchSlotWeightHints>(&job.spec_json) else {
+        let fallback = if is_valid_job_holder_name(&job.name) {
+            job.name.clone()
+        } else {
+            kind.as_str().to_owned()
+        };
+        return Some((0, fallback));
+    };
+    let memory_mib = hints.memory_mib.unwrap_or(DEFAULT_BATCH_MEMORY_MIB);
+    let explicit_weight =
+        hints.ci_slot_weight.filter(|weight| *weight <= project_config::CI_SLOT_WEIGHT_MAX);
+    let weight = crate::slots::compute_batch_ci_slot_weight(
+        memory_mib,
+        explicit_weight,
+        ci_slot_memory_mib,
+        max_concurrency,
+    );
+    let target_name = hints.target.filter(|value| !value.is_empty()).unwrap_or_else(|| {
+        job.name.strip_prefix(&format!("{kind}:")).unwrap_or(&job.name).to_owned()
+    });
+    let candidate = format!("{kind}:{target_name}");
+    let held_by = if is_valid_job_holder_name(&candidate) {
+        candidate
+    } else if is_valid_job_holder_name(&job.name) {
+        job.name.clone()
+    } else {
+        kind.as_str().to_owned()
+    };
+    Some((weight, held_by))
+}
+
 fn parse_batch_job_spec(
     job: &crate::proto::Job,
     run: &crate::proto::Run,
@@ -1713,6 +1777,14 @@ fn parse_batch_job_spec(
     let allows_overrun = kind == runner::RunKind::Mutation
         && !is_mutation_diff
         && raw.overrun_policy == Some(project_config::OverrunPolicy::AllowOverrun);
+    if let Some(weight) = raw.ci_slot_weight
+        && weight > project_config::CI_SLOT_WEIGHT_MAX
+    {
+        return Err(format!(
+            "batch job ci_slot_weight {weight} exceeds maximum {}",
+            project_config::CI_SLOT_WEIGHT_MAX,
+        ));
+    }
     let default_deadline = if is_mutation_diff {
         project_config::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT
     } else {
@@ -2423,10 +2495,16 @@ async fn execute_batch(
         crate::mutation_diff::insert_in_diff_arg(&mut spec.args, in_diff_path);
     }
 
+    let held = context.slots.blocked_snapshot().blocked_ci_slots;
+    let holding = if held > 0 {
+        format!(", holding {held} of {} CI slots", context.options.max_concurrency)
+    } else {
+        String::new()
+    };
     if allows_overrun {
         logs.system(&format!(
             "running {} target `{}` (cpu={}m, memory={}Mi, window={}s, policy=allow_overrun, \
-             cap={}s)",
+             cap={}s{holding})",
             spec.kind,
             spec.target_name,
             spec.cpu_millicores,
@@ -2437,7 +2515,7 @@ async fn execute_batch(
         .await;
     } else {
         logs.system(&format!(
-            "running {} target `{}` (cpu={}m, memory={}Mi, budget={}s)",
+            "running {} target `{}` (cpu={}m, memory={}Mi, budget={}s{holding})",
             spec.kind,
             spec.target_name,
             spec.cpu_millicores,
@@ -5676,8 +5754,10 @@ mod tests {
             nix_binary,
             nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
             memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+            ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
             batch: None,
         };
+        let slots = crate::slots::SlotPool::new(options.max_concurrency, false);
         std::sync::Arc::new(crate::agent::Context {
             client,
             options,
@@ -5699,6 +5779,7 @@ mod tests {
             shutdown: tokio_util::sync::CancellationToken::new(),
             draining: std::sync::atomic::AtomicBool::new(false),
             active_jobs: std::sync::atomic::AtomicU32::new(0),
+            slots,
         })
     }
 
@@ -5737,6 +5818,7 @@ mod tests {
                 nix_binary,
                 nix_eval_jobs_binary,
                 memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+                ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
                 batch: None,
             },
             host: crate::HostInfo::detect().unwrap(),
@@ -5757,6 +5839,7 @@ mod tests {
             shutdown: tokio_util::sync::CancellationToken::new(),
             draining: std::sync::atomic::AtomicBool::new(false),
             active_jobs: std::sync::atomic::AtomicU32::new(0),
+            slots: crate::slots::SlotPool::new(std::num::NonZeroU16::MIN, false),
         }
     }
 
@@ -8331,5 +8414,74 @@ command = \"true\"
             }),
         );
         assert!(crate::job::parse_batch_job_spec(&zero_duration, &run, &project, 1).is_err());
+    }
+
+    #[test]
+    fn batch_slot_hold_derives_from_memory_or_explicit_override() {
+        let slot_mem = std::num::NonZeroU32::new(2_048).unwrap();
+        let max_conc = std::num::NonZeroU16::new(4).unwrap();
+        let make = |kind: crate::proto::JobKind, name: &str, spec: serde_json::Value| {
+            crate::proto::LeasedJobAssignment {
+                job: Some(crate::proto::Job {
+                    id: 1,
+                    name: name.to_owned(),
+                    kind: i32::from(kind),
+                    spec_json: spec.to_string(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        let ci = make(crate::proto::JobKind::NixBuild, "clippy", serde_json::json!({}));
+        assert_eq!(crate::job::batch_slot_hold_for_assignment(&ci, slot_mem, max_conc), None);
+
+        let fuzz_1g = make(
+            crate::proto::JobKind::Fuzz,
+            "fuzz:assertion",
+            serde_json::json!({ "target": "assertion", "memory_mib": 1024 }),
+        );
+        assert_eq!(
+            crate::job::batch_slot_hold_for_assignment(&fuzz_1g, slot_mem, max_conc),
+            Some((0, "fuzz:assertion".to_owned())),
+        );
+
+        let mut_4g = make(
+            crate::proto::JobKind::Mutation,
+            "mutation:garimpo-mutants",
+            serde_json::json!({ "target": "garimpo-mutants", "memory_mib": 4096 }),
+        );
+        assert_eq!(
+            crate::job::batch_slot_hold_for_assignment(&mut_4g, slot_mem, max_conc),
+            Some((2, "mutation:garimpo-mutants".to_owned())),
+        );
+
+        let mut_override = make(
+            crate::proto::JobKind::Mutation,
+            "mutation:garimpo-mutants",
+            serde_json::json!({
+                "target": "garimpo-mutants",
+                "memory_mib": 4096,
+                "ci_slot_weight": 3,
+            }),
+        );
+        assert_eq!(
+            crate::job::batch_slot_hold_for_assignment(&mut_override, slot_mem, max_conc),
+            Some((3, "mutation:garimpo-mutants".to_owned())),
+        );
+
+        let mut_zero_override = make(
+            crate::proto::JobKind::Mutation,
+            "mutation:garimpo-mutants",
+            serde_json::json!({
+                "target": "garimpo-mutants",
+                "memory_mib": 4096,
+                "ci_slot_weight": 0,
+            }),
+        );
+        assert_eq!(
+            crate::job::batch_slot_hold_for_assignment(&mut_zero_override, slot_mem, max_conc),
+            Some((0, "mutation:garimpo-mutants".to_owned())),
+        );
     }
 }

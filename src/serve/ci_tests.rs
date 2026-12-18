@@ -80,6 +80,8 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             }),
             accepting_work: true,
             active_jobs: 0,
+            blocked_ci_slots: 0,
+            blocked_ci_slots_by: None,
         })
         .await
         .unwrap_err();
@@ -102,6 +104,8 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 }),
                 accepting_work: true,
                 active_jobs: 0,
+                blocked_ci_slots: 0,
+                blocked_ci_slots_by: None,
             },
             &bearer,
         ))
@@ -460,6 +464,8 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 }),
                 accepting_work: true,
                 active_jobs: 0,
+                blocked_ci_slots: 0,
+                blocked_ci_slots_by: None,
             },
             &bearer,
         ))
@@ -2401,4 +2407,333 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .into_inner();
     assert_eq!(rerun.job.unwrap().id, eval_job.id);
     assert_reports().await;
+}
+
+#[tokio::test]
+async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_clears_on_release() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel =
+        tonic::transport::Endpoint::from_shared(served.grpc_url).unwrap().connect().await.unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 32_768,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                fuzz: true,
+            }),
+            labels: Vec::new(),
+            max_concurrency: 4,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let worker_id = paired.worker.as_ref().unwrap().id;
+    let bearer = paired.bearer_token;
+
+    let make_hb = |blocked_ci_slots: u32, blocked_ci_slots_by: Option<&str>| {
+        bearer_request(
+            crate::proto::HeartbeatRequest {
+                hardware: Some(crate::proto::WorkerHardware {
+                    cpu_cores: 8,
+                    memory_mib: 32_768,
+                    disk_free_mib: 100_000,
+                }),
+                capabilities: Some(crate::proto::WorkerCapabilities {
+                    nix: true,
+                    nix_eval_jobs: true,
+                    podman: false,
+                    docker: false,
+                    fuzz: true,
+                }),
+                accepting_work: true,
+                active_jobs: 1,
+                blocked_ci_slots,
+                blocked_ci_slots_by: blocked_ci_slots_by.map(str::to_owned),
+            },
+            &bearer,
+        )
+    };
+
+    let bad_zero =
+        worker_client.heartbeat(make_hb(0, Some("mutation:garimpo-mutants"))).await.unwrap_err();
+    assert_eq!(bad_zero.code(), tonic::Code::InvalidArgument);
+
+    let bad_missing_by = worker_client.heartbeat(make_hb(2, None)).await.unwrap_err();
+    assert_eq!(bad_missing_by.code(), tonic::Code::InvalidArgument);
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: 42_356,
+            installation_id: 7,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: vec!["homelab".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            mode: None,
+            default_branch: None,
+            create_only: false,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let batch_run = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "b".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "mutation:garimpo-mutants".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Mutation(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab".to_owned()],
+                spec_json: r#"{"target":"garimpo-mutants","memory_mib":4096}"#.to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(batch_run.jobs.len(), 1);
+
+    let batch_lease = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    assert_eq!(batch_lease.job.as_ref().unwrap().name, "mutation:garimpo-mutants");
+
+    let recorded = worker_client
+        .heartbeat(make_hb(3, Some("mutation:garimpo-mutants")))
+        .await
+        .unwrap()
+        .into_inner()
+        .worker
+        .unwrap();
+    assert_eq!(recorded.blocked_ci_slots, 3);
+    assert_eq!(recorded.blocked_ci_slots_by.as_deref(), Some("mutation:garimpo-mutants"));
+
+    let ci_jobs: Vec<crate::proto::NewJobInput> = (0..4)
+        .map(|index| crate::proto::NewJobInput {
+            name: format!("step-{index}"),
+            kind: Some(crate::proto::JobKindInput {
+                kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+            }),
+            depends_on: Vec::new(),
+            required_arch: Some(crate::proto::WorkerArchInput {
+                arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+            }),
+            required_labels: vec!["homelab".to_owned()],
+            spec_json: r#"{"run":"true"}"#.to_owned(),
+            max_attempts: Some(1),
+        })
+        .collect();
+    control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "c".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: ci_jobs,
+        })
+        .await
+        .unwrap();
+
+    let first_ci = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment;
+    assert!(first_ci.is_some(), "at least 1 CI slot must stay available");
+    let second_ci = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment;
+    assert!(second_ci.is_none(), "blocked CI slots must prevent leasing a 2nd CI job");
+
+    let shrunk = control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id,
+            paused: None,
+            max_concurrency: Some(2),
+            labels: None,
+            drain: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .worker
+        .unwrap();
+    assert_eq!(shrunk.blocked_ci_slots, 1);
+    assert_eq!(shrunk.blocked_ci_slots_by.as_deref(), Some("mutation:garimpo-mutants"));
+
+    let restored = control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id,
+            paused: None,
+            max_concurrency: Some(4),
+            labels: None,
+            drain: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .worker
+        .unwrap();
+    assert_eq!(restored.max_concurrency, 4);
+
+    worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: batch_lease.job.as_ref().unwrap().id,
+                lease_id: batch_lease.lease_id,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let listed = control
+        .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+        .await
+        .unwrap()
+        .into_inner()
+        .workers;
+    let listed_worker = listed.iter().find(|w| w.id == worker_id).unwrap();
+    assert_eq!(listed_worker.blocked_ci_slots, 0);
+    assert_eq!(listed_worker.blocked_ci_slots_by, None);
+
+    for _ in 0..3 {
+        let next_ci = worker_client
+            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment;
+        assert!(next_ci.is_some(), "all 4 CI slots must be leasable after batch lease release");
+    }
+
+    control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "d".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "mutation:retried".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Mutation(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab".to_owned()],
+                spec_json: r#"{"target":"retried","memory_mib":4096}"#.to_owned(),
+                max_attempts: Some(2),
+            }],
+        })
+        .await
+        .unwrap();
+
+    for (name, expected_state) in [
+        ("mutation:garimpo-mutants", crate::proto::JobState::WorkerLost),
+        ("mutation:retried", crate::proto::JobState::Queued),
+    ] {
+        let leased = worker_client
+            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .unwrap();
+        let leased_job = leased.job.unwrap();
+        assert_eq!(leased_job.name, name);
+        let held = worker_client
+            .heartbeat(make_hb(3, Some(name)))
+            .await
+            .unwrap()
+            .into_inner()
+            .worker
+            .unwrap();
+        assert_eq!(held.blocked_ci_slots, 3);
+        let completed = worker_client
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: leased_job.id,
+                    lease_id: leased.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::InfraFailed(
+                        crate::proto::JobInfraFailedInput { summary_markdown: None },
+                    )),
+                    stats: None,
+                    summary_json: None,
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(completed.job.unwrap().state, i32::from(expected_state));
+        let listed = control
+            .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+            .await
+            .unwrap()
+            .into_inner()
+            .workers;
+        let listed_worker = listed.iter().find(|w| w.id == worker_id).unwrap();
+        assert_eq!(listed_worker.blocked_ci_slots, 0, "{name} must clear its held CI slots");
+        assert_eq!(listed_worker.blocked_ci_slots_by, None);
+    }
 }

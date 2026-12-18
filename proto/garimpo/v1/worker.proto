@@ -42,6 +42,8 @@ message HeartbeatRequest {
   WorkerCapabilities capabilities = 2;
   bool accepting_work = 3;
   uint32 active_jobs = 4;
+  uint32 blocked_ci_slots = 5;
+  optional string blocked_ci_slots_by = 6;
 }
 
 message HeartbeatResponse {

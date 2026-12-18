@@ -28,6 +28,7 @@
     WORKER_SETUP_PLATFORMS,
     buildSopsTokenCommand,
     buildWorkerSetupSnippets,
+    formatBlockedCiSlots,
     formatExpiryCountdown,
     formatMib,
     formatRelativeTime,
@@ -1005,6 +1006,7 @@
         {@const isConfirmingRevoke = activeRow?.kind === "revoke" && activeRow.id === worker.id}
         {@const busy = pending !== null}
         {@const isRevoked = worker.status === "revoked"}
+        {@const heldSlots = formatBlockedCiSlots(worker)}
         <tr
           class={[
             "transition-colors hover:bg-surface-subtle",
@@ -1060,11 +1062,14 @@
 
           <td
             class={[
-              "whitespace-nowrap px-3 py-3 font-mono text-xs",
+              "px-3 py-3 font-mono text-xs",
               isRevoked ? "text-fg-secondary" : "text-fg-primary",
             ]}
           >
-            {worker.maxConcurrency}
+            <div class="whitespace-nowrap">{worker.maxConcurrency}</div>
+            {#if heldSlots}
+              <div class="mt-0.5 text-[11px] text-status-warning-text">{heldSlots}</div>
+            {/if}
           </td>
 
           <td class="px-3 py-3 font-mono text-xs text-fg-secondary">

@@ -318,6 +318,7 @@ pub struct Context {
     pub shutdown: tokio_util::sync::CancellationToken,
     pub draining: std::sync::atomic::AtomicBool,
     pub active_jobs: std::sync::atomic::AtomicU32,
+    pub slots: std::sync::Arc<crate::slots::SlotPool>,
 }
 
 impl Context {
@@ -672,11 +673,14 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     let hardware = hardware(probe, &context.options.state_dir)
         .await
         .map_err(|error| tonic::Status::internal(error.to_string()))?;
+    let blocked = context.slots.blocked_snapshot();
     let mut request = tonic::Request::new(crate::proto::HeartbeatRequest {
         hardware: Some(hardware),
         capabilities: Some(probe.capabilities()),
         accepting_work: !context.draining.load(std::sync::atomic::Ordering::Relaxed),
         active_jobs: context.active_jobs.load(std::sync::atomic::Ordering::Relaxed),
+        blocked_ci_slots: u32::from(blocked.blocked_ci_slots),
+        blocked_ci_slots_by: blocked.held_by,
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
@@ -688,6 +692,7 @@ async fn heartbeats(context: std::sync::Arc<Context>, probe: Probe) -> Result<()
         tokio::select! {
             () = context.shutdown.cancelled() => return Ok(()),
             () = tokio::time::sleep(HEARTBEAT_EVERY) => {},
+            () = context.slots.wait_heartbeat_requested() => {},
         }
         match heartbeat_once(&context, probe).await {
             Ok(drain_requested) => {
@@ -739,14 +744,36 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) {
             pause(&context, context.poll_every).await;
             continue;
         }
+        let Some(mut permit) = context.slots.wait_for_lease_permit(&context.shutdown).await else {
+            break;
+        };
+        if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(permit);
+            pause(&context, context.poll_every).await;
+            continue;
+        }
         match lease(&context).await {
             Ok(Some(assignment)) => {
+                if let Some((weight, held_by)) = crate::job::batch_slot_hold_for_assignment(
+                    &assignment,
+                    context.options.ci_slot_memory_mib,
+                    context.options.max_concurrency,
+                ) {
+                    permit.into_batch(weight, &held_by);
+                } else {
+                    permit.into_ci();
+                }
                 context.active_jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::job::run(&context, assignment).await;
                 context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                drop(permit);
             },
-            Ok(None) => pause(&context, context.poll_every).await,
+            Ok(None) => {
+                drop(permit);
+                pause(&context, context.poll_every).await;
+            },
             Err(status) => {
+                drop(permit);
                 tracing::warn!(slot, %status, "leasing a job failed; trying again");
                 pause(&context, RETRY_AFTER).await;
             },
@@ -842,6 +869,7 @@ pub async fn serve_with_runtime(
     let bearer = credential(&options, &channel, probe).await?;
     let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
     let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
+    let slots_pool = crate::slots::SlotPool::new(options.max_concurrency, fuzz);
     let context = std::sync::Arc::new(Context {
         client: crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
             channel, bearer,
@@ -862,6 +890,7 @@ pub async fn serve_with_runtime(
         draining: std::sync::atomic::AtomicBool::new(false),
         shutdown,
         active_jobs: std::sync::atomic::AtomicU32::new(0),
+        slots: slots_pool,
         options,
     });
     loop {
@@ -891,6 +920,8 @@ pub async fn serve_with_runtime(
         name = context.options.name,
         server = context.options.server,
         slots = total_slots,
+        ci_slots = context.options.max_concurrency.get(),
+        ci_slot_memory_mib = context.options.ci_slot_memory_mib.get(),
         command = context.options.command.join(" "),
         nix = probe.nix,
         nix_eval_jobs = probe.nix_eval_jobs,

@@ -24,6 +24,7 @@ mod job;
 pub mod nix_daemon;
 pub mod options;
 mod process;
+pub mod slots;
 mod upload;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -71,6 +72,7 @@ options (run):
   --nix-binary <bin>          path or name of nix binary (default: nix)
   --nix-eval-jobs <bin>       path or name of nix-eval-jobs binary (default: nix-eval-jobs)
   --memory-ceiling-mib <mib>  Nix daemon memory ceiling in MiB for eval (default: 8192)
+  --ci-slot-memory-mib <mib>  memory per CI slot in MiB for batch slot weight (default: 2048)
   --batch-backend <backend>   batch runner backend: k8s, podman, or local (enables fuzz jobs)
   --batch-data-dir <dir>      persistent corpus/crash data directory
                               (default: <state-dir>/batch-data)

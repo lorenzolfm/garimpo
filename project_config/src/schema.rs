@@ -127,6 +127,8 @@ pub struct FuzzTarget {
     pub(crate) default_duration_seconds: u32,
     pub(crate) cpu_millicores: u32,
     pub(crate) memory_mib: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ci_slot_weight: Option<u32>,
     pub(crate) idle_eligible: bool,
     pub(crate) stop_on_crash: bool,
 }
@@ -183,6 +185,11 @@ impl FuzzTarget {
     }
 
     #[must_use]
+    pub const fn ci_slot_weight(&self) -> Option<u32> {
+        self.ci_slot_weight
+    }
+
+    #[must_use]
     pub const fn idle_eligible(&self) -> bool {
         self.idle_eligible
     }
@@ -205,6 +212,8 @@ pub struct MutationTarget {
     pub(crate) default_overrun_policy: OverrunPolicy,
     pub(crate) cpu_millicores: u32,
     pub(crate) memory_mib: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ci_slot_weight: Option<u32>,
 }
 
 impl MutationTarget {
@@ -256,6 +265,11 @@ impl MutationTarget {
     #[must_use]
     pub const fn memory_mib(&self) -> u32 {
         self.memory_mib
+    }
+
+    #[must_use]
+    pub const fn ci_slot_weight(&self) -> Option<u32> {
+        self.ci_slot_weight
     }
 }
 
@@ -369,6 +383,8 @@ pub(crate) struct RawFuzzTarget {
     pub(crate) cpu_millicores: u32,
     pub(crate) memory_mib: u32,
     #[serde(default)]
+    pub(crate) ci_slot_weight: Option<u32>,
+    #[serde(default)]
     pub(crate) idle_eligible: bool,
     #[serde(default = "default_stop_on_crash")]
     pub(crate) stop_on_crash: bool,
@@ -388,6 +404,8 @@ pub(crate) struct RawMutationTarget {
     pub(crate) default_overrun_policy: OverrunPolicy,
     pub(crate) cpu_millicores: u32,
     pub(crate) memory_mib: u32,
+    #[serde(default)]
+    pub(crate) ci_slot_weight: Option<u32>,
 }
 
 #[derive(Debug, serde::Deserialize)]

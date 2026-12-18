@@ -252,6 +252,7 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
                 hardware().unwrap(),
                 capabilities(),
                 true,
+                None,
             )
             .await
         })
@@ -315,6 +316,7 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
                 hardware().unwrap(),
                 capabilities(),
                 true,
+                None,
             )
             .await
         })

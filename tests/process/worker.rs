@@ -72,6 +72,7 @@ pub(super) fn spawn_named_worker(
         nix_binary: "nix".to_owned(),
         nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
     };
     let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv {
