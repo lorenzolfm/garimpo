@@ -16,6 +16,8 @@ mod mcp;
 mod shutdown;
 #[path = "process/telemetry.rs"]
 mod telemetry;
+#[path = "process/worker.rs"]
+mod worker;
 
 #[expect(
     clippy::pedantic,

@@ -383,28 +383,9 @@ pub fn is_trusted_for_cache_push(
     project: &database::queries::ci_projects::Project,
     run: &database::queries::ci_runs::RunRecord,
 ) -> bool {
-    if !project.enabled {
-        return false;
-    }
-    match run.trigger {
-        database::queries::ci_runs::RunTrigger::Push { .. } => {
-            run.ref_name.as_str().strip_prefix("refs/heads/") == Some(&*project.default_branch)
-        },
-        database::queries::ci_runs::RunTrigger::PullRequest { .. } => match &project.trust_policy {
-            database::types::ci::TrustPolicy::TrustedAuthorsOnly {
-                authors,
-                allow_forks: false,
-            } => authors
-                .as_slice()
-                .iter()
-                .any(|allowed| allowed.as_str().eq_ignore_ascii_case(run.actor.as_str())),
-            database::types::ci::TrustPolicy::TrustedAuthorsOnly { allow_forks: true, .. }
-            | database::types::ci::TrustPolicy::AnyAuthor => false,
-        },
-        database::queries::ci_runs::RunTrigger::Manual { .. }
-        | database::queries::ci_runs::RunTrigger::Schedule { .. }
-        | database::queries::ci_runs::RunTrigger::Idle { .. } => false,
-    }
+    project.enabled
+        && matches!(run.trigger, database::queries::ci_runs::RunTrigger::Push { .. })
+        && run.ref_name.as_str().strip_prefix("refs/heads/") == Some(&*project.default_branch)
 }
 
 #[must_use]
@@ -1290,7 +1271,7 @@ mod tests {
     }
 
     #[test]
-    fn trust_gate_allows_only_default_branch_pushes_and_trusted_non_fork_prs() {
+    fn trust_gate_allows_only_default_branch_pushes() {
         let trusted_authors =
             database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()]).unwrap();
         let strict_policy = database::types::ci::TrustPolicy::TrustedAuthorsOnly {
@@ -1352,12 +1333,9 @@ mod tests {
         assert!(!crate::nix_cache::is_trusted_for_cache_push(&custom_branch_project, &push_main));
 
         let trusted_pr = test_run(pr_trigger.clone(), "refs/pull/42/head", "LorenzoLFM");
-        assert!(crate::nix_cache::is_trusted_for_cache_push(&project, &trusted_pr));
-        assert_eq!(
-            crate::nix_cache::cache_push_target(&project, &trusted_pr)
-                .map(database::types::nix_cache::NixCacheName::as_str),
-            Some("main")
-        );
+        assert_eq!(crate::nix_cache::cache_push_target(&project, &trusted_pr), None);
+        let pr_on_main = test_run(pr_trigger.clone(), "refs/heads/main", "lorenzolfm");
+        assert!(!crate::nix_cache::is_trusted_for_cache_push(&project, &pr_on_main));
 
         let untrusted_pr = test_run(pr_trigger, "refs/pull/42/head", "outsider");
         assert!(!crate::nix_cache::is_trusted_for_cache_push(&project, &untrusted_pr));

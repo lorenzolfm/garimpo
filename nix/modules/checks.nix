@@ -889,11 +889,6 @@ let
           ];
           tokenFile = "/run/secrets/garimpo-worker-token";
           maxConcurrency = 2;
-          attic = {
-            endpoint = "https://attic.tail174781.ts.net";
-            cache = "main";
-            tokenFile = "/run/secrets/attic-push-token";
-          };
         };
       });
 
@@ -1328,9 +1323,8 @@ let
         assert lib.assertMsg (
           nixosAlwaysOnSvc.serviceConfig.LoadCredential == [
             "token:/run/secrets/garimpo-worker-token"
-            "attic-token:/run/secrets/attic-push-token"
           ]
-        ) "LoadCredential must wire both token and attic-token";
+        ) "LoadCredential must wire only the worker token";
         assert lib.assertMsg (
           nixosAlwaysOnSvc.wantedBy == [ "multi-user.target" ]
         ) "always-on worker must be wantedBy multi-user.target";
@@ -1551,7 +1545,6 @@ let
             creds="$TMPDIR/creds"
             mkdir -p "$creds"
             : > "$creds/token"
-            printf 'secret-attic-token' > "$creds/attic-token"
             if CREDENTIALS_DIRECTORY="$creds" \
               ${nixosAlwaysOnSvc.serviceConfig.ExecStart} >/dev/null 2>&1; then
               echo "expected launcher to fail on empty token credential" >&2
@@ -1563,9 +1556,6 @@ let
             result="$(CREDENTIALS_DIRECTORY="$creds" ${nixosAlwaysOnSvc.serviceConfig.ExecStart})"
             grep -qF -- '--server] [https://garimpo.tail174781.ts.net]' <<<"$result"
             grep -qF -- "--token-file] [$creds/token]" <<<"$result"
-            grep -qF -- '--attic-endpoint] [https://attic.tail174781.ts.net]' <<<"$result"
-            grep -qF -- '--attic-cache] [main]' <<<"$result"
-            grep -qF -- "--attic-token-file] [$creds/attic-token]" <<<"$result"
             grep -qF -- 'GARIMPO_WORKER_LABELS=nix,x86_64-linux' <<<"$result"
             grep -qF -- "GARIMPO_WORKER_TOKEN_FILE=$creds/token" <<<"$result"
 

@@ -96,7 +96,6 @@ pub fn filter_steps_for_targets(
 pub struct PipelineConfig {
     pub nix: crate::nix::NixExecutorConfig,
     pub step: crate::step::StepExecutorConfig,
-    pub attic: Option<crate::nix::AtticPushConfig>,
     pub flake_ref_override: Option<String>,
 }
 
@@ -142,7 +141,6 @@ pub struct PipelineOutcome {
     pub eval: Option<EvalOutcome>,
     pub nix_eval_errors: Vec<crate::nix::EvalAttrError>,
     pub nix_builds: Vec<crate::nix::NixBuildOutcome>,
-    pub attic_push: crate::nix::AtticPushOutcome,
     pub steps: Vec<crate::step::StepOutcome>,
 }
 
@@ -151,12 +149,11 @@ impl PipelineOutcome {
     pub fn succeeded(&self) -> bool {
         let eval_ok = self.nix_eval_errors.is_empty();
         let builds_ok = self.nix_builds.iter().all(|b| b.status.is_success());
-        let attic_ok = self.attic_push.is_ok();
         let steps_ok = self
             .steps
             .iter()
             .all(|s| s.status.is_success() || s.status.is_skipped() || s.allow_failure);
-        eval_ok && builds_ok && attic_ok && steps_ok
+        eval_ok && builds_ok && steps_ok
     }
 
     #[must_use]
@@ -211,8 +208,7 @@ impl PipelineOutcome {
             }
             Some(crate::proto_duration(total))
         };
-        let mut log_bytes_lost =
-            upload_dropped_bytes.saturating_add(self.attic_push.log_bytes_lost());
+        let mut log_bytes_lost = upload_dropped_bytes;
         for build in &self.nix_builds {
             log_bytes_lost = log_bytes_lost.saturating_add(build.log_summary.dropped_bytes);
         }
@@ -225,7 +221,7 @@ impl PipelineOutcome {
             checkout_duration: checkout_duration.map(crate::proto_duration),
             eval_duration: self.eval.map(|eval| crate::proto_duration(eval.duration)),
             build_duration,
-            upload_duration: self.attic_push.duration().map(crate::proto_duration),
+            upload_duration: None,
             log_bytes_lost: Some(log_bytes_lost),
             root_flake_has_x86_64_linux_checks: None,
         }
@@ -363,11 +359,7 @@ pub async fn run_pipeline(
     reporter: &dyn crate::nix::EvalJobReporter,
     log_sink: &dyn crate::logs::LogSink,
 ) -> Result<PipelineOutcome, PipelineError> {
-    let mut masker_values = secret_store.all_values();
-    if let Some(attic) = &pipeline_config.attic {
-        masker_values.push(&attic.token);
-    }
-    let masker = crate::secrets::SecretMasker::from_secrets(masker_values)
+    let masker = crate::secrets::SecretMasker::from_secrets(secret_store.all_values())
         .map_err(PipelineError::SecretMasker)?;
 
     let mut completed_targets: std::collections::BTreeMap<String, TargetState> =
@@ -375,7 +367,6 @@ pub async fn run_pipeline(
     let mut eval = None;
     let mut nix_eval_errors = Vec::new();
     let mut nix_builds = Vec::new();
-    let mut realized_paths = Vec::new();
 
     let host_system = pipeline_config.step.host_system;
     let has_flake = pipeline_config.flake_ref_override.is_some()
@@ -435,11 +426,6 @@ pub async fn run_pipeline(
 
         for outcome in outcomes {
             let target_state = if outcome.status.is_success() {
-                for store_path in outcome.outputs.values() {
-                    if !realized_paths.contains(store_path) {
-                        realized_paths.push(store_path.clone());
-                    }
-                }
                 TargetState::Succeeded
             } else {
                 TargetState::Failed
@@ -455,21 +441,6 @@ pub async fn run_pipeline(
         let empty_external = std::collections::BTreeSet::new();
         config.validate_dependencies_against(&empty_external).map_err(PipelineError::Config)?;
     }
-
-    let all_nix_ok =
-        nix_eval_errors.is_empty() && nix_builds.iter().all(|build| build.status.is_success());
-    let attic_push = crate::nix::push_to_attic(
-        all_nix_ok,
-        context,
-        &config.nix,
-        pipeline_config.attic.as_ref(),
-        &realized_paths,
-        &pipeline_config.nix.runtime_env,
-        pipeline_config.nix.log_budget,
-        log_sink,
-    )
-    .await
-    .map_err(PipelineError::Nix)?;
 
     let order = config.topological_order().map_err(PipelineError::Config)?;
     let step_concurrency = default_pipeline_concurrency().get();
@@ -614,7 +585,7 @@ pub async fn run_pipeline(
     let step_outcomes: Vec<crate::step::StepOutcome> =
         completed_outcomes.into_iter().map(|(_, outcome)| outcome).collect();
 
-    Ok(PipelineOutcome { eval, nix_eval_errors, nix_builds, attic_push, steps: step_outcomes })
+    Ok(PipelineOutcome { eval, nix_eval_errors, nix_builds, steps: step_outcomes })
 }
 
 fn check_dependencies(
@@ -706,7 +677,6 @@ command = "echo should-also-skip"
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
-            attic: None,
             flake_ref_override: None,
         };
         let reporter = crate::nix::MemoryEvalReporter::new();
@@ -816,7 +786,6 @@ command = "echo ran-after-clippy"
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: nix_cfg,
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
-            attic: None,
             flake_ref_override: None,
         };
         let reporter = crate::nix::MemoryEvalReporter::new();
@@ -889,13 +858,7 @@ command = "echo ran-after-clippy"
         std::fs::write(&fake_nix, nix_script).unwrap();
         std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let fake_attic = temp.path().join("fake-attic");
-        let attic_script = "#!/bin/sh\nset -eu\nexit 0\n";
-        std::fs::write(&fake_attic, attic_script).unwrap();
-        std::fs::set_permissions(&fake_attic, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let mut config = crate::config::CiConfig::zero_config_flake(crate::NixSystem::X86_64Linux);
-        config.nix.attic_push_branches = vec![crate::config::BranchPattern::parse("main").unwrap()];
+        let config = crate::config::CiConfig::zero_config_flake(crate::NixSystem::X86_64Linux);
         let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let limits =
             crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
@@ -903,19 +866,9 @@ command = "echo ran-after-clippy"
         nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
         nix_cfg.nix_binary = fake_nix.display().to_string();
         nix_cfg.log_budget = crate::logs::LogBudget::new(16, 16);
-        let attic = crate::nix::AtticPushConfig {
-            binary: fake_attic.display().to_string(),
-            server_name: "ci".to_owned(),
-            server_url: "http://127.0.0.1:8080".to_owned(),
-            cache_name: "main".to_owned(),
-            token: crate::secrets::SecretValue::new("attic-test-token"),
-            token_allowed_branches: vec![crate::config::BranchPattern::parse("main").unwrap()],
-            timeout: std::time::Duration::from_secs(30),
-        };
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: nix_cfg,
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
-            attic: Some(attic),
             flake_ref_override: None,
         };
         let reporter = crate::nix::MemoryEvalReporter::new();
@@ -951,7 +904,7 @@ command = "echo ran-after-clippy"
         );
         assert!(stats.eval_duration.is_some());
         assert!(stats.build_duration.is_some());
-        assert!(stats.upload_duration.is_some());
+        assert_eq!(stats.upload_duration, None);
         assert!(stats.log_bytes_lost.unwrap() > 42);
     }
 
@@ -961,9 +914,6 @@ command = "echo ran-after-clippy"
             eval: None,
             nix_eval_errors: Vec::new(),
             nix_builds: Vec::new(),
-            attic_push: crate::nix::AtticPushOutcome::Skipped {
-                reason: crate::nix::AtticSkipReason::NotConfigured,
-            },
             steps: vec![crate::step::skipped_outcome(
                 "deploy",
                 crate::step::StepSkipReason::ConditionNotMet,
@@ -1022,7 +972,6 @@ command = "[ -f '{dir}/after-fast.done' ] && [ -f '{dir}/slow.done' ] && echo jo
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
-            attic: None,
             flake_ref_override: None,
         };
         let reporter = crate::nix::MemoryEvalReporter::new();
@@ -1113,7 +1062,6 @@ command = "[ -f '{dir}/after-fast.done' ] && [ -f '{dir}/slow.done' ] && echo jo
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: nix_cfg,
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
-            attic: None,
             flake_ref_override: None,
         };
         let reporter = crate::nix::MemoryEvalReporter::new();
@@ -1183,7 +1131,6 @@ command = "touch '{}/publish.ran'"
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: nix_cfg,
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
-            attic: None,
             flake_ref_override: None,
         };
         let reporter = crate::nix::MemoryEvalReporter::new();
@@ -1330,7 +1277,6 @@ command = "echo continued"
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
-            attic: None,
             flake_ref_override: None,
         };
         let reporter = crate::nix::MemoryEvalReporter::new();
@@ -1366,7 +1312,6 @@ command = "echo continued"
         let pipeline_cfg = crate::pipeline::PipelineConfig {
             nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
             step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
-            attic: None,
             flake_ref_override: None,
         };
         let reporter = crate::nix::MemoryEvalReporter::new();
