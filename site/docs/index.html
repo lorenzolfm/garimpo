@@ -150,6 +150,7 @@ garimpo-worker run-local . --event pull_request</code></pre>
             mark them ready for review or push a new head commit. Pushes and pull requests
             share the same <code>garimpo / all</code> check for a commit in a project.
             The first eligible delivery determines which steps run and which base they use.
+            For example, if a tag push runs first, a PR at the same commit skips PR-only steps.
             Retry failures with the rerun button. After cancellation, a new delivery can
             start a fresh run.</p>
         </section>

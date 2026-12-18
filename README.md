@@ -64,13 +64,15 @@ event filters still apply to the step and its dependencies.
 
 Pushes and pull requests share one run and one set of GitHub checks per project and head commit.
 Use `garimpo / all` for the aggregate check. If a run fails, use the rerun button to retry it.
-After cancellation, the next eligible delivery starts a fresh run. Manual and scheduled runs are
-independent.
+If the only run was cancelled, the next eligible delivery starts a fresh run. Later deliveries
+reuse that replacement even if you rerun the original. Manual and scheduled runs stay independent,
+as do runs requested directly through the API.
 
 The first eligible delivery determines the ref, event filters and comparison base. History steps
 receive the PR target SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch or tag
 has no previous tip. If a push runs first, a later PR at that commit skips PR-only steps and
-keeps the push's base. Leave feature branch pushes disabled when checks need the PR target.
+keeps the push's base. This also applies to tags. A tag pushed after a PR at the same commit
+won't run tag-only steps. Put required checks in steps that run for every eligible event.
 
 If your integrations watch `garimpo (push) / all`, switch them to `garimpo / all`. Completed
 checks from older versions keep their original names. Push a new commit if a PR reuses an old

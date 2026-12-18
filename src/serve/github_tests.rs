@@ -4119,6 +4119,23 @@ async fn newer_pull_request_commit_supersedes_its_queued_run() {
 }
 
 #[tokio::test]
+async fn moving_a_pr_to_an_existing_commit_supersedes_its_previous_head() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+    let shared = "1".repeat(40);
+    let main = accepted_run_id(&push_commit(&harness, "main", &shared).await);
+    let previous = accepted_run_id(
+        &synchronize_pull_request(&harness, 1, Some("topic"), &"2".repeat(40)).await,
+    );
+    assert!(previous > main);
+    assert_deduplicated(&synchronize_pull_request(&harness, 1, Some("topic"), &shared).await, main);
+    assert_run_superseded(&mut control, previous).await;
+    assert_run_queued(&mut control, main).await;
+    wait_for_superseded_check(&harness, previous, main).await;
+}
+
+#[tokio::test]
 async fn shared_run_is_superseded_only_after_both_pull_requests_move() {
     let harness = WalkingHarness::start(false).await;
     let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
@@ -4216,6 +4233,15 @@ async fn a_cancelled_push_allows_a_fresh_pr_run_and_an_explicit_rerun() {
         .unwrap();
     assert_run_queued(&mut control, original).await;
     assert_run_queued(&mut control, replacement).await;
+    assert_deduplicated(&push_commit(&harness, "main", &sha).await, replacement);
+    control
+        .cancel_run(crate::proto::CancelRunRequest {
+            run_id: replacement,
+            reason: Some(crate::proto::cancel_run_request::Reason::UserRequested(())),
+        })
+        .await
+        .unwrap();
+    assert_deduplicated(&push_commit(&harness, "main", &sha).await, original);
     assert_eq!(harness.count_runs(&mut control, project_id).await, 2);
 }
 

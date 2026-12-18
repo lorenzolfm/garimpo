@@ -123,6 +123,7 @@ pub async fn record_deduplication(
     run_id: crate::types::RunId,
 ) -> Result<(), crate::Error> {
     diesel::update(crate::schema::github_webhook_deliveries::table.find(&delivery_id.0))
+        .filter(crate::schema::github_webhook_deliveries::deduplicated_run_id.is_null())
         .set(crate::schema::github_webhook_deliveries::deduplicated_run_id.eq(Some(run_id)))
         .execute_exact(connection, 1)
         .await

@@ -466,6 +466,10 @@ pub mod sql_types {
     pub struct WebauthnPublicKey;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "webhook_role"))]
+    pub struct WebhookRole;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "worker_arch"))]
     pub struct WorkerArch;
 
@@ -1255,7 +1259,7 @@ diesel::table! {
     use super::sql_types::RunCancelReason;
     use super::sql_types::PositiveBigint;
     use super::sql_types::RunPriority;
-    use super::sql_types::Tautology;
+    use super::sql_types::WebhookRole;
 
     runs (id) {
         id -> Int8,
@@ -1277,7 +1281,7 @@ diesel::table! {
         root_flake_has_x86_64_linux_checks -> Nullable<Bool>,
         github_check_run_id -> Nullable<PositiveBigint>,
         priority -> RunPriority,
-        webhook_claim -> Nullable<Tautology>,
+        webhook_role -> Nullable<WebhookRole>,
     }
 }
 
