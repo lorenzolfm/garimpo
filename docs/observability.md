@@ -40,7 +40,10 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `check_run.stage` | Check Run report stage: `queued`, `in_progress`, `completed`. | `garimpo.github.check_run.failures` |
 | `nix.build.result` | Nix build cache outcome: `built` (executed on worker) or `cached` (served from cache). | `garimpo.worker.nix.builds` |
 | `eval.cache.status` | `nix-eval-jobs` derivation cache status: `local`, `cached`, `not_built`, `unknown`. | `garimpo.worker.eval.cache` |
-| `worker.phase` | Worker execution phase: `checkout`, `eval`, `build`, `upload` (log upload RPC duration on step jobs; Attic push duration on Nix pipelines). | `garimpo.worker.phase.duration` |
+| `worker.phase` | `checkout`, `eval`, `build`, `upload` | `garimpo.worker.phase.duration` |
+
+The `upload` phase measures time spent on log upload RPCs. Cache uploads start after job
+completion. The worker logs their elapsed time as `elapsed_ms` on successful uploads.
 
 #### Histogram Buckets
 

@@ -743,8 +743,24 @@ async fn worker_grpc_cache_push_enforces_trust_auth_validation_concurrency_and_s
         )
         .await;
     let feature_lease = harness.lease_job(&bearer_a).await;
+    assert_eq!(feature_lease.job.as_ref().unwrap().id, feature_job_id);
     assert_eq!(feature_lease.cache_push_name, None);
     harness.complete_job(&bearer_a, feature_job_id, feature_lease.lease_id, true).await;
+
+    let failed_job_id = harness
+        .trigger_single_job(
+            cached_project.id,
+            crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
+                base_sha: None,
+            }),
+            "refs/heads/main",
+            "lorenzolfm",
+        )
+        .await;
+    let failed_lease = harness.lease_job(&bearer_a).await;
+    assert_eq!(failed_lease.job.as_ref().unwrap().id, failed_job_id);
+    assert_eq!(failed_lease.cache_push_name.as_deref(), Some("main"));
+    harness.complete_job(&bearer_a, failed_job_id, failed_lease.lease_id, false).await;
 
     let job_id = harness
         .trigger_single_job(
@@ -875,7 +891,9 @@ async fn worker_grpc_cache_push_enforces_trust_auth_validation_concurrency_and_s
     let valid_meta =
         upload_metadata("main", job_id, path_one, &raw_nar, &compressed_nar, Vec::new());
 
-    for denied_id in [untrusted_job_id, trusted_pr_job_id, feature_job_id, plain_job_id] {
+    for denied_id in
+        [untrusted_job_id, trusted_pr_job_id, feature_job_id, plain_job_id, failed_job_id]
+    {
         let query = crate::proto::QueryMissingPathsRequest {
             cache: "main".to_owned(),
             store_paths: vec![path_one.to_owned()],

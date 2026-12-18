@@ -4,10 +4,19 @@
 
 ## Binary cache uploads
 
-Set `cache` in [projects.toml](gitops-runbook.md#field-reference) to enable uploads for a project.
+Set `CACHE_DIR` on the server and choose a `cache` in
+[projects.toml](gitops-runbook.md#field-reference). Set `CACHE_SOCKET` on the server to serve
+the signed cache over HTTP.
+
 After Garimpo accepts a successful job on a push to the default branch, the worker queries
 Garimpo for missing paths in the build closure and streams them over its existing gRPC connection.
-The worker needs no separate cache token. Local runs have no lease and skip uploads.
+The worker needs no separate cache token. Upload failures appear in the worker log and leave
+the job successful. Local runs have no lease and skip uploads.
+
+Before upgrading from Attic, remove `attic_push_branches` from the `[nix]` section of
+`ci.toml` and any inline CI overrides. The worker rejects unknown fields. Also remove
+`services.garimpo-worker.attic` from NixOS and nix-darwin configurations before evaluating
+the updated modules.
 
 ## Container image (`.#workerImage`)
 

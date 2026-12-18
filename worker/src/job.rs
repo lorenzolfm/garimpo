@@ -19,6 +19,7 @@ const INITIAL_RENEW_ATTEMPTS: u32 = 3;
 const RENEW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 const RUN_JOBS_MAX: usize = 512;
 const JOB_DEPENDENCIES_MAX: usize = 64;
+const CACHE_NAME_BYTES_MAX: usize = 64;
 const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
 const LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const SHUTDOWN_LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -2716,9 +2717,9 @@ fn validate_planned_job_name(name: &str, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_valid_server_label(text: &str) -> bool {
+fn is_valid_server_name(text: &str, bytes_max: usize) -> bool {
     let bytes = text.as_bytes();
-    if bytes.is_empty() || bytes.len() > crate::config::MAX_LABEL_LEN {
+    if bytes.is_empty() || bytes.len() > bytes_max {
         return false;
     }
     let mut word_starts = true;
@@ -2757,7 +2758,7 @@ fn load_ci_config(
 fn merge_labels(base: &[String], extra: &[crate::config::Label]) -> Result<Vec<String>, String> {
     let mut merged = Vec::with_capacity(base.len() + extra.len());
     for label in base {
-        if !is_valid_server_label(label) {
+        if !is_valid_server_name(label, crate::config::MAX_LABEL_LEN) {
             return Err(format!("invalid inherited worker label `{label}`"));
         }
         if !merged.contains(label) {
@@ -2766,7 +2767,7 @@ fn merge_labels(base: &[String], extra: &[crate::config::Label]) -> Result<Vec<S
     }
     for label in extra {
         let value = label.as_str();
-        if !is_valid_server_label(value) {
+        if !is_valid_server_name(value, crate::config::MAX_LABEL_LEN) {
             return Err(format!("invalid step label `{value}`"));
         }
         if !merged.iter().any(|existing| existing == value) {
@@ -4409,14 +4410,23 @@ async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i
     unreachable!("release loop terminates within COMPLETE_ATTEMPTS iterations");
 }
 
-fn cache_push_target(assignment: &crate::proto::LeasedJobAssignment) -> Option<&str> {
-    let cache = assignment.cache_push_name.as_deref()?;
-    let project = assignment.project.as_ref()?;
-    let run = assignment.run.as_ref()?;
+fn cache_push_target(assignment: crate::proto::LeasedJobAssignment) -> Option<String> {
+    let cache = assignment.cache_push_name?;
+    let job = assignment.job?;
+    let run = assignment.run?;
+    let project = assignment.project?;
+    if job.lease_id != assignment.lease_id || job.run_id != run.id || run.project_id != project.id {
+        return None;
+    }
+    if run.trigger_event() != crate::proto::RunTriggerEvent::Push || run.pr_number.is_some() {
+        return None;
+    }
+    let branch = run.ref_name.strip_prefix("refs/heads/")?;
     (project.enabled
-        && project.cache_name.as_deref() == Some(cache)
-        && run.trigger_event == i32::from(crate::proto::RunTriggerEvent::Push)
-        && run.ref_name.strip_prefix("refs/heads/") == Some(project.default_branch.as_str()))
+        && !branch.is_empty()
+        && branch == project.default_branch
+        && is_valid_server_name(&cache, CACHE_NAME_BYTES_MAX)
+        && project.cache_name.as_ref() == Some(&cache))
     .then_some(cache)
 }
 
@@ -4426,7 +4436,6 @@ async fn run_with_backend<B: JobBackend>(
     backend: B,
 ) {
     let clone_token = assignment.clone_token.take().map(crate::secrets::SecretValue::new);
-    let cache_push_name = cache_push_target(&assignment).map(str::to_owned);
     let lease_id = assignment.lease_id;
     let Some(job) = assignment.job.clone() else {
         tracing::error!(lease_id, "garimpo leased a job without the job; leaving it to expire");
@@ -4459,7 +4468,7 @@ async fn run_with_backend<B: JobBackend>(
         let (raw_ending, exec_stats) =
             execute(context, &assignment, clone_token, &job, &scratch, &logs, &mut stopper).await;
         let ending = resolve_ending_for_shutdown(raw_ending, context.shutdown.is_cancelled());
-        drop(assignment);
+        let cache_push_name = cache_push_target(assignment);
         let line = ending_line(&ending);
         tracing::info!(ending = line, "the job ended");
         logs.system(&line).await;
@@ -5712,16 +5721,39 @@ mod tests {
 
     #[test]
     fn cache_upload_requires_a_matching_lease_target_and_default_branch_push() {
+        let target = |lease: &crate::proto::LeasedJobAssignment| {
+            crate::job::cache_push_target(lease.clone())
+        };
         let mut assignment = test_assignment(1, 2, 3, &"a".repeat(40), None);
         let project = assignment.project.as_mut().unwrap();
         project.cache_name = Some("builds".to_owned());
         project.default_branch = "trunk".to_owned();
         assignment.run.as_mut().unwrap().ref_name = "refs/heads/trunk".to_owned();
-        assert_eq!(crate::job::cache_push_target(&assignment), None);
+        assert_eq!(target(&assignment), None);
         assignment.cache_push_name = Some("other".to_owned());
-        assert_eq!(crate::job::cache_push_target(&assignment), None);
+        assert_eq!(target(&assignment), None);
         assignment.cache_push_name = Some("builds".to_owned());
-        assert_eq!(crate::job::cache_push_target(&assignment), Some("builds"));
+        assert_eq!(target(&assignment).as_deref(), Some("builds"));
+
+        let mut mismatched = assignment.clone();
+        mismatched.lease_id += 1;
+        assert_eq!(crate::job::cache_push_target(mismatched), None);
+        let mut mismatched = assignment.clone();
+        mismatched.job.as_mut().unwrap().run_id += 1;
+        assert_eq!(crate::job::cache_push_target(mismatched), None);
+        let mut mismatched = assignment.clone();
+        mismatched.run.as_mut().unwrap().project_id += 1;
+        assert_eq!(crate::job::cache_push_target(mismatched), None);
+        let mut pull_request = assignment.clone();
+        pull_request.run.as_mut().unwrap().pr_number = Some(1);
+        assert_eq!(crate::job::cache_push_target(pull_request), None);
+
+        for name in [String::new(), "a..b".to_owned(), "a".repeat(65)] {
+            let mut invalid = assignment.clone();
+            invalid.project.as_mut().unwrap().cache_name = Some(name.clone());
+            invalid.cache_push_name = Some(name);
+            assert_eq!(crate::job::cache_push_target(invalid), None);
+        }
 
         for (event, ref_name) in [
             (crate::proto::RunTriggerEvent::PullRequest, "refs/heads/trunk"),
@@ -5733,7 +5765,7 @@ mod tests {
             let run = assignment.run.as_mut().unwrap();
             run.trigger_event = i32::from(event);
             run.ref_name = ref_name.to_owned();
-            assert_eq!(crate::job::cache_push_target(&assignment), None);
+            assert_eq!(target(&assignment), None);
         }
     }
 

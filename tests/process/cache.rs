@@ -854,7 +854,9 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
                 "job {state}: {:?}",
                 row.get::<_, Option<String>>(1)
             );
-            if row.get::<_, i64>(2) == 3 {
+            let narinfo_count: i64 = row.get(2);
+            assert!(narinfo_count <= 3);
+            if narinfo_count == 3 {
                 assert_eq!(state, "succeeded");
                 break;
             }
@@ -868,7 +870,11 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
         },
     }
     shutdown.cancel();
-    worker.await.unwrap().unwrap();
+    tokio::time::timeout(crate::WAIT_MAX, worker)
+        .await
+        .expect("worker did not stop after upload")
+        .unwrap()
+        .unwrap();
     let nar_count: i64 =
         client.query_one("SELECT count(*) FROM nix_cache_nars", &[]).await.unwrap().get(0);
     assert_eq!(nar_count, 2);
