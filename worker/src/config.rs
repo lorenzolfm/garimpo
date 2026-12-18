@@ -540,28 +540,6 @@ impl RunContext {
         Self { event: TriggerEvent::PullRequest, ref_name: ref_name.into() }
     }
 
-    pub(crate) fn matches_attic_scope(&self, patterns: &[BranchPattern]) -> bool {
-        match self.event {
-            TriggerEvent::Push => {
-                self.branch_name().is_some()
-                    && patterns.iter().any(|pattern| pattern.matches(&self.ref_name))
-            },
-            TriggerEvent::Tag => {
-                let Some(tag) = self.ref_name.strip_prefix("refs/tags/") else {
-                    return false;
-                };
-                !tag.is_empty()
-                    && patterns.iter().any(|pattern| {
-                        pattern.as_str().starts_with("refs/tags/")
-                            && pattern.matches(&self.ref_name)
-                    })
-            },
-            TriggerEvent::PullRequest | TriggerEvent::WorkflowDispatch | TriggerEvent::Schedule => {
-                false
-            },
-        }
-    }
-
     #[must_use]
     pub fn branch_name(&self) -> Option<&str> {
         if self.ref_name.is_empty() {
@@ -782,7 +760,6 @@ pub struct NixConfig {
     pub systems: Vec<crate::NixSystem>,
     pub extra_outputs: Vec<FlakeAttr>,
     pub rebuild_outputs: Vec<FlakeAttr>,
-    pub attic_push_branches: Vec<BranchPattern>,
     pub eval_workers: Option<std::num::NonZeroU16>,
     pub max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
@@ -794,7 +771,6 @@ impl Default for NixConfig {
             systems: Vec::new(),
             extra_outputs: Vec::new(),
             rebuild_outputs: Vec::new(),
-            attic_push_branches: Vec::new(),
             eval_workers: None,
             max_memory_size_mib: None,
         }
@@ -805,11 +781,6 @@ impl NixConfig {
     #[must_use]
     pub fn should_evaluate_system(&self, system: crate::NixSystem) -> bool {
         self.enabled && (self.systems.is_empty() || self.systems.contains(&system))
-    }
-
-    #[must_use]
-    pub fn allows_attic_push(&self, context: &RunContext) -> bool {
-        context.matches_attic_scope(&self.attic_push_branches)
     }
 
     #[must_use]
@@ -1123,17 +1094,11 @@ fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
         rebuild_outputs.push(FlakeAttr::parse(&attr)?);
     }
 
-    let mut attic_push_branches = Vec::with_capacity(raw.attic_push_branches.len());
-    for branch in raw.attic_push_branches {
-        attic_push_branches.push(BranchPattern::parse(&branch)?);
-    }
-
     Ok(NixConfig {
         enabled: raw.enabled,
         systems,
         extra_outputs,
         rebuild_outputs,
-        attic_push_branches,
         eval_workers: raw.eval_workers,
         max_memory_size_mib: raw.max_memory_size_mib,
     })
@@ -1427,8 +1392,6 @@ struct RawNixConfig {
     extra_outputs: Vec<String>,
     #[serde(default)]
     rebuild_outputs: Vec<String>,
-    #[serde(default)]
-    attic_push_branches: Vec<String>,
     eval_workers: Option<std::num::NonZeroU16>,
     max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
@@ -1534,7 +1497,6 @@ enabled = true
 systems = ["x86_64-linux", "aarch64-linux"]
 extra_outputs = ["packages.{system}.default", "packages.{system}.image"]
 rebuild_outputs = ["elo", "elo.cargoArtifacts"]
-attic_push_branches = ["main", "release/*"]
 eval_workers = 2
 max_memory_size_mib = 2048
 
@@ -1600,14 +1562,12 @@ read_only_workspace = true
         assert!(deny_pos < container_pos);
 
         let pr_ctx = crate::config::RunContext::pull_request("refs/heads/main");
-        assert!(!config.nix.allows_attic_push(&pr_ctx));
         let pr_steps: Vec<&str> =
             config.matching_steps(&pr_ctx).iter().map(|s| s.name.as_str()).collect();
         assert!(!pr_steps.contains(&"publish-ghcr"));
         assert!(pr_steps.contains(&"lint-history"));
 
         let push_main = crate::config::RunContext::push("refs/heads/main");
-        assert!(config.nix.allows_attic_push(&push_main));
         let push_steps: Vec<&str> =
             config.matching_steps(&push_main).iter().map(|s| s.name.as_str()).collect();
         assert!(push_steps.contains(&"publish-ghcr"));
@@ -1743,9 +1703,8 @@ secrets = ["TOKEN"]
             Err(crate::config::ConfigError::SecretCollidesWithEnv { .. })
         ));
 
-        let pr_attic = "[nix]\nattic_push_branches = ['refs/pull/*']\n";
         assert!(matches!(
-            crate::config::CiConfig::parse_toml(pr_attic),
+            crate::config::BranchPattern::parse("refs/pull/*"),
             Err(crate::config::ConfigError::InvalidBranchPattern { .. })
         ));
 
@@ -1778,26 +1737,6 @@ env = { GARIMPO_WORKER_TOKEN = "evil" }
         let tag_ref = crate::config::BranchPattern::parse("refs/tags/v*").unwrap();
         assert!(tag_ref.matches("refs/tags/v1.0.0"));
         assert!(!tag_ref.matches("refs/heads/v1.0.0"));
-
-        let nix_cfg = crate::config::NixConfig {
-            attic_push_branches: vec![main, release, tag_ref],
-            ..crate::config::NixConfig::default()
-        };
-        let tag_v1 = crate::config::RunContext {
-            event: crate::config::TriggerEvent::Tag,
-            ref_name: "refs/tags/v1.0.0".to_owned(),
-        };
-        let tag_other = crate::config::RunContext {
-            event: crate::config::TriggerEvent::Tag,
-            ref_name: "refs/tags/nightly-1".to_owned(),
-        };
-        let tag_named_main = crate::config::RunContext {
-            event: crate::config::TriggerEvent::Tag,
-            ref_name: "refs/tags/main".to_owned(),
-        };
-        assert!(nix_cfg.allows_attic_push(&tag_v1));
-        assert!(!nix_cfg.allows_attic_push(&tag_other));
-        assert!(!nix_cfg.allows_attic_push(&tag_named_main));
     }
 
     #[test]

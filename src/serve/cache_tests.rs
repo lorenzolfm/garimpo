@@ -729,8 +729,22 @@ async fn worker_grpc_cache_push_enforces_trust_auth_validation_concurrency_and_s
         .await;
     let trusted_pr_lease = harness.lease_job(&bearer_a).await;
     assert_eq!(trusted_pr_lease.job.as_ref().unwrap().id, trusted_pr_job_id);
-    assert_eq!(trusted_pr_lease.cache_push_name.as_deref(), Some("main"));
+    assert_eq!(trusted_pr_lease.cache_push_name, None);
     harness.complete_job(&bearer_a, trusted_pr_job_id, trusted_pr_lease.lease_id, true).await;
+
+    let feature_job_id = harness
+        .trigger_single_job(
+            cached_project.id,
+            crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
+                base_sha: None,
+            }),
+            "refs/heads/feature",
+            "lorenzolfm",
+        )
+        .await;
+    let feature_lease = harness.lease_job(&bearer_a).await;
+    assert_eq!(feature_lease.cache_push_name, None);
+    harness.complete_job(&bearer_a, feature_job_id, feature_lease.lease_id, true).await;
 
     let job_id = harness
         .trigger_single_job(
@@ -860,6 +874,26 @@ async fn worker_grpc_cache_push_enforces_trust_auth_validation_concurrency_and_s
 
     let valid_meta =
         upload_metadata("main", job_id, path_one, &raw_nar, &compressed_nar, Vec::new());
+
+    for denied_id in [untrusted_job_id, trusted_pr_job_id, feature_job_id, plain_job_id] {
+        let query = crate::proto::QueryMissingPathsRequest {
+            cache: "main".to_owned(),
+            store_paths: vec![path_one.to_owned()],
+            job_id: denied_id,
+        };
+        let denied =
+            harness.worker.query_missing_paths(bearer_request(query, &bearer_a)).await.unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+
+        let metadata = crate::proto::UploadNarMetadata { job_id: denied_id, ..valid_meta.clone() };
+        let messages = upload_stream_messages(metadata, &compressed_nar, 16);
+        let denied = harness
+            .worker
+            .upload_nar(bearer_request(tokio_stream::iter(messages), &bearer_a))
+            .await
+            .unwrap_err();
+        assert_eq!(denied.code(), tonic::Code::PermissionDenied);
+    }
 
     let dup_meta_err = harness
         .worker

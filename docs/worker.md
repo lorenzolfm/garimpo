@@ -2,6 +2,13 @@
 
 `garimpo-worker` is the pull-based worker agent that pairs with `garimpo`, leases jobs, checks out commits over HTTPS with `git`, and runs the configured command (by default `nix flake check -L`).
 
+## Binary cache uploads
+
+Set `cache` in [projects.toml](gitops-runbook.md#field-reference) to enable uploads for a project.
+After Garimpo accepts a successful job on a push to the default branch, the worker queries
+Garimpo for missing paths in the build closure and streams them over its existing gRPC connection.
+The worker needs no separate cache token. Local runs have no lease and skip uploads.
+
 ## Container image (`.#workerImage`)
 
 The Linux OCI image (`packages.<system>.workerImage`, built in `nix/worker-image.nix`) is designed to run over a host- or daemon-mounted `/nix/store` with a read-only root filesystem.
@@ -39,7 +46,8 @@ Prerequisites on `homelab-2`:
   sudo install -d -o 1001 -g 1001 -m 700 /mnt/data/garimpo-worker
   ```
 - Seal a pairing token into Secret `garimpo-worker-pairing` (key `pairing-token`). For private repositories without per-job clone tokens, pass `--github-token-file /secrets/github-token` as well.
-- Ensure `netpol.yaml` denies all ingress and allows egress only to DNS, `garimpo:50051`, `attic:8080`, and public `:443` (GitHub + `cache.nixos.org`).
+- Ensure `netpol.yaml` denies all ingress and allows egress only to DNS, `garimpo:50051`,
+  and public `:443` (GitHub and `cache.nixos.org`).
 
 ```yaml
 apiVersion: apps/v1

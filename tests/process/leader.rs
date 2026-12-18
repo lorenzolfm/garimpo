@@ -421,83 +421,6 @@ async fn the_gauges_come_from_the_leader_alone() {
     assert_eq!(overdue, [(Vec::new(), 0)]);
 }
 
-fn run_git(dir: &std::path::Path, args: &[&str]) -> String {
-    let output = std::process::Command::new("git")
-        .args(["-c", "user.name=garimpo", "-c", "user.email=garimpo@example.invalid"])
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("HOME", dir)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "git {args:?} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout).unwrap().trim().to_owned()
-}
-
-fn create_bare_repo(root: &std::path::Path, owner: &str, repo: &str) -> String {
-    let author = root.join("author");
-    std::fs::create_dir_all(&author).unwrap();
-    run_git(&author, &["init", "--quiet", "--initial-branch=main"]);
-    std::fs::write(author.join("README.md"), "test repo\n").unwrap();
-    run_git(&author, &["add", "README.md"]);
-    run_git(&author, &["commit", "--quiet", "-m", "initial"]);
-    let sha = run_git(&author, &["rev-parse", "HEAD"]);
-    let owner_dir = root.join(owner);
-    std::fs::create_dir_all(&owner_dir).unwrap();
-    let bare = owner_dir.join(format!("{repo}.git"));
-    run_git(
-        root,
-        &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
-    );
-    sha
-}
-
-fn spawn_worker(
-    grpc_url: &str,
-    state_dir: &std::path::Path,
-    token_file: Option<std::path::PathBuf>,
-    git_root: &std::path::Path,
-    command: Vec<String>,
-) -> (
-    tokio_util::sync::CancellationToken,
-    tokio::task::JoinHandle<Result<(), garimpo_worker::agent::Error>>,
-) {
-    let options = garimpo_worker::options::RunOptions {
-        server: grpc_url.to_owned(),
-        name: "restart-worker".to_owned(),
-        state_dir: state_dir.to_path_buf(),
-        token_file,
-        github_token_file: None,
-        max_concurrency: std::num::NonZeroU16::new(2).unwrap(),
-        labels: Vec::new(),
-        command,
-        git_base_url: format!("file://{}", git_root.display()),
-        lease_ttl: std::time::Duration::from_secs(3),
-        job_timeout: std::time::Duration::from_mins(1),
-        nix_binary: "nix".to_owned(),
-        nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
-        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
-        batch: None,
-    };
-    let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv {
-        nix_remote: Some("local".to_owned()),
-        ..garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal()
-    };
-    let shutdown = tokio_util::sync::CancellationToken::new();
-    let worker_shutdown = shutdown.clone();
-    let handle = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
-        options,
-        runtime_env,
-        std::time::Duration::from_millis(50),
-        worker_shutdown,
-    ));
-    (shutdown, handle)
-}
-
 async fn job_states(
     client: &tokio_postgres::Client,
 ) -> std::collections::BTreeMap<String, (String, i16)> {
@@ -549,7 +472,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     let state_dir = temp.join("worker-state");
     std::fs::create_dir_all(&git_root).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
-    let head_sha = create_bare_repo(&git_root, "lorenzolfm", "reap-restart");
+    let head_sha = crate::worker::create_bare_repo(&git_root, "lorenzolfm", "reap-restart");
 
     let channel = leader.channel().await;
     let mut control = crate::proto::control_service_client::ControlServiceClient::new(channel);
@@ -587,14 +510,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     let token_file = state_dir.join("pairing-token");
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
-    let arch = match garimpo_worker::HostInfo::detect().unwrap().nix_system() {
-        garimpo_worker::NixSystem::X86_64Linux
-        | garimpo_worker::NixSystem::X86_64Darwin
-        | garimpo_worker::NixSystem::I686Linux => crate::proto::worker_arch_input::Arch::X8664(()),
-        garimpo_worker::NixSystem::Aarch64Linux | garimpo_worker::NixSystem::Aarch64Darwin => {
-            crate::proto::worker_arch_input::Arch::Aarch64(())
-        },
-    };
+    let arch = crate::worker::host_arch();
     let make_job = |name: &str, max_attempts: u32| crate::proto::NewJobInput {
         name: name.to_owned(),
         kind: Some(crate::proto::JobKindInput {
@@ -624,7 +540,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     let grpc_url = format!("http://{}", leader.grpc_address);
     let started = temp.join("started");
     std::fs::create_dir(&started).unwrap();
-    let (worker1_shutdown, worker1_handle) = spawn_worker(
+    let (worker1_shutdown, worker1_handle) = crate::worker::spawn_worker(
         &grpc_url,
         &state_dir,
         Some(token_file),
@@ -668,8 +584,13 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     assert_eq!(after_crash.get("lost-terminal"), Some(&("running".to_owned(), 1)));
     assert_eq!(after_crash.get("after-restart"), Some(&("queued".to_owned(), 0)));
 
-    let (worker2_shutdown, mut worker2_handle) =
-        spawn_worker(&grpc_url, &state_dir, None, &git_root, vec!["true".to_owned()]);
+    let (worker2_shutdown, mut worker2_handle) = crate::worker::spawn_worker(
+        &grpc_url,
+        &state_dir,
+        None,
+        &git_root,
+        vec!["true".to_owned()],
+    );
 
     let recovery = until_job_states(&look, "reaper frees slots and worker 2 finishes", |states| {
         states.get("lost-terminal").is_some_and(|(state, _)| state == "worker_lost")

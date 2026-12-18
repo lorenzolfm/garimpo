@@ -1211,7 +1211,6 @@ fn run_local_with_sink(
     let pipeline_cfg = crate::pipeline::PipelineConfig {
         nix: nix_cfg,
         step: step_cfg,
-        attic: None,
         flake_ref_override: args.flake_ref.clone(),
     };
     let ref_name = args.branch.clone().unwrap_or_else(|| detect_git_branch(&args.repo_path));

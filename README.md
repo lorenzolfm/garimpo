@@ -5,7 +5,8 @@ Self-hosted Rust + Nix CI, continuous fuzzing and mutation testing for `lorenzol
 ## Goals
 
 1. **Order-of-magnitude faster PR CI** (target: 1–3 min per PR instead of 10–90 min) at **$0/month** marginal infra cost.
-2. **Homelab-first self-hosted execution:** Reuse existing homelab hardware (`homelab-2` + LAN Attic binary cache + Tailscale/VPS networking) without interfering with the `nixos` workstation during work hours.
+2. **Homelab-first self-hosted execution** on `homelab-2` with Garimpo's signed binary cache and
+   Tailscale/VPS networking, keeping the `nixos` workstation free during work hours.
 3. **Nightly batch jobs on `garimpo`:** Move heavy `libFuzzer` and full `cargo-mutants` sweeps off GitHub Actions into `garimpo`'s nightly scheduler.
 4. **Zero DoS / untrusted-code exposure on self-hosted machines:** Never execute fork PRs on self-hosted runners (same-repo PRs, including trusted repo bots, run on `homelab-2` while only `lorenzolfm` writes code here; #203 tracks a multi-contributor trust policy).
 5. **Single source of truth for Rust + Nix CI:** Eliminate duplicating workflow fixes across `elo`, `serialmint`, `scaffold`, `lune`, `pg-state-machine`, `wt`, etc.
@@ -114,7 +115,8 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 See GitHub Issues for active tracking:
 
 1. **Unblock private repos** — fix GitHub Actions billing/spending limit.
-2. **Immediate workflow fixes** — fix `**/*.rs` cache-key busting, wire up Attic, cache `mutants` builds, stop over-fragmenting VMs.
+2. **Immediate workflow fixes** — fix `**/*.rs` cache-key busting, cache `mutants` builds, and
+   stop over-fragmenting VMs.
 3. **Move batch fuzzing & full mutants to `garimpo`** — immediately cut `scaffold` (~273 min/run fuzz) and `serialmint`/`garimpo`/`elo` (60–90m mutants).
 4. **Scale & harden `homelab-2` self-hosted runners** — persistent warm `/nix/store`, right-sized resources, multi-repo runner strategy (free GitHub Org vs. JIT webhook spawner), and strict fork-PR security guardrails.
 5. **Unify Rust + Nix CI across all repos** — evaluate reusable workflows + shared Nix CI flake vs. `buildbot-nix` vs. custom Nix-native GitHub Checks daemon.

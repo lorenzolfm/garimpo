@@ -959,7 +959,7 @@ mod tests {
         let pem = crate::secrets::SecretValue::new(
             "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----",
         );
-        let token = crate::secrets::SecretValue::new("attic_live_secret_987654321");
+        let token = crate::secrets::SecretValue::new("build_live_secret_987654321");
         let masker = crate::secrets::SecretMasker::from_secrets([&pem, &token]).unwrap();
 
         let encoded = base64::engine::general_purpose::STANDARD.encode(token.as_bytes());
@@ -1002,8 +1002,8 @@ mod tests {
     #[test]
     fn scoped_secrets_never_resolve_for_pull_requests() {
         let secret = crate::secrets::ScopedSecret {
-            name: crate::config::SecretName::parse("ATTIC_TOKEN").unwrap(),
-            value: crate::secrets::SecretValue::new("attic-secret-xyz"),
+            name: crate::config::SecretName::parse("BUILD_TOKEN").unwrap(),
+            value: crate::secrets::SecretValue::new("build-secret-xyz"),
             allowed_branches: vec![crate::config::BranchPattern::parse("main").unwrap()],
         };
         let pr = crate::config::RunContext::pull_request("refs/heads/main");

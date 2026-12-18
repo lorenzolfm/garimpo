@@ -18,17 +18,10 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-    env:
-      TRUSTED_SELF_HOSTED: ${{ vars.SELF_HOSTED_RUNNER != '' }}
     steps:
       - name: Validate workflow variables
-        id: validate
         env:
           SELF_HOSTED_RUNNER: ${{ vars.SELF_HOSTED_RUNNER }}
-          ATTIC_CACHE: ${{ vars.ATTIC_CACHE }}
-          ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
-          EVENT_NAME: ${{ github.event_name }}
-          REF: ${{ github.ref }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: |
           set -euo pipefail
@@ -38,45 +31,14 @@ jobs:
               echo "SELF_HOSTED_RUNNER must be a JSON array of non-empty strings" >&2
               exit 1
             fi
+            expected="self-hosted"
+          else
+            expected="github-hosted"
           fi
-          if [[ "$ATTIC_CACHE" =~ [[:space:]] || "$ATTIC_CACHE" == -* ]]; then
-            echo "ATTIC_CACHE must not contain whitespace or start with '-'" >&2
+          if [[ "$RUNNER_ENVIRONMENT" != "$expected" ]]; then
+            echo "Expected a $expected runner, got $RUNNER_ENVIRONMENT" >&2
             exit 1
           fi
-          if [[ -n "$ATTIC_ENDPOINT" ]]; then
-            if [[ -z "$ATTIC_CACHE" ]]; then
-              echo "ATTIC_ENDPOINT is set without ATTIC_CACHE" >&2
-              exit 1
-            fi
-            if [[ ! "$ATTIC_ENDPOINT" =~ ^https?://[^[:space:]]+$ ]]; then
-              echo "ATTIC_ENDPOINT must be an http(s) URL without whitespace" >&2
-              exit 1
-            fi
-          fi
-          case "$TRUSTED_SELF_HOSTED" in
-            true)
-              trust_mode="self-hosted-read-only"
-              runner_environment_runs_on_should_pick="self-hosted"
-              ;;
-            false)
-              trust_mode="github-hosted"
-              runner_environment_runs_on_should_pick="github-hosted"
-              ;;
-            *)
-              echo "unexpected TRUSTED_SELF_HOSTED value: $TRUSTED_SELF_HOSTED" >&2
-              exit 1
-              ;;
-          esac
-          if [[ "$RUNNER_ENVIRONMENT" != "$runner_environment_runs_on_should_pick" ]]; then
-            echo "TRUSTED_SELF_HOSTED=$TRUSTED_SELF_HOSTED, but the job runs on a" \
-              "$RUNNER_ENVIRONMENT runner: runs-on and TRUSTED_SELF_HOSTED disagree" >&2
-            exit 1
-          fi
-          if [[ "$trust_mode" == "self-hosted-read-only"
-            && "$EVENT_NAME" == "push" && "$REF" == "refs/heads/main" ]]; then
-            trust_mode="self-hosted-attic-push"
-          fi
-          echo "trust_mode=$trust_mode" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -103,7 +65,7 @@ jobs:
             fallback = true
 
       - name: Cache Nix store (GitHub-hosted fallback)
-        if: ${{ steps.validate.outputs.trust_mode == 'github-hosted' }}
+        if: ${{ runner.environment == 'github-hosted' }}
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
         with:
           primary-key: >-
@@ -114,35 +76,7 @@ jobs:
           save: ${{ github.ref == 'refs/heads/main' }}
           gc-max-store-size: 4G
 
-      - name: Authenticate Attic (optional)
-        if: >-
-          ${{ steps.validate.outputs.trust_mode == 'self-hosted-attic-push'
-          && vars.ATTIC_CACHE != '' }}
-        env:
-          ATTIC_TOKEN: ${{ secrets.ATTIC_TOKEN }}
-          VARS_ATTIC_ENDPOINT: ${{ vars.ATTIC_ENDPOINT }}
-        run: |
-          set -euo pipefail
-          endpoint="${VARS_ATTIC_ENDPOINT:-${ATTIC_ENDPOINT:-}}"
-          if [[ -z "$ATTIC_TOKEN" ]]; then
-            echo "No ATTIC_TOKEN provided; assuming runner-local Attic auth."
-            exit 0
-          fi
-          if [[ ! "$endpoint" =~ ^https?://[^[:space:]]+$ ]]; then
-            echo "ATTIC_TOKEN is set without an http(s) ATTIC_ENDPOINT" >&2
-            exit 1
-          fi
-          if ! command -v attic >/dev/null 2>&1; then
-            echo "attic binary not found on runner PATH" >&2
-            exit 1
-          fi
-          attic login --set-default -- ci "$endpoint" "$ATTIC_TOKEN"
-
       - name: Run Nix checks and OCI image builds
-        env:
-          ATTIC_CACHE: >-
-            ${{ steps.validate.outputs.trust_mode == 'self-hosted-attic-push'
-            && vars.ATTIC_CACHE || '' }}
         run: |
           set -euo pipefail
           args=(
@@ -156,9 +90,6 @@ jobs:
             --extra-output packages.x86_64-linux.fuzzImage
             --extra-output packages.x86_64-linux.mutantsImage
           )
-          if [[ -n "$ATTIC_CACHE" ]]; then
-            args+=(--attic-cache "$ATTIC_CACHE")
-          fi
           nix run --no-update-lock-file path:./prototypes/shared-ci#nix-ci-run -- "${args[@]}"
 
   publish:

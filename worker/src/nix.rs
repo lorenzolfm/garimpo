@@ -2,7 +2,6 @@ use std::hash::BuildHasher as _;
 use std::hash::Hasher as _;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::io::AsyncReadExt as _;
-use zeroize::Zeroize as _;
 
 pub const HOMELAB_2_NIX_DAEMON_CEILING_MIB: u32 = 8_192;
 pub const HOMELAB_2_NIX_DAEMON_CEILING: std::num::NonZeroU32 =
@@ -12,7 +11,6 @@ pub const MIN_WORKER_MEMORY_MIB: u32 = 512;
 pub const MAX_EVAL_WORKERS: u16 = 8;
 pub const DEFAULT_NIX_EVAL_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_NIX_BUILD_TIMEOUT_SECS: u64 = 1_800;
-pub const DEFAULT_ATTIC_PUSH_TIMEOUT_SECS: u64 = 300;
 pub const MAX_EVAL_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_EVAL_JOBS: usize = 4_096;
 
@@ -79,8 +77,6 @@ pub enum NixError {
         reason: String,
     },
     ReporterFailed(String),
-    AtticConfigError(String),
-    SecretMasker(crate::secrets::SecretMaskerError),
 }
 
 impl std::fmt::Display for NixError {
@@ -123,20 +119,11 @@ impl std::fmt::Display for NixError {
                 write!(f, "failed to parse nix-eval-jobs JSON line ({reason}): {line}")
             },
             Self::ReporterFailed(reason) => write!(f, "ReportEvalJobs failed: {reason}"),
-            Self::AtticConfigError(reason) => write!(f, "attic configuration error: {reason}"),
-            Self::SecretMasker(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
 
-impl std::error::Error for NixError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::SecretMasker(error) => Some(error),
-            _ => None,
-        }
-    }
-}
+impl std::error::Error for NixError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EvalLimits {
@@ -513,75 +500,6 @@ pub struct NixBuildOutcome {
     pub outputs: std::collections::BTreeMap<String, String>,
     pub log_summary: crate::logs::LogSummary,
     pub summary_markdown: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct AtticPushConfig {
-    pub binary: String,
-    pub server_name: String,
-    pub server_url: String,
-    pub cache_name: String,
-    pub token: crate::secrets::SecretValue,
-    pub token_allowed_branches: Vec<crate::config::BranchPattern>,
-    pub timeout: std::time::Duration,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AtticSkipReason {
-    NotConfigured,
-    BuildFailed,
-    NotPushEvent,
-    BranchNotAllowedByConfig,
-    BranchNotAllowedByToken,
-    NoStorePaths,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AtticPushOutcome {
-    Pushed {
-        store_paths: Vec<String>,
-        duration: std::time::Duration,
-        log_summary: crate::logs::LogSummary,
-    },
-    Skipped {
-        reason: AtticSkipReason,
-    },
-    Failed {
-        exit_code: Option<i32>,
-        duration: std::time::Duration,
-        log_summary: crate::logs::LogSummary,
-    },
-    TimedOut {
-        duration: std::time::Duration,
-        log_summary: crate::logs::LogSummary,
-    },
-}
-
-impl AtticPushOutcome {
-    #[must_use]
-    pub const fn is_ok(&self) -> bool {
-        matches!(self, Self::Pushed { .. } | Self::Skipped { .. })
-    }
-
-    #[must_use]
-    pub const fn duration(&self) -> Option<std::time::Duration> {
-        match *self {
-            Self::Pushed { duration, .. }
-            | Self::Failed { duration, .. }
-            | Self::TimedOut { duration, .. } => Some(duration),
-            Self::Skipped { .. } => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn log_bytes_lost(&self) -> u64 {
-        match self {
-            Self::Pushed { log_summary, .. }
-            | Self::Failed { log_summary, .. }
-            | Self::TimedOut { log_summary, .. } => log_summary.dropped_bytes,
-            Self::Skipped { .. } => 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1329,205 +1247,6 @@ pub async fn build_derivation(
     })
 }
 
-pub fn evaluate_attic_push_gate<'a>(
-    build_succeeded: bool,
-    context: &crate::config::RunContext,
-    nix_config: &crate::config::NixConfig,
-    attic: Option<&'a AtticPushConfig>,
-    store_paths: &[String],
-) -> Result<&'a AtticPushConfig, AtticSkipReason> {
-    let Some(attic) = attic else {
-        return Err(AtticSkipReason::NotConfigured);
-    };
-    if !build_succeeded {
-        return Err(AtticSkipReason::BuildFailed);
-    }
-    if !matches!(
-        context.event,
-        crate::config::TriggerEvent::Push | crate::config::TriggerEvent::Tag
-    ) {
-        return Err(AtticSkipReason::NotPushEvent);
-    }
-    if !nix_config.allows_attic_push(context) {
-        return Err(AtticSkipReason::BranchNotAllowedByConfig);
-    }
-    if !context.matches_attic_scope(&attic.token_allowed_branches) {
-        return Err(AtticSkipReason::BranchNotAllowedByToken);
-    }
-    if store_paths.is_empty() {
-        return Err(AtticSkipReason::NoStorePaths);
-    }
-    Ok(attic)
-}
-
-pub async fn push_to_attic(
-    build_succeeded: bool,
-    context: &crate::config::RunContext,
-    nix_config: &crate::config::NixConfig,
-    attic: Option<&AtticPushConfig>,
-    store_paths: &[String],
-    runtime_env: &crate::secrets::WorkerRuntimeEnv,
-    log_budget: crate::logs::LogBudget,
-    log_sink: &dyn crate::logs::LogSink,
-) -> Result<AtticPushOutcome, NixError> {
-    let attic =
-        match evaluate_attic_push_gate(build_succeeded, context, nix_config, attic, store_paths) {
-            Ok(attic) => attic,
-            Err(reason) => return Ok(AtticPushOutcome::Skipped { reason }),
-        };
-
-    validate_attic_identifier("cache name", &attic.cache_name)?;
-    for path in store_paths {
-        validate_store_path(path)?;
-    }
-
-    let xdg_dir = TempDirGuard::create("garimpo-attic-xdg")?;
-    let home_dir = TempDirGuard::create("garimpo-attic-home")?;
-    let tmp_dir = TempDirGuard::create("garimpo-attic-tmp")?;
-    let attic_cfg_dir = xdg_dir.path().join("attic");
-    create_private_dir(&attic_cfg_dir)
-        .map_err(|error| NixError::AtticConfigError(error.to_string()))?;
-
-    let mut config_toml =
-        render_attic_client_config(&attic.server_name, &attic.server_url, attic.token.expose())?;
-    let config_path = attic_cfg_dir.join("config.toml");
-    let write_res = write_private_file(&config_path, config_toml.as_bytes());
-    config_toml.zeroize();
-    write_res?;
-
-    let masker = crate::secrets::SecretMasker::from_secrets([&attic.token])
-        .map_err(NixError::SecretMasker)?;
-    let recorder = crate::logs::BoundedLogRecorder::new(log_sink, log_budget);
-
-    let mut scrubbed = crate::secrets::ScrubbedEnv::build(
-        runtime_env,
-        home_dir.path(),
-        tmp_dir.path(),
-        &std::collections::BTreeMap::new(),
-        &[],
-        true,
-    );
-    scrubbed.set_worker_var("XDG_CONFIG_HOME", xdg_dir.path().display().to_string());
-
-    let target_cache = format!("{}:{}", attic.server_name, attic.cache_name);
-    let args =
-        ["push", target_cache.as_str()].into_iter().chain(store_paths.iter().map(String::as_str));
-    let started = std::time::Instant::now();
-    let crate::process::PipedChild { mut child, stdout, stderr } =
-        crate::process::spawn_scrubbed_piped(
-            &attic.binary,
-            args,
-            None,
-            &scrubbed,
-            crate::process::ProcessGroup::Inherit,
-        )
-        .map_err(NixError::Io)?;
-
-    let exit = crate::logs::record_child_output(
-        &mut child,
-        stdout,
-        stderr,
-        &masker,
-        &recorder,
-        attic.timeout,
-    )
-    .await
-    .map_err(|error| NixError::Io(error.to_string()))?;
-    let duration = started.elapsed();
-    let outcome = match exit {
-        crate::logs::ChildExit::Exited(exit_status) if exit_status.success() => {
-            AtticPushOutcome::Pushed {
-                store_paths: store_paths.to_vec(),
-                duration,
-                log_summary: recorder.finish(),
-            }
-        },
-        crate::logs::ChildExit::Exited(exit_status) => AtticPushOutcome::Failed {
-            exit_code: exit_status.code(),
-            duration,
-            log_summary: recorder.finish(),
-        },
-        crate::logs::ChildExit::TimedOut => {
-            recorder.push_system_line(
-                &masker,
-                &format!("attic push timed out after {}s", attic.timeout.as_secs()),
-            );
-            AtticPushOutcome::TimedOut { duration, log_summary: recorder.finish() }
-        },
-    };
-
-    Ok(outcome)
-}
-
-fn validate_attic_identifier(kind: &'static str, value: &str) -> Result<(), NixError> {
-    let mut bytes = value.bytes();
-    let Some(first) = bytes.next() else {
-        return Err(NixError::AtticConfigError(format!("invalid attic {kind}: {value:?}")));
-    };
-    if !first.is_ascii_alphanumeric()
-        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
-        return Err(NixError::AtticConfigError(format!("invalid attic {kind}: {value:?}")));
-    }
-    Ok(())
-}
-
-fn render_attic_client_config(
-    server_name: &str,
-    server_url: &str,
-    token: &str,
-) -> Result<String, NixError> {
-    validate_attic_identifier("server name", server_name)?;
-    let url_rest =
-        server_url.strip_prefix("https://").or_else(|| server_url.strip_prefix("http://"));
-    let Some(host_and_path) = url_rest else {
-        return Err(NixError::AtticConfigError(format!(
-            "invalid attic server URL: {server_url:?}"
-        )));
-    };
-    if host_and_path.is_empty()
-        || server_url.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return Err(NixError::AtticConfigError(format!(
-            "invalid attic server URL: {server_url:?}"
-        )));
-    }
-    if token.is_empty() || token.bytes().any(|b| b.is_ascii_control()) {
-        return Err(NixError::AtticConfigError(
-            "attic token must be non-empty and contain no control characters".to_owned(),
-        ));
-    }
-    let escaped_url = serde_json::to_string(server_url)
-        .map_err(|error| NixError::AtticConfigError(error.to_string()))?;
-    let escaped_token = serde_json::to_string(token)
-        .map_err(|error| NixError::AtticConfigError(error.to_string()))?;
-    Ok(format!(
-        "default-server = \"{server_name}\"\n\n[servers.{server_name}]\n\
-         endpoint = {escaped_url}\ntoken = {escaped_token}\n"
-    ))
-}
-
-fn write_private_file(path: &std::path::Path, content: &[u8]) -> Result<(), NixError> {
-    #[cfg(unix)]
-    {
-        use std::io::Write as _;
-        use std::os::unix::fs::OpenOptionsExt as _;
-
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|error| NixError::AtticConfigError(error.to_string()))?;
-        file.write_all(content).map_err(|error| NixError::AtticConfigError(error.to_string()))?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, content).map_err(|error| NixError::AtticConfigError(error.to_string()))
-    }
-}
-
 fn format_nix_check_run_summary(
     job: &DiscoveredNixJob,
     status: NixBuildStatus,
@@ -1635,7 +1354,6 @@ mod tests {
                 crate::config::FlakeAttr::parse("packages.{system}.image").unwrap(),
             ],
             rebuild_outputs: vec![crate::config::FlakeAttr::parse("default").unwrap()],
-            attic_push_branches: vec![crate::config::BranchPattern::parse("main").unwrap()],
             eval_workers: None,
             max_memory_size_mib: None,
         };
@@ -1698,127 +1416,13 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn attic_push_gate_blocks_pull_requests_failures_and_unscoped_branches() {
-        let nix_cfg = crate::config::NixConfig {
-            attic_push_branches: vec![
-                crate::config::BranchPattern::parse("main").unwrap(),
-                crate::config::BranchPattern::parse("release/*").unwrap(),
-            ],
-            ..crate::config::NixConfig::default()
-        };
-        let attic = crate::nix::AtticPushConfig {
-            binary: "attic".to_owned(),
-            server_name: "homelab".to_owned(),
-            server_url: "http://attic.default.svc.cluster.local:8080".to_owned(),
-            cache_name: "main".to_owned(),
-            token: crate::secrets::SecretValue::new("attic-secret-token"),
-            token_allowed_branches: vec![crate::config::BranchPattern::parse("main").unwrap()],
-            timeout: std::time::Duration::from_secs(60),
-        };
-        let paths = vec!["/nix/store/abc-out".to_owned()];
-
-        assert_eq!(
-            crate::nix::evaluate_attic_push_gate(
-                false,
-                &crate::config::RunContext::push("refs/heads/main"),
-                &nix_cfg,
-                Some(&attic),
-                &paths,
-            )
-            .err(),
-            Some(crate::nix::AtticSkipReason::BuildFailed)
-        );
-        assert_eq!(
-            crate::nix::evaluate_attic_push_gate(
-                true,
-                &crate::config::RunContext::pull_request("refs/heads/main"),
-                &nix_cfg,
-                Some(&attic),
-                &paths,
-            )
-            .err(),
-            Some(crate::nix::AtticSkipReason::NotPushEvent)
-        );
-        assert_eq!(
-            crate::nix::evaluate_attic_push_gate(
-                true,
-                &crate::config::RunContext::push("refs/heads/feature"),
-                &nix_cfg,
-                Some(&attic),
-                &paths,
-            )
-            .err(),
-            Some(crate::nix::AtticSkipReason::BranchNotAllowedByConfig)
-        );
-        assert_eq!(
-            crate::nix::evaluate_attic_push_gate(
-                true,
-                &crate::config::RunContext::push("refs/heads/release/1.0"),
-                &nix_cfg,
-                Some(&attic),
-                &paths,
-            )
-            .err(),
-            Some(crate::nix::AtticSkipReason::BranchNotAllowedByToken)
-        );
-        assert!(
-            crate::nix::evaluate_attic_push_gate(
-                true,
-                &crate::config::RunContext::push("refs/heads/main"),
-                &nix_cfg,
-                Some(&attic),
-                &paths,
-            )
-            .is_ok()
-        );
-
-        let tag_nix_cfg = crate::config::NixConfig {
-            attic_push_branches: vec![crate::config::BranchPattern::parse("refs/tags/v*").unwrap()],
-            ..crate::config::NixConfig::default()
-        };
-        let tag_ctx = crate::config::RunContext::push("refs/tags/v1.0.0");
-        assert_eq!(tag_ctx.event, crate::config::TriggerEvent::Tag);
-        let mut attic = attic;
-        attic.token_allowed_branches = vec![crate::config::BranchPattern::parse("refs/*").unwrap()];
-        assert_eq!(
-            crate::nix::evaluate_attic_push_gate(
-                true,
-                &tag_ctx,
-                &tag_nix_cfg,
-                Some(&attic),
-                &paths,
-            )
-            .err(),
-            Some(crate::nix::AtticSkipReason::BranchNotAllowedByToken)
-        );
-        let tag_attic = crate::nix::AtticPushConfig {
-            token_allowed_branches: vec![
-                crate::config::BranchPattern::parse("refs/tags/v*").unwrap(),
-            ],
-            ..attic
-        };
-        assert!(
-            crate::nix::evaluate_attic_push_gate(
-                true,
-                &tag_ctx,
-                &tag_nix_cfg,
-                Some(&tag_attic),
-                &paths,
-            )
-            .is_ok()
-        );
-    }
-
     #[cfg(unix)]
     #[tokio::test]
-    async fn streams_eval_jobs_builds_and_attic_push_without_leaking_tokens() {
+    async fn streams_eval_jobs_and_builds_without_leaking_tokens() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let temp = crate::nix::TempDirGuard::create("garimpo-nix-fake").unwrap();
         let argv_log = temp.path().join("eval-argv.txt");
-        let attic_argv_log = temp.path().join("attic-argv.txt");
-        let attic_cfg_copy = temp.path().join("attic-cfg.txt");
 
         let fake_eval = temp.path().join("fake-nix-eval-jobs");
         let eval_script = format!(
@@ -1840,7 +1444,7 @@ mod tests {
         let nix_script = "#!/bin/sh\nset -eu\n\
              case \"$*\" in\n\
                *fake-broken.drv*)\n\
-                 echo 'error: assertion failed with token attic_push_secret_99' >&2\n\
+                 echo 'error: assertion failed with token build_secret_99' >&2\n\
                  exit 1\n\
                  ;;\n\
                *)\n\
@@ -1849,17 +1453,6 @@ mod tests {
              esac\n";
         std::fs::write(&fake_nix, nix_script).unwrap();
         std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-        let fake_attic = temp.path().join("fake-attic");
-        let attic_script = format!(
-            "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > '{}'\n\
-             cp \"$XDG_CONFIG_HOME/attic/config.toml\" '{}'\n\
-             echo 'pushing with token attic_push_secret_99' >&2\n",
-            attic_argv_log.display(),
-            attic_cfg_copy.display()
-        );
-        std::fs::write(&fake_attic, attic_script).unwrap();
-        std::fs::set_permissions(&fake_attic, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let limits =
             crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(8).unwrap()).unwrap();
@@ -1870,10 +1463,7 @@ mod tests {
         exec_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
         exec_cfg.nix_binary = fake_nix.display().to_string();
 
-        let nix_cfg = crate::config::NixConfig {
-            attic_push_branches: vec![crate::config::BranchPattern::parse("main").unwrap()],
-            ..crate::config::NixConfig::default()
-        };
+        let nix_cfg = crate::config::NixConfig::default();
         let reporter = crate::nix::MemoryEvalReporter::new();
 
         let eval = crate::nix::evaluate_flake(
@@ -1897,7 +1487,7 @@ mod tests {
         assert!(recorded_argv.contains("--workers\n3\n"));
         assert!(recorded_argv.contains("--max-memory-size\n2048\n"));
 
-        let secret = crate::secrets::SecretValue::new("attic_push_secret_99");
+        let secret = crate::secrets::SecretValue::new("build_secret_99");
         let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
         let sink = crate::logs::MemoryLogSink::new();
 
@@ -1925,40 +1515,7 @@ mod tests {
         assert!(!fail_build.summary_markdown.contains(secret.expose()));
         assert!(fail_build.summary_markdown.contains("[REDACTED]"));
 
-        let attic = crate::nix::AtticPushConfig {
-            binary: fake_attic.display().to_string(),
-            server_name: "homelab".to_owned(),
-            server_url: "http://attic.default.svc.cluster.local:8080".to_owned(),
-            cache_name: "main".to_owned(),
-            token: secret.clone(),
-            token_allowed_branches: vec![crate::config::BranchPattern::parse("main").unwrap()],
-            timeout: std::time::Duration::from_secs(30),
-        };
-        let attic_sink = crate::logs::MemoryLogSink::new();
-        let pushed = crate::nix::push_to_attic(
-            true,
-            &crate::config::RunContext::push("refs/heads/main"),
-            &nix_cfg,
-            Some(&attic),
-            &["/nix/store/fake-clippy-out".to_owned()],
-            &exec_cfg.runtime_env,
-            exec_cfg.log_budget,
-            &attic_sink,
-        )
-        .await
-        .unwrap();
-        assert!(matches!(pushed, crate::nix::AtticPushOutcome::Pushed { .. }));
-
-        let attic_argv = std::fs::read_to_string(&attic_argv_log).unwrap();
-        assert!(!attic_argv.contains(secret.expose()));
-        assert!(attic_argv.contains("homelab:main"));
-
-        let attic_cfg_contents = std::fs::read_to_string(&attic_cfg_copy).unwrap();
-        assert!(attic_cfg_contents.contains(secret.expose()));
-
-        let attic_logs = attic_sink.combined_text();
-        assert!(!attic_logs.contains(secret.expose()));
-        assert!(attic_logs.contains("[REDACTED]"));
+        assert!(!sink.combined_text().contains(secret.expose()));
     }
 
     #[test]

@@ -32,8 +32,6 @@ let
 
   isBlank = value: builtins.isString value && builtins.match "[[:space:]]*" value != null;
 
-  isCredName = matches "[a-z][a-z0-9-]*";
-
   isDiskPercent = value: builtins.isInt value && value >= 1 && value <= 99;
 
   isAbsoluteHostPath =
@@ -237,31 +235,6 @@ let
         description = "RUST_LOG filter level for garimpo-worker.";
       };
 
-      attic = {
-        endpoint = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          example = "https://attic.tail174781.ts.net";
-          description = "Optional Attic binary cache server endpoint URL.";
-        };
-
-        cache = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          example = "main";
-          description = "Optional Attic cache name.";
-        };
-
-        tokenFile = lib.mkOption {
-          type = lib.types.nullOr lib.types.str;
-          default = null;
-          example = "/run/secrets/attic-push-token";
-          description = ''
-            Absolute host path (outside /nix/store) to an Attic auth token file.
-          '';
-        };
-      };
-
       extraArgs = lib.mkOption {
         type = lib.types.listOf lib.types.str;
         default = [ ];
@@ -361,38 +334,6 @@ let
         assertion = cfg.tokenFile == null || isSecretPath cfg.tokenFile;
         message = ''
           services.garimpo-worker.tokenFile must be an absolute path outside
-          /nix/store so secrets are never copied into the world-readable store.
-        '';
-      }
-      {
-        assertion = cfg.attic.endpoint == null || isHttpUrl cfg.attic.endpoint;
-        message = ''
-          services.garimpo-worker.attic.endpoint must be an http:// or https://
-          URL without whitespace.
-        '';
-      }
-      {
-        assertion =
-          let
-            needsEndpoint = cfg.attic.cache != null || cfg.attic.tokenFile != null;
-          in
-          !needsEndpoint || cfg.attic.endpoint != null;
-        message = ''
-          services.garimpo-worker.attic.endpoint must be set when attic.cache or
-          attic.tokenFile is configured.
-        '';
-      }
-      {
-        assertion = cfg.attic.cache == null || isSafeIdentifier cfg.attic.cache;
-        message = ''
-          services.garimpo-worker.attic.cache must start with [A-Za-z0-9_] and
-          match [A-Za-z0-9_][A-Za-z0-9._-]*.
-        '';
-      }
-      {
-        assertion = cfg.attic.tokenFile == null || isSecretPath cfg.attic.tokenFile;
-        message = ''
-          services.garimpo-worker.attic.tokenFile must be an absolute path outside
           /nix/store so secrets are never copied into the world-readable store.
         '';
       }
@@ -654,43 +595,33 @@ let
       formatExport = envName: value: "export ${envName}=${lib.escapeShellArg value}";
       extraExportLines = lib.concatStringsSep "\n" (lib.mapAttrsToList formatExport extraExports);
 
-      mkTokenBlock =
-        credName: filePath:
-        assert lib.assertMsg (isCredName credName)
-          "mkLauncherScript: invalid credential name ${toString credName}";
+      tokenBlock =
         assert lib.assertMsg (
-          filePath == null || isSecretPath filePath
-        ) "mkLauncherScript: ${credName} filePath must be null or a secret host path";
-        let
-          varName = "${lib.replaceStrings [ "-" ] [ "_" ] credName}_file";
-          varRef = "$" + varName;
-          envVar = "GARIMPO_WORKER_${lib.toUpper varName}";
-          flag = "--${credName}-file";
-          label = "${lib.replaceStrings [ "-" ] [ " " ] credName} file";
-        in
-        if filePath == null then
+          cfg.tokenFile == null || isSecretPath cfg.tokenFile
+        ) "mkLauncherScript: tokenFile must be null or a secret host path";
+        if cfg.tokenFile == null then
           ""
         else if tokenMode == "systemd-credentials" then
           ''
             if [ -z "''${CREDENTIALS_DIRECTORY:-}" ] \
-              || [ ! -f "$CREDENTIALS_DIRECTORY/${credName}" ] \
-              || [ ! -r "$CREDENTIALS_DIRECTORY/${credName}" ] \
-              || [ ! -s "$CREDENTIALS_DIRECTORY/${credName}" ]; then
-              echo "garimpo-worker: missing systemd ${credName} credential" >&2
+              || [ ! -f "$CREDENTIALS_DIRECTORY/token" ] \
+              || [ ! -r "$CREDENTIALS_DIRECTORY/token" ] \
+              || [ ! -s "$CREDENTIALS_DIRECTORY/token" ]; then
+              echo "garimpo-worker: missing systemd token credential" >&2
               exit 1
             fi
-            export ${envVar}="$CREDENTIALS_DIRECTORY/${credName}"
-            args+=(${flag} "$CREDENTIALS_DIRECTORY/${credName}")
+            export GARIMPO_WORKER_TOKEN_FILE="$CREDENTIALS_DIRECTORY/token"
+            args+=(--token-file "$CREDENTIALS_DIRECTORY/token")
           ''
         else if tokenMode == "direct-file" then
           ''
-            ${varName}=${lib.escapeShellArg filePath}
-            if [ ! -f "${varRef}" ] || [ ! -r "${varRef}" ] || [ ! -s "${varRef}" ]; then
-              echo "garimpo-worker: ${label} missing, empty, or unreadable: ${varRef}" >&2
+            token_file=${lib.escapeShellArg cfg.tokenFile}
+            if [ ! -f "$token_file" ] || [ ! -r "$token_file" ] || [ ! -s "$token_file" ]; then
+              echo "garimpo-worker: token file missing, empty, or unreadable: $token_file" >&2
               exit 1
             fi
-            export ${envVar}="${varRef}"
-            args+=(${flag} "${varRef}")
+            export GARIMPO_WORKER_TOKEN_FILE="$token_file"
+            args+=(--token-file "$token_file")
           ''
         else
           throw "mkLauncherScript: unsupported tokenMode ${toString tokenMode}";
@@ -747,19 +678,7 @@ let
           '') cfg.labels}
         ''}
 
-        ${mkTokenBlock "token" cfg.tokenFile}
-
-        ${lib.optionalString (cfg.attic.endpoint != null) ''
-          export GARIMPO_WORKER_ATTIC_ENDPOINT=${lib.escapeShellArg cfg.attic.endpoint}
-          args+=(--attic-endpoint ${lib.escapeShellArg cfg.attic.endpoint})
-        ''}
-
-        ${lib.optionalString (cfg.attic.cache != null) ''
-          export GARIMPO_WORKER_ATTIC_CACHE=${lib.escapeShellArg cfg.attic.cache}
-          args+=(--attic-cache ${lib.escapeShellArg cfg.attic.cache})
-        ''}
-
-        ${mkTokenBlock "attic-token" cfg.attic.tokenFile}
+        ${tokenBlock}
 
         ${lib.optionalString (gatePath != null) ''
           export GARIMPO_WORKER_GATE_CMD=${lib.escapeShellArg gatePath}

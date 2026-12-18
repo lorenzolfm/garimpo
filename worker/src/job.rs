@@ -4409,13 +4409,24 @@ async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i
     unreachable!("release loop terminates within COMPLETE_ATTEMPTS iterations");
 }
 
+fn cache_push_target(assignment: &crate::proto::LeasedJobAssignment) -> Option<&str> {
+    let cache = assignment.cache_push_name.as_deref()?;
+    let project = assignment.project.as_ref()?;
+    let run = assignment.run.as_ref()?;
+    (project.enabled
+        && project.cache_name.as_deref() == Some(cache)
+        && run.trigger_event == i32::from(crate::proto::RunTriggerEvent::Push)
+        && run.ref_name.strip_prefix("refs/heads/") == Some(project.default_branch.as_str()))
+    .then_some(cache)
+}
+
 async fn run_with_backend<B: JobBackend>(
     context: &std::sync::Arc<crate::agent::Context>,
     mut assignment: crate::proto::LeasedJobAssignment,
     backend: B,
 ) {
     let clone_token = assignment.clone_token.take().map(crate::secrets::SecretValue::new);
-    let cache_push_name = assignment.cache_push_name.take();
+    let cache_push_name = cache_push_target(&assignment).map(str::to_owned);
     let lease_id = assignment.lease_id;
     let Some(job) = assignment.job.clone() else {
         tracing::error!(lease_id, "garimpo leased a job without the job; leaving it to expire");
@@ -5696,6 +5707,33 @@ mod tests {
             }),
             clone_token: None,
             cache_push_name: None,
+        }
+    }
+
+    #[test]
+    fn cache_upload_requires_a_matching_lease_target_and_default_branch_push() {
+        let mut assignment = test_assignment(1, 2, 3, &"a".repeat(40), None);
+        let project = assignment.project.as_mut().unwrap();
+        project.cache_name = Some("builds".to_owned());
+        project.default_branch = "trunk".to_owned();
+        assignment.run.as_mut().unwrap().ref_name = "refs/heads/trunk".to_owned();
+        assert_eq!(crate::job::cache_push_target(&assignment), None);
+        assignment.cache_push_name = Some("other".to_owned());
+        assert_eq!(crate::job::cache_push_target(&assignment), None);
+        assignment.cache_push_name = Some("builds".to_owned());
+        assert_eq!(crate::job::cache_push_target(&assignment), Some("builds"));
+
+        for (event, ref_name) in [
+            (crate::proto::RunTriggerEvent::PullRequest, "refs/heads/trunk"),
+            (crate::proto::RunTriggerEvent::PullRequest, "refs/pull/1/head"),
+            (crate::proto::RunTriggerEvent::Push, "refs/heads/main"),
+            (crate::proto::RunTriggerEvent::Push, "refs/tags/trunk"),
+            (crate::proto::RunTriggerEvent::Manual, "refs/heads/trunk"),
+        ] {
+            let run = assignment.run.as_mut().unwrap();
+            run.trigger_event = i32::from(event);
+            run.ref_name = ref_name.to_owned();
+            assert_eq!(crate::job::cache_push_target(&assignment), None);
         }
     }
 
