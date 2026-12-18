@@ -3430,7 +3430,7 @@ async fn null_project_mode_resolves_to_gate_and_prioritizes_ahead_of_shadow() {
 }
 
 #[tokio::test]
-async fn webhook_run_lookup_matches_project_head_ref_event_and_base() {
+async fn webhook_run_lookup_matches_non_cancelled_github_runs_by_project_and_head() {
     let setup = Setup::new().await;
     let declared = database::queries::ci_projects::DeclaredProjects::try_new(vec![
         declared_project("proj-a", "lorenzolfm", "proj-a", 4101).unwrap(),
@@ -3470,19 +3470,6 @@ async fn webhook_run_lookup_matches_project_head_ref_event_and_base() {
         ..push.clone()
     };
 
-    let create = async |input: &database::queries::ci_runs::CreateRunInput| {
-        let created = setup
-            .database
-            .write(async |connection| {
-                database::queries::ci_runs::create_run(connection, input).await
-            })
-            .await
-            .unwrap();
-        let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
-            panic!("expected Created");
-        };
-        run.run.id
-    };
     let lookup = async |input: &database::queries::ci_runs::CreateRunInput| {
         setup
             .database
@@ -3494,12 +3481,8 @@ async fn webhook_run_lookup_matches_project_head_ref_event_and_base() {
     };
 
     for input in [
-        database::queries::ci_runs::CreateRunInput { project_id: project_b, ..push.clone() },
-        database::queries::ci_runs::CreateRunInput { head_sha: sha_two, ..push.clone() },
-        database::queries::ci_runs::CreateRunInput {
-            ref_name: database::types::GitRefName::try_from("refs/heads/topic").unwrap(),
-            ..push.clone()
-        },
+        push.clone(),
+        pr.clone(),
         database::queries::ci_runs::CreateRunInput {
             trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
             ..push.clone()
@@ -3508,31 +3491,90 @@ async fn webhook_run_lookup_matches_project_head_ref_event_and_base() {
             trigger: database::queries::ci_runs::RunTrigger::Schedule { base_sha: None },
             ..push.clone()
         },
-        database::queries::ci_runs::CreateRunInput {
-            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: Some(base_sha) },
-            ..push.clone()
-        },
-        database::queries::ci_runs::CreateRunInput {
-            trigger: database::queries::ci_runs::RunTrigger::PullRequest {
-                pr_number,
-                base_sha: sha_two,
-            },
-            ..pr.clone()
-        },
     ] {
-        let id = create(&input).await;
-        assert_eq!(lookup(&input).await, input.trigger.event().is_github_webhook().then_some(id));
+        let direct = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::create_run(connection, &input).await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(direct, database::queries::ci_runs::CreateRunOutcome::Created(_)));
+        assert_eq!(lookup(&input).await, None);
         assert_eq!(lookup(&push).await, None);
         assert_eq!(lookup(&pr).await, None);
     }
-    let pr_id = create(&pr).await;
+    let ingest = async |input: &database::queries::ci_runs::CreateRunInput| {
+        let created = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::create_webhook_run(connection, input).await
+            })
+            .await
+            .unwrap();
+        let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
+            panic!("expected Created");
+        };
+        run.run.id
+    };
+    for input in [
+        database::queries::ci_runs::CreateRunInput { project_id: project_b, ..push.clone() },
+        database::queries::ci_runs::CreateRunInput { head_sha: sha_two, ..push.clone() },
+    ] {
+        let id = ingest(&input).await;
+        assert_eq!(lookup(&input).await, Some(id));
+        assert_eq!(lookup(&push).await, None);
+        assert_eq!(lookup(&pr).await, None);
+    }
+    let pr_id = ingest(&pr).await;
+    assert_eq!(lookup(&push).await, Some(pr_id));
     assert_eq!(lookup(&pr).await, Some(pr_id));
+
+    let cancel = async |run_id| {
+        let outcome = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::cancel_run(
+                    connection,
+                    run_id,
+                    database::types::RunCancelReason::UserRequested,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(outcome, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+    };
+    cancel(pr_id).await;
     assert_eq!(lookup(&push).await, None);
-    let push_id = create(&push).await;
-    assert_eq!(lookup(&push).await, Some(push_id));
-    let duplicate = create(&pr).await;
-    assert!(duplicate > pr_id);
-    assert_eq!(lookup(&pr).await, Some(pr_id));
+    let push_id = ingest(&push).await;
+    assert_eq!(lookup(&pr).await, Some(push_id));
+    cancel(push_id).await;
+    assert_eq!(lookup(&pr).await, None);
+    assert_eq!(lookup(&push).await, None);
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let legacy = client
+        .query(
+            "INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+               actor, state, version, created_at, updated_at
+             )
+             SELECT uuidv7(), project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+                    actor, 'pending', 1, created_at, updated_at
+             FROM runs WHERE id IN ($1, $2) ORDER BY id RETURNING id",
+            &[&*pr_id, &*push_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(legacy.len(), 2);
+    let first = database::types::RunId::try_from(legacy[0].get::<_, i64>(0)).unwrap();
+    let second = database::types::RunId::try_from(legacy[1].get::<_, i64>(0)).unwrap();
+    assert_eq!(lookup(&push).await, Some(first));
+    cancel(first).await;
+    assert_eq!(lookup(&pr).await, Some(second));
 }
 
 #[tokio::test]
@@ -3589,9 +3631,10 @@ async fn webhook_run_lookup_uses_covering_index() {
             "EXPLAIN SELECT id FROM runs
              WHERE project_id = $1
                AND head_sha = $2
-               AND trigger_event = 'push' AND ref_name = 'refs/heads/main'
-               AND base_sha IS NOT DISTINCT FROM NULL AND pr_number IS NOT DISTINCT FROM NULL
-             ORDER BY id ASC
+               AND trigger_event IN ('push', 'pull_request')
+               AND state <> 'cancelled'
+               AND webhook_role IS DISTINCT FROM 'independent'
+             ORDER BY webhook_role ASC, id ASC
              LIMIT 1",
             &[&*project_a, &target_sha],
         )
@@ -3599,8 +3642,8 @@ async fn webhook_run_lookup_uses_covering_index() {
         .unwrap();
     let plan: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
     assert!(
-        plan.iter().any(|line| line.contains("Index Only Scan using runs_by_webhook_context")),
-        "expected Index Only Scan using runs_by_webhook_context in:\n{}",
+        plan.iter().any(|line| line.contains("Index Only Scan using runs_by_project_head_sha")),
+        "expected Index Only Scan using runs_by_project_head_sha in:\n{}",
         plan.join("\n")
     );
 
@@ -3609,10 +3652,10 @@ async fn webhook_run_lookup_uses_covering_index() {
             "EXPLAIN (GENERIC_PLAN) SELECT id FROM runs
              WHERE project_id = $1::bigint
                AND head_sha = $2::git_commit
-               AND trigger_event = $3::run_trigger_event AND ref_name = $4::git_ref_name
-               AND base_sha IS NOT DISTINCT FROM $5::git_commit
-               AND pr_number IS NOT DISTINCT FROM $6::positive_integer
-             ORDER BY id ASC
+               AND trigger_event = ANY($3::run_trigger_event[])
+               AND state <> $4::run_state
+               AND webhook_role IS DISTINCT FROM $5::webhook_role
+             ORDER BY webhook_role ASC, id ASC
              LIMIT 1",
         )
         .await
@@ -3626,8 +3669,8 @@ async fn webhook_run_lookup_uses_covering_index() {
     assert!(
         generic_plan
             .iter()
-            .any(|line| line.contains("Index Only Scan using runs_by_webhook_context")),
-        "expected Index Only Scan using runs_by_webhook_context in generic plan:\n{}",
+            .any(|line| line.contains("Index Only Scan using runs_by_project_head_sha")),
+        "expected Index Only Scan using runs_by_project_head_sha in generic plan:\n{}",
         generic_plan.join("\n")
     );
 }

@@ -20,5 +20,6 @@ migrations = [
   "2026-12-17-080000-0000_rerun_succeeded_runs_and_jobs",
   "2026-12-17-220000-0000_job_step_when_status",
   "2026-12-18-040000-0000_cache_retention",
-  "2026-12-18-060000-0000_control_plane_admin_permissions",
+  "2026-12-18-080710-0000_webhook_commit_deduplication",
+  "2026-12-18-090000-0000_control_plane_admin_permissions",
 ]

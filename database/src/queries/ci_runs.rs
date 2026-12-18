@@ -1110,6 +1110,35 @@ pub async fn create_run(
     connection: &mut crate::WriteConnection<'_>,
     input: &CreateRunInput,
 ) -> Result<CreateRunOutcome, crate::Error> {
+    insert_run(connection, input, crate::types::WebhookRole::Independent).await
+}
+
+pub async fn create_webhook_run(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &CreateRunInput,
+) -> Result<CreateRunOutcome, crate::Error> {
+    assert!(input.trigger.event().is_github_webhook());
+    insert_run(connection, input, crate::types::WebhookRole::Primary).await.map_err(|error| {
+        match error {
+            crate::Error::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::UniqueViolation,
+                info,
+            )) if info.constraint_name() == Some("runs_one_webhook_per_commit") => {
+                crate::Error::Query(diesel::result::Error::DatabaseError(
+                    diesel::result::DatabaseErrorKind::SerializationFailure,
+                    info,
+                ))
+            },
+            other => other,
+        }
+    })
+}
+
+async fn insert_run(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &CreateRunInput,
+    webhook_role: crate::types::WebhookRole,
+) -> Result<CreateRunOutcome, crate::Error> {
     if matches!(input.trigger, RunTrigger::PullRequest { .. })
         && !input.ref_name.as_str().starts_with("refs/pull/")
     {
@@ -1148,6 +1177,7 @@ pub async fn create_run(
             crate::schema::runs::public_id.eq(run_public_id),
             crate::schema::runs::project_id.eq(input.project_id),
             crate::schema::runs::trigger_event.eq(input.trigger.event()),
+            crate::schema::runs::webhook_role.eq(Some(webhook_role)),
             crate::schema::runs::ref_name.eq(&input.ref_name),
             crate::schema::runs::head_sha.eq(&input.head_sha),
             crate::schema::runs::base_sha.eq(input.trigger.base_sha()),
@@ -1166,6 +1196,8 @@ pub async fn create_run(
         .get_one(connection)
         .await?;
     let run = RunRecord::from_row(run_row)?;
+    assert_eq!(run.project_id, input.project_id);
+    assert_eq!(run.head_sha, input.head_sha);
     let jobs = insert_queued_jobs(connection, run.id, &input.jobs).await?;
     notify_run_changed(connection, run.id).await?;
     Ok(CreateRunOutcome::Created(Box::new(RunWithJobs { run, jobs })))
@@ -1175,19 +1207,23 @@ pub async fn find_matching_webhook_run(
     connection: &mut crate::ReadConnection<'_>,
     input: &CreateRunInput,
 ) -> Result<Option<crate::types::RunId>, crate::Error> {
-    let event = input.trigger.event();
-    if !event.is_github_webhook() {
+    if !input.trigger.event().is_github_webhook() {
         return Ok(None);
     }
     let run_id: Option<crate::types::RunId> = crate::schema::runs::table
         .filter(crate::schema::runs::project_id.eq(input.project_id))
         .filter(crate::schema::runs::head_sha.eq(&input.head_sha))
-        .filter(crate::schema::runs::trigger_event.eq(event))
-        .filter(crate::schema::runs::ref_name.eq(&input.ref_name))
-        .filter(crate::schema::runs::base_sha.is_not_distinct_from(input.trigger.base_sha()))
-        .filter(crate::schema::runs::pr_number.is_not_distinct_from(input.trigger.pr_number()))
+        .filter(
+            crate::schema::runs::trigger_event
+                .eq_any(crate::types::RunTriggerEvent::GITHUB_WEBHOOK),
+        )
+        .filter(crate::schema::runs::state.ne(crate::types::RunState::Cancelled))
+        .filter(
+            crate::schema::runs::webhook_role
+                .is_distinct_from(Some(crate::types::WebhookRole::Independent)),
+        )
         .select(crate::schema::runs::id)
-        .order(crate::schema::runs::id.asc())
+        .order((crate::schema::runs::webhook_role.asc(), crate::schema::runs::id.asc()))
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?
         .into_iter()
@@ -1530,7 +1566,7 @@ async fn record_webhook_ref(
     run: &WebhookRunRef,
     event_ref: &str,
     source: &str,
-) -> Result<(), crate::Error> {
+) -> Result<bool, crate::Error> {
     let mut observed = vec![(source, Some(&run.head_sha))];
     if event_ref != source {
         observed.push((event_ref, None));
@@ -1572,14 +1608,17 @@ async fn record_webhook_ref(
             )
         })
         .collect();
-    if !additional_refs.is_empty() {
-        diesel::insert_into(crate::schema::github_run_refs::table)
-            .values(&additional_refs)
-            .on_conflict_do_nothing()
-            .execute_at_most(connection, additional_refs.len())
-            .await?;
+    if additional_refs.is_empty() {
+        assert_eq!(run.ref_name.as_str(), source);
+        return Ok(false);
     }
-    Ok(())
+    assert!(additional_refs.len() <= tips.len());
+    let added = diesel::insert_into(crate::schema::github_run_refs::table)
+        .values(&additional_refs)
+        .on_conflict_do_nothing()
+        .execute_at_most(connection, additional_refs.len())
+        .await?;
+    Ok(added == tips.len())
 }
 
 pub async fn observe_webhook_ref(
@@ -1610,7 +1649,7 @@ pub async fn observe_webhook_ref(
             None
         };
     let source = source_ref.or(remembered_source.as_deref()).unwrap_or(event_ref);
-    record_webhook_ref(connection, &replacing, event_ref, source).await?;
+    let all_refs_new_to_run = record_webhook_ref(connection, &replacing, event_ref, source).await?;
     let default_ref = format!("refs/heads/{}", &*replacing.default_branch);
     if source == default_ref {
         return Ok(Vec::new());
@@ -1656,7 +1695,11 @@ pub async fn observe_webhook_ref(
         .filter(crate::schema::runs::head_sha.ne(&replacing.head_sha))
         .filter(crate::schema::runs::id.eq_any(affected_runs))
         .filter(diesel::dsl::not(diesel::dsl::exists(protected_refs)))
-        .filter(crate::schema::runs::id.lt(replacing_run_id))
+        .filter(
+            all_refs_new_to_run
+                .into_sql::<diesel::sql_types::Bool>()
+                .or(crate::schema::runs::id.lt(replacing_run_id)),
+        )
         .filter(
             crate::schema::runs::trigger_event
                 .eq_any(crate::types::RunTriggerEvent::GITHUB_WEBHOOK),

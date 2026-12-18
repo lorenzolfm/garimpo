@@ -483,7 +483,7 @@ async fn mock_github_handler(
         } else {
             assert_eq!(auth, "Bearer ghs_installation_checks_write_token");
         }
-        if parsed["status"] == "in_progress" && parsed["name"] == "garimpo (push) / nix-eval" {
+        if parsed["status"] == "in_progress" && parsed["name"] == "garimpo / nix-eval" {
             drop(tokio::time::timeout(WAIT_MAX, state.in_progress_response.lock()).await.unwrap());
         }
         if parsed.get("status").and_then(serde_json::Value::as_str) == Some("in_progress")
@@ -1323,10 +1323,7 @@ async fn late_check_ids_reuse_pending_job_and_run_completions() {
         .filter(|req| req.path.contains("/check-runs/"))
         .map(|req| (req.body["name"].as_str().unwrap(), req.body["status"].as_str().unwrap()))
         .collect();
-    assert_eq!(
-        updates,
-        [("garimpo (push) / nix-eval", "completed"), ("garimpo (push) / all", "completed"),]
-    );
+    assert_eq!(updates, [("garimpo / nix-eval", "completed"), ("garimpo / all", "completed"),]);
 }
 
 #[tokio::test]
@@ -1423,8 +1420,8 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     assert_eq!(create_attempts.len(), 3, "expected 1 failed 502 + 1 aggregate 201 + 1 job 201");
     let created_names: Vec<&str> =
         create_attempts[1..].iter().filter_map(|req| req.body["name"].as_str()).collect();
-    assert!(created_names.contains(&"garimpo (push) / all"), "{created_names:?}");
-    assert!(created_names.contains(&"garimpo (push) / nix-eval"), "{created_names:?}");
+    assert!(created_names.contains(&"garimpo / all"), "{created_names:?}");
+    assert!(created_names.contains(&"garimpo / nix-eval"), "{created_names:?}");
     for req in &create_attempts[1..] {
         assert_eq!(req.body["head_sha"], head_sha);
         assert_eq!(req.body["status"], "queued");
@@ -1455,7 +1452,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
 
     let in_progress =
         wait_for_check_event(&harness.mock_state, "PATCH", "in_progress", &job_check_path).await;
-    assert_eq!(in_progress.body["name"], "garimpo (push) / nix-eval");
+    assert_eq!(in_progress.body["name"], "garimpo / nix-eval");
     assert_eq!(in_progress.body["details_url"], expected_details_url);
     assert!(in_progress.body["started_at"].as_str().is_some());
 
@@ -1500,7 +1497,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
 
     let completed_check =
         wait_for_check_event(&harness.mock_state, "PATCH", "completed", &job_check_path).await;
-    assert_eq!(completed_check.body["name"], "garimpo (push) / nix-eval");
+    assert_eq!(completed_check.body["name"], "garimpo / nix-eval");
     assert_eq!(completed_check.body["conclusion"], "success");
     assert_eq!(completed_check.body["details_url"], expected_details_url);
     assert!(completed_check.body["completed_at"].as_str().is_some());
@@ -1516,7 +1513,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
     );
     let completed_aggregate =
         wait_for_check_event(&harness.mock_state, "PATCH", "completed", &agg_check_path).await;
-    assert_eq!(completed_aggregate.body["name"], "garimpo (push) / all");
+    assert_eq!(completed_aggregate.body["name"], "garimpo / all");
     assert_eq!(completed_aggregate.body["conclusion"], "success");
 
     let failing_sha = "fedcba9876543210fedcba9876543210fedcba98";
@@ -1612,7 +1609,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
                         && req.body.get("head_sha").and_then(serde_json::Value::as_str)
                             == Some(failing_sha)
                         && req.body.get("name").and_then(serde_json::Value::as_str)
-                            == Some("garimpo (push) / nix-eval"))
+                            == Some("garimpo / nix-eval"))
                         || (req.method == "PATCH" && req.path == fail_job_path))
             });
             if let Some(req) = found {
@@ -1764,7 +1761,7 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                             && req.body.get("head_sha").and_then(serde_json::Value::as_str)
                                 == Some(sha_a)
                             && req.body.get("name").and_then(serde_json::Value::as_str)
-                                == Some("garimpo (push) / all")))
+                                == Some("garimpo / all")))
             });
             if saw_agg_in_progress {
                 break;
@@ -3633,6 +3630,7 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
     let first = deliver_webhook(&harness, "pull_request", pr_body.clone()).await;
     let first_run_id = accepted_run_id(&first);
     let first_job_id = first["job_id"].as_i64().unwrap();
+    assert_deduplicated(&push_commit(&harness, "main", head_sha).await, first_run_id);
     wait_for_check_event(
         &harness.mock_state,
         "POST",
@@ -3677,6 +3675,18 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
     let pr_replay_json: serde_json::Value = serde_json::from_slice(&pr_replay_resp).unwrap();
     assert_eq!(pr_replay_json["status"], "duplicate");
     assert_eq!(pr_replay_json["delivery_id"], "del-dedup-pr-1");
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let recorded = client
+        .query_one(
+            "SELECT deduplicated_run_id FROM github_webhook_deliveries
+             WHERE delivery_id = 'del-dedup-pr-1'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded.get::<_, i64>(0), first_run_id);
     assert_eq!(harness.count_runs(&mut control, project_id).await, 1);
 
     let queued = wait_for_check_event(
@@ -3877,13 +3887,19 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
             .as_i64()
             .unwrap();
     assert_ne!(push_after_id, prior_manual_id);
+    assert_deduplicated(
+        &synchronize_pull_request(&harness, 119, Some("topic"), sha_manual_before).await,
+        push_after_id,
+    );
     assert_eq!(harness.count_runs(&mut control, project_id).await, 4);
 
     let runs_before_concurrent = harness.count_runs(&mut control, project_id).await;
     for index in 0_u64..5 {
         let sha = format!("70f14630000000000000000000000000000001{index:02}");
-        let (first, second) =
-            tokio::join!(push_commit(&harness, "main", &sha), push_commit(&harness, "main", &sha),);
+        let (first, second) = tokio::join!(
+            push_commit(&harness, "main", &sha),
+            synchronize_pull_request(&harness, 120, Some("feature"), &sha),
+        );
         let (accepted, deduplicated) =
             if first["status"] == "accepted" { (first, second) } else { (second, first) };
         assert_deduplicated(&deduplicated, accepted_run_id(&accepted));
@@ -4171,7 +4187,24 @@ async fn newer_pull_request_commit_supersedes_its_queued_run() {
 }
 
 #[tokio::test]
-async fn pull_requests_sharing_a_commit_supersede_their_own_runs() {
+async fn moving_a_pr_to_an_existing_commit_supersedes_its_previous_head() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = harness.control_client().await;
+    harness.register_garimpo_project(&mut control).await;
+    let shared = "1".repeat(40);
+    let main = accepted_run_id(&push_commit(&harness, "main", &shared).await);
+    let previous = accepted_run_id(
+        &synchronize_pull_request(&harness, 1, Some("topic"), &"2".repeat(40)).await,
+    );
+    assert!(previous > main);
+    assert_deduplicated(&synchronize_pull_request(&harness, 1, Some("topic"), &shared).await, main);
+    assert_run_superseded(&mut control, previous).await;
+    assert_run_queued(&mut control, main).await;
+    wait_for_superseded_check(&harness, previous, main).await;
+}
+
+#[tokio::test]
+async fn shared_run_is_superseded_only_after_both_pull_requests_move() {
     let harness = WalkingHarness::start(false).await;
     let mut control = harness.control_client().await;
     harness.register_garimpo_project(&mut control).await;
@@ -4180,20 +4213,20 @@ async fn pull_requests_sharing_a_commit_supersede_their_own_runs() {
 
     let topic =
         accepted_run_id(&synchronize_pull_request(&harness, 1, Some("feat/one"), &first).await);
-    let other =
-        accepted_run_id(&synchronize_pull_request(&harness, 2, Some("feat/two"), &first).await);
-    let main = accepted_run_id(&push_commit(&harness, "main", &first).await);
+    assert_deduplicated(
+        &synchronize_pull_request(&harness, 2, Some("feat/two"), &first).await,
+        topic,
+    );
     let replacement =
         accepted_run_id(&synchronize_pull_request(&harness, 1, Some("feat/one"), &second).await);
-    assert_run_superseded(&mut control, topic).await;
-    assert_run_queued(&mut control, other).await;
+    assert_run_queued(&mut control, topic).await;
 
-    let next =
-        accepted_run_id(&synchronize_pull_request(&harness, 2, Some("feat/two"), &second).await);
-    assert_run_superseded(&mut control, other).await;
-    for queued in [replacement, next, main] {
-        assert_run_queued(&mut control, queued).await;
-    }
+    assert_deduplicated(
+        &synchronize_pull_request(&harness, 2, Some("feat/two"), &second).await,
+        replacement,
+    );
+    assert_run_superseded(&mut control, topic).await;
+    assert_run_queued(&mut control, replacement).await;
 }
 
 #[tokio::test]
@@ -4214,10 +4247,11 @@ async fn a_pull_request_remembers_its_source_branch_across_deliveries() {
     );
     assert_run_superseded(&mut control, moved).await;
 
-    let restored = synchronize_pull_request(&harness, 5, None, &first).await;
-    assert_deduplicated(&restored, original);
-    assert_run_queued(&mut control, original).await;
-    assert_run_queued(&mut control, next).await;
+    let restored = accepted_run_id(&synchronize_pull_request(&harness, 5, None, &first).await);
+    assert_ne!(restored, original);
+    assert_run_superseded(&mut control, original).await;
+    assert_run_queued(&mut control, restored).await;
+    assert_run_superseded(&mut control, next).await;
 }
 
 #[tokio::test]
@@ -4230,18 +4264,57 @@ async fn default_branch_runs_are_never_superseded() {
     let second = accepted_run_id(
         &synchronize_pull_request(&harness, 9, Some("main"), &"2".repeat(40)).await,
     );
-    let main = accepted_run_id(&push_commit(&harness, "main", &"2".repeat(40)).await);
+    assert_deduplicated(&push_commit(&harness, "main", &"2".repeat(40)).await, second);
     let third =
         accepted_run_id(&synchronize_pull_request(&harness, 9, None, &"3".repeat(40)).await);
     let fourth = accepted_run_id(&push_commit(&harness, "main", &"4".repeat(40)).await);
 
-    for run_id in [first, second, main, third, fourth] {
+    for run_id in [first, second, third, fourth] {
         assert_run_queued(&mut control, run_id).await;
     }
 }
 
 #[tokio::test]
-async fn returning_to_a_superseded_commit_requeues_its_run() {
+async fn a_cancelled_push_allows_a_fresh_pr_run_and_an_explicit_rerun() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = harness.control_client().await;
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    let sha = "9".repeat(40);
+    let original = accepted_run_id(&push_commit(&harness, "main", &sha).await);
+    control
+        .cancel_run(crate::proto::CancelRunRequest {
+            run_id: original,
+            reason: Some(crate::proto::cancel_run_request::Reason::UserRequested(())),
+        })
+        .await
+        .unwrap();
+    let replacement =
+        accepted_run_id(&synchronize_pull_request(&harness, 9, Some("topic"), &sha).await);
+    assert_ne!(replacement, original);
+    assert_deduplicated(&push_commit(&harness, "main", &sha).await, replacement);
+    control
+        .rerun_run(crate::proto::RerunRunRequest {
+            run_id: original,
+            mode: i32::from(crate::proto::RerunRunMode::All),
+        })
+        .await
+        .unwrap();
+    assert_run_queued(&mut control, original).await;
+    assert_run_queued(&mut control, replacement).await;
+    assert_deduplicated(&push_commit(&harness, "main", &sha).await, replacement);
+    control
+        .cancel_run(crate::proto::CancelRunRequest {
+            run_id: replacement,
+            reason: Some(crate::proto::cancel_run_request::Reason::UserRequested(())),
+        })
+        .await
+        .unwrap();
+    assert_deduplicated(&push_commit(&harness, "main", &sha).await, original);
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 2);
+}
+
+#[tokio::test]
+async fn returning_to_a_superseded_commit_creates_a_fresh_run() {
     let harness = WalkingHarness::start(false).await;
     let mut control = harness.control_client().await;
     let project_id = harness.register_garimpo_project(&mut control).await;
@@ -4255,18 +4328,21 @@ async fn returning_to_a_superseded_commit_requeues_its_run() {
     );
     assert_run_superseded(&mut control, original).await;
 
-    let restored = synchronize_pull_request(&harness, 8, Some("feat/reset"), &original_sha).await;
-    assert_deduplicated(&restored, original);
-    assert_run_queued(&mut control, original).await;
-    assert_run_queued(&mut control, replacement).await;
+    let restored = accepted_run_id(
+        &synchronize_pull_request(&harness, 8, Some("feat/reset"), &original_sha).await,
+    );
+    assert_ne!(restored, original);
+    assert_run_superseded(&mut control, original).await;
+    assert_run_superseded(&mut control, replacement).await;
+    assert_run_queued(&mut control, restored).await;
+    assert_deduplicated(&push_commit(&harness, "main", &original_sha).await, restored);
 
     let newest = accepted_run_id(
         &synchronize_pull_request(&harness, 8, Some("feat/reset"), &"7".repeat(40)).await,
     );
-    assert_run_superseded(&mut control, original).await;
-    assert_run_superseded(&mut control, replacement).await;
+    assert_run_queued(&mut control, restored).await;
     assert_run_queued(&mut control, newest).await;
-    assert_eq!(harness.count_runs(&mut control, project_id).await, 3);
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 4);
 }
 
 #[tokio::test]
@@ -4483,7 +4559,7 @@ async fn wait_for_completed_job_check(mock: &MockGithubState) -> RecordedRequest
                     && req.body["status"] == "completed"
                     && req.body["output"]["title"]
                         .as_str()
-                        .is_some_and(|title| title.starts_with("garimpo (push) / nix-eval"))
+                        .is_some_and(|title| title.starts_with("garimpo / nix-eval"))
             });
             if let Some(request) = found {
                 return request;
@@ -4688,11 +4764,13 @@ event = ["pull_request"]
     run_git_test_cmd(&author, &["add", "README.md"]);
     run_git_test_cmd(&author, &["commit", "-qm", "update docs"]);
     let head = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    run_git_test_cmd(&author, &["commit", "--allow-empty", "-qm", "distinct main commit"]);
+    let main_head = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
     run_git_test_cmd(&owner, &["clone", "-q", "--bare", author.to_str().unwrap(), "garimpo.git"]);
 
-    let push = |branch: &str, previous: &str| {
+    let push = |branch: &str, previous: &str, sha: &str| {
         let mut payload: serde_json::Value =
-            serde_json::from_slice(&push_payload(REPO_ID, "lorenzolfm", branch, &head)).unwrap();
+            serde_json::from_slice(&push_payload(REPO_ID, "lorenzolfm", branch, sha)).unwrap();
         payload["before"] = serde_json::json!(previous);
         deliver_webhook(&harness, "push", serde_json::to_vec(&payload).unwrap())
     };
@@ -4703,13 +4781,13 @@ event = ["pull_request"]
     let pr = deliver_webhook(&harness, "pull_request", serde_json::to_vec(&pr).unwrap());
     let pr = if pr_first {
         let pr = pr.await;
-        assert_ignored(&push("topic", &before).await);
+        assert_ignored(&push("topic", &before, &head).await);
         pr
     } else {
-        assert_ignored(&push("topic", &before).await);
+        assert_ignored(&push("topic", &before, &head).await);
         pr.await
     };
-    let main = push("main", &before).await;
+    let main = push("main", &before, &main_head).await;
     let socket = temp.join("s");
     let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&socket);
     let eval = temp.join("eval");
@@ -4752,6 +4830,11 @@ event = ["pull_request"]
         assert_eq!(history.state(), history_state, "{history:?}");
         if history_state == crate::proto::JobState::Failed {
             assert_eq!(history.exit_code, Some(1), "git diff detected the migration edit");
+            assert_eq!(run.state(), crate::proto::RunState::Failed);
+            assert_deduplicated(&push("main", &before, &head).await, run_id);
+            let unchanged =
+                control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+            assert_eq!(unchanged.run.unwrap().state(), crate::proto::RunState::Failed);
         }
         assert_eq!(
             result.jobs.iter().any(|job| job.name == "pr-only"),
@@ -4979,7 +5062,7 @@ async fn nix_daemon_infra_failure_after_attempts_limit_reports_infrastructure_fa
     let completed = wait_for_completed_job_check(&harness.mock_state).await;
     let title = completed.body["output"]["title"].as_str().unwrap();
     let summary = completed.body["output"]["summary"].as_str().unwrap();
-    assert_eq!(title, "garimpo (push) / nix-eval: infrastructure failure");
+    assert_eq!(title, "garimpo / nix-eval: infrastructure failure");
     assert!(summary.contains("Infrastructure failure"), "{summary}");
     assert!(summary.contains("Nix daemon disconnected"), "{summary}");
 
@@ -5049,10 +5132,7 @@ async fn failing_derivation_still_reports_failure_on_first_attempt() {
 
     let completed = wait_for_completed_job_check(&harness.mock_state).await;
     assert_eq!(completed.body["conclusion"], "failure");
-    assert_eq!(
-        completed.body["output"]["title"].as_str().unwrap(),
-        "garimpo (push) / nix-eval: failed"
-    );
+    assert_eq!(completed.body["output"]["title"].as_str().unwrap(), "garimpo / nix-eval: failed");
 
     let final_run =
         control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
@@ -5210,13 +5290,12 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         let check_completed = recorded.iter().any(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")
                 && req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("success")
-                && req.body["output"]["title"].as_str() == Some("garimpo (push) / check: passed")
+                && req.body["output"]["title"].as_str() == Some("garimpo / check: passed")
         });
         let run_completed = recorded.iter().any(|req| {
             req.body.get("status").and_then(serde_json::Value::as_str) == Some("completed")
                 && req.body.get("conclusion").and_then(serde_json::Value::as_str) == Some("success")
-                && req.body["output"]["title"].as_str()
-                    == Some("garimpo (push) / all: passed (2/2)")
+                && req.body["output"]["title"].as_str() == Some("garimpo / all: passed (2/2)")
         });
         if check_completed && run_completed {
             break;

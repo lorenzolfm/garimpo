@@ -320,6 +320,36 @@ impl_pg_enum!(RunTriggerEvent as "run_trigger_event" over RunTriggerEvent);
     Copy,
     PartialEq,
     Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::WebhookRole)]
+pub enum WebhookRole {
+    Primary,
+    Rerun,
+    Independent,
+}
+
+impl WebhookRole {
+    const ALL: &[Self] = &[Self::Primary, Self::Rerun, Self::Independent];
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Rerun => "rerun",
+            Self::Independent => "independent",
+        }
+    }
+}
+
+impl_pg_enum!(WebhookRole as "webhook_role" over WebhookRole);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
     PartialOrd,
     Ord,
     Hash,

@@ -788,22 +788,12 @@ pub const fn run_conclusion_for(
 }
 
 #[must_use]
-pub fn check_run_name(
-    event: database::types::RunTriggerEvent,
-    job_name: &database::types::JobName,
-) -> String {
-    let prefix = match event {
-        database::types::RunTriggerEvent::Push => "garimpo (push)",
-        database::types::RunTriggerEvent::PullRequest
-        | database::types::RunTriggerEvent::Manual
-        | database::types::RunTriggerEvent::Schedule
-        | database::types::RunTriggerEvent::Idle => "garimpo",
-    };
+pub fn check_run_name(job_name: &database::types::JobName) -> String {
     let name = match job_name.as_str() {
         "nix-flake-check" | "flake-check" => "nix flake check",
         other => other,
     };
-    format!("{prefix} / {name}")
+    format!("garimpo / {name}")
 }
 
 #[must_use]
@@ -852,7 +842,7 @@ pub fn run_check_run_output(
     if skipped > 0 {
         exceptions = format!("{exceptions}, {skipped} skipped");
     }
-    let name = check_run_name(context.run.trigger.event(), &AGGREGATE_JOB_NAME);
+    let name = check_run_name(&AGGREGATE_JOB_NAME);
     let mode = context.project.mode;
     let run_id = *context.run.id;
     let ref_name = context.run.ref_name.as_str();
@@ -1083,7 +1073,7 @@ pub fn queued_check_run_output_header(
     job_name: &database::types::JobName,
     run: &database::queries::ci_runs::RunRecord,
 ) -> (String, String) {
-    let name = check_run_name(run.trigger.event(), job_name);
+    let name = check_run_name(job_name);
     let run_id = *run.id;
     let ref_name = run.ref_name.as_str();
     let (title, raw_summary) = match mode {
@@ -1105,7 +1095,7 @@ pub fn queued_check_run_output_header(
 pub fn check_run_output_header(
     context: &database::queries::ci_runs::JobCheckContext,
 ) -> (String, String) {
-    let name = check_run_name(context.run.trigger.event(), &context.job.name);
+    let name = check_run_name(&context.job.name);
     let mode = context.project.mode;
     let run_id = *context.run.id;
     let ref_name = context.run.ref_name.as_str();
@@ -1937,9 +1927,14 @@ async fn ingest_github_webhook_inner(
                     project_id = *project.id,
                     run_id = *existing_run_id,
                     head_sha = create_input.head_sha.as_str(),
-                    "deduplicated GitHub webhook with matching trigger, ref, head and base"
+                    "deduplicated GitHub webhook for existing commit"
                 );
-                requeue_superseded_run(connection, existing_run_id).await?;
+                database::queries::github_webhook_deliveries::record_deduplication(
+                    connection,
+                    delivery_id_ref,
+                    existing_run_id,
+                )
+                .await?;
                 if sync_config {
                     enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
                 }
@@ -1956,7 +1951,8 @@ async fn ingest_github_webhook_inner(
                 ));
             }
 
-            let created = database::queries::ci_runs::create_run(connection, &create_input).await?;
+            let created =
+                database::queries::ci_runs::create_webhook_run(connection, &create_input).await?;
             let run_with_jobs = match created {
                 database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => {
                     run_with_jobs
@@ -2072,32 +2068,6 @@ async fn observe_webhook_ref(
         );
     }
     Ok(events)
-}
-
-async fn requeue_superseded_run(
-    connection: &mut database::WriteConnection<'_>,
-    run_id: database::types::RunId,
-) -> Result<(), database::Error> {
-    let Some(existing) = database::queries::ci_runs::get_run(connection, run_id).await? else {
-        unreachable!("run {} was found earlier in this serializable transaction", *run_id);
-    };
-    if !matches!(
-        existing.run.lifecycle,
-        database::queries::ci_runs::RunLifecycle::Cancelled {
-            reason: database::types::RunCancelReason::Superseded,
-            ..
-        }
-    ) {
-        return Ok(());
-    }
-    if let Some(job_id) = requeue_eligible_jobs(connection, run_id).await? {
-        tracing::info!(
-            run_id = *run_id,
-            job_id = *job_id,
-            "requeued superseded run because a ref points at its commit again"
-        );
-    }
-    Ok(())
 }
 
 async fn handle_check_rerun_in_tx(
@@ -2510,17 +2480,14 @@ mod tests {
 
     #[test]
     fn check_run_name_and_details_url_match_walking_skeleton() {
-        let pr = database::types::RunTriggerEvent::PullRequest;
-        let push = database::types::RunTriggerEvent::Push;
-        let idle = database::types::RunTriggerEvent::Idle;
         let job = |name: &str| database::types::JobName::try_from(name).unwrap();
-        assert_eq!(crate::github::check_run_name(pr, &job("nix-eval")), "garimpo / nix-eval");
+        assert_eq!(crate::github::check_run_name(&job("nix-eval")), "garimpo / nix-eval");
         assert_eq!(
-            crate::github::check_run_name(pr, &job("nix-flake-check")),
+            crate::github::check_run_name(&job("nix-flake-check")),
             "garimpo / nix flake check"
         );
-        assert_eq!(crate::github::check_run_name(push, &job("clippy")), "garimpo (push) / clippy");
-        assert_eq!(crate::github::check_run_name(idle, &job("fuzz")), "garimpo / fuzz");
+        assert_eq!(crate::github::check_run_name(&job("clippy")), "garimpo / clippy");
+        assert_eq!(crate::github::check_run_name(&job("fuzz")), "garimpo / fuzz");
         let run_id = database::types::RunId::try_from(42).unwrap();
         assert_eq!(
             crate::github::details_url("https://garimpo.tail174781.ts.net/", run_id),
@@ -2932,7 +2899,7 @@ mod tests {
             ],
         };
         let (title, summary, text) = crate::github::run_check_run_output(&context);
-        assert_eq!(title, "garimpo (push) / all: failed (1 timed out, 1/2 passed)");
+        assert_eq!(title, "garimpo / all: failed (1 timed out, 1/2 passed)");
         assert!(summary.contains("1 timed out"));
         let table = text.expect("terminal run includes table");
         assert!(table.len() <= crate::github::CHECK_RUN_OUTPUT_BYTES_MAX);
@@ -3130,26 +3097,28 @@ mod tests {
             .await
             .unwrap()
         };
-        let accepted = async |delivery: &str, git_ref: &str| {
-            let outcome = deliver(delivery, git_ref, "lorenzolfm").await;
-            let crate::github::IngestWebhookOutcome::Accepted(run) = outcome else {
-                panic!("expected accepted push for {git_ref}, got {outcome:?}");
-            };
-            let crate::ci_runs::GetRunOutcome::Found(detail) =
-                crate::ci_runs::get_run(&pool, run.run_id).await.unwrap()
-            else {
-                panic!("missing push run");
-            };
-            assert_eq!(detail.run.ref_name.as_str(), git_ref);
-            assert_eq!(detail.run.trigger.event(), database::types::RunTriggerEvent::Push);
-            run.run_id
+        let tag = deliver("main-tag", "refs/tags/main", "lorenzolfm").await;
+        let crate::github::IngestWebhookOutcome::Accepted(tag) = tag else {
+            panic!("expected accepted tag, got {tag:?}");
         };
-
-        let tag_id = accepted("main-tag", "refs/tags/main").await;
-        assert!(matches!(
-            deliver("repeat-tag", "refs/tags/main", "lorenzolfm").await,
-            crate::github::IngestWebhookOutcome::Deduplicated { run_id, .. } if run_id == tag_id
-        ));
+        let crate::ci_runs::GetRunOutcome::Found(detail) =
+            crate::ci_runs::get_run(&pool, tag.run_id).await.unwrap()
+        else {
+            panic!("missing tag run");
+        };
+        assert_eq!(detail.run.ref_name.as_str(), "refs/tags/main");
+        assert_eq!(detail.run.trigger.event(), database::types::RunTriggerEvent::Push);
+        let deduplicated = async |delivery: &str, git_ref: &str| {
+            let outcome = deliver(delivery, git_ref, "lorenzolfm").await;
+            assert_eq!(
+                outcome,
+                crate::github::IngestWebhookOutcome::Deduplicated {
+                    delivery_id: delivery.to_owned(),
+                    run_id: tag.run_id,
+                },
+            );
+        };
+        deduplicated("repeat-tag", "refs/tags/main").await;
         assert!(!sync_pending().await);
         let trusted_push = async || {
             pool.read(async |connection| {
@@ -3210,12 +3179,12 @@ memory_mib = 512
             .unwrap();
         };
         save_config(synced_toml).await;
-        accepted("release-tag", "refs/tags/v1").await;
+        deduplicated("release-tag", "refs/tags/v1").await;
         assert!(matches!(
             deliver("untrusted-release", "refs/heads/release/1.2", "outsider").await,
             crate::github::IngestWebhookOutcome::Rejected { .. }
         ));
-        accepted("release-branch", "refs/heads/release/1.2").await;
+        deduplicated("release-branch", "refs/heads/release/1.2").await;
         assert!(matches!(
             deliver("unmatched-tag", "refs/tags/nightly", "lorenzolfm").await,
             crate::github::IngestWebhookOutcome::Ignored { .. }
@@ -3236,14 +3205,14 @@ memory_mib = 512
         let ci_override = "[[steps]]\nname = 'check'\ncommand = 'true'\n";
         save_config(synced_toml).await;
         setup_webhook_project(&pool, "garimpo", "garimpo", 100, Some(ci_override)).await;
-        accepted("ci-override", "refs/heads/release/3").await;
+        deduplicated("ci-override", "refs/heads/release/3").await;
         let restricted = synced_toml.replace("release/*", "staging/*");
         setup_webhook_project(&pool, "garimpo", "garimpo", 100, Some(&restricted)).await;
         assert!(matches!(
             deliver("override-denied", "refs/heads/release/4", "lorenzolfm").await,
             crate::github::IngestWebhookOutcome::Ignored { .. }
         ));
-        accepted("override-allowed", "refs/heads/staging/4").await;
+        deduplicated("override-allowed", "refs/heads/staging/4").await;
         for (delivery, config) in
             [("invalid", "[triggers"), ("foreign", &synced_toml.replace("lorenzolfm/", "someone/"))]
         {
@@ -3254,7 +3223,7 @@ memory_mib = 512
             ));
         }
         assert!(!sync_pending().await);
-        assert_ne!(accepted("default-branch", "refs/heads/main").await, tag_id);
+        deduplicated("default-branch", "refs/heads/main").await;
         assert!(sync_pending().await);
     }
 

@@ -13,7 +13,7 @@ in both this repository and `lorenzolfm/homelab` to catch additions since this l
   links, webhook URL and credentials in homelab. Verify delivery on an installed repository.
 - [ ] Coordinate `features/src/github.rs` with rulesets and branch protection on every enrolled
   repository. Verify the new PR aggregate check from the expected App before retiring
-  `garimpo / all`. Check per-job names and the separate `garimpo (push) / all` on main.
+  `garimpo / all`. Check aggregate and per-job names on both pushes and pull requests.
   The `github` Actions workflow in `.github/workflows/ci.yml` has its own display name.
 
 ## Builds and clients

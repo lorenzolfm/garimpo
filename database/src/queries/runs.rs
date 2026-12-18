@@ -164,6 +164,7 @@ pub async fn insert_run(
             crate::schema::runs::public_id.eq(public_id),
             crate::schema::runs::project_id.eq(input.project_id),
             crate::schema::runs::trigger_event.eq(input.trigger_event),
+            crate::schema::runs::webhook_role.eq(Some(crate::types::WebhookRole::Independent)),
             crate::schema::runs::ref_name.eq(&input.ref_name),
             crate::schema::runs::head_sha.eq(input.head_sha),
             crate::schema::runs::base_sha.eq(input.base_sha),
