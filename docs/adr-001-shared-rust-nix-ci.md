@@ -8,8 +8,8 @@
 
 > **Garimpo today.** This proposal records the shared CI design from December 2026.
 > Garimpo now runs PR checks and [hosts its own signed Nix cache](worker.md#binary-cache-uploads).
-> Only successful builds on pushes to the project's default branch can populate it. The job
-> lease authorizes the worker to upload missing paths. The GitHub-hosted fallback in
+> CI workers upload missing paths only after a successful job on a push to the project's
+> default branch. The job lease names the cache. The GitHub-hosted fallback in
 > [ci.yml](../.github/workflows/ci.yml) caches the Nix store separately. Attic references
 > below describe Homelab infrastructure, other repositories, and the shared CI prototype.
 
@@ -103,10 +103,10 @@ Inspected directly from `main` worktrees under `~/Projects/misc/{elo,serialmint,
 
 #### Why Not Option 3 (Custom `nix-fast-build` Daemon in `garimpo`)?
 `garimpo` is well-engineered for its actual job: **booked-slot, zero-egress (`garimpo-job-deny`) nightly fuzzing and full mutation sweeps** (Issue #3). Turning `garimpo` into a full PR CI engine creates three concrete problems:
-1. **Conflicts with batch job isolation.** Garimpo blocks all network traffic, including DNS,
-   for batch runner pods. The proposed PR workflows need access to GitHub, Nix substituters,
-   RustSec, and Docker/GHCR. Garimpo's current CI workers use a separate gRPC connection
-   to upload build outputs without opening network access for batch pods.
+1. **Conflicts with batch job isolation.** The batch runner's Kubernetes network policy
+   blocks all traffic, including DNS. The proposed PR workflows need access to GitHub,
+   Nix substituters, RustSec, and Docker/GHCR. Garimpo's current CI workers upload build
+   outputs over their existing gRPC connection without opening network access for batch pods.
 2. **Still doesn't eliminate GitHub Actions.** External fork PRs, Docker smoke tests, GHCR publish, `nixpkgs` auto-PRs, and `lune`'s macOS/iOS builds still stay on GHA, leaving two CI systems to maintain.
 3. **High opportunity cost.** Re-implementing GitHub App token rotation, webhook dedup/retry, merge-ref checkout, force-push Job cancellation, Check Run chunking, and re-run triggers delays fast PR CI by weeks and saddles a solo maintainer with a custom CI control plane.
 

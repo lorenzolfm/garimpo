@@ -4,23 +4,30 @@
 
 ## Binary cache uploads
 
-Garimpo hosts and signs its own Nix binary cache. Set `CACHE_DIR` on the server and choose a
-`cache` for the project in [projects.toml](gitops-runbook.md#field-reference). Use `cache = ""`
-to disable uploads for a project that inherits a default cache. Set `CACHE_SOCKET` on the
-server to serve the cache over HTTP.
+Garimpo hosts and signs its own Nix binary cache. Set `CACHE_DIR` on the server to enable
+storage. Set `CACHE_SOCKET` if you also want to serve the cache over HTTP.
 
-Only pushes to the project's default branch qualify. Garimpo authorizes uploads by naming
-the cache in the job lease. Pull requests (even from trusted authors), pushes to other
-branches, and batch jobs receive no cache target. Local runs have no lease and skip uploads.
+In [projects.toml](gitops-runbook.md#field-reference), set `cache` under `[defaults]` or
+for an individual project. Use `cache = ""` under `[[projects]]` to opt out of an inherited
+cache.
 
-The worker checks the lease against the job, project, and ref. Once Garimpo accepts the job
-as successful, the worker queries the cache for missing paths in the Nix output closure
-and streams only those paths over its existing gRPC connection. No separate cache token or
-worker-side endpoint is needed. Upload failures appear in the worker log and leave the job
-successful.
+Garimpo authorizes the worker to attempt an upload by setting `cache_push_name` in the
+job lease. Only pushes to an enabled project's default branch qualify. Pull requests
+(even from trusted authors), tags, other branches, and batch jobs receive no upload target.
+Local runs have no lease and skip uploads.
 
-When upgrading, remove old cache upload settings from `ci.toml`, inline CI overrides, and
-NixOS or nix-darwin worker configurations. The worker rejects unknown CI fields.
+The worker checks the lease against the job, run, project, and ref. The upload target must
+match the project's configured cache. Once Garimpo accepts the job as successful, the
+worker looks for Nix outputs. If it finds any, it queries Garimpo for missing paths in
+their closure and streams those paths over its existing gRPC connection.
+Garimpo [checks access on each request](security-policy.md#garimpo-cache-uploads).
+The worker needs no separate cache token or endpoint. An upload failure appears in the
+worker log and leaves the job successful.
+
+Before upgrading from Attic, remove the branch allowlist from `[nix]` in `ci.toml` and any
+inline CI overrides in `config_override_toml`. The worker rejects unknown fields. Remove
+the entire Attic option group under `services.garimpo-worker` before evaluating the updated
+NixOS or nix-darwin module.
 
 ## Container image (`.#workerImage`)
 

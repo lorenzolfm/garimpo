@@ -57,8 +57,8 @@ Two separate capacity questions sit outside the core `homelab-2` PR CI build-out
 
 ## 3. Part A: `nixos` Desktop Policy & Off-Hours `garimpo` Worker
 
-Garimpo's [Nix binary cache](worker.md#binary-cache-uploads) accepts outputs from successful
-builds on pushes to the project's default branch. The job lease authorizes the upload.
+CI workers upload to [Garimpo's Nix cache](worker.md#binary-cache-uploads) only after a
+successful job on a push to the project's default branch. The job lease names the cache.
 The off-hours fuzzing and mutation jobs proposed here receive no cache target. The Attic
 configuration in Part B belongs to `lune`'s separate multi-architecture workflow.
 

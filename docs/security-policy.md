@@ -58,14 +58,18 @@ branch can grant a worker a cache target in its [job lease](worker.md#binary-cac
 Pull requests never qualify, even from trusted authors. Neither a self-hosted runner label
 nor a workflow secret grants write access.
 
-For both `QueryMissingPaths` and `UploadNar`, Garimpo verifies that the requesting worker
-completed the job successfully, the run still qualifies, and the requested cache matches
-the project's configuration. Keep cache signing keys and upload credentials out of job
-environments.
+The lease tells the worker which cache to use. For both `QueryMissingPaths` and `UploadNar`,
+Garimpo authenticates the worker and looks up the job by ID. It checks that this worker
+completed the job successfully and that the push and cache name still match the enabled
+project's current settings. Disabling the project or changing its cache can therefore
+prevent an upload after the lease was issued. Keep signing keys and worker credentials
+out of job environments.
 
 Garimpo workers upload over their existing gRPC connection. The Attic network rules below
 cover Homelab GitHub Actions runners for repositories that use that separate service.
-For those repositories, keep PR access read-only and restrict writes to pushes to `main`.
+For those repositories, keep PR access read-only. Scope write credentials to the target
+cache and pass them only to the publishing step on pushes to `main`. Never inject them
+into the runner pod at startup.
 
 ---
 
