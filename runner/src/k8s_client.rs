@@ -738,8 +738,7 @@ impl crate::spec::Runner for K8sClient {
             self.config.namespace,
             crate::k8s_manifest::RUNNER_CONTAINER_NAME,
         );
-        let (status, body) =
-            self.send_request(http::Method::GET, &path, "text/plain", None).await?;
+        let (status, body) = self.send_request(http::Method::GET, &path, "*/*", None).await?;
         if status == http::StatusCode::BAD_REQUEST && !pod_terminal {
             return Ok(crate::spec::LogChunk {
                 bytes: Vec::new(),
