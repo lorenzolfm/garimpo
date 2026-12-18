@@ -47,6 +47,9 @@ function makeJob(overrides) {
     exitCode: overrides.state === "succeeded" ? 0 : overrides.state === "failed" ? 1 : null,
     summary: null,
     leaseExpiresAt: null,
+    createdAt: "2026-12-16T10:00:00.000Z",
+    updatedAt: null,
+    dependsOn: [],
     startedAt: "2026-12-16T10:00:05.000Z",
     finishedAt:
       overrides.state === "running" || overrides.state === "queued"
