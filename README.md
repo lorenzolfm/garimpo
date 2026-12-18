@@ -33,7 +33,7 @@ Adding a repository to `garimpo` takes two steps — and configuration always st
 
 Garimpo runs CI for trusted pushes to the project's default branch and for non-draft PRs when
 they open, reopen, receive a new head commit, or are marked ready for review. After changing a PR's
-target branch, reopen the PR or push a new commit to get a check against the current target.
+target branch, push a new commit to get a check against the current target.
 
 Trusted tag pushes also start CI by default. To limit tags or enable additional branches, add a
 `[triggers]` table to the project's `garimpo.toml` on the default branch.
@@ -62,11 +62,21 @@ to run after at least one dependency fails, or `"always"` to run after all depen
 regardless of outcome. A skipped failure hook does not trigger another failure hook. Branch and
 event filters still apply to the step and its dependencies.
 
-Pull requests report the aggregate check `garimpo / all`. Branch and tag pushes report
-`garimpo (push) / all`. Use the PR check for pull request rules. If two PRs share a head commit,
-the linked run shows the PR ref, and its `GetRun` response includes the base SHA. History steps
+Pushes and pull requests share one run and one set of GitHub checks per project and head commit.
+Use `garimpo / all` for the aggregate check. If a run fails, use the rerun button to retry it.
+If the only run was cancelled, the next eligible delivery starts a fresh run. Later deliveries
+reuse that replacement even if you rerun the original. Manual and scheduled runs stay independent,
+as do runs requested directly through the API.
+
+The first eligible delivery determines the ref, event filters and comparison base. History steps
 receive the PR target SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch or tag
-has no previous tip.
+has no previous tip. If a push runs first, a later PR at that commit skips PR-only steps and
+keeps the push's base. This also applies to tags. A tag pushed after a PR at the same commit
+won't run tag-only steps. Put required checks in steps that run for every eligible event.
+
+If your integrations watch `garimpo (push) / all`, switch them to `garimpo / all`. Completed
+checks from older versions keep their original names. Push a new commit if a PR reuses an old
+push run and the required check is missing.
 
 See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` reference and machine enrollment commands.
 

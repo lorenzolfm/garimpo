@@ -55,11 +55,11 @@ const FIXTURES: &str = "
     FROM projects;
     INSERT INTO runs (
       public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state,
-      cancel_reason, version, created_at, started_at, finished_at, updated_at
+      cancel_reason, version, created_at, started_at, finished_at, updated_at, webhook_role
     )
     SELECT
       uuidv7(), id, 'push', 'refs/heads/main', repeat('a', 40), NULL, NULL, 'lorenzolfm',
-      'pending', NULL, 1, '2026-12-12 12:05:00+00', NULL, NULL, '2026-12-12 12:05:00+00'
+      'pending', NULL, 1, '2026-12-12 12:05:00+00', NULL, NULL, '2026-12-12 12:05:00+00', 'primary'
     FROM projects;
     INSERT INTO jobs (
       public_id, run_id, target_id, name, kind, depends_on, required_arch, required_labels,
@@ -77,6 +77,50 @@ const FIXTURES: &str = "
     FROM jobs";
 
 const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
+    (
+        "two webhook runs claiming the same project and commit",
+        "INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+           actor, state, version, created_at, updated_at, webhook_role
+         )
+         SELECT uuidv7(), project_id, 'pull_request', 'refs/pull/1/head', head_sha,
+                repeat('b', 40), 1, actor, 'pending', 1, created_at, updated_at, 'primary'
+         FROM runs",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
+        "a manual run claiming a webhook commit",
+        "INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+           version, created_at, updated_at, webhook_role
+         )
+         SELECT uuidv7(), project_id, 'manual', ref_name, repeat('c', 40), actor, 'pending',
+                1, created_at, updated_at, 'primary' FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "releasing a webhook claim without reopening a cancelled run",
+        "UPDATE runs SET webhook_role = NULL",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "creating a run as an explicit rerun",
+        "INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+           version, created_at, updated_at, webhook_role
+         )
+         SELECT uuidv7(), project_id, 'push', ref_name, head_sha, actor, 'pending',
+                1, created_at, updated_at, 'rerun' FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "recording an ignored event as deduplicated",
+        "INSERT INTO github_webhook_deliveries (
+           delivery_id, event_name, received_at, deduplicated_run_id
+         )
+         SELECT 'hello', 'ping', created_at, id FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
     (
         "pull request with both a branch and an independent head",
         "INSERT INTO github_ref_heads (project_id, ref_name, source_ref, head_sha)
