@@ -5,14 +5,10 @@ export type CargoTiming = {
   command: string;
   seconds: number;
   external: number;
-  rebuilt: boolean;
+  restoreId: number | null;
 };
 
-type Build = {
-  restored: boolean;
-  command: string;
-  external: number;
-};
+type Build = Pick<CargoTiming, "restoreId" | "command" | "external">;
 
 const MAX_CHARS = 2 * 1024 * 1024;
 const MAX_LINE = 4096;
@@ -27,9 +23,43 @@ const CRATE = /^(?:Compiling|Checking) [\w-]+ v\d+\.\d+\.\d+[\w.+-]*(?: \((.+)\)
 const FINISHED =
   /^Finished `[^`]+` profile \[[^\]]+\] target\(s\) in (?:(\d{1,5})m )?(\d{1,6}(?:\.\d+)?)s$/;
 
+export function hasCacheMiss(timing: CargoTiming): boolean {
+  return timing.restoreId !== null && timing.external > 0;
+}
+
+type PackageGroup = Omit<CargoTiming, "restoreId"> & { commands: number };
+
+export function perPackageMisses(timings: CargoTiming[]): PackageGroup[] {
+  const groups = new Map<string, PackageGroup>();
+  for (const timing of timings) {
+    if (timing.restoreId === null) continue;
+    const args = timing.command.split(" -- ", 1)[0];
+    const packages = args.match(/ (?:-p |--package[ =])[\w-]+(?= |$)/g);
+    if (packages?.length !== 1) continue;
+    const pattern = timing.command.replace(packages[0], " -p <crate>");
+    const key = `${timing.restoreId}:${pattern}`;
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        derivation: timing.derivation,
+        command: pattern,
+        commands: 0,
+        external: 0,
+        seconds: 0,
+      };
+      groups.set(key, group);
+    }
+    group.commands++;
+    group.external += timing.external;
+    group.seconds += timing.seconds;
+  }
+  return [...groups.values()].filter((group) => group.commands > 1 && group.external > 0);
+}
+
 export class CargoLog {
   #remaining = MAX_CHARS;
   #completed = 0;
+  #restores = 0;
   #tails = new Map<LogSegment["stream"], string>();
   #builds = new Map<string, Build>();
 
@@ -75,7 +105,7 @@ export class CargoLog {
         this.#tails.clear();
         const command = WORKER_COMMAND.exec(line);
         if (command) {
-          this.#builds.set("", { restored: false, command: command[1], external: 0 });
+          this.#builds.set("", { restoreId: null, command: command[1], external: 0 });
         }
       }
       return;
@@ -92,15 +122,15 @@ export class CargoLog {
     if (!build && this.#builds.size >= MAX_BUILDS) return;
 
     if (RESTORE.test(body)) {
-      const restored = !/(?:^|-)deps(?:-|$)/.test(derivation);
-      this.#builds.set(derivation, { restored, command: "cargo", external: 0 });
+      const restoreId = /(?:^|-)deps(?:-|$)/.test(derivation) ? null : ++this.#restores;
+      this.#builds.set(derivation, { restoreId, command: "cargo", external: 0 });
       return;
     }
 
-    const restored = build?.restored ?? false;
+    const restoreId = build?.restoreId ?? null;
     const command = COMMAND.exec(body);
     if (command) {
-      this.#builds.set(derivation, { restored, command: command[1], external: 0 });
+      this.#builds.set(derivation, { restoreId, command: command[1], external: 0 });
       return;
     }
 
@@ -108,7 +138,7 @@ export class CargoLog {
     if (crate) {
       if (!crate[1] || /^(?:https?|ssh|git):\/\//.test(crate[1])) {
         if (build) build.external++;
-        else this.#builds.set(derivation, { restored, command: "cargo", external: 1 });
+        else this.#builds.set(derivation, { restoreId, command: "cargo", external: 1 });
       }
       return;
     }
@@ -116,8 +146,8 @@ export class CargoLog {
     const finished = FINISHED.exec(body);
     if (!finished && !body.startsWith("error: could not compile ")) return;
 
-    if (restored) {
-      this.#builds.set(derivation, { restored, command: "cargo", external: 0 });
+    if (restoreId !== null) {
+      this.#builds.set(derivation, { restoreId, command: "cargo", external: 0 });
     } else {
       this.#builds.delete(derivation);
     }
@@ -129,7 +159,7 @@ export class CargoLog {
       command: build?.command ?? "cargo",
       seconds: Number(finished[1] ?? 0) * 60 + Number(finished[2]),
       external,
-      rebuilt: restored && external > 0,
+      restoreId,
     };
   }
 }
