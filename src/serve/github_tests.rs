@@ -3844,6 +3844,8 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
         assert_deduplicated(&deduplicated, accepted_run_id(&accepted));
     }
     assert_eq!(harness.count_runs(&mut control, project_id).await, runs_before_concurrent + 5);
+    assert_run_queued(&mut control, prior_manual_id).await;
+    assert_run_queued(&mut control, push_after_id).await;
 }
 
 #[tokio::test]
@@ -4063,24 +4065,28 @@ async fn assert_run_superseded(control: &mut ControlClient, run_id: i64) {
     }
 }
 
-async fn wait_for_superseded_check(harness: &WalkingHarness, run_id: i64, replacing_run_id: i64) {
+async fn wait_for_superseded_checks(harness: &WalkingHarness, run_id: i64, replacing_run_id: i64) {
     let details_url = format!("{DETAILS_BASE}/runs/{run_id}");
-    let completed = tokio::time::timeout(WAIT_MAX, async {
-        loop {
-            let found = harness.mock_state.recorded().await.into_iter().find(|request| {
-                request.body["status"] == "completed" && request.body["details_url"] == details_url
-            });
-            if let Some(request) = found {
-                return request;
+    for name in ["garimpo / all", "garimpo / nix-eval"] {
+        let completed = tokio::time::timeout(WAIT_MAX, async {
+            loop {
+                let found = harness.mock_state.recorded().await.into_iter().find(|request| {
+                    request.body["status"] == "completed"
+                        && request.body["details_url"] == details_url
+                        && request.body["name"] == name
+                });
+                if let Some(request) = found {
+                    return request;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("run {run_id} never completed its Check Run"));
-    assert_eq!(completed.body["conclusion"], "cancelled");
-    let summary = completed.body["output"]["summary"].as_str().unwrap();
-    assert!(summary.contains(&format!("Superseded by run #{replacing_run_id}")), "{summary}");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("run {run_id} never completed {name}"));
+        assert_eq!(completed.body["conclusion"], "cancelled");
+        let summary = completed.body["output"]["summary"].as_str().unwrap();
+        assert!(summary.contains(&format!("Superseded by run #{replacing_run_id}")), "{summary}");
+    }
 }
 
 #[tokio::test]
@@ -4103,7 +4109,7 @@ async fn newer_pull_request_commit_supersedes_its_queued_run() {
         &synchronize_pull_request(&harness, 5, Some("feat/pr-5"), &commits[1]).await,
     );
     assert_run_superseded(&mut control, pr_run).await;
-    wait_for_superseded_check(&harness, pr_run, next_pr).await;
+    wait_for_superseded_checks(&harness, pr_run, next_pr).await;
     assert_ignored(&push_commit(&harness, "feat/pr-5", &commits[1]).await);
     assert_run_queued(&mut control, next_pr).await;
 
@@ -4111,7 +4117,7 @@ async fn newer_pull_request_commit_supersedes_its_queued_run() {
         &synchronize_pull_request(&harness, 5, Some("feat/pr-5"), &commits[2]).await,
     );
     assert_run_superseded(&mut control, next_pr).await;
-    wait_for_superseded_check(&harness, next_pr, newest).await;
+    wait_for_superseded_checks(&harness, next_pr, newest).await;
     for queued in [newest, other_pull_request] {
         assert_run_queued(&mut control, queued).await;
     }
@@ -4132,7 +4138,7 @@ async fn moving_a_pr_to_an_existing_commit_supersedes_its_previous_head() {
     assert_deduplicated(&synchronize_pull_request(&harness, 1, Some("topic"), &shared).await, main);
     assert_run_superseded(&mut control, previous).await;
     assert_run_queued(&mut control, main).await;
-    wait_for_superseded_check(&harness, previous, main).await;
+    wait_for_superseded_checks(&harness, previous, main).await;
 }
 
 #[tokio::test]
@@ -4187,12 +4193,15 @@ async fn a_pull_request_remembers_its_source_branch_across_deliveries() {
 }
 
 #[tokio::test]
-async fn default_branch_runs_are_never_superseded() {
+async fn default_branch_supersedes_pending_runs_and_finishes_the_running_one() {
     let harness = WalkingHarness::start(false).await;
-    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
-    harness.register_garimpo_project(&mut control).await;
-
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
     let first = accepted_run_id(&push_commit(&harness, "main", &"1".repeat(40)).await);
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    assert_eq!(leased.run.unwrap().id, first);
+    let job_id = leased.job.unwrap().id;
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
+
     let second = accepted_run_id(
         &synchronize_pull_request(&harness, 9, Some("main"), &"2".repeat(40)).await,
     );
@@ -4201,9 +4210,72 @@ async fn default_branch_runs_are_never_superseded() {
         accepted_run_id(&synchronize_pull_request(&harness, 9, None, &"3".repeat(40)).await);
     let fourth = accepted_run_id(&push_commit(&harness, "main", &"4".repeat(40)).await);
 
-    for run_id in [first, second, third, fourth] {
-        assert_run_queued(&mut control, run_id).await;
+    for (older, replacement) in [(second, third), (third, fourth)] {
+        assert_run_superseded(&mut control, older).await;
+        wait_for_superseded_checks(&harness, older, replacement).await;
     }
+    assert_run_queued(&mut control, fourth).await;
+    succeed_push_job(&mut worker, &bearer, job_id, leased.lease_id, None).await;
+    let next = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    assert_eq!(next.run.unwrap().id, fourth);
+}
+
+#[tokio::test]
+async fn concurrent_pushes_supersede_exactly_one_run_and_leave_other_refs_alone() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id = harness.register_garimpo_project(&mut control).await;
+    let other = accepted_run_id(
+        &synchronize_pull_request(&harness, 1, Some("topic"), &"1".repeat(40)).await,
+    );
+
+    let left = "2".repeat(40);
+    let right = "3".repeat(40);
+    let (a, b) =
+        tokio::join!(push_commit(&harness, "main", &left), push_commit(&harness, "main", &right));
+    let mut ids = [accepted_run_id(&a), accepted_run_id(&b)];
+    ids.sort_unstable();
+    let [older, newest] = ids;
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 3);
+    assert_run_superseded(&mut control, older).await;
+    assert_run_queued(&mut control, newest).await;
+    assert_run_queued(&mut control, other).await;
+    wait_for_superseded_checks(&harness, older, newest).await;
+}
+
+#[tokio::test]
+async fn superseding_a_running_pull_request_stops_the_worker_lease() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+    let first = accepted_run_id(
+        &synchronize_pull_request(&harness, 5, Some("topic"), &"1".repeat(40)).await,
+    );
+    let leased = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    assert_eq!(leased.run.unwrap().id, first);
+    let job_id = leased.job.unwrap().id;
+    start_push_job(&mut worker, &bearer, job_id, leased.lease_id).await;
+
+    let next = accepted_run_id(
+        &synchronize_pull_request(&harness, 5, Some("topic"), &"2".repeat(40)).await,
+    );
+    assert_run_superseded(&mut control, first).await;
+    assert_run_queued(&mut control, next).await;
+    let renewal = worker
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id,
+                lease_id: leased.lease_id,
+                lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                mark_running: false,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(renewal.cancel_requested);
+    assert!(renewal.lease_expires_at.is_none());
+    wait_for_superseded_checks(&harness, first, next).await;
 }
 
 #[tokio::test]

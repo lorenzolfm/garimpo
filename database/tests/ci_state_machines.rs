@@ -3522,6 +3522,7 @@ async fn webhook_run_lookup_matches_non_cancelled_github_runs_by_project_and_hea
         database::queries::ci_runs::CreateRunInput { head_sha: sha_two, ..push.clone() },
     ] {
         let id = ingest(&input).await;
+        assert_eq!(supersede(&setup.database, id, "refs/heads/main", None).await.unwrap(), []);
         assert_eq!(lookup(&input).await, Some(id));
         assert_eq!(lookup(&push).await, None);
         assert_eq!(lookup(&pr).await, None);
@@ -3703,7 +3704,11 @@ async fn create_triggered_run_as(
     };
     let created = pool
         .write(async |connection| {
-            database::queries::ci_runs::create_run(connection, &run_input).await
+            if run_input.trigger.event().is_github_webhook() {
+                database::queries::ci_runs::create_webhook_run(connection, &run_input).await
+            } else {
+                database::queries::ci_runs::create_run(connection, &run_input).await
+            }
         })
         .await?;
     let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
@@ -3865,16 +3870,33 @@ async fn a_preexisting_shared_run_stays_queued_until_both_branches_move() {
     assert_eq!(supersede(pool, shared.run.id, one, None).await.unwrap(), []);
     assert_eq!(supersede(pool, shared.run.id, two, None).await.unwrap(), []);
 
-    let next_one = create_triggered_run(pool, project.id, push.clone(), one, 2).await.unwrap();
-    assert_eq!(supersede(pool, next_one.run.id, one, None).await.unwrap(), []);
-    let next_two = create_triggered_run(pool, project.id, push, two, 2).await.unwrap();
-    let cancelled = supersede(pool, next_two.run.id, two, None).await.unwrap();
+    let next = create_triggered_run(pool, project.id, push, one, 2).await.unwrap();
+    assert_eq!(supersede(pool, next.run.id, one, None).await.unwrap(), []);
+    let cancelled = supersede(pool, next.run.id, two, None).await.unwrap();
     let [previous] = &cancelled[..] else { panic!("expected one superseded run") };
     assert_eq!(previous.run.run.id, shared.run.id);
 }
 
 #[tokio::test]
-async fn supersede_cancels_only_older_unleased_webhook_runs_on_the_given_refs() {
+async fn supersede_clears_a_default_branch_backlog_larger_than_one_page()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let branch = "refs/heads/main";
+    let mut backlog = Vec::new();
+    for seed in 1..=65 {
+        let run = create_triggered_run(pool, project.id, push_trigger(), branch, seed).await?;
+        backlog.push(run.run.id);
+    }
+    let newest = create_triggered_run(pool, project.id, push_trigger(), branch, 66).await?;
+    let cancelled = supersede(pool, newest.run.id, branch, None).await?;
+    assert_eq!(cancelled.iter().map(|old| old.run.run.id).collect::<Vec<_>>(), backlog);
+    Ok(())
+}
+
+#[tokio::test]
+async fn supersede_cancels_only_older_webhook_runs_on_the_given_refs() {
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await.unwrap();
@@ -3920,16 +3942,17 @@ async fn supersede_cancels_only_older_unleased_webhook_runs_on_the_given_refs() 
     let superseded =
         supersede(pool, replacing.run.id, pull_request_ref, Some(branch)).await.unwrap();
     let superseded_ids: Vec<_> = superseded.iter().map(|cancelled| cancelled.run.run.id).collect();
-    assert_eq!(superseded_ids, [queued_push.run.id, queued_pull_request.run.id]);
+    assert_eq!(superseded_ids, [leased.run.id, queued_push.run.id, queued_pull_request.run.id]);
     for cancelled in &superseded {
-        assert!(matches!(
-            cancelled.run.run.lifecycle,
-            database::queries::ci_runs::RunLifecycle::Cancelled {
-                started_at: None,
-                reason: database::types::RunCancelReason::Superseded,
-                ..
-            }
-        ));
+        let database::queries::ci_runs::RunLifecycle::Cancelled {
+            started_at,
+            reason: database::types::RunCancelReason::Superseded,
+            ..
+        } = cancelled.run.run.lifecycle
+        else {
+            panic!("expected a superseded run, got {cancelled:?}");
+        };
+        assert_eq!(started_at.is_some(), cancelled.run.run.id == leased.run.id);
         assert_eq!(cancelled.newly_cancelled, cancelled.run.jobs);
         let [ref job] = cancelled.newly_cancelled[..] else {
             panic!("expected one cancelled job, got {cancelled:?}");
@@ -3952,7 +3975,6 @@ async fn supersede_cancels_only_older_unleased_webhook_runs_on_the_given_refs() 
     }
 
     for (run_id, expected) in [
-        (leased.run.id, database::types::RunState::Running),
         (manual_run.run.id, database::types::RunState::Pending),
         (other_ref.run.id, database::types::RunState::Pending),
         (replacing.run.id, database::types::RunState::Pending),
@@ -3972,10 +3994,10 @@ async fn supersede_cancels_only_older_unleased_webhook_runs_on_the_given_refs() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn supersede_racing_a_lease_either_cancels_the_run_or_leaves_it_leased() {
+async fn supersede_racing_a_default_branch_lease_preserves_the_running_run() {
     let setup = Setup::new().await;
     let project = create_sample_project(&setup.database).await.unwrap();
-    let branch = "refs/heads/feat";
+    let branch = "refs/heads/main";
     let lease_ttl =
         database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
 

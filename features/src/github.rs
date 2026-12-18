@@ -805,6 +805,7 @@ pub fn run_check_run_output(
     let mut incomplete = 0_usize;
     let mut failed = 0_usize;
     let mut cancelled = 0_usize;
+    let mut superseded_by = None;
     let mut timed_out = 0_usize;
     let mut allowed = 0_usize;
     let mut skipped = 0_usize;
@@ -822,8 +823,23 @@ pub fn run_check_run_output(
             database::queries::ci_runs::JobLifecycle::Failed { .. }
             | database::queries::ci_runs::JobLifecycle::WorkerLost { .. }
             | database::queries::ci_runs::JobLifecycle::Crashed { .. } => failed += 1,
-            database::queries::ci_runs::JobLifecycle::Cancelled { .. }
-            | database::queries::ci_runs::JobLifecycle::Preempted { .. } => cancelled += 1,
+            database::queries::ci_runs::JobLifecycle::Cancelled {
+                finished_at,
+                ref summary_markdown,
+                ..
+            } => {
+                cancelled += 1;
+                if let database::queries::ci_runs::RunLifecycle::Cancelled {
+                    reason: database::types::RunCancelReason::Superseded,
+                    finished_at: run_finished_at,
+                    ..
+                } = context.run.lifecycle
+                    && finished_at == run_finished_at
+                {
+                    superseded_by = summary_markdown.as_ref();
+                }
+            },
+            database::queries::ci_runs::JobLifecycle::Preempted { .. } => cancelled += 1,
             database::queries::ci_runs::JobLifecycle::TimedOut { .. } => timed_out += 1,
             database::queries::ci_runs::JobLifecycle::Queued { .. }
             | database::queries::ci_runs::JobLifecycle::Leased { .. }
@@ -846,7 +862,7 @@ pub fn run_check_run_output(
     let mode = context.project.mode;
     let run_id = *context.run.id;
     let ref_name = context.run.ref_name.as_str();
-    let (title, summary, include_table) = match context.run.lifecycle {
+    let (title, mut summary, include_table) = match context.run.lifecycle {
         database::queries::ci_runs::RunLifecycle::Pending => {
             let (title, summary) =
                 queued_check_run_output_header(mode, &AGGREGATE_JOB_NAME, &context.run);
@@ -968,6 +984,10 @@ pub fn run_check_run_output(
         },
     };
 
+    if let Some(reason) = superseded_by {
+        summary.push(' ');
+        summary.push_str(reason.as_str());
+    }
     let clean_summary = truncate_prefix_utf8(&strip_ansi(&summary), CHECK_RUN_OUTPUT_BYTES_MAX);
     let text = if include_table {
         let mut table =
@@ -2056,7 +2076,7 @@ async fn observe_webhook_ref(
             run_id = *cancelled.run.run.id,
             replacing_run_id = *replacing_run_id,
             ref_name = cancelled.run.run.ref_name.as_str(),
-            "cancelled queued run superseded by a newer commit"
+            "cancelled run superseded by a newer commit"
         );
         events.extend(
             crate::ci_runs::conclude_cancelled_run(

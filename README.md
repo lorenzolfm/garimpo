@@ -68,6 +68,11 @@ If the only run was cancelled, the next eligible delivery starts a fresh run. La
 reuse that replacement even if you rerun the original. Manual and scheduled runs stay independent,
 as do runs requested directly through the API.
 
+A newer commit on the same ref cancels pending webhook runs. On the default branch, a run
+that has already started finishes. On other refs, workers stop superseded jobs when they renew
+their leases. A shared run stays live while another ref still points to its commit. Cancelled
+GitHub checks identify the replacement run.
+
 The first eligible delivery determines the ref, event filters and comparison base. History steps
 receive the PR target SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch or tag
 has no previous tip. If a push runs first, a later PR at that commit skips PR-only steps and
