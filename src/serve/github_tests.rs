@@ -7212,3 +7212,131 @@ async fn check_run_rerequested_patches_existing_job_and_aggregate_github_check_r
     .await
     .expect("aggregate check run rerun patched job to queued and aggregate to in_progress");
 }
+
+#[tokio::test]
+async fn completed_job_check_run_batches_annotations_in_50s_and_omits_when_empty() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+
+    let head_sha = "d".repeat(40);
+    let accepted = push_commit(&harness, "main", &head_sha).await;
+    let run_id = accepted_run_id(&accepted);
+    let job_id = accepted["job_id"].as_i64().unwrap();
+    let job_check_id = wait_for_job_check_run_id(&mut control, run_id).await;
+    let job_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{job_check_id}");
+
+    let lease = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id, lease.lease_id).await;
+
+    let annotations: Vec<serde_json::Value> = (1..=65_u32)
+        .map(|line| {
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "start_line": line,
+                "end_line": line,
+                "annotation_level": "failure",
+                "message": format!("diagnostic {line}"),
+            })
+        })
+        .collect();
+    let summary_json = serde_json::json!({ "annotations": annotations }).to_string();
+
+    let completed = worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: lease.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                    crate::proto::JobFailedInput { exit_code: Some(1), summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: Some(summary_json),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(completed.run.unwrap().state, i32::from(crate::proto::RunState::Failed));
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            let completed_patches: Vec<&RecordedRequest> = recorded
+                .iter()
+                .filter(|req| {
+                    req.method == "PATCH"
+                        && req.path == job_check_path
+                        && req.body["status"] == "completed"
+                })
+                .collect();
+            if completed_patches.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("completed check run dispatched both annotation batches");
+
+    let recorded = harness.mock_state.recorded().await;
+    let completed_patches: Vec<&RecordedRequest> = recorded
+        .iter()
+        .filter(|req| {
+            req.method == "PATCH" && req.path == job_check_path && req.body["status"] == "completed"
+        })
+        .collect();
+    assert_eq!(completed_patches.len(), 2);
+    assert_eq!(completed_patches[0].body["output"]["annotations"].as_array().unwrap().len(), 50);
+    assert_eq!(completed_patches[1].body["output"]["annotations"].as_array().unwrap().len(), 15);
+
+    for req in recorded.iter().filter(|req| {
+        (req.method == "POST" || req.method == "PATCH")
+            && req.path.contains("/check-runs")
+            && (req.path != job_check_path || req.body["status"] != "completed")
+    }) {
+        assert!(
+            req.body["output"].get("annotations").is_none(),
+            "non-completed or aggregate check run must omit annotations: {:?}",
+            req.body
+        );
+    }
+
+    let head_sha_empty = "e".repeat(40);
+    let accepted_empty = push_commit(&harness, "main", &head_sha_empty).await;
+    let run_id_empty = accepted_run_id(&accepted_empty);
+    let job_id_empty = accepted_empty["job_id"].as_i64().unwrap();
+    let job_check_id_empty = wait_for_job_check_run_id(&mut control, run_id_empty).await;
+    let job_check_path_empty = format!("/repos/lorenzolfm/garimpo/check-runs/{job_check_id_empty}");
+
+    let lease_empty = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id_empty, lease_empty.lease_id).await;
+    worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id: job_id_empty,
+                lease_id: lease_empty.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    wait_for_check_event(&harness.mock_state, "PATCH", "completed", &job_check_path_empty).await;
+    let recorded_empty = harness.mock_state.recorded().await;
+    let empty_completed: Vec<&RecordedRequest> = recorded_empty
+        .iter()
+        .filter(|req| {
+            req.method == "PATCH"
+                && req.path == job_check_path_empty
+                && req.body["status"] == "completed"
+        })
+        .collect();
+    assert_eq!(empty_completed.len(), 1);
+    assert!(empty_completed[0].body["output"].get("annotations").is_none());
+}

@@ -2,6 +2,9 @@ pub mod client;
 pub mod jwt;
 
 pub use crate::github::client::ApiBaseUrl;
+pub use crate::github::client::CHECK_RUN_ANNOTATIONS_PER_REQUEST_MAX;
+pub use crate::github::client::CheckRunAnnotation;
+pub use crate::github::client::CheckRunAnnotationLevel;
 pub use crate::github::client::CheckRunOutput;
 pub use crate::github::client::CheckRunState;
 pub use crate::github::client::Client;
@@ -17,6 +20,191 @@ pub use crate::github::client::RepoInstallation;
 pub use crate::github::client::UpdateCheckRunRequest;
 pub use crate::github::jwt::AppPrivateKey;
 pub use crate::github::jwt::JwtError;
+
+const CHECK_RUN_ANNOTATIONS_MAX: usize = 100;
+const CHECK_RUN_ANNOTATION_PATH_BYTES_MAX: usize = 512;
+const CHECK_RUN_ANNOTATION_MESSAGE_BYTES_MAX: usize = 1_024;
+const CHECK_RUN_ANNOTATION_TITLE_BYTES_MAX: usize = 256;
+
+const _: () = assert!(CHECK_RUN_ANNOTATIONS_MAX > 0);
+const _: () = assert!(CHECK_RUN_ANNOTATION_PATH_BYTES_MAX > 0);
+const _: () = assert!(CHECK_RUN_ANNOTATION_MESSAGE_BYTES_MAX > 0);
+const _: () = assert!(CHECK_RUN_ANNOTATION_TITLE_BYTES_MAX > 0);
+
+fn has_windows_drive_prefix(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn normalize_annotation_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("://")
+        || trimmed.bytes().any(|byte| byte.is_ascii_control())
+    {
+        return None;
+    }
+    let replaced = trimmed.replace('\\', "/");
+    let mut normalized = replaced.as_str();
+    while let Some(stripped) = normalized.strip_prefix("./") {
+        normalized = stripped;
+    }
+    if normalized.is_empty()
+        || normalized.len() > CHECK_RUN_ANNOTATION_PATH_BYTES_MAX
+        || normalized.starts_with('/')
+        || has_windows_drive_prefix(normalized)
+    {
+        return None;
+    }
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+    }
+    Some(normalized.to_owned())
+}
+
+fn truncate_annotation_text(input: &str, max_bytes: usize) -> String {
+    if input.len() <= max_bytes {
+        return input.to_owned();
+    }
+    let boundary = input.floor_char_boundary(max_bytes);
+    input[..boundary].to_owned()
+}
+
+fn validate_annotation(
+    raw: &crate::github::client::CheckRunAnnotation,
+) -> Option<crate::github::client::CheckRunAnnotation> {
+    let path = normalize_annotation_path(&raw.path)?;
+    if raw.start_line == 0 || raw.end_line < raw.start_line {
+        return None;
+    }
+    let trimmed_message = raw.message.trim();
+    if trimmed_message.is_empty() {
+        return None;
+    }
+    let message = truncate_annotation_text(trimmed_message, CHECK_RUN_ANNOTATION_MESSAGE_BYTES_MAX);
+    let title = raw
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| truncate_annotation_text(value, CHECK_RUN_ANNOTATION_TITLE_BYTES_MAX));
+    let (start_column, end_column) = if raw.start_line == raw.end_line {
+        match raw.start_column.filter(|&col| col > 0) {
+            Some(start_col) => {
+                let end_col = raw.end_column.filter(|&col| col >= start_col);
+                (Some(start_col), end_col)
+            },
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    Some(crate::github::client::CheckRunAnnotation {
+        path,
+        start_line: raw.start_line,
+        end_line: raw.end_line,
+        start_column,
+        end_column,
+        annotation_level: raw.annotation_level,
+        message,
+        title,
+    })
+}
+
+fn parse_validated_annotations(
+    summary_json: &serde_json::Value,
+) -> Vec<crate::github::client::CheckRunAnnotation> {
+    let Some(items) = summary_json.get("annotations").and_then(serde_json::Value::as_array) else {
+        return Vec::new();
+    };
+    let mut validated = Vec::new();
+    for item in items {
+        if validated.len() >= CHECK_RUN_ANNOTATIONS_MAX {
+            break;
+        }
+        let Ok(parsed) =
+            serde_json::from_value::<crate::github::client::CheckRunAnnotation>(item.clone())
+        else {
+            continue;
+        };
+        if let Some(clean) = validate_annotation(&parsed) {
+            validated.push(clean);
+        }
+    }
+    assert!(validated.len() <= CHECK_RUN_ANNOTATIONS_MAX);
+    validated
+}
+
+fn split_annotation_batches(
+    annotations: &[crate::github::client::CheckRunAnnotation],
+) -> (
+    Option<Vec<crate::github::client::CheckRunAnnotation>>,
+    Vec<Vec<crate::github::client::CheckRunAnnotation>>,
+) {
+    if annotations.is_empty() {
+        return (None, Vec::new());
+    }
+    let mut iter = annotations.chunks(crate::github::client::CHECK_RUN_ANNOTATIONS_PER_REQUEST_MAX);
+    let first = iter.next().map(<[crate::github::client::CheckRunAnnotation]>::to_vec);
+    let rest = iter.map(<[crate::github::client::CheckRunAnnotation]>::to_vec).collect();
+    (first, rest)
+}
+
+async fn dispatch_followup_annotation_batches(
+    github: &crate::github::Client,
+    installation_id: Option<database::types::PositiveBigint>,
+    owner: &database::types::GithubLogin,
+    repo: &database::types::GithubRepoName,
+    check_run_id: database::types::PositiveBigint,
+    check_name: &str,
+    details_url: &str,
+    check_state: &crate::github::client::CheckRunState,
+    title: &str,
+    summary: &str,
+    text: Option<&str>,
+    remaining_batches: Vec<Vec<crate::github::client::CheckRunAnnotation>>,
+    outbox_id: database::queries::outbox::MessageId,
+    job_id: database::types::JobId,
+) {
+    let mut effective_installation_id = installation_id;
+    for (batch_index, batch) in remaining_batches.into_iter().enumerate() {
+        let request = crate::github::client::UpdateCheckRunRequest {
+            name: check_name.to_owned(),
+            details_url: details_url.to_owned(),
+            state: check_state.clone(),
+            output: crate::github::client::CheckRunOutput {
+                title: title.to_owned(),
+                summary: summary.to_owned(),
+                text: text.map(str::to_owned),
+                annotations: Some(batch),
+            },
+        };
+        match github
+            .update_check_run(effective_installation_id, owner, repo, check_run_id, &request)
+            .await
+        {
+            Ok(refreshed) => {
+                if let Some(fresh_id) = refreshed {
+                    effective_installation_id = Some(fresh_id);
+                }
+            },
+            Err(error) => {
+                tracing::warn!(
+                    outbox_id = *outbox_id,
+                    job_id = *job_id,
+                    check_run_id = *check_run_id,
+                    batch_index,
+                    %error,
+                    "failed to send follow-up check run annotation batch; preserving completed \
+                     check run"
+                );
+                break;
+            },
+        }
+    }
+}
 
 fn format_rfc3339(at: time::OffsetDateTime) -> String {
     at.to_offset(time::UtcOffset::UTC)
@@ -938,7 +1126,7 @@ async fn report_job_check_run_inner(
     let external_id = (*check_context.job.id).to_string();
 
     let mode = check_context.project.mode;
-    let (check_state, output) = match stage {
+    let (check_state, output, remaining_batches) = match stage {
         features::github::CheckRunStage::Queued => {
             if !matches!(
                 check_context.job.lifecycle,
@@ -956,7 +1144,16 @@ async fn report_job_check_run_inner(
                 mode,
                 RawCheckRunState::Queued { created_at: check_context.job.created_at },
             );
-            (check_state, crate::github::client::CheckRunOutput { title, summary, text: None })
+            (
+                check_state,
+                crate::github::client::CheckRunOutput {
+                    title,
+                    summary,
+                    text: None,
+                    annotations: None,
+                },
+                Vec::new(),
+            )
         },
         features::github::CheckRunStage::InProgress => {
             let database::queries::ci_runs::JobLifecycle::Running { started_at, .. } =
@@ -974,7 +1171,16 @@ async fn report_job_check_run_inner(
                 mode,
                 RawCheckRunState::InProgress { started_at: *started_at },
             );
-            (check_state, crate::github::client::CheckRunOutput { title, summary, text: None })
+            (
+                check_state,
+                crate::github::client::CheckRunOutput {
+                    title,
+                    summary,
+                    text: None,
+                    annotations: None,
+                },
+                Vec::new(),
+            )
         },
         features::github::CheckRunStage::Completed => {
             let Some((started_at, finished_at)) = terminal_timestamps(&check_context.job.lifecycle)
@@ -1003,15 +1209,33 @@ async fn report_job_check_run_inner(
                 tail.truncated,
                 features::github::CHECK_RUN_OUTPUT_BYTES_MAX,
             );
+            let validated_annotations = parse_validated_annotations(&check_context.summary_json);
+            let (first_batch, remaining_batches) = split_annotation_batches(&validated_annotations);
             let check_state = check_run_state_for_mode(mode, raw_state);
             (
                 check_state,
-                crate::github::client::CheckRunOutput { title, summary, text: Some(text) },
+                crate::github::client::CheckRunOutput {
+                    title,
+                    summary,
+                    text: Some(text),
+                    annotations: first_batch,
+                },
+                remaining_batches,
             )
         },
     };
 
     assert_shadow_check_state(mode, &check_state);
+    let followup_context = (!remaining_batches.is_empty()).then(|| {
+        (
+            check_name.clone(),
+            details_url.clone(),
+            check_state.clone(),
+            output.title.clone(),
+            output.summary.clone(),
+            output.text.clone(),
+        )
+    });
     let outcome = if let Some(check_run_id) = check_context.job.github_check_run_id {
         let request = crate::github::client::UpdateCheckRunRequest {
             name: check_name,
@@ -1119,6 +1343,27 @@ async fn report_job_check_run_inner(
             );
         }
     }
+    if let Some((check_name, details_url, check_state, title, summary, text)) = followup_context
+        && let Some(check_run_id) = check_context.job.github_check_run_id.or(created_check_run_id)
+    {
+        dispatch_followup_annotation_batches(
+            github,
+            refreshed_installation_id.or(installation_id),
+            owner,
+            repo,
+            check_run_id,
+            &check_name,
+            &details_url,
+            &check_state,
+            &title,
+            &summary,
+            text.as_deref(),
+            remaining_batches,
+            id,
+            job_id,
+        )
+        .await;
+    }
     Ok(())
 }
 
@@ -1154,7 +1399,12 @@ async fn report_run_check_run_inner(
                 RawCheckRunState::Queued { created_at: check_context.run.created_at },
             );
             assert_shadow_check_state(mode, &check_state);
-            let output = crate::github::client::CheckRunOutput { title, summary, text: None };
+            let output = crate::github::client::CheckRunOutput {
+                title,
+                summary,
+                text: None,
+                annotations: None,
+            };
             if let Some(check_run_id) = check_context.run.github_check_run_id {
                 let request = crate::github::client::UpdateCheckRunRequest {
                     name: check_name,
@@ -1201,7 +1451,12 @@ async fn report_run_check_run_inner(
                     name: check_name,
                     details_url,
                     state: check_state,
-                    output: crate::github::client::CheckRunOutput { title, summary, text },
+                    output: crate::github::client::CheckRunOutput {
+                        title,
+                        summary,
+                        text,
+                        annotations: None,
+                    },
                 };
                 github
                     .update_check_run(installation_id, owner, repo, check_run_id, &request)
@@ -1214,7 +1469,12 @@ async fn report_run_check_run_inner(
                     external_id,
                     details_url,
                     state: check_state,
-                    output: crate::github::client::CheckRunOutput { title, summary, text },
+                    output: crate::github::client::CheckRunOutput {
+                        title,
+                        summary,
+                        text,
+                        annotations: None,
+                    },
                 };
                 github
                     .create_check_run(installation_id, owner, repo, &request)
@@ -1244,7 +1504,12 @@ async fn report_run_check_run_inner(
                     name: check_name,
                     details_url,
                     state: check_state,
-                    output: crate::github::client::CheckRunOutput { title, summary, text },
+                    output: crate::github::client::CheckRunOutput {
+                        title,
+                        summary,
+                        text,
+                        annotations: None,
+                    },
                 };
                 github
                     .update_check_run(installation_id, owner, repo, check_run_id, &request)
@@ -1257,7 +1522,12 @@ async fn report_run_check_run_inner(
                     external_id,
                     details_url,
                     state: check_state,
-                    output: crate::github::client::CheckRunOutput { title, summary, text },
+                    output: crate::github::client::CheckRunOutput {
+                        title,
+                        summary,
+                        text,
+                        annotations: None,
+                    },
                 };
                 github
                     .create_check_run(installation_id, owner, repo, &request)
@@ -1454,5 +1724,68 @@ mod tests {
         let replaced = crate::github::InstallationIdUpdate::new(Some(old), fresh).unwrap();
         assert_eq!(replaced.expected, Some(old));
         assert_eq!(replaced.next, fresh);
+    }
+
+    #[test]
+    fn parse_validated_annotations_filters_invalid_and_splits_into_50_item_batches() {
+        let mut raw = vec![
+            serde_json::json!({
+                "path": "/etc/passwd",
+                "start_line": 1,
+                "end_line": 1,
+                "annotation_level": "failure",
+                "message": "absolute"
+            }),
+            serde_json::json!({
+                "path": "../secret.rs",
+                "start_line": 1,
+                "end_line": 1,
+                "annotation_level": "failure",
+                "message": "traversal"
+            }),
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "start_line": 0,
+                "end_line": 1,
+                "annotation_level": "warning",
+                "message": "zero line"
+            }),
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "start_line": 5,
+                "end_line": 3,
+                "annotation_level": "warning",
+                "message": "inverted"
+            }),
+            serde_json::json!("not an object"),
+        ];
+        for line_num in 1..=65_u32 {
+            raw.push(serde_json::json!({
+                "path": "./src\\lib.rs",
+                "start_line": line_num,
+                "end_line": line_num,
+                "start_column": 2,
+                "end_column": 1,
+                "annotation_level": "failure",
+                "message": format!("error {line_num}"),
+                "title": "   ",
+            }));
+        }
+        let validated =
+            crate::github::parse_validated_annotations(&serde_json::json!({ "annotations": raw }));
+        assert_eq!(validated.len(), 65);
+        assert_eq!(validated[0].path, "src/lib.rs");
+        assert_eq!(validated[0].start_column, Some(2));
+        assert_eq!(validated[0].end_column, None);
+        assert_eq!(validated[0].title, None);
+
+        let (first, rest) = crate::github::split_annotation_batches(&validated);
+        assert_eq!(first.as_ref().map(Vec::len), Some(50));
+        assert_eq!(rest.len(), 1);
+        assert_eq!(rest[0].len(), 15);
+
+        let (empty_first, empty_rest) = crate::github::split_annotation_batches(&[]);
+        assert!(empty_first.is_none());
+        assert_eq!(empty_rest, Vec::<Vec<crate::github::client::CheckRunAnnotation>>::new());
     }
 }

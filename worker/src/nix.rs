@@ -500,6 +500,7 @@ pub struct NixBuildOutcome {
     pub outputs: std::collections::BTreeMap<String, String>,
     pub log_summary: crate::logs::LogSummary,
     pub summary_markdown: String,
+    pub annotations: Vec<crate::annotations::DiagnosticAnnotation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1171,6 +1172,7 @@ pub async fn build_derivation(
             outputs: job.outputs.clone(),
             log_summary,
             summary_markdown,
+            annotations: Vec::new(),
         });
     }
 
@@ -1231,6 +1233,7 @@ pub async fn build_derivation(
 
     let duration = started.elapsed();
     let log_summary = recorder.finish();
+    let annotations = crate::annotations::extract_annotations(&log_summary.tail_text, masker);
     let summary_markdown =
         format_nix_check_run_summary(job, status, duration, &log_summary, masker);
 
@@ -1244,6 +1247,7 @@ pub async fn build_derivation(
         outputs: job.outputs.clone(),
         log_summary,
         summary_markdown,
+        annotations,
     })
 }
 
