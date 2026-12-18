@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { CargoLog } from "../src/lib/cargo-log.ts";
+import { CargoLog, hasCacheMiss, perPackageMisses } from "../src/lib/cargo-log.ts";
 
 const restore =
   "garimpo-clippy> decompressing cargo artifacts from /nix/store/" +
@@ -8,6 +8,8 @@ const restore =
 const workspace = "cargo clippy --release --locked --all-targets --workspace -- -D warnings";
 const fuzz =
   "cargo clippy --release --locked -p fuzz --features libfuzzer --lib --bins -- -D warnings";
+const isolated = (name = "<crate>") =>
+  `cargo clippy --release --locked -p ${name} --lib -- -D warnings`;
 const finished = "    Finished `release` profile [optimized] target(s) in ";
 
 it("reads successive Garimpo clippy commands across chunks before #258", () => {
@@ -31,10 +33,113 @@ garimpo-clippy> ${finished}19.74s
       command: workspace,
       seconds: 21.13,
       external: 0,
-      rebuilt: false,
+      restoreId: 1,
     },
-    { derivation: "garimpo-clippy", command: fuzz, seconds: 19.74, external: 2, rebuilt: true },
+    { derivation: "garimpo-clippy", command: fuzz, seconds: 19.74, external: 2, restoreId: 1 },
   ]);
+});
+
+it("keeps the per-crate pass separate from fuzz, dependency builds and later restores", () => {
+  const text =
+    restore +
+    `garimpo-clippy> +++ command ${fuzz}
+garimpo-clippy>     Checking zeroize v1.9.1
+garimpo-clippy> ${finished}19.74s
+garimpo-clippy> +++ command ${isolated("garimpo")}
+garimpo-clippy>    Compiling serde v1.0.230
+garimpo-clippy> ${finished}27.84s
+garimpo-checked-deps> +++ command cargo check --release --locked -p artifacts --lib
+garimpo-checked-deps>    Compiling serde v1.0.230
+garimpo-checked-deps> ${finished}2.85s
+garimpo-clippy> +++ command ${isolated("artifacts")}
+garimpo-clippy>     Checking zeroize v1.9.1
+garimpo-clippy>    Compiling serde v1.0.230
+garimpo-clippy> ${finished}2.16s
+garimpo-clippy> +++ command ${isolated("keytext")}
+garimpo-clippy>     Checking keytext v0.1.0 (/build/source/keytext)
+garimpo-clippy> ${finished}0.03s
+${restore}garimpo-clippy> +++ command ${isolated("artifacts")}
+garimpo-clippy>    Compiling serde v1.0.230
+garimpo-clippy> ${finished}2.16s
+`;
+  const timings = new CargoLog().append({ stream: "stderr", text });
+  assert.deepEqual(timings.map(hasCacheMiss), [true, true, false, true, false, true]);
+  assert.deepEqual(perPackageMisses(timings), [
+    {
+      derivation: "garimpo-clippy",
+      command: isolated(),
+      commands: 3,
+      external: 3,
+      seconds: 30.03,
+    },
+  ]);
+});
+
+/** @param {string[]} commands */
+function restoredCommands(commands) {
+  const text =
+    restore +
+    commands
+      .map(
+        (command) =>
+          `garimpo-clippy> ${command}
+garimpo-clippy>     Checking zeroize v1.9.1
+garimpo-clippy> ${finished}1s
+`,
+      )
+      .join("");
+  return new CargoLog().append({ stream: "stderr", text });
+}
+
+it("groups equivalent package selectors and preserves forwarded arguments", () => {
+  const timings = restoredCommands([
+    "cargo check --package=a",
+    "cargo check --package b",
+    "cargo check -pc",
+    "cargo check -p=d",
+    "cargo check -p e@0.1.0",
+    "cargo test -p a -- -p shared",
+    "cargo test -p b -- -p shared",
+  ]);
+  assert.equal(timings.length, 7);
+  assert.deepEqual(perPackageMisses(timings), [
+    {
+      derivation: "garimpo-clippy",
+      command: "cargo check -p <crate>",
+      commands: 5,
+      external: 5,
+      seconds: 5,
+    },
+    {
+      derivation: "garimpo-clippy",
+      command: "cargo test -p <crate> -- -p shared",
+      commands: 2,
+      external: 2,
+      seconds: 2,
+    },
+  ]);
+});
+
+it("keeps ambiguous and multi-package commands out of per-crate subtotals", () => {
+  for (const args of [
+    "-p {} -p shared",
+    "-p {} -pshared",
+    "-p {} -qpshared",
+    "--package=shared@0.1.0 -p {}",
+    "-p {} --workspace",
+    "--all -p {}",
+    "-p {} --package 'shared-*'",
+    `--config 'env.FLAGS=" -p {} --lib"'`,
+    `-p {} --config 'env.FLAGS=" -- "' -p shared`,
+    "-- -p {}",
+    "--\t-p {}",
+  ]) {
+    const timings = restoredCommands(
+      ["a", "b"].map((name) => `cargo test ${args.replace("{}", name)}`),
+    );
+    assert.deepEqual(timings.map(hasCacheMiss), [true, true], args);
+    assert.deepEqual(perPackageMisses(timings), [], args);
+  }
 });
 
 it("counts Git and registry dependencies in Lune output without assuming a cache", () => {
@@ -46,9 +151,9 @@ it("counts Git and registry dependencies in Lune output without assuming a cache
     Checking lune-domain v0.3.0 (/home/lorenzo/Projects/misc/lune/issue-1348/crates/domain)
     Checking alsa v0.11.0
     Finished ` +
-    "`dev` profile [unoptimized + debuginfo] target(s) in 1m 01s\n";
+    "`dev` profile [unoptimized + debuginfo] target(s) in 22.22s\n";
   assert.deepEqual(new CargoLog().append({ stream: "stderr", text }), [
-    { derivation: "", command: "cargo", seconds: 61, external: 3, rebuilt: false },
+    { derivation: "", command: "cargo", seconds: 22.22, external: 3, restoreId: null },
   ]);
 });
 
@@ -64,9 +169,9 @@ garimpo-clippy> ${finished}1.34s\r
 `;
   const [deps, check] = parser.append({ stream: "stderr", text });
   assert.equal(deps.external, 1);
-  assert.equal(deps.rebuilt, false);
+  assert.equal(hasCacheMiss(deps), false);
   assert.equal(check.external, 1);
-  assert.equal(check.rebuilt, true);
+  assert.equal(hasCacheMiss(check), true);
 });
 
 it("ignores malformed and oversized lines, incomplete builds and output past the budget", () => {
@@ -81,7 +186,7 @@ Checking cfg-if v1.0.5
 `;
   const timings = parser.append({ stream: "stdout", text });
   assert.deepEqual(timings, [
-    { derivation: "", command: "cargo test", seconds: 1, external: 0, rebuilt: false },
+    { derivation: "", command: "cargo test", seconds: 1, external: 0, restoreId: null },
   ]);
   parser.append({ stream: "stderr", text: "x".repeat(2 ** 21) });
   assert.deepEqual(parser.append({ stream: "stdout", text: finished + "1s\n" }), []);
@@ -105,9 +210,9 @@ garimpo-deps> ${finished}3s
 `;
   const [check, deps] = new CargoLog().append({ stream: "stderr", text });
   assert.equal(check.external, 0);
-  assert.equal(check.rebuilt, false);
+  assert.equal(hasCacheMiss(check), false);
   assert.equal(deps.external, 1);
-  assert.equal(deps.rebuilt, false);
+  assert.equal(hasCacheMiss(deps), false);
 });
 
 it("drops failed command state before an untraced invocation in the same build", () => {
@@ -122,7 +227,7 @@ garimpo-clippy> ${finished}1s
   const [retry] = new CargoLog().append({ stream: "stderr", text });
   assert.equal(retry.command, "cargo");
   assert.equal(retry.external, 1);
-  assert.equal(retry.rebuilt, true);
+  assert.equal(hasCacheMiss(retry), true);
 });
 
 it("uses the worker command and discards partial lines and cache state across attempts", () => {
@@ -135,7 +240,7 @@ it("uses the worker command and discards partial lines and cache state across at
   const [retry] = parser.append({ stream: "stderr", text: `Checking new v1.0.0\n${finished}2s\n` });
   assert.equal(retry.command, "cargo check --locked");
   assert.equal(retry.external, 1);
-  assert.equal(retry.rebuilt, false);
+  assert.equal(hasCacheMiss(retry), false);
 });
 
 it("bounds active derivations and frees finished uncached builds", () => {

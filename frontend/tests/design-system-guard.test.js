@@ -39,7 +39,6 @@ const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
  * @type {Readonly<Record<string, number>>}
  */
 const PALETTE_CLASS_BASELINE = Object.freeze({
-  "lib/components/CargoTimings.svelte": 4,
   "lib/components/FuzzJobSummaryCard.svelte": 30,
   "lib/components/JobLogViewer.svelte": 21,
   "lib/components/MarkdownSummary.svelte": 15,

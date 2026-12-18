@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
+import { CargoLog } from "../src/lib/cargo-log.ts";
 
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
@@ -147,29 +148,68 @@ describe("run log viewer", () => {
   it("shows each Cargo time and warns only about builds after a cache restore", async () => {
     assert.ok(vite);
     const component = (await vite.ssrLoadModule("/src/lib/components/CargoTimings.svelte")).default;
-    const deps = {
-      command: "cargo check",
-      derivation: "project-deps",
-      external: 500,
-      seconds: 120,
-      rebuilt: false,
-    };
-    const check = { ...deps, derivation: "project-clippy", command: "cargo clippy", external: 0 };
-    const normal = render(component, { props: { timings: [deps, check] } }).body;
+    const parser = new CargoLog();
+    const timings = parser.append({
+      stream: "stderr",
+      text: `garimpo-checked-deps> cargoArtifacts not set, will not reuse any cargo artifacts
+garimpo-checked-deps> +++ command cargo check --release --locked --all-targets --workspace
+garimpo-checked-deps>    Compiling libc v0.2.191
+garimpo-checked-deps>     Finished \`release\` profile [optimized] target(s) in 2m 00s
+garimpo-clippy> decompressing cargo artifacts from /nix/store/garimpo-deps/target.tar.zst to target
+garimpo-clippy> +++ command cargo clippy --all-targets --workspace
+garimpo-clippy>     Checking keytext v0.1.0 (/build/source/keytext)
+garimpo-clippy>     Finished \`release\` profile [optimized] target(s) in 63s
+`,
+    });
+    const normal = render(component, { props: { timings } }).body;
     assert.doesNotMatch(normal, /cache miss/);
-    const timings = [
-      deps,
-      { ...check, seconds: 20.5, external: 95, rebuilt: true },
-      { ...check, seconds: 185.5, external: 200, rebuilt: true },
-    ];
-    const { body } = render(component, { props: { timings } });
+    assert.match(normal, /120s/);
+    assert.match(normal, /63s/);
+
+    const external = "garimpo-clippy>     Checking zeroize v1.9.1\n";
+    const finished = "garimpo-clippy>     Finished `release` profile [optimized] target(s) in ";
+    const text = `garimpo-clippy> +++ command cargo clippy -p fuzz --features libfuzzer --lib --bins
+${external.repeat(70)}${finished}51s
+garimpo-clippy> +++ command cargo clippy -p artifacts --lib
+${external.repeat(95)}${finished}20.5s
+garimpo-clippy> +++ command cargo clippy -p keytext --lib
+garimpo-clippy>     Checking keytext v0.1.0 (/build/source/keytext)
+${finished}1s
+garimpo-clippy> +++ command cargo clippy -p database --lib
+${external.repeat(200)}${finished}3m 04.5s
+`;
+    timings.push(...parser.append({ stream: "stderr", text }));
+    const body = render(component, { props: { timings } }).body.replace(/\s+/g, " ");
     assert.match(body, /cache miss/);
-    assert.match(body, /295 external crates/);
-    assert.match(body, /206s in total/);
-    assert.match(body, /cargo clippy/);
+    assert.match(body, /365 external crate builds or checks/);
+    assert.match(body, /256s in total/);
+    assert.match(body, /295 external crate builds or checks/);
+    assert.match(body, /206s across all 3 per-crate commands/);
+    assert.match(body, /cargo clippy -p database --lib/);
     assert.match(body, /20\.5s/);
-    assert.match(body, /185\.5s/);
-    assert.match(body, /120s/);
+    assert.match(body, /184\.5s/);
+  });
+
+  it("includes multi-package checks in the warning without a per-crate subtotal", async () => {
+    assert.ok(vite);
+    const component = (await vite.ssrLoadModule("/src/lib/components/CargoTimings.svelte")).default;
+    const timings = new CargoLog().append({
+      stream: "stderr",
+      text: `copying cargo artifacts from /nix/store/project-deps/target to target
+cargo check -p api -pshared
+    Checking serde v1.0.230
+    Finished \`dev\` profile [unoptimized] target(s) in 2s
+cargo check -p worker -pshared
+    Checking libc v0.2.191
+    Finished \`dev\` profile [unoptimized] target(s) in 3s
+`,
+    });
+    const body = render(component, { props: { timings } }).body.replace(/\s+/g, " ");
+    assert.match(body, /2 external crate builds or checks/);
+    assert.match(body, /5s in total/);
+    assert.doesNotMatch(body, /per-crate commands/);
+    assert.match(body, /cargo check -p api -pshared/);
+    assert.match(body, /cargo check -p worker -pshared/);
   });
 
   it("renders the final test and the slowdown from main", async () => {
