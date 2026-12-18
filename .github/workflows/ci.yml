@@ -209,6 +209,7 @@ jobs:
             --images-json "$IMAGES_JSON"
             --repository "$GITHUB_REPOSITORY"
             --sha "$GITHUB_SHA"
+            --extra-tag "$GITHUB_SHA"
             --username "$GITHUB_ACTOR"
             --flake .
             --digest-manifest "$manifest"
