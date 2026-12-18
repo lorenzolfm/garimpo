@@ -8,6 +8,7 @@ export { default as HiddenInput } from "./HiddenInput.svelte";
 export { default as LiveRefreshControl } from "./LiveRefreshControl.svelte";
 export { default as PageHeader } from "./PageHeader.svelte";
 export { default as SectionHeading } from "./SectionHeading.svelte";
+export { default as SegmentedToggle } from "./SegmentedToggle.svelte";
 export { default as Select } from "./SelectField.svelte";
 export { default as SelectField } from "./SelectField.svelte";
 export { default as SelectInput } from "./SelectInput.svelte";
@@ -25,4 +26,5 @@ export type {
   DataTableDensity,
 } from "./DataTable.svelte";
 export type { LiveRefreshState, LiveRefreshStatus } from "./LiveRefreshControl.svelte";
+export type { SegmentedToggleOption, SegmentedToggleTone } from "./SegmentedToggle.svelte";
 export type { StatusSize, StatusTone } from "./StatusBadge.svelte";
