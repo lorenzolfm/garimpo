@@ -508,7 +508,9 @@ pub(super) async fn publish_uploads(
 }
 
 pub async fn cache_bytes(connection: &mut crate::ReadConnection<'_>) -> Result<i64, crate::Error> {
-    diesel::select(sql::nix_cache_bytes(connection.now())).load_one(connection).await
+    let bytes = diesel::select(sql::nix_cache_bytes(connection.now())).load_one(connection).await?;
+    assert!(bytes >= 0);
+    Ok(bytes)
 }
 
 pub const PRUNE_BATCH: u16 = 1024;

@@ -2,6 +2,23 @@ const PRUNE_BATCHES_MAX: usize = 64;
 const RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(30);
 const INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Policy {
+    max_age: time::Duration,
+    max_bytes: i64,
+    target_bytes: i64,
+}
+
+impl Policy {
+    #[must_use]
+    pub fn new(max_age: time::Duration, max_bytes: i64, target_bytes: i64) -> Option<Self> {
+        if !max_age.is_positive() || !(0..max_bytes).contains(&target_bytes) {
+            return None;
+        }
+        Some(Self { max_age, max_bytes, target_bytes })
+    }
+}
+
 fn ignore_missing<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
@@ -23,6 +40,13 @@ async fn remove_locked(
     tokio::task::spawn_blocking(move || {
         for hash in hashes {
             let path = store.nar_path(&hash);
+            let Some(metadata) = ignore_missing(std::fs::symlink_metadata(&path))? else {
+                continue;
+            };
+            if !metadata.is_file() {
+                ignore_missing(std::fs::remove_file(path))?;
+                continue;
+            }
             let Some(file) = ignore_missing(std::fs::File::open(&path))? else { continue };
             match file.try_lock() {
                 Ok(()) => {
@@ -104,13 +128,9 @@ async fn reconcile(
 pub async fn collect(
     pool: &database::Pool,
     store: &crate::cache::store::LocalNarStore,
-    max_age: time::Duration,
-    max_bytes: i64,
-    target_bytes: i64,
+    policy: Policy,
 ) -> Result<usize, stop::Error> {
-    assert!(max_age.is_positive());
-    assert!(max_bytes > 0);
-    assert!((0..max_bytes).contains(&target_bytes));
+    let Policy { max_age, max_bytes, target_bytes } = policy;
     let mut budget = None;
     let mut removed = 0_usize;
     for _ in 0..PRUNE_BATCHES_MAX {
@@ -130,6 +150,9 @@ pub async fn collect(
             }),
         )
         .await?;
+        if let Some(previous) = budget {
+            assert_eq!(limit, previous);
+        }
         budget = Some(limit);
         let count = victims.len();
         remove_locked(store, lock, victims).await?;
@@ -157,9 +180,7 @@ pub async fn collect(
 pub async fn run(
     pool: database::Pool,
     store: std::sync::Arc<crate::cache::store::LocalNarStore>,
-    max_age: time::Duration,
-    max_bytes: i64,
-    target_bytes: i64,
+    policy: Policy,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
     const { assert!(RECONCILE_TIMEOUT.as_secs() < INTERVAL.as_secs()) };
@@ -172,7 +193,7 @@ pub async fn run(
         }
         tokio::select! {
             () = stop.closed() => return Ok(()),
-            result = collect(&pool, &store, max_age, max_bytes, target_bytes) => match result {
+            result = collect(&pool, &store, policy) => match result {
                 Ok(_) => {},
                 Err(error) => tracing::error!(%error, "Nix cache cleanup failed"),
             },

@@ -247,9 +247,10 @@ async fn serve(
             let sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> = cloned;
             sweeper
         });
-    let retention = cache.as_ref().zip(cache_store.clone()).map(|(settings, store)| {
-        (store, settings.max_age, settings.max_bytes, settings.target_bytes)
-    });
+    let retention = cache
+        .as_ref()
+        .zip(cache_store.clone())
+        .map(|(settings, store)| (store, settings.retention));
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -442,10 +443,10 @@ async fn serve(
             }
         }
         let mut tasks = stop::Tasks::new();
-        if let Some((store, max_age, max_bytes, target_bytes)) = retention {
+        if let Some((store, policy)) = retention {
             let pool = databases.public.pool();
             tasks.spawn("cache retention", |stop| {
-                garimpo::cache::retention::run(pool, store, max_age, max_bytes, target_bytes, stop)
+                garimpo::cache::retention::run(pool, store, policy, stop)
             });
         }
         let (draining, drain) = stop::Draining::within(&tasks);

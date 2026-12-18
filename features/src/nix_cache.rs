@@ -745,28 +745,45 @@ pub async fn ensure_cache(
     ensure_cache_with_key(pool, cipher, name, &key).await
 }
 
-pub async fn bootstrap_cache(
-    pool: &database::Pool,
-    cipher: &(impl seal::Seal + seal::Open),
-    secret: &str,
-) -> Result<(), Error> {
-    let invalid = || Error::CorruptSigningKey("expected a Nix Ed25519 secret key");
-    let (name, encoded) = secret.trim_end().split_once(':').ok_or_else(invalid)?;
-    let name = database::types::nix_cache::NixCacheName::parse(name).map_err(|_| invalid())?;
-    let mut bytes = zeroize::Zeroizing::new([0_u8; 64]);
-    let len = base64::engine::general_purpose::STANDARD
-        .decode_slice(encoded, &mut *bytes)
-        .map_err(|_| invalid())?;
-    if len != bytes.len() {
-        return Err(invalid());
+pub struct BootstrapKey {
+    name: database::types::nix_cache::NixCacheName,
+    key: ed25519_dalek::SigningKey,
+}
+
+impl BootstrapKey {
+    pub fn parse(secret: &str) -> Result<Self, Error> {
+        let invalid = || Error::CorruptSigningKey("expected a Nix Ed25519 secret key");
+        let (name, encoded) = secret.trim_end().split_once(':').ok_or_else(invalid)?;
+        let name = database::types::nix_cache::NixCacheName::parse(name).map_err(|_| invalid())?;
+        let mut bytes = zeroize::Zeroizing::new([0_u8; ed25519_dalek::KEYPAIR_LENGTH]);
+        let len = base64::engine::general_purpose::STANDARD
+            .decode_slice(encoded, &mut *bytes)
+            .map_err(|_| invalid())?;
+        if len != bytes.len() {
+            return Err(invalid());
+        }
+        let key = ed25519_dalek::SigningKey::from_keypair_bytes(&bytes).map_err(|_| invalid())?;
+        Ok(Self { name, key })
     }
-    let key = ed25519_dalek::SigningKey::from_keypair_bytes(&bytes).map_err(|_| invalid())?;
-    let cache = ensure_cache_with_key(pool, cipher, &name, &key).await?;
-    if key.verifying_key().as_bytes() != cache.signing_public_key.as_bytes() {
-        return Err(Error::CorruptSigningKey("configured key differs from stored public key"));
+
+    #[must_use]
+    pub fn name(&self) -> &database::types::nix_cache::NixCacheName {
+        &self.name
     }
-    unseal_signing_key(cipher, &cache.signing_key_ciphertext, &cache.signing_public_key)?;
-    Ok(())
+
+    pub async fn ensure_cache(
+        self,
+        pool: &database::Pool,
+        cipher: &(impl seal::Seal + seal::Open),
+    ) -> Result<database::queries::nix_cache::NixCacheRow, Error> {
+        let cache = ensure_cache_with_key(pool, cipher, &self.name, &self.key).await?;
+        assert_eq!(cache.name, self.name);
+        if self.key.verifying_key().as_bytes() != cache.signing_public_key.as_bytes() {
+            return Err(Error::CorruptSigningKey("configured key differs from stored public key"));
+        }
+        unseal_signing_key(cipher, &cache.signing_key_ciphertext, &cache.signing_public_key)?;
+        Ok(cache)
+    }
 }
 
 async fn ensure_cache_with_key(

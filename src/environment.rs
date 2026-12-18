@@ -26,10 +26,8 @@ pub(crate) struct GithubAppSettings {
 
 pub(crate) struct CacheSettings {
     pub(crate) url: Option<String>,
-    pub(crate) max_bytes: i64,
-    pub(crate) target_bytes: i64,
+    pub(crate) retention: garimpo::cache::retention::Policy,
     pub(crate) signing_key_file: Option<std::path::PathBuf>,
-    pub(crate) max_age: time::Duration,
     pub(crate) socket: Option<std::net::SocketAddr>,
     pub(crate) dir: std::path::PathBuf,
 }
@@ -674,9 +672,6 @@ impl<P: Process> Sources<P> {
             i64::try_from(max_bytes).map_err(|_| "CACHE_MAX_BYTES: exceeds signed 64-bit range")?;
         let target_bytes = i64::try_from(target_bytes)
             .map_err(|_| "CACHE_TARGET_BYTES: exceeds signed 64-bit range")?;
-        if target_bytes >= max_bytes {
-            return Err("CACHE_TARGET_BYTES: must be below CACHE_MAX_BYTES".into());
-        }
         let signing_key_file = self
             .maybe_take("CACHE_SIGNING_KEY_FILE")?
             .map(|raw| std::path::PathBuf::from(raw.as_str()));
@@ -684,6 +679,8 @@ impl<P: Process> Sources<P> {
             .maybe_parse::<std::num::NonZeroU16>("CACHE_MAX_AGE_DAYS")?
             .map_or(14, std::num::NonZeroU16::get);
         let max_age = time::Duration::days(i64::from(days));
+        let retention = garimpo::cache::retention::Policy::new(max_age, max_bytes, target_bytes)
+            .ok_or("CACHE_TARGET_BYTES: must be below CACHE_MAX_BYTES")?;
         let dir = match self.maybe_take("CACHE_DIR")? {
             Some(raw) => {
                 if raw.contains('\0') {
@@ -699,15 +696,9 @@ impl<P: Process> Sources<P> {
         match (socket, dir) {
             (None, None) => Ok(None),
             (Some(_), None) => Err("CACHE_DIR: required when CACHE_SOCKET is set".to_owned()),
-            (socket, Some(dir)) => Ok(Some(CacheSettings {
-                url,
-                max_bytes,
-                target_bytes,
-                signing_key_file,
-                max_age,
-                socket,
-                dir,
-            })),
+            (socket, Some(dir)) => {
+                Ok(Some(CacheSettings { url, retention, signing_key_file, socket, dir }))
+            },
         }
     }
 
@@ -1712,9 +1703,12 @@ D=postgres://host/db?options=-c%20x=y
         .unwrap();
         let cache = dir_only.cache.unwrap();
         assert_eq!(cache.socket, None);
-        assert_eq!(cache.max_bytes, 100 * 1024 * 1024 * 1024);
-        assert_eq!(cache.target_bytes, 80 * 1024 * 1024 * 1024);
-        assert_eq!(cache.max_age, time::Duration::days(14));
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(
+            cache.retention,
+            garimpo::cache::retention::Policy::new(time::Duration::days(14), 100 * gib, 80 * gib)
+                .unwrap()
+        );
         assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
 
         let both = crate::environment::Settings::from_sources(crate::environment::Sources {
@@ -1732,9 +1726,10 @@ D=postgres://host/db?options=-c%20x=y
         .unwrap();
         let cache = both.cache.unwrap();
         assert_eq!(cache.url.as_deref(), Some("https://cache.example"));
-        assert_eq!(cache.max_bytes, 1234);
-        assert_eq!(cache.target_bytes, 900);
-        assert_eq!(cache.max_age, time::Duration::days(7));
+        assert_eq!(
+            cache.retention,
+            garimpo::cache::retention::Policy::new(time::Duration::days(7), 1234, 900).unwrap()
+        );
         assert_eq!(cache.socket, Some("127.0.0.1:8082".parse().unwrap()));
         assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
     }

@@ -2023,7 +2023,9 @@ async fn run_admin_cache(
     let pool = database.pool();
     match command {
         CacheCommand::Import { cache, paths } => {
-            let Some(crate::environment::CacheSettings { dir, .. }) = cache_settings else {
+            let Some(crate::environment::CacheSettings { dir, signing_key_file, .. }) =
+                cache_settings
+            else {
                 return Err("admin cache import: CACHE_DIR is required".to_owned());
             };
             crate::keys::check(database, cipher, indexes)
@@ -2031,7 +2033,12 @@ async fn run_admin_cache(
                 .map_err(|error| error.to_string())?;
             let store = garimpo::cache::store::LocalNarStore::new(dir);
             let summary = Box::pin(garimpo::cache::import::import_closure(
-                &pool, cipher, &store, &cache, &paths,
+                &pool,
+                cipher,
+                &store,
+                &cache,
+                &paths,
+                signing_key_file.as_deref(),
             ))
             .await
             .map_err(|error| format!("admin cache import: {error}"))?;
