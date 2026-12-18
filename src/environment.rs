@@ -641,7 +641,12 @@ impl<P: Process> Sources<P> {
                 let uri =
                     origin.parse::<http::Uri>().map_err(|_| "CACHE_URL: invalid HTTP origin")?;
                 if !matches!(uri.scheme_str(), Some("http" | "https"))
-                    || uri.authority().is_none_or(|value| value.as_str().contains('@'))
+                    || uri.authority().is_none_or(|value| {
+                        value.as_str().contains('@')
+                            || value.host().is_empty()
+                            || (value.as_str() != value.host()
+                                && !matches!(value.port_u16(), Some(1..)))
+                    })
                     || uri.path() != "/"
                     || uri.query().is_some()
                     || origin.contains('#')
@@ -1710,6 +1715,9 @@ D=postgres://host/db?options=-c%20x=y
     fn cache_settings_reject_invalid_origins_and_limits() {
         for (name, value) in [
             ("CACHE_URL", "file:///tmp/cache"),
+            ("CACHE_URL", "https://:8082"),
+            ("CACHE_URL", "https://cache.example:65536"),
+            ("CACHE_URL", "https://cache.example:bad"),
             ("CACHE_URL", "https://user:password@cache.example"),
             ("CACHE_URL", "https://cache.example/path"),
             ("CACHE_URL", "https://cache.example?trusted=1"),

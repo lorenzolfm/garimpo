@@ -1038,6 +1038,16 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::NonNegativeBigint;
+
+    nix_cache_pins (job_id) {
+        job_id -> Int8,
+        lease_id -> NonNegativeBigint,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeBigint;
     use super::sql_types::NixStoreHash;
     use super::sql_types::NixStorePath;
     use super::sql_types::NixDeriverName;
@@ -1503,6 +1513,7 @@ diesel::joinable!(nix_cache_job_paths -> jobs (job_id));
 diesel::joinable!(nix_cache_job_paths -> nix_caches (cache_id));
 diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
+diesel::joinable!(nix_cache_pins -> jobs (job_id));
 diesel::joinable!(nix_cache_uploads -> jobs (job_id));
 diesel::joinable!(nix_cache_uploads -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_uploads -> nix_caches (cache_id));

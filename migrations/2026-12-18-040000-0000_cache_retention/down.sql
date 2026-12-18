@@ -1,10 +1,15 @@
 DROP FUNCTION prune_nix_cache(TIMESTAMPTZ, TIMESTAMPTZ, BIGINT, INTEGER);
 DROP FUNCTION publish_nix_cache_uploads(BIGINT, BIGINT, TIMESTAMPTZ);
+DROP INDEX nix_cache_narinfos_references;
 DROP INDEX nix_cache_narinfos_nar;
 DROP TABLE nix_cache_access;
+DROP TRIGGER pin_nix_cache_run ON runs;
+DROP FUNCTION pin_nix_cache_run();
+DROP TABLE nix_cache_pins;
 DROP TABLE nix_cache_job_paths;
 DROP TABLE nix_cache_uploads;
 ALTER TABLE projects DROP COLUMN cache_push_branches;
+DROP FUNCTION cache_push_branches_valid(TEXT[]);
 
 ALTER TABLE workers DISABLE TRIGGER workers_revoked_is_terminal;
 ALTER TABLE workers RENAME COLUMN labels TO old_labels;

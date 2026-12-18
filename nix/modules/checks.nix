@@ -150,6 +150,14 @@ let
   });
 
   darwinNegativeChecks = [
+    (assertSomeFailed "darwin-mismatched-cache" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.test";
+        caches = [ (testCache // { url = "https://garimpo.test/cache/other"; }) ];
+      };
+    }))
     (assertSomeFailed "darwin-missing-server-url" (evalDarwin {
       services.garimpo-worker = {
         enable = true;

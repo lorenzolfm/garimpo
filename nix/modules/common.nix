@@ -13,6 +13,8 @@ let
 
   isHttpUrl = matches "https?://[^[:space:]/][^[:space:]]*";
 
+  cacheName = "[a-z0-9]+([._-][a-z0-9]+)*";
+
   isSafeIdentifier = matches "[A-Za-z0-9_][A-Za-z0-9._-]*";
 
   isSafeLabel = matches "[A-Za-z0-9_][A-Za-z0-9._:/=-]*";
@@ -184,11 +186,11 @@ let
           lib.types.submodule {
             options = {
               url = lib.mkOption {
-                type = lib.types.strMatching "https?://[^/?#@[:space:]]+/cache/[a-z0-9._-]+";
+                type = lib.types.strMatching "https?://[^/?#@[:space:]]+/cache/${cacheName}";
                 description = "Garimpo cache URL reachable by the Nix daemon.";
               };
               publicKey = lib.mkOption {
-                type = lib.types.strMatching "[a-z0-9._-]+:[A-Za-z0-9+/]{43}=";
+                type = lib.types.strMatching "${cacheName}:[A-Za-z0-9+/]{43}=";
                 description = "Public signing key from garimpo admin cache public-key.";
               };
             };
@@ -316,9 +318,13 @@ let
     [
       {
         assertion = lib.all (
-          cache: lib.hasPrefix "${builtins.baseNameOf cache.url}:" cache.publicKey
+          cache:
+          let
+            name = builtins.baseNameOf cache.url;
+          in
+          builtins.stringLength name <= 64 && lib.hasPrefix "${name}:" cache.publicKey
         ) cfg.caches;
-        message = "Each Garimpo cache public key must name the cache in its URL.";
+        message = "Garimpo cache names must match the public key and be at most 64 bytes.";
       }
       {
         assertion = cfg.serverUrl != null && isHttpUrl cfg.serverUrl;

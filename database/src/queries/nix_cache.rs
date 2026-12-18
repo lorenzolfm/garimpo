@@ -282,9 +282,18 @@ pub async fn stage_upload(
     job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
 ) -> Result<RecordNarinfoOutcome, crate::Error> {
-    remember_paths(connection, job_id, lease_id, input.cache_id, &[input.store_path.store_hash()])
+    let outcome = record_path(connection, input, Some((job_id, lease_id))).await?;
+    if outcome != RecordNarinfoOutcome::NarMetadataMismatch {
+        remember_paths(
+            connection,
+            job_id,
+            lease_id,
+            input.cache_id,
+            &[input.store_path.store_hash()],
+        )
         .await?;
-    record_path(connection, input, Some((job_id, lease_id))).await
+    }
+    Ok(outcome)
 }
 
 async fn record_path(

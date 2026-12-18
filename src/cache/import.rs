@@ -424,7 +424,10 @@ pub async fn import_closure(
     paths: &[String],
 ) -> Result<ImportSummary, String> {
     store.ensure_ready()?;
-    let guard = store.lock(false).await.map_err(|error| error.to_string())?;
+    let guard = store
+        .lock(crate::cache::store::LockMode::Shared)
+        .await
+        .map_err(|error| error.to_string())?;
     let cache = database::within(
         database::Budget::of(1),
         features::nix_cache::ensure_cache(pool, cipher, cache_name),

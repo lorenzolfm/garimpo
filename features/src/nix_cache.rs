@@ -276,24 +276,7 @@ impl RunUploadLimiter {
         Self { limits, tracker: std::sync::Mutex::new(RunUploadTracker::new(capacity)) }
     }
 
-    pub fn check_query_paths(
-        &self,
-        run_id: database::types::RunId,
-        path_count: u32,
-    ) -> Result<(), RunUploadLimitExceeded> {
-        let guard = self.tracker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = guard.usage.get(&run_id).map_or(0, |usage| usage.queried_paths);
-        let next = current.saturating_add(path_count);
-        if next > self.limits.max_queried_paths {
-            return Err(RunUploadLimitExceeded::QueriedPaths {
-                attempted: next,
-                max: self.limits.max_queried_paths,
-            });
-        }
-        Ok(())
-    }
-
-    pub fn record_query_paths(
+    fn record_query_paths(
         &self,
         run_id: database::types::RunId,
         path_count: u32,
@@ -393,7 +376,7 @@ pub fn is_trusted_for_cache_push(
         && matches!(run.trigger, database::queries::ci_runs::RunTrigger::Push { .. })
         && run.ref_name.as_str().strip_prefix("refs/heads/").is_some_and(|branch| {
             branch == &*project.default_branch
-                || project.cache_push_branches.iter().any(|allowed| allowed == branch)
+                || project.cache_push_branches.as_slice().iter().any(|allowed| allowed == branch)
         })
 }
 
@@ -423,6 +406,7 @@ pub enum QueryMissingPathsOutcome {
 pub enum AuthorizeUploadOutcome {
     Authorized { run_id: database::types::RunId, cache_id: Option<database::types::NixCacheId> },
     AlreadyPresent { run_id: database::types::RunId },
+    LimitExceeded(RunUploadLimitExceeded),
     JobNotFound,
     NotAllowed(&'static str),
 }
@@ -989,75 +973,66 @@ pub async fn query_missing_paths_for_job(
             unique_paths.push(path);
         }
     }
-    let shared =
-        std::sync::Arc::new((cache_name.clone(), unique_paths, std::sync::Arc::clone(limiter)));
-    let outcome = pool
-        .write(async move |connection| {
-            let shared = std::sync::Arc::clone(&shared);
-            let (cache_name, unique_paths, limiter) = &*shared;
-            let Some(context) = database::queries::nix_cache::lock_job(connection, job_id).await?
-            else {
-                return Ok(QueryMissingPathsOutcome::JobNotFound);
-            };
-            if let Err(reason) = verify_job_cache_access(
-                &context,
-                worker_id,
-                lease_id,
-                connection.now().get(),
-                cache_name,
-            ) {
-                return Ok(QueryMissingPathsOutcome::NotAllowed(reason));
-            }
-            if let Err(exceeded) = limiter.check_query_paths(context.run.id, raw_query_count) {
-                return Ok(QueryMissingPathsOutcome::LimitExceeded(exceeded));
-            }
-            let hashes: Vec<database::types::nix_cache::NixStoreHash> = unique_paths
-                .iter()
-                .map(database::types::nix_cache::NixStorePath::store_hash)
-                .collect();
-            let mut present = Vec::new();
-            if let Some(cache) =
-                database::queries::nix_cache::find_cache_by_name(connection, cache_name).await?
-            {
-                present = database::queries::nix_cache::find_present_store_hashes(
-                    connection, cache.id, &hashes,
+    let cache_name = cache_name.clone();
+    let limiter = std::sync::Arc::clone(limiter);
+    let charge = std::sync::OnceLock::new();
+    pool.write(async move |connection| {
+        let cache_name = &cache_name;
+        let Some(context) = database::queries::nix_cache::lock_job(connection, job_id).await?
+        else {
+            return Ok(QueryMissingPathsOutcome::JobNotFound);
+        };
+        if let Err(reason) = verify_job_cache_access(
+            &context,
+            worker_id,
+            lease_id,
+            connection.now().get(),
+            cache_name,
+        ) {
+            return Ok(QueryMissingPathsOutcome::NotAllowed(reason));
+        }
+        if let Err(exceeded) =
+            *charge.get_or_init(|| limiter.record_query_paths(context.run.id, raw_query_count))
+        {
+            return Ok(QueryMissingPathsOutcome::LimitExceeded(exceeded));
+        }
+        let hashes: Vec<database::types::nix_cache::NixStoreHash> =
+            unique_paths.iter().map(database::types::nix_cache::NixStorePath::store_hash).collect();
+        let mut present = Vec::new();
+        if let Some(cache) =
+            database::queries::nix_cache::find_cache_by_name(connection, cache_name).await?
+        {
+            present = database::queries::nix_cache::find_present_store_hashes(
+                connection, cache.id, &hashes,
+            )
+            .await?;
+            database::queries::nix_cache::remember_paths(
+                connection, job_id, lease_id, cache.id, &present,
+            )
+            .await?;
+            present.extend(
+                database::queries::nix_cache::staged_hashes(
+                    connection, job_id, lease_id, cache.id, &hashes,
                 )
-                .await?;
-                database::queries::nix_cache::remember_paths(
-                    connection, job_id, lease_id, cache.id, &present,
-                )
-                .await?;
-                present.extend(
-                    database::queries::nix_cache::staged_hashes(
-                        connection, job_id, lease_id, cache.id, &hashes,
-                    )
-                    .await?,
-                );
-            }
-            let present_set: std::collections::BTreeSet<database::types::nix_cache::NixStoreHash> =
-                present.into_iter().collect();
-            let missing_store_paths: Vec<database::types::nix_cache::NixStorePath> = unique_paths
-                .iter()
-                .filter(|path| !present_set.contains(&path.store_hash()))
-                .cloned()
-                .collect();
-            assert!(missing_store_paths.len() <= unique_paths.len());
-            Ok(QueryMissingPathsOutcome::Missing { run_id: context.run.id, missing_store_paths })
-        })
-        .await?;
-    match outcome {
-        QueryMissingPathsOutcome::Missing { run_id, missing_store_paths } => {
-            if let Err(exceeded) = limiter.record_query_paths(run_id, raw_query_count) {
-                return Ok(QueryMissingPathsOutcome::LimitExceeded(exceeded));
-            }
-            Ok(QueryMissingPathsOutcome::Missing { run_id, missing_store_paths })
-        },
-        other => Ok(other),
-    }
+                .await?,
+            );
+        }
+        let present_set: std::collections::BTreeSet<database::types::nix_cache::NixStoreHash> =
+            present.into_iter().collect();
+        let missing_store_paths: Vec<database::types::nix_cache::NixStorePath> = unique_paths
+            .iter()
+            .filter(|path| !present_set.contains(&path.store_hash()))
+            .cloned()
+            .collect();
+        assert!(missing_store_paths.len() <= unique_paths.len());
+        Ok(QueryMissingPathsOutcome::Missing { run_id: context.run.id, missing_store_paths })
+    })
+    .await
 }
 
 pub async fn authorize_upload_for_job(
     pool: &database::Pool,
+    limiter: &std::sync::Arc<RunUploadLimiter>,
     worker_id: database::types::WorkerId,
     job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
@@ -1066,6 +1041,8 @@ pub async fn authorize_upload_for_job(
 ) -> Result<AuthorizeUploadOutcome, database::Error> {
     let cache_name = cache_name.clone();
     let store_hash = store_hash.clone();
+    let limiter = std::sync::Arc::clone(limiter);
+    let charge = std::sync::OnceLock::new();
     pool.write(async move |connection| {
         let Some(context) = database::queries::nix_cache::lock_job(connection, job_id).await?
         else {
@@ -1091,17 +1068,24 @@ pub async fn authorize_upload_for_job(
         let present =
             database::queries::nix_cache::has_store_hash(connection, cache.id, &store_hash).await?;
         let hashes = std::slice::from_ref(&store_hash);
-        if present
-            || !database::queries::nix_cache::staged_hashes(
-                connection, job_id, lease_id, cache.id, hashes,
-            )
-            .await?
-            .is_empty()
-        {
+        if present {
+            if let Err(exceeded) =
+                *charge.get_or_init(|| limiter.record_query_paths(context.run.id, 1))
+            {
+                return Ok(AuthorizeUploadOutcome::LimitExceeded(exceeded));
+            }
             database::queries::nix_cache::remember_paths(
                 connection, job_id, lease_id, cache.id, hashes,
             )
             .await?;
+            return Ok(AuthorizeUploadOutcome::AlreadyPresent { run_id: context.run.id });
+        }
+        if !database::queries::nix_cache::staged_hashes(
+            connection, job_id, lease_id, cache.id, hashes,
+        )
+        .await?
+        .is_empty()
+        {
             return Ok(AuthorizeUploadOutcome::AlreadyPresent { run_id: context.run.id });
         }
         Ok(AuthorizeUploadOutcome::Authorized { run_id: context.run.id, cache_id: Some(cache.id) })
@@ -1306,7 +1290,7 @@ mod tests {
     ) -> database::queries::ci_projects::Project {
         let now = time::OffsetDateTime::UNIX_EPOCH;
         database::queries::ci_projects::Project {
-            cache_push_branches: Vec::new(),
+            cache_push_branches: database::types::ci::CachePushBranches::default(),
             id: database::types::ProjectId::try_from(1).unwrap(),
             slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
             github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
@@ -1398,7 +1382,8 @@ mod tests {
         );
         assert!(!crate::nix_cache::is_trusted_for_cache_push(&project, &push_feature));
         let mut configured = project.clone();
-        configured.cache_push_branches.push("feature".to_owned());
+        configured.cache_push_branches =
+            database::types::ci::CachePushBranches::parse(vec!["feature".to_owned()]).unwrap();
         assert!(crate::nix_cache::is_trusted_for_cache_push(&configured, &push_feature));
 
         let push_tag = test_run(
@@ -1486,7 +1471,6 @@ mod tests {
 
         assert_eq!(limiter.record_query_paths(run2, 5), Ok(()));
         assert_eq!(limiter.record_query_paths(run3, 5), Ok(()));
-        assert_eq!(limiter.check_query_paths(run1, 5), Ok(()));
         assert_eq!(limiter.record_query_paths(run1, 1), Ok(()));
 
         let stale_reservation = limiter.reserve_upload(run1, 80).unwrap();

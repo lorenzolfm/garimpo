@@ -3887,12 +3887,15 @@ fn substituter_config(assignment: &crate::proto::LeasedJobAssignment) -> Option<
     let name = assignment.project.as_ref()?.cache_name.as_deref()?;
     let (key_name, key) = cache.public_key.split_once(':')?;
     let uri = cache.url.parse::<tonic::codegen::http::Uri>().ok()?;
+    let authority = uri.authority()?;
     if !is_valid_server_name(name, CACHE_NAME_BYTES_MAX)
         || key_name != name
         || key.len() != 44
         || base64::engine::general_purpose::STANDARD.decode(key).ok()?.len() != 32
         || !matches!(uri.scheme_str(), Some("http" | "https"))
-        || uri.authority()?.as_str().contains('@')
+        || authority.as_str().contains('@')
+        || authority.host().is_empty()
+        || (authority.as_str() != authority.host() && !matches!(authority.port_u16(), Some(1..)))
         || uri.path() != format!("/cache/{name}")
         || uri.query().is_some()
         || cache.url.contains(['#', ' ', '\n', '\r', '\t'])
@@ -3901,7 +3904,7 @@ fn substituter_config(assignment: &crate::proto::LeasedJobAssignment) -> Option<
     }
     Some(format!(
         "extra-substituters = {}\nextra-trusted-public-keys = {}\nrequire-sigs = true\n\
-         narinfo-cache-negative-ttl = 0",
+         narinfo-cache-negative-ttl = 0\nnarinfo-cache-positive-ttl = 0",
         cache.url, cache.public_key
     ))
 }
@@ -4474,6 +4477,14 @@ fn cache_push_target(assignment: crate::proto::LeasedJobAssignment) -> Option<St
     if run.trigger_event() != crate::proto::RunTriggerEvent::Push || run.pr_number.is_some() {
         return None;
     }
+    if !matches!(
+        job.kind(),
+        crate::proto::JobKind::Step
+            | crate::proto::JobKind::NixBuild
+            | crate::proto::JobKind::NixEval
+    ) {
+        return None;
+    }
     let branch = run.ref_name.strip_prefix("refs/heads/")?;
     (project.enabled
         && !branch.is_empty()
@@ -4567,6 +4578,7 @@ async fn run_with_backend<B: JobBackend>(
             && let Some(executed) = exec_stats.executed
         {
             let tmp_dir = scratch.join("tmp");
+            let shutdown = context.shutdown.child_token();
             let push = crate::cache_push::push_job_outputs(
                 &context.client,
                 &cache_name,
@@ -4577,11 +4589,19 @@ async fn run_with_backend<B: JobBackend>(
                 &executed.argv,
                 &executed.env,
                 context.host.nix_system(),
-                &context.shutdown,
+                &shutdown,
             );
+            tokio::pin!(push);
             let result = tokio::select! {
-                result = push => result,
-                cause = stopper.wait() => Err(format!("upload stopped: {cause:?}")),
+                result = &mut push => result,
+                cause = stopper.wait() => {
+                    shutdown.cancel();
+                    let grace = std::time::Duration::from_secs(10);
+                    if tokio::time::timeout(grace, push).await.is_err() {
+                        tracing::warn!("timed out stopping Nix cache upload");
+                    }
+                    Err(format!("upload stopped: {cause:?}"))
+                }
             };
             if let Err(error) = result {
                 tracing::warn!(
@@ -5794,9 +5814,16 @@ mod tests {
             });
             crate::job::substituter_config(&assignment)
         };
-        assert!(config(url, &key).unwrap().contains("require-sigs = true"));
+        let settings = config(url, &key).unwrap();
+        assert!(settings.contains("require-sigs = true"));
+        assert!(settings.contains("narinfo-cache-positive-ttl = 0"));
+        assert!(settings.contains("narinfo-cache-negative-ttl = 0"));
+        assert!(config("http://[::1]:8082/cache/main", &key).is_some());
         for invalid in [
             "file:///cache/main",
+            "https://:8082/cache/main",
+            "https://nix.example:65536/cache/main",
+            "https://nix.example:bad/cache/main",
             "https://user@nix.example/cache/main",
             "https://nix.example/cache/other",
             "https://nix.example/cache/main?trusted=1",
@@ -5825,6 +5852,11 @@ mod tests {
         assignment.cache_push_name = Some("builds".to_owned());
         assert_eq!(target(&assignment).as_deref(), Some("builds"));
 
+        for kind in [crate::proto::JobKind::Fuzz, crate::proto::JobKind::Mutation] {
+            let mut batch = assignment.clone();
+            batch.job.as_mut().unwrap().kind = i32::from(kind);
+            assert_eq!(target(&batch), None);
+        }
         let mut release = assignment.clone();
         release.run.as_mut().unwrap().ref_name = "refs/heads/release/v1".to_owned();
         assert_eq!(target(&release), None);

@@ -258,6 +258,7 @@ async fn serves_signed_narinfo_deduplicated_nars_and_rejects_unknown_and_tampere
     .await;
     assert_eq!(status, axum::http::StatusCode::OK);
     assert_eq!(headers.get(axum::http::header::CONTENT_TYPE).unwrap(), "text/x-nix-narinfo");
+    assert_eq!(headers.get(axum::http::header::CACHE_CONTROL).unwrap(), "no-cache");
     let narinfo_text = String::from_utf8(body.unwrap()).unwrap();
     assert_eq!(verify_narinfo_text(&public_key, &narinfo_text), Ok(()));
     let narinfo_fields = parse_narinfo_fields(&narinfo_text);
@@ -304,6 +305,7 @@ async fn serves_signed_narinfo_deduplicated_nars_and_rejects_unknown_and_tampere
         nar_headers.get(axum::http::header::CONTENT_LENGTH).unwrap().to_str().unwrap(),
         compressed_nar.len().to_string()
     );
+    assert_eq!(nar_headers.get(axum::http::header::CACHE_CONTROL).unwrap(), "no-cache");
     let downloaded_zst = nar_body.unwrap();
     assert_eq!(sha256(&downloaded_zst), file_sha256);
     let mut decompressed = Vec::new();
@@ -1336,6 +1338,39 @@ async fn worker_grpc_cache_push_enforces_per_run_limits_and_disabled_store() {
         .await
         .unwrap_err();
     assert_eq!(up_exhausted.code(), tonic::Code::ResourceExhausted);
+
+    harness.finish_job(&bearer, ok_job, ok_lease.lease_id, true).await;
+    let (next_job, next_lease) = harness.running_push(project.id, &bearer, "main").await;
+    harness
+        .worker
+        .query_missing_paths(bearer_request(
+            crate::proto::QueryMissingPathsRequest {
+                lease_id: next_lease,
+                cache: "main".to_owned(),
+                store_paths: vec![path_b.to_owned(), path_b.to_owned()],
+                job_id: next_job,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    let existing = upload_metadata("main", next_job, next_lease, path_a, &raw, &zst, Vec::new());
+    let denied = harness
+        .worker
+        .upload_nar(bearer_request(
+            tokio_stream::iter(upload_stream_messages(existing, &zst, 64)),
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(denied.code(), tonic::Code::ResourceExhausted);
+    let pins: i64 = harness
+        .client
+        .query_one("SELECT count(*) FROM nix_cache_job_paths WHERE job_id = $1", &[&next_job])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(pins, 0);
 }
 
 impl CacheGrpcHarness {
@@ -1527,4 +1562,179 @@ async fn cache_upload_refuses_a_stale_lease_even_if_it_ends_mid_stream() {
         .unwrap();
     assert!(!store.nar_exists(&sha256(raw)).unwrap());
     drop((closer, client));
+}
+
+#[tokio::test]
+async fn cache_retention_preserves_the_last_success_across_a_failed_rerun() {
+    let mut harness =
+        CacheGrpcHarness::start("cache-rerun", true, features::nix_cache::RunUploadLimiter::new())
+            .await;
+    let bearer = harness.pair_worker("worker-a").await;
+    let project = harness.upsert_project("one", 5101, Some("main")).await;
+    let store = garimpo::cache::store::LocalNarStore::new(harness.cache_dir.clone().unwrap());
+    let (pool, closer, client) = pool_of(&harness.test_database).await;
+    let path = "/nix/store/00000000000000000000000000000001-original";
+    let (job, lease) = harness.running_push(project.id, &bearer, "main").await;
+    let original = harness.stage_path(&bearer, job, lease, path, &[]).await;
+    harness.finish_job(&bearer, job, lease, true).await;
+    let run_id =
+        client.query_one("SELECT run_id FROM jobs WHERE id = $1", &[&job]).await.unwrap().get(0);
+    let rerun =
+        crate::proto::RerunRunRequest { run_id, mode: i32::from(crate::proto::RerunRunMode::All) };
+    let collect = async || {
+        garimpo::cache::retention::collect(&pool, &store, time::Duration::days(14), 1)
+            .await
+            .unwrap()
+    };
+    harness.control.rerun_run(rerun).await.unwrap();
+    assert_eq!(collect().await, 0);
+    let retry = harness.lease_job(&bearer).await;
+    assert_eq!(retry.job.unwrap().id, job);
+    assert_ne!(retry.lease_id, lease);
+    harness.complete_job(&bearer, job, retry.lease_id, false).await;
+    assert_eq!(collect().await, 0);
+    assert!(store.nar_exists(&original).unwrap());
+
+    let (job, lease) = harness.running_push(project.id, &bearer, "main").await;
+    let next = "/nix/store/00000000000000000000000000000002-next";
+    let newer = harness.stage_path(&bearer, job, lease, next, &[]).await;
+    harness.finish_job(&bearer, job, lease, true).await;
+    assert_eq!(collect().await, 1);
+    assert!(!store.nar_exists(&original).unwrap());
+    assert!(store.nar_exists(&newer).unwrap());
+
+    let changed = client
+        .execute("UPDATE projects SET default_branch = 'trunk' WHERE id = $1", &[&project.id])
+        .await
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(collect().await, 1);
+    assert!(!store.nar_exists(&newer).unwrap());
+    drop(closer);
+}
+
+#[tokio::test]
+async fn cache_retention_excludes_failed_uploads_from_the_byte_budget() {
+    let mut harness =
+        CacheGrpcHarness::start("cache-quota", true, features::nix_cache::RunUploadLimiter::new())
+            .await;
+    let bearer = harness.pair_worker("worker-a").await;
+    let project = harness.upsert_project("one", 5101, Some("main")).await;
+    let store = garimpo::cache::store::LocalNarStore::new(harness.cache_dir.clone().unwrap());
+    let (pool, closer, client) = pool_of(&harness.test_database).await;
+    client
+        .execute(
+            "UPDATE projects SET cache_push_branches = ARRAY['release'] WHERE id = $1",
+            &[&project.id],
+        )
+        .await
+        .unwrap();
+    let (job, lease) = harness.running_push(project.id, &bearer, "release").await;
+    let first = "/nix/store/00000000000000000000000000000001-release";
+    let published = harness.stage_path(&bearer, job, lease, first, &[]).await;
+    harness.finish_job(&bearer, job, lease, true).await;
+    let size = std::fs::metadata(store.nar_path(&published)).unwrap().len();
+    let (job, lease) = harness.running_push(project.id, &bearer, "main").await;
+    let second = "/nix/store/00000000000000000000000000000002-failed";
+    let failed = harness.stage_path(&bearer, job, lease, second, &[]).await;
+    harness.finish_job(&bearer, job, lease, false).await;
+    let removed = garimpo::cache::retention::collect(
+        &pool,
+        &store,
+        time::Duration::days(14),
+        i64::try_from(size).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(removed, 1);
+    assert!(store.nar_exists(&published).unwrap());
+    assert!(!store.nar_exists(&failed).unwrap());
+    drop(closer);
+}
+
+#[tokio::test]
+async fn cache_retention_stops_advertising_paths_that_lost_a_dependency() {
+    let mut harness = CacheGrpcHarness::start(
+        "cache-dependencies",
+        true,
+        features::nix_cache::RunUploadLimiter::new(),
+    )
+    .await;
+    let bearer = harness.pair_worker("worker-a").await;
+    let project = harness.upsert_project("one", 5101, Some("main")).await;
+    let store = garimpo::cache::store::LocalNarStore::new(harness.cache_dir.clone().unwrap());
+    let (pool, closer, client) = pool_of(&harness.test_database).await;
+    client
+        .execute(
+            "UPDATE projects SET cache_push_branches = ARRAY['release'] WHERE id = $1",
+            &[&project.id],
+        )
+        .await
+        .unwrap();
+    let (job, lease) = harness.running_push(project.id, &bearer, "release").await;
+    let leaf = "/nix/store/00000000000000000000000000000001-leaf";
+    let root = "/nix/store/00000000000000000000000000000002-root";
+    let outer = "/nix/store/00000000000000000000000000000003-outer";
+    let leaf_hash = harness.stage_path(&bearer, job, lease, leaf, &[]).await;
+    let root_hash = harness.stage_path(&bearer, job, lease, root, &[root, leaf]).await;
+    let outer_hash = harness.stage_path(&bearer, job, lease, outer, &[root]).await;
+    harness.finish_job(&bearer, job, lease, true).await;
+    assert_eq!(
+        client
+            .execute(
+                "UPDATE nix_cache_access a SET accessed_at = now() - interval '15 days'
+         FROM nix_cache_narinfos i WHERE i.nar_id = a.nar_id AND i.store_path::text = $1",
+                &[&leaf],
+            )
+            .await
+            .unwrap(),
+        1
+    );
+    let removed =
+        garimpo::cache::retention::collect(&pool, &store, time::Duration::days(14), i64::MAX)
+            .await
+            .unwrap();
+    assert_eq!(removed, 3);
+    for hash in [leaf_hash, root_hash, outer_hash] {
+        assert!(!store.nar_exists(&hash).unwrap());
+    }
+    let count: i64 =
+        client.query_one("SELECT count(*) FROM nix_cache_narinfos", &[]).await.unwrap().get(0);
+    assert_eq!(count, 0);
+    drop(closer);
+}
+
+#[tokio::test]
+async fn cache_branch_policy_is_checked_in_storage_and_at_publication() {
+    let mut harness =
+        CacheGrpcHarness::start("cache-policy", true, features::nix_cache::RunUploadLimiter::new())
+            .await;
+    let bearer = harness.pair_worker("worker-a").await;
+    let project = harness.upsert_project("one", 5101, Some("main")).await;
+    let change = "UPDATE projects SET cache_push_branches = $1 WHERE id = $2";
+    for invalid in ["", "*", "a/.hidden", "topic+v1", "v.lock", &"x".repeat(245)] {
+        let error =
+            harness.client.execute(change, &[&vec![invalid], &project.id]).await.unwrap_err();
+        assert_eq!(error.code(), Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION));
+    }
+    let branches = vec!["release/v1".to_owned(), "x".repeat(244)];
+    assert_eq!(harness.client.execute(change, &[&branches, &project.id]).await.unwrap(), 1);
+    let (job, lease) = harness.running_push(project.id, &bearer, "release/v1").await;
+    let path = "/nix/store/00000000000000000000000000000001-output";
+    harness.stage_path(&bearer, job, lease, path, &[]).await;
+    let empty = Vec::<String>::new();
+    assert_eq!(harness.client.execute(change, &[&empty, &project.id]).await.unwrap(), 1);
+    harness.finish_job(&bearer, job, lease, true).await;
+    let count: i64 = harness
+        .client
+        .query_one(
+            "SELECT (SELECT count(*) FROM nix_cache_narinfos)
+              + (SELECT count(*) FROM nix_cache_job_paths)
+              + (SELECT count(*) FROM nix_cache_uploads)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(count, 0);
 }

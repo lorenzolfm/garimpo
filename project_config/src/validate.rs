@@ -637,8 +637,7 @@ const fn is_valid_url_path_byte(byte: u8) -> bool {
         && !matches!(byte, b'?' | b'#' | b'"' | b'\'' | b'<' | b'>' | b'`' | b'\\')
 }
 
-#[must_use]
-pub fn is_valid_branch(value: &str) -> bool {
+pub(crate) fn is_valid_branch(value: &str) -> bool {
     !value.contains('*') && is_valid_ref_pattern(value)
 }
 

@@ -1,18 +1,41 @@
+const PRUNE_BATCHES_MAX: usize = 64;
+const RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(30);
 const INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
 
-async fn remove(path: std::path::PathBuf) -> std::io::Result<()> {
-    match tokio::fs::remove_file(path).await {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
+fn ignore_missing<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
+}
+
+async fn remove_locked(
+    store: &crate::cache::store::LocalNarStore,
+    lock: std::fs::File,
+    hashes: Vec<database::types::Sha256Digest>,
+) -> Result<(), stop::Error> {
+    assert!(hashes.len() <= usize::from(database::queries::nix_cache::PRUNE_BATCH));
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    let store = store.clone();
+    tokio::task::spawn_blocking(move || {
+        for hash in hashes {
+            ignore_missing(std::fs::remove_file(store.nar_path(&hash)))?;
+        }
+        drop(lock);
+        Ok(())
+    })
+    .await?
 }
 
 async fn remove_orphans(
     pool: &database::Pool,
     store: &crate::cache::store::LocalNarStore,
-    hashes: Vec<database::types::Sha256Digest>,
+    mut hashes: Vec<database::types::Sha256Digest>,
 ) -> Result<(), stop::Error> {
-    let lock = store.lock(true).await?;
+    let lock = store.lock(crate::cache::store::LockMode::Exclusive).await?;
     let query = hashes.clone();
     let known = database::within(
         database::Budget::of(1),
@@ -22,13 +45,8 @@ async fn remove_orphans(
     )
     .await?;
     let known: std::collections::BTreeSet<_> = known.into_iter().collect();
-    for hash in hashes {
-        if !known.contains(&hash) {
-            remove(store.nar_path(&hash)).await?;
-        }
-    }
-    drop(lock);
-    Ok(())
+    hashes.retain(|hash| !known.contains(hash));
+    remove_locked(store, lock, hashes).await
 }
 
 async fn reconcile(
@@ -53,10 +71,10 @@ async fn reconcile(
             if temporary {
                 if filename.starts_with("nar.")
                     && file.path().extension().is_some_and(|ext| ext == "tmp")
-                    && let Ok(meta) = file.metadata().await
+                    && let Some(meta) = ignore_missing(file.metadata().await)?
                     && time::OffsetDateTime::from(meta.modified()?) < pool.now().get() - INTERVAL
                 {
-                    remove(file.path()).await?;
+                    ignore_missing(tokio::fs::remove_file(file.path()).await)?;
                 }
             } else if let Some(hex) = filename.strip_suffix(".nar.zst")
                 && let Ok(hash) = database::types::nix_cache::decode_hex_sha256(hex)
@@ -81,9 +99,11 @@ pub async fn collect(
     max_age: time::Duration,
     max_bytes: i64,
 ) -> Result<usize, stop::Error> {
+    assert!(max_age.is_positive());
+    assert!(max_bytes > 0);
     let mut removed = 0_usize;
-    loop {
-        let lock = store.lock(true).await?;
+    for _ in 0..PRUNE_BATCHES_MAX {
+        let lock = store.lock(crate::cache::store::LockMode::Exclusive).await?;
         let victims = database::within(
             database::Budget::of(1),
             pool.write(async move |connection| {
@@ -92,16 +112,16 @@ pub async fn collect(
         )
         .await?;
         let count = victims.len();
-        for hash in victims {
-            remove(store.nar_path(&hash)).await?;
-        }
-        drop(lock);
-        removed = removed.saturating_add(count);
+        remove_locked(store, lock, victims).await?;
+        removed += count;
         if count < usize::from(database::queries::nix_cache::PRUNE_BATCH) {
             break;
         }
     }
-    reconcile(pool, store).await?;
+    if removed == PRUNE_BATCHES_MAX * usize::from(database::queries::nix_cache::PRUNE_BATCH) {
+        tracing::warn!(removed, "Nix cache cleanup reached its batch limit");
+    }
+    tokio::time::timeout(RECONCILE_TIMEOUT, reconcile(pool, store)).await??;
     Ok(removed)
 }
 
@@ -112,6 +132,7 @@ pub async fn run(
     max_bytes: i64,
     stop: stop::Stop,
 ) -> Result<(), stop::Error> {
+    const { assert!(RECONCILE_TIMEOUT.as_secs() < INTERVAL.as_secs()) };
     let mut timer = tokio::time::interval(INTERVAL);
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {

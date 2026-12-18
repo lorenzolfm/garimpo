@@ -1293,7 +1293,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     };
                     Some(crate::proto::LeasedJobAssignment {
                         cache_substituter,
-                        cache_push_branches: project.cache_push_branches.clone(),
+                        cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
                         job: Some(proto_job(&leased.job)),
                         run: Some(proto_run(&leased.run)),
                         lease_id: leased.lease_id.get(),
@@ -1886,6 +1886,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
 
         let (run_id, existing_cache_id) = match features::nix_cache::authorize_upload_for_job(
             &self.state.database,
+            &self.state.cache_upload_limiter,
             worker.id,
             job_id,
             lease_id,
@@ -1903,6 +1904,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     outcome: Some(crate::proto::upload_nar_response::Outcome::AlreadyPresent(())),
                     bytes_received: 0,
                 }));
+            },
+            features::nix_cache::AuthorizeUploadOutcome::LimitExceeded(error) => {
+                return Err(tonic::Status::resource_exhausted(error.to_string()));
             },
             features::nix_cache::AuthorizeUploadOutcome::JobNotFound => {
                 return Err(tonic::Status::not_found("job not found"));

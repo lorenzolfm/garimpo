@@ -1504,7 +1504,7 @@ fn declared_project(
         default_labels: database::types::ci::Labels::empty(),
         config_override_toml: None,
         cache_name: None,
-        cache_push_branches: Vec::new(),
+        cache_push_branches: database::types::ci::CachePushBranches::default(),
         enabled: true,
     })
 }

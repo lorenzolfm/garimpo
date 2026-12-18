@@ -719,6 +719,47 @@ impl Labels {
 
 text_array_sql!(Labels, "labels", Labels::parse);
 
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>)]
+pub struct CachePushBranches(Vec<String>);
+
+impl CachePushBranches {
+    pub fn parse(branches: Vec<String>) -> Result<Self, InvalidValue> {
+        if branches.len() > 64 {
+            return Err(InvalidValue("at most 64 cache push branches are allowed"));
+        }
+        for branch in &branches {
+            crate::types::GitRefName::try_from(format!("refs/heads/{branch}"))
+                .map_err(|error| InvalidValue(error.reason()))?;
+            if branch.starts_with('-')
+                || branch.split('/').any(|component| {
+                    component.starts_with('.')
+                        || component.ends_with('.')
+                        || component.strip_suffix(".lock").is_some()
+                })
+            {
+                return Err(InvalidValue("expected an exact Git branch name"));
+            }
+        }
+        Ok(Self(branches))
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[String] {
+        &self.0
+    }
+}
+
+text_array_sql!(CachePushBranches, "cache_push_branches", CachePushBranches::parse);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedAuthors(Vec<crate::types::GithubActor>);
 

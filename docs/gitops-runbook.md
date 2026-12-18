@@ -111,8 +111,10 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 
 A named cache enables uploads for pushes to the default branch. To trust additional
 branches, set `cache_push_branches = ["release/v1", "release/v2"]` on the project.
-Use at most 64 exact branch names. Grant this only to branches protected as strictly
-as the default branch. Pull requests and tags cannot publish. Workers stage missing
+Use at most 64 exact Git branch names of up to 244 ASCII letters, digits, or
+`.`, `_`, `/` and `-` characters. This setting does not create push triggers.
+Grant this only to branches protected as strictly as the default branch.
+Pull requests and tags cannot publish. Workers stage missing
 paths under a live lease and Garimpo publishes them only on successful job completion.
 See [cache and daemon setup](worker.md#binary-cache-uploads).
 

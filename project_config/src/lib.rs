@@ -1,7 +1,6 @@
 mod error;
 mod schema;
 mod validate;
-pub use crate::validate::is_valid_branch;
 mod webhook;
 
 pub use crate::error::ParseError;

@@ -28,7 +28,7 @@ pub struct Project {
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ConfigToml>,
     pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
-    pub cache_push_branches: Vec<String>,
+    pub cache_push_branches: crate::types::ci::CachePushBranches,
     pub enabled: bool,
     pub managed_in_git: bool,
     pub created_at: time::OffsetDateTime,
@@ -69,7 +69,7 @@ struct ProjectRow {
     default_labels: crate::types::ci::Labels,
     config_override_toml: Option<crate::types::ConfigToml>,
     cache_name: Option<crate::types::nix_cache::NixCacheName>,
-    cache_push_branches: Option<Vec<Option<String>>>,
+    cache_push_branches: Option<crate::types::ci::CachePushBranches>,
     enabled: bool,
     managed_in_git: Option<crate::types::Tautology>,
     created_at: time::OffsetDateTime,
@@ -124,11 +124,7 @@ impl Project {
             default_labels,
             config_override_toml,
             cache_name,
-            cache_push_branches: cache_push_branches
-                .unwrap_or_default()
-                .into_iter()
-                .flatten()
-                .collect(),
+            cache_push_branches: cache_push_branches.unwrap_or_default(),
             enabled,
             managed_in_git: managed_in_git.is_some(),
             created_at,
@@ -378,7 +374,7 @@ pub struct DeclaredProject {
     pub default_labels: crate::types::ci::Labels,
     pub config_override_toml: Option<crate::types::ConfigToml>,
     pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
-    pub cache_push_branches: Vec<String>,
+    pub cache_push_branches: crate::types::ci::CachePushBranches,
     pub enabled: bool,
 }
 

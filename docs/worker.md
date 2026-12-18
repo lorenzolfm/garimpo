@@ -37,8 +37,10 @@ tailnet proxy.
 
 In [projects.toml](gitops-runbook.md#field-reference), set `cache = "main"` under
 `[defaults]` or an individual project. An empty project value disables inheritance.
-Use a separate cache name for projects with different trust boundaries. A project
-allowed to publish can supply paths to all consumers of the same cache.
+A project allowed to publish can supply paths to all consumers of that cache.
+Daemon settings apply to every job on the host, including projects that disable
+uploads. Use separate Nix daemons and stores for mutually untrusted producers.
+Separate cache names alone cannot isolate paths already in the local store.
 
 ### Workers and developers
 
@@ -88,9 +90,11 @@ Garimpo checks retention at startup and hourly. The defaults above expire NARs a
 14 days without a download or successful publication and evict least recently used
 NARs above 100 GiB of compressed data. Identical NARs count once across caches.
 Active uploads and each project's newest successful default-branch cache closure
-are protected, even if all paths were cache hits. Protected data can exceed the limit.
-Allow extra space for it and for in-flight transfers. Cleanup also removes files left
-by interrupted transfers or failed database commits.
+are protected, even if all paths were cache hits. Rerunning a job keeps the previous
+closure pinned until a successful replacement. Protected data can exceed the limit.
+Allow extra space for it and for in-flight transfers. Evicting a dependency removes
+the narinfos that require it. Each pass deletes up to 65,536 tracked NAR files and
+also checks the disk for files left by interrupted transfers or failed commits.
 
 ## Container image (`.#workerImage`)
 
