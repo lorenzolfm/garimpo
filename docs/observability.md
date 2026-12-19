@@ -152,4 +152,5 @@ Limits to know about:
 - Traces are matched by service name alone. Two projects that share a service name see each
   other's spans.
 - Secrets of known shapes are replaced by `[REDACTED]` in signal results. This catches accidents
-  and isn't a boundary: a secret of an unknown shape passes. `job_log` isn't redacted.
+  and isn't a boundary: a secret of an unknown shape passes. `job_log` is redacted the same way for
+  `analyst` tokens, and not for `read` and `write` ones.

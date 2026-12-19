@@ -44,7 +44,7 @@ function iso(timestamp: Timestamp | undefined): string | null {
   return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
 }
 
-function probeKindFromProto(kind: ProjectProbeKind): ProjectProbeKindName {
+export function probeKindFromProto(kind: ProjectProbeKind): ProjectProbeKindName {
   switch (kind) {
     case ProjectProbeKind.METRICS:
       return "metrics";
@@ -112,7 +112,7 @@ function comparatorToProto(comparator: ProbeThresholdComparatorName): ProbeThres
   }
 }
 
-function severityFromProto(severity: ProjectProbeSeverity): ProjectProbeSeverityName {
+export function severityFromProto(severity: ProjectProbeSeverity): ProjectProbeSeverityName {
   switch (severity) {
     case ProjectProbeSeverity.INFO:
       return "info";
@@ -142,7 +142,9 @@ function severityToProto(severity: ProjectProbeSeverityName): ProjectProbeSeveri
   }
 }
 
-function thresholdFromProto(threshold: ProbeThreshold | undefined): ProbeThresholdView | null {
+export function thresholdFromProto(
+  threshold: ProbeThreshold | undefined,
+): ProbeThresholdView | null {
   if (!threshold) {
     return null;
   }

@@ -41,6 +41,7 @@ pub use database::queries::mcp_read::PageLimit;
 pub use database::queries::mcp_read::WorkerVisibility;
 
 pub const JOB_LOG_BYTES_MAX: usize = 65_536;
+const JOB_LOG_MARGIN_BYTES: u64 = 8_192;
 pub const JOB_LOG_BYTES_DEFAULT: std::num::NonZeroUsize =
     match std::num::NonZeroUsize::new(JOB_LOG_BYTES_MAX) {
         Some(value) => value,
@@ -616,6 +617,36 @@ pub async fn get_run(
     .await
 }
 
+async fn log_around(
+    connection: &mut database::ReadConnection<'_>,
+    job_id: database::types::JobId,
+    total_bytes: u64,
+    window: JobLogWindow,
+    shown: &[u8],
+) -> Result<(Vec<u8>, Vec<u8>), database::Error> {
+    let shown_bytes =
+        u64::try_from(shown.len()).unwrap_or_else(|_| unreachable!("a page's length fits in u64"));
+    let shown_end = window.start_byte + shown_bytes;
+    let before = window.start_byte.saturating_sub(JOB_LOG_MARGIN_BYTES)..window.start_byte;
+    let after = shown_end..(shown_end + JOB_LOG_MARGIN_BYTES).min(total_bytes);
+    let mut around = [Vec::new(), Vec::new()];
+    for (margin, range) in around.iter_mut().zip([before, after]) {
+        if range.is_empty() {
+            continue;
+        }
+        let chunks = database::queries::mcp_read::read_job_log_chunks_for_range(
+            connection,
+            job_id,
+            range.start,
+            range.end,
+        )
+        .await?;
+        *margin = slice_log_chunks(&chunks, range.start, range.end);
+    }
+    let [before, after] = around;
+    Ok((before, after))
+}
+
 pub async fn job_log(
     pool: &database::Pool,
     reach: database::types::mcp::McpTokenReach,
@@ -666,7 +697,15 @@ pub async fn job_log(
         } else {
             Vec::new()
         };
-        let raw_slice = slice_log_chunks(&chunks, window.start_byte, window.end_byte);
+        let mut raw_slice = slice_log_chunks(&chunks, window.start_byte, window.end_byte);
+        match reach {
+            database::types::mcp::McpTokenReach::EveryProject => {},
+            database::types::mcp::McpTokenReach::OneProject(_) => {
+                let around = log_around(connection, identity.id, total_bytes, window, &raw_slice);
+                let (before, after) = around.await?;
+                raw_slice = sentinel::redact::mask_between(&before, &raw_slice, &after).bytes;
+            },
+        }
         let page = build_job_log_page(total_bytes, window, &raw_slice);
         Ok(JobLogOutcome::Found { job_id: identity.id, job_public_id: identity.public_id, page })
     })

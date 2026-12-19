@@ -1,6 +1,11 @@
 use crate::Run as _;
+use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
+
+pair_not_equal!(crate::schema::signal_queries::table, crate::schema::data_source_feeds::table);
+
+diesel::joinable!(crate::schema::signal_queries -> crate::schema::data_source_feeds (feed_id));
 
 pub const KEPT: time::Duration = time::Duration::days(90);
 const PRUNED_PER_RECORD_MAX: u16 = 100;
@@ -46,6 +51,45 @@ pub struct NewSignalQuery {
     pub query: crate::types::mcp::SignalQueryText,
     pub window_start: time::OffsetDateTime,
     pub window_end: time::OffsetDateTime,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(check_for_backend(diesel::pg::Pg))]
+pub struct Recorded {
+    #[diesel(select_expression = crate::schema::signal_queries::public_id)]
+    pub public_id: crate::types::Uuidv7,
+    #[diesel(select_expression = crate::schema::data_source_feeds::public_id)]
+    pub feed: crate::types::Uuidv7,
+    #[diesel(select_expression = crate::schema::signal_queries::kind)]
+    pub kind: crate::types::observability::ProjectProbeKind,
+    #[diesel(select_expression = crate::schema::signal_queries::query)]
+    pub query: crate::types::mcp::SignalQueryText,
+    #[diesel(select_expression = crate::schema::signal_queries::window_start)]
+    pub window_start: time::OffsetDateTime,
+    #[diesel(select_expression = crate::schema::signal_queries::window_end)]
+    pub window_end: time::OffsetDateTime,
+    #[diesel(select_expression = crate::schema::signal_queries::step_seconds)]
+    pub step_seconds: Option<crate::types::PositiveInteger>,
+}
+
+pub async fn list_of_token(
+    connection: &mut crate::ReadConnection<'_>,
+    token_id: crate::types::McpTokenId,
+    wanted: &[crate::types::Uuidv7],
+) -> Result<Vec<Recorded>, crate::Error> {
+    let Some(limit) = u16::try_from(wanted.len()).ok().and_then(std::num::NonZeroU16::new) else {
+        assert!(wanted.is_empty(), "{} results", wanted.len());
+        return Ok(Vec::new());
+    };
+    crate::schema::signal_queries::table
+        .inner_join(crate::schema::data_source_feeds::table)
+        .filter(crate::schema::signal_queries::token_id.eq(token_id))
+        .filter(crate::schema::signal_queries::public_id.eq_any(wanted))
+        .select(Recorded::as_select())
+        .load_up_to(connection, limit)
+        .await
 }
 
 pub async fn record(

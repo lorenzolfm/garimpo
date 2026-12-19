@@ -166,6 +166,8 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     dataSources: 1,
     feeds: [feed("prometheus"), feed("loki"), feed("tempo")],
     feedsProblem: null,
+    analysis: null,
+    analysisProblem: null,
     pageTitle: "garimpo · Observability",
     canManage: true,
     project: {

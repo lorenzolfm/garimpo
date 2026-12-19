@@ -301,7 +301,9 @@ fn parse_limit(
         .ok_or_else(|| tonic::Status::invalid_argument(format!("limit must be in 1..={max}")))
 }
 
-fn extract_bearer_token(metadata: &tonic::metadata::MetadataMap) -> Result<&str, tonic::Status> {
+pub(super) fn extract_bearer_token(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<&str, tonic::Status> {
     let header = metadata
         .get("authorization")
         .ok_or_else(|| tonic::Status::unauthenticated("missing authorization header"))?;

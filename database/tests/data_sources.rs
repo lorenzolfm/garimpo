@@ -1,6 +1,9 @@
 const UP: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_sources/up.sql");
 const DOWN: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_sources/down.sql");
 
+const ANALYST_RUNNER_DOWN: &str =
+    include_str!("../../migrations/2026-12-19-143000-0000_analyst_runner/down.sql");
+
 const SIGNAL_QUERIES_DOWN: &str =
     include_str!("../../migrations/2026-12-19-110000-0000_analyst_signal_queries/down.sql");
 
@@ -21,6 +24,7 @@ async fn the_migration_refuses_probes_that_name_no_data_source_and_keeps_them() 
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
+    client.batch_execute(ANALYST_RUNNER_DOWN).await.unwrap();
     client.batch_execute(SIGNAL_QUERIES_DOWN).await.unwrap();
     client.batch_execute(DOWN).await.unwrap();
     client.batch_execute(OLD_PROBE).await.unwrap();

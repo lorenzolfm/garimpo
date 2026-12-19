@@ -1,3 +1,4 @@
+import { parseAnalysisKind, type ProjectAnalysesView } from "$lib/analyses";
 import { isValidProjectSlug } from "$lib/fuzz";
 import {
   COMPARATOR_OPTIONS,
@@ -27,6 +28,7 @@ import {
   type ProjectPerformanceView,
   type WindowDays,
 } from "$lib/performance";
+import { listProjectAnalyses, requestAnalysis, setAnalysisEnabled } from "$lib/server/analyses";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import { getProjectPerformance, grpcCode, grpcProblem } from "$lib/server/ci";
 import { handleCreateInsightAction } from "$lib/server/insights";
@@ -59,6 +61,27 @@ async function connectedFeeds(session: App.Locals["session"]): Promise<Connected
   } catch (caught) {
     const feedsProblem = dataSourcesProblem(caught).message;
     return { dataSources: null, feeds: [], feedsProblem };
+  }
+}
+
+interface ProjectAnalysisState {
+  analysis: ProjectAnalysesView | null;
+  analysisProblem: string | null;
+}
+
+async function projectAnalysis(
+  session: App.Locals["session"],
+  observability: Promise<{ projectPublicId: string }>,
+): Promise<ProjectAnalysisState> {
+  if (session?.status !== "authenticated") {
+    return { analysis: null, analysisProblem: null };
+  }
+  const { projectPublicId } = await observability;
+  try {
+    const analysis = await listProjectAnalyses(session.token, projectPublicId);
+    return { analysis, analysisProblem: null };
+  } catch (caught) {
+    return { analysis: null, analysisProblem: observabilityProblem(caught).message };
   }
 }
 
@@ -110,10 +133,12 @@ export const load: PageServerLoad = async ({ params, parent, locals, url, depend
 
   let obsData;
   let connected: ConnectedFeeds;
+  let analysed: ProjectAnalysisState;
   try {
-    [obsData, connected] = await Promise.all([
+    [obsData, connected, analysed] = await Promise.all([
       observabilityPromise,
       connectedFeeds(locals.session),
+      projectAnalysis(locals.session, observabilityPromise),
     ]);
   } catch (caught) {
     if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
@@ -129,6 +154,7 @@ export const load: PageServerLoad = async ({ params, parent, locals, url, depend
   const state = await performancePromise;
   return {
     ...connected,
+    ...analysed,
     pageTitle: `${slug} · Observability`,
     canManage: locals.session !== null,
     observability: obsData.observability,
@@ -158,6 +184,56 @@ function parseSeverity(raw: string): ProjectProbeSeverityName | null {
 export const actions: Actions = {
   createInsight: async ({ request, params }) =>
     handleCreateInsightAction(request, { pinnedProjectSlug: params.slug }),
+
+  setAnalysisEnabled: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const slug = event.params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { analysisError: "Unknown project." });
+    }
+    const form = await event.request.formData();
+    const enabledRaw = readFormString(form, "enabled").trim();
+    if (enabledRaw !== "true" && enabledRaw !== "false") {
+      return fail(400, { analysisError: "Invalid request." });
+    }
+    try {
+      const { projectPublicId } = await getProjectObservabilityBySlug(slug);
+      const saved = await setAnalysisEnabled(session.token, projectPublicId, enabledRaw === "true");
+      if (saved.enabled) {
+        return { analysisMessage: `Analysis is on for ${slug}.` };
+      }
+      const cancelled = saved.cancelled > 0 ? ` Cancelled ${saved.cancelled} that were open.` : "";
+      return { analysisMessage: `Analysis is off for ${slug}.${cancelled}` };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return fail(problem.status, { analysisError: problem.message });
+    }
+  },
+
+  requestAnalysis: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const slug = event.params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { analysisError: "Unknown project." });
+    }
+    const form = await event.request.formData();
+    const kind = parseAnalysisKind(readFormString(form, "kind").trim());
+    if (kind === null) {
+      return fail(400, { analysisError: "Choose what to analyze." });
+    }
+    try {
+      const { projectPublicId } = await getProjectObservabilityBySlug(slug);
+      const asked = await requestAnalysis(session.token, projectPublicId, kind);
+      return {
+        analysisMessage: asked.alreadyOpen
+          ? "One is open already, so no other was queued."
+          : "Queued. It starts when a runner is free.",
+      };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return fail(problem.status, { analysisError: problem.message });
+    }
+  },
 
   saveScope: async (event) => {
     const session = requireAuthenticatedSession(event.locals);

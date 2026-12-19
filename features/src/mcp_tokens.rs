@@ -32,7 +32,7 @@ const _: () = assert!(
     TOKEN_PREFIX.len() + ENCODED_TOKEN_BODY_BYTES <= database::types::mcp::MCP_TOKEN_TEXT_BYTES_MAX
 );
 
-fn generate_token()
+pub(crate) fn generate_token()
 -> Result<(zeroize::Zeroizing<String>, database::types::mcp::McpTokenDigest), Error> {
     let mut raw = zeroize::Zeroizing::new([0_u8; database::types::mcp::MCP_TOKEN_BYTES]);
     getrandom::fill(&mut *raw).map_err(Error::Random)?;

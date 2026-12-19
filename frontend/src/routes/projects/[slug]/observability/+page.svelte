@@ -2,6 +2,7 @@
   import { enhance, type SubmitFunction } from "$app/forms";
   import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
+  import AnalysisPanel from "$lib/components/analyses/AnalysisPanel.svelte";
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
   import {
     AlertBanner,
@@ -167,6 +168,8 @@
   const probeListMessage = $derived(
     form && "probeListMessage" in form ? form.probeListMessage : null,
   );
+  const analysisError = $derived(form && "analysisError" in form ? form.analysisError : null);
+  const analysisMessage = $derived(form && "analysisMessage" in form ? form.analysisMessage : null);
   const probeError = $derived(form && "probeError" in form ? form.probeError : null);
   const probeSavedMessage = $derived(
     form && "probeSaved" in form && form.probeSaved && "probeMessage" in form
@@ -613,6 +616,17 @@
         </div>
       </form>
     </SurfaceCard>
+
+    {#if canManage}
+      <AnalysisPanel
+        slug={data.project.slug}
+        analysis={data.analysis}
+        problem={data.analysisProblem}
+        error={analysisError ?? null}
+        message={analysisMessage ?? null}
+        mapped={data.observability?.enabled ?? false}
+      />
+    {/if}
 
     <SurfaceCard as="section" class="space-y-4" ariaLabelledby="probes-heading">
       <div class="flex flex-wrap items-baseline justify-between gap-2">
