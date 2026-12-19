@@ -4,7 +4,7 @@
 
   interface Props extends Omit<HTMLInputAttributes, "size" | "class" | "value"> {
     label?: string | Snippet;
-    type?: "text" | "password" | "email" | "search" | "tel" | "url";
+    type?: "text" | "password" | "email" | "search" | "tel" | "url" | "datetime-local";
     defaultValue?: string;
     value?: string;
     size?: "sm" | "md";
