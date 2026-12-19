@@ -39,7 +39,6 @@ const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
  * @type {Readonly<Record<string, number>>}
  */
 const PALETTE_CLASS_BASELINE = Object.freeze({
-  "lib/components/JobLogViewer.svelte": 21,
   "lib/components/MarkdownSummary.svelte": 15,
   "lib/components/MutationReport.svelte": 3,
   "lib/components/ShardCoverageBar.svelte": 6,
@@ -50,7 +49,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
   "lib/components/schedule/WeekCalendar.svelte": 3,
   "lib/live-refresh.ts": 2,
   "lib/performance.ts": 15,
-  "lib/runs.ts": 6,
   "lib/schedule.ts": 72,
   "routes/admin/totp/+page.svelte": 1,
   "routes/projects/[slug]/+layout.svelte": 13,
@@ -64,7 +62,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
  * @type {Readonly<Record<string, number>>}
  */
 const RAW_HTML_CONTROL_BASELINE = Object.freeze({
-  "lib/components/JobLogViewer.svelte": 5,
   "lib/components/MutationReport.svelte": 2,
   "lib/components/insights/InsightCard.svelte": 4,
   "lib/components/performance/CreateInsightDrawer.svelte": 14,
@@ -85,8 +82,6 @@ const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "routes/performance/+page.svelte": 3,
   "routes/projects/+page.svelte": 5,
   "routes/projects/[slug]/observability/+page.svelte": 2,
-  "routes/runs/+page.svelte": 2,
-  "routes/runs/[id]/+page.svelte": 11,
   "routes/schedule/+page.svelte": 6,
 });
 

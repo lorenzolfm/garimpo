@@ -55,7 +55,8 @@ impl Recorder {
                 .with_unit("{connection}")
                 .with_callback(move |observer| {
                     let status = observed.status();
-                    assert!(status.size <= status.max_size, "{status:?}");
+                    let closed = status.max_size == 0;
+                    assert!(closed || status.size <= status.max_size, "{status:?}");
                     assert!(status.available <= status.size, "{status:?}");
                     let idle = status.available;
                     let used = status.size - idle;

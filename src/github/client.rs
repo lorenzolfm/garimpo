@@ -5,6 +5,7 @@ pub const DEFAULT_API_BASE_URL: &str = "https://api.github.com";
 pub const GITHUB_API_VERSION: &str = "2022-11-28";
 pub const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 pub const GITHUB_RAW_ACCEPT: &str = "application/vnd.github.raw+json";
+pub const CHECK_RUN_ANNOTATIONS_PER_REQUEST_MAX: usize = 50;
 
 const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_500);
 const OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(8_000);
@@ -654,12 +655,37 @@ pub struct RepoFileFetch {
     pub refreshed_installation_id: Option<database::types::PositiveBigint>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckRunAnnotationLevel {
+    Notice,
+    Warning,
+    Failure,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CheckRunAnnotation {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_column: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_column: Option<u32>,
+    pub annotation_level: CheckRunAnnotationLevel,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct CheckRunOutput {
     pub title: String,
     pub summary: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<Vec<CheckRunAnnotation>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -3471,5 +3497,72 @@ fkNCo6xzgu++DC8bJw==
         );
         assert_eq!(token_mints.load(std::sync::atomic::Ordering::SeqCst), 2);
         server.abort();
+    }
+
+    #[test]
+    fn check_run_output_omits_annotations_when_none_and_serializes_when_some() {
+        let without = crate::github::client::CheckRunOutput {
+            title: "Build".to_owned(),
+            summary: "Passed".to_owned(),
+            text: None,
+            annotations: None,
+        };
+        let without_json = serde_json::to_value(&without).unwrap();
+        assert!(without_json.get("annotations").is_none());
+        assert!(without_json.get("text").is_none());
+
+        let with = crate::github::client::CheckRunOutput {
+            title: "Build".to_owned(),
+            summary: "Failed".to_owned(),
+            text: Some("log tail".to_owned()),
+            annotations: Some(vec![
+                crate::github::client::CheckRunAnnotation {
+                    path: "src/lib.rs".to_owned(),
+                    start_line: 10,
+                    end_line: 10,
+                    start_column: Some(4),
+                    end_column: Some(12),
+                    annotation_level: crate::github::client::CheckRunAnnotationLevel::Failure,
+                    message: "mismatched types".to_owned(),
+                    title: Some("E0308".to_owned()),
+                },
+                crate::github::client::CheckRunAnnotation {
+                    path: "README.md".to_owned(),
+                    start_line: 1,
+                    end_line: 2,
+                    start_column: None,
+                    end_column: None,
+                    annotation_level: crate::github::client::CheckRunAnnotationLevel::Notice,
+                    message: "info".to_owned(),
+                    title: None,
+                },
+            ]),
+        };
+        let with_json = serde_json::to_value(&with).unwrap();
+        let annotations = with_json["annotations"].as_array().unwrap();
+        assert_eq!(annotations.len(), 2);
+        assert_eq!(
+            annotations[0],
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "start_line": 10,
+                "end_line": 10,
+                "start_column": 4,
+                "end_column": 12,
+                "annotation_level": "failure",
+                "message": "mismatched types",
+                "title": "E0308",
+            })
+        );
+        assert_eq!(
+            annotations[1],
+            serde_json::json!({
+                "path": "README.md",
+                "start_line": 1,
+                "end_line": 2,
+                "annotation_level": "notice",
+                "message": "info",
+            })
+        );
     }
 }
