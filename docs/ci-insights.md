@@ -62,9 +62,13 @@ same derivation that rebuilt nothing:
   from several selections get the same advice when no command reused the cache.
 - Another profile, target platform, configuration or set of features: align them with the deps
   derivation.
-- Nothing to compare with: run the same commands in the deps derivation.
+- Only another subcommand, or nothing to compare with: run the same commands in the deps
+  derivation.
 
-When a run has several causes, the one with the most rebuilt crates decides.
+A command with the same profile, target platform and configuration counts as reusing the cache
+only when it ran before the rebuild, because a later one can reuse what the rebuild produced.
+When a run has several causes, aligning is recommended only when it accounts for more rebuilt
+crates than the others together.
 
 ## History and ownership
 

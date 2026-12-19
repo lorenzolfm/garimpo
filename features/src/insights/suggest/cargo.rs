@@ -20,11 +20,15 @@ impl crate::insights::suggest::CargoCommandRun {
         self.external_crates == 0 && self.workspace_crates > 0 && self.seconds.is_finite()
     }
 
-    fn label(&self) -> String {
+    fn command_label(&self) -> &str {
+        self.command.split_once(" -- ").map_or(self.command.as_str(), |(command, _)| command)
+    }
+
+    fn selection_label(&self) -> String {
         Invocation::parse(&self.command)
             .map(|invocation| invocation.label())
             .filter(|label| !label.is_empty())
-            .unwrap_or_else(|| self.command.clone())
+            .unwrap_or_else(|| self.command_label().to_owned())
     }
 }
 
@@ -113,6 +117,9 @@ impl Invocation {
                 | "--example" | "--bench" | "-F" | "--features" | "--profile"
                 | "--cargo-profile" | "--target" | "--target-dir" | "--config" | "-Z" => {
                     let value = attached.or_else(|| tokens.next())?;
+                    if value.matches(['\'', '"']).count() % 2 == 1 {
+                        return None;
+                    }
                     match name {
                         "-p" | "--package" => {
                             packages.insert(format!("-p {value}"));
@@ -317,15 +324,16 @@ enum Fix {
 
 impl Fix {
     fn for_job(scan: &crate::insights::suggest::CargoJobScan) -> Self {
-        let parsed: Vec<_> = scan
-            .commands
-            .iter()
-            .filter_map(|run| Some((run, Invocation::parse(&run.command)?)))
-            .collect();
+        let parsed: Vec<_> =
+            scan.commands.iter().map(|run| (run, Invocation::parse(&run.command))).collect();
         let (mut selections, mut flags, mut commands) = (0_u64, 0_u64, 0_u64);
-        for miss in scan.misses() {
-            let cause = Invocation::parse(&miss.command)
-                .map_or(Self::CacheCommands, |own| Self::for_command(miss, &own, &parsed));
+        for (index, (miss, own)) in parsed.iter().enumerate() {
+            if !miss.is_miss() {
+                continue;
+            }
+            let cause = own
+                .as_ref()
+                .map_or(Self::CacheCommands, |own| Self::for_command(index, own, &parsed));
             let weight = match cause {
                 Self::CacheSelections => &mut selections,
                 Self::AlignFlags => &mut flags,
@@ -343,24 +351,38 @@ impl Fix {
     }
 
     fn for_command(
-        miss: &crate::insights::suggest::CargoCommandRun,
+        index: usize,
         own: &Invocation,
-        parsed: &[(&crate::insights::suggest::CargoCommandRun, Invocation)],
+        parsed: &[(&crate::insights::suggest::CargoCommandRun, Option<Invocation>)],
     ) -> Self {
+        let derivation = &parsed[index].0.derivation;
         let peers = || {
-            parsed.iter().filter(|(run, other)| {
-                run.derivation == miss.derivation
+            parsed.iter().enumerate().filter_map(|(position, (run, other))| {
+                let other = other.as_ref()?;
+                (run.derivation == *derivation
                     && other.only_checks() == own.only_checks()
-                    && other != own
+                    && other != own)
+                    .then_some((position, *run, other))
             })
+        };
+        let reused_cache = || {
+            peers()
+                .filter(|(position, run, other)| {
+                    run.is_clean() && (*position < index || other.flags != own.flags)
+                })
+                .map(|(_, _, other)| other)
         };
         let other_selection =
             |other: &Invocation| other.flags == own.flags && other.selection != own.selection;
-        if peers().any(|(run, other)| run.is_clean() && other_selection(other)) {
+        let same_settings =
+            |other: &Invocation| other.flags == own.flags && other.features == own.features;
+        if reused_cache().any(other_selection) {
             Self::CacheSelections
-        } else if peers().any(|(run, _)| run.is_clean()) {
+        } else if reused_cache().any(same_settings) {
+            Self::CacheCommands
+        } else if reused_cache().next().is_some() {
             Self::AlignFlags
-        } else if peers().any(|(run, other)| run.is_miss() && other_selection(other)) {
+        } else if peers().any(|(_, run, other)| run.is_miss() && other_selection(other)) {
             Self::CacheSelections
         } else {
             Self::CacheCommands
@@ -378,8 +400,8 @@ impl Fix {
                  the commands that reuse the cached dependencies."
             },
             Self::CacheCommands => {
-                "The logs have no command with cached dependencies to compare with. The deps \
-                 derivation did not build what these commands need."
+                "The deps derivation did not build what these commands need. The logs do not \
+                 show a difference in package selection or flags that explains it."
             },
         }
     }
@@ -388,18 +410,23 @@ impl Fix {
         self,
         misses: &[&crate::insights::suggest::CargoCommandRun],
     ) -> database::types::insights::InsightOptions {
-        let title = if self == Self::CacheCommands {
-            "Run these Cargo commands in the deps derivation"
+        let (title, labels) = if self == Self::CacheSelections {
+            (
+                "Run these package selections in the deps derivation",
+                list_labels(misses.iter().map(|miss| miss.selection_label())),
+            )
         } else {
-            "Run these package selections in the deps derivation"
+            (
+                "Run these Cargo commands in the deps derivation",
+                list_labels(misses.iter().map(|miss| miss.command_label().to_owned())),
+            )
         };
         crate::insights::suggest::make_options(vec![
             crate::insights::suggest::make_option(
                 title,
                 &format!(
                     "Caches the dependency features that each one resolves, but the deps \
-                     derivation takes longer to build. Add {}.",
-                    list_labels(misses)
+                     derivation takes longer to build. Add {labels}."
                 ),
                 database::types::insights::OptionEffort::Low,
                 self != Self::AlignFlags,
@@ -422,10 +449,10 @@ impl Fix {
     }
 }
 
-fn list_labels(misses: &[&crate::insights::suggest::CargoCommandRun]) -> String {
+fn list_labels(commands: impl Iterator<Item = String>) -> String {
     let mut labels: Vec<String> = Vec::new();
-    for miss in misses {
-        let label = format!("`{}`", miss.label());
+    for command in commands.filter(|command| command != "cargo") {
+        let label = format!("`{command}`");
         if !labels.contains(&label) {
             labels.push(label);
         }
@@ -530,7 +557,7 @@ fn suggest_for_check(
             miss.external_crates,
             miss.workspace_crates,
             crate::insights::suggest::format_duration_brief(miss.seconds),
-            miss.label()
+            miss.command_label()
         ));
     }
     if misses.len() > LISTED_COMMANDS_MAX {
@@ -744,6 +771,45 @@ mod tests {
     }
 
     #[test]
+    fn cards_name_the_flags_and_subcommands_of_the_commands_that_rebuild() {
+        let clean = ("cargo clippy --workspace", 0, 4, "30");
+        let miss = ("cargo clippy --profile checks --workspace -- -D warnings", 40, 4, "60");
+        let cards = suggest(&[("clippy", log(&[clean, miss]))], 40);
+        let details = cards[0].evidence.details();
+        assert!(
+            details
+                .iter()
+                .any(|line| line.ends_with(": cargo clippy --profile checks --workspace"))
+        );
+
+        let commands =
+            [("cargo clippy --workspace", 40, 4, "60"), ("cargo test --workspace", 40, 4, "60")];
+        let cards = suggest(&[("all", log(&commands))], 40);
+        let (title, tradeoffs) = recommended(&cards[0]);
+        assert_eq!(title, "Run these Cargo commands in the deps derivation");
+        assert!(tradeoffs.contains("`cargo clippy --workspace`, `cargo test --workspace`"));
+
+        let cards = suggest(&[("untraced", log(&[("cargo", 40, 4, "60")]))], 40);
+        assert!(recommended(&cards[0]).1.ends_with("Add the commands listed in the evidence."));
+    }
+
+    #[test]
+    fn flags_that_already_reuse_the_cache_are_not_blamed() {
+        let other_subcommand = [
+            ("cargo build --release --workspace", 0, 4, "30"),
+            ("cargo test --release --workspace", 40, 4, "60"),
+        ];
+        let clean_after_the_rebuild = [
+            ("cargo clippy --workspace", 40, 4, "60"),
+            ("cargo clippy --workspace --features extra", 0, 4, "30"),
+        ];
+        for commands in [other_subcommand, clean_after_the_rebuild] {
+            let cards = suggest(&[("check", log(&commands))], 40);
+            assert_eq!(recommended(&cards[0]).0, "Run these Cargo commands in the deps derivation");
+        }
+    }
+
+    #[test]
     fn misses_without_a_clean_command_never_recommend_aligning_flags() {
         let one = ("cargo clippy --workspace", 40, 4, "60");
         let cards = suggest(&[("clippy", log(&[one]))], 40);
@@ -786,6 +852,7 @@ mod tests {
         );
         assert_ne!(parse("cargo check -p a"), parse("cargo check -p b"));
         assert!(super::Invocation::parse("cargo").is_none());
+        assert!(super::Invocation::parse("cargo check --features 'x y'").is_none());
         assert!(super::Invocation::parse("cargo 1.99.1 (5f94df478 2026-08-27)").is_none());
     }
 }
