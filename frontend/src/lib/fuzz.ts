@@ -275,9 +275,9 @@ export function formatMetricDelta(
 export function deltaToneClass(tone: MetricDeltaTone): string {
   switch (tone) {
     case "positive":
-      return "text-emerald-300";
+      return "text-status-ok-text";
     case "negative":
-      return "text-rose-300";
+      return "text-status-error-text";
     case "neutral":
       return "text-fg-muted";
   }
@@ -288,14 +288,77 @@ export function crashKindTone(kind: CrashKindName): string {
     case "panic":
     case "asan":
     case "crash":
-      return "border-rose-500/40 bg-rose-500/10 text-rose-300";
+      return "border-status-error-border bg-status-error-bg text-status-error-text";
     case "oom":
     case "timeout":
     case "leak":
-      return "border-amber-500/40 bg-amber-500/10 text-amber-300";
+      return "border-status-warning-border bg-status-warning-bg text-status-warning-text";
     case "slow_unit":
-      return "border-sky-500/40 bg-sky-500/10 text-sky-300";
+      return "border-status-info-border bg-status-info-bg text-status-info-text";
   }
+}
+
+export function collectCrashTargets(
+  crashes: readonly CrashGroupView[],
+  targets: readonly FuzzTargetSummaryView[] = [],
+): string[] {
+  const names = new Set<string>();
+  for (const target of targets) {
+    if (target.name.length > 0) {
+      names.add(target.name);
+    }
+  }
+  for (const crash of crashes) {
+    if (crash.targetName.length > 0) {
+      names.add(crash.targetName);
+    }
+  }
+  return Array.from(names).sort((a, b) => a.localeCompare(b));
+}
+
+export function collectCrashKinds(crashes: readonly CrashGroupView[]): CrashKindName[] {
+  const kinds = new Set<CrashKindName>();
+  for (const crash of crashes) {
+    kinds.add(crash.kind);
+  }
+  return Array.from(kinds).sort((a, b) => a.localeCompare(b));
+}
+
+export function filterCrashGroups(
+  crashes: readonly CrashGroupView[],
+  target: string,
+  kind: string,
+): CrashGroupView[] {
+  const normalizedTarget = target.trim();
+  const normalizedKind = kind.trim();
+  if (normalizedTarget.length === 0 && normalizedKind.length === 0) {
+    return [...crashes];
+  }
+  return crashes.filter((crash) => {
+    if (normalizedTarget.length > 0 && crash.targetName !== normalizedTarget) {
+      return false;
+    }
+    if (normalizedKind.length > 0 && crash.kind !== normalizedKind) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function crashGroupOccurrenceCount(
+  groups: readonly CrashGroupView[],
+  signature: string,
+  listedOccurrences: number,
+): number {
+  const group = groups.find((candidate) => candidate.signature === signature);
+  return Math.max(group?.occurrenceCount ?? 0, listedOccurrences);
+}
+
+export function acknowledgeConfirmPrompt(occurrenceCount: number): string {
+  if (occurrenceCount > 1) {
+    return `Acknowledge all ${formatCount(occurrenceCount)} occurrences?`;
+  }
+  return "Acknowledge this occurrence?";
 }
 
 export function shortSignature(signature: string): string {
