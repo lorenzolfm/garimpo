@@ -304,7 +304,7 @@ pub struct Context {
     pub options: crate::options::RunOptions,
     pub runtime_env: crate::secrets::WorkerRuntimeEnv,
     pub nix_daemon: Option<crate::nix_daemon::DaemonSocket>,
-    pub nix_roots: tokio::sync::Mutex<std::collections::BTreeMap<i64, crate::nix::roots::GcRoots>>,
+    pub(crate) nix_roots: tokio::sync::Mutex<crate::nix::roots::RootedRuns>,
     pub nix_daemon_health: crate::nix_daemon::DaemonHealth,
     pub batch: Option<BatchRuntime>,
     pub poll_every: std::time::Duration,
@@ -674,11 +674,16 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     let hardware = hardware(probe, &context.options.state_dir)
         .await
         .map_err(|error| tonic::Status::internal(error.to_string()))?;
-    let rooted = context.nix_roots.lock().await.clone();
+    let mut capabilities = probe.capabilities();
+    let rooted = {
+        let roots = context.nix_roots.lock().await;
+        capabilities.nix_eval_jobs &= roots.has_capacity();
+        roots.snapshot()
+    };
     let blocked = context.slots.blocked_snapshot();
     let mut request = tonic::Request::new(crate::proto::HeartbeatRequest {
         hardware: Some(hardware),
-        capabilities: Some(probe.capabilities()),
+        capabilities: Some(capabilities),
         accepting_work: !context.draining.load(std::sync::atomic::Ordering::Relaxed),
         active_jobs: context.active_jobs.load(std::sync::atomic::Ordering::Relaxed),
         blocked_ci_slots: u32::from(blocked.blocked_ci_slots),
@@ -687,14 +692,7 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
-    let mut roots = context.nix_roots.lock().await;
-    for id in response.release_rooted_run_ids {
-        if let Some(previous) = rooted.get(&id)
-            && roots.get(&id).is_some_and(|current| current.same_session(previous))
-        {
-            roots.remove(&id);
-        }
-    }
+    context.nix_roots.lock().await.release(&rooted, &response.release_rooted_run_ids);
     Ok(response.drain_requested)
 }
 
@@ -828,7 +826,8 @@ pub async fn serve_with_runtime(
     assert!(!poll_every.is_zero(), "worker poll_every must be positive");
     let host = crate::HostInfo::detect().map_err(Error::Detect)?;
     let jobs_dir = prepare_state_dir(&options.state_dir)?;
-    let nix = has_tool(&options.nix_binary, NIX_PROBE_FLAG, "nix", &jobs_dir).await;
+    let nix = has_tool(&options.nix_binary, NIX_PROBE_FLAG, "nix", &jobs_dir).await
+        && has_tool("nix-store", NIX_PROBE_FLAG, "nix", &jobs_dir).await;
     let nix_eval_jobs = nix
         && has_tool(
             &options.nix_eval_jobs_binary,

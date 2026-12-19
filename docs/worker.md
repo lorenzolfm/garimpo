@@ -129,8 +129,11 @@ yet to be built. A missing derivation triggers one fresh evaluation.
 In a distributed run, the evaluating worker keeps the connection open until a
 heartbeat confirms that all Nix builds in the run have finished. Upgrade the server
 first so it can send release instructions. An older server ignores the request and
-the worker keeps those roots until it exits. Each build worker also protects the
-derivation it finds locally. If the derivation is gone, it builds from the checkout.
+the worker keeps those roots until it exits. At 64 retained or reserved sessions,
+the worker stops advertising evaluation capacity until a session is released.
+It can still build jobs. Each build worker protects the derivation and known
+outputs through cache upload, including when it must build from the checkout
+because the derivation is missing.
 
 The publish job uses Python 3 and the same Nix protocol. It builds and roots the
 publisher and archives before pushing. The publisher inherits the pipe to

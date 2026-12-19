@@ -60,6 +60,7 @@ pub enum NixError {
     InvalidFlakeRef(String),
     InvalidStorePath(String),
     MissingDerivation(String),
+    RootSession(String),
     Io(String),
     EvalFailed {
         target: String,
@@ -110,6 +111,7 @@ impl std::fmt::Display for NixError {
             Self::MissingDerivation(path) => {
                 write!(f, "derivation disappeared during evaluation: {path}")
             },
+            Self::RootSession(message) => write!(f, "nix-store --serve: {message}"),
             Self::Io(message) => write!(f, "nix executor I/O error: {message}"),
             Self::EvalFailed { target, exit_code, stderr_tail } => {
                 write!(f, "nix-eval-jobs failed for {target} (exit={exit_code:?}): {stderr_tail}")
@@ -1467,7 +1469,7 @@ mod tests {
             limits,
             crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
         );
-        crate::nix::roots::install_fake_store(temp.path(), &mut exec_cfg).unwrap();
+        crate::nix::roots::install_fake_store(temp.path(), &mut exec_cfg.runtime_env).unwrap();
         exec_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
         exec_cfg.nix_binary = fake_nix.display().to_string();
 
@@ -1599,6 +1601,51 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn retries_missing_derivations_once_and_reports_store_failures_separately() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-root-retry").unwrap();
+        let fake_eval = temp.path().join("eval");
+        std::fs::write(
+            &fake_eval,
+            r#"#!/bin/sh
+set -eu
+echo eval >> attempts
+echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let mut exec = crate::nix::NixExecutorConfig::new(
+            limits,
+            crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        exec.nix_eval_jobs_binary = fake_eval.display().to_string();
+        crate::nix::roots::install_fake_store(temp.path(), &mut exec.runtime_env).unwrap();
+        std::fs::write(temp.path().join("missing"), "").unwrap();
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let config = crate::config::NixConfig::default();
+        let evaluate = || {
+            crate::nix::evaluate_flake(
+                temp.path(),
+                ".",
+                &config,
+                crate::NixSystem::X86_64Linux,
+                &exec,
+                &reporter,
+            )
+        };
+        assert!(matches!(evaluate().await, Err(crate::nix::NixError::MissingDerivation(_))));
+        assert_eq!(std::fs::read_to_string(temp.path().join("attempts")).unwrap(), "eval\neval\n");
+        std::fs::write(temp.path().join("nix-store"), "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(matches!(evaluate().await, Err(crate::nix::NixError::RootSession(_))));
+        assert_eq!(reporter.reports(), Vec::<crate::nix::EvalJobReport>::new());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn fails_closed_when_nix_eval_jobs_crashes_after_partial_output() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1623,7 +1670,7 @@ mod tests {
             limits,
             crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
         );
-        crate::nix::roots::install_fake_store(temp.path(), &mut exec_cfg).unwrap();
+        crate::nix::roots::install_fake_store(temp.path(), &mut exec_cfg.runtime_env).unwrap();
         exec_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
 
         let err = crate::nix::evaluate_flake(
@@ -1825,7 +1872,7 @@ mod tests {
             ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
         };
         let mut exec_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env);
-        crate::nix::roots::install_fake_store(temp.path(), &mut exec_cfg).unwrap();
+        crate::nix::roots::install_fake_store(temp.path(), &mut exec_cfg.runtime_env).unwrap();
         exec_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
 
         let nix_cfg = crate::config::NixConfig {

@@ -10,30 +10,82 @@ const QUERY_VALID_PATHS: u64 = 1;
 pub struct GcRoots(std::sync::Arc<tokio::sync::Mutex<Option<Session>>>);
 
 impl GcRoots {
-    pub(crate) fn same_session(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0)
-    }
-
     pub(crate) async fn protect(
         &self,
         env: &crate::secrets::ScrubbedEnv,
         drv_path: &str,
         outputs: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), super::NixError> {
-        let io_error = |error| super::NixError::Io(format!("nix-store --serve: {error}"));
+        let io_error = |error: std::io::Error| super::NixError::RootSession(error.to_string());
         let mut guard = self.0.lock().await;
         let session = match guard.as_mut() {
             Some(session) => session,
             None => guard.insert(Session::open(env).await.map_err(io_error)?),
         };
-        if !session.lock_path(drv_path).await.map_err(io_error)? {
-            return Err(super::NixError::MissingDerivation(drv_path.to_owned()));
-        }
+        let present = session.lock_path(drv_path).await.map_err(io_error)?;
         for path in outputs.values() {
             super::validate_store_path(path)?;
             session.lock_path(path).await.map_err(io_error)?;
         }
+        if !present {
+            return Err(super::NixError::MissingDerivation(drv_path.to_owned()));
+        }
         Ok(())
+    }
+}
+
+const ROOTED_RUNS_MAX: usize = 64;
+
+pub(crate) struct RootedRuns {
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    runs: std::collections::BTreeMap<i64, RootedRun>,
+}
+
+pub(crate) struct RootedRun {
+    lease_id: i64,
+    _roots: GcRoots,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Default for RootedRuns {
+    fn default() -> Self {
+        Self {
+            permits: std::sync::Arc::new(tokio::sync::Semaphore::new(ROOTED_RUNS_MAX)),
+            runs: std::collections::BTreeMap::new(),
+        }
+    }
+}
+
+impl RootedRuns {
+    pub(crate) fn has_capacity(&self) -> bool {
+        self.permits.available_permits() > 0
+    }
+
+    pub(crate) fn reserve(
+        &self,
+        lease_id: i64,
+        roots: GcRoots,
+    ) -> Result<RootedRun, tokio::sync::TryAcquireError> {
+        let permit = self.permits.clone().try_acquire_owned()?;
+        Ok(RootedRun { lease_id, _roots: roots, _permit: permit })
+    }
+
+    pub(crate) fn retain(&mut self, id: i64, run: RootedRun) {
+        if self.runs.get(&id).is_none_or(|current| current.lease_id < run.lease_id) {
+            self.runs.insert(id, run);
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> std::collections::BTreeMap<i64, i64> {
+        self.runs.iter().map(|(&id, run)| (id, run.lease_id)).collect()
+    }
+
+    pub(crate) fn release(&mut self, snapshot: &std::collections::BTreeMap<i64, i64>, ids: &[i64]) {
+        for id in ids {
+            if self.runs.get(id).is_some_and(|run| snapshot.get(id) == Some(&run.lease_id)) {
+                self.runs.remove(id);
+            }
+        }
     }
 }
 
@@ -94,7 +146,7 @@ impl Session {
 #[cfg(all(test, unix))]
 pub(crate) fn install_fake_store(
     dir: &std::path::Path,
-    config: &mut super::NixExecutorConfig,
+    runtime: &mut crate::secrets::WorkerRuntimeEnv,
 ) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
@@ -111,12 +163,46 @@ while true; do
   dd bs=1 count=16 of="$TMPDIR/header" 2>/dev/null
   [ -s "$TMPDIR/header" ] || exit 0
   size=$(od -An -tu8 -j8 "$TMPDIR/header")
-  cat "$TMPDIR/header"
-  dd bs=1 count=$(( (size + 7) / 8 * 8 )) 2>/dev/null
+  dd bs=1 count=$(( (size + 7) / 8 * 8 )) of="$TMPDIR/path" 2>/dev/null
+  if [ -f "${0%/*}/missing" ]; then
+    printf '\000\000\000\000\000\000\000\000'
+  else
+    cat "$TMPDIR/header" "$TMPDIR/path"
+  fi
 done
 "#,
     )?;
     std::fs::set_permissions(store, std::fs::Permissions::from_mode(0o755))?;
-    config.runtime_env.path = format!("{}:{}", dir.display(), config.runtime_env.path);
+    runtime.path = format!("{}:{}", dir.display(), runtime.path);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn bounds_sessions_and_fences_delayed_reports_and_releases() {
+        let mut runs = super::RootedRuns::default();
+        let first = runs.reserve(1, super::GcRoots::default()).unwrap();
+        let late = runs.reserve(2, super::GcRoots::default()).unwrap();
+        runs.retain(1, first);
+        let snapshot = runs.snapshot();
+        let roots = super::GcRoots::default();
+        let session = std::sync::Arc::downgrade(&roots.0);
+        let replacement = runs.reserve(3, roots).unwrap();
+        runs.retain(1, replacement);
+        runs.retain(1, late);
+        runs.release(&snapshot, &[1]);
+        assert_eq!(runs.snapshot().get(&1), Some(&3));
+        assert!(session.upgrade().is_some());
+
+        for id in 2..=i64::try_from(super::ROOTED_RUNS_MAX).unwrap() {
+            let run = runs.reserve(1, super::GcRoots::default()).unwrap();
+            runs.retain(id, run);
+        }
+        assert!(!runs.has_capacity());
+        assert!(runs.reserve(1, super::GcRoots::default()).is_err());
+        runs.release(&runs.snapshot(), &[1]);
+        assert!(session.upgrade().is_none());
+        assert!(runs.has_capacity());
+    }
 }

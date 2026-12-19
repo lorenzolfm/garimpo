@@ -74,6 +74,8 @@ cat > prototypes/shared-ci/flake.nix <<EOF
 #!$runtime/bin/bash
 set -eu
 nix store gc
+test -f /nix/store/*-publish-second
+test -f /nix/store/*-publish-image
 if [[ -e crash ]]; then
   kill -KILL "\\\$BASHPID"
 fi
@@ -109,6 +111,17 @@ cat > flake.nix <<EOF
 }
 EOF
 
+check_publish_released() {
+  for ((i=0; i<20; i++)); do
+    nix store gc
+    if [[ ! -e $tool ]] && ! compgen -G '/nix/store/*-publish-*' > /dev/null; then
+      return 0
+    fi
+    sleep .05
+  done
+  return 1
+}
+nix copy --to "file://$PWD/../backup?compression=none" "$tool"
 export IMAGES_JSON='[{"attr":"image"},{"attr":"other","suffix":"-other"}]'
 python3 publish.py --sha abcdef1 --repository test/test \
   --dest-dir "$PWD/result"
@@ -116,19 +129,14 @@ test -s result/0/manifest.json
 test -s result/1/manifest.json
 test -f /nix/store/*-publish-second
 test -f /nix/store/*-publish-image
+check_publish_released
+nix copy --no-check-sigs --from "file://$PWD/../backup" "$tool"
 touch crash
 status=0
 python3 publish.py --sha abcdef1 --repository test/test --dest-dir "$PWD/again" || status=$?
 test "$status" = 137
 rm crash
-for ((i=0; i<20; i++)); do
-  nix store gc
-  [[ -e $tool ]] || break
-  sleep .05
-done
-test ! -e "$tool"
-test ! -e /nix/store/*-publish-image
-test ! -e /nix/store/*-publish-second
+check_publish_released
 
 cat > evaluate <<EOF
 #!$runtime/bin/bash
