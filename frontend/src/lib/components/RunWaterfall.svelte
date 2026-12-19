@@ -1,6 +1,14 @@
 <script lang="ts">
-  import { Button, SectionHeading, SurfaceCard, type StatusTone } from "$lib/components/ui";
+  import {
+    Button,
+    SectionHeading,
+    SegmentedToggle,
+    SurfaceCard,
+    type SegmentedToggleOption,
+    type StatusTone,
+  } from "$lib/components/ui";
   import { jobStateLabel } from "$lib/labels";
+  import type { PipelineViewMode } from "$lib/run-dag";
   import { nextWaterfallIndex, type WaterfallTimeline } from "$lib/run-waterfall";
   import type { JobView } from "$lib/runs";
 
@@ -8,11 +16,26 @@
     timeline: WaterfallTimeline;
     failedJob: JobView | null;
     selectedJobId?: string | null;
+    viewMode?: PipelineViewMode;
+    onViewModeChange?: (mode: PipelineViewMode) => void;
     onJumpToJob: (job: JobView, reason: "failure" | "waterfall") => void;
     onAnnounce?: (message: string) => void;
   }
 
-  let { timeline, failedJob, selectedJobId = null, onJumpToJob, onAnnounce }: Props = $props();
+  let {
+    timeline,
+    failedJob,
+    selectedJobId = null,
+    viewMode = "timeline",
+    onViewModeChange,
+    onJumpToJob,
+    onAnnounce,
+  }: Props = $props();
+
+  const viewOptions: readonly SegmentedToggleOption<PipelineViewMode>[] = [
+    { value: "graph", label: "Graph" },
+    { value: "timeline", label: "Timeline" },
+  ];
 
   let activeIndex = $state(0);
   let listEl = $state<HTMLDivElement | undefined>(undefined);
@@ -56,6 +79,16 @@
   <div class="flex flex-wrap items-center justify-between gap-3">
     <div class="flex flex-wrap items-center gap-3">
       <SectionHeading id="run-waterfall-heading" title={`Job timeline (${timeline.rows.length})`} />
+      {#if onViewModeChange !== undefined}
+        <SegmentedToggle
+          label="Pipeline view"
+          hideLabel
+          options={viewOptions}
+          value={viewMode}
+          onchange={onViewModeChange}
+          tone="neutral"
+        />
+      {/if}
       <span class="font-mono text-xs text-fg-muted">span {timeline.totalLabel}</span>
       <div class="flex flex-wrap items-center gap-3 font-mono text-xs text-fg-muted">
         <span class="inline-flex items-center gap-1.5">

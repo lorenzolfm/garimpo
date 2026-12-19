@@ -1015,7 +1015,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 exit_code.map(std::num::NonZeroI32::get),
             ),
             database::queries::ci_runs::JobLifecycle::Skipped { finished_at } => (
-                crate::proto::JobState::Cancelled,
+                crate::proto::JobState::Skipped,
                 None,
                 0,
                 None,
@@ -5396,5 +5396,35 @@ mod tests {
         assert_eq!(mapped_clean, super::proto_project(&listed.project, Some(true)));
         assert_eq!(mapped_clean.config_sync_error, None);
         assert_eq!(mapped_clean.config_sync_error_at, None);
+    }
+
+    #[test]
+    fn proto_job_maps_skipped_lifecycle_to_skipped_state() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let finished_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_042).unwrap();
+        let job = database::queries::ci_runs::JobRecord {
+            id: database::types::JobId::try_from(11).unwrap(),
+            public_id: "01900000-0000-7000-8000-000000000011"
+                .parse::<database::types::Uuidv7>()
+                .unwrap(),
+            run_id: database::types::RunId::try_from(7).unwrap(),
+            name: database::types::JobName::try_from("integration-tests".to_owned()).unwrap(),
+            kind: database::types::JobKind::Step,
+            depends_on: database::types::ci::JobDependencies::empty(),
+            required_arch: database::types::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({})).unwrap(),
+            lifecycle: database::queries::ci_runs::JobLifecycle::Skipped { finished_at },
+            attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: finished_at,
+        };
+
+        let mapped = super::proto_job(&job);
+        assert_eq!(mapped.state, i32::from(crate::proto::JobState::Skipped));
+        assert_eq!(mapped.finished_at, Some(crate::grpc::timestamp(finished_at)));
+        assert_eq!(mapped.started_at, None);
     }
 }

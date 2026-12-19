@@ -33,6 +33,7 @@ const JOB_STATE_LABELS: EnumLabels<typeof JobState> = {
   crashed: "Crashed",
   incomplete: "Incomplete",
   preempted: "Preempted",
+  skipped: "Skipped",
 };
 
 const RUN_TRIGGER_LABELS: EnumLabels<typeof RunTriggerEvent> = {

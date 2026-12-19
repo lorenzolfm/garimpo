@@ -41,6 +41,7 @@ const TERMINAL_JOB_STATES = new Set<JobState>([
   JobState.CRASHED,
   JobState.INCOMPLETE,
   JobState.PREEMPTED,
+  JobState.SKIPPED,
 ]);
 
 export interface RunStreamClient {

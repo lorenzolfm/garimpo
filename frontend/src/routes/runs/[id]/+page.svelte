@@ -12,6 +12,7 @@
   } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
+  import RunPipelineGraph from "$lib/components/RunPipelineGraph.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
   import TestReport from "$lib/components/TestReport.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
@@ -71,6 +72,7 @@
     type CopyFeedback,
     type StreamConnection,
   } from "$lib/run-detail-controls";
+  import { buildPipelineDag, defaultPipelineViewMode, type PipelineViewMode } from "$lib/run-dag";
   import { buildWaterfallTimeline } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
@@ -133,6 +135,7 @@
   let lineTarget = $state<LineTarget | null>(null);
   let logViewer = $state<LogViewerHandle | undefined>(undefined);
   let userSelectedJobId = $state<string | null>(null);
+  let userPipelineView = $state<PipelineViewMode | null>(null);
   let jobFilter = $state<JobListFilter>("all");
   let mobileJobsOpen = $state(false);
   let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
@@ -148,6 +151,10 @@
 
   const failedJob = $derived(failingJobs[0] ?? null);
   const timeline = $derived(buildWaterfallTimeline(run, jobs, now));
+  const pipelineDag = $derived(buildPipelineDag(jobs));
+  const pipelineView = $derived<PipelineViewMode>(
+    userPipelineView ?? defaultPipelineViewMode(jobs),
+  );
 
   const cargoTimingsByJob = $derived.by(() => {
     const byJob: Record<string, CargoTiming[]> = {};
@@ -266,6 +273,7 @@
       resetCopyFeedback();
       statusAnnouncement = "";
       userSelectedJobId = null;
+      userPipelineView = null;
       jobFilter = "all";
       mobileJobsOpen = false;
     };
@@ -562,7 +570,7 @@
     }
   }
 
-  async function jumpToJob(job: JobView, reason: "failure" | "waterfall" | "cache") {
+  async function jumpToJob(job: JobView, reason: "failure" | "waterfall" | "graph" | "cache") {
     selectJob(job, { syncUrl: true, closeMobile: true, announce: false });
     statusAnnouncement =
       reason === "failure"
@@ -1081,15 +1089,37 @@
   {/if}
 
   {#if jobs.length > 0}
-    <RunWaterfall
-      {timeline}
-      {failedJob}
-      selectedJobId={selectedJobEntry?.job.id ?? null}
-      onJumpToJob={(job, reason) => void jumpToJob(job, reason)}
-      onAnnounce={(message) => {
-        statusAnnouncement = message;
-      }}
-    />
+    {#if pipelineView === "graph"}
+      <RunPipelineGraph
+        dag={pipelineDag}
+        totalLabel={timeline.totalLabel}
+        {failedJob}
+        selectedJobId={selectedJobEntry?.job.id ?? null}
+        {now}
+        viewMode={pipelineView}
+        onViewModeChange={(mode) => {
+          userPipelineView = mode;
+        }}
+        onJumpToJob={(job, reason) => void jumpToJob(job, reason)}
+        onAnnounce={(message) => {
+          statusAnnouncement = message;
+        }}
+      />
+    {:else}
+      <RunWaterfall
+        {timeline}
+        {failedJob}
+        selectedJobId={selectedJobEntry?.job.id ?? null}
+        viewMode={pipelineView}
+        onViewModeChange={(mode) => {
+          userPipelineView = mode;
+        }}
+        onJumpToJob={(job, reason) => void jumpToJob(job, reason)}
+        onAnnounce={(message) => {
+          statusAnnouncement = message;
+        }}
+      />
+    {/if}
   {/if}
 
   {#if (data.stepArtifacts?.length ?? 0) > 0}
