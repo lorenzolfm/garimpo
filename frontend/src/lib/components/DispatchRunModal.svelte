@@ -115,9 +115,10 @@
     loadingInputs = true;
     loadError = null;
     try {
-      const response = await fetch(
-        `/api/projects/${encodeURIComponent(project.id)}/dispatch-inputs?branch=${encodeURIComponent(trimmed)}`,
-      );
+      const projectId = encodeURIComponent(project.id);
+      const branchParam = encodeURIComponent(trimmed);
+      const url = `/api/projects/${projectId}/dispatch-inputs?branch=${branchParam}`;
+      const response = await fetch(url);
       const body = (await response.json()) as {
         inputs?: DispatchInputSpecView[];
         problem?: string;

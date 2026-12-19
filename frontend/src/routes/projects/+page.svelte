@@ -636,8 +636,10 @@
                 </form>
               {/if}
             </div>
-            {#if form?.action === "run" && form.projectId === project.id && form.problem && !hasDispatchInputs}
-              <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
+            {#if !hasDispatchInputs}
+              {#if form?.action === "run" && form.projectId === project.id && form.problem}
+                <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
+              {/if}
             {/if}
           </li>
         {/each}
