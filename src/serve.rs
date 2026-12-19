@@ -257,3 +257,5 @@ mod rest_tests;
 mod schedules_tests;
 #[cfg(test)]
 mod sentinel_tests;
+#[cfg(test)]
+mod signals_tests;

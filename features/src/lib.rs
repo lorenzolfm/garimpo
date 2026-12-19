@@ -34,6 +34,7 @@ pub mod projects;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;
+pub mod signals;
 pub mod watch;
 
 #[cfg(doctest)]
