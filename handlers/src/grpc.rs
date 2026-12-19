@@ -32,7 +32,25 @@ impl From<crate::parse::FieldError> for tonic::Status {
 
 fn database_status(error: &database::Error) -> tonic::Status {
     tracing::error!(%error, "database error");
+    failure_status(crate::failure::DatabaseFailure::classify(error))
+}
+
+fn retried_database_status(error: &database::Error) -> tonic::Status {
     let failure = crate::failure::DatabaseFailure::classify(error);
+    match failure {
+        crate::failure::DatabaseFailure::Conflicted => {
+            tracing::warn!(%error, "database conflict; the client retries");
+        },
+        crate::failure::DatabaseFailure::Unavailable
+        | crate::failure::DatabaseFailure::CommitUnknown
+        | crate::failure::DatabaseFailure::Internal => {
+            tracing::error!(%error, "database error");
+        },
+    }
+    failure_status(failure)
+}
+
+fn failure_status(failure: crate::failure::DatabaseFailure) -> tonic::Status {
     let message = failure.message();
     match failure {
         crate::failure::DatabaseFailure::Unavailable => tonic::Status::unavailable(message),
@@ -108,11 +126,47 @@ mod tests {
         ];
 
         for (error, code) in cases {
-            let status = crate::grpc::database_status(&error);
-
-            assert_eq!(status.code(), code, "{error}");
-            assert!(!status.message().contains("crons"), "{error}: {}", status.message());
-            assert!(status.details().is_empty(), "{error}");
+            for status in
+                [crate::grpc::database_status(&error), crate::grpc::retried_database_status(&error)]
+            {
+                assert_eq!(status.code(), code, "{error}");
+                assert!(!status.message().contains("crons"), "{error}: {}", status.message());
+                assert!(status.details().is_empty(), "{error}");
+            }
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct Levels(std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Levels {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            self.0.lock().unwrap().push(*event.metadata().level());
+        }
+    }
+
+    #[test]
+    fn only_a_conflict_that_the_client_retries_is_logged_below_error() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let conflict =
+            database::Error::Aborted(diesel::result::DatabaseErrorKind::SerializationFailure);
+        let unknown =
+            database::Error::CommitUnknown(refused(diesel::result::DatabaseErrorKind::Unknown));
+        let levels = Levels::default();
+        let subscriber = tracing_subscriber::registry().with(levels.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            drop(crate::grpc::retried_database_status(&conflict));
+            drop(crate::grpc::retried_database_status(&unknown));
+            drop(crate::grpc::database_status(&conflict));
+        });
+        assert_eq!(
+            *levels.0.lock().unwrap(),
+            [tracing::Level::WARN, tracing::Level::ERROR, tracing::Level::ERROR]
+        );
     }
 }

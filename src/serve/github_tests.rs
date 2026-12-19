@@ -1494,6 +1494,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
                 stream: Some(crate::proto::job_log_stream_input::Stream::Stdout(())),
             }),
             data: payload,
+            position: None,
         });
     }
     let streamed = worker
@@ -3436,6 +3437,7 @@ github_repo_id = 810002
                         stream: Some(crate::proto::job_log_stream_input::Stream::Stderr(())),
                     }),
                     data: b"shadow build failure detail\n".to_vec(),
+                    position: None,
                 }]),
                 &bearer,
             ))

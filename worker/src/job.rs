@@ -100,6 +100,11 @@ const _: () = assert!(
 const _: () = assert!(JOB_DEPENDENCIES_MAX > 0);
 const _: () = assert!(!SHUTDOWN_LOGS_WAIT.is_zero());
 const _: () = assert!(SHUTDOWN_LOGS_WAIT.as_secs() <= LOGS_WAIT.as_secs());
+const _: () = assert!(
+    crate::upload::Retries::DEFAULT.window.as_secs()
+        + crate::upload::Retries::AFTER_THE_END.window.as_secs()
+        < LOGS_WAIT.as_secs()
+);
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ending {
@@ -4349,6 +4354,7 @@ trait JobBackend: Clone + Send + Sync + 'static {
         &self,
         job_id: i64,
         lease_id: i64,
+        delivery: crate::upload::Delivery,
     ) -> (crate::upload::Sender, tokio::task::JoinHandle<crate::upload::Uploaded>);
 
     fn start_lease_keeper(
@@ -4385,8 +4391,9 @@ impl JobBackend for crate::agent::Client {
         &self,
         job_id: i64,
         lease_id: i64,
+        delivery: crate::upload::Delivery,
     ) -> (crate::upload::Sender, tokio::task::JoinHandle<crate::upload::Uploaded>) {
-        crate::upload::start(self.clone(), job_id, lease_id)
+        crate::upload::start(self.clone(), job_id, lease_id, delivery)
     }
 
     fn start_lease_keeper(
@@ -4780,7 +4787,8 @@ async fn run_with_backend<B: JobBackend>(
             return;
         }
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
-        let (logs, uploaded) = backend.start_logs(job.id, lease_id);
+        let delivery = crate::upload::Delivery::of_lease(assignment.log_positions);
+        let (logs, uploaded) = backend.start_logs(job.id, lease_id, delivery);
         let keeper = backend.start_lease_keeper(job.id, lease_id, context.options.lease_ttl);
         let mut stopper = crate::process::Stopper::new(
             context.shutdown.clone(),
@@ -5820,6 +5828,7 @@ mod tests {
             &self,
             _job_id: i64,
             _lease_id: i64,
+            _delivery: crate::upload::Delivery,
         ) -> (crate::upload::Sender, tokio::task::JoinHandle<crate::upload::Uploaded>) {
             let (sender, mut receiver) = crate::upload::channel();
             let handle = tokio::spawn(async move {
@@ -6061,6 +6070,7 @@ mod tests {
             cache_push_name: None,
             cache_substituter: None,
             cache_push_branches: Vec::new(),
+            log_positions: true,
         }
     }
 
@@ -6488,6 +6498,7 @@ mod tests {
             cache_push_name: None,
             cache_substituter: None,
             cache_push_branches: Vec::new(),
+            log_positions: true,
         };
 
         let job_scratch = context.jobs_dir.join("step-diff");
@@ -6841,6 +6852,7 @@ mod tests {
             cache_push_name: None,
             cache_substituter: None,
             cache_push_branches: Vec::new(),
+            log_positions: true,
         };
         let job_scratch = context.jobs_dir.join("nix-build-fallback");
         let (logs, mut receiver) = crate::upload::channel();
@@ -7539,6 +7551,7 @@ command = \"true\"
             cache_push_name: None,
             cache_substituter: None,
             cache_push_branches: Vec::new(),
+            log_positions: true,
         };
         let auth_check = crate::job::clone_auth(
             &base,

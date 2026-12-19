@@ -27,7 +27,7 @@ pub mod nix_daemon;
 pub mod options;
 mod process;
 pub mod slots;
-mod upload;
+pub mod upload;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

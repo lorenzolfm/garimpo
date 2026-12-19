@@ -482,6 +482,57 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "job log chunk with a lease but no position in it",
+        "INSERT INTO job_log_chunks
+           (job_id, seq, stream, data, byte_offset, created_at, lease_id, lease_offset)
+         SELECT jobs.id, chunk.seq, 'stdout', convert_to('world', 'UTF8'), chunk.seq * 5,
+                '2026-12-12 12:05:02+00', chunk.lease_id, chunk.lease_offset
+         FROM jobs, (VALUES (1, 1, NULL::bigint)) AS chunk (seq, lease_id, lease_offset)
+         ORDER BY chunk.seq",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job log chunk with a position but no lease",
+        "INSERT INTO job_log_chunks
+           (job_id, seq, stream, data, byte_offset, created_at, lease_id, lease_offset)
+         SELECT jobs.id, chunk.seq, 'stdout', convert_to('world', 'UTF8'), chunk.seq * 5,
+                '2026-12-12 12:05:02+00', chunk.lease_id, chunk.lease_offset
+         FROM jobs, (VALUES (1, NULL::bigint, 0)) AS chunk (seq, lease_id, lease_offset)
+         ORDER BY chunk.seq",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job log chunk of a lease that was never granted",
+        "INSERT INTO job_log_chunks
+           (job_id, seq, stream, data, byte_offset, created_at, lease_id, lease_offset)
+         SELECT jobs.id, chunk.seq, 'stdout', convert_to('world', 'UTF8'), chunk.seq * 5,
+                '2026-12-12 12:05:02+00', chunk.lease_id, chunk.lease_offset
+         FROM jobs, (VALUES (1, 0, 0)) AS chunk (seq, lease_id, lease_offset)
+         ORDER BY chunk.seq",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job log chunk overlapping the last chunk of its lease",
+        "INSERT INTO job_log_chunks
+           (job_id, seq, stream, data, byte_offset, created_at, lease_id, lease_offset)
+         SELECT jobs.id, chunk.seq, 'stdout', convert_to('world', 'UTF8'), chunk.seq * 5,
+                '2026-12-12 12:05:02+00', chunk.lease_id, chunk.lease_offset
+         FROM jobs, (VALUES (1, 1, 0), (2, 1, 4)) AS chunk (seq, lease_id, lease_offset)
+         ORDER BY chunk.seq",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "job log chunk stored twice around a chunk without a position",
+        "INSERT INTO job_log_chunks
+           (job_id, seq, stream, data, byte_offset, created_at, lease_id, lease_offset)
+         SELECT jobs.id, chunk.seq, 'stdout', convert_to('world', 'UTF8'), chunk.seq * 5,
+                '2026-12-12 12:05:02+00', chunk.lease_id, chunk.lease_offset
+         FROM jobs, (VALUES (1, 1, 0), (2, NULL, NULL), (3, 1, 0))
+           AS chunk (seq, lease_id, lease_offset)
+         ORDER BY chunk.seq",
+        tokio_postgres::error::SqlState::UNIQUE_VIOLATION,
+    ),
+    (
         "job log chunk update rejected by append-only trigger",
         "UPDATE job_log_chunks SET data = convert_to('tampered', 'UTF8')",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,

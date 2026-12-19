@@ -258,6 +258,8 @@ mod fuzz_tests;
 #[cfg(test)]
 mod github_tests;
 #[cfg(test)]
+mod log_upload_tests;
+#[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]
 mod rest_tests;

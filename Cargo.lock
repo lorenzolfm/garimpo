@@ -992,6 +992,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "password",
+ "proptest",
  "prost",
  "prost-types",
  "proto_build",
