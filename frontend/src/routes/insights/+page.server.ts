@@ -130,6 +130,7 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
     const allInsights = await listInsights({
       projectId: selectedProject?.id,
       includeDismissed: showDismissed,
+      focusId: parseId(url.searchParams.get("focus")) ?? undefined,
     });
     const tabCounts = countBySignalTab(allInsights);
     const signalInsights = filterAndRankInsights(allInsights, selectedSignal);
