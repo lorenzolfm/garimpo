@@ -1169,6 +1169,7 @@ async fn ensure_mirror_commit<'lock>(
                 crate::process::TimedStepEnd::Step(crate::process::StepEnd::Exited {
                     status,
                     stderr_tail,
+                    ..
                 }) => {
                     if status.code().is_some()
                         && let GitFetchFailure::TransientNetwork(reason) =
@@ -3626,7 +3627,9 @@ async fn execute_nix_build(
     }
     let elapsed = elapsed_text(build_elapsed);
     let ending = match end {
-        crate::process::StepEnd::Exited { status, stderr_tail } => {
+        crate::process::StepEnd::Exited { status, stdout_tail, stderr_tail } => {
+            stats.summary_json =
+                annotations_summary_json_from_tails(&stdout_tail, &stderr_tail, step.masker);
             if status.success() {
                 let cached = !spec.rebuild
                     && matches!(
@@ -3874,18 +3877,26 @@ async fn execute_step(
     }
     let elapsed = elapsed_text(build_elapsed);
     let ending = match end {
-        crate::process::StepEnd::Exited { status, .. } if status.success() => {
+        crate::process::StepEnd::Exited { status, stdout_tail, stderr_tail }
+            if status.success() =>
+        {
+            stats.summary_json =
+                annotations_summary_json_from_tails(&stdout_tail, &stderr_tail, step.masker);
             exited(status, &command_label, &elapsed)
         },
-        crate::process::StepEnd::Exited { status, stderr_tail } => match detect_nix_daemon_failure(
-            context.nix_daemon.as_ref(),
-            &context.shutdown,
-            &stderr_tail,
-        )
-        .await
-        {
-            Some(failure) => infra_failed(failure.summary(&command_label, &elapsed)),
-            None => exited(status, &command_label, &elapsed),
+        crate::process::StepEnd::Exited { status, stdout_tail, stderr_tail } => {
+            stats.summary_json =
+                annotations_summary_json_from_tails(&stdout_tail, &stderr_tail, step.masker);
+            match detect_nix_daemon_failure(
+                context.nix_daemon.as_ref(),
+                &context.shutdown,
+                &stderr_tail,
+            )
+            .await
+            {
+                Some(failure) => infra_failed(failure.summary(&command_label, &elapsed)),
+                None => exited(status, &command_label, &elapsed),
+            }
         },
         crate::process::StepEnd::SpawnFailed(error) => {
             failed(None, format!("Could not start `{command_label}`: {error}."))
@@ -3906,6 +3917,30 @@ async fn execute_step(
     }
     stats.executed = Some(ExecutedCommand { argv, cwd: source, env: step_env });
     (ending, stats)
+}
+
+fn whole_tail_lines(tail: &[u8]) -> &[u8] {
+    if tail.len() < crate::process::STDERR_TAIL_BYTES_MAX {
+        return tail;
+    }
+    tail.iter().position(|&byte| byte == b'\n').map_or(&[], |newline| &tail[newline + 1..])
+}
+
+fn annotations_summary_json_from_tails(
+    stdout_tail: &[u8],
+    stderr_tail: &[u8],
+    masker: &crate::secrets::SecretMasker,
+) -> Option<String> {
+    let stdout_lines = whole_tail_lines(stdout_tail);
+    let stderr_lines = whole_tail_lines(stderr_tail);
+    let mut combined = String::with_capacity(stdout_lines.len() + stderr_lines.len() + 1);
+    combined.push_str(&String::from_utf8_lossy(stdout_lines));
+    if !combined.is_empty() && !combined.ends_with('\n') {
+        combined.push('\n');
+    }
+    combined.push_str(&String::from_utf8_lossy(stderr_lines));
+    let annotations = crate::annotations::extract_annotations(&combined, masker);
+    crate::annotations::build_annotations_summary_json(&annotations)
 }
 
 async fn read_probe_output(stdout: tokio::process::ChildStdout) -> Option<bool> {
@@ -8541,5 +8576,39 @@ command = \"true\"
             crate::job::batch_slot_hold_for_assignment(&mut_zero_override, slot_mem, max_conc),
             Some((0, "mutation:garimpo-mutants".to_owned())),
         );
+    }
+
+    #[test]
+    fn annotations_summary_json_from_tails_combines_streams_and_masks_secrets() {
+        let secret = crate::secrets::SecretValue::new("ghp_TopSecretValue123456");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+        let stdout = b"::warning file=src/lib.rs,line=4::warn ghp_TopSecretValue123456";
+        let stderr = b"error[E0425]: cannot find value\n  --> src/main.rs:9:2\n";
+        let json = crate::job::annotations_summary_json_from_tails(stdout, stderr, &masker)
+            .expect("annotations summary_json");
+        assert!(!json.contains("ghp_TopSecretValue123456"));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let items = parsed["annotations"].as_array().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["path"], "src/main.rs");
+        assert_eq!(items[0]["annotation_level"], "failure");
+        assert_eq!(items[1]["path"], "src/lib.rs");
+        assert_eq!(items[1]["annotation_level"], "warning");
+
+        let empty = crate::job::annotations_summary_json_from_tails(b"all good\n", b"", &masker);
+        assert!(empty.is_none());
+    }
+
+    #[test]
+    fn annotations_summary_json_from_tails_skips_the_cut_first_line_of_a_full_tail() {
+        let mut tail = b"rc/cut.rs:1:1: error: cut\nsrc/whole.rs:2:1: error: whole\n".to_vec();
+        tail.resize(crate::process::STDERR_TAIL_BYTES_MAX, b'x');
+        let masker = crate::secrets::SecretMasker::empty();
+        let json = crate::job::annotations_summary_json_from_tails(b"", &tail, &masker)
+            .expect("annotations summary_json");
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let items = parsed["annotations"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["path"], "src/whole.rs");
     }
 }
