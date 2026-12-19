@@ -72,6 +72,7 @@ const fn fetch_total_backoff_secs(max_attempts: u32, initial_secs: u64, max_secs
 const _: () = assert!(REPORT_ATTEMPTS > 0);
 const _: () = assert!(REPORT_BACKOFF.as_secs() <= REPORT_BACKOFF_MAX.as_secs());
 const _: () = assert!(REPORT_WINDOW.as_secs() < crate::options::LEASE_TTL_DEFAULT.as_secs());
+const _: () = assert!(report_backoff_total().as_secs() >= REPORT_WINDOW.as_secs());
 const _: () = assert!(COMPLETE_RPC_STEPS_MAX == REPORT_ATTEMPTS + 1);
 const _: () = assert!(!RENEW_EVERY_MAX.is_zero());
 const _: () = assert!(RUN_JOBS_MAX > 0);
@@ -247,7 +248,11 @@ async fn start_lease(
         let outcome = tokio::select! {
             biased;
             () = shutdown.cancelled() => return Err(crate::process::StopCause::Shutdown),
-            response = renew(request) => response,
+            response = tokio::time::timeout_at(valid_until, renew(request)) => response,
+        };
+        let Ok(outcome) = outcome else {
+            tracing::warn!("marking the lease running did not finish before it expired; giving up");
+            return Err(crate::process::StopCause::LeaseLost);
         };
         match outcome {
             Ok(response) if response.get_ref().cancel_requested => {
@@ -3121,6 +3126,7 @@ async fn report_eval_jobs_with_retry(
     assert!(lease_id > 0);
     assert_ne!(jobs.len(), 0);
     let payload = crate::proto::ReportEvalJobsRequest { eval_job_id, lease_id, jobs };
+    let started = tokio::time::Instant::now();
     for attempt in 1..=REPORT_ATTEMPTS {
         let mut request = tonic::Request::new(payload.clone());
         request.set_timeout(crate::agent::RPC_TIMEOUT);
@@ -3145,20 +3151,20 @@ async fn report_eval_jobs_with_retry(
                     format!("garimpo rejected evaluated jobs: {}", status.message()),
                 ));
             },
-            Err(status) if attempt < REPORT_ATTEMPTS => {
+            Err(status) => {
+                let Some(delay) = report_retry_delay(attempt, started.elapsed()) else {
+                    return Err(failed(
+                        None,
+                        format!("ReportEvalJobs failed after {attempt} attempts: {status}"),
+                    ));
+                };
                 tracing::warn!(attempt, %status, "ReportEvalJobs failed; retrying");
                 tokio::select! {
                     cause = stopper.wait() => {
                         return Err(stopped(cause, context.options.job_timeout));
                     },
-                    () = tokio::time::sleep(report_backoff(attempt)) => {},
+                    () = tokio::time::sleep(delay) => {},
                 }
-            },
-            Err(status) => {
-                return Err(failed(
-                    None,
-                    format!("ReportEvalJobs failed after {attempt} attempts: {status}"),
-                ));
             },
         }
     }
@@ -4353,9 +4359,20 @@ enum CompleteRetryAction {
     Stop,
 }
 
-fn report_backoff(attempt: u32) -> std::time::Duration {
+const fn report_backoff(attempt: u32) -> std::time::Duration {
     assert!(attempt >= 1, "attempt counter must be 1-based");
-    (REPORT_BACKOFF * attempt).min(REPORT_BACKOFF_MAX)
+    let delay = REPORT_BACKOFF.saturating_mul(attempt);
+    if delay.as_nanos() < REPORT_BACKOFF_MAX.as_nanos() { delay } else { REPORT_BACKOFF_MAX }
+}
+
+const fn report_backoff_total() -> std::time::Duration {
+    let mut total = std::time::Duration::ZERO;
+    let mut attempt = 1_u32;
+    while attempt < REPORT_ATTEMPTS {
+        total = total.saturating_add(report_backoff(attempt));
+        attempt += 1;
+    }
+    total
 }
 
 fn report_retry_delay(attempt: u32, elapsed: std::time::Duration) -> Option<std::time::Duration> {
@@ -5147,6 +5164,18 @@ mod tests {
             &shutdown,
         )
         .await;
+        assert_eq!(started, Err(crate::process::StopCause::LeaseLost));
+        assert_eq!(start.elapsed(), ttl);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn starting_a_lease_stops_at_expiry_even_with_a_pending_request() {
+        let ttl = crate::options::LEASE_TTL_DEFAULT;
+        let start = tokio::time::Instant::now();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let started =
+            crate::job::start_lease(async |_| std::future::pending().await, 1, 1, ttl, &shutdown)
+                .await;
         assert_eq!(started, Err(crate::process::StopCause::LeaseLost));
         assert_eq!(start.elapsed(), ttl);
     }
