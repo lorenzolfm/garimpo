@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from "$lib/components/ui";
   import {
     INSIGHT_STATES,
     annotationEncoding,
@@ -35,6 +36,7 @@
     unit,
     annotations = [],
     maxOverride = null,
+    onTrack,
   }: {
     title: string;
     subtitle: string;
@@ -43,6 +45,7 @@
     unit: "seconds" | "percent";
     annotations?: ChartAnnotation[];
     maxOverride?: number | null;
+    onTrack?: () => void;
   } = $props();
 
   const uid = $props.id();
@@ -435,6 +438,19 @@
         >
           Table
         </button>
+      {/if}
+
+      {#if onTrack}
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onclick={onTrack}
+          aria-label={`Track insight for ${title}`}
+          class="font-mono"
+        >
+          Track
+        </Button>
       {/if}
     </div>
   </div>
