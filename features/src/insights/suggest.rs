@@ -1,16 +1,18 @@
+mod fleet;
+
 pub const SUGGEST_WINDOW_DAYS_DEFAULT: u16 = 30;
-const CARGO_CACHE_SCAN_JOBS_MAX: usize = 16;
+const CARGO_SCAN_CHECKS_MAX: usize = 16;
 const CARGO_LOG_SCAN_BYTES_MAX: usize = 512 * 1024;
 const CARGO_LOG_LINE_BYTES_MAX: usize = 4_096;
 const CARGO_LOG_BUILDS_MAX: usize = 64;
 const CARGO_LOG_COMMANDS_MAX: usize = 256;
 
-const SLOWEST_CHECK_P95_MIN_SECONDS: f64 = 300.0;
-const SLOWEST_CHECK_MIN_SAMPLES: u32 = 3;
-const FLAKY_CHECK_MIN_COMMITS: u32 = 3;
+const CHECK_BUDGET_SECONDS: f64 = 300.0;
+const CI_MIN_SAMPLES: u32 = 5;
+const CI_MIN_WEEKLY_MINUTES: f64 = 10.0;
 const FLAKY_CHECK_MIN_RATE: f64 = 0.05;
 const QUEUE_WAIT_P95_MIN_SECONDS: f64 = 60.0;
-const QUEUE_WAIT_MIN_RUNS: u32 = 3;
+const CACHE_RUNS_PER_CHECK: u32 = 8;
 const CARGO_CACHE_MISS_MIN_EXTERNAL_CRATES: u32 = 5;
 const FUZZ_CRASH_RATE_MIN_RUNS: u32 = 3;
 const FUZZ_CRASH_RATE_THRESHOLD: f64 = 0.20;
@@ -25,14 +27,14 @@ const MUTATION_REFLECT_MIN_RUNS: i32 = 1;
 const SUGGESTIONS_PER_PROJECT_MAX: usize = 64;
 const SENTINEL_LABELS_SCAN_MAX: usize = 64;
 const PROJECTS_SWEEP_MAX: u16 = 64;
-const PROJECTS_SWEEP_MAX_NZ: std::num::NonZeroU16 =
+pub(super) const PROJECTS_SWEEP_MAX_NZ: std::num::NonZeroU16 =
     match std::num::NonZeroU16::new(PROJECTS_SWEEP_MAX) {
         Some(value) => value,
         None => unreachable!(),
     };
 
 const _: () = assert!(SUGGEST_WINDOW_DAYS_DEFAULT >= 1);
-const _: () = assert!(CARGO_CACHE_SCAN_JOBS_MAX > 0);
+const _: () = assert!(CARGO_SCAN_CHECKS_MAX > 0);
 const _: () = assert!(CARGO_LOG_SCAN_BYTES_MAX > 0);
 const _: () = assert!(MUTATION_CLUSTER_TOP_MAX > 0);
 const _: () = assert!(SUGGESTIONS_PER_PROJECT_MAX > 0);
@@ -114,7 +116,9 @@ pub struct TraceAnomalySignal {
 #[derive(Debug, Clone, PartialEq)]
 pub struct SuggestionInputs {
     pub project_slug: String,
-    pub summary: crate::performance::PerformanceSummary,
+    pub window_days: crate::insights::BaselineDays,
+    pub slow_steps: std::collections::BTreeMap<String, String>,
+    pub successful_runs: std::collections::BTreeMap<String, u32>,
     pub check_duration_series: Vec<crate::performance::CheckDurationSeries>,
     pub flaky_checks: Vec<crate::performance::FlakyCheckSummary>,
     pub fuzz_crashes: Vec<FuzzCrashSignal>,
@@ -966,27 +970,61 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
     }
 }
 
-fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
-    let kind = database::types::insights::InsightSignalKind::Metrics;
+fn weekly_rank(
+    samples: u32,
+    seconds: f64,
+    days: crate::insights::BaselineDays,
+) -> Option<database::types::insights::InsightRankScore> {
+    let minutes = seconds * 7.0 / (60.0 * f64::from(days.days()));
+    if samples < CI_MIN_SAMPLES || minutes < CI_MIN_WEEKLY_MINUTES {
+        return None;
+    }
+    database::types::insights::InsightRankScore::try_new(minutes).ok()
+}
 
-    if let Some(slowest) = inputs
-        .check_duration_series
-        .iter()
-        .filter(|check| {
-            check.sample_count >= SLOWEST_CHECK_MIN_SAMPLES
-                && check
-                    .p95_seconds
-                    .is_some_and(|p95| p95.is_finite() && p95 >= SLOWEST_CHECK_P95_MIN_SECONDS)
-        })
-        .max_by(|left, right| {
-            left.p95_seconds
-                .unwrap_or(0.0)
-                .total_cmp(&right.p95_seconds.unwrap_or(0.0))
-                .then_with(|| right.check_name.cmp(&left.check_name))
-        })
+fn weekly_impact(
+    rank: database::types::insights::InsightRankScore,
+) -> database::types::insights::InsightExpectedImpact {
+    make_impact(&format!("~{:.1} min lost/week", rank.get()))
+}
+
+fn duration_trend(series: &crate::performance::CheckDurationSeries) -> String {
+    let mut days = series.daily.iter().filter_map(|day| Some((day.date, day.p95_seconds?)));
+    if let Some((start, first)) = days.next()
+        && let Some((end, last)) = days.next_back()
     {
-        let p95 = slowest.p95_seconds.unwrap_or(0.0);
-        let p50 = slowest.p50_seconds.filter(|v| v.is_finite()).unwrap_or(p95);
+        format!(
+            "Daily p95 went from {} on {start} to {} on {end}.",
+            format_duration_brief(first),
+            format_duration_brief(last)
+        )
+    } else {
+        "Trend unavailable. Fewer than two days have duration data.".to_owned()
+    }
+}
+
+fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
+    let kind = database::types::insights::InsightSignalKind::Ci;
+
+    for slowest in &inputs.check_duration_series {
+        let Some(p50) = slowest.p50_seconds.filter(|v| v.is_finite()) else { continue };
+        let excess = (p50 - CHECK_BUDGET_SECONDS).max(0.0);
+        let Some(rank_score) = weekly_rank(
+            slowest.sample_count,
+            excess * f64::from(slowest.sample_count),
+            inputs.window_days,
+        ) else {
+            continue;
+        };
+        let Some(p95) = slowest.p95_seconds.filter(|v| v.is_finite() && *v >= p50) else {
+            continue;
+        };
+        let step = inputs.slow_steps.get(&slowest.check_name);
+        let cause = step.map_or(
+            "Step and derivation timings are missing from the sampled logs.",
+            String::as_str,
+        );
+        let trend = duration_trend(slowest);
         let fp = sanitize_fingerprint("metrics:slowest-check", &slowest.check_name);
         let metric = database::types::insights::InsightMetric::JobDurationP95;
         let scope = check_or_project_scope(&slowest.check_name);
@@ -995,9 +1033,6 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         let baseline_value = database::types::insights::MetricValue::try_new(metric, p95)
             .unwrap_or_else(|_| unreachable!("p95 is non-negative finite"));
         let confidence = make_confidence(0.60 + (f64::from(slowest.sample_count.min(30)) * 0.012));
-        let rank_score =
-            make_rank(65.0 + (p95 / 60.0).min(40.0), confidence, kind, &inputs.outcome_history);
-        let saved_min = (p95 * 0.35 / 60.0).max(1.0);
         let query = format!("project=\"{}\" check=\"{}\"", inputs.project_slug, slowest.check_name);
         let link =
             format!("/performance?project={}&check={}", inputs.project_slug, slowest.check_name);
@@ -1015,29 +1050,27 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
             Some("View check duration trend"),
             slowest.sample_count,
             vec![
-                format!("p95: {}", format_duration_brief(p95)),
-                format!("p50: {}", format_duration_brief(p50)),
+                format!(
+                    "Median excess over 5 min was {} per run over {} days.",
+                    format_duration_brief(excess),
+                    inputs.window_days.days()
+                ),
+                trend.clone(),
+                cause.to_owned(),
             ],
         );
         let options = make_options(vec![
             make_option(
-                &format!("Split {} into parallel per-target CI jobs", slowest.check_name),
-                "Cuts wall-clock critical path immediately; \
-                 increases concurrent worker slot usage.",
-                database::types::insights::OptionEffort::Medium,
-                true,
-            ),
-            make_option(
-                "Cache shared build intermediates in Nix binary cache",
-                "Speeds up repeated runs without changing job graph; requires cache key hygiene.",
-                database::types::insights::OptionEffort::Medium,
-                false,
-            ),
-            make_option(
-                "Move heaviest slow tests to nightly batch schedule",
-                "Lowers PR wait time fast, but delays feedback on slow-suite regressions.",
+                "Compare per-step timings on a median run and a slow run",
+                "Identifies the stage behind the delay when both runs have timings.",
                 database::types::insights::OptionEffort::Low,
-                false,
+                step.is_some(),
+            ),
+            make_option(
+                "Record per-step timings on the next run",
+                "Adds instrumentation and makes nested builds visible.",
+                database::types::insights::OptionEffort::Medium,
+                step.is_none(),
             ),
         ]);
         out.push(SuggestedInsight {
@@ -1045,27 +1078,15 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
             fingerprint: fp,
             target,
             title: make_title(&format!(
-                "Speed up slowest check {} (p95 {})",
+                "{} exceeds the 5 min budget (p95 {})",
                 slowest.check_name,
                 format_duration_brief(p95)
             )),
-            summary: make_summary(&format!(
-                "{} dominates CI latency at {} p95 across {} completed jobs.",
-                slowest.check_name,
-                format_duration_brief(p95),
-                slowest.sample_count
-            )),
-            action: make_action(&format!(
-                "Split or optimize {} to bring p95 duration down from {}.",
-                slowest.check_name,
-                format_duration_brief(p95)
-            )),
+            summary: make_summary(&trend),
+            action: make_action(cause),
             evidence,
             options,
-            expected_impact: make_impact(&format!(
-                "Save ~{saved_min:.1} min/run on {}",
-                slowest.check_name
-            )),
+            expected_impact: weekly_impact(rank_score),
             confidence,
             rank_score,
             baseline_value,
@@ -1073,18 +1094,28 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         });
     }
 
-    for flaky in inputs
-        .flaky_checks
-        .iter()
-        .filter(|check| {
-            check.flaky_commits >= 1
-                && check.evaluated_commits >= FLAKY_CHECK_MIN_COMMITS
-                && check.flaky_rate.is_finite()
-                && check.flaky_rate >= FLAKY_CHECK_MIN_RATE
-                && check.flaky_rate <= 1.0
-        })
-        .take(3)
-    {
+    for flaky in inputs.flaky_checks.iter().filter(|check| {
+        check.flaky_commits >= 1
+            && check.evaluated_commits >= CI_MIN_SAMPLES
+            && check.flaky_rate.is_finite()
+            && check.flaky_rate >= FLAKY_CHECK_MIN_RATE
+            && check.flaky_rate <= 1.0
+    }) {
+        let Some(duration) = inputs
+            .check_duration_series
+            .iter()
+            .find(|series| series.check_name == flaky.check_name)
+            .and_then(|series| series.p50_seconds)
+        else {
+            continue;
+        };
+        let Some(rank_score) = weekly_rank(
+            flaky.evaluated_commits,
+            duration * f64::from(flaky.flaky_commits),
+            inputs.window_days,
+        ) else {
+            continue;
+        };
         let fp = sanitize_fingerprint("metrics:flaky-check", &flaky.check_name);
         let metric = database::types::insights::InsightMetric::FlakyRate;
         let scope = check_or_project_scope(&flaky.check_name);
@@ -1095,8 +1126,6 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
                 .unwrap_or_else(|_| unreachable!("flaky_rate is in 0.0..=1.0"));
         let confidence =
             make_confidence(0.65 + (f64::from(flaky.evaluated_commits.min(20)) * 0.015));
-        let rank_score =
-            make_rank(72.0 + flaky.flaky_rate * 40.0, confidence, kind, &inputs.outcome_history);
         let query = format!("project=\"{}\" check=\"{}\"", inputs.project_slug, flaky.check_name);
         let link =
             format!("/performance?project={}&check={}", inputs.project_slug, flaky.check_name);
@@ -1113,25 +1142,23 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
             Some(&link),
             Some("View flaky check history"),
             flaky.evaluated_commits,
-            vec![format!("flaky commits: {}/{}", flaky.flaky_commits, flaky.evaluated_commits)],
+            vec![format!(
+                "Estimated one {} rerun per flaky commit over {} days.",
+                format_duration_brief(duration),
+                inputs.window_days.days()
+            )],
         );
         let options = make_options(vec![
             make_option(
-                &format!("Remove nondeterminism or timing race in {}", flaky.check_name),
-                "Eliminates false red runs permanently; requires reproducing the race under load.",
-                database::types::insights::OptionEffort::Medium,
+                "Compare the failing and passing logs for the same commit",
+                "Uses existing logs but needs both attempts to be retained.",
+                database::types::insights::OptionEffort::Low,
                 true,
             ),
             make_option(
-                "Isolate per-test ports, tempdirs, and database fixtures",
-                "Fixes cross-test interference cleanly; moderate test harness refactoring.",
+                "Replay the failing commit on the original worker",
+                "Can reveal machine-specific failures at the cost of extra runs.",
                 database::types::insights::OptionEffort::Medium,
-                false,
-            ),
-            make_option(
-                "Enable bounded nextest retries while root cause is investigated",
-                "Unblocks developers fast, but masks flakes and adds rerun compute cost.",
-                database::types::insights::OptionEffort::Low,
                 false,
             ),
         ]);
@@ -1148,17 +1175,10 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
                 "{} failed then passed on the same commit in {}/{} commits.",
                 flaky.check_name, flaky.flaky_commits, flaky.evaluated_commits
             )),
-            action: make_action(&format!(
-                "Diagnose and eliminate nondeterministic failures in {} ({:.1}% flaky rate).",
-                flaky.check_name,
-                flaky.flaky_rate * 100.0
-            )),
+            action: make_action("Job outcomes do not identify the failing test or step."),
             evidence,
             options,
-            expected_impact: make_impact(&format!(
-                "Eliminate ~{} flaky reruns/window on {}",
-                flaky.flaky_commits, flaky.check_name
-            )),
+            expected_impact: weekly_impact(rank_score),
             confidence,
             rank_score,
             baseline_value,
@@ -1166,106 +1186,27 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         });
     }
 
-    if inputs.summary.total_runs >= QUEUE_WAIT_MIN_RUNS
-        && let Some(queue_p95) = inputs.summary.queue_wait_p95_seconds
-        && queue_p95.is_finite()
-        && queue_p95 >= QUEUE_WAIT_P95_MIN_SECONDS
-    {
-        let fp = sanitize_fingerprint("metrics:queue-wait", "project");
-        let metric = database::types::insights::InsightMetric::QueueWaitP95;
-        let target = database::types::insights::InsightTarget::try_new(
-            metric,
-            database::types::insights::InsightScope::Project,
-        )
-        .unwrap_or_else(|_| unreachable!("QueueWaitP95 accepts Project scope"));
-        let baseline_value = database::types::insights::MetricValue::try_new(metric, queue_p95)
-            .unwrap_or_else(|_| unreachable!("queue_p95 is non-negative finite"));
-        let confidence =
-            make_confidence(0.65 + (f64::from(inputs.summary.total_runs.min(30)) * 0.01));
-        let rank_score = make_rank(
-            66.0 + (queue_p95 / 30.0).min(30.0),
-            confidence,
-            kind,
-            &inputs.outcome_history,
-        );
-        let queue_p50 = inputs
-            .summary
-            .queue_wait_p50_seconds
-            .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or(0.0);
-        let query = format!("project=\"{}\" metric=\"queue_wait_p95\"", inputs.project_slug);
-        let link = format!("/performance?project={}", inputs.project_slug);
-        let evidence = make_evidence(
-            &format!(
-                "Queue wait p95 reached {} across {} runs (p50 {}).",
-                format_duration_brief(queue_p95),
-                inputs.summary.total_runs,
-                format_duration_brief(queue_p50)
-            ),
-            Some("queue_wait_p95"),
-            Some(&query),
-            Some(&link),
-            Some("View queue wait chart"),
-            inputs.summary.total_runs,
-            vec![format!("queue wait p95: {}", format_duration_brief(queue_p95))],
-        );
-        let options = make_options(vec![
-            make_option(
-                "Raise worker max_concurrency or pair an additional worker",
-                "Reduces queueing directly across all checks; requires available CPU/RAM headroom.",
-                database::types::insights::OptionEffort::Low,
-                true,
-            ),
-            make_option(
-                "Shift batch fuzz/mutation schedules out of daytime PR windows",
-                "Protects interactive PR latency at zero hardware cost; narrows batch windows.",
-                database::types::insights::OptionEffort::Low,
-                false,
-            ),
-            make_option(
-                "Split monolithic checks so smaller jobs pack more evenly",
-                "Improves scheduler bin-packing and throughput; requires CI config changes.",
-                database::types::insights::OptionEffort::Medium,
-                false,
-            ),
-        ]);
-        out.push(SuggestedInsight {
-            signal_kind: kind,
-            fingerprint: fp,
-            target,
-            title: make_title(&format!(
-                "Reduce CI queue wait p95 ({})",
-                format_duration_brief(queue_p95)
-            )),
-            summary: make_summary(&format!(
-                "Jobs waited up to {} (p95) before leasing a worker across {} runs.",
-                format_duration_brief(queue_p95),
-                inputs.summary.total_runs
-            )),
-            action: make_action(&format!(
-                "Add worker concurrency or rebalance schedules to cut queue wait p95 \
-                 below 30s (currently {}).",
-                format_duration_brief(queue_p95)
-            )),
-            evidence,
-            options,
-            expected_impact: make_impact(&format!(
-                "Cut queue wait p95 from {} to <30s",
-                format_duration_brief(queue_p95)
-            )),
-            confidence,
-            rank_score,
-            baseline_value,
-            baseline_sample_count: make_sample_count(inputs.summary.total_runs),
-        });
-    }
-
+    let mut by_check = std::collections::BTreeMap::new();
     for miss in &inputs.cargo_cache_misses {
-        if miss.external_crates < CARGO_CACHE_MISS_MIN_EXTERNAL_CRATES {
-            continue;
+        if miss.external_crates >= CARGO_CACHE_MISS_MIN_EXTERNAL_CRATES
+            && miss.rebuild_seconds.is_finite()
+            && miss.rebuild_seconds > 0.0
+        {
+            by_check
+                .entry(&miss.check_name)
+                .or_insert_with(std::collections::BTreeMap::new)
+                .insert(miss.run_id, miss);
         }
-        let rebuild_seconds =
-            if miss.rebuild_seconds.is_finite() { miss.rebuild_seconds.max(0.0) } else { 0.0 };
+    }
+    for hits in by_check.values() {
+        let Some(miss) = hits.values().next_back() else { continue };
+        let count = u32::try_from(hits.len()).unwrap_or(u32::MAX);
+        let total = hits.values().map(|hit| hit.rebuild_seconds).sum::<f64>();
+        let runs = inputs.successful_runs.get(&miss.check_name).copied().unwrap_or(count);
+        let scanned = runs.min(CACHE_RUNS_PER_CHECK);
+        let projected = total * f64::from(runs) / f64::from(scanned);
+        let Some(rank_score) = weekly_rank(count, projected, inputs.window_days) else { continue };
+        let rebuild_seconds = total / f64::from(count);
         let fp = sanitize_fingerprint("metrics:cargo-cache-miss", &miss.check_name);
         let metric = database::types::insights::InsightMetric::JobDurationP95;
         let scope = check_or_project_scope(&miss.check_name);
@@ -1275,32 +1216,27 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
             database::types::insights::MetricValue::try_new(metric, rebuild_seconds)
                 .unwrap_or_else(|_| unreachable!("non-negative finite duration is valid"));
         let confidence = make_confidence(0.82);
-        let rank_score = make_rank(
-            74.0 + (rebuild_seconds / 20.0).min(25.0),
-            confidence,
-            kind,
-            &inputs.outcome_history,
-        );
         let query = format!("check=\"{}\" command=\"{}\"", miss.check_name, miss.command);
         let link = format!("/runs/{}", *miss.run_id);
         let link_label = format!("Inspect run #{}", *miss.run_id);
         let evidence = make_evidence(
             &format!(
-                "Check {} rebuilt {} external crates in {} \
-                 after restoring cargo artifacts (`{}`).",
+                "{} rebuilt external crates after restoring artifacts in {} runs over {} days.",
                 miss.check_name,
-                miss.external_crates,
-                format_duration_brief(rebuild_seconds),
-                miss.command
+                count,
+                inputs.window_days.days()
             ),
             Some("cargo_dependency_cache_miss"),
             Some(&query),
             Some(&link),
             Some(&link_label),
-            miss.external_crates,
+            count,
             vec![
-                format!("external crates rebuilt: {}", miss.external_crates),
-                format!("rebuild time: {}", format_duration_brief(rebuild_seconds)),
+                format!("Latest command rebuilt {} crates: {}", miss.external_crates, miss.command),
+                format!("Mean build time on a miss: {}", format_duration_brief(rebuild_seconds)),
+                format!(
+                    "Projected {count} misses in {scanned} scans across {runs} successful runs."
+                ),
             ],
         );
         let options = make_options(vec![
@@ -1331,33 +1267,25 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
             fingerprint: fp,
             target,
             title: make_title(&format!(
-                "Fix cargo dependency cache miss in {} ({} crates rebuilt)",
-                miss.check_name, miss.external_crates
+                "Repeated Cargo dependency rebuilds in {}",
+                miss.check_name
             )),
             summary: make_summary(&format!(
-                "{} restored cargoArtifacts but still rebuilt {} external crates ({}).",
-                miss.check_name,
-                miss.external_crates,
+                "{} runs averaged {} compiling after restoring cargoArtifacts.",
+                count,
                 format_duration_brief(rebuild_seconds)
             )),
             action: make_action(&format!(
-                "Align dependency derivation flags for {} \
-                 to avoid rebuilding {} external crates ({}).",
-                miss.check_name,
-                miss.external_crates,
-                format_duration_brief(rebuild_seconds)
+                "Compare {} flags with the cached build. Run #{} rebuilt {} crates.",
+                miss.command, *miss.run_id, miss.external_crates
             )),
             evidence,
             options,
-            expected_impact: make_impact(&format!(
-                "Save ~{} per run on {}",
-                format_duration_brief(rebuild_seconds),
-                miss.check_name
-            )),
+            expected_impact: weekly_impact(rank_score),
             confidence,
             rank_score,
             baseline_value,
-            baseline_sample_count: make_sample_count(miss.external_crates),
+            baseline_sample_count: make_sample_count(count),
         });
     }
 }
@@ -1893,12 +1821,18 @@ fn parse_finished_seconds(body: &str) -> Option<f64> {
     }
 }
 
+#[derive(Default)]
+struct CargoScan {
+    worst: Option<CargoCacheMissHit>,
+    slowest: Option<(String, f64)>,
+}
+
 fn process_cargo_log_line(
     stream: database::types::JobLogStream,
     raw_line: &str,
     builds: &mut std::collections::BTreeMap<String, CargoBuildState>,
     completed_commands: &mut usize,
-    worst: &mut Option<CargoCacheMissHit>,
+    scan: &mut CargoScan,
 ) {
     if raw_line.len() > CARGO_LOG_LINE_BYTES_MAX || *completed_commands >= CARGO_LOG_COMMANDS_MAX {
         return;
@@ -1960,6 +1894,16 @@ fn process_cargo_log_line(
     } else if let Some(seconds) = parse_finished_seconds(body) {
         *completed_commands += 1;
         let previous = builds.remove(derivation);
+        let step = if derivation.is_empty() {
+            previous.as_ref().map(|state| state.command.as_str()).filter(|cmd| *cmd != "cargo")
+        } else {
+            Some(derivation)
+        };
+        if let Some(step) = step
+            && scan.slowest.as_ref().is_none_or(|(_, s)| seconds > *s)
+        {
+            scan.slowest = Some((step.to_owned(), seconds));
+        }
         if let Some(state) = previous
             && state.restored
         {
@@ -1973,13 +1917,13 @@ fn process_cargo_log_line(
                     rebuild_seconds: seconds,
                     command: state.command,
                 };
-                let replace = worst.as_ref().is_none_or(|cur| {
+                let replace = scan.worst.as_ref().is_none_or(|cur| {
                     hit.external_crates > cur.external_crates
                         || (hit.external_crates == cur.external_crates
                             && hit.rebuild_seconds > cur.rebuild_seconds)
                 });
                 if replace {
-                    *worst = Some(hit);
+                    scan.worst = Some(hit);
                 }
             }
         }
@@ -1998,13 +1942,17 @@ fn process_cargo_log_line(
 pub fn scan_cargo_log_for_cache_misses(
     chunks: &[database::queries::insights::JobLogChunkForScan],
 ) -> Option<CargoCacheMissHit> {
+    scan_cargo_log(chunks).worst
+}
+
+fn scan_cargo_log(chunks: &[database::queries::insights::JobLogChunkForScan]) -> CargoScan {
     let mut remaining_bytes = CARGO_LOG_SCAN_BYTES_MAX;
     let mut completed_commands: usize = 0;
     let mut tails: std::collections::BTreeMap<database::types::JobLogStream, String> =
         std::collections::BTreeMap::new();
     let mut builds: std::collections::BTreeMap<String, CargoBuildState> =
         std::collections::BTreeMap::new();
-    let mut worst: Option<CargoCacheMissHit> = None;
+    let mut scan = CargoScan::default();
 
     for chunk in chunks {
         if remaining_bytes == 0 || completed_commands >= CARGO_LOG_COMMANDS_MAX {
@@ -2031,7 +1979,7 @@ pub fn scan_cargo_log_for_cache_misses(
                 &buffer[start..end],
                 &mut builds,
                 &mut completed_commands,
-                &mut worst,
+                &mut scan,
             );
             start = end + 1;
         }
@@ -2045,11 +1993,11 @@ pub fn scan_cargo_log_for_cache_misses(
     }
     for (stream, tail) in tails {
         if !tail.is_empty() {
-            process_cargo_log_line(stream, &tail, &mut builds, &mut completed_commands, &mut worst);
+            process_cargo_log_line(stream, &tail, &mut builds, &mut completed_commands, &mut scan);
         }
     }
     assert!(builds.len() <= CARGO_LOG_BUILDS_MAX);
-    worst
+    scan
 }
 
 fn subject_matches_identifier(subject: &str, identifier: &str) -> bool {
@@ -2185,9 +2133,11 @@ async fn collect_project_inputs(
     connection: &mut database::ReadConnection<'_>,
     project: &database::queries::ci_projects::Project,
     shared: &SharedSweepContext,
-    window_start: time::OffsetDateTime,
+    window_days: crate::insights::BaselineDays,
     window_end: time::OffsetDateTime,
+    fleet: Option<&mut fleet::FleetQueue>,
 ) -> Result<SuggestionInputs, database::Error> {
+    let window_start = window_end - time::Duration::days(i64::from(window_days.days()));
     assert!(window_end > window_start);
     let runs = database::queries::performance::list_project_runs_in_window(
         connection,
@@ -2214,20 +2164,43 @@ async fn collect_project_inputs(
         window_end,
     );
 
+    if let Some(fleet) = fleet {
+        fleet.observe(project, &jobs);
+    }
     let mut cargo_cache_misses = Vec::new();
-    let mut seen_checks = std::collections::BTreeSet::new();
+    let mut slow_steps = std::collections::BTreeMap::new();
+    let mut successful_runs = std::collections::BTreeMap::new();
+    let mut timings = std::collections::BTreeMap::new();
     for job in jobs.iter().filter(|job| job.state == database::types::JobState::Succeeded) {
-        if seen_checks.len() >= CARGO_CACHE_SCAN_JOBS_MAX {
-            break;
+        let name = job.name.as_str();
+        if successful_runs.len() >= CARGO_SCAN_CHECKS_MAX && !successful_runs.contains_key(name) {
+            continue;
         }
-        if !seen_checks.insert(job.name.as_str().to_owned()) {
+        let count = successful_runs.entry(name.to_owned()).or_insert(0);
+        *count += 1;
+        if *count > CACHE_RUNS_PER_CHECK {
             continue;
         }
         let chunks =
             database::queries::insights::list_job_log_chunks_for_scan(connection, job.id).await?;
-        if let Some(hit) = scan_cargo_log_for_cache_misses(&chunks) {
+        let scan = scan_cargo_log(&chunks);
+        if let Some((step, seconds)) = scan.slowest
+            && timings.get(name).is_none_or(|longest| seconds > *longest)
+        {
+            timings.insert(name, seconds);
+            slow_steps.insert(
+                name.to_owned(),
+                format!(
+                    "Slowest sampled Cargo step was {} ({}) in run #{}.",
+                    step,
+                    format_duration_brief(seconds),
+                    *job.run_id
+                ),
+            );
+        }
+        if let Some(hit) = scan.worst {
             cargo_cache_misses.push(CargoCacheMissSignal {
-                check_name: job.name.as_str().to_owned(),
+                check_name: name.to_owned(),
                 run_id: job.run_id,
                 external_crates: hit.external_crates,
                 rebuild_seconds: hit.rebuild_seconds,
@@ -2428,7 +2401,9 @@ async fn collect_project_inputs(
 
     Ok(SuggestionInputs {
         project_slug: project.slug.as_str().to_owned(),
-        summary: perf.summary,
+        window_days,
+        slow_steps,
+        successful_runs,
         check_duration_series: perf.check_duration_series,
         flaky_checks: perf.flaky_checks,
         fuzz_crashes,
@@ -2441,25 +2416,17 @@ async fn collect_project_inputs(
     })
 }
 
-async fn sweep_project_on_connection(
+async fn save_suggestions(
     connection: &mut database::WriteConnection<'_>,
-    project: &database::queries::ci_projects::Project,
-    shared: &SharedSweepContext,
+    project_id: database::types::ProjectId,
     window_days: crate::insights::BaselineDays,
-) -> Result<SweepSummary, database::Error> {
+    suggestions: Vec<SuggestedInsight>,
+    summary: &mut SweepSummary,
+) -> Result<(), database::Error> {
     let window_end = connection.now().get();
     let window_start = window_end - time::Duration::days(i64::from(window_days.days()));
-    let inputs =
-        collect_project_inputs(connection, project, shared, window_start, window_end).await?;
-    let suggestions = synthesize_suggestions(&inputs);
-    let mut summary = SweepSummary {
-        projects_scanned: 1,
-        suggestions_generated: u32::try_from(suggestions.len()).unwrap_or(u32::MAX),
-        created: 0,
-        updated: 0,
-        skipped: 0,
-    };
     for suggestion in suggestions {
+        summary.suggestions_generated += 1;
         let (reflect_window_days, reflect_min_runs) = if suggestion.target.metric()
             == database::types::insights::InsightMetric::MutationClusterSurvivors
         {
@@ -2476,7 +2443,7 @@ async fn sweep_project_on_connection(
             )
         };
         let new_insight = database::queries::insights::NewInsight {
-            project_id: project.id,
+            project_id,
             signal_kind: suggestion.signal_kind,
             fingerprint: Some(suggestion.fingerprint),
             target: suggestion.target,
@@ -2511,7 +2478,27 @@ async fn sweep_project_on_connection(
             },
         }
     }
-    Ok(summary)
+    Ok(())
+}
+
+async fn sweep_project_on_connection(
+    connection: &mut database::WriteConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+    shared: &SharedSweepContext,
+    window_days: crate::insights::BaselineDays,
+    fleet: Option<&mut fleet::FleetQueue>,
+    summary: &mut SweepSummary,
+) -> Result<(), database::Error> {
+    let end = connection.now().get();
+    let inputs =
+        collect_project_inputs(connection, project, shared, window_days, end, fleet).await?;
+    let suggestions = synthesize_suggestions(&inputs);
+    let confirmed = suggestions.iter().map(|s| s.fingerprint.clone()).collect();
+    save_suggestions(connection, project.id, window_days, suggestions, summary).await?;
+    database::queries::insights::expire_unconfirmed_ci(connection, Some(project.id), &confirmed)
+        .await?;
+    summary.projects_scanned += 1;
+    Ok(())
 }
 
 pub async fn sweep_project_suggestions(
@@ -2526,8 +2513,9 @@ pub async fn sweep_project_suggestions(
             return Ok(SweepProjectOutcome::ProjectNotFound);
         };
         let shared = load_shared_sweep_context(connection).await?;
-        let summary =
-            sweep_project_on_connection(connection, &project, &shared, window_days).await?;
+        let mut summary = SweepSummary::default();
+        sweep_project_on_connection(connection, &project, &shared, window_days, None, &mut summary)
+            .await?;
         Ok(SweepProjectOutcome::Swept(summary))
     })
     .await
@@ -2543,22 +2531,27 @@ pub async fn sweep_all_projects(
                 .await?;
         let enabled: Vec<_> =
             projects.into_iter().filter(|listed| listed.project.enabled).collect();
-        if enabled.is_empty() {
-            return Ok(SweepSummary::default());
-        }
         let shared = load_shared_sweep_context(connection).await?;
         let mut total = SweepSummary::default();
+        let mut fleet = fleet::FleetQueue::default();
         for listed in enabled {
-            let single =
-                sweep_project_on_connection(connection, &listed.project, &shared, window_days)
-                    .await?;
-            total.projects_scanned = total.projects_scanned.saturating_add(single.projects_scanned);
-            total.suggestions_generated =
-                total.suggestions_generated.saturating_add(single.suggestions_generated);
-            total.created = total.created.saturating_add(single.created);
-            total.updated = total.updated.saturating_add(single.updated);
-            total.skipped = total.skipped.saturating_add(single.skipped);
+            sweep_project_on_connection(
+                connection,
+                &listed.project,
+                &shared,
+                window_days,
+                Some(&mut fleet),
+                &mut total,
+            )
+            .await?;
         }
+        let cause = fleet.occupancy(connection).await?;
+        let mut confirmed = std::collections::BTreeSet::new();
+        if let Some((owner, suggestion)) = fleet.suggestion(&shared.workers, window_days, &cause) {
+            confirmed.insert(suggestion.fingerprint.clone());
+            save_suggestions(connection, owner, window_days, vec![suggestion], &mut total).await?;
+        }
+        database::queries::insights::expire_unconfirmed_ci(connection, None, &confirmed).await?;
         Ok(total)
     })
     .await
@@ -2566,29 +2559,13 @@ pub async fn sweep_all_projects(
 
 #[cfg(test)]
 mod tests {
-    fn empty_summary() -> crate::performance::PerformanceSummary {
-        crate::performance::PerformanceSummary {
-            total_runs: 10,
-            run_p50_seconds: Some(120.0),
-            run_p95_seconds: Some(360.0),
-            queue_wait_p50_seconds: Some(12.0),
-            queue_wait_p95_seconds: Some(95.0),
-            total_terminal_jobs: 20,
-            infra_failures: 1,
-            code_failures: 2,
-            infra_failure_rate: 0.05,
-            code_failure_rate: 0.10,
-            flaky_pairs: 2,
-            evaluated_pairs: 10,
-            flaky_rate: 0.20,
-        }
-    }
-
     #[test]
     fn synthesizes_ranked_deduplicated_suggestions_across_all_five_signals() {
         let inputs = super::SuggestionInputs {
             project_slug: "garimpo".to_owned(),
-            summary: empty_summary(),
+            window_days: crate::insights::BaselineDays::DEFAULT,
+            slow_steps: std::collections::BTreeMap::new(),
+            successful_runs: std::collections::BTreeMap::new(),
             check_duration_series: vec![crate::performance::CheckDurationSeries {
                 check_name: "nix-flake-check".to_owned(),
                 sample_count: 12,
@@ -2789,21 +2766,9 @@ mod tests {
         let long_subject = "é".repeat(120);
         let inputs = super::SuggestionInputs {
             project_slug: "garimpo".to_owned(),
-            summary: crate::performance::PerformanceSummary {
-                total_runs: 10,
-                run_p50_seconds: Some(f64::NAN),
-                run_p95_seconds: Some(f64::INFINITY),
-                queue_wait_p50_seconds: Some(f64::NAN),
-                queue_wait_p95_seconds: Some(f64::INFINITY),
-                total_terminal_jobs: 10,
-                infra_failures: 0,
-                code_failures: 0,
-                infra_failure_rate: 0.0,
-                code_failure_rate: 0.0,
-                flaky_pairs: 0,
-                evaluated_pairs: 0,
-                flaky_rate: 0.0,
-            },
+            window_days: crate::insights::BaselineDays::DEFAULT,
+            slow_steps: std::collections::BTreeMap::new(),
+            successful_runs: std::collections::BTreeMap::new(),
             check_duration_series: vec![crate::performance::CheckDurationSeries {
                 check_name: "slow".to_owned(),
                 sample_count: 10,
@@ -2831,13 +2796,15 @@ mod tests {
             }],
             fuzz_targets: Vec::new(),
             mutation_clusters: Vec::new(),
-            cargo_cache_misses: vec![super::CargoCacheMissSignal {
-                check_name: "clippy".to_owned(),
-                run_id: database::types::RunId::try_from(7_i64).unwrap(),
-                external_crates: 10,
-                rebuild_seconds: f64::INFINITY,
-                command: long_cmd,
-            }],
+            cargo_cache_misses: (1_i64..=6)
+                .map(|id| super::CargoCacheMissSignal {
+                    check_name: "clippy".to_owned(),
+                    run_id: database::types::RunId::try_from(id).unwrap(),
+                    external_crates: 10,
+                    rebuild_seconds: if id == 6 { f64::INFINITY } else { 600.0 },
+                    command: long_cmd.clone(),
+                })
+                .collect(),
             sentinel_findings: vec![super::SentinelFindingSignal {
                 fingerprint: "abcd1234abcd1234".to_owned(),
                 probe: "loki-errors".to_owned(),
@@ -2863,6 +2830,11 @@ mod tests {
 
         let suggestions = super::synthesize_suggestions(&inputs);
         assert!(suggestions.len() >= 3);
+        let cache = suggestions
+            .iter()
+            .find(|item| item.fingerprint.as_str() == "metrics:cargo-cache-miss:clippy")
+            .unwrap();
+        assert_eq!(cache.evidence.sample_count(), 5);
         for item in &suggestions {
             assert!(item.evidence.validate().is_ok());
             let json = item.evidence.to_json();
@@ -2918,21 +2890,9 @@ mod tests {
     fn mutation_suggestions_rank_by_priority_and_emit_three_stitch_loop_options() {
         let inputs = super::SuggestionInputs {
             project_slug: "garimpo".to_owned(),
-            summary: crate::performance::PerformanceSummary {
-                total_runs: 1,
-                run_p50_seconds: None,
-                run_p95_seconds: None,
-                queue_wait_p50_seconds: None,
-                queue_wait_p95_seconds: None,
-                total_terminal_jobs: 1,
-                infra_failures: 0,
-                code_failures: 0,
-                infra_failure_rate: 0.0,
-                code_failure_rate: 0.0,
-                flaky_pairs: 0,
-                evaluated_pairs: 0,
-                flaky_rate: 0.0,
-            },
+            window_days: crate::insights::BaselineDays::DEFAULT,
+            slow_steps: std::collections::BTreeMap::new(),
+            successful_runs: std::collections::BTreeMap::new(),
             check_duration_series: Vec::new(),
             flaky_checks: Vec::new(),
             fuzz_crashes: Vec::new(),

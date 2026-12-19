@@ -299,6 +299,23 @@ async fn measure_mutation_cluster_on_connection(
     Ok(crate::performance::TargetMeasurement::Measured { value, sample_count })
 }
 
+async fn measurement_projects(
+    connection: &mut database::ReadConnection<'_>,
+    owner: database::types::ProjectId,
+    fingerprint: Option<&database::types::insights::InsightFingerprint>,
+) -> Result<Vec<database::types::ProjectId>, database::Error> {
+    if fingerprint.is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE) {
+        let projects = database::queries::ci_projects::list_projects(
+            connection,
+            suggest::PROJECTS_SWEEP_MAX_NZ,
+        )
+        .await?;
+        Ok(projects.into_iter().filter(|p| p.project.enabled).map(|p| p.project.id).collect())
+    } else {
+        Ok(vec![owner])
+    }
+}
+
 async fn measure_target_on_connection(
     connection: &mut database::ReadConnection<'_>,
     project_id: database::types::ProjectId,
@@ -318,6 +335,34 @@ async fn measure_target_on_connection(
             window_end,
         )
         .await;
+    }
+    if fingerprint.is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE) {
+        let mut waits = Vec::new();
+        let mut runs = std::collections::BTreeSet::new();
+        for id in measurement_projects(connection, project_id, fingerprint).await? {
+            let jobs = database::queries::performance::list_project_jobs_in_window(
+                connection,
+                id,
+                window_start,
+                window_end,
+            )
+            .await?;
+            for (_, job, seconds) in crate::performance::compute_queue_wait_samples(&jobs) {
+                waits.push(seconds);
+                runs.insert(job.run_id);
+            }
+        }
+        let Some(p95) = crate::performance::percentile(&waits, 0.95) else {
+            return Ok(crate::performance::TargetMeasurement::NoSamples);
+        };
+        return Ok(crate::performance::TargetMeasurement::Measured {
+            value: database::types::insights::MetricValue::try_new(metric, p95)
+                .unwrap_or_else(|_| unreachable!("queue duration is finite and non-negative")),
+            sample_count: database::types::NonNegativeInteger::try_from(
+                i32::try_from(runs.len()).unwrap_or(i32::MAX),
+            )
+            .unwrap_or_else(|_| unreachable!("run count is non-negative")),
+        });
     }
     let needs_runs = matches!(
         metric,
@@ -467,6 +512,7 @@ pub async fn list_insights_filtered(
     project_id: Option<database::types::ProjectId>,
     signal_kind: Option<database::types::insights::InsightSignalKind>,
     include_dismissed: bool,
+    focus_id: Option<database::types::InsightId>,
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<database::queries::insights::Insight>, database::Error> {
     pool.read(async move |connection| {
@@ -475,6 +521,7 @@ pub async fn list_insights_filtered(
             project_id,
             signal_kind,
             include_dismissed,
+            focus_id,
             limit,
         )
         .await
@@ -565,6 +612,9 @@ pub fn render_handoff_issue(
     }
     if insight.evidence.sample_count() > 0 {
         lines.push(format!("- Sample count: {}", insight.evidence.sample_count()));
+    }
+    for (_, slug) in insight.evidence.affected_projects() {
+        lines.push(format!("- Affected project: `{}`", slug.as_str()));
     }
     for detail in insight.evidence.details() {
         lines.push(format!("- {detail}"));
@@ -853,14 +903,23 @@ pub async fn reflect_once(
                 if now < min_end {
                     continue;
                 }
-                let completed_runs =
-                    database::queries::performance::count_completed_project_runs_in_window(
-                        connection,
-                        insight.project_id,
-                        insight.tracking_started_at,
-                        now,
-                    )
-                    .await?;
+                let mut completed_runs = 0;
+                for id in measurement_projects(
+                    connection,
+                    insight.project_id,
+                    insight.fingerprint.as_ref(),
+                )
+                .await?
+                {
+                    completed_runs +=
+                        database::queries::performance::count_completed_project_runs_in_window(
+                            connection,
+                            id,
+                            insight.tracking_started_at,
+                            now,
+                        )
+                        .await?;
+                }
                 if completed_runs < u64::from(insight.reflect_min_runs.runs()) {
                     continue;
                 }

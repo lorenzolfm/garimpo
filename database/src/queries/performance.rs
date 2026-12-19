@@ -208,6 +208,45 @@ pub async fn list_project_jobs_in_window(
         .collect())
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+pub struct SlotOccupant {
+    #[diesel(select_expression = crate::schema::projects::slug)]
+    #[diesel(select_expression_type = crate::schema::projects::slug)]
+    pub project: crate::types::ProjectSlug,
+    pub run_id: crate::types::RunId,
+    pub name: crate::types::JobName,
+    #[diesel(embed)]
+    pub slice: WorkerRunSlice,
+}
+
+pub async fn list_slot_occupants(
+    connection: &mut crate::ReadConnection<'_>,
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+) -> Result<Vec<SlotOccupant>, crate::Error> {
+    assert!(to > from);
+    crate::schema::jobs::table
+        .inner_join(
+            crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::runs::project_id.eq(crate::schema::projects::id)),
+        )
+        .filter(crate::schema::jobs::worker_id.is_not_null())
+        .filter(crate::schema::jobs::started_at.lt(to))
+        .filter(
+            crate::schema::jobs::finished_at
+                .is_null()
+                .or(crate::schema::jobs::finished_at.gt(from)),
+        )
+        .order((crate::schema::jobs::started_at.desc(), crate::schema::jobs::id.desc()))
+        .select(SlotOccupant::as_select())
+        .load_up_to(connection, WINDOW_JOBS_MAX_NZ)
+        .await
+}
+
 pub async fn list_worker_jobs_in_window(
     connection: &mut crate::ReadConnection<'_>,
     worker_ids: &[crate::types::WorkerId],

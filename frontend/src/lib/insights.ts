@@ -46,6 +46,7 @@ export type InsightEvidenceView = {
   linkLabel: string | null;
   sampleCount: number;
   details: string[];
+  affectedProjects?: string[];
 };
 
 export type StitchInsightLifecycleView =
@@ -66,6 +67,8 @@ export type StitchInsightView = {
   expectedImpact: string | null;
   confidence: number;
   rankScore: number;
+  expiryReason?: string;
+  previousInsightId?: string;
   chosenOption: string | null;
   baselineValue: number;
   baselineWindowStart: string | null;

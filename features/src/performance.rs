@@ -490,7 +490,7 @@ pub fn analyze_flaky_checks(
     FlakyAnalysis { by_check, daily, total_evaluated_pairs, total_flaky_pairs }
 }
 
-fn compute_queue_wait_samples(
+pub(crate) fn compute_queue_wait_samples(
     jobs: &[database::queries::performance::PerformanceJob],
 ) -> Vec<(time::Date, &database::queries::performance::PerformanceJob, f64)> {
     let mut finished_by_run_and_name: std::collections::BTreeMap<

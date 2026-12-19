@@ -665,6 +665,7 @@ pub struct InsightEvidence {
     link_label: Option<String>,
     sample_count: u32,
     details: Vec<String>,
+    affected_projects: Vec<(crate::types::ProjectId, crate::types::ProjectSlug)>,
 }
 
 #[must_use]
@@ -702,6 +703,7 @@ impl InsightEvidence {
             link_label: input.link_label,
             sample_count: input.sample_count,
             details: input.details,
+            affected_projects: Vec::new(),
         };
         evidence.validate()?;
         Ok(evidence)
@@ -742,6 +744,20 @@ impl InsightEvidence {
         &self.details
     }
 
+    #[must_use]
+    pub fn affected_projects(&self) -> &[(crate::types::ProjectId, crate::types::ProjectSlug)] {
+        &self.affected_projects
+    }
+
+    pub fn with_affected_projects(
+        mut self,
+        projects: Vec<(crate::types::ProjectId, crate::types::ProjectSlug)>,
+    ) -> Result<Self, InsightValueError> {
+        self.affected_projects = projects;
+        self.validate()?;
+        Ok(self)
+    }
+
     pub fn validate(&self) -> Result<(), InsightValueError> {
         if self.summary.len() > INSIGHT_EVIDENCE_SUMMARY_BYTES_MAX {
             return Err(InsightValueError("evidence summary exceeds 512 bytes"));
@@ -774,6 +790,9 @@ impl InsightEvidence {
                 || label.bytes().any(|byte| byte <= 0x1f || byte == 0x7f))
         {
             return Err(InsightValueError("invalid evidence link_label"));
+        }
+        if self.affected_projects.len() > 64 {
+            return Err(InsightValueError("too many affected projects"));
         }
         if self.details.len() > INSIGHT_EVIDENCE_DETAILS_MAX {
             return Err(InsightValueError("evidence details exceed maximum count"));
@@ -821,6 +840,22 @@ impl InsightEvidence {
             },
             Some(_) => return Err(InsightValueError("evidence details must be an array")),
         };
+        let mut projects = Vec::new();
+        if let Some(raw) = map.get("affected_projects") {
+            let invalid = InsightValueError("invalid affected projects");
+            let entries = raw.as_array().ok_or(invalid)?;
+            if entries.len() > 64 {
+                return Err(invalid);
+            }
+            for entry in entries {
+                let id = crate::types::ProjectId::try_from(entry["id"].as_i64().ok_or(invalid)?)
+                    .map_err(|_| invalid)?;
+                let slug =
+                    crate::types::ProjectSlug::try_from(entry["slug"].as_str().ok_or(invalid)?)
+                        .map_err(|_| invalid)?;
+                projects.push((id, slug));
+            }
+        }
         Self::try_new(InsightEvidenceInput {
             summary,
             metric_name,
@@ -829,7 +864,8 @@ impl InsightEvidence {
             link_label,
             sample_count,
             details,
-        })
+        })?
+        .with_affected_projects(projects)
     }
 
     #[must_use]
@@ -856,6 +892,14 @@ impl InsightEvidence {
                 "sample_count".to_owned(),
                 serde_json::Value::Number(serde_json::Number::from(self.sample_count)),
             );
+        }
+        if !self.affected_projects.is_empty() {
+            let projects = self
+                .affected_projects
+                .iter()
+                .map(|(id, slug)| serde_json::json!({"id": **id, "slug": slug.as_str()}))
+                .collect();
+            map.insert("affected_projects".to_owned(), serde_json::Value::Array(projects));
         }
         if !self.details.is_empty() {
             map.insert(

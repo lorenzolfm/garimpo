@@ -755,6 +755,7 @@ export function stitchInsightView(insight: Insight): StitchInsightView {
     linkLabel: insight.evidence?.linkLabel ?? null,
     sampleCount: insight.evidence?.sampleCount ?? 0,
     details: insight.evidence?.details ?? [],
+    affectedProjects: insight.evidence?.affectedProjects ?? [],
   };
   const options: InsightOptionView[] = insight.options.map((option) => ({
     title: option.title,
@@ -777,6 +778,8 @@ export function stitchInsightView(insight: Insight): StitchInsightView {
     expectedImpact: insight.expectedImpact ?? null,
     confidence: insight.confidence,
     rankScore: insight.rankScore,
+    expiryReason: insight.expiryReason,
+    previousInsightId: insight.previousInsightId?.toString(),
     chosenOption: insight.chosenOption ?? null,
     baselineValue: insight.baselineValue,
     baselineWindowStart: iso(insight.baselineWindowStart),
@@ -992,6 +995,7 @@ export async function createInsight(params: CreateInsightParams): Promise<Insigh
 }
 
 export type ListInsightsParams = {
+  focusId?: bigint;
   projectId?: bigint;
   includeDismissed?: boolean;
   limit?: number;
@@ -1002,6 +1006,7 @@ export async function listInsights(params: ListInsightsParams = {}): Promise<Sti
   const response = await unary(client, client.listInsights, {
     projectId: params.projectId,
     includeDismissed: params.includeDismissed,
+    focusId: params.focusId,
     limit: params.limit ?? 200,
   });
   return response.insights.map(stitchInsightView);
