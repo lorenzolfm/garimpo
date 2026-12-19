@@ -214,33 +214,43 @@ async fn the_migrations_run_once_under_their_lock_which_goes_with_them() {
 }
 
 #[tokio::test]
-async fn each_migration_runs_serializable_on_the_session_that_waited_read_committed() {
+async fn each_migration_runs_serializable_and_waits_for_locks_but_has_no_time_limit() {
     let test_database = database_runtime::testing::empty_test_database().await;
     let (database, _close) = locks(test_database.url()).unwrap();
     let observer = connect(test_database.url()).await.unwrap();
     observer
         .batch_execute(
-            "CREATE TABLE isolations (isolation text NOT NULL);
-             CREATE FUNCTION keep_isolation() RETURNS event_trigger LANGUAGE plpgsql AS $$
+            "CREATE TABLE settings (
+               isolation text NOT NULL,
+               lock_timeout text NOT NULL,
+               statement_timeout text NOT NULL,
+               transaction_timeout text NOT NULL
+             );
+             CREATE FUNCTION keep_settings() RETURNS event_trigger LANGUAGE plpgsql AS $$
                BEGIN
-                 INSERT INTO isolations VALUES (current_setting('transaction_isolation'));
+                 INSERT INTO settings VALUES (
+                   current_setting('transaction_isolation'),
+                   current_setting('lock_timeout'),
+                   current_setting('statement_timeout'),
+                   current_setting('transaction_timeout')
+                 );
                END $$;
-             CREATE EVENT TRIGGER keep_isolation ON ddl_command_end
-               EXECUTE FUNCTION keep_isolation();",
+             CREATE EVENT TRIGGER keep_settings ON ddl_command_end
+               EXECUTE FUNCTION keep_settings();",
         )
         .await
         .unwrap();
 
     let migrate = database.acquire(database_runtime::lock::Lock::Migrations).await.unwrap();
     assert_ne!(migrate.migrate().await.unwrap().len(), 0);
-    let isolations: Vec<String> = observer
-        .query("SELECT DISTINCT isolation FROM isolations", &[])
+    let settings: Vec<[String; 4]> = observer
+        .query("SELECT DISTINCT * FROM settings", &[])
         .await
         .unwrap()
         .iter()
-        .map(|row| row.get(0))
+        .map(|row| std::array::from_fn(|column| row.get(column)))
         .collect();
-    assert_eq!(isolations, ["serializable"]);
+    assert_eq!(settings, [["serializable", "2s", "0", "0"]]);
 }
 
 #[tokio::test]

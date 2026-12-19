@@ -11,6 +11,10 @@ pub const MAX_LABEL_LEN: usize = 64;
 pub const MAX_ATTR_LEN: usize = 256;
 pub const MAX_JUNIT_REPORT_PATTERNS: usize = 16;
 pub const MAX_JUNIT_PATTERN_LEN: usize = 256;
+pub const MAX_STEP_ARTIFACTS: usize = 64;
+pub const MAX_ARTIFACT_PATHS: usize = 64;
+pub const MAX_STEP_ARTIFACT_DOWNLOADS: usize = 64;
+pub const MAX_ARTIFACT_PATH_LEN: usize = 255;
 
 const _: () = assert!(MAX_CONFIG_BYTES > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
@@ -21,6 +25,10 @@ const _: () = assert!(MAX_STEPS > 0);
 const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
 const _: () = assert!(MAX_LABEL_LEN > 0);
 const _: () = assert!(MAX_ATTR_LEN > 0);
+const _: () = assert!(MAX_STEP_ARTIFACTS > 0);
+const _: () = assert!(MAX_ARTIFACT_PATHS > 0);
+const _: () = assert!(MAX_STEP_ARTIFACT_DOWNLOADS > 0);
+const _: () = assert!(MAX_ARTIFACT_PATH_LEN > 0);
 
 const RESERVED_ENV_KEYS: [&str; 25] = [
     "GARIMPO_WORKER_TOKEN",
@@ -82,6 +90,7 @@ pub enum ConfigError {
     InvalidJunitReport { step: String, value: String, reason: &'static str },
     TooManyJunitReports { step: String, count: usize, max: usize },
     DuplicateJunitReport { step: String, pattern: String },
+    InvalidArtifact { step: String, reason: &'static str },
     SelfDependency(String),
     DuplicateDependency { step: String, dependency: String },
     UnknownDependency { step: String, dependency: String },
@@ -160,6 +169,9 @@ impl std::fmt::Display for ConfigError {
             },
             Self::DuplicateJunitReport { step, pattern } => {
                 write!(f, "step {step:?} repeats junit_reports pattern {pattern:?}")
+            },
+            Self::InvalidArtifact { step, reason } => {
+                write!(f, "step {step:?} has invalid artifact configuration: {reason}")
             },
             Self::SelfDependency(step) => write!(f, "step {step:?} cannot depend on itself"),
             Self::DuplicateDependency { step, dependency } => {
@@ -866,6 +878,88 @@ impl std::fmt::Display for JunitReportPattern {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArtifactName(String);
+
+impl ArtifactName {
+    pub fn parse(step: &str, raw: &str) -> Result<Self, ConfigError> {
+        if raw.is_empty() || raw.len() > MAX_IDENTIFIER_LEN {
+            return Err(ConfigError::InvalidArtifact {
+                step: step.to_owned(),
+                reason: "artifact name must be 1..=128 characters",
+            });
+        }
+        if raw.starts_with('.') || raw.starts_with('-') {
+            return Err(ConfigError::InvalidArtifact {
+                step: step.to_owned(),
+                reason: "artifact name must not start with '.' or '-'",
+            });
+        }
+        if !raw.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')) {
+            return Err(ConfigError::InvalidArtifact {
+                step: step.to_owned(),
+                reason: "artifact name must contain only ASCII alphanumeric or ._- characters",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for ArtifactName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArtifactPathPattern(String);
+
+impl ArtifactPathPattern {
+    pub fn parse(step: &str, raw: &str) -> Result<Self, ConfigError> {
+        let normalized = validate_relative_workspace_path(step, raw, true)?;
+        Ok(Self(normalized))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArtifactTargetPath(String);
+
+impl ArtifactTargetPath {
+    pub fn parse(step: &str, raw: &str) -> Result<Self, ConfigError> {
+        let normalized = validate_relative_workspace_path(step, raw, false)?;
+        Ok(Self(normalized))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactUploadSpec {
+    pub name: Option<ArtifactName>,
+    pub paths: Vec<ArtifactPathPattern>,
+    pub when: StepWhenStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactDownloadSpec {
+    pub from: StepName,
+    pub name: Option<ArtifactName>,
+    pub path: Option<ArtifactTargetPath>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepConfig {
     pub name: StepName,
@@ -881,6 +975,8 @@ pub struct StepConfig {
     pub action: StepAction,
     pub sandbox: SandboxMode,
     pub junit_reports: Vec<JunitReportPattern>,
+    pub artifacts: Vec<ArtifactUploadSpec>,
+    pub download_artifacts: Vec<ArtifactDownloadSpec>,
 }
 
 impl StepConfig {
@@ -1081,6 +1177,32 @@ impl CiConfig {
         Ok(())
     }
 
+    fn validate_artifact_downloads(&self) -> Result<(), ConfigError> {
+        for step in &self.steps {
+            for download in &step.download_artifacts {
+                let uploads = self
+                    .steps
+                    .iter()
+                    .find(|candidate| candidate.name == download.from)
+                    .map_or(&[][..], |source| source.artifacts.as_slice());
+                let reason = if uploads.is_empty() {
+                    "download_artifacts.from must reference a ci.toml step that declares artifacts"
+                } else if download.name.is_some()
+                    && !uploads.iter().any(|upload| upload.name == download.name)
+                {
+                    "download_artifacts.name must match an artifact name on the source step"
+                } else {
+                    continue;
+                };
+                return Err(ConfigError::InvalidArtifact {
+                    step: step.name.as_str().to_owned(),
+                    reason,
+                });
+            }
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn matching_steps(&self, context: &RunContext) -> Vec<&StepConfig> {
         let order = self.topological_order().unwrap_or_else(|_| (0..self.steps.len()).collect());
@@ -1115,6 +1237,7 @@ impl CiConfig {
         }
 
         let config = Self { nix, steps };
+        config.validate_artifact_downloads()?;
         if config.nix.enabled {
             drop(config.topological_order()?);
         } else {
@@ -1282,6 +1405,9 @@ fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
         }
         junit_reports.push(pattern);
     }
+    let artifacts = parse_step_artifacts(name.as_str(), raw.artifacts)?;
+    let download_artifacts =
+        parse_step_download_artifacts(name.as_str(), &needs, raw.download_artifacts)?;
 
     Ok(StepConfig {
         name,
@@ -1297,7 +1423,108 @@ fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
         action,
         sandbox,
         junit_reports,
+        artifacts,
+        download_artifacts,
     })
+}
+
+fn validate_relative_workspace_path(
+    step: &str,
+    raw: &str,
+    allow_glob: bool,
+) -> Result<String, ConfigError> {
+    if !allow_glob && raw.contains(['*', '?']) {
+        return Err(ConfigError::InvalidArtifact {
+            step: step.to_owned(),
+            reason: "target extraction path must not contain glob wildcards",
+        });
+    }
+    let trimmed = raw.trim_end_matches('/');
+    crate::step_artifacts::check_relative_path(trimmed)
+        .map_err(|reason| ConfigError::InvalidArtifact { step: step.to_owned(), reason })?;
+    Ok(trimmed.to_owned())
+}
+
+fn parse_step_artifacts(
+    step: &str,
+    raw: Option<RawStepArtifacts>,
+) -> Result<Vec<ArtifactUploadSpec>, ConfigError> {
+    let items = match raw {
+        None => return Ok(Vec::new()),
+        Some(RawStepArtifacts::Paths(paths)) => {
+            vec![RawArtifactUpload { name: None, paths, when: StepWhenStatus::OnSuccess }]
+        },
+        Some(RawStepArtifacts::Single(item)) => vec![item],
+        Some(RawStepArtifacts::Multiple(items)) => items,
+    };
+    if items.len() > MAX_STEP_ARTIFACTS {
+        return Err(ConfigError::InvalidArtifact {
+            step: step.to_owned(),
+            reason: "too many artifact upload definitions on step (maximum 64)",
+        });
+    }
+    let mut parsed = Vec::with_capacity(items.len());
+    let mut seen_names = std::collections::BTreeSet::new();
+    for item in items {
+        if item.paths.is_empty() || item.paths.len() > MAX_ARTIFACT_PATHS {
+            return Err(ConfigError::InvalidArtifact {
+                step: step.to_owned(),
+                reason: "artifact upload must declare 1..=64 paths",
+            });
+        }
+        let name = match item.name {
+            Some(raw_name) => {
+                let parsed_name = ArtifactName::parse(step, &raw_name)?;
+                if !seen_names.insert(parsed_name.clone()) {
+                    return Err(ConfigError::InvalidArtifact {
+                        step: step.to_owned(),
+                        reason: "duplicate artifact name on step",
+                    });
+                }
+                Some(parsed_name)
+            },
+            None => None,
+        };
+        let mut paths = Vec::with_capacity(item.paths.len());
+        for raw_path in item.paths {
+            paths.push(ArtifactPathPattern::parse(step, &raw_path)?);
+        }
+        parsed.push(ArtifactUploadSpec { name, paths, when: item.when });
+    }
+    Ok(parsed)
+}
+
+fn parse_step_download_artifacts(
+    step: &str,
+    needs: &[StepName],
+    raw: Vec<RawArtifactDownload>,
+) -> Result<Vec<ArtifactDownloadSpec>, ConfigError> {
+    if raw.len() > MAX_STEP_ARTIFACT_DOWNLOADS {
+        return Err(ConfigError::InvalidArtifact {
+            step: step.to_owned(),
+            reason: "too many download_artifacts entries on step (maximum 64)",
+        });
+    }
+    let mut parsed = Vec::with_capacity(raw.len());
+    for item in raw {
+        let from = StepName::parse(&item.from)?;
+        if !needs.contains(&from) {
+            return Err(ConfigError::InvalidArtifact {
+                step: step.to_owned(),
+                reason: "download_artifacts.from must reference a step listed in needs",
+            });
+        }
+        let name = match item.name {
+            Some(raw_name) => Some(ArtifactName::parse(step, &raw_name)?),
+            None => None,
+        };
+        let path = match item.path {
+            Some(raw_path) => Some(ArtifactTargetPath::parse(step, &raw_path)?),
+            None => None,
+        };
+        parsed.push(ArtifactDownloadSpec { from, name, path });
+    }
+    Ok(parsed)
 }
 
 fn parse_step_action(
@@ -1513,6 +1740,9 @@ struct RawStepConfig {
     nix_shell: Option<RawNixShell>,
     sandbox: Option<RawSandbox>,
     junit_reports: Option<RawJunitReports>,
+    artifacts: Option<RawStepArtifacts>,
+    #[serde(default)]
+    download_artifacts: Vec<RawArtifactDownload>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1520,6 +1750,31 @@ struct RawStepConfig {
 enum RawJunitReports {
     Single(String),
     Multiple(Vec<String>),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawStepArtifacts {
+    Paths(Vec<String>),
+    Single(RawArtifactUpload),
+    Multiple(Vec<RawArtifactUpload>),
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawArtifactUpload {
+    name: Option<String>,
+    paths: Vec<String>,
+    #[serde(default)]
+    when: StepWhenStatus,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawArtifactDownload {
+    from: String,
+    name: Option<String>,
+    path: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2001,6 +2256,129 @@ command = "echo cleanup"
             "[[steps]]\nname = 'a'\nwhen = { status = 'always', bogus = true }\ncommand = 'true'\n";
         assert!(matches!(
             crate::config::CiConfig::parse_toml(unknown_when),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+    }
+
+    #[test]
+    fn parses_step_artifact_uploads_and_downloads() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "build"
+command = "cargo build"
+artifacts = [
+  { name = "dist", paths = ["target/release/app", "assets/**"], when = "on_success" },
+  { paths = ["logs/*.log"], when = "on_failure" },
+]
+
+[[steps]]
+name = "test"
+needs = ["build"]
+command = "cargo test"
+download_artifacts = [
+  { from = "build", name = "dist", path = "imported" },
+]
+artifacts = ["reports/junit.xml"]
+
+[[steps]]
+name = "report"
+needs = ["test"]
+command = "echo done"
+artifacts = { name = "summary", paths = ["summary.html"], when = "always" }
+"#;
+        let cfg = crate::config::CiConfig::parse_toml(toml).unwrap();
+        assert_eq!(cfg.steps.len(), 3);
+        assert_eq!(cfg.steps[0].artifacts.len(), 2);
+        assert_eq!(
+            cfg.steps[0].artifacts[0].name.as_ref().map(crate::config::ArtifactName::as_str),
+            Some("dist")
+        );
+        assert_eq!(cfg.steps[0].artifacts[0].when, crate::config::StepWhenStatus::OnSuccess);
+        assert_eq!(cfg.steps[0].artifacts[1].when, crate::config::StepWhenStatus::OnFailure);
+
+        assert_eq!(cfg.steps[1].download_artifacts.len(), 1);
+        assert_eq!(cfg.steps[1].download_artifacts[0].from.as_str(), "build");
+        assert_eq!(
+            cfg.steps[1].download_artifacts[0]
+                .name
+                .as_ref()
+                .map(crate::config::ArtifactName::as_str),
+            Some("dist")
+        );
+        assert_eq!(
+            cfg.steps[1].download_artifacts[0]
+                .path
+                .as_ref()
+                .map(crate::config::ArtifactTargetPath::as_str),
+            Some("imported")
+        );
+        assert_eq!(cfg.steps[1].artifacts.len(), 1);
+        assert_eq!(cfg.steps[1].artifacts[0].paths[0].as_str(), "reports/junit.xml");
+
+        assert_eq!(cfg.steps[2].artifacts.len(), 1);
+        assert_eq!(cfg.steps[2].artifacts[0].when, crate::config::StepWhenStatus::Always);
+    }
+
+    #[test]
+    fn rejects_invalid_step_artifact_configs() {
+        let traversal = "[[steps]]\nname = 'a'\ncommand = 'true'\nartifacts = ['../secret']\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(traversal),
+            Err(crate::config::ConfigError::InvalidArtifact { .. })
+        ));
+
+        let absolute = "[[steps]]\nname = 'a'\ncommand = 'true'\nartifacts = ['/etc/passwd']\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(absolute),
+            Err(crate::config::ConfigError::InvalidArtifact { .. })
+        ));
+
+        let missing_need = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "build"
+command = "true"
+
+[[steps]]
+name = "test"
+command = "true"
+download_artifacts = [{ from = "build" }]
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(missing_need),
+            Err(crate::config::ConfigError::InvalidArtifact { .. })
+        ));
+
+        for (upload, download) in [
+            ("", "{ from = 'build' }"),
+            ("artifacts = ['dist']", "{ from = 'build', name = 'dist' }"),
+            (
+                "artifacts = { name = 'dist', paths = ['dist'] }",
+                "{ from = 'build', name = 'typo' }",
+            ),
+        ] {
+            let unmatched = format!(
+                "[[steps]]\nname = 'build'\ncommand = 'true'\n{upload}\n[[steps]]\nname = \
+                 'test'\nneeds = ['build']\ncommand = 'true'\ndownload_artifacts = [{download}]\n"
+            );
+            assert!(
+                matches!(
+                    crate::config::CiConfig::parse_toml(&unmatched),
+                    Err(crate::config::ConfigError::InvalidArtifact { .. })
+                ),
+                "{unmatched}"
+            );
+        }
+
+        let unknown_key =
+            "[[steps]]\nname = 'a'\ncommand = 'true'\nartifacts = { paths = ['a'], bogus = 1 }\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(unknown_key),
             Err(crate::config::ConfigError::InvalidToml(_))
         ));
     }

@@ -1,4 +1,5 @@
 import type { FuzzJobSummaryView } from "$lib/fuzz";
+import type { StepArtifactView } from "$lib/runs";
 import { requireAuthenticatedSession } from "$lib/server/auth";
 import { RerunRunMode } from "$lib/proto/garimpo/v1/control";
 import {
@@ -7,6 +8,7 @@ import {
   iso,
   jobView,
   listProjects,
+  listRunStepArtifacts,
   listWorkers,
   parseId,
   projectMode,
@@ -68,9 +70,18 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
           return [];
         })
       : [];
+    const runPublicId = response.run.publicId ?? null;
+    const stepArtifacts: StepArtifactView[] =
+      runPublicId !== null && runPublicId.length > 0
+        ? await listRunStepArtifacts(runPublicId, jobs, session.token).catch((caught) => {
+            console.error("ListArtifacts(step_artifact) failed:", caught);
+            return [] as StepArtifactView[];
+          })
+        : [];
     return {
       initialJobId,
       mutations,
+      stepArtifacts,
       mcpActions: response.mcpActions.map((action) => ({
         tool: action.tool,
         name: action.tokenName,

@@ -26,3 +26,4 @@ pub use crate::spec::ResourceBudget;
 pub use crate::spec::RunKind;
 pub use crate::spec::RunSpec;
 pub use crate::spec::Runner;
+pub use crate::spec::StartBlock;

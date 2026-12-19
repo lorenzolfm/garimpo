@@ -33,6 +33,7 @@ export type InsightsPageData = {
   selectedSignal: SignalFilterId;
   selectedStage: StageFilterId;
   showDismissed: boolean;
+  focusId: string | null;
   tabCounts: Record<SignalFilterId, number>;
   stageCounts: Record<StageFilterId, number>;
   insights: StitchInsightView[];
@@ -84,6 +85,8 @@ export const load: PageServerLoad = async ({ locals, url, depends }): Promise<In
   const selectedStage = parseStageFilter(url.searchParams.get("stage"));
   const requestedSlug = url.searchParams.get("project")?.trim() || null;
   const showDismissed = url.searchParams.get("dismissed") === "1";
+  const parsedFocusId = parseId(url.searchParams.get("focus"));
+  const focusId = parsedFocusId !== null ? parsedFocusId.toString() : null;
 
   let rawProjects;
   try {
@@ -96,6 +99,7 @@ export const load: PageServerLoad = async ({ locals, url, depends }): Promise<In
       selectedSignal,
       selectedStage,
       showDismissed,
+      focusId,
       tabCounts: { ...EMPTY_TAB_COUNTS },
       stageCounts: { ...EMPTY_STAGE_COUNTS },
       insights: [],
@@ -121,6 +125,7 @@ export const load: PageServerLoad = async ({ locals, url, depends }): Promise<In
       selectedSignal,
       selectedStage,
       showDismissed,
+      focusId,
       tabCounts: { ...EMPTY_TAB_COUNTS },
       stageCounts: { ...EMPTY_STAGE_COUNTS },
       insights: [],
@@ -132,7 +137,7 @@ export const load: PageServerLoad = async ({ locals, url, depends }): Promise<In
     const allInsights = await listInsights(session.token, {
       projectId: selectedProject?.id,
       includeDismissed: showDismissed,
-      focusId: parseId(url.searchParams.get("focus")) ?? undefined,
+      focusId: parsedFocusId ?? undefined,
     });
     const tabCounts = countBySignalTab(allInsights);
     const signalInsights = filterAndRankInsights(allInsights, selectedSignal);
@@ -149,6 +154,7 @@ export const load: PageServerLoad = async ({ locals, url, depends }): Promise<In
       selectedSignal,
       selectedStage,
       showDismissed,
+      focusId,
       tabCounts,
       stageCounts,
       insights,
@@ -162,6 +168,7 @@ export const load: PageServerLoad = async ({ locals, url, depends }): Promise<In
       selectedSignal,
       selectedStage,
       showDismissed,
+      focusId,
       tabCounts: { ...EMPTY_TAB_COUNTS },
       stageCounts: { ...EMPTY_STAGE_COUNTS },
       insights: [],

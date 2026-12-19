@@ -9,7 +9,9 @@
     cancelCardDismiss,
     canDismissStage,
     canHandoffStage,
+    initialCardSelection,
     reconcileCardSelection,
+    recurrenceHref,
     safeEvidenceHref,
     SIGNAL_FILTER_TABS,
     STAGE_FILTER_PILLS,
@@ -24,7 +26,8 @@
 
   let { data, form }: PageProps = $props();
   let sweeping = $state(false);
-  let selection = $state<CardSelection>({ kind: "none" });
+  const requestedSelection = $derived(initialCardSelection(data.focusId, data.insights));
+  let selection = $state<CardSelection>(untrack(() => requestedSelection));
   const effectiveSelection = $derived(reconcileCardSelection(selection, data.insights));
 
   const projectById = $derived(
@@ -85,11 +88,17 @@
       data.selectedSignal,
       data.selectedStage,
       data.showDismissed,
+      data.focusId ?? null,
     ]);
+    const requested = requestedSelection;
     const insights = data.insights;
     untrack(() => {
-      if (lastFilterKey !== null && filterKey !== lastFilterKey) {
-        selection = { kind: "none" };
+      const focusAvailable = selection.kind === "none" && requested.kind === "focused";
+      if (filterKey !== lastFilterKey || focusAvailable) {
+        selection = requested;
+        if (requested.kind === "focused") {
+          scrollCardIntoView(requested.insightId);
+        }
       } else {
         const reconciled = reconcileCardSelection(selection, insights);
         if (reconciled !== selection) {
@@ -194,7 +203,8 @@
         Stitch Loop · Suggest → Options → Hand-off → Reflect
       </span>
     {/snippet}
-    Ranked recommendations from fuzzing, mutation, metrics, logs, and traces.
+    CI suggestions are ranked by estimated minutes lost per week.
+    <span>Estimates can overlap across cards.</span>
     {#snippet status()}
       <form
         method="POST"
@@ -222,6 +232,13 @@
 
   {#if data.problem}
     <AlertBanner>{data.problem}</AlertBanner>
+  {:else if data.focusId && data.selectedProjectSlug && requestedSelection.kind === "none"}
+    <AlertBanner tone="status">
+      Insight #{data.focusId} is outside the current results.
+      <a class="underline" href={recurrenceHref(data.focusId, buildQuery({ project: null }))}>
+        Look for it across all projects
+      </a>
+    </AlertBanner>
   {/if}
 
   {#if form && "problem" in form && form.problem}

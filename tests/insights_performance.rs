@@ -3639,3 +3639,236 @@ async fn create_mutation_insight_sets_mutation_signal_kind() {
 
     close.close();
 }
+
+#[tokio::test]
+async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
+    const WORKED: &str = r#"{"executions":50000,"crash_count":0}"#;
+    const NOTHING: &str = r#"{"corpus_files":0,"crash_count":0}"#;
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+
+    let seconds = |at: time::OffsetDateTime| f64::from(u32::try_from(at.unix_timestamp()).unwrap());
+    let add_target = async |name: &str, enabled: bool| {
+        client
+            .execute(
+                "INSERT INTO targets (public_id, project_id, name, kind, cpu_millicores, \
+                 memory_mib, default_duration_seconds, enabled, created_at, updated_at) \
+                 VALUES (uuidv7(), $1, $2::text::target_name, 'fuzz', 1000, 512, 60, $3, \
+                 to_timestamp($4), to_timestamp($4))",
+                &[&*project_id, &name, &enabled, &seconds(now)],
+            )
+            .await
+            .unwrap();
+    };
+    let add_run = async |target: &str, state: &str, summary: &str, at: time::OffsetDateTime| {
+        let run_id: i64 = client
+            .query_one(
+                "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, \
+                 actor, state, version, priority, created_at, started_at, finished_at, \
+                 updated_at) VALUES (uuidv7(), $1, 'schedule', 'refs/heads/main', $2::text, \
+                 'lorenzolfm', 'failed', 1, 'low', to_timestamp($3), to_timestamp($3), \
+                 to_timestamp($3), to_timestamp($3)) RETURNING id",
+                &[&*project_id, &fixed_sha(9001).as_str(), &seconds(at)],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let (name, linked_target) = if state == "crashed" {
+            ("triggered".to_owned(), Some(target))
+        } else {
+            (format!("fuzz:{target}"), None)
+        };
+        let job_id: i64 = client
+            .query_one(
+                "INSERT INTO jobs (public_id, run_id, target_id, name, kind, depends_on, \
+                 required_arch, required_labels, spec_json, state, attempt, max_attempts, \
+                 worker_id, lease_id, summary_json, created_at, started_at, finished_at, \
+                 updated_at) VALUES (uuidv7(), $1, (SELECT id FROM targets \
+                 WHERE project_id = $7 AND name = $8::text), $2::text, 'fuzz', ARRAY[]::text[], \
+                 'x86_64', ARRAY[]::text[], '{}'::jsonb, $3::text::job_state, 1, 1, $4, 1, \
+                 $5::text::jsonb, to_timestamp($6), to_timestamp($6), to_timestamp($6), \
+                 to_timestamp($6)) RETURNING id",
+                &[
+                    &run_id,
+                    &name,
+                    &state,
+                    &*worker_id,
+                    &summary,
+                    &seconds(at),
+                    &*project_id,
+                    &linked_target,
+                ],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        job_id
+    };
+    let sweep = || {
+        database::within(
+            database::Budget::of(1),
+            features::insights::suggest::sweep_all_projects(
+                &pool,
+                features::insights::BaselineDays::DEFAULT,
+            ),
+        )
+    };
+    let list = async |history| {
+        let cards = database::within(
+            database::Budget::of(1),
+            features::insights::list_insights_filtered(
+                &pool,
+                None,
+                None,
+                history,
+                None,
+                database::queries::insights::LIST_LIMIT_MAX_NZ,
+            ),
+        )
+        .await
+        .unwrap();
+        cards
+            .into_iter()
+            .map(|card| (card.fingerprint.as_ref().unwrap().as_str().to_owned(), card))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let keys = |cards: &std::collections::BTreeMap<String, _>| -> Vec<String> {
+        cards.keys().cloned().collect()
+    };
+
+    let earlier = now - time::Duration::days(1);
+    for (name, enabled) in
+        [("idle", true), ("busy", true), ("crasher", true), ("retired", false), ("second", true)]
+    {
+        add_target(name, enabled).await;
+    }
+    for state in ["failed", "timed_out", "timed_out"] {
+        add_run("idle", state, NOTHING, earlier).await;
+        add_run("retired", state, NOTHING, earlier).await;
+        add_run("busy", "timed_out", WORKED, earlier).await;
+    }
+    add_run("crasher", "crashed", WORKED, earlier).await;
+    let late_crash = add_run("crasher", "timed_out", WORKED, earlier).await;
+    for state in ["succeeded", "timed_out", "timed_out"] {
+        add_run("crasher", state, WORKED, earlier).await;
+    }
+    client
+        .execute(
+            "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, size_bytes, \
+             sha256, metadata_json, created_at, acknowledged_at) \
+             VALUES (uuidv7(), $1, 'crash', 'crashes/crash-01', 16, \
+             decode(repeat('ab', 32), 'hex'), '{}'::jsonb, to_timestamp($2), to_timestamp($2))",
+            &[&late_crash, &seconds(earlier)],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             state, created_at, updated_at) \
+             SELECT uuidv7(), $1, 'fuzz', 'fuzz:crash-rate:' || name, 'failure_rate', 'check', \
+             'fuzz:' || name, 'Reduce crash rate', 'Resolve crashes', '{}', '[]', 0.5, 50, \
+             0.67, to_timestamp($2) - interval '30 days', to_timestamp($2), 3, 0.1, 7, 50, \
+             'open', to_timestamp($2), to_timestamp($2) \
+             FROM unnest(ARRAY['idle', 'busy', 'unknown']) AS name",
+            &[&*project_id, &seconds(earlier)],
+        )
+        .await
+        .unwrap();
+
+    sweep().await.unwrap();
+    let open = list(false).await;
+    assert_eq!(keys(&open), ["fuzz:crash-rate:crasher", "fuzz:crash-rate:unknown", "fuzz:no-work"]);
+    assert!(open["fuzz:crash-rate:unknown"].recheck_note.is_some());
+    let crasher = &open["fuzz:crash-rate:crasher"];
+    assert!((crasher.baseline_value.get() - 0.4).abs() < 1e-9);
+    assert!(crasher.evidence.summary().contains("crashed in 2/5 recent runs"));
+    let no_work = &open["fuzz:no-work"];
+    assert_eq!(no_work.title.as_str(), "Fuzz target idle does no work");
+    assert_eq!(
+        no_work.evidence.summary(),
+        "Fuzz target idle recorded no executions in the latest 3 runs: 2 timed out, 1 failed."
+    );
+    assert!((no_work.baseline_value.get() - 3.0 / 11.0).abs() < 1e-9);
+    let history = list(true).await;
+    for expired in ["fuzz:crash-rate:idle", "fuzz:crash-rate:busy"] {
+        assert!(history[expired].expiry_reason.as_deref().unwrap().contains("without a crash"));
+    }
+
+    for _ in 0..3 {
+        add_run("second", "timed_out", NOTHING, earlier).await;
+    }
+    sweep().await.unwrap();
+    let shared = list(false).await;
+    assert_eq!(keys(&shared), keys(&open));
+    let no_work = &shared["fuzz:no-work"];
+    assert_eq!(no_work.id, open["fuzz:no-work"].id);
+    assert_eq!(no_work.title.as_str(), "2 fuzz targets do no work");
+    assert!(no_work.evidence.summary().contains("(idle, second)"));
+    assert!(no_work.evidence.details().contains(&"second: latest 3 runs: 3 timed out".to_owned()));
+
+    for target in ["idle", "second"] {
+        add_run(target, "timed_out", WORKED, now - time::Duration::hours(1)).await;
+    }
+    sweep().await.unwrap();
+    assert_eq!(keys(&list(false).await), ["fuzz:crash-rate:crasher", "fuzz:crash-rate:unknown"]);
+    let reason = list(true).await["fuzz:no-work"].expiry_reason.clone().unwrap();
+    assert!(reason.contains("no longer confirm"));
+
+    client
+        .execute(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             state, github_issue_number, tracking_started_at, created_at, updated_at) \
+             SELECT uuidv7(), $1, 'fuzz', card.fingerprint, 'failure_rate', \
+             card.scope::insight_scope_kind, card.check_name, 'Fuzz card', 'Fix it', '{}', '[]', \
+             0.5, 50, 1.0, to_timestamp($2) - interval '30 days', to_timestamp($2), 3, 0.1, 7, \
+             1, 'tracking', card.issue, to_timestamp($2), to_timestamp($2), to_timestamp($2) \
+             FROM (VALUES ('fuzz:crash-rate:idle', 'check', 'fuzz:idle', 701), \
+             ('fuzz:no-work', 'project', NULL, 702)) \
+             AS card (fingerprint, scope, check_name, issue)",
+            &[&*project_id, &seconds(now)],
+        )
+        .await
+        .unwrap();
+    let after = now + time::Duration::days(1);
+    for (state, summary) in
+        [("timed_out", WORKED), ("timed_out", NOTHING), ("failed", NOTHING), ("crashed", NOTHING)]
+    {
+        add_run("idle", state, summary, after).await;
+    }
+    *clock.lock().unwrap() = now + time::Duration::days(8);
+    let reflected =
+        database::within(database::Budget::of(3), features::insights::reflect_once(&pool, None))
+            .await
+            .unwrap();
+    assert_eq!(reflected.evaluated, 2);
+    let values: Vec<(String, f64, i32)> = client
+        .query(
+            "SELECT fingerprint, result_value, result_sample_count FROM insights \
+             WHERE evaluated_at IS NOT NULL ORDER BY fingerprint",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(
+        values,
+        [("fuzz:crash-rate:idle".to_owned(), 0.25, 4), ("fuzz:no-work".to_owned(), 0.5, 4)]
+    );
+    close.close();
+}

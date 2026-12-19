@@ -68,14 +68,16 @@ pub fn collect_junit_files(
             let full_path = entry.path();
             if file_type.is_dir() {
                 if depth < WORKSPACE_WALK_DEPTH_MAX
-                    && patterns
-                        .iter()
-                        .any(|pattern| directory_may_hold_match(pattern.as_str(), &rel_path))
+                    && patterns.iter().any(|pattern| {
+                        crate::path_glob::directory_may_hold_match(pattern.as_str(), &rel_path)
+                    })
                 {
                     stack.push((full_path, rel_path, depth + 1));
                 }
             } else if file_type.is_file()
-                && patterns.iter().any(|pattern| path_glob_matches(pattern.as_str(), &rel_path))
+                && patterns
+                    .iter()
+                    .any(|pattern| crate::path_glob::matches(pattern.as_str(), &rel_path))
             {
                 candidates.push((rel_path, full_path));
             }
@@ -164,71 +166,6 @@ fn read_bounded_file(path: &std::path::Path, max_bytes: usize) -> std::io::Resul
     Ok(Some(bytes))
 }
 
-#[must_use]
-pub fn path_glob_matches(pattern: &str, path: &str) -> bool {
-    let pattern_parts: Vec<&str> = pattern.split('/').collect();
-    let path_parts: Vec<&str> = path.split('/').collect();
-    matched_prefixes(&pattern_parts, &path_parts)[pattern_parts.len()]
-}
-
-fn directory_may_hold_match(pattern: &str, directory: &str) -> bool {
-    let pattern_parts: Vec<&str> = pattern.split('/').collect();
-    let directory_parts: Vec<&str> = directory.split('/').collect();
-    let matched = matched_prefixes(&pattern_parts, &directory_parts);
-    matched[..pattern_parts.len()].contains(&true)
-        || (matched[pattern_parts.len()] && pattern_parts.last() == Some(&"**"))
-}
-
-fn matched_prefixes(pat: &[&str], path: &[&str]) -> Vec<bool> {
-    let mut dp = vec![vec![false; path.len() + 1]; pat.len() + 1];
-    dp[0][0] = true;
-    for i in 1..=pat.len() {
-        if pat[i - 1] == "**" {
-            dp[i][0] = dp[i - 1][0];
-        }
-        for j in 1..=path.len() {
-            if pat[i - 1] == "**" {
-                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
-            } else if dp[i - 1][j - 1] && segment_glob_matches(pat[i - 1], path[j - 1]) {
-                dp[i][j] = true;
-            }
-        }
-    }
-    dp.iter().map(|row| row[path.len()]).collect()
-}
-
-fn segment_glob_matches(pattern: &str, text: &str) -> bool {
-    let pat_bytes = pattern.as_bytes();
-    let txt_bytes = text.as_bytes();
-    let mut pat_idx = 0;
-    let mut txt_idx = 0;
-    let mut wildcard_pat = None;
-    let mut backtrack_txt = 0;
-
-    while txt_idx < txt_bytes.len() {
-        if pat_idx < pat_bytes.len() && pat_bytes[pat_idx] == b'*' {
-            wildcard_pat = Some(pat_idx);
-            pat_idx += 1;
-            backtrack_txt = txt_idx;
-        } else if pat_idx < pat_bytes.len()
-            && (pat_bytes[pat_idx] == b'?' || pat_bytes[pat_idx] == txt_bytes[txt_idx])
-        {
-            pat_idx += 1;
-            txt_idx += 1;
-        } else if let Some(saved_pat) = wildcard_pat {
-            pat_idx = saved_pat + 1;
-            backtrack_txt += 1;
-            txt_idx = backtrack_txt;
-        } else {
-            return false;
-        }
-    }
-    while pat_idx < pat_bytes.len() && pat_bytes[pat_idx] == b'*' {
-        pat_idx += 1;
-    }
-    pat_idx == pat_bytes.len()
-}
-
 #[cfg(test)]
 mod tests {
     static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -248,42 +185,6 @@ mod tests {
     impl Drop for TempDir {
         fn drop(&mut self) {
             drop(std::fs::remove_dir_all(&self.0));
-        }
-    }
-
-    #[test]
-    fn glob_matches_single_and_recursive_patterns() {
-        assert!(crate::junit::path_glob_matches("junit.xml", "junit.xml"));
-        assert!(!crate::junit::path_glob_matches("junit.xml", "sub/junit.xml"));
-        assert!(crate::junit::path_glob_matches("reports/*.xml", "reports/pytest.xml"));
-        assert!(!crate::junit::path_glob_matches("reports/*.xml", "reports/nested/pytest.xml"));
-        assert!(crate::junit::path_glob_matches("**/junit.xml", "junit.xml"));
-        assert!(crate::junit::path_glob_matches(
-            "**/junit.xml",
-            "target/nextest/default/junit.xml"
-        ));
-        assert!(crate::junit::path_glob_matches("reports/**/test-?.xml", "reports/a/b/test-1.xml"));
-        assert!(crate::junit::path_glob_matches("*.xml", "*a.xml"));
-    }
-
-    #[test]
-    fn walks_only_directories_that_can_hold_a_match() {
-        for (pattern, directory, expected) in [
-            ("target/nextest/default/junit.xml", "target", true),
-            ("target/nextest/default/junit.xml", "target/nextest/default", true),
-            ("target/nextest/default/junit.xml", "target/debug", false),
-            ("target/nextest/default/junit.xml", "node_modules", false),
-            ("junit.xml", "src", false),
-            ("packages/*/junit.xml", "packages/api", true),
-            ("packages/*/junit.xml", "packages/api/src", false),
-            ("**/junit.xml", "any/depth/at/all", true),
-            ("reports/**", "reports/a/b", true),
-        ] {
-            assert_eq!(
-                crate::junit::directory_may_hold_match(pattern, directory),
-                expected,
-                "{pattern} in {directory}"
-            );
         }
     }
 

@@ -10,6 +10,7 @@
     formatConfidence,
     formatReflectSummary,
     isExternalHref,
+    recurrenceHref,
     safeEvidenceHref,
     signalKindLabel,
     signalKindTone,
@@ -64,7 +65,12 @@
   const stage = $derived(stitchStage(insight));
   const baselinePeriod = $derived(formatBaselinePeriod(insight));
   const reflectSummary = $derived(formatReflectSummary(insight));
-  const evidenceHref = $derived(safeEvidenceHref(insight.evidence.link));
+  const evidenceLink = $derived(
+    fleet && insight.metric === "queue_wait_p95" && insight.evidence.link === "/performance"
+      ? { link: "/machines", linkLabel: "View machines" }
+      : insight.evidence,
+  );
+  const evidenceHref = $derived(safeEvidenceHref(evidenceLink.link));
   const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
   const canHandoff = $derived(canHandoffStage(stage));
   const canDismiss = $derived(canDismissStage(stage));
@@ -131,8 +137,10 @@
           <StatusBadge tone="neutral" label="Fleet" size="sm" live={false} />
           {#each affected as slug}
             <a
-              class="font-mono text-xs text-accent underline"
               href={`/projects/${encodeURIComponent(slug)}`}
+              class="inline-flex items-center rounded-control border border-border-subtle
+                     bg-surface-subtle px-2 py-0.5 font-mono text-xs text-fg-secondary
+                     transition-colors hover:border-border-strong hover:text-fg-primary"
             >
               {slug}
             </a>
@@ -160,9 +168,8 @@
       {/if}
       {#if insight.previousInsightId}
         <a
-          href={`/insights?dismissed=1&focus=${insight.previousInsightId}` +
-            `#insight-card-${insight.previousInsightId}`}
-          class="text-xs text-accent underline"
+          href={recurrenceHref(insight.previousInsightId, actionQuery)}
+          class="text-xs text-accent underline underline-offset-2 hover:text-accent-hover"
         >
           Previous occurrence #{insight.previousInsightId}
         </a>
@@ -258,7 +265,7 @@
             rel={evidenceExternal ? "noopener noreferrer" : undefined}
             class="text-accent underline underline-offset-2 hover:text-accent-hover"
           >
-            {insight.evidence.linkLabel ?? "View evidence"}
+            {evidenceLink.linkLabel ?? "View evidence"}
           </a>
         {/if}
       </div>

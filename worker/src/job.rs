@@ -4,6 +4,7 @@ use tracing::Instrument as _;
 
 const ARTIFACT_UPLOAD_CHUNK_BYTES: usize = 65_536;
 const ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const STEP_ARTIFACTS_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
 const JUNIT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const FUZZ_SUMMARY_JSON_BYTES_MAX: usize = 65_536;
 const CRASH_METADATA_JSON_BYTES_MAX: usize = 32_768;
@@ -11,12 +12,11 @@ const DEFAULT_BATCH_CPU_MILLICORES: u32 = 1_000;
 const DEFAULT_BATCH_MEMORY_MIB: u32 = 1_024;
 const DEFAULT_BATCH_DURATION_SECONDS: u32 = 1_800;
 
-const COMPLETE_ATTEMPTS: u32 = 5;
-const COMPLETE_RPC_STEPS_MAX: u32 = COMPLETE_ATTEMPTS + 1;
-const COMPLETE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
-const REPORT_EVAL_ATTEMPTS: u32 = 5;
-const REPORT_EVAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
-const INITIAL_RENEW_ATTEMPTS: u32 = 3;
+const REPORT_ATTEMPTS: u32 = 15;
+const REPORT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+const REPORT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+const REPORT_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+const COMPLETE_RPC_STEPS_MAX: u32 = REPORT_ATTEMPTS + 1;
 const RENEW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 const RUN_JOBS_MAX: usize = 512;
 const JOB_DEPENDENCIES_MAX: usize = 64;
@@ -25,6 +25,7 @@ const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
 const LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const SHUTDOWN_LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const RENEWS_PER_TTL: u32 = 3;
+const RENEW_EVERY_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 const MIRROR_REF_PREFIX: &str = "refs/garimpo/commits";
 const MIRROR_COMMIT_REFS_MAX: usize = 64;
 const MIRROR_PRUNE_BATCH_MAX: usize = 256;
@@ -69,10 +70,12 @@ const fn fetch_total_backoff_secs(max_attempts: u32, initial_secs: u64, max_secs
     total
 }
 
-const _: () = assert!(COMPLETE_ATTEMPTS > 0);
-const _: () = assert!(COMPLETE_RPC_STEPS_MAX == COMPLETE_ATTEMPTS + 1);
-const _: () = assert!(REPORT_EVAL_ATTEMPTS > 0);
-const _: () = assert!(INITIAL_RENEW_ATTEMPTS > 0);
+const _: () = assert!(REPORT_ATTEMPTS > 0);
+const _: () = assert!(REPORT_BACKOFF.as_secs() <= REPORT_BACKOFF_MAX.as_secs());
+const _: () = assert!(REPORT_WINDOW.as_secs() < crate::options::LEASE_TTL_DEFAULT.as_secs());
+const _: () = assert!(report_backoff_total().as_secs() >= REPORT_WINDOW.as_secs());
+const _: () = assert!(COMPLETE_RPC_STEPS_MAX == REPORT_ATTEMPTS + 1);
+const _: () = assert!(!RENEW_EVERY_MAX.is_zero());
 const _: () = assert!(RUN_JOBS_MAX > 0);
 const _: () = assert!(MIRROR_COMMIT_REFS_MAX > 0);
 const _: () = assert!(MIRROR_PRUNE_BATCH_MAX > 0);
@@ -201,8 +204,19 @@ pub fn clone_url(base: &str, owner: &str, repo: &str) -> String {
     format!("{base}/{owner}/{repo}.git")
 }
 
+fn renew_every(ttl: std::time::Duration) -> std::time::Duration {
+    let every = (ttl / RENEWS_PER_TTL).min(RENEW_EVERY_MAX);
+    assert!(!every.is_zero());
+    every
+}
+
 async fn start_lease(
-    client: &mut crate::agent::Client,
+    mut renew: impl AsyncFnMut(
+        tonic::Request<crate::proto::RenewLeaseRequest>,
+    ) -> Result<
+        tonic::Response<crate::proto::RenewLeaseResponse>,
+        tonic::Status,
+    >,
     job_id: i64,
     lease_id: i64,
     ttl: std::time::Duration,
@@ -210,12 +224,17 @@ async fn start_lease(
 ) -> Result<(), crate::process::StopCause> {
     assert!(job_id > 0);
     assert!(lease_id > 0);
-    let every = ttl / RENEWS_PER_TTL;
-    assert!(!every.is_zero());
-    let timeout = every.min(crate::agent::RPC_TIMEOUT);
-    for attempt in 1..=INITIAL_RENEW_ATTEMPTS {
+    let every = renew_every(ttl);
+    let valid_until = tokio::time::Instant::now() + ttl;
+    let mut delay = RENEW_BACKOFF.min(every);
+    loop {
         if shutdown.is_cancelled() {
             return Err(crate::process::StopCause::Shutdown);
+        }
+        let asked = tokio::time::Instant::now();
+        if asked >= valid_until {
+            tracing::warn!("marking the lease running failed until it expired; giving up");
+            return Err(crate::process::StopCause::LeaseLost);
         }
         let mut request = tonic::Request::new(crate::proto::RenewLeaseRequest {
             job_id,
@@ -226,11 +245,15 @@ async fn start_lease(
             }),
             mark_running: true,
         });
-        request.set_timeout(timeout);
+        request.set_timeout(every.min(crate::agent::RPC_TIMEOUT).min(valid_until - asked));
         let outcome = tokio::select! {
             biased;
             () = shutdown.cancelled() => return Err(crate::process::StopCause::Shutdown),
-            response = client.renew_lease(request) => response,
+            response = tokio::time::timeout_at(valid_until, renew(request)) => response,
+        };
+        let Ok(outcome) = outcome else {
+            tracing::warn!("marking the lease running did not finish before it expired; giving up");
+            return Err(crate::process::StopCause::LeaseLost);
         };
         match outcome {
             Ok(response) if response.get_ref().cancel_requested => {
@@ -245,24 +268,18 @@ async fn start_lease(
                 tracing::warn!(%status, "garimpo no longer holds this lease");
                 return Err(crate::process::StopCause::LeaseLost);
             },
-            Err(status) if attempt < INITIAL_RENEW_ATTEMPTS => {
-                tracing::warn!(attempt, %status, "marking the lease running failed; retrying");
+            Err(status) => {
+                tracing::warn!(%status, "marking the lease running failed; retrying");
+                let retry_at = valid_until.min(tokio::time::Instant::now() + delay);
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => return Err(crate::process::StopCause::Shutdown),
-                    () = tokio::time::sleep(RENEW_BACKOFF * attempt) => {},
+                    () = tokio::time::sleep_until(retry_at) => {},
                 }
-            },
-            Err(status) => {
-                tracing::warn!(attempt, %status, "marking the lease running failed; giving up");
-                if shutdown.is_cancelled() {
-                    return Err(crate::process::StopCause::Shutdown);
-                }
-                return Err(crate::process::StopCause::LeaseLost);
+                delay = (delay * 2).min(every);
             },
         }
     }
-    Err(crate::process::StopCause::LeaseLost)
 }
 
 async fn keep_lease(
@@ -278,8 +295,7 @@ async fn keep_lease(
 ) -> crate::process::StopCause {
     assert!(job_id > 0);
     assert!(lease_id > 0);
-    let every = ttl / RENEWS_PER_TTL;
-    assert!(!every.is_zero());
+    let every = renew_every(ttl);
     let mut delay = every;
     let mut valid_until = tokio::time::Instant::now() + ttl;
     loop {
@@ -1859,11 +1875,15 @@ fn build_batch_run_spec(
     parse_batch_job_spec(job, run, project, lease_id).map(|parsed| parsed.spec)
 }
 
-fn upload_artifact_retry_action(status: &tonic::Status, attempt: u32) -> CompleteRetryAction {
+fn upload_artifact_retry_action(
+    status: &tonic::Status,
+    attempt: u32,
+    elapsed: std::time::Duration,
+) -> CompleteRetryAction {
     if matches!(status.code(), tonic::Code::AlreadyExists | tonic::Code::ResourceExhausted) {
         return CompleteRetryAction::Stop;
     }
-    complete_retry_action(status, false, attempt)
+    complete_retry_action(status, false, attempt, elapsed)
 }
 
 async fn upload_job_artifact(
@@ -1878,7 +1898,8 @@ async fn upload_job_artifact(
         payload.is_some(),
         "upload_job_artifact has_payload must match payload presence",
     );
-    for attempt in 1..=COMPLETE_ATTEMPTS {
+    let started = tokio::time::Instant::now();
+    for attempt in 1..=REPORT_ATTEMPTS {
         let mut messages = Vec::new();
         messages.push(crate::proto::UploadJobArtifactRequest {
             payload: Some(crate::proto::upload_job_artifact_request::Payload::Metadata(
@@ -1898,18 +1919,20 @@ async fn upload_job_artifact(
         request.set_timeout(ARTIFACT_UPLOAD_TIMEOUT);
         match client.clone().upload_job_artifact(request).await {
             Ok(response) => return Ok(response.into_inner().artifact_public_id),
-            Err(status) => match upload_artifact_retry_action(&status, attempt) {
-                CompleteRetryAction::RetryAfterBackoff(delay) => {
-                    tracing::warn!(attempt, %status, "uploading job artifact failed; retrying");
-                    tokio::time::sleep(delay).await;
-                },
-                CompleteRetryAction::RetryWithoutStats | CompleteRetryAction::Stop => {
-                    return Err(status);
-                },
+            Err(status) => {
+                match upload_artifact_retry_action(&status, attempt, started.elapsed()) {
+                    CompleteRetryAction::RetryAfterBackoff(delay) => {
+                        tracing::warn!(attempt, %status, "uploading job artifact failed; retrying");
+                        tokio::time::sleep(delay).await;
+                    },
+                    CompleteRetryAction::RetryWithoutStats | CompleteRetryAction::Stop => {
+                        return Err(status);
+                    },
+                }
             },
         }
     }
-    unreachable!("upload_job_artifact loop terminates within COMPLETE_ATTEMPTS")
+    unreachable!("upload_job_artifact loop terminates within REPORT_ATTEMPTS")
 }
 
 fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
@@ -2104,6 +2127,22 @@ fn is_permanent_batch_spec_error(error: &crate::batch::BatchError) -> bool {
         crate::batch::BatchError::InvalidSpec(_)
             | crate::batch::BatchError::Layout(_)
             | crate::batch::BatchError::Runner(runner::RunnerError::InvalidSpec { .. })
+    )
+}
+
+fn never_started(
+    spec: &runner::RunSpec,
+    elapsed: std::time::Duration,
+    block: &runner::StartBlock,
+) -> Ending {
+    let kind = match spec.kind {
+        runner::RunKind::Fuzz => "Fuzz",
+        runner::RunKind::Mutation => "Mutation",
+    };
+    let (target, elapsed) = (&spec.target_name, elapsed_text(elapsed));
+    failed(
+        None,
+        format!("{kind} target `{target}` never started, gave up after {elapsed}: {block}"),
     )
 }
 
@@ -2566,6 +2605,9 @@ async fn execute_batch(
             if is_permanent_batch_spec_error(&error) {
                 return (failed(None, format!("invalid batch job spec: {error}")), stats);
             }
+            if let crate::batch::BatchError::NeverStarted(block) = &error {
+                return (never_started(&spec, started.elapsed(), block), stats);
+            }
             return (infra_failed(format!("batch job runner failed: {error}")), stats);
         },
     };
@@ -2683,7 +2725,7 @@ async fn execute_batch(
             exit_code.filter(|&code| code != 0),
             format!("Fuzz target `{}` failed after {elapsed}: {reason}.", spec.target_name),
         ),
-        runner::JobState::Pending | runner::JobState::Running => {
+        runner::JobState::Pending | runner::JobState::Blocked(_) | runner::JobState::Running => {
             unreachable!("execute_leased always returns a terminal state")
         },
     };
@@ -3085,7 +3127,8 @@ async fn report_eval_jobs_with_retry(
     assert!(lease_id > 0);
     assert_ne!(jobs.len(), 0);
     let payload = crate::proto::ReportEvalJobsRequest { eval_job_id, lease_id, jobs };
-    for attempt in 1..=REPORT_EVAL_ATTEMPTS {
+    let started = tokio::time::Instant::now();
+    for attempt in 1..=REPORT_ATTEMPTS {
         let mut request = tonic::Request::new(payload.clone());
         request.set_timeout(crate::agent::RPC_TIMEOUT);
         let mut client = context.client.clone();
@@ -3109,20 +3152,20 @@ async fn report_eval_jobs_with_retry(
                     format!("garimpo rejected evaluated jobs: {}", status.message()),
                 ));
             },
-            Err(status) if attempt < REPORT_EVAL_ATTEMPTS => {
+            Err(status) => {
+                let Some(delay) = report_retry_delay(attempt, started.elapsed()) else {
+                    return Err(failed(
+                        None,
+                        format!("ReportEvalJobs failed after {attempt} attempts: {status}"),
+                    ));
+                };
                 tracing::warn!(attempt, %status, "ReportEvalJobs failed; retrying");
                 tokio::select! {
                     cause = stopper.wait() => {
                         return Err(stopped(cause, context.options.job_timeout));
                     },
-                    () = tokio::time::sleep(REPORT_EVAL_BACKOFF * attempt) => {},
+                    () = tokio::time::sleep(delay) => {},
                 }
-            },
-            Err(status) => {
-                return Err(failed(
-                    None,
-                    format!("ReportEvalJobs failed after {attempt} attempts: {status}"),
-                ));
             },
         }
     }
@@ -3674,6 +3717,292 @@ async fn execute_nix_build(
     (ending, stats)
 }
 
+struct StepArtifactRules {
+    step_name: String,
+    uploads: Vec<crate::config::ArtifactUploadSpec>,
+    downloads: Vec<crate::config::ArtifactDownloadSpec>,
+}
+
+async fn back_off_artifact_download(
+    status: tonic::Status,
+    attempt: u32,
+    elapsed: std::time::Duration,
+) -> Result<(), tonic::Status> {
+    if status.code() == tonic::Code::NotFound {
+        return Err(status);
+    }
+    match complete_retry_action(&status, false, attempt, elapsed) {
+        CompleteRetryAction::RetryAfterBackoff(delay) => {
+            tracing::warn!(attempt, %status, "downloading step artifacts failed; retrying");
+            tokio::time::sleep(delay).await;
+            Ok(())
+        },
+        CompleteRetryAction::RetryWithoutStats | CompleteRetryAction::Stop => Err(status),
+    }
+}
+
+async fn list_upstream_step_artifacts(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    from: &crate::config::StepName,
+) -> Result<Vec<crate::proto::UpstreamJobArtifact>, tonic::Status> {
+    let started = tokio::time::Instant::now();
+    for attempt in 1..=REPORT_ATTEMPTS {
+        let mut request = tonic::Request::new(crate::proto::ListUpstreamArtifactsRequest {
+            job_id,
+            lease_id,
+            upstream_job_name: from.as_str().to_owned(),
+        });
+        request.set_timeout(crate::agent::RPC_TIMEOUT);
+        match client.clone().list_upstream_artifacts(request).await {
+            Ok(response) => return Ok(response.into_inner().artifacts),
+            Err(status) => back_off_artifact_download(status, attempt, started.elapsed()).await?,
+        }
+    }
+    unreachable!("list_upstream_step_artifacts terminates within REPORT_ATTEMPTS")
+}
+
+async fn download_upstream_step_artifact(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    listed: &crate::proto::UpstreamJobArtifact,
+) -> Result<Vec<u8>, tonic::Status> {
+    let started = tokio::time::Instant::now();
+    for attempt in 1..=REPORT_ATTEMPTS {
+        match stream_upstream_step_artifact(client, job_id, lease_id, listed).await {
+            Ok(payload) => return Ok(payload),
+            Err(status) => back_off_artifact_download(status, attempt, started.elapsed()).await?,
+        }
+    }
+    unreachable!("download_upstream_step_artifact terminates within REPORT_ATTEMPTS")
+}
+
+async fn stream_upstream_step_artifact(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    listed: &crate::proto::UpstreamJobArtifact,
+) -> Result<Vec<u8>, tonic::Status> {
+    let expected_len = usize::try_from(listed.size_bytes).unwrap_or(usize::MAX);
+    if expected_len > crate::step_artifacts::ARTIFACT_PAYLOAD_BYTES_MAX {
+        return Err(tonic::Status::invalid_argument("the artifact exceeds the payload limit"));
+    }
+    let mut request = tonic::Request::new(crate::proto::GetUpstreamArtifactRequest {
+        job_id,
+        lease_id,
+        artifact_uuid: listed.public_id.clone(),
+    });
+    request.set_timeout(ARTIFACT_UPLOAD_TIMEOUT);
+    let mut stream = client.clone().get_upstream_artifact(request).await?.into_inner();
+    let first = stream.message().await?.and_then(|frame| frame.payload);
+    if !matches!(
+        first,
+        Some(crate::proto::get_upstream_artifact_response::Payload::Artifact(ref artifact))
+            if artifact == listed
+    ) {
+        return Err(tonic::Status::data_loss("the stream must start with the listed artifact"));
+    }
+    let mut payload = Vec::with_capacity(expected_len);
+    while let Some(frame) = stream.message().await? {
+        let Some(crate::proto::get_upstream_artifact_response::Payload::Chunk(chunk)) =
+            frame.payload
+        else {
+            return Err(tonic::Status::data_loss("expected an artifact chunk"));
+        };
+        if chunk.is_empty() || chunk.len() > expected_len - payload.len() {
+            return Err(tonic::Status::data_loss("the chunks do not fit the artifact size"));
+        }
+        payload.extend_from_slice(&chunk);
+    }
+    if payload.len() != expected_len {
+        return Err(tonic::Status::data_loss("the artifact was truncated"));
+    }
+    if sha2::Sha256::digest(&payload).as_slice() != listed.sha256.as_slice() {
+        return Err(tonic::Status::data_loss("the artifact failed its SHA-256 check"));
+    }
+    Ok(payload)
+}
+
+async fn download_step_artifacts(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    workspace: &std::path::Path,
+    downloads: &[crate::config::ArtifactDownloadSpec],
+    logs: &crate::upload::Sender,
+) -> Result<(), String> {
+    for download in downloads {
+        let from = &download.from;
+        let listed = list_upstream_step_artifacts(client, job_id, lease_id, from)
+            .await
+            .map_err(|status| format!("Could not list artifacts from step `{from}`: {status}."))?;
+        let mut matching = Vec::with_capacity(listed.len());
+        for artifact in listed {
+            let metadata =
+                crate::step_artifacts::StepArtifactMetadata::parse(&artifact.metadata_json)
+                    .map_err(|error| format!("Artifact `{}`: {error}.", artifact.relative_path))?;
+            if download
+                .name
+                .as_ref()
+                .is_none_or(|expected| metadata.artifact_name.as_deref() == Some(expected.as_str()))
+            {
+                matching.push((artifact, metadata));
+            }
+        }
+        if matching.is_empty() {
+            return Err(match download.name.as_ref() {
+                Some(name) => {
+                    format!("Required upstream artifact `{name}` from step `{from}` was not found.")
+                },
+                None => format!("Required upstream artifacts from step `{from}` were not found."),
+            });
+        }
+        for (artifact, metadata) in matching {
+            let path = &artifact.relative_path;
+            let payload = download_upstream_step_artifact(client, job_id, lease_id, &artifact)
+                .await
+                .map_err(|status| format!("Could not download artifact `{path}`: {status}."))?;
+            let size_bytes = payload.len();
+            let root = workspace.to_path_buf();
+            let target = download.path.clone();
+            let extracted = tokio::task::spawn_blocking(move || {
+                crate::step_artifacts::extract_downloaded_artifact(
+                    &root,
+                    target.as_ref().map(crate::config::ArtifactTargetPath::as_str),
+                    &metadata.content,
+                    &payload,
+                )
+            })
+            .await
+            .map_err(|error| format!("Extracting artifact `{path}` failed: {error}."))?
+            .map_err(|error| format!("Could not extract artifact `{path}`: {error}."))?;
+            logs.system(&format!(
+                "downloaded artifact `{path}` from step `{from}` ({size_bytes} bytes, \
+                 {extracted} file(s))"
+            ))
+            .await;
+        }
+    }
+    Ok(())
+}
+
+async fn upload_step_artifacts(
+    client: &crate::agent::Client,
+    job: &crate::proto::Job,
+    lease_id: i64,
+    workspace: &std::path::Path,
+    step_name: &str,
+    rules: Vec<crate::config::ArtifactUploadSpec>,
+    logs: &crate::upload::Sender,
+) -> Result<(), String> {
+    let root = workspace.to_path_buf();
+    let planned = tokio::task::spawn_blocking(move || {
+        crate::step_artifacts::plan_step_artifacts(&root, &rules)
+    })
+    .await
+    .map_err(|error| format!("Step artifact collection failed: {error}."))?
+    .map_err(|error| format!("Step artifact collection failed: {error}."))?;
+    if planned.is_empty() {
+        logs.system(&format!("no files matched artifact rules for step `{step_name}`")).await;
+    }
+    for artifact in planned {
+        let relative_path = artifact.relative_path(job.attempt);
+        let root = workspace.to_path_buf();
+        let step = step_name.to_owned();
+        let prepared = tokio::task::spawn_blocking(move || {
+            crate::step_artifacts::prepare_step_artifact(&root, &step, artifact)
+        })
+        .await
+        .map_err(|error| format!("Preparing artifact `{relative_path}` failed: {error}."))?
+        .map_err(|error| format!("Could not prepare artifact `{relative_path}`: {error}."))?;
+        let size_bytes = u64::try_from(prepared.payload.len())
+            .unwrap_or_else(|_| unreachable!("bounded payload fits in u64"));
+        let metadata = crate::proto::UploadJobArtifactMetadata {
+            job_id: job.id,
+            lease_id,
+            kind: Some(crate::proto::ArtifactKindInput {
+                kind: Some(crate::proto::artifact_kind_input::Kind::StepArtifact(())),
+            }),
+            relative_path: relative_path.clone(),
+            size_bytes,
+            sha256: prepared.sha256.to_vec(),
+            metadata_json: serde_json::json!(prepared.metadata).to_string(),
+            has_payload: true,
+        };
+        drop(
+            upload_job_artifact(client, metadata, Some(&prepared.payload)).await.map_err(
+                |status| format!("Could not upload artifact `{relative_path}`: {status}."),
+            )?,
+        );
+        logs.system(&format!("uploaded step artifact `{relative_path}` ({size_bytes} bytes)"))
+            .await;
+    }
+    Ok(())
+}
+
+fn step_artifact_rules_for(
+    ending: &Ending,
+    uploads: &[crate::config::ArtifactUploadSpec],
+) -> Vec<crate::config::ArtifactUploadSpec> {
+    let succeeded = match ending {
+        Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_)) => true,
+        Ending::Complete(
+            crate::proto::complete_job_request::Outcome::Failed(_)
+            | crate::proto::complete_job_request::Outcome::TimedOut(_)
+            | crate::proto::complete_job_request::Outcome::Crashed(_),
+        ) => false,
+        _ => return Vec::new(),
+    };
+    uploads
+        .iter()
+        .filter(|rule| match rule.when {
+            crate::config::StepWhenStatus::OnSuccess => succeeded,
+            crate::config::StepWhenStatus::OnFailure => !succeeded,
+            crate::config::StepWhenStatus::Always => true,
+        })
+        .cloned()
+        .collect()
+}
+
+async fn finish_step_artifacts(
+    upload: impl Future<Output = Result<(), String>>,
+    ending: Ending,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+) -> Ending {
+    let uploaded = tokio::select! {
+        biased;
+        cause = stopper.wait_past_deadline() => Err(Ending::Abandon(cause)),
+        uploaded = tokio::time::timeout(STEP_ARTIFACTS_UPLOAD_TIMEOUT, upload) => match uploaded {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(reason)) => Err(failed(None, reason)),
+            Err(_) => Err(failed(
+                None,
+                format!(
+                    "Stopped uploading step artifacts after {}.",
+                    elapsed_text(STEP_ARTIFACTS_UPLOAD_TIMEOUT)
+                ),
+            )),
+        },
+    };
+    let Err(upload_ending) = uploaded else {
+        return ending;
+    };
+    if let Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(ref failure)) =
+        upload_ending
+        && let Some(reason) = failure.summary_markdown.as_deref()
+    {
+        logs.system(reason).await;
+    }
+    let step_succeeded = matches!(
+        ending,
+        Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
+    );
+    if step_succeeded { upload_ending } else { ending }
+}
+
 async fn execute_step(
     context: &crate::agent::Context,
     runtime_env: &crate::secrets::WorkerRuntimeEnv,
@@ -3735,137 +4064,188 @@ async fn execute_step(
             None => FlakeObservation::Unknown,
         }
     };
-    let (argv, step_env, command_label, effective_timeout, junit_reports) = match target {
-        StepJobTarget::CiTomlStep(step_name) => {
-            let step_name = step_name.as_str();
-            let host_system = context.host.nix_system();
-            let config = match load_ci_config(&source, project, host_system) {
-                Ok(
-                    crate::config::ConfigLoadOutcome::FromFile(config)
-                    | crate::config::ConfigLoadOutcome::ZeroConfigFlake(config),
-                ) => config,
-                Ok(crate::config::ConfigLoadOutcome::NoConfig) => {
+    let (argv, step_env, command_label, effective_timeout, artifact_rules, junit_reports) =
+        match target {
+            StepJobTarget::CiTomlStep(step_name) => {
+                let step_name = step_name.as_str();
+                let host_system = context.host.nix_system();
+                let config = match load_ci_config(&source, project, host_system) {
+                    Ok(
+                        crate::config::ConfigLoadOutcome::FromFile(config)
+                        | crate::config::ConfigLoadOutcome::ZeroConfigFlake(config),
+                    ) => config,
+                    Ok(crate::config::ConfigLoadOutcome::NoConfig) => {
+                        return (
+                            failed(
+                                None,
+                                format!("ci.toml not found while loading step `{step_name}`."),
+                            ),
+                            stats,
+                        );
+                    },
+                    Err(error) => {
+                        return (
+                            failed(
+                                None,
+                                format!("Could not load ci.toml for `{step_name}`: {error}."),
+                            ),
+                            stats,
+                        );
+                    },
+                };
+                let Some(step_cfg) =
+                    config.steps.iter().find(|item| item.name.as_str() == step_name)
+                else {
                     return (
-                        failed(
-                            None,
-                            format!("ci.toml not found while loading step `{step_name}`."),
-                        ),
+                        failed(None, format!("Step `{step_name}` not found in ci.toml.")),
                         stats,
                     );
-                },
-                Err(error) => {
-                    return (
-                        failed(None, format!("Could not load ci.toml for `{step_name}`: {error}.")),
-                        stats,
-                    );
-                },
-            };
-            let Some(step_cfg) = config.steps.iter().find(|item| item.name.as_str() == step_name)
-            else {
-                return (failed(None, format!("Step `{step_name}` not found in ci.toml.")), stats);
-            };
-            if let Some(required_arch) = step_cfg.arch
-                && !required_arch.matches(host_system)
-            {
-                return (
-                    failed(
-                        None,
-                        format!(
-                            "Step `{step_name}` requires `{}` but worker host is `{host_system}`.",
-                            required_arch.as_str()
-                        ),
-                    ),
-                    stats,
-                );
-            }
-            if !step_cfg.secrets.is_empty() {
-                return (
-                    failed(
-                        None,
-                        format!(
-                            "Step `{step_name}` requests secrets, which garimpo-worker does not \
-                             provide to steps."
-                        ),
-                    ),
-                    stats,
-                );
-            }
-            let is_container = matches!(step_cfg.sandbox, crate::config::SandboxMode::Container(_));
-            if is_container {
-                let rendered = source.display().to_string();
-                if rendered.contains(':') || rendered.contains('\0') {
+                };
+                if let Some(required_arch) = step_cfg.arch
+                    && !required_arch.matches(host_system)
+                {
                     return (
                         failed(
                             None,
                             format!(
-                                "Workspace path `{rendered}` cannot be mounted into container."
+                                "Step `{step_name}` requires `{}` but worker host is \
+                                 `{host_system}`.",
+                                required_arch.as_str()
                             ),
                         ),
                         stats,
                     );
                 }
-            }
-            let step_timeout = context.options.job_timeout.min(step_cfg.timeout.as_duration());
-            stopper.tighten_deadline(tokio::time::Instant::now() + step_timeout);
+                if !step_cfg.secrets.is_empty() {
+                    return (
+                        failed(
+                            None,
+                            format!(
+                                "Step `{step_name}` requests secrets, which garimpo-worker does \
+                                 not provide to steps."
+                            ),
+                        ),
+                        stats,
+                    );
+                }
+                let is_container =
+                    matches!(step_cfg.sandbox, crate::config::SandboxMode::Container(_));
+                if is_container {
+                    let rendered = source.display().to_string();
+                    if rendered.contains(':') || rendered.contains('\0') {
+                        return (
+                            failed(
+                                None,
+                                format!(
+                                    "Workspace path `{rendered}` cannot be mounted into container."
+                                ),
+                            ),
+                            stats,
+                        );
+                    }
+                }
+                let step_timeout = context.options.job_timeout.min(step_cfg.timeout.as_duration());
+                stopper.tighten_deadline(tokio::time::Instant::now() + step_timeout);
 
-            let mut forwarded_env_keys: Vec<String> =
-                step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
-            if base_sha.is_some() {
-                forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
-            }
-            let mut step_exec =
-                crate::step::StepExecutorConfig::new(host_system, runtime_env.clone());
-            step_exec.nix_binary.clone_from(&context.options.nix_binary);
-            let invocation = crate::step::build_step_invocation(
-                step_cfg,
+                let mut forwarded_env_keys: Vec<String> =
+                    step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
+                if base_sha.is_some() {
+                    forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
+                }
+                let mut step_exec =
+                    crate::step::StepExecutorConfig::new(host_system, runtime_env.clone());
+                step_exec.nix_binary.clone_from(&context.options.nix_binary);
+                let invocation = crate::step::build_step_invocation(
+                    step_cfg,
+                    &source,
+                    &step_exec,
+                    &forwarded_env_keys,
+                );
+                let include_nix_vars = !is_container;
+                let mut scrubbed = crate::secrets::ScrubbedEnv::build(
+                    &step_exec.runtime_env,
+                    &scratch.join("home"),
+                    &scratch.join("tmp"),
+                    &step_cfg.env,
+                    &[],
+                    include_nix_vars,
+                );
+                if matches!(step_cfg.sandbox, crate::config::SandboxMode::ReadOnly) {
+                    scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
+                }
+                if !is_container {
+                    let cache = context.options.state_dir.join(crate::agent::CACHE_DIR);
+                    scrubbed.set_worker_var("XDG_CACHE_HOME", cache.to_string_lossy().into_owned());
+                }
+                if let Some(base) = base_sha {
+                    scrubbed.set_worker_var(BASE_SHA_ENV_KEY, base.to_owned());
+                }
+                let env: Vec<(String, String)> = scrubbed
+                    .vars()
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                let mut argv = Vec::with_capacity(1 + invocation.args.len());
+                argv.push(invocation.program);
+                argv.extend(invocation.args);
+                let artifact_rules =
+                    if step_cfg.artifacts.is_empty() && step_cfg.download_artifacts.is_empty() {
+                        None
+                    } else {
+                        Some(StepArtifactRules {
+                            step_name: step_name.to_owned(),
+                            uploads: step_cfg.artifacts.clone(),
+                            downloads: step_cfg.download_artifacts.clone(),
+                        })
+                    };
+                (
+                    argv,
+                    env,
+                    format!("step {step_name}"),
+                    step_timeout,
+                    artifact_rules,
+                    step_cfg.junit_reports.clone(),
+                )
+            },
+            StepJobTarget::Command(argv) => {
+                let mut env = base_env;
+                if let Some(base) = base_sha {
+                    env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
+                }
+                let label = argv.join(" ");
+                (argv, env, label, context.options.job_timeout, None, Vec::new())
+            },
+            StepJobTarget::DefaultCommand => {
+                let argv = context.options.command.clone();
+                let mut env = base_env;
+                if let Some(base) = base_sha {
+                    env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
+                }
+                let label = argv.join(" ");
+                (argv, env, label, context.options.job_timeout, None, Vec::new())
+            },
+        };
+
+    if let Some(rules) = &artifact_rules
+        && !rules.downloads.is_empty()
+    {
+        let downloaded = tokio::select! {
+            biased;
+            cause = stopper.wait() => return (stopped(cause, effective_timeout), stats),
+            downloaded = download_step_artifacts(
+                &context.client,
+                job.id,
+                lease_id,
                 &source,
-                &step_exec,
-                &forwarded_env_keys,
-            );
-            let include_nix_vars = !is_container;
-            let mut scrubbed = crate::secrets::ScrubbedEnv::build(
-                &step_exec.runtime_env,
-                &scratch.join("home"),
-                &scratch.join("tmp"),
-                &step_cfg.env,
-                &[],
-                include_nix_vars,
-            );
-            if matches!(step_cfg.sandbox, crate::config::SandboxMode::ReadOnly) {
-                scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
-            }
-            if !is_container {
-                let cache = context.options.state_dir.join(crate::agent::CACHE_DIR);
-                scrubbed.set_worker_var("XDG_CACHE_HOME", cache.to_string_lossy().into_owned());
-            }
-            if let Some(base) = base_sha {
-                scrubbed.set_worker_var(BASE_SHA_ENV_KEY, base.to_owned());
-            }
-            let env: Vec<(String, String)> =
-                scrubbed.vars().iter().map(|(key, value)| (key.clone(), value.clone())).collect();
-            let mut argv = Vec::with_capacity(1 + invocation.args.len());
-            argv.push(invocation.program);
-            argv.extend(invocation.args);
-            (argv, env, format!("step {step_name}"), step_timeout, step_cfg.junit_reports.clone())
-        },
-        StepJobTarget::Command(argv) => {
-            let mut env = base_env;
-            if let Some(base) = base_sha {
-                env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
-            }
-            let label = argv.join(" ");
-            (argv, env, label, context.options.job_timeout, Vec::new())
-        },
-        StepJobTarget::DefaultCommand => {
-            let argv = context.options.command.clone();
-            let mut env = base_env;
-            if let Some(base) = base_sha {
-                env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
-            }
-            let label = argv.join(" ");
-            (argv, env, label, context.options.job_timeout, Vec::new())
-        },
-    };
+                &rules.downloads,
+                logs,
+            ) => downloaded,
+        };
+        if let Err(reason) = downloaded {
+            logs.system(&reason).await;
+            return (failed(None, reason), stats);
+        }
+    }
 
     logs.system(&format!("running `{command_label}`")).await;
     let started = tokio::time::Instant::now();
@@ -3891,7 +4271,7 @@ async fn execute_step(
         }
     }
     let elapsed = elapsed_text(build_elapsed);
-    let ending = match end {
+    let mut ending = match end {
         crate::process::StepEnd::Exited { status, stdout_tail, stderr_tail }
             if status.success() =>
         {
@@ -3921,6 +4301,21 @@ async fn execute_step(
         },
         crate::process::StepEnd::Stopped(cause) => stopped(cause, effective_timeout),
     };
+    if let Some(rules) = &artifact_rules {
+        let uploads = step_artifact_rules_for(&ending, &rules.uploads);
+        if !uploads.is_empty() {
+            let upload = upload_step_artifacts(
+                &context.client,
+                job,
+                lease_id,
+                &source,
+                &rules.step_name,
+                uploads,
+                logs,
+            );
+            ending = finish_step_artifacts(upload, ending, logs, stopper).await;
+        }
+    }
     if matches!(
         ending,
         Ending::Complete(
@@ -4317,13 +4712,34 @@ enum CompleteRetryAction {
     Stop,
 }
 
+const fn report_backoff(attempt: u32) -> std::time::Duration {
+    assert!(attempt >= 1, "attempt counter must be 1-based");
+    let delay = REPORT_BACKOFF.saturating_mul(attempt);
+    if delay.as_nanos() < REPORT_BACKOFF_MAX.as_nanos() { delay } else { REPORT_BACKOFF_MAX }
+}
+
+const fn report_backoff_total() -> std::time::Duration {
+    let mut total = std::time::Duration::ZERO;
+    let mut attempt = 1_u32;
+    while attempt < REPORT_ATTEMPTS {
+        total = total.saturating_add(report_backoff(attempt));
+        attempt += 1;
+    }
+    total
+}
+
+fn report_retry_delay(attempt: u32, elapsed: std::time::Duration) -> Option<std::time::Duration> {
+    assert!(attempt <= REPORT_ATTEMPTS, "attempt counter must stay within REPORT_ATTEMPTS");
+    let delay = report_backoff(attempt);
+    (attempt < REPORT_ATTEMPTS && elapsed + delay <= REPORT_WINDOW).then_some(delay)
+}
+
 fn complete_retry_action(
     status: &tonic::Status,
     has_stats: bool,
     attempt: u32,
+    elapsed: std::time::Duration,
 ) -> CompleteRetryAction {
-    assert!(attempt >= 1, "attempt counter must be 1-based");
-    assert!(attempt <= COMPLETE_ATTEMPTS, "attempt counter must stay within COMPLETE_ATTEMPTS");
     match status.code() {
         tonic::Code::InvalidArgument if has_stats => CompleteRetryAction::RetryWithoutStats,
         tonic::Code::FailedPrecondition
@@ -4331,10 +4747,10 @@ fn complete_retry_action(
         | tonic::Code::Unauthenticated
         | tonic::Code::PermissionDenied
         | tonic::Code::Unimplemented => CompleteRetryAction::Stop,
-        _ if attempt < COMPLETE_ATTEMPTS => {
-            CompleteRetryAction::RetryAfterBackoff(COMPLETE_BACKOFF * attempt)
+        _ => match report_retry_delay(attempt, elapsed) {
+            Some(delay) => CompleteRetryAction::RetryAfterBackoff(delay),
+            None => CompleteRetryAction::Stop,
         },
-        _ => CompleteRetryAction::Stop,
     }
 }
 
@@ -4384,7 +4800,14 @@ impl JobBackend for crate::agent::Client {
         shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<(), crate::process::StopCause> {
         let mut client = self.clone();
-        start_lease(&mut client, job_id, lease_id, ttl, shutdown).await
+        start_lease(
+            async move |request| client.renew_lease(request).await,
+            job_id,
+            lease_id,
+            ttl,
+            shutdown,
+        )
+        .await
     }
 
     fn start_logs(
@@ -4448,10 +4871,11 @@ async fn complete<B: JobBackend>(
         stats: execution_stats,
         summary_json,
     };
+    let started = tokio::time::Instant::now();
     let mut attempt: u32 = 1;
     let mut stripped_stats = false;
     for _ in 0..COMPLETE_RPC_STEPS_MAX {
-        assert!(attempt <= COMPLETE_ATTEMPTS);
+        assert!(attempt <= REPORT_ATTEMPTS);
         match backend.send_complete_job(message.clone()).await {
             Ok(response) => {
                 tracing::info!(
@@ -4461,7 +4885,12 @@ async fn complete<B: JobBackend>(
                 );
                 return true;
             },
-            Err(status) => match complete_retry_action(&status, message.stats.is_some(), attempt) {
+            Err(status) => match complete_retry_action(
+                &status,
+                message.stats.is_some(),
+                attempt,
+                started.elapsed(),
+            ) {
                 CompleteRetryAction::RetryWithoutStats => {
                     assert!(!stripped_stats, "stats can only be stripped once");
                     tracing::warn!(
@@ -4635,19 +5064,21 @@ enum ReleaseRetryAction {
     Stop,
 }
 
-fn release_retry_action(status: &tonic::Status, attempt: u32) -> ReleaseRetryAction {
-    assert!(attempt >= 1, "attempt counter must be 1-based");
-    assert!(attempt <= COMPLETE_ATTEMPTS, "attempt counter must stay within COMPLETE_ATTEMPTS");
+fn release_retry_action(
+    status: &tonic::Status,
+    attempt: u32,
+    elapsed: std::time::Duration,
+) -> ReleaseRetryAction {
     match status.code() {
         tonic::Code::FailedPrecondition
         | tonic::Code::InvalidArgument
         | tonic::Code::Unauthenticated
         | tonic::Code::PermissionDenied
         | tonic::Code::Unimplemented => ReleaseRetryAction::Stop,
-        _ if attempt < COMPLETE_ATTEMPTS => {
-            ReleaseRetryAction::RetryAfterBackoff(COMPLETE_BACKOFF * attempt)
+        _ => match report_retry_delay(attempt, elapsed) {
+            Some(delay) => ReleaseRetryAction::RetryAfterBackoff(delay),
+            None => ReleaseRetryAction::Stop,
         },
-        _ => ReleaseRetryAction::Stop,
     }
 }
 
@@ -4668,7 +5099,8 @@ async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i
     assert!(job_id > 0);
     assert!(lease_id > 0);
     let message = crate::proto::ReleaseLeaseRequest { job_id, lease_id };
-    for attempt in 1..=COMPLETE_ATTEMPTS {
+    let started = tokio::time::Instant::now();
+    for attempt in 1..=REPORT_ATTEMPTS {
         let mut request = tonic::Request::new(message);
         request.set_timeout(crate::agent::RPC_TIMEOUT);
         match context.client.clone().release_lease(request).await {
@@ -4691,7 +5123,7 @@ async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i
                 }
                 return;
             },
-            Err(status) => match release_retry_action(&status, attempt) {
+            Err(status) => match release_retry_action(&status, attempt, started.elapsed()) {
                 ReleaseRetryAction::RetryAfterBackoff(delay) => {
                     tracing::warn!(attempt, %status, "releasing the job's lease failed");
                     tokio::time::sleep(delay).await;
@@ -4727,7 +5159,7 @@ async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i
             },
         }
     }
-    unreachable!("release loop terminates within COMPLETE_ATTEMPTS iterations");
+    unreachable!("release loop terminates within REPORT_ATTEMPTS iterations");
 }
 
 fn cache_push_target(assignment: crate::proto::LeasedJobAssignment) -> Option<String> {
@@ -4995,6 +5427,94 @@ mod tests {
     }
 
     #[test]
+    fn step_artifact_rules_follow_the_step_outcome() {
+        let rules: Vec<crate::config::ArtifactUploadSpec> = [
+            crate::config::StepWhenStatus::OnSuccess,
+            crate::config::StepWhenStatus::OnFailure,
+            crate::config::StepWhenStatus::Always,
+        ]
+        .into_iter()
+        .map(|when| crate::config::ArtifactUploadSpec { name: None, paths: Vec::new(), when })
+        .collect();
+        let selected = |ending: &crate::job::Ending| -> Vec<crate::config::StepWhenStatus> {
+            crate::job::step_artifact_rules_for(ending, &rules)
+                .into_iter()
+                .map(|rule| rule.when)
+                .collect()
+        };
+        let success =
+            crate::job::exited(std::os::unix::process::ExitStatusExt::from_raw(0), "true", "1s");
+        let timeout = std::time::Duration::from_mins(1);
+        assert_eq!(
+            selected(&success),
+            [crate::config::StepWhenStatus::OnSuccess, crate::config::StepWhenStatus::Always,]
+        );
+        for failure in [
+            crate::job::failed(Some(1), String::new()),
+            crate::job::stopped(crate::process::StopCause::TimedOut, timeout),
+        ] {
+            assert_eq!(
+                selected(&failure),
+                [crate::config::StepWhenStatus::OnFailure, crate::config::StepWhenStatus::Always,]
+            );
+        }
+        for ending in [
+            crate::job::infra_failed(String::new()),
+            crate::job::stopped(crate::process::StopCause::Cancelled, timeout),
+        ] {
+            assert_eq!(selected(&ending), Vec::new());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn artifact_uploads_outlive_the_step_deadline_but_not_a_cancelled_lease() {
+        let (logs, _receiver) = crate::upload::channel();
+        let success =
+            || crate::job::exited(std::os::unix::process::ExitStatusExt::from_raw(0), "true", "1s");
+        let timed_out = || {
+            crate::job::stopped(
+                crate::process::StopCause::TimedOut,
+                std::time::Duration::from_mins(1),
+            )
+        };
+        let expired = |keeper| {
+            crate::process::Stopper::new(
+                tokio_util::sync::CancellationToken::new(),
+                tokio::time::Instant::now(),
+                keeper,
+            )
+        };
+
+        let mut stopper = expired(tokio::spawn(std::future::pending()));
+        assert_eq!(stopper.wait().await, crate::process::StopCause::TimedOut);
+        let slow = async {
+            tokio::time::sleep(std::time::Duration::from_mins(1)).await;
+            Ok(())
+        };
+        let kept = crate::job::finish_step_artifacts(slow, timed_out(), &logs, &mut stopper).await;
+        assert_eq!(kept, timed_out());
+
+        let hung = std::future::pending();
+        let late = crate::job::finish_step_artifacts(hung, success(), &logs, &mut stopper).await;
+        assert!(matches!(
+            late,
+            crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(_))
+        ));
+
+        for (ending, expected) in [
+            (success(), crate::job::Ending::Abandon(crate::process::StopCause::Cancelled)),
+            (timed_out(), timed_out()),
+        ] {
+            let keeper = tokio::spawn(async { crate::process::StopCause::Cancelled });
+            let mut stopper = expired(keeper);
+            let hung = std::future::pending();
+            let cancelled =
+                crate::job::finish_step_artifacts(hung, ending, &logs, &mut stopper).await;
+            assert_eq!(cancelled, expected);
+        }
+    }
+
+    #[test]
     fn abandons_on_cancel_lease_loss_and_shutdown_but_reports_a_timeout() {
         let timeout = std::time::Duration::from_mins(90);
         for cause in [
@@ -5034,10 +5554,99 @@ mod tests {
         assert_eq!(start.elapsed(), ttl);
     }
 
+    const SERVER_RESTART: std::time::Duration = std::time::Duration::from_secs(100);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_starts_and_renews_through_a_server_restart() {
+        let ttl = crate::options::LEASE_TTL_DEFAULT;
+        let start = tokio::time::Instant::now();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let answer = |cancel_requested| {
+            if start.elapsed() < SERVER_RESTART {
+                return Err(tonic::Status::unavailable("connection refused"));
+            }
+            Ok(tonic::Response::new(crate::proto::RenewLeaseResponse {
+                lease_expires_at: None,
+                cancel_requested,
+            }))
+        };
+
+        let started = crate::job::start_lease(async |_| answer(false), 1, 1, ttl, &shutdown).await;
+        assert_eq!(started, Ok(()));
+        assert!(start.elapsed() <= SERVER_RESTART + crate::job::RENEW_EVERY_MAX);
+
+        let start = tokio::time::Instant::now();
+        let cause = crate::job::keep_lease(
+            async |_| {
+                if start.elapsed() < SERVER_RESTART {
+                    return Err(tonic::Status::unavailable("connection refused"));
+                }
+                answer(true)
+            },
+            1,
+            1,
+            ttl,
+        )
+        .await;
+        assert_eq!(cause, crate::process::StopCause::Cancelled);
+        assert!(start.elapsed() <= SERVER_RESTART + crate::job::RENEW_EVERY_MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn starting_a_lease_gives_up_when_the_lease_expires() {
+        let ttl = crate::options::LEASE_TTL_DEFAULT;
+        let start = tokio::time::Instant::now();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let started = crate::job::start_lease(
+            async |_| Err(tonic::Status::unavailable("connection refused")),
+            1,
+            1,
+            ttl,
+            &shutdown,
+        )
+        .await;
+        assert_eq!(started, Err(crate::process::StopCause::LeaseLost));
+        assert_eq!(start.elapsed(), ttl);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn starting_a_lease_stops_at_expiry_even_with_a_pending_request() {
+        let ttl = crate::options::LEASE_TTL_DEFAULT;
+        let start = tokio::time::Instant::now();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let started =
+            crate::job::start_lease(async |_| std::future::pending().await, 1, 1, ttl, &shutdown)
+                .await;
+        assert_eq!(started, Err(crate::process::StopCause::LeaseLost));
+        assert_eq!(start.elapsed(), ttl);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outcome_reaches_a_server_that_restarts_and_gives_up_within_the_window() {
+        let start = tokio::time::Instant::now();
+        let outcome = || {
+            crate::proto::complete_job_request::Outcome::Succeeded(
+                crate::proto::JobSucceededInput { summary_markdown: None },
+            )
+        };
+        let restarting =
+            MockJobBackend { down_until: Some(start + SERVER_RESTART), ..Default::default() };
+        assert!(crate::job::complete(&restarting, 1, 1, outcome(), None, None).await);
+        assert!(start.elapsed() <= SERVER_RESTART + crate::job::REPORT_BACKOFF_MAX);
+
+        let start = tokio::time::Instant::now();
+        let gone = MockJobBackend {
+            down_until: Some(start + crate::options::LEASE_TTL_DEFAULT),
+            ..Default::default()
+        };
+        assert!(!crate::job::complete(&gone, 1, 1, outcome(), None, None).await);
+        assert!(start.elapsed() <= crate::job::REPORT_WINDOW);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn lease_renewal_recovers_from_two_conflicts_before_expiry() {
         let ttl = crate::options::LEASE_TTL_DEFAULT;
-        let every = ttl / crate::job::RENEWS_PER_TTL;
+        let every = crate::job::renew_every(ttl);
         let start = tokio::time::Instant::now();
         let mut attempts = Vec::new();
         let cause = crate::job::keep_lease(
@@ -5588,27 +6197,36 @@ mod tests {
     fn complete_retry_action_strips_rejected_stats_once_and_stops_on_permanent_errors() {
         let invalid = tonic::Status::invalid_argument("stats.log_bytes_lost out of range");
         assert_eq!(
-            crate::job::complete_retry_action(&invalid, true, 1),
+            crate::job::complete_retry_action(&invalid, true, 1, std::time::Duration::ZERO),
             crate::job::CompleteRetryAction::RetryWithoutStats,
         );
         assert_eq!(
-            crate::job::complete_retry_action(&invalid, false, 1),
+            crate::job::complete_retry_action(&invalid, false, 1, std::time::Duration::ZERO),
             crate::job::CompleteRetryAction::Stop,
         );
 
         let stale = tonic::Status::failed_precondition("stale lease");
         assert_eq!(
-            crate::job::complete_retry_action(&stale, true, 1),
+            crate::job::complete_retry_action(&stale, true, 1, std::time::Duration::ZERO),
             crate::job::CompleteRetryAction::Stop,
         );
 
         let transient = tonic::Status::unavailable("server restarting");
         assert_eq!(
-            crate::job::complete_retry_action(&transient, true, 1),
-            crate::job::CompleteRetryAction::RetryAfterBackoff(crate::job::COMPLETE_BACKOFF),
+            crate::job::complete_retry_action(&transient, true, 1, std::time::Duration::ZERO),
+            crate::job::CompleteRetryAction::RetryAfterBackoff(crate::job::REPORT_BACKOFF),
         );
         assert_eq!(
-            crate::job::complete_retry_action(&transient, false, crate::job::COMPLETE_ATTEMPTS),
+            crate::job::complete_retry_action(
+                &transient,
+                false,
+                crate::job::REPORT_ATTEMPTS,
+                std::time::Duration::ZERO
+            ),
+            crate::job::CompleteRetryAction::Stop,
+        );
+        assert_eq!(
+            crate::job::complete_retry_action(&transient, false, 1, crate::job::REPORT_WINDOW),
             crate::job::CompleteRetryAction::Stop,
         );
     }
@@ -5800,6 +6418,7 @@ mod tests {
         completed: std::sync::Arc<std::sync::Mutex<Vec<crate::proto::CompleteJobRequest>>>,
         flake_reports:
             std::sync::Arc<std::sync::Mutex<Vec<crate::proto::ReportRunFlakeChecksRequest>>>,
+        down_until: Option<tokio::time::Instant>,
     }
 
     impl MockJobBackend {
@@ -5856,7 +6475,13 @@ mod tests {
             request: crate::proto::CompleteJobRequest,
         ) -> impl std::future::Future<Output = crate::job::CompleteResult> + Send {
             self.completed.lock().unwrap().push(request);
-            std::future::ready(Ok(crate::proto::CompleteJobResponse { job: None, run: None }))
+            std::future::ready(
+                if self.down_until.is_some_and(|up| tokio::time::Instant::now() < up) {
+                    Err(tonic::Status::unavailable("connection refused"))
+                } else {
+                    Ok(crate::proto::CompleteJobResponse { job: None, run: None })
+                },
+            )
         }
 
         fn send_report_run_flake_checks(
@@ -6042,6 +6667,7 @@ mod tests {
                 finished_at: None,
                 updated_at: None,
                 root_flake_has_x86_64_linux_checks,
+                public_id: None,
             }),
             lease_id,
             lease_expires_at: None,
@@ -6459,6 +7085,7 @@ mod tests {
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         let job = crate::proto::Job {
             id: 20,
@@ -6816,6 +7443,7 @@ mod tests {
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         let job = crate::proto::Job {
             id: 30,
@@ -7010,6 +7638,7 @@ command = \"true\"
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         assert!(crate::job::run_context_from_proto(&bad_run).is_err());
 
@@ -7132,19 +7761,28 @@ command = \"true\"
             tonic::Code::Unimplemented,
         ] {
             assert_eq!(
-                crate::job::release_retry_action(&tonic::Status::new(code, "permanent"), 1),
+                crate::job::release_retry_action(
+                    &tonic::Status::new(code, "permanent"),
+                    1,
+                    std::time::Duration::ZERO
+                ),
                 crate::job::ReleaseRetryAction::Stop,
                 "{code:?}"
             );
         }
         assert_eq!(
-            crate::job::release_retry_action(&tonic::Status::unavailable("restarting"), 1),
-            crate::job::ReleaseRetryAction::RetryAfterBackoff(crate::job::COMPLETE_BACKOFF)
+            crate::job::release_retry_action(
+                &tonic::Status::unavailable("restarting"),
+                1,
+                std::time::Duration::ZERO
+            ),
+            crate::job::ReleaseRetryAction::RetryAfterBackoff(crate::job::REPORT_BACKOFF)
         );
         assert_eq!(
             crate::job::release_retry_action(
                 &tonic::Status::unavailable("restarting"),
-                crate::job::COMPLETE_ATTEMPTS,
+                crate::job::REPORT_ATTEMPTS,
+                std::time::Duration::ZERO,
             ),
             crate::job::ReleaseRetryAction::Stop
         );
@@ -7515,6 +8153,7 @@ command = \"true\"
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         let job = crate::proto::Job {
             id: 1,
@@ -8286,6 +8925,44 @@ command = \"true\"
     }
 
     #[test]
+    fn never_started_job_fails_with_the_kubernetes_reason_in_its_summary() {
+        let job = crate::proto::Job {
+            id: 1,
+            kind: i32::from(crate::proto::JobKind::Fuzz),
+            spec_json: r#"{"target":"totp_codes","image":"ghcr.io/lorenzolfm/garimpo-fuzz:main",
+                "binary":"/targets/totp_codes"}"#
+                .to_owned(),
+            ..Default::default()
+        };
+        let run = crate::proto::Run {
+            id: 1,
+            project_id: 1,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..Default::default()
+        };
+        let project =
+            crate::proto::Project { id: 1, slug: "garimpo".to_owned(), ..Default::default() };
+        let parsed = crate::job::parse_batch_job_spec(&job, &run, &project, 1).unwrap();
+        let block = runner::StartBlock::new("ImagePullBackOff", Some("401 Unauthorized"));
+
+        let ending =
+            crate::job::never_started(&parsed.spec, std::time::Duration::from_secs(122), &block);
+
+        assert_eq!(
+            summary(&ending),
+            (
+                "failed",
+                None,
+                concat!(
+                    "Fuzz target `totp_codes` never started, gave up after 2m 02s: ",
+                    "ImagePullBackOff: 401 Unauthorized",
+                )
+                .to_owned(),
+            ),
+        );
+    }
+
+    #[test]
     fn fuzz_spec_rejects_zero_limits_and_derives_distinct_run_ids_and_retry_codes() {
         let project =
             crate::proto::Project { id: 7, slug: "fuzzdemo".to_owned(), ..Default::default() };
@@ -8331,18 +9008,27 @@ command = \"true\"
         assert!(!retry_id.is_nil());
 
         assert_eq!(
-            crate::job::upload_artifact_retry_action(&tonic::Status::already_exists("dup"), 1),
+            crate::job::upload_artifact_retry_action(
+                &tonic::Status::already_exists("dup"),
+                1,
+                std::time::Duration::ZERO
+            ),
             crate::job::CompleteRetryAction::Stop,
         );
         assert_eq!(
             crate::job::upload_artifact_retry_action(
                 &tonic::Status::resource_exhausted("too big"),
                 1,
+                std::time::Duration::ZERO
             ),
             crate::job::CompleteRetryAction::Stop,
         );
         assert!(matches!(
-            crate::job::upload_artifact_retry_action(&tonic::Status::unavailable("down"), 1),
+            crate::job::upload_artifact_retry_action(
+                &tonic::Status::unavailable("down"),
+                1,
+                std::time::Duration::ZERO
+            ),
             crate::job::CompleteRetryAction::RetryAfterBackoff(_),
         ));
     }
