@@ -1896,4 +1896,69 @@ command = "echo DEPLOY=$DEPLOY_TOKEN"
         assert!(report.contains("[PASS] step safe"));
         assert!(!report.contains("deploy"));
     }
+
+    #[test]
+    fn validate_config_and_run_local_handle_matrix_groups_and_single_instances() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-matrix-cli").unwrap();
+        let ci_toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "test"
+env = { PROFILE = "{matrix.profile}" }
+command = "echo RUN={matrix.profile}"
+[steps.matrix]
+profile = ["debug", "release"]
+
+[[steps]]
+name = "publish"
+needs = ["test"]
+command = "echo PUBLISH"
+"#;
+        let config_path = temp.path().join("ci.toml");
+        std::fs::write(&config_path, ci_toml).unwrap();
+
+        let validate_cmd =
+            crate::Command::parse(["validate-config", config_path.to_str().unwrap()]).unwrap();
+        let mut validate_out = Vec::new();
+        crate::run(&validate_cmd, &mut validate_out).unwrap();
+        let validate_text = String::from_utf8(validate_out).unwrap();
+        assert!(validate_text.contains("steps: 3"), "{validate_text}");
+        assert!(validate_text.contains("  - test/debug"), "{validate_text}");
+        assert!(validate_text.contains("  - test/release"), "{validate_text}");
+        assert!(validate_text.contains("  - publish"), "{validate_text}");
+
+        let group_parsed =
+            crate::Command::parse(["run-local", temp.path().to_str().unwrap(), "--step", "test"])
+                .unwrap();
+        let crate::Command::RunLocal(group_args) = group_parsed else {
+            panic!("expected RunLocal");
+        };
+        let group_sink = crate::logs::TerminalLogSink::new(Vec::new());
+        let mut group_out = Vec::new();
+        crate::run_local_with_sink(&group_args, &mut group_out, &group_sink).unwrap();
+        let group_report = String::from_utf8(group_out).unwrap();
+        assert!(group_report.contains("[PASS] step test/debug"), "{group_report}");
+        assert!(group_report.contains("[PASS] step test/release"), "{group_report}");
+        assert!(!group_report.contains("publish"), "{group_report}");
+
+        let single_parsed = crate::Command::parse([
+            "run-local",
+            temp.path().to_str().unwrap(),
+            "--step",
+            "test/debug",
+        ])
+        .unwrap();
+        let crate::Command::RunLocal(single_args) = single_parsed else {
+            panic!("expected RunLocal");
+        };
+        let single_sink = crate::logs::TerminalLogSink::new(Vec::new());
+        let mut single_out = Vec::new();
+        crate::run_local_with_sink(&single_args, &mut single_out, &single_sink).unwrap();
+        let single_report = String::from_utf8(single_out).unwrap();
+        assert!(single_report.contains("[PASS] step test/debug"), "{single_report}");
+        assert!(!single_report.contains("test/release"), "{single_report}");
+        assert!(!single_report.contains("publish"), "{single_report}");
+    }
 }
