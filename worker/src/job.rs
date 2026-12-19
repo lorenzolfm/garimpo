@@ -3045,6 +3045,13 @@ fn plan_eval_jobs(
                 "ci.toml step `{step_name}` collides with a flake check or eval job name"
             ));
         }
+        if let Some(group) = &step.group
+            && seen_names.contains(group.as_str())
+        {
+            return Err(format!(
+                "ci.toml matrix step `{group}` collides with a flake check or eval job name"
+            ));
+        }
 
         let mut depends_on = Vec::with_capacity(step.needs.len());
         for dep in &step.needs {
@@ -7714,6 +7721,19 @@ command = \"true\"
         )
         .unwrap();
         assert!(crate::job::plan_eval_jobs(&eval_job, &[], &bad_label_cfg, &ctx).is_err());
+
+        let mut clippy_nix = reserved_nix;
+        clippy_nix[0].job_name = "clippy".to_owned();
+        let group_cfg = crate::config::CiConfig::parse_toml(
+            "[[steps]]\nname = \"clippy\"\ncommand = \"true\"\n[steps.matrix]\nos = [\"a\"]\n",
+        )
+        .unwrap();
+        assert!(crate::job::plan_eval_jobs(&eval_job, &[], &group_cfg, &ctx).is_ok());
+        let Err(error) = crate::job::plan_eval_jobs(&eval_job, &clippy_nix, &group_cfg, &ctx)
+        else {
+            panic!("expected matrix group collision");
+        };
+        assert!(error.contains("matrix step `clippy` collides"), "{error}");
     }
 
     #[tokio::test]
@@ -9376,5 +9396,261 @@ command = \"true\"
         let items = parsed["annotations"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["path"], "src/whole.rs");
+    }
+
+    #[test]
+    fn plans_eval_jobs_for_matrix_steps_with_arch_routing_and_fan_in_limits() {
+        let eval_job = crate::proto::Job {
+            id: 1,
+            run_id: 1,
+            name: "nix-eval".to_owned(),
+            kind: i32::from(crate::proto::JobKind::NixEval),
+            depends_on: Vec::new(),
+            required_arch: i32::from(crate::proto::WorkerArch::X8664),
+            required_labels: vec!["homelab-2".to_owned()],
+            spec_json: "{}".to_owned(),
+            state: i32::from(crate::proto::JobState::Running),
+            attempt: 1,
+            max_attempts: 1,
+            worker_id: Some(1),
+            lease_id: 1,
+            lease_expires_at: None,
+            github_check_run_id: None,
+            summary_markdown: None,
+            exit_code: None,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            public_id: None,
+        };
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "test"
+arch = "{matrix.arch}"
+labels = ["tier-{matrix.profile}"]
+command = "echo {matrix.arch}-{matrix.profile}"
+[steps.matrix]
+arch = ["x86_64-linux", "aarch64-linux", "aarch64-darwin"]
+profile = ["debug", "release"]
+exclude = [{ arch = "aarch64-darwin", profile = "release" }]
+
+[[steps]]
+name = "publish"
+needs = ["test"]
+command = "echo publish"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let planned = crate::job::plan_eval_jobs(
+            &eval_job,
+            &[],
+            &config,
+            &crate::config::RunContext::push("refs/heads/main"),
+        )
+        .unwrap();
+        assert_eq!(planned.step_count, 6);
+        assert_eq!(planned.jobs.len(), 6);
+
+        let x86_debug = planned.jobs.iter().find(|j| j.name == "test/x86_64-linux/debug").unwrap();
+        assert_eq!(
+            x86_debug.required_arch,
+            Some(crate::proto::WorkerArchInput {
+                arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+            })
+        );
+        assert_eq!(x86_debug.required_labels, vec!["homelab-2", "tier-debug"]);
+
+        let darwin_debug =
+            planned.jobs.iter().find(|j| j.name == "test/aarch64-darwin/debug").unwrap();
+        assert_eq!(
+            darwin_debug.required_arch,
+            Some(crate::proto::WorkerArchInput {
+                arch: Some(crate::proto::worker_arch_input::Arch::Aarch64(())),
+            })
+        );
+
+        let publish = planned.jobs.iter().find(|j| j.name == "publish").unwrap();
+        assert_eq!(
+            publish.depends_on,
+            vec![
+                "test/x86_64-linux/debug",
+                "test/x86_64-linux/release",
+                "test/aarch64-linux/debug",
+                "test/aarch64-linux/release",
+                "test/aarch64-darwin/debug",
+            ]
+        );
+
+        let mut wide_values = Vec::with_capacity(crate::job::JOB_DEPENDENCIES_MAX + 1);
+        for i in 0..=crate::job::JOB_DEPENDENCIES_MAX {
+            wide_values.push(format!("\"v{i}\""));
+        }
+        let wide_toml = format!(
+            "[nix]\nenabled = false\n\n[[steps]]\nname = \"fan\"\ncommand = \"true\"\n\
+             [steps.matrix]\nid = [{}]\n\n[[steps]]\nname = \"join\"\nneeds = [\"fan\"]\n\
+             command = \"true\"\n",
+            wide_values.join(", "),
+        );
+        let wide_cfg = crate::config::CiConfig::parse_toml(&wide_toml).unwrap();
+        let Err(err) = crate::job::plan_eval_jobs(
+            &eval_job,
+            &[],
+            &wide_cfg,
+            &crate::config::RunContext::push("refs/heads/main"),
+        ) else {
+            panic!("expected fan-in limit error");
+        };
+        assert!(err.contains("exceeding maximum"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn executes_expanded_matrix_ci_toml_step_with_interpolated_env_and_command() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-matrix-step-{}", uuid::Uuid::new_v4()));
+        let root = scratch.join("origin");
+        let author = scratch.join("author");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(root.join("lorenzolfm")).unwrap();
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        git(&author, &["config", "user.email", "test@example.com"]);
+        git(&author, &["config", "user.name", "Test"]);
+
+        let host = crate::HostInfo::detect().unwrap().nix_system();
+        let ci_toml = format!(
+            "[nix]\nenabled = false\n\n[[steps]]\nname = \"matrix-echo\"\n\
+             arch = \"{{matrix.arch}}\"\n\
+             env = {{ PROFILE = \"{{matrix.profile}}\" }}\n\
+             command = \"printf 'RUN=%s:%s\\n' \\\"{{matrix.arch}}\\\" \\\"$PROFILE\\\"\"\n\
+             [steps.matrix]\narch = [\"{host}\"]\nprofile = [\"debug\", \"release\"]\n"
+        );
+        std::fs::write(author.join("ci.toml"), ci_toml).unwrap();
+        git(&author, &["add", "ci.toml"]);
+        git(&author, &["commit", "--quiet", "-m", "add matrix ci.toml"]);
+        let head_sha = git(&author, &["rev-parse", "HEAD"]);
+
+        let bare = root.join("lorenzolfm/garimpo.git");
+        git(
+            &scratch,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+        );
+        git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+        let context = test_context(
+            &scratch,
+            format!("file://{}", root.display()),
+            "nix".to_owned(),
+            "nix-eval-jobs".to_owned(),
+        );
+        let project = crate::proto::Project {
+            id: 1,
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: Some(100),
+            installation_id: Some(200),
+            visibility: i32::from(crate::proto::ProjectVisibility::Private),
+            mode: i32::from(crate::proto::ProjectMode::Gate),
+            trust_policy: None,
+            default_labels: vec!["homelab-2".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            created_at: None,
+            updated_at: None,
+            managed_in_git: true,
+            last_run_has_x86_64_linux_checks: None,
+            cache_name: None,
+            default_branch: "main".to_owned(),
+            config_sync_error: None,
+            config_sync_error_at: None,
+        };
+        let run = crate::proto::Run {
+            id: 10,
+            project_id: 1,
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha,
+            base_sha: None,
+            pr_number: None,
+            actor: "lorenzolfm".to_owned(),
+            state: i32::from(crate::proto::RunState::Running),
+            cancel_reason: None,
+            superseded_by_run_id: None,
+            version: 1,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            priority: i32::from(crate::proto::RunPriority::High),
+            root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
+        };
+        let expanded_step = format!("matrix-echo/{host}/release");
+        let job = crate::proto::Job {
+            id: 21,
+            run_id: 10,
+            name: expanded_step.clone(),
+            kind: i32::from(crate::proto::JobKind::Step),
+            depends_on: Vec::new(),
+            required_arch: i32::from(crate::proto::WorkerArch::X8664),
+            required_labels: vec!["homelab-2".to_owned()],
+            spec_json: serde_json::json!({ "ci_toml_step": expanded_step }).to_string(),
+            state: i32::from(crate::proto::JobState::Running),
+            attempt: 1,
+            max_attempts: 1,
+            worker_id: Some(1),
+            lease_id: 1,
+            lease_expires_at: None,
+            github_check_run_id: None,
+            summary_markdown: None,
+            exit_code: None,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            public_id: None,
+        };
+        let assignment = crate::proto::LeasedJobAssignment {
+            job: Some(job.clone()),
+            run: Some(run),
+            project: Some(project),
+            lease_id: 1,
+            lease_expires_at: None,
+            secrets: Vec::new(),
+            clone_token: None,
+            cache_push_name: None,
+            cache_substituter: None,
+            cache_push_branches: Vec::new(),
+            log_positions: true,
+        };
+
+        let job_scratch = context.jobs_dir.join("matrix-release");
+        let (logs, mut receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let (ending, _stats) = crate::job::execute(
+            &context,
+            &assignment,
+            None,
+            &job,
+            &job_scratch,
+            &logs,
+            &mut stopper,
+        )
+        .await;
+        drop(logs);
+        let mut log_bytes = Vec::new();
+        while let Some((_, bytes)) = receiver.recv().await {
+            log_bytes.extend_from_slice(&bytes);
+        }
+        let log_text = String::from_utf8(log_bytes).unwrap();
+        assert_eq!(summary(&ending).0, "succeeded", "{log_text}");
+        assert!(log_text.contains(&format!("RUN={host}:release")), "{log_text}");
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 }
