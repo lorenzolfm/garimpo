@@ -987,16 +987,11 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::NonNegativeSmallint;
-    use super::sql_types::NonNegativeInteger;
 
     job_test_reports (job_id, attempt) {
         job_id -> Int8,
         attempt -> NonNegativeSmallint,
         report_json -> Jsonb,
-        passed_count -> NonNegativeInteger,
-        failed_count -> NonNegativeInteger,
-        errored_count -> NonNegativeInteger,
-        skipped_count -> NonNegativeInteger,
         updated_at -> Timestamptz,
     }
 }

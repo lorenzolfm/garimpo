@@ -2376,7 +2376,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const RERUN_JOB_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const WATCH_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const STREAM_JOB_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CREATE_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -3244,10 +3244,16 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .for_job(job_id, attempt)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
-        let junit = features::junit::get_job_test_report(&self.state.database, job_id, attempt)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?
-            .map(proto_junit_test_report);
+        let junit =
+            match features::junit::get_job_test_report(&self.state.database, job_id, attempt)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                features::junit::GetJobTestReportOutcome::Found(report) => {
+                    Some(proto_junit_test_report(*report))
+                },
+                features::junit::GetJobTestReportOutcome::NotFound => None,
+            };
         let report =
             (!suites.is_empty() || junit.is_some()).then(|| crate::proto::JobTestTimings {
                 attempt: request.attempt,

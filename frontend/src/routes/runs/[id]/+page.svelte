@@ -1413,7 +1413,9 @@
           {/if}
           {#if selectedJob.finishedAt && report?.attempt === selectedJob.attempt}
             {#if reportHasContent(report.junit)}
-              <TestReport report={report.junit} />
+              {#key `${selectedJob.id}:${report.attempt}`}
+                <TestReport report={report.junit} />
+              {/key}
             {/if}
             {#if report.suites.length > 0}
               <TestTimings suites={report.suites} />

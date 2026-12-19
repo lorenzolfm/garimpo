@@ -4,6 +4,7 @@ use tracing::Instrument as _;
 
 const ARTIFACT_UPLOAD_CHUNK_BYTES: usize = 65_536;
 const ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const JUNIT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const FUZZ_SUMMARY_JSON_BYTES_MAX: usize = 65_536;
 const CRASH_METADATA_JSON_BYTES_MAX: usize = 32_768;
 const DEFAULT_BATCH_CPU_MILLICORES: u32 = 1_000;
@@ -3876,12 +3877,13 @@ async fn execute_step(
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
     }
-    if !junit_reports.is_empty()
-        && matches!(end, crate::process::StepEnd::Exited { .. })
-        && job.id > 0
-        && lease_id > 0
-    {
-        upload_step_junit_reports(context, job, lease_id, &source, &junit_reports, logs).await;
+    if !junit_reports.is_empty() && matches!(end, crate::process::StepEnd::Exited { .. }) {
+        let upload =
+            upload_step_junit_reports(context, job, lease_id, &source, junit_reports, logs);
+        if tokio::time::timeout(JUNIT_UPLOAD_TIMEOUT, upload).await.is_err() {
+            let seconds = JUNIT_UPLOAD_TIMEOUT.as_secs();
+            logs.system(&format!("junit: stopped uploading reports after {seconds}s")).await;
+        }
     }
     let elapsed = elapsed_text(build_elapsed);
     let ending = match end {
@@ -3956,16 +3958,25 @@ async fn upload_step_junit_reports(
     job: &crate::proto::Job,
     lease_id: i64,
     workspace_root: &std::path::Path,
-    patterns: &[crate::config::JunitReportPattern],
+    patterns: Vec<crate::config::JunitReportPattern>,
     logs: &crate::upload::Sender,
 ) {
-    let collection = crate::junit::collect_junit_files(workspace_root, patterns);
+    let root = workspace_root.to_path_buf();
+    let collected =
+        tokio::task::spawn_blocking(move || crate::junit::collect_junit_files(&root, &patterns))
+            .await;
+    let collection = match collected {
+        Ok(collection) => collection,
+        Err(error) => {
+            logs.system(&format!("junit: report collection failed: {error}")).await;
+            return;
+        },
+    };
     for warning in &collection.warnings {
         logs.system(&format!("junit: {warning}")).await;
     }
     for file in &collection.files {
         let metadata_json = serde_json::json!({
-            "attempt": job.attempt,
             "source_path": file.relative_path,
         })
         .to_string();

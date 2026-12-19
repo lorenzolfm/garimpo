@@ -1142,11 +1142,13 @@ pub fn check_run_output_header(
         database::queries::ci_runs::JobLifecycle::Failed {
             exit_code, summary_markdown, ..
         } => {
-            let junit_report = context.test_report_json.as_ref().and_then(|value| {
-                serde_json::from_value::<artifacts::junit::JunitTestReport>(value.clone())
-                    .ok()
-                    .filter(|report| report.total_tests() > 0)
-            });
+            let junit_report = context
+                .test_report_json
+                .as_ref()
+                .and_then(|stored| {
+                    crate::junit::decode_test_report(context.job.id, context.job.attempt, stored)
+                })
+                .filter(|report| report.total_tests() > 0);
             let title = if let Some(report) = junit_report
                 .as_ref()
                 .filter(|report| report.failed.saturating_add(report.errored) > 0)
@@ -1308,25 +1310,16 @@ fn format_junit_check_summary(
     report: &artifacts::junit::JunitTestReport,
     base_summary: &str,
 ) -> String {
-    use std::fmt::Write as _;
-
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
+    let mut lines = vec![format!(
         "Tests: {} passed, {} failed, {} errored, {} skipped",
         report.passed, report.failed, report.errored, report.skipped
-    );
+    )];
     if !report.failures.is_empty() {
-        out.push_str("\nFailing tests:\n");
+        lines.extend([String::new(), "Failing tests:".to_owned()]);
         let shown = report.failures.len().min(crate::junit::GITHUB_CHECK_FAILING_TESTS_MAX);
         for failure in &report.failures[..shown] {
-            let label = match failure.classname.as_deref() {
-                Some(classname) if !classname.is_empty() && classname != failure.name => {
-                    format!("{classname}::{}", failure.name)
-                },
-                _ => failure.name.clone(),
-            };
-            let _ = writeln!(out, "- `{label}`");
+            let name = sentinel::render::code(&strip_ansi(&failure.display_name()));
+            lines.push(format!("- {name}"));
         }
         let omitted = report
             .failures
@@ -1334,14 +1327,13 @@ fn format_junit_check_summary(
             .saturating_sub(shown)
             .saturating_add(usize::try_from(report.truncated_failures).unwrap_or(usize::MAX));
         if omitted > 0 {
-            let _ = writeln!(out, "- ... and {omitted} more failing tests");
+            lines.push(format!("- ... and {omitted} more failing tests"));
         }
     }
     if !base_summary.is_empty() {
-        out.push('\n');
-        out.push_str(base_summary);
+        lines.extend([String::new(), base_summary.to_owned()]);
     }
-    out
+    lines.join("\n")
 }
 
 #[must_use]
@@ -3595,7 +3587,11 @@ mod tests {
             .map(|idx| artifacts::junit::JunitTestFailure {
                 suite: "unit".to_owned(),
                 classname: Some("auth".to_owned()),
-                name: format!("test_case_{idx}"),
+                name: if idx == 1 {
+                    "bad`\n# @team".to_owned()
+                } else {
+                    format!("test_case_{idx}")
+                },
                 kind: artifacts::junit::JunitFailureKind::Failure,
                 duration_ms: Some(15),
                 message: Some("assertion failed".to_owned()),
@@ -3623,6 +3619,7 @@ mod tests {
             "summary: {junit_summary}"
         );
         assert!(junit_summary.contains("`auth::test_case_0`"), "summary: {junit_summary}");
+        assert!(junit_summary.contains("- ``auth::bad` # @team``\n"), "summary: {junit_summary}");
         assert!(junit_summary.contains("`auth::test_case_9`"), "summary: {junit_summary}");
         assert!(!junit_summary.contains("`auth::test_case_10`"), "summary: {junit_summary}");
         assert!(junit_summary.contains("... and 2 more failing tests"), "summary: {junit_summary}");

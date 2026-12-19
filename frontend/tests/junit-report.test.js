@@ -83,6 +83,10 @@ describe("test-report helpers", () => {
       "auth::tests::rejects",
     );
     assert.equal(
+      testReport.formatFailureDisplayName(makeFailure({ classname: "setup", name: "setup" })),
+      "setup",
+    );
+    assert.equal(
       testReport.formatFailureDisplayName(makeFailure({ classname: undefined, name: "bare_test" })),
       "bare_test",
     );

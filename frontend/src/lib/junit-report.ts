@@ -22,7 +22,7 @@ export function formatTestDuration(ms: number | undefined): string | null {
 export function formatFailureDisplayName(failure: JunitTestFailure): string {
   const classname = failure.classname?.trim();
   const name = failure.name.trim();
-  if (!classname) {
+  if (!classname || name === classname) {
     return name;
   }
   if (name.startsWith(`${classname}::`) || name.startsWith(`${classname}.`)) {

@@ -39,6 +39,15 @@ pub struct JunitSuiteSummary {
     pub duration_ms: Option<u32>,
 }
 
+impl JunitSuiteSummary {
+    const fn total_tests(&self) -> u32 {
+        self.passed
+            .saturating_add(self.failed)
+            .saturating_add(self.errored)
+            .saturating_add(self.skipped)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct JunitTestFailure {
     pub suite: String,
@@ -56,6 +65,23 @@ pub struct JunitTestFailure {
     pub trace_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_public_id: Option<String>,
+}
+
+impl JunitTestFailure {
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        match self.classname.as_deref() {
+            Some(classname) if !name_includes_classname(&self.name, classname) => {
+                format!("{classname}::{}", self.name)
+            },
+            _ => self.name.clone(),
+        }
+    }
+}
+
+fn name_includes_classname(name: &str, classname: &str) -> bool {
+    name.strip_prefix(classname)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("::") || rest.starts_with('.'))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -103,33 +129,56 @@ impl JunitTestReport {
         }
     }
 
+    pub fn set_artifact_public_id(&mut self, artifact_public_id: &str) {
+        for failure in &mut self.failures {
+            failure.artifact_public_id = Some(artifact_public_id.to_owned());
+        }
+    }
+
+    fn push_suite(&mut self, suite: JunitSuiteSummary) {
+        if self.suites.len() < JUNIT_SUITES_MAX {
+            self.suites.push(suite);
+        } else {
+            self.push_warning(&format!(
+                "Only the first {JUNIT_SUITES_MAX} suites are listed; totals include every suite."
+            ));
+        }
+        assert!(self.suites.len() <= JUNIT_SUITES_MAX);
+    }
+
+    fn push_failure(&mut self, failure: JunitTestFailure) {
+        if self.failures.len() < JUNIT_FAILURES_PER_JOB_MAX {
+            self.failures.push(failure);
+        } else {
+            self.truncated_failures = self.truncated_failures.saturating_add(1);
+        }
+        assert!(self.failures.len() <= JUNIT_FAILURES_PER_JOB_MAX);
+    }
+
     pub fn merge_from(&mut self, other: Self) {
         self.passed = self.passed.saturating_add(other.passed);
         self.failed = self.failed.saturating_add(other.failed);
         self.errored = self.errored.saturating_add(other.errored);
         self.skipped = self.skipped.saturating_add(other.skipped);
-        self.duration_ms = match (self.duration_ms, other.duration_ms) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        self.duration_ms = sum_durations_ms(self.duration_ms, other.duration_ms);
         for suite in other.suites {
-            if self.suites.len() < JUNIT_SUITES_MAX {
-                self.suites.push(suite);
-            }
+            self.push_suite(suite);
         }
         self.truncated_failures = self.truncated_failures.saturating_add(other.truncated_failures);
         for failure in other.failures {
-            if self.failures.len() < JUNIT_FAILURES_PER_JOB_MAX {
-                self.failures.push(failure);
-            } else {
-                self.truncated_failures = self.truncated_failures.saturating_add(1);
-            }
+            self.push_failure(failure);
         }
         for warning in other.warnings {
             self.push_warning(&warning);
         }
+    }
+}
+
+fn sum_durations_ms(left: Option<u32>, right: Option<u32>) -> Option<u32> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.saturating_add(right)),
+        (Some(known), None) | (None, Some(known)) => Some(known),
+        (None, None) => None,
     }
 }
 
@@ -166,10 +215,7 @@ impl std::fmt::Display for JunitParseError {
 
 impl std::error::Error for JunitParseError {}
 
-pub fn parse_junit_xml(
-    bytes: &[u8],
-    artifact_public_id: Option<&str>,
-) -> Result<JunitTestReport, JunitParseError> {
+pub fn parse_junit_xml(bytes: &[u8]) -> Result<JunitTestReport, JunitParseError> {
     if bytes.len() > JUNIT_XML_BYTES_MAX {
         return Err(JunitParseError::TooLarge {
             bytes: bytes.len(),
@@ -178,50 +224,10 @@ pub fn parse_junit_xml(
     }
     let text = std::str::from_utf8(bytes).map_err(|_| JunitParseError::InvalidUtf8)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    if contains_disallowed_declaration(text) {
-        return Err(JunitParseError::EntityExpansionDisallowed);
+    if text.contains('\0') {
+        return Err(JunitParseError::MalformedXml("document contains a NUL character".to_owned()));
     }
-
-    let mut parser = XmlParser::new(text, artifact_public_id);
-    parser.parse()
-}
-
-fn contains_disallowed_declaration(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    let mut index = 0;
-    while index + 9 <= bytes.len() {
-        if bytes[index] == b'<' && bytes[index + 1] == b'!' {
-            if bytes[index..].starts_with(b"<![CDATA[") {
-                if let Some(end) = find_subslice(&bytes[index + 9..], b"]]>") {
-                    index += 9 + end + 3;
-                    continue;
-                }
-                return false;
-            }
-            if bytes[index..].starts_with(b"<!--") {
-                if let Some(end) = find_subslice(&bytes[index + 4..], b"-->") {
-                    index += 4 + end + 3;
-                    continue;
-                }
-                return false;
-            }
-            let tail = &bytes[index + 2..];
-            if starts_with_ignore_ascii_case(tail, b"DOCTYPE")
-                || starts_with_ignore_ascii_case(tail, b"ENTITY")
-            {
-                return true;
-            }
-        }
-        index += 1;
-    }
-    false
-}
-
-fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
-    if haystack.len() < needle.len() {
-        return false;
-    }
-    haystack[..needle.len()].eq_ignore_ascii_case(needle)
+    XmlParser::new(text).parse()
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -244,13 +250,13 @@ struct SuiteBuilder {
     observed_errored: u32,
     observed_skipped: u32,
     saw_testcase: bool,
-    child_duration_ms: u32,
-    saw_child_duration: bool,
+    saw_nested_suite: bool,
+    child_duration_ms: Option<u32>,
 }
 
 impl SuiteBuilder {
     fn finish(self) -> JunitSuiteSummary {
-        let (passed, failed, errored, skipped) = if self.saw_testcase {
+        let (passed, failed, errored, skipped) = if self.saw_testcase || self.saw_nested_suite {
             (
                 self.observed_passed,
                 self.observed_failed,
@@ -266,8 +272,7 @@ impl SuiteBuilder {
             let passed = total.saturating_sub(non_passed);
             (passed, failed, errored, skipped)
         };
-        let duration_ms =
-            self.duration_ms.or_else(|| self.saw_child_duration.then_some(self.child_duration_ms));
+        let duration_ms = self.duration_ms.or(self.child_duration_ms);
         JunitSuiteSummary { name: self.name, passed, failed, errored, skipped, duration_ms }
     }
 }
@@ -295,6 +300,22 @@ struct FailureCapture {
     trace_truncated: bool,
 }
 
+impl FailureCapture {
+    fn absorb(&mut self, later: Self) {
+        let detail = if later.trace.trim().is_empty() { later.message } else { Some(later.trace) };
+        for chunk in ["\n\n", detail.as_deref().unwrap_or_default()] {
+            append_bounded_utf8(
+                &mut self.trace,
+                chunk,
+                JUNIT_TRACE_BYTES_MAX,
+                &mut self.trace_truncated,
+            );
+        }
+        self.trace_truncated |= later.trace_truncated;
+        assert!(self.trace.len() <= JUNIT_TRACE_BYTES_MAX);
+    }
+}
+
 #[derive(Debug)]
 enum StackFrame {
     Testsuites,
@@ -309,7 +330,6 @@ struct XmlParser<'a> {
     input: &'a str,
     bytes: &'a [u8],
     pos: usize,
-    artifact_public_id: Option<&'a str>,
     stack: Vec<(String, StackFrame)>,
     report: JunitTestReport,
     saw_root: bool,
@@ -317,12 +337,11 @@ struct XmlParser<'a> {
 }
 
 impl<'a> XmlParser<'a> {
-    fn new(input: &'a str, artifact_public_id: Option<&'a str>) -> Self {
+    fn new(input: &'a str) -> Self {
         Self {
             input,
             bytes: input.as_bytes(),
             pos: 0,
-            artifact_public_id,
             stack: Vec::new(),
             report: JunitTestReport::default(),
             saw_root: false,
@@ -547,8 +566,8 @@ impl<'a> XmlParser<'a> {
                     observed_errored: 0,
                     observed_skipped: 0,
                     saw_testcase: false,
-                    child_duration_ms: 0,
-                    saw_child_duration: false,
+                    saw_nested_suite: false,
+                    child_duration_ms: None,
                 })
             },
             "testcase" => {
@@ -615,97 +634,69 @@ impl<'a> XmlParser<'a> {
             },
             StackFrame::FailureNode(capture) => {
                 if let Some((_, StackFrame::Testcase(testcase))) = self.stack.last_mut() {
-                    testcase.outcome = TestcaseOutcome::Failed(capture);
-                }
-            },
-            StackFrame::Testcase(testcase) => {
-                let suite_name = self.nearest_suite_name();
-                if let Some(suite) = self.nearest_suite_mut() {
-                    suite.saw_testcase = true;
-                    if let Some(ms) = testcase.duration_ms {
-                        suite.child_duration_ms = suite.child_duration_ms.saturating_add(ms);
-                        suite.saw_child_duration = true;
-                    }
-                    match testcase.outcome {
-                        TestcaseOutcome::Passed => {
-                            suite.observed_passed = suite.observed_passed.saturating_add(1);
-                        },
-                        TestcaseOutcome::Skipped => {
-                            suite.observed_skipped = suite.observed_skipped.saturating_add(1);
-                        },
-                        TestcaseOutcome::Failed(FailureCapture {
-                            kind,
-                            message,
-                            trace,
-                            trace_truncated,
-                        }) => {
-                            match kind {
-                                JunitFailureKind::Failure => {
-                                    suite.observed_failed = suite.observed_failed.saturating_add(1);
-                                },
-                                JunitFailureKind::Error => {
-                                    suite.observed_errored =
-                                        suite.observed_errored.saturating_add(1);
-                                },
-                            }
-                            let trimmed_trace = trace.trim();
-                            let trace_opt =
-                                (!trimmed_trace.is_empty()).then(|| trimmed_trace.to_owned());
-                            if self.report.failures.len() < JUNIT_FAILURES_PER_JOB_MAX {
-                                self.report.failures.push(JunitTestFailure {
-                                    suite: suite_name,
-                                    classname: testcase.classname,
-                                    name: testcase.name,
-                                    kind,
-                                    duration_ms: testcase.duration_ms,
-                                    message,
-                                    trace: trace_opt,
-                                    trace_truncated,
-                                    artifact_public_id: self
-                                        .artifact_public_id
-                                        .map(ToOwned::to_owned),
-                                });
-                            } else {
-                                self.report.truncated_failures =
-                                    self.report.truncated_failures.saturating_add(1);
-                            }
-                        },
+                    if let TestcaseOutcome::Failed(first) = &mut testcase.outcome {
+                        first.absorb(capture);
+                    } else {
+                        testcase.outcome = TestcaseOutcome::Failed(capture);
                     }
                 }
             },
-            StackFrame::Testsuite(suite_builder) => {
-                let summary = suite_builder.finish();
-                let suite_total = summary
-                    .passed
-                    .saturating_add(summary.failed)
-                    .saturating_add(summary.errored)
-                    .saturating_add(summary.skipped);
-                let is_empty_wrapper =
-                    suite_total == 0 && !self.report.suites.is_empty() && self.stack.is_empty();
-                if !is_empty_wrapper {
-                    self.report.passed = self.report.passed.saturating_add(summary.passed);
-                    self.report.failed = self.report.failed.saturating_add(summary.failed);
-                    self.report.errored = self.report.errored.saturating_add(summary.errored);
-                    self.report.skipped = self.report.skipped.saturating_add(summary.skipped);
-                    if let Some(ms) = summary.duration_ms {
-                        self.report.duration_ms =
-                            Some(self.report.duration_ms.unwrap_or(0).saturating_add(ms));
-                    }
-                    if self.report.suites.len() < JUNIT_SUITES_MAX {
-                        self.report.suites.push(summary);
-                    }
-                }
-            },
+            StackFrame::Testcase(testcase) => self.finish_testcase(testcase),
+            StackFrame::Testsuite(suite) => self.finish_testsuite(suite),
         }
     }
 
-    fn nearest_suite_name(&self) -> String {
-        for (_, frame) in self.stack.iter().rev() {
-            if let StackFrame::Testsuite(suite) = frame {
-                return suite.name.clone();
-            }
+    fn finish_testcase(&mut self, testcase: TestcaseBuilder) {
+        let Some(suite) = self.nearest_suite_mut() else {
+            self.report.push_warning("Ignored a <testcase> outside any <testsuite>.");
+            return;
+        };
+        suite.saw_testcase = true;
+        suite.child_duration_ms = sum_durations_ms(suite.child_duration_ms, testcase.duration_ms);
+        let observed = match &testcase.outcome {
+            TestcaseOutcome::Passed => &mut suite.observed_passed,
+            TestcaseOutcome::Skipped => &mut suite.observed_skipped,
+            TestcaseOutcome::Failed(capture) => match capture.kind {
+                JunitFailureKind::Failure => &mut suite.observed_failed,
+                JunitFailureKind::Error => &mut suite.observed_errored,
+            },
+        };
+        *observed = observed.saturating_add(1);
+        if let TestcaseOutcome::Failed(capture) = testcase.outcome {
+            let suite_name = suite.name.clone();
+            let trace = capture.trace.trim();
+            self.report.push_failure(JunitTestFailure {
+                suite: suite_name,
+                classname: testcase.classname,
+                name: testcase.name,
+                kind: capture.kind,
+                duration_ms: testcase.duration_ms,
+                message: capture.message,
+                trace: (!trace.is_empty()).then(|| trace.to_owned()),
+                trace_truncated: capture.trace_truncated,
+                artifact_public_id: None,
+            });
         }
-        "default".to_owned()
+    }
+
+    fn finish_testsuite(&mut self, suite: SuiteBuilder) {
+        let wraps_suites = suite.saw_nested_suite;
+        let summary = suite.finish();
+        if let Some(parent) = self.nearest_suite_mut() {
+            parent.saw_nested_suite = true;
+            parent.child_duration_ms =
+                sum_durations_ms(parent.child_duration_ms, summary.duration_ms);
+        } else {
+            self.report.duration_ms =
+                sum_durations_ms(self.report.duration_ms, summary.duration_ms);
+        }
+        self.report.passed = self.report.passed.saturating_add(summary.passed);
+        self.report.failed = self.report.failed.saturating_add(summary.failed);
+        self.report.errored = self.report.errored.saturating_add(summary.errored);
+        self.report.skipped = self.report.skipped.saturating_add(summary.skipped);
+        if summary.total_tests() > 0 || !wraps_suites {
+            self.report.push_suite(summary);
+        }
     }
 
     fn nearest_suite_mut(&mut self) -> Option<&mut SuiteBuilder> {
@@ -829,7 +820,7 @@ fn decode_xml_entities(raw: &str) -> Result<String, JunitParseError> {
                 .map_err(|_| {
                     JunitParseError::MalformedXml(format!("invalid character reference &{entity};"))
                 })?;
-                let ch = char::from_u32(code).ok_or_else(|| {
+                let ch = char::from_u32(code).filter(|ch| *ch != '\0').ok_or_else(|| {
                     JunitParseError::MalformedXml(format!("invalid Unicode code point &{entity};"))
                 })?;
                 out.push(ch);
@@ -895,7 +886,7 @@ thread 'auth::rejects_expired_token' panicked at src/auth.rs:42:9:
   </testsuite>
 </testsuites>"#;
 
-        let report = crate::junit::parse_junit_xml(xml.as_bytes(), Some("art-123")).unwrap();
+        let report = crate::junit::parse_junit_xml(xml.as_bytes()).unwrap();
         assert_eq!(report.passed, 1);
         assert_eq!(report.failed, 1);
         assert_eq!(report.errored, 0);
@@ -912,7 +903,8 @@ thread 'auth::rejects_expired_token' panicked at src/auth.rs:42:9:
         assert_eq!(failure.message.as_deref(), Some("assertion `left == right` failed"));
         assert!(failure.trace.as_deref().unwrap().contains("right: 401"));
         assert!(!failure.trace_truncated);
-        assert_eq!(failure.artifact_public_id.as_deref(), Some("art-123"));
+        assert_eq!(failure.artifact_public_id, None);
+        assert_eq!(failure.display_name(), "garimpo::unit::auth::rejects_expired_token");
     }
 
     #[test]
@@ -931,7 +923,7 @@ RuntimeError: <boom>]]></error>
   </testcase>
 </testsuite>"#;
 
-        let report = crate::junit::parse_junit_xml(pytest_xml.as_bytes(), None).unwrap();
+        let report = crate::junit::parse_junit_xml(pytest_xml.as_bytes()).unwrap();
         assert_eq!(report.passed, 1);
         assert_eq!(report.failed, 1);
         assert_eq!(report.errored, 1);
@@ -952,7 +944,7 @@ RuntimeError: <boom>]]></error>
             "<testsuite name=\"jest\"><testcase name=\"renders\"><failure \
              message=\"boom\">{long_trace}</failure></testcase></testsuite>"
         );
-        let report = crate::junit::parse_junit_xml(xml.as_bytes(), None).unwrap();
+        let report = crate::junit::parse_junit_xml(xml.as_bytes()).unwrap();
         assert_eq!(report.failures.len(), 1);
         assert!(report.failures[0].trace_truncated);
         assert_eq!(
@@ -967,7 +959,7 @@ RuntimeError: <boom>]]></error>
 <!DOCTYPE foo [ <!ENTITY lol "lol"> ]>
 <testsuite name="x"><testcase name="a"/></testsuite>"#;
         assert_eq!(
-            crate::junit::parse_junit_xml(xxe.as_bytes(), None),
+            crate::junit::parse_junit_xml(xxe.as_bytes()),
             Err(crate::junit::JunitParseError::EntityExpansionDisallowed)
         );
 
@@ -976,7 +968,7 @@ RuntimeError: <boom>]]></error>
             "<failure>&custom;</failure></testcase></testsuite>"
         );
         assert_eq!(
-            crate::junit::parse_junit_xml(custom_entity.as_bytes(), None),
+            crate::junit::parse_junit_xml(custom_entity.as_bytes()),
             Err(crate::junit::JunitParseError::EntityExpansionDisallowed)
         );
     }
@@ -984,11 +976,11 @@ RuntimeError: <boom>]]></error>
     #[test]
     fn rejects_malformed_and_unexpected_root_xml() {
         assert!(matches!(
-            crate::junit::parse_junit_xml(b"<html><body>nope</body></html>", None),
+            crate::junit::parse_junit_xml(b"<html><body>nope</body></html>"),
             Err(crate::junit::JunitParseError::UnexpectedRoot(_))
         ));
         assert!(matches!(
-            crate::junit::parse_junit_xml(b"<testsuite name=\"a\"><testcase name=\"b\">", None),
+            crate::junit::parse_junit_xml(b"<testsuite name=\"a\"><testcase name=\"b\">"),
             Err(crate::junit::JunitParseError::MalformedXml(_))
         ));
     }
@@ -1000,12 +992,12 @@ RuntimeError: <boom>]]></error>
             "<testsuite name=\"a\" time=\"0.100\"><testcase name=\"t1\"/>",
             "<testcase name=\"t2\"><failure message=\"f1\"/></testcase></testsuite>"
         );
-        let a = crate::junit::parse_junit_xml(xml_a.as_bytes(), None).unwrap();
+        let a = crate::junit::parse_junit_xml(xml_a.as_bytes()).unwrap();
         let xml_b = concat!(
             "<testsuite name=\"b\" time=\"0.250\">",
             "<testcase name=\"t3\"><error message=\"e1\"/></testcase></testsuite>"
         );
-        let b = crate::junit::parse_junit_xml(xml_b.as_bytes(), None).unwrap();
+        let b = crate::junit::parse_junit_xml(xml_b.as_bytes()).unwrap();
         combined.merge_from(a);
         combined.merge_from(b);
         assert_eq!(combined.passed, 1);
@@ -1014,5 +1006,63 @@ RuntimeError: <boom>]]></error>
         assert_eq!(combined.duration_ms, Some(350));
         assert_eq!(combined.suites.len(), 2);
         assert_eq!(combined.failures.len(), 2);
+    }
+
+    #[test]
+    fn counts_nested_suites_once() {
+        let xml = concat!(
+            "<testsuites><testsuite name=\"all\" tests=\"3\" failures=\"1\" time=\"0.600\">",
+            "<testsuite name=\"A\" tests=\"2\" failures=\"1\" time=\"0.400\">",
+            "<testcase name=\"a1\"/><testcase name=\"a2\"><failure message=\"no\"/></testcase>",
+            "</testsuite>",
+            "<testsuite name=\"B\" tests=\"1\" time=\"0.200\"><testcase name=\"b1\"/></testsuite>",
+            "</testsuite></testsuites>"
+        );
+        let report = crate::junit::parse_junit_xml(xml.as_bytes()).unwrap();
+        assert_eq!((report.passed, report.failed), (2, 1));
+        assert_eq!(report.duration_ms, Some(600));
+        let names: Vec<&str> = report.suites.iter().map(|suite| suite.name.as_str()).collect();
+        assert_eq!(names, ["A", "B"]);
+    }
+
+    #[test]
+    fn keeps_every_failure_of_one_testcase() {
+        let xml = concat!(
+            "<testsuite name=\"gtest\"><testcase name=\"t\">",
+            "<failure message=\"first\">at a.cc:1</failure>",
+            "<failure message=\"second\">at b.cc:2</failure>",
+            "<error message=\"third\"/>",
+            "</testcase></testsuite>"
+        );
+        let report = crate::junit::parse_junit_xml(xml.as_bytes()).unwrap();
+        assert_eq!((report.failed, report.errored), (1, 0));
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].message.as_deref(), Some("first"));
+        assert_eq!(report.failures[0].trace.as_deref(), Some("at a.cc:1\n\nat b.cc:2\n\nthird"));
+    }
+
+    #[test]
+    fn rejects_nul_characters_that_jsonb_cannot_store() {
+        for xml in [
+            "<testsuite name=\"x\"><testcase name=\"a&#0;b\"/></testsuite>",
+            "<testsuite name=\"x\"><testcase name=\"a&#x0;b\"/></testsuite>",
+            "<testsuite name=\"x\"><testcase name=\"a\0b\"/></testsuite>",
+        ] {
+            assert!(matches!(
+                crate::junit::parse_junit_xml(xml.as_bytes()),
+                Err(crate::junit::JunitParseError::MalformedXml(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn warns_about_omitted_suites_and_testcases() {
+        let suite_count = crate::junit::JUNIT_SUITES_MAX + 1;
+        let suites = "<testsuite name=\"s\"><testcase name=\"t\"/></testsuite>".repeat(suite_count);
+        let xml = format!("<testsuites><testcase name=\"orphan\"/>{suites}</testsuites>");
+        let report = crate::junit::parse_junit_xml(xml.as_bytes()).unwrap();
+        assert_eq!(usize::try_from(report.passed).unwrap(), suite_count);
+        assert_eq!(report.suites.len(), crate::junit::JUNIT_SUITES_MAX);
+        assert_eq!(report.warnings.len(), 2, "{:?}", report.warnings);
     }
 }

@@ -676,60 +676,28 @@ pub async fn record_job_artifact_for_lease(
             return Ok(UploadJobArtifactOutcome::DigestMismatch);
         }
     }
-    let artifact_kind = input.kind;
-    let job_id = input.job_id;
-    let relative_path = input.relative_path.clone();
-    let metadata_attempt = crate::junit::extract_attempt_from_metadata(&input.metadata_json);
-    let junit_payload = (artifact_kind == database::types::ArtifactKind::JunitReport)
-        .then(|| payload.clone())
-        .flatten();
+    let junit_report = payload
+        .as_deref()
+        .filter(|_| input.kind == database::types::ArtifactKind::JunitReport)
+        .map(|bytes| crate::junit::parse_junit_artifact(&input.relative_path, bytes));
     let outcome = pool
         .write(async move |connection| {
-            database::queries::runs::record_job_artifact_for_lease(
+            let outcome = database::queries::runs::record_job_artifact_for_lease(
                 connection,
                 worker_id,
                 lease_id,
                 &input,
                 payload.as_deref(),
             )
-            .await
+            .await?;
+            if let database::queries::runs::RecordJobArtifactOutcome::Created(row) = &outcome
+                && let Some(report) = &junit_report
+            {
+                crate::junit::merge_leased_job_test_report(connection, row, report.clone()).await?;
+            }
+            Ok(outcome)
         })
         .await?;
-    if let database::queries::runs::RecordJobArtifactOutcome::Created(ref row) = outcome
-        && artifact_kind == database::types::ArtifactKind::JunitReport
-        && let Some(bytes) = junit_payload.as_deref()
-    {
-        let attempt = match metadata_attempt {
-            Some(attempt) => Some(attempt),
-            None => pool
-                .read(async move |connection| {
-                    database::queries::ci_runs::get_job_current_attempt(connection, job_id).await
-                })
-                .await
-                .ok()
-                .flatten(),
-        };
-        if let Some(attempt) = attempt {
-            let public_id = row.public_id.to_string();
-            if let Err(error) = crate::junit::ingest_junit_artifact(
-                pool,
-                job_id,
-                attempt,
-                &relative_path,
-                &public_id,
-                bytes,
-            )
-            .await
-            {
-                tracing::warn!(
-                    job_id = *job_id,
-                    attempt = *attempt,
-                    %error,
-                    "failed to persist parsed JUnit test report"
-                );
-            }
-        }
-    }
     Ok(match outcome {
         database::queries::runs::RecordJobArtifactOutcome::Created(row) => {
             UploadJobArtifactOutcome::Created(row)

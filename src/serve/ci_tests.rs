@@ -416,6 +416,32 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .unwrap()
         .into_inner();
     assert_eq!(logged.chunks_accepted, 1);
+    let junit_xml = b"<testsuite name=\"lib\"><testcase name=\"slow_on_pr\"/></testsuite>".to_vec();
+    let junit_metadata = crate::proto::UploadJobArtifactMetadata {
+        job_id,
+        lease_id,
+        kind: Some(crate::proto::ArtifactKindInput {
+            kind: Some(crate::proto::artifact_kind_input::Kind::JunitReport(())),
+        }),
+        relative_path: "junit/attempt-1/junit.xml".to_owned(),
+        size_bytes: u64::try_from(junit_xml.len()).unwrap(),
+        sha256: <sha2::Sha256 as sha2::Digest>::digest(&junit_xml).to_vec(),
+        metadata_json: "{}".to_owned(),
+        has_payload: true,
+    };
+    worker_client
+        .upload_job_artifact(bearer_request(
+            tokio_stream::iter(
+                [
+                    crate::proto::upload_job_artifact_request::Payload::Metadata(junit_metadata),
+                    crate::proto::upload_job_artifact_request::Payload::Chunk(junit_xml),
+                ]
+                .map(|payload| crate::proto::UploadJobArtifactRequest { payload: Some(payload) }),
+            ),
+            &bearer,
+        ))
+        .await
+        .unwrap();
     let finished = worker_client
         .complete_job(bearer_request(
             crate::proto::CompleteJobRequest {
@@ -444,6 +470,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     assert_eq!(suite.slowest[1].main_ms, Some(1000));
     assert_eq!(suite.last.as_ref().unwrap().name, "lib other");
     assert_eq!(suite.last.as_ref().unwrap().alone_ms, None);
+    assert_eq!(report.junit.unwrap().passed, 1);
 
     control
         .revoke_worker(crate::proto::RevokeWorkerRequest { worker_id: worker.id })

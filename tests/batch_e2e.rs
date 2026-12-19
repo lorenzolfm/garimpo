@@ -233,24 +233,10 @@ fn histogram_points(
         .collect()
 }
 
-#[tokio::test]
-async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_old_worker() {
-    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
-    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
-    let meters =
-        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
-    opentelemetry::global::set_meter_provider(meters.clone());
-
-    let test_database = database::testing::test_database().await;
-    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
-    let pool =
-        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
-            .unwrap();
-    let cipher = std::sync::Arc::new(seal::testing::cipher());
-
+async fn upsert_elo_project(pool: &database::Pool) -> Box<database::queries::ci_projects::Project> {
     let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
         features::ci_projects::upsert_project(
-            &pool,
+            pool,
             &database::queries::ci_projects::UpsertProjectInput {
                 slug: database::types::ProjectSlug::try_from("elo").unwrap(),
                 github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
@@ -279,65 +265,85 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
     else {
         panic!("project upsert must succeed");
     };
+    project
+}
 
-    let pair_worker = |name: &'static str| {
-        let pool = pool.clone();
-        async move {
-            let issued = features::ci_workers::create_pairing_token(
-                &pool,
-                &database::types::ci::Labels::empty(),
-                None,
-                database::queries::ci_workers::PairingTokenTtl::try_new(
-                    std::time::Duration::from_secs(600),
-                )
-                .unwrap(),
-            )
-            .await
+async fn pair_nix_worker(
+    pool: &database::Pool,
+    name: &str,
+) -> database::queries::ci_workers::Worker {
+    let issued = features::ci_workers::create_pairing_token(
+        pool,
+        &database::types::ci::Labels::empty(),
+        None,
+        database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
+            600,
+        ))
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } =
+        features::ci_workers::pair_worker(
+            pool,
+            issued.token.as_str(),
+            database::types::WorkerName::try_from(name).unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(8).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(16_384).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(50_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                false,
+                false,
+            ),
+            database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+            true,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("worker pairing must succeed");
+    };
+    worker
+}
+
+fn nix_step_job(name: &str) -> database::queries::ci_runs::NewJobSpec {
+    let job_name = database::types::JobName::try_from(name).unwrap();
+    database::queries::ci_runs::NewJobSpec {
+        name: job_name.clone(),
+        kind: database::types::JobKind::Step,
+        depends_on: database::types::ci::JobDependencies::parse(Vec::new(), &job_name).unwrap(),
+        required_arch: database::types::WorkerArch::X86_64,
+        required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+        spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+        max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_old_worker() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
             .unwrap();
-            let features::ci_workers::PairOutcome::Paired { worker, .. } =
-                features::ci_workers::pair_worker(
-                    &pool,
-                    issued.token.as_str(),
-                    database::types::WorkerName::try_from(name).unwrap(),
-                    database::types::ci::WorkerTarget::X86_64Linux,
-                    database::queries::ci_workers::WorkerHardware {
-                        cpu_cores: database::types::PositiveInteger::try_from(8).unwrap(),
-                        memory_mib: database::types::PositiveInteger::try_from(16_384).unwrap(),
-                        disk_free_mib: database::types::NonNegativeBigint::try_from(50_000)
-                            .unwrap(),
-                    },
-                    database::types::ci::WorkerCapabilities::new(
-                        database::types::ci::NixCapability::Available { eval_jobs: true },
-                        false,
-                        false,
-                    ),
-                    database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
-                    database::types::ci::MaxConcurrency::try_new(2).unwrap(),
-                    true,
-                )
-                .await
-                .unwrap()
-            else {
-                panic!("worker pairing must succeed");
-            };
-            worker
-        }
-    };
-    let modern_worker = pair_worker("desktop-1").await;
-    let old_worker = pair_worker("old-macbook").await;
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
 
-    let make_job = |name: &str| {
-        let job_name = database::types::JobName::try_from(name).unwrap();
-        database::queries::ci_runs::NewJobSpec {
-            name: job_name.clone(),
-            kind: database::types::JobKind::Step,
-            depends_on: database::types::ci::JobDependencies::parse(Vec::new(), &job_name).unwrap(),
-            required_arch: database::types::WorkerArch::X86_64,
-            required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
-            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
-            max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
-        }
-    };
+    let project = upsert_elo_project(&pool).await;
+
+    let modern_worker = pair_nix_worker(&pool, "desktop-1").await;
+    let old_worker = pair_nix_worker(&pool, "old-macbook").await;
+
     let database::queries::ci_runs::CreateRunOutcome::Created(_) = features::ci_runs::trigger_run(
         &pool,
         &database::queries::ci_runs::CreateRunInput {
@@ -347,7 +353,7 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
             head_sha: database::types::Commit::try_from("0123456789abcdef0123456789abcdef01234567")
                 .unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
-            jobs: vec![make_job("nix-check"), make_job("legacy-check")],
+            jobs: vec![nix_step_job("nix-check"), nix_step_job("legacy-check")],
         },
     )
     .await
@@ -548,4 +554,109 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
             1_024,
         )])
     );
+}
+
+#[tokio::test]
+async fn junit_uploads_merge_once_into_the_leased_attempt_and_expire() {
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+            .unwrap();
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+    let project = upsert_elo_project(&pool).await;
+    let worker = pair_nix_worker(&pool, "desktop-1").await;
+    let triggered = features::ci_runs::trigger_run(
+        &pool,
+        &database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from("0123456789abcdef0123456789abcdef01234567")
+                .unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            jobs: vec![nix_step_job("unit")],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(triggered, database::queries::ci_runs::CreateRunOutcome::Created(_)));
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60)).unwrap();
+    let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, .. } =
+        features::ci_runs::lease_job(&pool, cipher, worker.id, ttl).await.unwrap()
+    else {
+        panic!("worker must lease the job");
+    };
+    let job_id = leased.job.id;
+    let attempt = leased.job.attempt;
+
+    let upload = async |relative_path: &str, payload: &[u8]| {
+        let input = database::queries::runs::NewJobArtifact {
+            job_id,
+            kind: database::types::ArtifactKind::JunitReport,
+            relative_path: relative_path.parse().unwrap(),
+            size_bytes: database::types::NonNegativeBigint::try_from(
+                i64::try_from(payload.len()).unwrap(),
+            )
+            .unwrap(),
+            sha256: database::types::Sha256Digest::try_from(
+                <sha2::Sha256 as sha2::Digest>::digest(payload).to_vec(),
+            )
+            .unwrap(),
+            metadata_json: serde_json::json!({ "attempt": 7 }),
+        };
+        database::within(
+            database::Budget::of(1),
+            features::runs::record_job_artifact_for_lease(
+                &pool,
+                worker.id,
+                leased.lease_id,
+                input,
+                Some(payload.to_vec()),
+            ),
+        )
+        .await
+        .unwrap()
+    };
+    let xml: &[u8] = b"<testsuite name=\"unit\"><testcase name=\"ok\"/>\
+        <testcase name=\"bad\"><failure message=\"no\"/></testcase></testsuite>";
+    let features::runs::UploadJobArtifactOutcome::Created(artifact) =
+        upload("junit/unit.xml", xml).await
+    else {
+        panic!("first upload must create the artifact");
+    };
+    assert!(matches!(
+        upload("junit/unit.xml", xml).await,
+        features::runs::UploadJobArtifactOutcome::AlreadyPresent(_)
+    ));
+    assert!(matches!(
+        upload("junit/broken.xml", b"<testsuite name=\"a&#0;\"/>").await,
+        features::runs::UploadJobArtifactOutcome::Created(_)
+    ));
+
+    let features::junit::GetJobTestReportOutcome::Found(report) =
+        features::junit::get_job_test_report(&pool, job_id, attempt).await.unwrap()
+    else {
+        panic!("the leased attempt must have a report");
+    };
+    assert_eq!((report.passed, report.failed), (1, 1));
+    assert_eq!(report.failures.len(), 1);
+    assert_eq!(report.failures[0].artifact_public_id, Some(artifact.public_id.to_string()));
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("junit/broken.xml"), "{:?}", report.warnings);
+    let claimed = database::types::NonNegativeSmallint::try_from(7).unwrap();
+    assert_ne!(attempt, claimed);
+    assert_eq!(
+        features::junit::get_job_test_report(&pool, job_id, claimed).await.unwrap(),
+        features::junit::GetJobTestReportOutcome::NotFound
+    );
+
+    let policy = artifacts::retention::RetentionPolicy::default();
+    let kept = features::batch::prune_expired_artifacts(&pool, policy).await.unwrap();
+    assert_eq!(kept.pruned_count, 0);
+    let expired =
+        artifacts::retention::RetentionPolicy { log_max_age: std::time::Duration::ZERO, ..policy };
+    let pruned = features::batch::prune_expired_artifacts(&pool, expired).await.unwrap();
+    assert_eq!(pruned.pruned_count, 2);
 }
