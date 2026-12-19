@@ -1,5 +1,6 @@
 pub mod annotations;
 pub mod batch;
+pub mod changed_files;
 pub mod config;
 pub mod init;
 pub mod junit;

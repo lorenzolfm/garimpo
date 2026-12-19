@@ -18,6 +18,7 @@ pub const MAX_STEP_ARTIFACTS: usize = 64;
 pub const MAX_ARTIFACT_PATHS: usize = 64;
 pub const MAX_STEP_ARTIFACT_DOWNLOADS: usize = 64;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 255;
+pub const MAX_WHEN_PATHS: usize = 64;
 
 const _: () = assert!(MAX_CONFIG_BYTES > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
@@ -25,6 +26,7 @@ const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS <= MAX_STEP_TIMEOUT_SECS);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS > 0);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS <= MAX_STEP_MAX_ATTEMPTS);
 const _: () = assert!(MAX_STEPS > 0);
+const _: () = assert!(MAX_WHEN_PATHS > 0);
 const _: () = assert!(MAX_STEPS <= MAX_MATRIX_COMBINATIONS);
 const _: () = assert!(MAX_MATRIX_DIMENSIONS > 0);
 const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
@@ -87,6 +89,8 @@ pub enum ConfigError {
     InvalidFlakeAttr { value: String, reason: &'static str },
     InvalidInstallable { value: String, reason: &'static str },
     InvalidBranchPattern { value: String, reason: &'static str },
+    InvalidWhenPaths { step: String, reason: &'static str },
+    InvalidWhenPath { step: String, value: String, reason: &'static str },
     InvalidArch(String),
     InvalidTimeout { step: String, secs: u32, max_secs: u32 },
     InvalidMaxAttempts { step: String, attempts: u32, max_attempts: u32 },
@@ -151,6 +155,12 @@ impl std::fmt::Display for ConfigError {
             },
             Self::InvalidBranchPattern { value, reason } => {
                 write!(f, "invalid branch pattern {value:?}: {reason}")
+            },
+            Self::InvalidWhenPaths { step, reason } => {
+                write!(f, "step {step:?} has invalid when.paths: {reason}")
+            },
+            Self::InvalidWhenPath { step, value, reason } => {
+                write!(f, "step {step:?} has invalid when.paths pattern {value:?}: {reason}")
             },
             Self::InvalidArch(value) => write!(f, "unsupported arch or system: {value:?}"),
             Self::InvalidTimeout { step, secs, max_secs } => {
@@ -519,6 +529,55 @@ impl std::fmt::Display for BranchPattern {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathFilter {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl PathFilter {
+    pub fn parse(step: &str, raw: &[String]) -> Result<Self, ConfigError> {
+        let invalid = |reason| ConfigError::InvalidWhenPaths { step: step.to_owned(), reason };
+        if raw.is_empty() || raw.len() > MAX_WHEN_PATHS {
+            return Err(invalid("must list 1..=64 patterns"));
+        }
+        let mut include = Vec::new();
+        let mut exclude = Vec::new();
+        for entry in raw {
+            let (pattern, patterns) = match entry.strip_prefix('!') {
+                Some(pattern) => (pattern, &mut exclude),
+                None => (entry.as_str(), &mut include),
+            };
+            let invalid_pattern = |reason| ConfigError::InvalidWhenPath {
+                step: step.to_owned(),
+                value: entry.clone(),
+                reason,
+            };
+            if pattern.trim() != pattern {
+                return Err(invalid_pattern("must not start or end with whitespace"));
+            }
+            if pattern.ends_with('/') {
+                return Err(invalid_pattern("must match files, so end a directory with '/**'"));
+            }
+            crate::step_artifacts::check_relative_path(pattern).map_err(invalid_pattern)?;
+            patterns.push(pattern.to_owned());
+        }
+        if include.is_empty() {
+            return Err(invalid("must list at least one pattern without '!'"));
+        }
+        assert_eq!(include.len() + exclude.len(), raw.len());
+        Ok(Self { include, exclude })
+    }
+
+    #[must_use]
+    pub fn matches_any(&self, files: &[String]) -> bool {
+        let any = |patterns: &[String], file: &str| {
+            patterns.iter().any(|pattern| crate::path_glob::matches(pattern, file))
+        };
+        files.iter().any(|file| any(&self.include, file) && !any(&self.exclude, file))
+    }
+}
+
 pub use project_config::glob_matches;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
@@ -728,6 +787,7 @@ pub struct StepCondition {
     pub branch: Vec<BranchPattern>,
     pub event: Vec<TriggerEvent>,
     pub status: StepWhenStatus,
+    pub paths: Option<PathFilter>,
 }
 
 impl StepCondition {
@@ -1640,7 +1700,11 @@ fn parse_step_config(
             for pattern in raw_when.branch {
                 branch.push(BranchPattern::parse(&pattern)?);
             }
-            StepCondition { branch, event: raw_when.event, status: raw_when.status }
+            let paths = match raw_when.paths {
+                Some(paths) => Some(PathFilter::parse(name.as_str(), &paths)?),
+                None => None,
+            };
+            StepCondition { branch, event: raw_when.event, status: raw_when.status, paths }
         },
         None => StepCondition::default(),
     };
@@ -2083,8 +2147,9 @@ impl RawStepConfig {
 
         let mut templates = Vec::new();
         templates.extend(needs);
-        if let Some(RawStepCondition { branch, event: _, status: _ }) = when {
+        if let Some(RawStepCondition { branch, event: _, status: _, paths }) = when {
             templates.extend(branch);
+            templates.extend(paths.iter_mut().flatten());
         }
         templates.extend(arch);
         templates.extend(labels);
@@ -2262,6 +2327,7 @@ struct RawStepCondition {
     event: Vec<TriggerEvent>,
     #[serde(default)]
     status: StepWhenStatus,
+    paths: Option<Vec<String>>,
 }
 
 #[derive(Clone, serde::Deserialize)]
@@ -3473,5 +3539,66 @@ channel = ["stable", "beta"]
         let matching: Vec<&str> =
             config.matching_steps(&context).iter().map(|step| step.name.as_str()).collect();
         assert_eq!(matching, vec!["release/beta"]);
+    }
+
+    #[test]
+    fn parses_when_paths_and_rejects_invalid_ones() {
+        let parse = |paths: &str| {
+            crate::config::CiConfig::parse_toml(&format!(
+                "[[steps]]\nname = \"ios\"\ncommand = \"true\"\nwhen.paths = {paths}\n"
+            ))
+        };
+        let config = parse(r#"["ios/**", "flake.*", "!**/*.md"]"#).unwrap();
+        let filter = config.steps[0].when.paths.as_ref().unwrap();
+        let matches = |path: &str| filter.matches_any(&[path.to_owned()]);
+        assert!(matches("ios/App/View.swift"));
+        assert!(matches("flake.lock"));
+        assert!(!matches("ios/README.md"));
+        assert!(!matches("core/flake.nix"));
+
+        for paths in ["[]", r#"["!docs/**"]"#] {
+            assert!(
+                matches!(parse(paths), Err(crate::config::ConfigError::InvalidWhenPaths { .. })),
+                "{paths}"
+            );
+        }
+        let too_many = vec!["\"a\""; crate::config::MAX_WHEN_PATHS + 1].join(", ");
+        assert!(matches!(
+            parse(&format!("[{too_many}]")),
+            Err(crate::config::ConfigError::InvalidWhenPaths { .. })
+        ));
+        for path in ["", "!", "/ios/**", "../ios/**", "ios//x", "./ios", "ios/", "! docs/**"] {
+            assert!(
+                matches!(
+                    parse(&format!("[\"ios/**\", \"{path}\"]")),
+                    Err(crate::config::ConfigError::InvalidWhenPath { .. })
+                ),
+                "{path}"
+            );
+        }
+        assert!(matches!(parse("\"ios/**\""), Err(crate::config::ConfigError::InvalidToml(_))));
+    }
+
+    #[test]
+    fn interpolates_matrix_when_paths() {
+        let config = crate::config::CiConfig::parse_toml(
+            r#"
+[[steps]]
+name = "app"
+command = "true"
+when.paths = ["apps/{matrix.app}/**"]
+[steps.matrix]
+app = ["ios", "web"]
+"#,
+        )
+        .unwrap();
+        let changed = ["apps/web/index.ts".to_owned()];
+        let selected: Vec<&str> = config
+            .steps
+            .iter()
+            .filter(|step| step.when.paths.as_ref().unwrap().matches_any(&changed))
+            .map(|step| step.name.as_str())
+            .collect();
+        assert_eq!(selected, ["app/web"]);
     }
 }

@@ -106,8 +106,8 @@ include = [{ arch = "x86_64-linux", profile = "bench" }]
 This creates `test/x86_64-linux/dev`, `test/x86_64-linux/release`, `test/aarch64-darwin/dev` and
 `test/x86_64-linux/bench`. Names list the values in alphabetical order of their keys. To choose the
 names yourself, put placeholders in `name`. Placeholders also work in `needs`, `when.branch`,
-`arch`, `labels`, `env` values, commands, the container `image`, `junit_reports`, `artifacts` and
-`download_artifacts`. In `download_artifacts`, `from` must name one step, not a whole matrix.
+`when.paths`, `arch`, `labels`, `env` values, commands, the container `image`, `junit_reports`,
+`artifacts` and `download_artifacts`. In `download_artifacts`, `from` must name one step, not a whole matrix.
 
 An `include` entry adds its extra keys to every combination that matches its dimension values. If
 none match, it adds a new combination. Use `needs = ["test"]` to wait for the whole matrix or
@@ -119,6 +119,31 @@ By default, `when.status = "on_success"` requires successful dependencies. Use `
 to run after at least one dependency fails, or `"always"` to run after all dependencies finish
 regardless of outcome. A skipped failure hook does not trigger another failure hook. Branch and
 event filters still apply to the step and its dependencies.
+
+Set `when.paths` to run a step only when certain files change:
+
+```toml
+[[steps]]
+name = "ios"
+labels = ["macbook"]
+command = "./scripts/ios.sh"
+when.paths = ["ios/**", "core/**/*.rs", "!**/*.md"]
+```
+
+The step runs if at least one changed file matches. Patterns are relative to the repository root and
+use the same wildcards as `junit_reports`, so write `ios/**` for everything in a directory. An entry
+that starts with `!` leaves files out, wherever it is in the list, and at least one entry must not
+start with `!`. Deleted files count, and a renamed file counts under its old and its new path.
+
+A pull request is compared with the merge base of its head and target branch, so changes made only
+on the target don't count. A push is compared with the previous tip. The step runs if there is
+nothing to compare with: a new branch or tag, a manual or scheduled run, a base commit that can't be
+fetched, or a run on your own machine with `garimpo-worker run-local`.
+
+Garimpo checks the paths while it plans the run, so a step that doesn't match never waits for a
+worker. It shows as skipped on the run page and in its GitHub check, and `garimpo / all` can still
+pass. Steps that need it are left out of the run, as they are for a step that `when.event` or
+`when.branch` filters out.
 
 Pushes and pull requests share one run and one set of GitHub checks per project and head commit.
 Use `garimpo / all` for the aggregate check. If a run fails, use the rerun button to retry it.
@@ -144,8 +169,9 @@ longer outage needs a new push. The App needs no extra permission.
 The first eligible delivery determines the ref, event filters and comparison base. History steps
 receive the PR target SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch or tag
 has no previous tip. If a push runs first, a later PR at that commit skips PR-only steps and
-keeps the push's base. This also applies to tags. A tag pushed after a PR at the same commit
-won't run tag-only steps. Put required checks in steps that run for every eligible event.
+keeps the push's base, so `when.paths` compares with the push's previous tip. This also applies to
+tags. A tag pushed after a PR at the same commit won't run tag-only steps. Put required checks in
+steps that run for every eligible event.
 
 If your integrations watch `garimpo (push) / all`, switch them to `garimpo / all`. Completed
 checks from older versions keep their original names. Push a new commit if a PR reuses an old
