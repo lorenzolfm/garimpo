@@ -1,8 +1,16 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { ansiStyleClass, ansiStyleToCss, type StyledRun } from "$lib/ansi";
   import { Button } from "$lib/components/ui";
+  import { isLineSelected, selectJobLine, type JobLineSelection } from "$lib/log-line-links";
   import { LogPages, pageForLine } from "$lib/log-pages";
-  import { logDownloadFilename, MAX_HIGHLIGHT_MATCHES, searchLogSegments } from "$lib/log-search";
+  import {
+    applyLineHighlights,
+    logDownloadFilename,
+    MAX_HIGHLIGHT_MATCHES,
+    searchLogLines,
+    type LineMatch,
+  } from "$lib/log-search";
   import {
     SCROLL_SLACK_PX,
     canFollowStream,
@@ -13,6 +21,7 @@
     formatLineFragment,
     hasJobLogOutput,
     joinJobLogText,
+    parsePageAnsiRuns,
     segmentStreamBadge,
     type JobLog,
     type LogLine,
@@ -25,10 +34,10 @@
     log: JobLog | undefined;
     connection: StreamConnection;
     pinnedPage: number | null;
-    activeLine?: number | null;
+    selectedLines?: JobLineSelection | null;
     pendingScrollLine?: number | null;
     onPinnedPageChange: (page: number | null) => void;
-    onSelectLine?: (line: number) => void;
+    onSelectLines?: (selection: JobLineSelection) => void;
     onLineRevealed?: (line: number) => void;
   }
 
@@ -38,10 +47,10 @@
     log,
     connection,
     pinnedPage,
-    activeLine = null,
+    selectedLines = null,
     pendingScrollLine = null,
     onPinnedPageChange,
-    onSelectLine,
+    onSelectLines,
     onLineRevealed,
   }: Props = $props();
 
@@ -70,9 +79,18 @@
     void summary;
     return pages.read(pageIndex);
   });
+  const pageRuns = $derived(parsePageAnsiRuns(lines, pages.startStyles(pageIndex)).runs);
+  const pagePlainLines = $derived(
+    pageRuns.map((runs) => ({ plainText: runs.map((run) => run.text).join("") })),
+  );
+  const focusLineNumber = $derived(
+    selectedLines !== null && selectedLines.jobId === job.id ? selectedLines.startLine : null,
+  );
   const tabLine = $derived(
-    activeLine !== null && activeLine <= summary.lineCount && pageForLine(activeLine) === pageIndex
-      ? activeLine
+    focusLineNumber !== null &&
+      focusLineNumber <= summary.lineCount &&
+      pageForLine(focusLineNumber) === pageIndex
+      ? focusLineNumber
       : lines[0]?.number,
   );
   const firstErrorLine = $derived(summary.firstError);
@@ -84,7 +102,7 @@
   const highlights = $derived(
     search === null
       ? null
-      : searchLogSegments(lines, query, Math.max(0, MAX_HIGHLIGHT_MATCHES - matchOffset)),
+      : searchLogLines(pagePlainLines, query, Math.max(0, MAX_HIGHLIGHT_MATCHES - matchOffset)),
   );
   const navigableCount = $derived(search?.matchPages.length ?? 0);
   const activeMatch = $derived<number | null>(
@@ -161,8 +179,8 @@
     if (firstErrorLine === null) {
       return;
     }
-    onSelectLine?.(firstErrorLine);
     const target = firstErrorLine;
+    onSelectLines?.({ jobId: job.id, startLine: target, endLine: target });
     onPinnedPageChange(pageForLine(target));
     void tick().then(() => revealLine(target, true));
   }
@@ -201,12 +219,14 @@
   }
 
   function onLineAnchorClick(event: MouseEvent, lineNumber: number) {
-    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) {
+    if (event.ctrlKey || event.metaKey || event.altKey || event.button !== 0) {
       return;
     }
     event.preventDefault();
     onPinnedPageChange(pageIndex);
-    onSelectLine?.(lineNumber);
+    const next = selectJobLine(selectedLines, anchorLine, job.id, lineNumber, event.shiftKey);
+    anchorLine = next.anchorLine;
+    onSelectLines?.(next.selection);
     revealLine(lineNumber, true);
   }
 
@@ -227,6 +247,7 @@
   }
 
   let pinnedScrollTop: number | null = null;
+  let anchorLine: number | null = null;
 
   function changePage(index: number) {
     onPinnedPageChange(index);
@@ -424,15 +445,25 @@
   </div>
 </div>
 
-{#snippet lineText(text: string, index: number)}
-  {#if highlights === null}{text}{:else}
-    {#each highlights.segments[index].parts as part, i (i)}
-      {#if part.matchIndex === null}{part.text}{:else}
-        <mark
+{#snippet lineRuns(runs: readonly StyledRun[], matches: readonly LineMatch[] | undefined)}
+  {#if matches === undefined || matches.length === 0}
+    {#each runs as run, i (i)}
+      {@const css = ansiStyleToCss(run.style)}
+      {@const cls = ansiStyleClass(run.style)}
+      {#if css !== undefined || cls !== ""}<span style={css} class={cls || undefined}
+          >{run.text}</span
+        >{:else}{run.text}{/if}
+    {/each}
+  {:else}
+    {#each applyLineHighlights(runs, matches) as part, i (i)}
+      {@const css = ansiStyleToCss(part.style)}
+      {@const cls = ansiStyleClass(part.style)}
+      {#if part.matchIndex !== null}<mark
           data-match-index={part.matchIndex + matchOffset}
           class={matchClass(part.matchIndex + matchOffset === activeMatch)}>{part.text}</mark
-        >
-      {/if}
+        >{:else if css !== undefined || cls !== ""}<span style={css} class={cls || undefined}
+          >{part.text}</span
+        >{:else}{part.text}{/if}
     {/each}
   {/if}
 {/snippet}
@@ -469,7 +500,11 @@
     role="region"
     aria-label={`log of ${job.name}`}
     tabindex="0">{#if lines.length > 0}{#each lines as line, i (line.number)}{@const badge =
-          segmentStreamBadge(lines, i)}{@const isActive = activeLine === line.number}<span
+          segmentStreamBadge(lines, i)}{@const isActive = isLineSelected(
+          selectedLines,
+          job.id,
+          line.number,
+        )}{@const runs = pageRuns[i]}{@const lineMatches = highlights?.matchesByLine.get(i)}<span
           id={`job-${job.id}-L${line.number}`}
           data-line-number={line.number}
           data-error-line={line.isError ? "true" : undefined}
@@ -485,9 +520,9 @@
             class={gutterClass(isActive)}>{line.number}</a
           ><span class={streamClass(line.stream)}
             >{#if badge}<span class={streamBadgeClass(badge.stream)}>{badge.label}</span
-              >{" "}{/if}{#if line.text.length === 0}&nbsp;{:else}{@render lineText(
-                line.text,
-                i,
+              >{" "}{/if}{#if runs.length === 0}&nbsp;{:else}{@render lineRuns(
+                runs,
+                lineMatches,
               )}{/if}</span
           ></span
         >{/each}{:else}<span class="block px-4 py-1 text-fg-muted">{placeholder(job.state)}</span

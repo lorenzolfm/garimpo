@@ -3532,11 +3532,19 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             None => None,
         };
         let include_dismissed = request.include_dismissed.unwrap_or(false);
+        let focus_id = request
+            .focus_id
+            .map(|raw| {
+                database::types::InsightId::try_from(raw)
+                    .map_err(|_| tonic::Status::invalid_argument("focus_id must be positive"))
+            })
+            .transpose()?;
         let insights = features::insights::list_insights_filtered(
             &self.state.database,
             project_id,
             signal_kind,
             include_dismissed,
+            focus_id,
             limit,
         )
         .await
@@ -4017,6 +4025,12 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         link_label: insight.evidence.link_label().map(str::to_owned),
         sample_count: insight.evidence.sample_count(),
         details: insight.evidence.details().to_vec(),
+        affected_projects: insight
+            .evidence
+            .affected_projects()
+            .iter()
+            .map(|(_, slug)| slug.as_str().to_owned())
+            .collect(),
     };
     let options = insight
         .options
@@ -4056,6 +4070,8 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         expected_impact: insight.expected_impact.as_ref().map(|i| i.as_str().to_owned()),
         confidence: insight.confidence.get(),
         rank_score: insight.rank_score.get(),
+        expiry_reason: insight.expiry_reason.as_deref().map(str::to_owned),
+        previous_insight_id: insight.previous_insight_id.map(|id| *id),
         chosen_option: insight.chosen_option.as_ref().map(|c| c.as_str().to_owned()),
     }
 }

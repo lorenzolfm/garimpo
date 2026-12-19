@@ -27,6 +27,7 @@ let action;
 let listed;
 const pageToken = "1700000000000000:1234567890abcdef";
 let moreFindings = false;
+let adminDown = false;
 let verified = 0;
 let filed = 0;
 
@@ -85,6 +86,7 @@ before(async () => {
   const { SentinelService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/sentinel.ts");
   register(AdminService, {
     WhoAmI: ({ metadata }) => {
+      if (adminDown) throw Object.assign(new Error("down"), { code: status.UNAVAILABLE });
       assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
       return { publicId: "admin" };
     },
@@ -155,7 +157,7 @@ before(async () => {
 });
 
 beforeEach(() => {
-  moreFindings = false;
+  moreFindings = adminDown = false;
   verified = filed = 0;
   finding = {
     fingerprint,
@@ -280,17 +282,73 @@ describe("Sentinel inbox", () => {
     assert.doesNotMatch(inbox, /#file-issue/);
   });
 
+  it("reads every filing response as a redirect or a visible problem", async () => {
+    const { readFilingOutcome } = await vite.ssrLoadModule("/src/lib/sentinel.ts");
+    const submit = async (/** @type {string} */ attempt, cookie = `garimpo_session=${token}`) => {
+      const response = await fetch(origin + findingPath, {
+        method: "POST",
+        headers: { origin, accept: "application/json", "x-sveltekit-action": "true", cookie },
+        body: new URLSearchParams({ password: attempt }),
+      });
+      return readFilingOutcome(await response.json());
+    };
+    assert.deepEqual(await submit(password), {
+      kind: "redirect",
+      location: `${findingPath}?action=99`,
+    });
+    assert.deepEqual(await submit(password, ""), {
+      kind: "redirect",
+      location: `/login?next=${encodeURIComponent(findingPath)}`,
+    });
+    adminDown = true;
+    assert.deepEqual(await submit(password), {
+      kind: "failed",
+      problem: "An unexpected error occurred.",
+    });
+    assert.equal(filed, 1);
+    const problem = "Verify your credentials.";
+    assert.deepEqual(readFilingOutcome({ type: "failure", data: { problem } }), {
+      kind: "failed",
+      problem,
+    });
+    assert.deepEqual(readFilingOutcome({ type: "error", error: { message: problem } }), {
+      kind: "failed",
+      problem,
+    });
+    for (const result of [null, undefined, "", { type: "success" }, { type: "redirect" }]) {
+      assert.deepEqual(readFilingOutcome(result), {
+        kind: "failed",
+        problem: "Could not file GitHub issue.",
+      });
+    }
+  });
+
   it("shows a queued sweep filing and offers a verified retry after failure", async () => {
     filed = 1;
     action = { ...action, kind: 1 };
     const queued = await (await visit(findingPath)).text();
     assert.match(queued, /Queued for GitHub/);
-    assert.doesNotMatch(queued, /name="password"/);
+    assert.doesNotMatch(queued, /id="file-issue"/);
     action = { ...action, status: 4 };
     const failed = await (await visit(findingPath)).text();
     assert.match(failed, /GitHub issue filing failed/);
-    assert.match(failed, /name="password"/);
+    assert.match(failed, /id="file-issue"/);
+    assert.match(failed, /<span aria-hidden="true"[^>]*>▶<\/span>\s*File issue/);
     assert.doesNotMatch(failed, /Queued for GitHub/);
+  });
+
+  it("renders StatusBadge chips, accessible mute triggers, and CopyButton on detail", async () => {
+    const inbox = await (await visit("/sentinel")).text();
+    assert.match(inbox, /border-status-error-border[^>]*>[\s\S]*?>Critical</);
+    assert.match(inbox, /border-status-warning-border[^>]*>[\s\S]*?>Held</);
+    assert.match(inbox, /aria-label="Mute Missed jobs"/);
+
+    const detail = await (await visit(findingPath)).text();
+    assert.match(detail, /border-status-error-border[^>]*>[\s\S]*?>Critical</);
+    assert.match(detail, /border-status-warning-border[^>]*>[\s\S]*?>Held</);
+    assert.match(detail, /Copy evidence/);
+    assert.match(detail, /role="status"[^>]*aria-live="polite"/);
+    assert.match(detail, /<span aria-hidden="true"[^>]*>▶<\/span>\s*File issue/);
   });
 
   it("requires a mute reason and shows the updated finding", async () => {
@@ -311,6 +369,26 @@ describe("Sentinel inbox", () => {
     );
     assert.equal((await visit("/sentinel?/mute", { fingerprint, reason })).status, 200);
     assert.equal(finding.muteReason, reason);
+  });
+
+  it("maps Sentinel severity, state, and query helpers consistently", async () => {
+    const helpers = await vite.ssrLoadModule("/src/lib/sentinel.ts");
+    assert.deepEqual(helpers.severityBadge("critical"), { tone: "error", label: "Critical" });
+    assert.deepEqual(helpers.severityBadge("warning"), { tone: "warning", label: "Warning" });
+    assert.deepEqual(helpers.severityBadge("info"), { tone: "info", label: "Info" });
+    assert.deepEqual(helpers.stateBadge("held"), { tone: "warning", label: "Held" });
+    assert.deepEqual(helpers.stateBadge("open"), { tone: "info", label: "Open" });
+    assert.deepEqual(helpers.stateBadge("closed completed"), {
+      tone: "ok",
+      label: "Closed as completed",
+    });
+    assert.deepEqual(helpers.stateBadge("muted"), { tone: "neutral", label: "Muted" });
+    assert.equal(helpers.buildSentinelUrl({}), "/sentinel");
+    assert.equal(
+      helpers.buildSentinelUrl({ state: "held", severity: "warning" }),
+      "/sentinel?state=held&severity=warning",
+    );
+    assert.equal(helpers.countCodePoints("🛠".repeat(3)), 3);
   });
 
   it("shows the sweep tally, probe failures and individual plan actions", async () => {

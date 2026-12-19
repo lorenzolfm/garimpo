@@ -1,16 +1,43 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { AlertBanner, CopyButton, DataTable, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import { tick } from "svelte";
+  import {
+    AlertBanner,
+    Button,
+    CopyButton,
+    DataTable,
+    StatusBadge,
+    SurfaceCard,
+  } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
-  import { crashKindTone, formatBytes, sanitizeDownloadFilename, shortCommit } from "$lib/fuzz";
+  import {
+    acknowledgeConfirmPrompt,
+    crashGroupOccurrenceCount,
+    crashKindTone,
+    formatBytes,
+    sanitizeDownloadFilename,
+    shortCommit,
+  } from "$lib/fuzz";
   import { formatTime } from "$lib/runs";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let acknowledging = $state(false);
+  let confirmingAck = $state(false);
+
+  const ackTriggerId = "acknowledge-crash";
+  const ackCancelId = "cancel-acknowledge-crash";
 
   const report = $derived(data.report);
+  const artifactPublicId = $derived(report.artifactPublicId);
+  const occurrenceCount = $derived(
+    crashGroupOccurrenceCount(
+      data.fuzzing.unacknowledgedCrashes,
+      report.signature,
+      report.occurrences.length,
+    ),
+  );
   const slug = $derived(data.project.slug);
   const stackText = $derived(report.stackLines.join("\n"));
   const downloadHref = $derived(`/projects/${slug}/crashes/${report.artifactPublicId}/download`);
@@ -18,10 +45,15 @@
   const groupAcknowledged = $derived(report.groupAcknowledgedAt !== null);
   const hasPayload = $derived(report.payloadPreview !== null);
 
-  const copyBtnClass =
-    "inline-flex min-h-8 items-center rounded border border-zinc-700 bg-zinc-900 px-3 " +
-    "font-mono text-xs font-medium text-zinc-200 transition-colors hover:border-zinc-500 " +
-    "hover:bg-zinc-800";
+  const copyButtonClass =
+    "inline-flex min-h-8 items-center rounded-control border border-border-default " +
+    "bg-surface-subtle px-3 font-mono text-xs font-medium text-fg-primary transition-colors " +
+    "hover:border-border-strong hover:bg-surface-elevated";
+
+  const compactCopyButtonClass =
+    "inline-flex min-h-7 items-center rounded-control border border-border-default " +
+    "bg-surface-subtle px-2 py-0.5 text-[11px] font-medium text-fg-primary transition-colors " +
+    "hover:border-border-strong hover:bg-surface-elevated";
 
   const occurrenceColumns: DataTableColumns = [
     { label: "Run" },
@@ -29,7 +61,37 @@
     { label: "Status" },
     { label: "Found", align: "right" },
   ];
+
+  $effect(() => {
+    void artifactPublicId;
+    void groupAcknowledged;
+    confirmingAck = false;
+  });
+
+  async function openConfirm() {
+    confirmingAck = true;
+    await tick();
+    document.getElementById(ackCancelId)?.focus();
+  }
+
+  async function cancelConfirm() {
+    confirmingAck = false;
+    await tick();
+    document.getElementById(ackTriggerId)?.focus();
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.key !== "Escape") {
+      return;
+    }
+    if (confirmingAck && !acknowledging) {
+      event.preventDefault();
+      void cancelConfirm();
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="space-y-6">
   <div class="flex flex-wrap items-center justify-between gap-3">
@@ -37,8 +99,9 @@
       href={groupAcknowledged
         ? `/projects/${slug}/fuzzing?crashes=acknowledged`
         : `/projects/${slug}/fuzzing`}
-      class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded px-2 text-xs font-medium
-             text-fg-secondary transition-colors hover:bg-zinc-900 hover:text-fg-primary"
+      class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded-control px-2 text-xs
+             font-medium text-fg-secondary transition-colors hover:bg-surface-elevated
+             hover:text-fg-primary"
     >
       ← Back to {slug} fuzzing
     </a>
@@ -64,13 +127,13 @@
         <div class="flex flex-wrap items-center gap-2.5">
           <span
             class={[
-              "rounded border px-2 py-0.5 font-mono text-xs uppercase",
+              "rounded-control border px-2 py-0.5 font-mono text-xs uppercase",
               crashKindTone(report.kind),
             ]}
           >
             {report.kind}
           </span>
-          <h2 id="crash-title" class="font-mono text-xl font-semibold text-zinc-100">
+          <h2 id="crash-title" class="font-mono text-xl font-semibold text-fg-primary">
             {report.targetName}
           </h2>
           {#if groupAcknowledged}
@@ -80,57 +143,84 @@
           {/if}
         </div>
         {#if report.errorSummary}
-          <p class="font-mono text-xs text-rose-200 break-words">{report.errorSummary}</p>
+          <p class="font-mono text-xs text-status-error-text break-words">{report.errorSummary}</p>
         {/if}
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
         {#if hasPayload}
-          <a
+          <Button
             href={downloadHref}
             download={downloadFilename}
-            class="inline-flex min-h-9 items-center rounded border border-amber-400/60
-                   bg-amber-400 px-3.5 text-xs font-semibold text-zinc-950 transition-colors
-                   hover:bg-amber-300"
+            variant="primary"
+            size="sm"
+            class="min-h-9"
           >
             Download input ({formatBytes(report.sizeBytes)})
-          </a>
+          </Button>
         {/if}
 
         {#if !groupAcknowledged}
-          <form
-            method="POST"
-            action="?/acknowledge"
-            use:enhance={() => {
-              acknowledging = true;
-              return async ({ update }) => {
-                try {
-                  await update();
-                } finally {
-                  acknowledging = false;
-                }
-              };
-            }}
-          >
-            <button
-              type="submit"
-              disabled={acknowledging}
-              class="inline-flex min-h-9 items-center rounded border border-emerald-500/50
-                     bg-emerald-500/15 px-3.5 text-xs font-semibold text-emerald-200
-                     transition-colors hover:bg-emerald-500/25 disabled:cursor-not-allowed
-                     disabled:opacity-50"
+          {#if confirmingAck}
+            <span class="text-xs text-fg-secondary">
+              {acknowledgeConfirmPrompt(occurrenceCount)}
+            </span>
+            <form
+              method="POST"
+              action="?/acknowledge"
+              use:enhance={() => {
+                acknowledging = true;
+                return async ({ update }) => {
+                  try {
+                    await update();
+                  } finally {
+                    acknowledging = false;
+                    confirmingAck = false;
+                  }
+                };
+              }}
             >
-              {acknowledging ? "Acknowledging…" : "Acknowledge"}
-            </button>
-          </form>
+              <Button
+                type="submit"
+                variant="primary"
+                size="sm"
+                class="min-h-9"
+                disabled={acknowledging}
+              >
+                {acknowledging ? "Acknowledging…" : "Confirm acknowledge"}
+              </Button>
+            </form>
+            <Button
+              id={ackCancelId}
+              type="button"
+              variant="secondary"
+              size="sm"
+              class="min-h-9"
+              disabled={acknowledging}
+              onclick={cancelConfirm}
+            >
+              Cancel
+            </Button>
+          {:else}
+            <Button
+              id={ackTriggerId}
+              type="button"
+              variant="success"
+              size="sm"
+              class="min-h-9"
+              onclick={openConfirm}
+            >
+              Acknowledge
+            </Button>
+          {/if}
         {/if}
       </div>
     </div>
 
-    <dl class="grid gap-3 border-t border-zinc-800 pt-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
+    <dl class="grid gap-3 border-t border-border-subtle pt-4 text-xs sm:grid-cols-2 lg:grid-cols-4">
       <div>
         <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Target</dt>
-        <dd class="mt-1 font-mono text-zinc-100">{report.targetName}</dd>
+        <dd class="mt-1 font-mono text-fg-primary">{report.targetName}</dd>
       </div>
       <div>
         <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Commit</dt>
@@ -139,7 +229,7 @@
             href={report.commitUrl}
             rel="noreferrer"
             target="_blank"
-            class="text-amber-300 hover:text-amber-200 hover:underline"
+            class="text-accent hover:text-accent-hover hover:underline"
           >
             {shortCommit(report.commitSha)}
           </a>
@@ -150,7 +240,7 @@
         <dd class="mt-1 font-mono">
           <a
             href={`/runs/${report.runId}#job-${report.jobId}`}
-            class="text-amber-300 hover:text-amber-200 hover:underline"
+            class="text-accent hover:text-accent-hover hover:underline"
           >
             Run #{report.runId} · Job #{report.jobId}
           </a>
@@ -158,10 +248,10 @@
       </div>
       <div>
         <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Input size</dt>
-        <dd class="mt-1 font-mono text-zinc-100">
+        <dd class="mt-1 font-mono text-fg-primary">
           {formatBytes(report.sizeBytes)}
           {#if report.groupAcknowledgedAt}
-            <span class="block text-[11px] text-emerald-300">
+            <span class="block text-[11px] text-status-ok-text">
               ack {formatTime(report.groupAcknowledgedAt)}
             </span>
           {/if}
@@ -179,8 +269,7 @@
             value={report.sha256Hex}
             label="Copy"
             statusMessage="Copied crash SHA-256"
-            class="rounded border border-zinc-700 bg-zinc-900 px-2 py-0.5 text-[11px]
-                   text-zinc-200 hover:border-zinc-500"
+            class={compactCopyButtonClass}
           />
         </dd>
       </div>
@@ -195,20 +284,20 @@
         </h2>
         <p class="mt-1 text-xs text-fg-secondary">
           Download
-          <code class="font-mono text-zinc-200">{report.filename}</code>
+          <code class="font-mono text-fg-primary">{report.filename}</code>
           and run the command below from the repository root.
         </p>
       </div>
       {#if hasPayload}
-        <a
+        <Button
           href={downloadHref}
           download={downloadFilename}
-          class="inline-flex min-h-8 items-center rounded border border-amber-400/50
-                 bg-amber-400/10 px-3 font-mono text-xs font-medium text-amber-200
-                 transition-colors hover:bg-amber-400/20"
+          variant="secondary"
+          size="sm"
+          class="min-h-8 font-mono"
         >
           Download {report.filename}
-        </a>
+        </Button>
       {:else}
         <span class="font-mono text-xs text-fg-muted">Payload bytes not stored</span>
       {/if}
@@ -221,12 +310,12 @@
           value={report.reproducerCommand}
           label="Copy command"
           statusMessage="Copied reproducer command"
-          class={copyBtnClass}
+          class={copyButtonClass}
         />
       </div>
       <pre
-        class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3.5 py-3 font-mono
-               text-xs text-zinc-100"><code>{report.reproducerCommand}</code></pre>
+        class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
+               font-mono text-xs text-fg-primary"><code>{report.reproducerCommand}</code></pre>
     </div>
 
     {#if report.inlineReproducerScript}
@@ -237,12 +326,12 @@
             value={report.inlineReproducerScript}
             label="Copy one-liner"
             statusMessage="Copied inline reproducer script"
-            class={copyBtnClass}
+            class={copyButtonClass}
           />
         </div>
         <pre
-          class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3.5 py-3 font-mono
-                 text-xs text-zinc-200 whitespace-pre-wrap break-all"><code
+          class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
+                 font-mono text-xs text-fg-primary whitespace-pre-wrap break-all"><code
             >{report.inlineReproducerScript}</code
           ></pre>
       </div>
@@ -259,20 +348,20 @@
           value={stackText}
           label="Copy stack"
           statusMessage="Copied crash stack trace"
-          class={copyBtnClass}
+          class={copyButtonClass}
         />
       {/if}
     </div>
     {#if stackText.length > 0}
       <pre
-        class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3.5 py-3 font-mono
-               text-xs leading-relaxed text-zinc-200"><code>{stackText}</code></pre>
+        class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
+               font-mono text-xs leading-relaxed text-fg-primary"><code>{stackText}</code></pre>
     {:else}
       <p class="text-xs text-fg-muted">
         No stack trace was captured for this crash. Check the
         <a
           href={`/runs/${report.runId}#job-${report.jobId}`}
-          class="text-amber-300 underline underline-offset-2 hover:text-amber-200"
+          class="text-accent underline underline-offset-2 hover:text-accent-hover"
         >
           full job log
         </a>.
@@ -290,30 +379,32 @@
           Rust regression test
         </h2>
         <p class="mt-0.5 text-xs text-fg-secondary">
-          Generated by <code class="font-mono text-zinc-200">artifacts::report</code>.
+          Ready-to-paste Rust regression test reproducing this crash input.
         </p>
       </div>
       <CopyButton
         value={report.regressionTest}
         label="Copy Rust test"
         statusMessage="Copied Rust regression test"
-        class={copyBtnClass}
+        class={copyButtonClass}
       />
     </div>
     <pre
-      class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3.5 py-3 font-mono
-             text-xs leading-relaxed text-zinc-100"><code>{report.regressionTest}</code></pre>
+      class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
+             font-mono text-xs leading-relaxed text-fg-primary"><code>{report.regressionTest}</code
+      ></pre>
   </SurfaceCard>
 
   {#if report.payloadPreview && report.payloadPreview.hexDump}
-    <details class="rounded-lg border border-zinc-800 bg-zinc-900/40 px-5 py-4">
-      <summary class="cursor-pointer font-mono text-xs font-semibold text-zinc-200">
+    <details class="rounded-card border border-border-subtle bg-surface px-5 py-4">
+      <summary class="cursor-pointer font-mono text-xs font-semibold text-fg-primary">
         Payload preview ({report.payloadPreview.shownBytes} of {report.sizeBytes} bytes)
       </summary>
       <div class="mt-3 space-y-3">
         <pre
-          class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3.5 py-3 font-mono
-                 text-xs text-zinc-200"><code>{report.payloadPreview.hexDump}</code></pre>
+          class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
+                 font-mono text-xs text-fg-primary"><code>{report.payloadPreview.hexDump}</code
+          ></pre>
         {#if report.payloadPreview.base64}
           <div class="space-y-1.5">
             <div class="flex items-center justify-between gap-2">
@@ -324,12 +415,12 @@
                 value={report.payloadPreview.base64}
                 label="Copy base64"
                 statusMessage="Copied base64 payload"
-                class={copyBtnClass}
+                class={copyButtonClass}
               />
             </div>
             <pre
-              class="overflow-x-auto rounded border border-zinc-800 bg-zinc-950 px-3.5 py-2.5
-                     font-mono text-xs text-fg-secondary break-all"><code
+              class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5
+                     py-2.5 font-mono text-xs text-fg-secondary break-all"><code
                 >{report.payloadPreview.base64}</code
               ></pre>
           </div>
@@ -354,11 +445,11 @@
       density="compact"
     >
       {#each report.occurrences as occurrence (occurrence.artifactPublicId)}
-        <tr class="hover:bg-zinc-900/60">
+        <tr class="hover:bg-surface-elevated/60">
           <td class="px-4 py-2.5 font-mono text-xs">
             <a
               href={`/runs/${occurrence.runId}#job-${occurrence.jobId}`}
-              class="font-medium text-amber-300 hover:text-amber-200 hover:underline"
+              class="font-medium text-accent hover:text-accent-hover hover:underline"
             >
               Run #{occurrence.runId}
             </a>
@@ -379,9 +470,9 @@
           </td>
           <td class="px-4 py-2.5 font-mono text-xs">
             {#if occurrence.acknowledgedAt}
-              <span class="text-emerald-300">acknowledged</span>
+              <span class="text-status-ok-text">acknowledged</span>
             {:else}
-              <span class="text-rose-300">unacknowledged</span>
+              <span class="text-status-error-text">unacknowledged</span>
             {/if}
           </td>
           <td class="px-4 py-2.5 text-right font-mono text-xs text-fg-muted">

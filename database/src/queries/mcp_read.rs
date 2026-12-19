@@ -1,4 +1,5 @@
 use crate::Run as _;
+use diesel::PgJsonbExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
@@ -876,7 +877,12 @@ pub async fn list_insights_filtered(
         .order(crate::schema::insights::id.desc())
         .into_boxed();
     if let Some(pid) = project_id {
-        query = query.filter(crate::schema::insights::project_id.eq(pid));
+        let affected = serde_json::json!({"affected_projects": [{"id": *pid}]});
+        query = query.filter(
+            crate::schema::insights::project_id
+                .eq(pid)
+                .or(crate::schema::insights::evidence_json.contains(affected)),
+        );
     }
     if let Some(filter_state) = state {
         query = query.filter(crate::schema::insights::state.eq(filter_state));

@@ -208,6 +208,67 @@ pub async fn list_project_jobs_in_window(
         .collect())
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+pub struct SlotOccupant {
+    #[diesel(select_expression = crate::schema::projects::slug)]
+    #[diesel(select_expression_type = crate::schema::projects::slug)]
+    pub project: crate::types::ProjectSlug,
+    pub run_id: crate::types::RunId,
+    pub name: crate::types::JobName,
+    #[diesel(embed)]
+    pub slice: WorkerRunSlice,
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "least"]
+    fn clipped_finish(
+        finished: diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
+        end: diesel::sql_types::Timestamptz,
+    ) -> diesel::sql_types::Timestamptz;
+}
+
+diesel::infix_operator!(Elapsed, " - ", diesel::sql_types::Interval, backend: diesel::pg::Pg);
+
+pub async fn list_slot_occupants(
+    connection: &mut crate::ReadConnection<'_>,
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+) -> Result<Vec<SlotOccupant>, crate::Error> {
+    assert!(to > from);
+    let overlap = Elapsed::new(
+        clipped_finish(crate::schema::jobs::finished_at, to),
+        crate::queries::sql_functions::greatest_timestamptz(
+            crate::schema::jobs::started_at.assume_not_null(),
+            from,
+        ),
+    );
+    crate::schema::jobs::table
+        .inner_join(
+            crate::schema::runs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::runs::project_id.eq(crate::schema::projects::id)),
+        )
+        .filter(crate::schema::jobs::worker_id.is_not_null())
+        .filter(crate::schema::jobs::started_at.lt(to))
+        .filter(
+            crate::schema::jobs::finished_at
+                .is_null()
+                .or(crate::schema::jobs::finished_at.gt(from)),
+        )
+        .order((
+            overlap.desc(),
+            crate::schema::jobs::started_at.asc(),
+            crate::schema::jobs::run_id.asc(),
+            crate::schema::jobs::id.asc(),
+        ))
+        .select(SlotOccupant::as_select())
+        .load_up_to(connection, std::num::NonZeroU16::new(3).unwrap_or_else(|| unreachable!()))
+        .await
+}
+
 pub async fn list_worker_jobs_in_window(
     connection: &mut crate::ReadConnection<'_>,
     worker_ids: &[crate::types::WorkerId],
@@ -249,6 +310,25 @@ pub async fn list_worker_jobs_in_window(
     });
     slices.extend(newest_first.take(limit).map(|row| row.slice));
     Ok(slices)
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+pub struct OnlineCapacity {
+    pub name: crate::types::WorkerName,
+    pub max_concurrency: crate::types::ci::MaxConcurrency,
+    pub blocked_ci_slots: Option<crate::types::PositiveSmallint>,
+}
+
+pub async fn list_online_capacity(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<OnlineCapacity>, crate::Error> {
+    crate::schema::workers::table
+        .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online))
+        .order((crate::schema::workers::name.asc(), crate::schema::workers::id.asc()))
+        .select(OnlineCapacity::as_select())
+        .load_at_most(connection, WINDOW_WORKERS_MAX)
+        .await
 }
 
 pub async fn list_workers_for_performance(

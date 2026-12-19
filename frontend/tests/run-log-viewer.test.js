@@ -296,7 +296,7 @@ cargo check -p worker -pshared
         },
         connection: "live",
         pinnedPage: null,
-        activeLine: 2,
+        selectedLines: { jobId: "101", startLine: 2, endLine: 2 },
         onPinnedPageChange: () => {},
       },
     });
