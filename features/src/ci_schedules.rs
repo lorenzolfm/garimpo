@@ -377,7 +377,7 @@ cron = "0 6 * * 1"
                 })
                 .await
                 .unwrap();
-            assert!(empty.is_empty());
+            assert_eq!(empty, []);
         })
         .await;
     }
@@ -386,7 +386,7 @@ cron = "0 6 * * 1"
     async fn tick_dispatches_once_per_minute_respects_timezone_and_skips_disabled_or_headless() {
         let test_db = database::testing::test_database().await;
         let pool = test_pool(&test_db);
-        database::within(database::Budget::of(32), async {
+        Box::pin(database::within(database::Budget::of(32), async {
             let active = insert_project(&pool, "cron-active", 9101, true).await;
             let disabled = insert_project(&pool, "cron-disabled", 9102, true).await;
             let headless = insert_project(&pool, "cron-headless", 9103, true).await;
@@ -516,7 +516,7 @@ cron = "0 6 * * 1"
                 assert_eq!(detail.jobs.len(), 1);
                 assert_eq!(detail.jobs[0].kind, database::types::JobKind::NixEval);
             }
-        })
+        }))
         .await;
     }
 }
