@@ -162,9 +162,13 @@ pub async fn heartbeat(
     capabilities: database::types::ci::WorkerCapabilities,
     accepting_work: bool,
     blocked_ci_slots: Option<database::queries::ci_workers::BlockedCiSlots>,
-) -> Result<database::queries::ci_workers::HeartbeatOutcome, database::Error> {
+    rooted_runs: Vec<database::types::RunId>,
+) -> Result<
+    (database::queries::ci_workers::HeartbeatOutcome, Vec<database::types::RunId>),
+    database::Error,
+> {
     pool.write(async move |connection| {
-        database::queries::ci_workers::heartbeat(
+        let outcome = database::queries::ci_workers::heartbeat(
             connection,
             worker_id,
             hardware,
@@ -172,7 +176,19 @@ pub async fn heartbeat(
             accepting_work,
             blocked_ci_slots.as_ref(),
         )
-        .await
+        .await?;
+        if rooted_runs.is_empty()
+            || !matches!(outcome, database::queries::ci_workers::HeartbeatOutcome::Recorded(_))
+        {
+            return Ok((outcome, Vec::new()));
+        }
+        let pending =
+            database::queries::ci_runs::pending_nix_runs(connection, worker_id, &rooted_runs)
+                .await?
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>();
+        let release = rooted_runs.iter().copied().filter(|id| !pending.contains(id)).collect();
+        Ok((outcome, release))
     })
     .await
 }

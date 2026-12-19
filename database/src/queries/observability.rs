@@ -7,6 +7,18 @@ use diesel::query_dsl::QueryDsl as _;
 pair_not_equal!(crate::schema::project_probes::table, crate::schema::projects::table);
 pair_not_equal!(crate::schema::project_observability::table, crate::schema::projects::table);
 pair_not_equal!(crate::schema::project_probes::table, crate::schema::project_observability::table);
+pair_not_equal!(crate::schema::project_probes::table, crate::schema::data_source_feeds::table);
+pair_not_equal!(crate::schema::project_probes::table, crate::schema::data_sources::table);
+pair_not_equal!(crate::schema::projects::table, crate::schema::data_source_feeds::table);
+pair_not_equal!(crate::schema::projects::table, crate::schema::data_sources::table);
+pair_not_equal!(
+    crate::schema::project_observability::table,
+    crate::schema::data_source_feeds::table
+);
+pair_not_equal!(crate::schema::project_observability::table, crate::schema::data_sources::table);
+pair_not_equal!(crate::schema::data_source_feeds::table, crate::schema::data_sources::table);
+
+diesel::joinable!(crate::schema::project_probes -> crate::schema::data_source_feeds (feed_id));
 
 pub const PROBES_PER_PROJECT_LIMIT: u16 = 64;
 pub const ACTIVE_PROBES_SCAN_MAX: u16 = 512;
@@ -77,7 +89,7 @@ pub struct ProjectProbeRow {
     pub project_id: crate::types::ProjectId,
     pub name: crate::types::sentinel::SentinelProbeName,
     pub kind: crate::types::observability::ProjectProbeKind,
-    pub datasource_uid: crate::types::observability::ObservabilityDatasourceUid,
+    pub feed_type: crate::types::data_sources::DataSourceFeedType,
     pub query: crate::types::observability::ObservabilityProbeQuery,
     pub threshold_value: Option<f64>,
     pub threshold_comparator: Option<crate::types::observability::ProbeThresholdComparator>,
@@ -86,6 +98,7 @@ pub struct ProjectProbeRow {
     pub enabled: bool,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
+    pub feed_id: crate::types::DataSourceFeedId,
 }
 
 impl ProjectProbeRow {
@@ -109,12 +122,12 @@ impl ProjectProbeRow {
     pub fn execution(&self) -> crate::types::observability::ProbeExecutionSpec {
         crate::types::observability::ProbeExecutionSpec::try_new(
             self.kind,
-            self.datasource_uid,
+            self.feed_type,
             self.threshold(),
         )
         .unwrap_or_else(|error| {
             unreachable!(
-                "project_probes_kind_datasource_valid and project_probes_threshold_consistent \
+                "project_probes_kind_feed_type_valid and project_probes_threshold_consistent \
                  guarantee a valid execution spec: {error}"
             )
         })
@@ -124,6 +137,7 @@ impl ProjectProbeRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveProjectProbeRow {
     pub probe: ProjectProbeRow,
+    pub feed: crate::queries::data_sources::FeedRef,
     pub project_slug: crate::types::ProjectSlug,
     pub github_owner: crate::types::GithubLogin,
     pub github_repo: crate::types::GithubRepoName,
@@ -148,9 +162,22 @@ struct JoinedActiveProbe {
     #[diesel(embed)]
     probe: ProjectProbeRow,
     #[diesel(embed)]
+    feed: crate::queries::data_sources::FeedRef,
+    #[diesel(embed)]
     project: ProjectRepoRef,
     #[diesel(embed)]
     observability: Option<ProjectObservabilityRow>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(check_for_backend(diesel::pg::Pg))]
+pub struct ProjectProbeWithFeed {
+    #[diesel(embed)]
+    pub probe: ProjectProbeRow,
+    #[diesel(embed)]
+    pub feed: crate::queries::data_sources::FeedRef,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +192,7 @@ pub struct UpsertProjectObservabilityParams {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UpsertProjectProbeParams {
     pub name: crate::types::sentinel::SentinelProbeName,
+    pub feed_id: crate::types::DataSourceFeedId,
     pub spec: crate::types::observability::ValidatedProbeSpec,
     pub enabled: bool,
 }
@@ -256,11 +284,14 @@ pub async fn upsert_project_observability(
 pub async fn list_project_probes(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
-) -> Result<Vec<ProjectProbeRow>, crate::Error> {
+) -> Result<Vec<ProjectProbeWithFeed>, crate::Error> {
     crate::schema::project_probes::table
+        .inner_join(
+            crate::schema::data_source_feeds::table.inner_join(crate::schema::data_sources::table),
+        )
         .filter(crate::schema::project_probes::project_id.eq(project_id))
         .order((crate::schema::project_probes::name.asc(), crate::schema::project_probes::id.asc()))
-        .select(ProjectProbeRow::as_select())
+        .select(ProjectProbeWithFeed::as_select())
         .load_up_to(connection, PROBES_PER_PROJECT_LIMIT_NZ)
         .await
 }
@@ -319,7 +350,8 @@ pub async fn insert_project_probe(
             crate::schema::project_probes::project_id.eq(project_id),
             crate::schema::project_probes::name.eq(&params.name),
             crate::schema::project_probes::kind.eq(params.spec.kind()),
-            crate::schema::project_probes::datasource_uid.eq(params.spec.datasource_uid()),
+            crate::schema::project_probes::feed_type.eq(params.spec.feed_type()),
+            crate::schema::project_probes::feed_id.eq(params.feed_id),
             crate::schema::project_probes::query.eq(params.spec.query()),
             crate::schema::project_probes::threshold_value.eq(threshold_value),
             crate::schema::project_probes::threshold_comparator.eq(threshold_comparator),
@@ -348,7 +380,8 @@ pub async fn update_project_probe(
         .set((
             crate::schema::project_probes::name.eq(&params.name),
             crate::schema::project_probes::kind.eq(params.spec.kind()),
-            crate::schema::project_probes::datasource_uid.eq(params.spec.datasource_uid()),
+            crate::schema::project_probes::feed_type.eq(params.spec.feed_type()),
+            crate::schema::project_probes::feed_id.eq(params.feed_id),
             crate::schema::project_probes::query.eq(params.spec.query()),
             crate::schema::project_probes::threshold_value.eq(threshold_value),
             crate::schema::project_probes::threshold_comparator.eq(threshold_comparator),
@@ -441,6 +474,10 @@ pub async fn list_active_project_probes(
         .inner_join(
             crate::schema::projects::table.left_join(crate::schema::project_observability::table),
         )
+        .inner_join(
+            crate::schema::data_source_feeds::table.inner_join(crate::schema::data_sources::table),
+        )
+        .filter(crate::schema::data_sources::enabled.eq(true))
         .filter(crate::schema::projects::enabled.eq(true))
         .filter(crate::schema::project_probes::enabled.eq(true))
         .filter(
@@ -461,6 +498,7 @@ pub async fn list_active_project_probes(
         .into_iter()
         .map(|row| ActiveProjectProbeRow {
             probe: row.probe,
+            feed: row.feed,
             project_slug: row.project.slug,
             github_owner: row.project.github_owner,
             github_repo: row.project.github_repo,
@@ -503,6 +541,37 @@ mod tests {
         }
     }
 
+    async fn seed_feeds(
+        connection: &mut crate::WriteConnection<'_>,
+    ) -> Result<
+        (crate::types::DataSourceId, Vec<crate::queries::data_sources::DataSourceFeedRow>),
+        crate::Error,
+    > {
+        let token: seal::Ciphertext<seal::Sensitive> =
+            seal::Seal::seal(&seal::testing::cipher(), "a token").unwrap();
+        let source = crate::queries::data_sources::insert_data_source(
+            connection,
+            &crate::queries::data_sources::InsertDataSource {
+                public_id: crate::types::Uuidv7::new(connection.now()),
+                name: "homelab".parse().unwrap(),
+                base_url: "https://grafana.example.com".parse().unwrap(),
+                token: crate::types::SealedBytea::from(&token),
+                token_access: crate::types::data_sources::DataSourceTokenAccess::Viewer,
+            },
+        )
+        .await?;
+        let feeds = crate::types::data_sources::DataSourceFeedType::ALL.iter().map(|feed_type| {
+            crate::queries::data_sources::FoundFeed {
+                uid: feed_type.label().parse().unwrap(),
+                name: feed_type.label().parse().unwrap(),
+                feed_type: *feed_type,
+            }
+        });
+        let feeds: Vec<_> = feeds.collect();
+        let saved = crate::queries::data_sources::save_feeds(connection, source.id, &feeds).await?;
+        Ok((source.id, saved))
+    }
+
     #[tokio::test]
     async fn observability_crud_and_active_probe_scoping_work() {
         let test_db = crate::testing::test_database().await;
@@ -519,6 +588,20 @@ mod tests {
         )
         .await
         .unwrap();
+
+        let (source_id, feeds) = crate::within(
+            crate::Budget::of(1),
+            pool.write(async |connection| seed_feeds(connection).await),
+        )
+        .await
+        .unwrap();
+        let feed_id = feeds
+            .iter()
+            .find(|feed| {
+                feed.feed_type == crate::types::data_sources::DataSourceFeedType::Prometheus
+            })
+            .unwrap()
+            .id;
 
         let scope = crate::within(
             crate::Budget::of(1),
@@ -571,9 +654,10 @@ mod tests {
                     probe_id,
                     &super::UpsertProjectProbeParams {
                         name: "http-5xx-rate".parse().unwrap(),
+                        feed_id,
                         spec: crate::types::observability::ValidatedProbeSpec::try_new(
                             crate::types::observability::ProjectProbeKind::Metrics,
-                            crate::types::observability::ObservabilityDatasourceUid::Mimir,
+                            crate::types::data_sources::DataSourceFeedType::Prometheus,
                             crate::types::observability::ObservabilityProbeQuery::parse_trimmed(
                                 "sum(rate(http_5xx[5m]))",
                             )
@@ -610,6 +694,26 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].project_slug.as_str(), "obs-proj");
         assert!(active[0].observability.is_some());
+        assert_eq!(active[0].feed.feed.id, feed_id);
+        assert_eq!(active[0].feed.source.id, source_id);
+
+        let paused_name: crate::types::data_sources::DataSourceName = "homelab".parse().unwrap();
+        for (enabled, expected) in [(false, 0), (true, 1)] {
+            let name = &paused_name;
+            let active = crate::within(
+                crate::Budget::of(1),
+                pool.write(async move |connection| {
+                    crate::queries::data_sources::set_data_source_name_and_enabled(
+                        connection, source_id, name, enabled,
+                    )
+                    .await?;
+                    super::list_active_project_probes(connection).await
+                }),
+            )
+            .await
+            .unwrap();
+            assert_eq!(active.len(), expected, "the source's enabled is {enabled}");
+        }
 
         crate::within(
             crate::Budget::of(1),
@@ -675,9 +779,10 @@ mod tests {
                     probe.id,
                     &super::UpsertProjectProbeParams {
                         name: "http-5xx-rate".parse().unwrap(),
+                        feed_id,
                         spec: crate::types::observability::ValidatedProbeSpec::try_new(
                             crate::types::observability::ProjectProbeKind::Metrics,
-                            crate::types::observability::ObservabilityDatasourceUid::Mimir,
+                            crate::types::data_sources::DataSourceFeedType::Prometheus,
                             crate::types::observability::ObservabilityProbeQuery::parse_trimmed(
                                 "sum(rate(http_5xx[10m]))",
                             )
@@ -749,6 +854,18 @@ mod tests {
         let (client, connection) =
             tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
+        let pool = crate::testing::pool(
+            test_db.url(),
+            std::num::NonZeroU16::new(1).unwrap(),
+            crate::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+        )
+        .unwrap();
+        crate::within(
+            crate::Budget::of(1),
+            pool.write(async |connection| seed_feeds(connection).await),
+        )
+        .await
+        .unwrap();
 
         let row = client
             .query_one(
@@ -786,66 +903,80 @@ mod tests {
                enabled, created_at, updated_at
              ) VALUES ($1, 'default', ARRAY[]::text[], '{   }', NULL, true, now(), now())",
             "INSERT INTO project_probes (
-               public_id, project_id, name, kind, datasource_uid, query,
+               public_id, project_id, name, kind, feed_type, feed_id, query,
                threshold_value, threshold_comparator, window_seconds, severity,
                enabled, created_at, updated_at
              ) VALUES (
                '01900000-0000-7000-8000-000000000207'::uuidv7,
-               $1, 'lead-nl', 'metrics', 'mimir', E'\nup',
+               $1, 'lead-nl', 'metrics', 'prometheus',
+               (SELECT id FROM data_source_feeds WHERE feed_type = 'prometheus'),
+               E'\nup',
                NULL, NULL, 300, 'warning', true, now(), now()
              )",
             "INSERT INTO project_probes (
-               public_id, project_id, name, kind, datasource_uid, query,
+               public_id, project_id, name, kind, feed_type, feed_id, query,
                threshold_value, threshold_comparator, window_seconds, severity,
                enabled, created_at, updated_at
              ) VALUES (
                '01900000-0000-7000-8000-000000000208'::uuidv7,
-               $1, 'lead-tab', 'metrics', 'mimir', E'\tup',
+               $1, 'lead-tab', 'metrics', 'prometheus',
+               (SELECT id FROM data_source_feeds WHERE feed_type = 'prometheus'),
+               E'\tup',
                NULL, NULL, 300, 'warning', true, now(), now()
              )",
             "INSERT INTO project_probes (
-               public_id, project_id, name, kind, datasource_uid, query,
+               public_id, project_id, name, kind, feed_type, feed_id, query,
                threshold_value, threshold_comparator, window_seconds, severity,
                enabled, created_at, updated_at
              ) VALUES (
                '01900000-0000-7000-8000-000000000202'::uuidv7,
-               $1, 'bad-ds', 'metrics', 'loki', 'up',
+               $1, 'bad-ds', 'metrics', 'loki',
+               (SELECT id FROM data_source_feeds WHERE feed_type = 'loki'),
+               'up',
                0.0, 'gt', 300, 'warning', true, now(), now()
              )",
             "INSERT INTO project_probes (
-               public_id, project_id, name, kind, datasource_uid, query,
+               public_id, project_id, name, kind, feed_type, feed_id, query,
                threshold_value, threshold_comparator, window_seconds, severity,
                enabled, created_at, updated_at
              ) VALUES (
                '01900000-0000-7000-8000-000000000203'::uuidv7,
-               $1, 'half-thresh', 'metrics', 'mimir', 'up',
+               $1, 'half-thresh', 'metrics', 'prometheus',
+               (SELECT id FROM data_source_feeds WHERE feed_type = 'prometheus'),
+               'up',
                1.0, NULL, 300, 'warning', true, now(), now()
              )",
             "INSERT INTO project_probes (
-               public_id, project_id, name, kind, datasource_uid, query,
+               public_id, project_id, name, kind, feed_type, feed_id, query,
                threshold_value, threshold_comparator, window_seconds, severity,
                enabled, created_at, updated_at
              ) VALUES (
                '01900000-0000-7000-8000-000000000204'::uuidv7,
-               $1, 'nan-thresh', 'metrics', 'mimir', 'up',
+               $1, 'nan-thresh', 'metrics', 'prometheus',
+               (SELECT id FROM data_source_feeds WHERE feed_type = 'prometheus'),
+               'up',
                'NaN'::float8, 'gt', 300, 'warning', true, now(), now()
              )",
             "INSERT INTO project_probes (
-               public_id, project_id, name, kind, datasource_uid, query,
+               public_id, project_id, name, kind, feed_type, feed_id, query,
                threshold_value, threshold_comparator, window_seconds, severity,
                enabled, created_at, updated_at
              ) VALUES (
                '01900000-0000-7000-8000-000000000205'::uuidv7,
-               $1, 'log-thresh', 'logs', 'loki', '{namespace=\"default\"}',
+               $1, 'log-thresh', 'logs', 'loki',
+               (SELECT id FROM data_source_feeds WHERE feed_type = 'loki'),
+               '{namespace=\"default\"}',
                5.0, 'gt', 300, 'warning', true, now(), now()
              )",
             "INSERT INTO project_probes (
-               public_id, project_id, name, kind, datasource_uid, query,
+               public_id, project_id, name, kind, feed_type, feed_id, query,
                threshold_value, threshold_comparator, window_seconds, severity,
                enabled, created_at, updated_at
              ) VALUES (
                '01900000-0000-7000-8000-000000000206'::uuidv7,
-               $1, 'bad-window', 'metrics', 'mimir', 'up',
+               $1, 'bad-window', 'metrics', 'prometheus',
+               (SELECT id FROM data_source_feeds WHERE feed_type = 'prometheus'),
+               'up',
                NULL, NULL, 10, 'warning', true, now(), now()
              )",
         ];
@@ -881,11 +1012,12 @@ mod tests {
             client
                 .execute(
                     "INSERT INTO project_probes (
-                       public_id, project_id, name, kind, datasource_uid, query,
+                       public_id, project_id, name, kind, feed_type, feed_id, query,
                        threshold_value, threshold_comparator, window_seconds, severity,
                        enabled, created_at, updated_at
                      ) VALUES (
-                       $1::text::uuidv7, $2, $3::text::sentinel_probe_name, 'metrics', 'mimir',
+                       $1::text::uuidv7, $2, $3::text::sentinel_probe_name, 'metrics', 'prometheus',
+                       (SELECT id FROM data_source_feeds WHERE feed_type = 'prometheus'),
                        'up', NULL, NULL, 300, 'warning', true, now(), now()
                      )",
                     &[&uuid, &project_id, &name],
@@ -896,12 +1028,14 @@ mod tests {
         let over_limit = client
             .execute(
                 "INSERT INTO project_probes (
-                   public_id, project_id, name, kind, datasource_uid, query,
+                   public_id, project_id, name, kind, feed_type, feed_id, query,
                    threshold_value, threshold_comparator, window_seconds, severity,
                    enabled, created_at, updated_at
                  ) VALUES (
                    '01900000-0000-7000-8000-0000000003ff'::uuidv7,
-                   $1, 'probe-64', 'metrics', 'mimir', 'up',
+                   $1, 'probe-64', 'metrics', 'prometheus',
+                   (SELECT id FROM data_source_feeds WHERE feed_type = 'prometheus'),
+                   'up',
                    NULL, NULL, 300, 'warning', true, now(), now()
                  )",
                 &[&project_id],

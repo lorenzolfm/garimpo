@@ -755,6 +755,20 @@ struct LatestFlakeChecksRow {
     root_flake_has_x86_64_linux_checks: Option<bool>,
 }
 
+const _: () = assert!(crate::types::insights::INSIGHT_PROJECTS_MAX >= DECLARED_PROJECTS_MAX);
+
+pub async fn list_insight_projects(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<Project>, crate::Error> {
+    let rows: Vec<ProjectRow> = crate::schema::projects::table
+        .filter(crate::schema::projects::enabled.eq(true))
+        .order(crate::schema::projects::id.asc())
+        .select(ProjectRow::as_select())
+        .load_at_most(connection, crate::types::insights::INSIGHT_PROJECTS_MAX)
+        .await?;
+    rows.into_iter().map(Project::from_row).collect()
+}
+
 pub async fn list_projects(
     connection: &mut crate::ReadConnection<'_>,
     limit: std::num::NonZeroU16,

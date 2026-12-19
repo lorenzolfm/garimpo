@@ -304,6 +304,25 @@ mod tests {
 
     const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
+    struct Unconnected;
+
+    impl features::data_sources::Connector for Unconnected {
+        fn inspect<'a>(
+            &'a self,
+            _: features::data_sources::Target<'a>,
+        ) -> features::data_sources::Answer<'a, features::data_sources::Inspection> {
+            unreachable!("no REST route reads a data source")
+        }
+
+        fn label_values<'a>(
+            &'a self,
+            _: features::data_sources::Target<'a>,
+            _: features::data_sources::LabelQuery<'a>,
+        ) -> features::data_sources::Answer<'a, Vec<String>> {
+            unreachable!("no REST route reads a data source")
+        }
+    }
+
     fn refused(kind: diesel::result::DatabaseErrorKind) -> diesel::result::Error {
         diesel::result::Error::DatabaseError(kind, Box::new("refused on table crons".to_owned()))
     }
@@ -395,6 +414,7 @@ mod tests {
             clone_token_minter: None,
             accessible_repo_lister: None,
             issue_opener: None,
+            data_source_connector: std::sync::Arc::new(Unconnected),
             cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),

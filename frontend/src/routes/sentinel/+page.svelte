@@ -1,31 +1,77 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { AlertBanner, DataTable, PageHeader, SurfaceCard } from "$lib/components/ui";
+  import { goto } from "$app/navigation";
+  import {
+    AlertBanner,
+    Button,
+    DataTable,
+    HiddenInput,
+    PageHeader,
+    SelectInput,
+    StatusBadge,
+    SurfaceCard,
+    TextInput,
+  } from "$lib/components/ui";
   import { formatTimestamp } from "$lib/format";
+  import {
+    MUTE_REASON_MAX_LENGTH,
+    SENTINEL_SEVERITIES,
+    SENTINEL_STATES,
+    buildSentinelQuery,
+    buildSentinelUrl,
+    countCodePoints,
+    severityBadge,
+    stateBadge,
+  } from "$lib/sentinel";
   import type { PageProps } from "./$types";
 
   let { data, form }: PageProps = $props();
   let sweeping = $state(false);
+  let applyingFilters = $state(false);
+  let filterError = $state<string | null>(null);
+  let muting = $state<Record<string, boolean>>({});
+  let muteReasons = $state<Record<string, string>>({});
 
-  const states = [
-    ["held", "Held"],
-    ["open", "Open"],
-    ["quiet", "Quiet"],
-    ["closedCompleted", "Closed as completed"],
-    ["closedNotPlanned", "Closed as not planned"],
-    ["muted", "Muted"],
-  ];
+  let stateInput = $derived(data.state);
+  let severityInput = $derived(data.severity);
+
   function pageQuery(after?: string | null) {
-    const params = new URLSearchParams();
-    if (data.state) params.set("state", data.state);
-    if (data.severity) params.set("severity", data.severity);
-    if (after) params.set("after", after);
-    return params.toString();
+    return buildSentinelQuery({
+      state: data.state,
+      severity: data.severity,
+      after,
+    });
   }
+
   const filterQuery = $derived(pageQuery(data.after));
-  const control =
-    "rounded-control border border-border-strong bg-surface-elevated px-3 py-2 text-sm";
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+
+  async function applyFilters(next: { state?: string; severity?: string }) {
+    if (applyingFilters) {
+      return;
+    }
+    applyingFilters = true;
+    filterError = null;
+    try {
+      const url = buildSentinelUrl({
+        state: next.state ?? stateInput,
+        severity: next.severity ?? severityInput,
+      });
+      await goto(url, { reset: false });
+    } catch (caught) {
+      console.error("Filtering Sentinel findings failed:", caught);
+      filterError = "Could not apply filters. Try again.";
+      stateInput = data.state;
+      severityInput = data.severity;
+    } finally {
+      applyingFilters = false;
+    }
+  }
+
+  function submitFilters(event: SubmitEvent) {
+    event.preventDefault();
+    void applyFilters({ state: stateInput, severity: severityInput });
+  }
 </script>
 
 <div class="space-y-6">
@@ -45,13 +91,9 @@
           };
         }}
       >
-        <button
-          disabled={sweeping}
-          class="rounded-control bg-accent px-4 py-2 text-sm font-semibold text-canvas
-                 hover:bg-accent-hover disabled:opacity-60"
-        >
+        <Button type="submit" variant="primary" disabled={sweeping}>
           {sweeping ? "Sweeping…" : "Sweep now"}
-        </button>
+        </Button>
       </form>
     {/snippet}
   </PageHeader>
@@ -97,30 +139,56 @@
 
   <section aria-labelledby="findings" class="space-y-4">
     <h2 id="findings" class="text-lg font-semibold">Findings</h2>
-    <form method="GET" action="/sentinel" class="flex flex-wrap items-end gap-3">
-      <label class="grid gap-1 text-sm text-fg-secondary">
-        State
-        <select name="state" value={data.state} class={control}>
+    <form
+      method="GET"
+      action="/sentinel"
+      onsubmit={submitFilters}
+      class="flex flex-wrap items-end justify-between gap-3 rounded-card border border-border-subtle
+             bg-surface/80 px-4 py-3"
+    >
+      <div class="flex flex-wrap items-end gap-3">
+        <SelectInput
+          name="state"
+          label="State"
+          aria-label="Filter by state"
+          size="sm"
+          class="min-h-9"
+          bind:value={stateInput}
+          disabled={applyingFilters}
+          onchange={(event) => void applyFilters({ state: event.currentTarget.value })}
+        >
           <option value="">All states</option>
-          {#each states as [value, name]}
+          {#each SENTINEL_STATES as [value, name] (value)}
             <option {value}>{name}</option>
           {/each}
-        </select>
-      </label>
-      <label class="grid gap-1 text-sm text-fg-secondary">
-        Minimum severity
-        <select name="severity" value={data.severity} class={control}>
+        </SelectInput>
+        <SelectInput
+          name="severity"
+          label="Minimum severity"
+          aria-label="Filter by minimum severity"
+          size="sm"
+          class="min-h-9"
+          bind:value={severityInput}
+          disabled={applyingFilters}
+          onchange={(event) => void applyFilters({ severity: event.currentTarget.value })}
+        >
           <option value="">All severities</option>
-          <option value="info">Info</option>
-          <option value="warning">Warning</option>
-          <option value="critical">Critical</option>
-        </select>
-      </label>
-      <button class={control}>Apply filters</button>
+          {#each SENTINEL_SEVERITIES as [value, name] (value)}
+            <option {value}>{name}</option>
+          {/each}
+        </SelectInput>
+        <noscript>
+          <Button type="submit" variant="secondary" size="sm" class="min-h-9">Apply filters</Button>
+        </noscript>
+      </div>
       {#if data.state || data.severity}
         <a href="/sentinel" class={[link, "py-2 text-sm"]}>Clear filters</a>
       {/if}
     </form>
+
+    {#if filterError !== null}
+      <AlertBanner tone="error">{filterError}</AlertBanner>
+    {/if}
 
     {#if data.findings.length}
       <DataTable
@@ -136,12 +204,15 @@
         ]}
       >
         {#each data.findings as finding (finding.fingerprint)}
+          {@const severity = severityBadge(finding.severity)}
+          {@const state = stateBadge(finding.state)}
+          {@const isMuting = Boolean(muting[finding.fingerprint])}
+          {@const reasonDraft = muteReasons[finding.fingerprint] ?? ""}
+          {@const reasonLength = countCodePoints(reasonDraft.trim())}
+          {@const reasonTooLong = reasonLength > MUTE_REASON_MAX_LENGTH}
           <tr class="align-top">
-            <td class="px-4 py-3 font-medium capitalize">
-              <span
-                class:text-status-error-text={finding.severity === "critical"}
-                class:text-accent={finding.severity === "warning"}>{finding.severity}</span
-              >
+            <td class="px-4 py-3">
+              <StatusBadge tone={severity.tone} label={severity.label} size="sm" live={false} />
             </td>
             <td class="px-4 py-3 font-mono">{finding.subject}</td>
             <td class="min-w-52 px-4 py-3">
@@ -155,7 +226,7 @@
               </details>
             </td>
             <td class="px-4 py-3">
-              <span class="capitalize">{finding.state}</span>
+              <StatusBadge tone={state.tone} label={state.label} size="sm" live={false} />
               {#if finding.muteReason || finding.holdReason}
                 <p class="mt-1 text-xs text-fg-secondary">
                   {finding.muteReason || finding.holdReason}
@@ -181,19 +252,68 @@
               {/if}
               {#if finding.state !== "muted"}
                 <details>
-                  <summary class="cursor-pointer text-fg-secondary">Mute</summary>
+                  <summary
+                    class="cursor-pointer text-sm text-fg-secondary hover:text-fg-primary"
+                    aria-label={`Mute ${finding.title}`}
+                  >
+                    Mute
+                  </summary>
                   <form
                     method="POST"
                     action={`?/mute&${filterQuery}`}
-                    use:enhance
-                    class="mt-2 grid min-w-40 gap-2"
+                    use:enhance={({ cancel }) => {
+                      if (muting[finding.fingerprint]) {
+                        cancel();
+                        return;
+                      }
+                      muting[finding.fingerprint] = true;
+                      return async ({ result, update }) => {
+                        try {
+                          await update();
+                          if (result.type === "success") {
+                            delete muteReasons[finding.fingerprint];
+                          }
+                        } finally {
+                          delete muting[finding.fingerprint];
+                        }
+                      };
+                    }}
+                    class="mt-2 grid min-w-56 gap-2 rounded-control border border-border-default
+                           bg-surface-elevated p-3"
                   >
-                    <input type="hidden" name="fingerprint" value={finding.fingerprint} />
-                    <label class="grid gap-1 text-xs">
-                      Mute reason
-                      <input name="reason" required maxlength="512" class={control} />
-                    </label>
-                    <button class={control}>Mute finding</button>
+                    <HiddenInput name="fingerprint" value={finding.fingerprint} />
+                    <TextInput
+                      name="reason"
+                      label="Mute reason"
+                      size="sm"
+                      required
+                      maxlength={MUTE_REASON_MAX_LENGTH * 2}
+                      aria-invalid={reasonTooLong}
+                      disabled={isMuting}
+                      placeholder="Enter reason..."
+                      value={reasonDraft}
+                      oninput={(event) => {
+                        muteReasons[finding.fingerprint] = event.currentTarget.value;
+                      }}
+                    />
+                    <span
+                      class={[
+                        "font-mono text-[11px]",
+                        reasonTooLong ? "text-status-error-text" : "text-fg-secondary",
+                      ]}
+                    >
+                      {reasonLength} / {MUTE_REASON_MAX_LENGTH} characters
+                    </span>
+                    <div class="flex justify-end">
+                      <Button
+                        type="submit"
+                        variant="secondary"
+                        size="sm"
+                        disabled={isMuting || reasonTooLong}
+                      >
+                        {isMuting ? "Muting…" : "Mute finding"}
+                      </Button>
+                    </div>
                   </form>
                 </details>
               {/if}

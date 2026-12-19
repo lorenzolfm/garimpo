@@ -134,6 +134,7 @@ struct MockGithubState {
     fail_first_clone_token: std::sync::atomic::AtomicBool,
     fail_first_contents_fetch: std::sync::atomic::AtomicBool,
     fail_first_in_progress: std::sync::atomic::AtomicBool,
+    reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
 }
@@ -161,6 +162,7 @@ impl MockGithubState {
             fail_first_clone_token: std::sync::atomic::AtomicBool::new(false),
             fail_first_contents_fetch: std::sync::atomic::AtomicBool::new(false),
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
+            reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
             verifier,
         })
@@ -478,6 +480,15 @@ async fn mock_github_handler(
             )
                 .into_response();
         }
+        if parsed["output"].get("annotations").is_some()
+            && state.reject_annotations.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return (
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(serde_json::json!({ "message": "invalid annotations" })),
+            )
+                .into_response();
+        }
         let id: i64 = path.rsplit('/').next().unwrap().parse().unwrap();
         return (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "id": id })))
             .into_response();
@@ -579,6 +590,11 @@ impl WalkingHarness {
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
             issue_opener: Some(opener),
+            data_source_connector: std::sync::Arc::new(
+                garimpo::data_sources::GrafanaConnector::new(
+                    garimpo::github::client::SharedTls::default(),
+                ),
+            ),
             cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
@@ -5980,9 +5996,13 @@ github_repo_id = 7003
     )
     .await
     .unwrap();
-    let features::projects::GetProjectOutcome::Found { targets: elo_targets, .. } = elo else {
+    let features::projects::GetProjectOutcome::Found { project: elo_proj, targets: elo_targets } =
+        elo
+    else {
         panic!("expected elo project");
     };
+    assert_eq!(elo_proj.config_sync_error, None);
+    assert_eq!(elo_proj.config_sync_error_at, None);
     let elo_names: std::collections::BTreeSet<&str> =
         elo_targets.iter().filter(|t| t.enabled).map(|t| &*t.name).collect();
     assert_eq!(elo_names, std::collections::BTreeSet::from(["block", "frame"]));
@@ -5994,10 +6014,23 @@ github_repo_id = 7003
         )
         .await
         .unwrap();
-        let features::projects::GetProjectOutcome::Found { targets, .. } = found else {
+        let features::projects::GetProjectOutcome::Found { project, targets } = found else {
             panic!("expected {slug} project");
         };
         assert!(targets.is_empty(), "{slug} should have no targets, got {targets:?}");
+        if slug == "broken" {
+            assert!(
+                project.config_sync_error.is_some(),
+                "broken project should persist garimpo.toml parse error",
+            );
+            assert!(
+                project.config_sync_error_at.is_some(),
+                "broken project should persist garimpo.toml error timestamp",
+            );
+        } else {
+            assert_eq!(project.config_sync_error, None);
+            assert_eq!(project.config_sync_error_at, None);
+        }
     }
 }
 
@@ -6541,18 +6574,226 @@ async fn default_branch_push_syncs_garimpo_toml_retries_and_keeps_valid_config()
     })
     .await
     .expect("invalid garimpo.toml fetch ran");
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    let after_invalid = projects
-        .get_project(crate::proto::GetProjectRequest {
-            lookup: Some(crate::proto::get_project_request::Lookup::Slug("garimpo".to_owned())),
-        })
-        .await
-        .unwrap()
-        .into_inner();
+    let after_invalid = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let resp = projects
+                .get_project(crate::proto::GetProjectRequest {
+                    lookup: Some(crate::proto::get_project_request::Lookup::Slug(
+                        "garimpo".to_owned(),
+                    )),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if resp.project.as_ref().and_then(|p| p.config_sync_error.as_deref()).is_some() {
+                break resp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("invalid garimpo.toml error persisted on project");
     assert_eq!(
         after_invalid.project.as_ref().and_then(|p| p.synced_config_toml.as_deref()),
         Some(config_v2.as_str())
     );
+    let persisted_error = after_invalid
+        .project
+        .as_ref()
+        .and_then(|p| p.config_sync_error.as_deref())
+        .expect("config_sync_error should be set");
+    assert!(
+        persisted_error.contains("does not match target project slug"),
+        "unexpected config_sync_error: {persisted_error}",
+    );
+    assert!(
+        after_invalid.project.as_ref().and_then(|p| p.config_sync_error_at.as_ref()).is_some(),
+        "config_sync_error_at should be set",
+    );
+
+    harness.mock_state.files.lock().await.insert(
+        ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned()),
+        config_v2.clone(),
+    );
+    let main_push_4 = push_payload(REPO_ID, "lorenzolfm", "main", &"5".repeat(40));
+    let (status_4, _) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", "del-config-main-4"),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &sign_webhook(WEBHOOK_SECRET, &main_push_4)),
+        ],
+        main_push_4,
+    )
+    .await;
+    assert_eq!(status_4, http::StatusCode::ACCEPTED);
+
+    let after_recovery = tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let resp = projects
+                .get_project(crate::proto::GetProjectRequest {
+                    lookup: Some(crate::proto::get_project_request::Lookup::Slug(
+                        "garimpo".to_owned(),
+                    )),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            if resp.project.as_ref().and_then(|p| p.config_sync_error.as_deref()).is_none() {
+                break resp;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("restoring valid garimpo.toml clears config_sync_error");
+    assert_eq!(
+        after_recovery.project.as_ref().and_then(|p| p.synced_config_toml.as_deref()),
+        Some(config_v2.as_str())
+    );
+    assert_eq!(after_recovery.project.as_ref().and_then(|p| p.config_sync_error_at.as_ref()), None);
+}
+
+async fn prepare_config_sync(
+    harness: &WalkingHarness,
+    project_id: database::types::ProjectId,
+) -> garimpo::github::SyncProjectConfigPlan {
+    use garimpo::outbox::Prepared as _;
+
+    let context = garimpo::outbox::Context {
+        database: harness.public_db.clone(),
+        cipher: None,
+        github: Some(std::sync::Arc::clone(&harness.github_client)),
+        notifications: None,
+        sentinel: None,
+    };
+    Box::pin(database::within(
+        features::github::SyncProjectConfig::TRANSACTIONS,
+        features::github::SyncProjectConfig::prepare(
+            context,
+            features::github::SyncProjectConfig::new(project_id),
+        ),
+    ))
+    .await
+    .unwrap()
+}
+
+async fn commit_config_sync(
+    harness: &WalkingHarness,
+    project_id: database::types::ProjectId,
+    plan: &garimpo::github::SyncProjectConfigPlan,
+) -> Option<String> {
+    use garimpo::outbox::Prepared as _;
+
+    database::within(
+        database::Budget::of(1),
+        harness.public_db.pool().write(async |connection| {
+            features::github::SyncProjectConfig::commit(connection, plan).await?;
+            database::queries::projects::get_by_id(connection, project_id).await
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .config_sync_error
+}
+
+#[tokio::test]
+async fn stale_config_sync_plans_keep_newer_state_and_upsert_retries_a_failed_sync() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id =
+        database::types::ProjectId::try_from(harness.register_garimpo_project(&mut control).await)
+            .unwrap();
+    let pool = harness.public_db.pool();
+    let file_key = ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned());
+    let valid = sample_project_garimpo_toml("garimpo", &["frame"]);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        while database::within(
+            database::Budget::of(1),
+            pool.read(async |connection| {
+                database::queries::outbox::has_live_with_field(
+                    connection,
+                    <features::github::SyncProjectConfig as features::outbox::Message>::ADDRESS,
+                    "project_id",
+                    &project_id.to_string(),
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the sync enqueued on registration finishes");
+
+    harness
+        .mock_state
+        .files
+        .lock()
+        .await
+        .insert(file_key.clone(), "[project]\nslug = \0\n".to_owned());
+    let stale_record = prepare_config_sync(&harness, project_id).await;
+    let synced = database::within(
+        database::Budget::of(1),
+        features::projects::sync_config(&pool, "garimpo".parse().unwrap(), &valid),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(synced, features::projects::SyncProjectConfigOutcome::Synced { .. }));
+    assert_eq!(commit_config_sync(&harness, project_id, &stale_record).await, None);
+
+    let fresh_record = prepare_config_sync(&harness, project_id).await;
+    let recorded = commit_config_sync(&harness, project_id, &fresh_record).await.unwrap();
+    assert!(recorded.contains("invalid garimpo.toml"), "{recorded}");
+    assert!(recorded.contains('\u{FFFD}'), "{recorded}");
+
+    harness.mock_state.files.lock().await.insert(file_key, valid);
+    let stale_clear = prepare_config_sync(&harness, project_id).await;
+    database::within(
+        database::Budget::of(1),
+        pool.write(async |connection| {
+            database::queries::projects::record_config_sync_error(
+                connection,
+                project_id,
+                "newer error",
+            )
+            .await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        commit_config_sync(&harness, project_id, &stale_clear).await.as_deref(),
+        Some("newer error"),
+    );
+
+    assert_eq!(harness.register_garimpo_project(&mut control).await, *project_id);
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let project = database::within(
+                database::Budget::of(1),
+                pool.read(async |connection| {
+                    database::queries::projects::get_by_id(connection, project_id).await
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if project.config_sync_error.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("upserting a project with a sync error retries the sync");
 }
 
 #[tokio::test]
@@ -7217,4 +7458,190 @@ async fn check_run_rerequested_patches_existing_job_and_aggregate_github_check_r
     })
     .await
     .expect("aggregate check run rerun patched job to queued and aggregate to in_progress");
+}
+
+#[tokio::test]
+async fn completed_job_check_run_batches_annotations_in_50s_and_omits_when_empty() {
+    let harness = WalkingHarness::start(false).await;
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+
+    let head_sha = "d".repeat(40);
+    let accepted = push_commit(&harness, "main", &head_sha).await;
+    let run_id = accepted_run_id(&accepted);
+    let job_id = accepted["job_id"].as_i64().unwrap();
+    let job_check_id = wait_for_job_check_run_id(&mut control, run_id).await;
+    let job_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{job_check_id}");
+
+    let lease = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id, lease.lease_id).await;
+
+    let annotations: Vec<serde_json::Value> = (1..=65_u32)
+        .map(|line| {
+            serde_json::json!({
+                "path": "src/lib.rs",
+                "start_line": line,
+                "end_line": line,
+                "annotation_level": "failure",
+                "message": format!("diagnostic {line}"),
+            })
+        })
+        .collect();
+    let summary_json = serde_json::json!({ "annotations": annotations }).to_string();
+
+    let completed = worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: lease.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                    crate::proto::JobFailedInput { exit_code: Some(1), summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: Some(summary_json),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(completed.run.unwrap().state, i32::from(crate::proto::RunState::Failed));
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let recorded = harness.mock_state.recorded().await;
+            let completed_patches: Vec<&RecordedRequest> = recorded
+                .iter()
+                .filter(|req| {
+                    req.method == "PATCH"
+                        && req.path == job_check_path
+                        && req.body["status"] == "completed"
+                })
+                .collect();
+            if completed_patches.len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("completed check run dispatched both annotation batches");
+
+    let recorded = harness.mock_state.recorded().await;
+    let completed_patches: Vec<&RecordedRequest> = recorded
+        .iter()
+        .filter(|req| {
+            req.method == "PATCH" && req.path == job_check_path && req.body["status"] == "completed"
+        })
+        .collect();
+    assert_eq!(completed_patches.len(), 2);
+    assert_eq!(completed_patches[0].body["output"]["annotations"].as_array().unwrap().len(), 50);
+    assert_eq!(completed_patches[1].body["output"]["annotations"].as_array().unwrap().len(), 15);
+
+    for req in recorded.iter().filter(|req| {
+        (req.method == "POST" || req.method == "PATCH")
+            && req.path.contains("/check-runs")
+            && (req.path != job_check_path || req.body["status"] != "completed")
+    }) {
+        assert!(
+            req.body["output"].get("annotations").is_none(),
+            "non-completed or aggregate check run must omit annotations: {:?}",
+            req.body
+        );
+    }
+
+    let head_sha_empty = "e".repeat(40);
+    let accepted_empty = push_commit(&harness, "main", &head_sha_empty).await;
+    let run_id_empty = accepted_run_id(&accepted_empty);
+    let job_id_empty = accepted_empty["job_id"].as_i64().unwrap();
+    let job_check_id_empty = wait_for_job_check_run_id(&mut control, run_id_empty).await;
+    let job_check_path_empty = format!("/repos/lorenzolfm/garimpo/check-runs/{job_check_id_empty}");
+
+    let lease_empty = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id_empty, lease_empty.lease_id).await;
+    worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id: job_id_empty,
+                lease_id: lease_empty.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    wait_for_check_event(&harness.mock_state, "PATCH", "completed", &job_check_path_empty).await;
+    let recorded_empty = harness.mock_state.recorded().await;
+    let empty_completed: Vec<&RecordedRequest> = recorded_empty
+        .iter()
+        .filter(|req| {
+            req.method == "PATCH"
+                && req.path == job_check_path_empty
+                && req.body["status"] == "completed"
+        })
+        .collect();
+    assert_eq!(empty_completed.len(), 1);
+    assert!(empty_completed[0].body["output"].get("annotations").is_none());
+}
+
+#[tokio::test]
+async fn completed_job_check_run_is_reported_without_annotations_github_rejects() {
+    let harness = WalkingHarness::start(false).await;
+    harness.mock_state.reject_annotations.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+
+    let accepted = push_commit(&harness, "main", &"f".repeat(40)).await;
+    let job_id = accepted["job_id"].as_i64().unwrap();
+    let job_check_id = wait_for_job_check_run_id(&mut control, accepted_run_id(&accepted)).await;
+    let job_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{job_check_id}");
+    let lease = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id, lease.lease_id).await;
+
+    let summary_json = serde_json::json!({
+        "annotations": [{
+            "path": "src/lib.rs",
+            "start_line": 1,
+            "end_line": 1,
+            "annotation_level": "failure",
+            "message": "rejected",
+        }],
+    })
+    .to_string();
+    worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: lease.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                    crate::proto::JobFailedInput { exit_code: Some(1), summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: Some(summary_json),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let delivered = harness.mock_state.recorded().await.iter().any(|req| {
+                req.method == "PATCH"
+                    && req.path == job_check_path
+                    && req.body["status"] == "completed"
+                    && req.body["conclusion"] == "failure"
+                    && req.body["output"].get("annotations").is_none()
+            });
+            if delivered {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the completed check run was reported without annotations");
 }

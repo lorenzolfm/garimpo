@@ -1,8 +1,8 @@
 import {
-  ObservabilityDatasourceUid,
   ProbeThresholdComparator,
   ProjectProbeKind,
   ProjectProbeSeverity,
+  type ProbeFeed,
   type ProbeThreshold,
   type ProjectObservability,
   type ProjectProbe,
@@ -13,14 +13,14 @@ import {
   OBSERVABILITY_WINDOW_SECONDS_MAX,
   OBSERVABILITY_WINDOW_SECONDS_MIN,
   PROJECT_PROBES_MAX,
-  isAllowedDatasource,
+  feedTypesForKind,
   isValidKubernetesNamespace,
   isValidLokiSelector,
   isValidProbeName,
   isValidProbeQuery,
   isValidServiceName,
   isValidUuid,
-  type ObservabilityDatasourceUidName,
+  type ProbeFeedView,
   type ProbeThresholdComparatorName,
   type ProbeThresholdView,
   type ProjectObservabilityPageData,
@@ -38,6 +38,7 @@ import {
   observability,
   unary,
 } from "$lib/server/grpc";
+import { feedTypeFromProto } from "$lib/server/data-sources";
 
 function iso(timestamp: Timestamp | undefined): string | null {
   return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
@@ -67,30 +68,18 @@ function probeKindToProto(kind: ProjectProbeKindName): ProjectProbeKind {
   }
 }
 
-function datasourceFromProto(uid: ObservabilityDatasourceUid): ObservabilityDatasourceUidName {
-  switch (uid) {
-    case ObservabilityDatasourceUid.MIMIR:
-      return "mimir";
-    case ObservabilityDatasourceUid.LOKI:
-      return "loki";
-    case ObservabilityDatasourceUid.TEMPO:
-      return "tempo";
-    default:
-      throw new InvalidResponseError(
-        `Unexpected ObservabilityDatasourceUid enum value: ${String(uid)}`,
-      );
+function feedFromProto(raw: ProbeFeed | undefined): ProbeFeedView {
+  if (!raw) {
+    throw new InvalidResponseError("ProjectProbe has no feed");
   }
-}
-
-function datasourceToProto(uid: ObservabilityDatasourceUidName): ObservabilityDatasourceUid {
-  switch (uid) {
-    case "mimir":
-      return ObservabilityDatasourceUid.MIMIR;
-    case "loki":
-      return ObservabilityDatasourceUid.LOKI;
-    case "tempo":
-      return ObservabilityDatasourceUid.TEMPO;
-  }
+  return {
+    publicId: raw.publicId,
+    uid: raw.uid,
+    name: raw.name,
+    type: feedTypeFromProto(raw.type),
+    dataSourceName: raw.dataSourceName,
+    usable: raw.dataSourceEnabled && raw.missingSince === undefined,
+  };
 }
 
 function comparatorFromProto(comparator: ProbeThresholdComparator): ProbeThresholdComparatorName {
@@ -190,10 +179,10 @@ export function probeView(raw: ProjectProbe): ProjectProbeView {
     throw new InvalidResponseError(`ProjectProbe ${raw.publicId} has invalid window_seconds`);
   }
   const kind = probeKindFromProto(raw.kind);
-  const datasourceUid = datasourceFromProto(raw.datasourceUid);
-  if (!isAllowedDatasource(kind, datasourceUid)) {
+  const feed = feedFromProto(raw.feed);
+  if (!feedTypesForKind(kind).includes(feed.type)) {
     throw new InvalidResponseError(
-      `ProjectProbe ${raw.publicId} has incompatible datasource ${datasourceUid} for ${kind}`,
+      `ProjectProbe ${raw.publicId} has incompatible ${feed.type} feed for ${kind}`,
     );
   }
   const threshold = thresholdFromProto(raw.threshold);
@@ -205,7 +194,7 @@ export function probeView(raw: ProjectProbe): ProjectProbeView {
     projectPublicId: raw.projectPublicId,
     name: raw.name,
     kind,
-    datasourceUid,
+    feed,
     query: raw.query,
     threshold,
     windowSeconds: raw.windowSeconds,
@@ -294,7 +283,7 @@ export interface UpsertProjectProbeInput {
   probePublicId: string | null;
   name: string;
   kind: ProjectProbeKindName;
-  datasourceUid: ObservabilityDatasourceUidName;
+  feedPublicId: string;
   query: string;
   threshold: ProbeThresholdView | null;
   windowSeconds: number;
@@ -310,10 +299,7 @@ export async function upsertProjectProbe(
     invariant(isValidUuid(input.probePublicId), "upsertProjectProbe requires a valid probe UUID");
   }
   invariant(isValidProbeName(input.name), "upsertProjectProbe requires a valid probe name");
-  invariant(
-    isAllowedDatasource(input.kind, input.datasourceUid),
-    "upsertProjectProbe datasource must match probe kind",
-  );
+  invariant(isValidUuid(input.feedPublicId), "upsertProjectProbe requires a valid feed UUID");
   invariant(isValidProbeQuery(input.query), "upsertProjectProbe requires a valid query");
   invariant(
     Number.isInteger(input.windowSeconds) &&
@@ -335,7 +321,7 @@ export async function upsertProjectProbe(
       probePublicId: input.probePublicId ?? undefined,
       name: input.name.trim(),
       kind: probeKindToProto(input.kind),
-      datasourceUid: datasourceToProto(input.datasourceUid),
+      feedPublicId: input.feedPublicId,
       query: input.query.trim(),
       threshold: input.threshold
         ? {

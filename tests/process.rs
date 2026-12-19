@@ -8,6 +8,8 @@ mod booted;
 mod cache;
 #[path = "process/collector.rs"]
 mod collector;
+#[path = "process/data_sources.rs"]
+mod data_sources;
 #[path = "process/leader.rs"]
 mod leader;
 #[path = "process/mcp.rs"]
@@ -119,6 +121,7 @@ async fn serves_on_each_socket_until_sigterm() {
         services,
         [
             "garimpo.v1.ControlService",
+            "garimpo.v1.DataSourcesService",
             "garimpo.v1.GarimpoService",
             "garimpo.v1.ObservabilityService",
             "garimpo.v1.ProjectsService",

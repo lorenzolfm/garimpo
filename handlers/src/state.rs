@@ -8,6 +8,7 @@ pub struct AppState {
     pub clone_token_minter: Option<std::sync::Arc<dyn features::github::CloneTokenMinter>>,
     pub accessible_repo_lister: Option<std::sync::Arc<dyn features::github::AccessibleRepoLister>>,
     pub issue_opener: Option<std::sync::Arc<dyn features::insights::IssueOpener>>,
+    pub data_source_connector: std::sync::Arc<dyn features::data_sources::Connector>,
     pub cache_url: Option<String>,
     pub nar_writer: Option<std::sync::Arc<dyn features::nix_cache::NarWriter>>,
     pub cache_upload_limiter: std::sync::Arc<features::nix_cache::RunUploadLimiter>,

@@ -282,9 +282,9 @@ pub async fn upsert(
             database::queries::projects::UpsertProjectOutcome::Upserted(project) => {
                 if project.enabled
                     && project.installation_id.is_some()
-                    && project.synced_config_toml.is_none()
+                    && (project.synced_config_toml.is_none() || project.config_sync_error.is_some())
                 {
-                    crate::github::enqueue_project_config_sync_if_absent(connection, project.id)
+                    crate::github::enqueue_project_config_sync_if_unclaimed(connection, project.id)
                         .await?;
                 }
                 Ok(UpsertProjectOutcome::Upserted(project))
@@ -356,18 +356,37 @@ pub async fn sync_repo_config_by_id(
             return Ok(SyncRepoConfigOutcome::ProjectDisabled { installation_updated });
         }
         match prepared.as_ref() {
-            None => Ok(SyncRepoConfigOutcome::NotFound { installation_updated }),
-            Some(Err(reason)) => Ok(SyncRepoConfigOutcome::InvalidConfig {
-                reason: reason.clone(),
-                installation_updated,
-            }),
+            None => {
+                database::queries::projects::clear_config_sync_error(connection, existing.id)
+                    .await?;
+                Ok(SyncRepoConfigOutcome::NotFound { installation_updated })
+            },
+            Some(Err(reason)) => {
+                database::queries::projects::record_config_sync_error(
+                    connection,
+                    existing.id,
+                    reason,
+                )
+                .await?;
+                Ok(SyncRepoConfigOutcome::InvalidConfig {
+                    reason: reason.clone(),
+                    installation_updated,
+                })
+            },
             Some(Ok(prepared_config)) => {
                 if prepared_config.slug != *existing.slug {
+                    let reason = format!(
+                        "config project.slug '{}' does not match target project slug '{}'",
+                        prepared_config.slug, &*existing.slug,
+                    );
+                    database::queries::projects::record_config_sync_error(
+                        connection,
+                        existing.id,
+                        &reason,
+                    )
+                    .await?;
                     return Ok(SyncRepoConfigOutcome::InvalidConfig {
-                        reason: format!(
-                            "config project.slug '{}' does not match target project slug '{}'",
-                            prepared_config.slug, &*existing.slug,
-                        ),
+                        reason,
                         installation_updated,
                     });
                 }

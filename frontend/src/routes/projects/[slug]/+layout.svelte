@@ -1,5 +1,7 @@
 <script lang="ts">
   import { page } from "$app/state";
+  import { AlertBanner } from "$lib/components/ui";
+  import { formatTimestamp } from "$lib/format";
   import type { LayoutProps } from "./$types";
 
   let { data, children }: LayoutProps = $props();
@@ -66,19 +68,27 @@
       <div class="flex flex-wrap items-center gap-2 text-xs">
         <a
           href={`/runs?project=${encodeURIComponent(slug)}`}
-          class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900 px-3
-                 font-medium text-fg-secondary transition-colors hover:border-zinc-600
-                 hover:text-fg-primary"
+          class="inline-flex min-h-9 items-center rounded border border-border-strong
+                 bg-surface-elevated px-3 font-medium text-fg-secondary transition-colors
+                 hover:border-fg-muted hover:text-fg-primary"
         >
           Runs
         </a>
         <a
           href="/schedule"
-          class="inline-flex min-h-9 items-center rounded border border-zinc-700 bg-zinc-900 px-3
-                 font-medium text-fg-secondary transition-colors hover:border-zinc-600
-                 hover:text-fg-primary"
+          class="inline-flex min-h-9 items-center rounded border border-border-strong
+                 bg-surface-elevated px-3 font-medium text-fg-secondary transition-colors
+                 hover:border-fg-muted hover:text-fg-primary"
         >
           Schedule
+        </a>
+        <a
+          href={`/insights?project=${encodeURIComponent(slug)}`}
+          class="inline-flex min-h-9 items-center rounded border border-border-strong
+                 bg-surface-elevated px-3 font-medium text-fg-secondary transition-colors
+                 hover:border-fg-muted hover:text-fg-primary"
+        >
+          Insights
         </a>
       </div>
     </div>
@@ -169,6 +179,19 @@
       </a>
     </nav>
   </div>
+
+  {#if data.project.configSyncError}
+    <AlertBanner tone="error" title="garimpo.toml sync failed">
+      <p class="font-mono text-xs break-words whitespace-pre-wrap">
+        {data.project.configSyncError}
+      </p>
+      {#if data.project.configSyncErrorAt}
+        <p class="mt-1 text-xs text-fg-secondary">
+          Last failed {formatTimestamp(data.project.configSyncErrorAt)}
+        </p>
+      {/if}
+    </AlertBanner>
+  {/if}
 
   {@render children()}
 </div>

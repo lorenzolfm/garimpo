@@ -849,6 +849,11 @@ impl ScrubbedEnv {
     }
 
     #[must_use]
+    pub(crate) fn into_vars(self) -> Vec<(String, String)> {
+        self.vars.into_iter().collect()
+    }
+
+    #[must_use]
     pub fn vars(&self) -> &std::collections::BTreeMap<String, String> {
         &self.vars
     }

@@ -210,6 +210,7 @@ password = { path = "password" }
 pin-project-lite = { version = "0.2.17", default-features = false }
 project_config = { path = "project_config" }
 prost = { version = "0.14.4", features = ["derive"], default-features = false }
+prost-build = { version = "0.14.4", default-features = false }
 prost-types = { version = "0.14.4", default-features = false }
 proptest = { version = "1.12.0", features = ["std"], default-features = false }
 proto_build = { path = "proto_build" }

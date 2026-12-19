@@ -224,6 +224,18 @@ pub enum Evidence {
     Test { repo: crate::config::Repo, signal: TestSignal },
 }
 
+impl Evidence {
+    #[must_use]
+    pub const fn is_from_project_probe(&self) -> bool {
+        match self {
+            Self::Metric(metric) => metric.project_slug.is_some(),
+            Self::Logs(logs) => logs.project_slug.is_some(),
+            Self::Traces(traces) => traces.project_slug.is_some(),
+            Self::Alert(_) | Self::Test { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum TestSignal {

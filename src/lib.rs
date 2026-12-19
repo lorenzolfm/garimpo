@@ -1,6 +1,7 @@
 pub mod cache;
 pub mod cron;
 pub mod crons;
+pub mod data_sources;
 pub mod github;
 pub mod messages;
 pub mod metrics;

@@ -1,3 +1,4 @@
+pub(crate) mod roots;
 use std::hash::BuildHasher as _;
 use std::hash::Hasher as _;
 use tokio::io::AsyncBufReadExt as _;
@@ -58,6 +59,8 @@ pub enum NixError {
     },
     InvalidFlakeRef(String),
     InvalidStorePath(String),
+    MissingDerivation(String),
+    RootSession(String),
     Io(String),
     EvalFailed {
         target: String,
@@ -105,6 +108,10 @@ impl std::fmt::Display for NixError {
             },
             Self::InvalidFlakeRef(reference) => write!(f, "invalid flake reference: {reference:?}"),
             Self::InvalidStorePath(path) => write!(f, "invalid Nix store path: {path:?}"),
+            Self::MissingDerivation(path) => {
+                write!(f, "derivation disappeared during evaluation: {path}")
+            },
+            Self::RootSession(message) => write!(f, "nix-store --serve: {message}"),
             Self::Io(message) => write!(f, "nix executor I/O error: {message}"),
             Self::EvalFailed { target, exit_code, stderr_tail } => {
                 write!(f, "nix-eval-jobs failed for {target} (exit={exit_code:?}): {stderr_tail}")
@@ -472,7 +479,7 @@ pub struct NixEvalResult {
     pub discovered: Vec<DiscoveredNixJob>,
     pub eval_errors: Vec<EvalAttrError>,
     pub duration: std::time::Duration,
-    pub gc_roots: TempDirGuard,
+    pub gc_roots: roots::GcRoots,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -500,6 +507,7 @@ pub struct NixBuildOutcome {
     pub outputs: std::collections::BTreeMap<String, String>,
     pub log_summary: crate::logs::LogSummary,
     pub summary_markdown: String,
+    pub annotations: Vec<crate::annotations::DiagnosticAnnotation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -583,12 +591,10 @@ pub fn validate_drv_path(path: &str) -> Result<(), NixError> {
 pub fn build_nix_eval_jobs_args(
     flake_ref: &str,
     target_attr: &str,
-    gc_roots_dir: &std::path::Path,
     limits: EvalLimits,
     check_cache_status: bool,
 ) -> Vec<String> {
-    let mut args = vec!["--gc-roots-dir".to_owned(), gc_roots_dir.display().to_string()];
-    args.extend(limits.cli_args());
+    let mut args = limits.cli_args().to_vec();
     if check_cache_status {
         args.push("--check-cache-status".to_owned());
     }
@@ -789,7 +795,7 @@ struct EvalTargetTask {
     repo_dir: std::path::PathBuf,
     flake_ref: String,
     target: EvalTarget,
-    gc_roots_dir: std::path::PathBuf,
+    gc_roots: roots::GcRoots,
     limits: EvalLimits,
     system: crate::NixSystem,
     nix_config: crate::config::NixConfig,
@@ -813,12 +819,10 @@ enum TargetEvalOutcome {
 }
 
 async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcome, NixError> {
-    assert!(task.gc_roots_dir.is_dir(), "target gc_roots_dir must exist");
     let target_attr_root = task.target.attr_root();
     let args = build_nix_eval_jobs_args(
         &task.flake_ref,
         &target_attr_root,
-        &task.gc_roots_dir,
         task.limits,
         task.check_cache_status,
     );
@@ -888,6 +892,7 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
             }
             match parse_eval_job_line(trimmed, &task.target, task.system, &task.nix_config)? {
                 ParsedEvalLine::Job(job) => {
+                    task.gc_roots.protect(&task.scrubbed, &job.drv_path, &job.outputs).await?;
                     target_discovered.push(job);
                 },
                 ParsedEvalLine::Error(eval_error) => {
@@ -969,6 +974,22 @@ pub async fn evaluate_flake(
     executor_config: &NixExecutorConfig,
     reporter: &dyn EvalJobReporter,
 ) -> Result<NixEvalResult, NixError> {
+    let evaluate =
+        || evaluate_once(repo_dir, flake_ref, nix_config, system, executor_config, reporter);
+    match evaluate().await {
+        Err(NixError::MissingDerivation(_)) => evaluate().await,
+        result => result,
+    }
+}
+
+async fn evaluate_once(
+    repo_dir: &std::path::Path,
+    flake_ref: &str,
+    nix_config: &crate::config::NixConfig,
+    system: crate::NixSystem,
+    executor_config: &NixExecutorConfig,
+    reporter: &dyn EvalJobReporter,
+) -> Result<NixEvalResult, NixError> {
     validate_flake_ref(flake_ref)?;
 
     let limits = executor_config
@@ -976,7 +997,7 @@ pub async fn evaluate_flake(
         .apply_config_overrides(nix_config.eval_workers, nix_config.max_memory_size_mib)?;
 
     let targets = build_eval_targets(nix_config, system);
-    let gc_roots = TempDirGuard::create("garimpo-gc-roots")?;
+    let gc_roots = roots::GcRoots::default();
     let eval_home = TempDirGuard::create("garimpo-eval-home")?;
     let eval_tmp = TempDirGuard::create("garimpo-eval-tmp")?;
     let scrubbed = crate::secrets::ScrubbedEnv::build(
@@ -990,13 +1011,6 @@ pub async fn evaluate_flake(
 
     let started = std::time::Instant::now();
     let (max_parallel, target_limits) = eval_target_budget(limits, targets.len());
-    let mut target_gc_dirs = Vec::with_capacity(targets.len());
-    for index in 0..targets.len() {
-        let dir = gc_roots.path().join(format!("target-{index}"));
-        create_private_dir(&dir).map_err(|error| NixError::Io(error.to_string()))?;
-        target_gc_dirs.push(dir);
-    }
-
     let cancel = tokio_util::sync::CancellationToken::new();
     let global_records = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut pending = targets.iter().enumerate();
@@ -1008,7 +1022,7 @@ pub async fn evaluate_flake(
         repo_dir: repo_dir.to_path_buf(),
         flake_ref: flake_ref.to_owned(),
         target: target.clone(),
-        gc_roots_dir: target_gc_dirs[index].clone(),
+        gc_roots: gc_roots.clone(),
         limits: target_limits,
         system,
         nix_config: nix_config.clone(),
@@ -1171,6 +1185,7 @@ pub async fn build_derivation(
             outputs: job.outputs.clone(),
             log_summary,
             summary_markdown,
+            annotations: Vec::new(),
         });
     }
 
@@ -1231,6 +1246,7 @@ pub async fn build_derivation(
 
     let duration = started.elapsed();
     let log_summary = recorder.finish();
+    let annotations = crate::annotations::extract_annotations(&log_summary.tail_text, masker);
     let summary_markdown =
         format_nix_check_run_summary(job, status, duration, &log_summary, masker);
 
@@ -1244,6 +1260,7 @@ pub async fn build_derivation(
         outputs: job.outputs.clone(),
         log_summary,
         summary_markdown,
+        annotations,
     })
 }
 
@@ -1316,14 +1333,10 @@ mod tests {
     fn builds_memory_bounded_nix_eval_jobs_and_nix_build_arguments() {
         let limits =
             crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(8).unwrap()).unwrap();
-        let gc = std::path::Path::new("/tmp/gc-roots");
-        let args =
-            crate::nix::build_nix_eval_jobs_args(".", "checks.x86_64-linux", gc, limits, true);
+        let args = crate::nix::build_nix_eval_jobs_args(".", "checks.x86_64-linux", limits, true);
         assert_eq!(
             args,
             vec![
-                "--gc-roots-dir",
-                "/tmp/gc-roots",
                 "--workers",
                 "3",
                 "--max-memory-size",
@@ -1460,6 +1473,7 @@ mod tests {
             limits,
             crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
         );
+        crate::nix::roots::install_fake_store(temp.path(), &mut exec_cfg.runtime_env).unwrap();
         exec_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
         exec_cfg.nix_binary = fake_nix.display().to_string();
 
@@ -1591,6 +1605,51 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn retries_missing_derivations_once_and_reports_store_failures_separately() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-root-retry").unwrap();
+        let fake_eval = temp.path().join("eval");
+        std::fs::write(
+            &fake_eval,
+            r#"#!/bin/sh
+set -eu
+echo eval >> attempts
+echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_eval, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let mut exec = crate::nix::NixExecutorConfig::new(
+            limits,
+            crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        );
+        exec.nix_eval_jobs_binary = fake_eval.display().to_string();
+        crate::nix::roots::install_fake_store(temp.path(), &mut exec.runtime_env).unwrap();
+        std::fs::write(temp.path().join("missing"), "").unwrap();
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let config = crate::config::NixConfig::default();
+        let evaluate = || {
+            crate::nix::evaluate_flake(
+                temp.path(),
+                ".",
+                &config,
+                crate::NixSystem::X86_64Linux,
+                &exec,
+                &reporter,
+            )
+        };
+        assert!(matches!(evaluate().await, Err(crate::nix::NixError::MissingDerivation(_))));
+        assert_eq!(std::fs::read_to_string(temp.path().join("attempts")).unwrap(), "eval\neval\n");
+        std::fs::write(temp.path().join("nix-store"), "#!/bin/sh\nexit 1\n").unwrap();
+        assert!(matches!(evaluate().await, Err(crate::nix::NixError::RootSession(_))));
+        assert_eq!(reporter.reports(), Vec::<crate::nix::EvalJobReport>::new());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn fails_closed_when_nix_eval_jobs_crashes_after_partial_output() {
         use std::os::unix::fs::PermissionsExt as _;
 
@@ -1615,6 +1674,7 @@ mod tests {
             limits,
             crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
         );
+        crate::nix::roots::install_fake_store(temp.path(), &mut exec_cfg.runtime_env).unwrap();
         exec_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
 
         let err = crate::nix::evaluate_flake(
@@ -1763,25 +1823,17 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn evaluates_multiple_targets_concurrently_with_isolated_gc_roots_and_xdg_cache_home() {
+    async fn evaluates_multiple_targets_concurrently_with_shared_roots_and_xdg_cache_home() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let temp = crate::nix::TempDirGuard::create("garimpo-eval-par").unwrap();
         let barrier_dir = temp.path().join("barrier");
         std::fs::create_dir(&barrier_dir).unwrap();
-        let gc_log = temp.path().join("gc-roots.log");
         let cache_log = temp.path().join("xdg-cache.log");
 
         let fake_eval = temp.path().join("fake-eval-par");
         let script = format!(
             "#!/bin/sh\nset -eu\n\
-             gc_dir=''\n\
-             prev=''\n\
-             for arg in \"$@\"; do\n\
-               if [ \"$prev\" = '--gc-roots-dir' ]; then gc_dir=\"$arg\"; fi\n\
-               prev=\"$arg\"\n\
-             done\n\
-             printf '%s\\n' \"$gc_dir\" >> '{gc_log}'\n\
              printf '%s\\n' \"${{XDG_CACHE_HOME:-}}\" >> '{cache_log}'\n\
              case \"$*\" in\n\
                *packages.x86_64-linux.default*)\n\
@@ -1811,7 +1863,6 @@ mod tests {
                  \"cacheStatus\":\"notBuilt\",\"system\":\"x86_64-linux\"}}'\n\
                  ;;\n\
              esac\n",
-            gc_log = gc_log.display(),
             cache_log = cache_log.display(),
             barrier = barrier_dir.display(),
         );
@@ -1825,6 +1876,7 @@ mod tests {
             ..crate::secrets::WorkerRuntimeEnv::from_host_minimal()
         };
         let mut exec_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env);
+        crate::nix::roots::install_fake_store(temp.path(), &mut exec_cfg.runtime_env).unwrap();
         exec_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
 
         let nix_cfg = crate::config::NixConfig {
@@ -1849,10 +1901,6 @@ mod tests {
         assert_eq!(result.discovered.len(), 2);
         assert_eq!(result.discovered[0].flake_attr, "checks.x86_64-linux.clippy");
         assert_eq!(result.discovered[1].flake_attr, "packages.x86_64-linux.default");
-
-        let gc_dirs: std::collections::BTreeSet<String> =
-            std::fs::read_to_string(&gc_log).unwrap().lines().map(ToOwned::to_owned).collect();
-        assert_eq!(gc_dirs.len(), 2, "each parallel target must get its own gc_roots subdir");
 
         let caches: Vec<String> =
             std::fs::read_to_string(&cache_log).unwrap().lines().map(ToOwned::to_owned).collect();

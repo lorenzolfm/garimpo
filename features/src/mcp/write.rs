@@ -228,14 +228,14 @@ pub enum WriteOutcome {
     ProbeUpserted {
         project_public_id: database::types::Uuidv7,
         project_slug: database::types::ProjectSlug,
-        probe: Box<database::queries::observability::ProjectProbeRow>,
+        probe: Box<database::queries::observability::ProjectProbeWithFeed>,
         created: bool,
         actor: String,
     },
     ProbeDeleted {
         project_public_id: database::types::Uuidv7,
         project_slug: database::types::ProjectSlug,
-        probe: Box<database::queries::observability::ProjectProbeRow>,
+        probe: Box<database::queries::observability::ProjectProbeWithFeed>,
         actor: String,
     },
     Conflict(crate::schedules::SlotConflict),
@@ -636,7 +636,7 @@ async fn apply(
                     WriteOutcome::ProbeUpserted {
                         project_public_id: project.public_id,
                         project_slug: project.slug,
-                        probe: Box::new(probe),
+                        probe,
                         created,
                         actor: actor.to_owned(),
                     }
@@ -652,6 +652,9 @@ async fn apply(
                         "project reached maximum of {} observability probes",
                         database::types::observability::PROJECT_PROBES_MAX
                     ))
+                },
+                crate::observability::UpsertProbeTxOutcome::UnusableFeed(unusable) => {
+                    WriteOutcome::Refused(unusable.to_string())
                 },
             })
         },
@@ -670,7 +673,7 @@ async fn apply(
                     WriteOutcome::ProbeDeleted {
                         project_public_id: project.public_id,
                         project_slug: project.slug,
-                        probe: Box::new(probe),
+                        probe,
                         actor: actor.to_owned(),
                     }
                 },

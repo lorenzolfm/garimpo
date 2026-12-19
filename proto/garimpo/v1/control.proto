@@ -372,6 +372,7 @@ message ListInsightsRequest {
   optional uint32 limit = 2;
   optional InsightSignalKind signal_kind = 3;
   optional bool include_dismissed = 4;
+  optional int64 focus_id = 5;
 }
 
 message ListInsightsResponse {

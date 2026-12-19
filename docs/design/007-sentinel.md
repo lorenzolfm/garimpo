@@ -120,6 +120,20 @@ windows leave results unread, or a successful job lacks a usable report, Sentine
 probe failure. It still processes observed findings and skips quieting absent findings for
 that project probe until a complete sweep.
 
+### Project Probes on Connected Data Sources
+
+A project's probes live in Postgres and run against a [connected data source](../observability.md#data-sources),
+not against `GRAFANA_URL`. They need no `SENTINEL_CONFIG`: the server sweeps them on its usual
+schedule. Without `SENTINEL_CONFIG` there is no GitHub to file on, so their findings are stored
+and shown as held. With it, they share the plan, severity floor and opening budget of the others.
+
+The server alone can open the sealed token, so the `garimpo sentinel sweep` CLI skips project
+probes and prints how many it skipped. Issues for their findings carry no Grafana Explore link,
+because `[sentinel].grafana_url` may name a different Grafana.
+
+If a source can't be read, the sweep logs each failed probe, still runs the other sources, and
+does not quiet the findings that the failed probes would have seen.
+
 ## 3. Detect: Findings and Fingerprints
 
 A **finding** is one problem in one subject:

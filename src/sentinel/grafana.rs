@@ -1,5 +1,8 @@
 pub const ACCEPT: &str = "application/json";
 
+const HEALTH: &str = "/api/health";
+const DATASOURCES: &str = "/api/datasources";
+const PERMISSIONS: &str = "/api/access-control/user/permissions";
 const ALERTS: &str =
     "/api/alertmanager/grafana/api/v2/alerts?active=true&silenced=false&inhibited=false";
 
@@ -52,6 +55,64 @@ impl Grafana {
     #[must_use]
     pub const fn new(client: crate::sentinel::http::Client) -> Self {
         Self { client }
+    }
+
+    #[must_use]
+    pub fn redact(&self, text: &str) -> String {
+        self.client.redact(text)
+    }
+
+    pub async fn health(&self) -> Result<String, Error> {
+        let response = self.client.get_without_token(HEALTH).await?;
+        Ok(sentinel::sources::parse_grafana_health(&response.body)?)
+    }
+
+    pub async fn datasources(&self) -> Result<Vec<sentinel::sources::Datasource>, Error> {
+        let response = self.client.get(DATASOURCES).await?;
+        Ok(sentinel::sources::parse_datasources(&response.body)?)
+    }
+
+    pub async fn token_reach(&self) -> Result<sentinel::sources::TokenReach, Error> {
+        let response = self.client.get(PERMISSIONS).await?;
+        Ok(sentinel::sources::parse_token_reach(&response.body)?)
+    }
+
+    pub async fn prometheus_label_values(
+        &self,
+        uid: &sentinel::config::DatasourceUid,
+        label: &str,
+        selector: Option<&str>,
+    ) -> Result<Vec<String>, Error> {
+        let query = selector.map_or_else(String::new, |selector| {
+            format!("?{}", crate::sentinel::http::query(&[("match[]", selector)]))
+        });
+        let path = proxy(uid, &format!("/api/v1/label/{label}/values{query}"));
+        let response = self.client.get(&path).await?;
+        Ok(sentinel::sources::parse_label_values(&response.body)?)
+    }
+
+    pub async fn loki_label_values(
+        &self,
+        uid: &sentinel::config::DatasourceUid,
+        label: &str,
+        selector: Option<&str>,
+    ) -> Result<Vec<String>, Error> {
+        let query = selector.map_or_else(String::new, |selector| {
+            format!("?{}", crate::sentinel::http::query(&[("query", selector)]))
+        });
+        let path = proxy(uid, &format!("/loki/api/v1/label/{label}/values{query}"));
+        let response = self.client.get(&path).await?;
+        Ok(sentinel::sources::parse_label_values(&response.body)?)
+    }
+
+    pub async fn tempo_tag_values(
+        &self,
+        uid: &sentinel::config::DatasourceUid,
+        tag: &str,
+    ) -> Result<Vec<String>, Error> {
+        let path = proxy(uid, &format!("/api/v2/search/tag/{tag}/values"));
+        let response = self.client.get(&path).await?;
+        Ok(sentinel::sources::parse_tempo_tag_values(&response.body)?)
     }
 
     pub async fn prometheus_instant(

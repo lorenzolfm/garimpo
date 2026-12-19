@@ -90,9 +90,13 @@ describe("stream badges", () => {
     const systemClass = runs.streamBadgeClass("system");
 
     assert.match(stderrClass, /\bwhitespace-nowrap\b/);
-    assert.match(stderrClass, /\btext-zinc-300\b/);
+    assert.match(stderrClass, /\bborder-status-neutral-border\b/);
+    assert.match(stderrClass, /\bbg-status-neutral-bg\b/);
+    assert.match(stderrClass, /\btext-status-neutral-text\b/);
     assert.match(systemClass, /\bwhitespace-nowrap\b/);
-    assert.match(systemClass, /\btext-amber-300\b/);
+    assert.match(systemClass, /\bborder-status-warning-border\b/);
+    assert.match(systemClass, /\bbg-status-warning-bg\b/);
+    assert.match(systemClass, /\btext-status-warning-text\b/);
 
     assert.throws(
       () => runs.streamBadgeClass(/** @type {any} */ ("stdout")),
@@ -296,7 +300,7 @@ cargo check -p worker -pshared
         },
         connection: "live",
         pinnedPage: null,
-        activeLine: 2,
+        selectedLines: { jobId: "101", startLine: 2, endLine: 2 },
         onPinnedPageChange: () => {},
       },
     });

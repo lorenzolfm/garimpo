@@ -56,6 +56,7 @@ function sampleRunView(id) {
     actor: "lorenzolfm",
     state: "succeeded",
     cancelReason: null,
+    supersededByRunId: null,
     createdAt: "2026-12-14T12:00:00.000Z",
     startedAt: "2026-12-14T12:00:01.000Z",
     finishedAt: "2026-12-14T12:00:10.000Z",

@@ -1,3 +1,10 @@
+import {
+  AnsiStreamParser,
+  sanitizeAnsiStream,
+  stripAnsi,
+  type AnsiStyle,
+  type StyledRun,
+} from "$lib/ansi";
 import { streamBadge, type LogChunkView, type LogStreamBadge, type LogStreamName } from "$lib/runs";
 
 export type LogSegment = { stream: LogStreamName; text: string };
@@ -8,14 +15,15 @@ export type LogLine = {
   readonly terminated: boolean;
   readonly isError: boolean;
 };
+export type StreamStyles = ReadonlyMap<LogStreamName, AnsiStyle>;
 export type LogLineFragment = { readonly jobId: string; readonly line: number };
 export type JobLog = { segments: LogSegment[]; bytes: number };
 export type DecodedChunk = { jobId: string; stream: LogStreamName; text: string; bytes: number };
 
 export const SEGMENT_TEXT_MAX = 16_384;
 
-const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const LINE_FRAGMENT_PATTERN = /^#?job-(.+)-L([1-9][0-9]*)$/;
+const TRAILING_CARRIAGE_RETURN_PATTERN = /\r((?:\x1b\[[0-9;:]*m)*)$/;
 const ERROR_LINE_PATTERNS = [
   /(?:^|\s)error(?:\[[A-Za-z0-9_-]+\])?:/i,
   /\bFAILED\b/,
@@ -23,7 +31,6 @@ const ERROR_LINE_PATTERNS = [
   /(?:^|\s)fatal:/i,
   /\bbuilder for ['"][^'"\r\n]+['"] failed\b/,
 ];
-
 type Base64Decoder = (data: string) => Uint8Array;
 
 const nativeFromBase64 = (Uint8Array as unknown as { fromBase64?: Base64Decoder }).fromBase64;
@@ -42,6 +49,7 @@ export const decodeBase64: Base64Decoder =
 
 export class LogChunkDecoder {
   readonly #decoders = new Map<string, TextDecoder>();
+  readonly #pendingEscapes = new Map<string, string>();
 
   decode(chunk: LogChunkView): DecodedChunk {
     const bytes = decodeBase64(chunk.data);
@@ -51,13 +59,46 @@ export class LogChunkDecoder {
       decoder = new TextDecoder("utf-8");
       this.#decoders.set(key, decoder);
     }
-    const text = decoder.decode(bytes, { stream: true }).replace(ANSI, "");
-    return { jobId: chunk.jobId, stream: chunk.stream, text, bytes: bytes.length };
+    const raw = decoder.decode(bytes, { stream: true });
+    const sanitized = sanitizeAnsiStream(raw, this.#pendingEscapes.get(key) ?? "");
+    if (sanitized.pending.length > 0) {
+      this.#pendingEscapes.set(key, sanitized.pending);
+    } else {
+      this.#pendingEscapes.delete(key);
+    }
+    return { jobId: chunk.jobId, stream: chunk.stream, text: sanitized.text, bytes: bytes.length };
   }
 
   clear() {
     this.#decoders.clear();
+    this.#pendingEscapes.clear();
   }
+}
+
+export function parsePageAnsiRuns(
+  lines: readonly LogLine[],
+  startStyles: StreamStyles = new Map(),
+): { runs: readonly (readonly StyledRun[])[]; endStyles: StreamStyles } {
+  const parsers = new Map<LogStreamName, AnsiStreamParser>();
+  for (const [stream, style] of startStyles) {
+    parsers.set(stream, new AnsiStreamParser(style));
+  }
+  const runs = lines.map((line) => {
+    if (line.text.length === 0) {
+      return [];
+    }
+    let parser = parsers.get(line.stream);
+    if (parser === undefined) {
+      parser = new AnsiStreamParser();
+      parsers.set(line.stream, parser);
+    }
+    return parser.feed(line.text);
+  });
+  const endStyles = new Map<LogStreamName, AnsiStyle>();
+  for (const [stream, parser] of parsers) {
+    endStyles.set(stream, parser.style);
+  }
+  return { runs, endStyles };
 }
 
 export function appendSegment(
@@ -101,7 +142,7 @@ export function joinJobLogText(log: JobLog | undefined): string {
   if (log.segments.length === 0) {
     return "";
   }
-  return log.segments.map((segment) => segment.text).join("");
+  return stripAnsi(log.segments.map((segment) => segment.text).join(""));
 }
 
 export function segmentStreamBadge(
@@ -142,11 +183,12 @@ export function isErrorLogLine(stream: LogStreamName, text: string): boolean {
   if (stream === "system" || text.length === 0) {
     return false;
   }
-  return ERROR_LINE_PATTERNS.some((pattern) => pattern.test(text));
+  const plain = stripAnsi(text);
+  return plain.length > 0 && ERROR_LINE_PATTERNS.some((pattern) => pattern.test(plain));
 }
 
 function stripTrailingCarriageReturn(text: string): string {
-  return text.endsWith("\r") ? text.slice(0, -1) : text;
+  return text.replace(TRAILING_CARRIAGE_RETURN_PATTERN, "$1");
 }
 
 export function appendLogLines(
