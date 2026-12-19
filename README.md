@@ -136,6 +136,11 @@ commit and ignore a delayed update to the current tip's immediate predecessor. W
 history, new runs follow delivery order. A repeated delivery for a ref already associated with
 a run can then cancel only runs with lower IDs.
 
+GitHub does not resend a failed delivery. Every minute, starting when it boots, Garimpo asks GitHub
+for the App deliveries that got no answer or a 5xx, and processes the ones it has no record of. The
+same trust, ordering and deduplication rules apply. GitHub keeps deliveries for three days, so a
+longer outage needs a new push. The App needs no extra permission.
+
 The first eligible delivery determines the ref, event filters and comparison base. History steps
 receive the PR target SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch or tag
 has no previous tip. If a push runs first, a later PR at that commit skips PR-only steps and

@@ -17,6 +17,7 @@ pub const WEBHOOK_SECRET_BYTES_MAX: usize = 4_096;
 pub const TRUSTED_SENDERS_MAX: usize = 64;
 pub const UNVERIFIED_DELIVERY_RECORDS_PER_MINUTE: u16 = 10;
 const WEBHOOK_METADATA_BYTES_MAX: usize = 1_024;
+const MISSED_DELIVERY_CLOCK_SLACK: time::Duration = time::Duration::minutes(1);
 
 const _: () = assert!(
     UNVERIFIED_DELIVERY_RECORDS_PER_MINUTE * 60
@@ -1829,64 +1830,20 @@ pub async fn replay_webhook_delivery(
             )
             .await?;
 
-            let base_metadata = extract_verified_payload_metadata(&payload);
-            let parsed = match project_config::parse_github_webhook(
-                detail.summary.event_name.as_str(),
-                &payload,
-            ) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    let message = error.to_string();
-                    let record =
-                        database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
-                            status: database::types::WebhookDeliveryStatus::BadRequest,
-                            reason: Some(&message),
-                            http_status: 400,
-                            metadata: base_metadata,
-                            run_id: None,
-                            deduplicated_run_id: None,
-                            job_id: None,
-                            payload: Some(&payload),
-                        };
-                    let summary =
-                        database::queries::github_webhook_deliveries::update_delivery_outcome(
-                            connection, &replay_id, &record,
-                        )
-                        .await?;
-                    return Ok((
-                        ReplayWebhookDeliveryOutcome::Replayed(Box::new(summary)),
-                        Some(crate::metrics::WebhookResult::BadRequest),
-                        None,
-                        Vec::new(),
-                    ));
-                },
-            };
-
-            let evaluated = evaluate_parsed_webhook_in_tx(
+            let applied = apply_payload_in_tx(
                 connection,
                 &replay_id,
                 &detail.summary.event_name,
-                &parsed,
+                &payload,
                 &trusted_senders,
-                base_metadata,
-                Some(root_received_at),
-            )
-            .await?;
-            let metric = webhook_metric_result(&evaluated.outcome);
-            let record = build_delivery_outcome_record(
-                &evaluated.outcome,
-                evaluated.metadata,
-                Some(&payload),
-            );
-            let summary = database::queries::github_webhook_deliveries::update_delivery_outcome(
-                connection, &replay_id, &record,
+                OriginalDelivery { at: root_received_at, clock_slack: time::Duration::ZERO },
             )
             .await?;
             Ok((
-                ReplayWebhookDeliveryOutcome::Replayed(Box::new(summary)),
-                Some(metric),
-                evaluated.project_slug,
-                evaluated.superseded_events,
+                ReplayWebhookDeliveryOutcome::Replayed(Box::new(applied.summary)),
+                Some(applied.result),
+                applied.project_slug,
+                applied.superseded_events,
             ))
         })
         .await?;
@@ -1896,6 +1853,185 @@ pub async fn replay_webhook_delivery(
         crate::metrics::record_webhook_delivery(result, project_slug.as_ref());
     }
     Ok(outcome)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OriginalDelivery {
+    at: time::OffsetDateTime,
+    clock_slack: time::Duration,
+}
+
+impl OriginalDelivery {
+    fn is_stale(
+        self,
+        latest: &database::queries::github_webhook_deliveries::LatestHead,
+        head_sha: &str,
+        before: Option<&str>,
+    ) -> bool {
+        assert!(!self.clock_slack.is_negative());
+        let follows_latest = before == Some(latest.head_sha.as_str())
+            && latest.received_at <= self.at + self.clock_slack;
+        latest.head_sha != head_sha && !follows_latest
+    }
+}
+
+struct AppliedPayload {
+    summary: database::queries::github_webhook_deliveries::WebhookDeliverySummary,
+    result: crate::metrics::WebhookResult,
+    project_slug: Option<database::types::ProjectSlug>,
+    superseded_events: Vec<crate::metrics::TerminalJobEvent>,
+}
+
+async fn apply_payload_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    delivery_id: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
+    event_name: &database::queries::github_webhook_deliveries::WebhookEventName,
+    payload: &[u8],
+    trusted_senders: &TrustedSenders,
+    original: OriginalDelivery,
+) -> Result<AppliedPayload, database::Error> {
+    let metadata = extract_verified_payload_metadata(payload);
+    let evaluated = match project_config::parse_github_webhook(event_name.as_str(), payload) {
+        Ok(parsed) => {
+            evaluate_parsed_webhook_in_tx(
+                connection,
+                delivery_id,
+                event_name,
+                &parsed,
+                trusted_senders,
+                metadata,
+                Some(original),
+            )
+            .await?
+        },
+        Err(error) => EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::BadRequest(error.to_string()),
+            project_slug: None,
+            superseded_events: Vec::new(),
+            metadata,
+        },
+    };
+    let record =
+        build_delivery_outcome_record(&evaluated.outcome, evaluated.metadata, Some(payload));
+    let summary = database::queries::github_webhook_deliveries::update_delivery_outcome(
+        connection,
+        delivery_id,
+        &record,
+    )
+    .await?;
+    Ok(AppliedPayload {
+        summary,
+        result: webhook_metric_result(&evaluated.outcome),
+        project_slug: evaluated.project_slug,
+        superseded_events: evaluated.superseded_events,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct MissedDelivery {
+    pub(crate) delivery_id: database::queries::github_webhook_deliveries::WebhookDeliveryId,
+    pub(crate) event_name: database::queries::github_webhook_deliveries::WebhookEventName,
+    pub(crate) delivered_at: time::OffsetDateTime,
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RecoverDeliveryOutcome {
+    Recovered(Box<database::queries::github_webhook_deliveries::WebhookDeliverySummary>),
+    AlreadyRecorded,
+}
+
+pub(crate) async fn recover_webhook_delivery(
+    pool: &database::Pool,
+    trusted_senders: &TrustedSenders,
+    missed: &MissedDelivery,
+    payload: &[u8],
+) -> Result<RecoverDeliveryOutcome, database::Error> {
+    let shared = std::sync::Arc::new((missed.clone(), trusted_senders.clone(), payload.to_vec()));
+    let applied = pool
+        .write(async move |connection| {
+            let shared = std::sync::Arc::clone(&shared);
+            let (missed, trusted_senders, payload) = &*shared;
+            let recorded = database::queries::github_webhook_deliveries::record_missed_delivery(
+                connection,
+                &missed.delivery_id,
+                &missed.event_name,
+                missed.delivered_at,
+            )
+            .await?;
+            match recorded {
+                database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Duplicate => {
+                    Ok(None)
+                },
+                database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Recorded => {
+                    let original = OriginalDelivery {
+                        at: missed.delivered_at,
+                        clock_slack: MISSED_DELIVERY_CLOCK_SLACK,
+                    };
+                    apply_payload_in_tx(
+                        connection,
+                        &missed.delivery_id,
+                        &missed.event_name,
+                        payload,
+                        trusted_senders,
+                        original,
+                    )
+                    .await
+                    .map(Some)
+                },
+            }
+        })
+        .await?;
+    let Some(applied) = applied else {
+        return Ok(RecoverDeliveryOutcome::AlreadyRecorded);
+    };
+    crate::metrics::record_terminal_events(&applied.superseded_events);
+    crate::metrics::record_webhook_delivery(applied.result, applied.project_slug.as_ref());
+    crate::metrics::record_webhook_recovery(applied.result, applied.project_slug.as_ref());
+    Ok(RecoverDeliveryOutcome::Recovered(Box::new(applied.summary)))
+}
+
+pub(crate) async fn record_unrecoverable_delivery(
+    pool: &database::Pool,
+    missed: &MissedDelivery,
+    reason: &str,
+) -> Result<database::queries::github_webhook_deliveries::RecordDeliveryOutcome, database::Error> {
+    let shared = std::sync::Arc::new((missed.clone(), reason.to_owned()));
+    let recorded = pool
+        .write(async move |connection| {
+            let shared = std::sync::Arc::clone(&shared);
+            let (missed, reason) = &*shared;
+            let recorded = database::queries::github_webhook_deliveries::record_missed_delivery(
+                connection,
+                &missed.delivery_id,
+                &missed.event_name,
+                missed.delivered_at,
+            )
+            .await?;
+            if recorded
+                == database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Recorded
+            {
+                let outcome = IngestWebhookOutcome::BadRequest(reason.clone());
+                let metadata =
+                    database::queries::github_webhook_deliveries::WebhookDeliveryMetadata::default(
+                    );
+                let record = build_delivery_outcome_record(&outcome, metadata, None);
+                let summary =
+                    database::queries::github_webhook_deliveries::update_delivery_outcome(
+                        connection,
+                        &missed.delivery_id,
+                        &record,
+                    )
+                    .await?;
+                drop(summary);
+            }
+            Ok(recorded)
+        })
+        .await?;
+    if recorded == database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Recorded {
+        crate::metrics::record_webhook_delivery(crate::metrics::WebhookResult::BadRequest, None);
+    }
+    Ok(recorded)
 }
 
 fn webhook_metric_result(outcome: &IngestWebhookOutcome) -> crate::metrics::WebhookResult {
@@ -2349,7 +2485,7 @@ async fn evaluate_parsed_webhook_in_tx(
     parsed_ref: &project_config::ParsedWebhookEvent,
     trusted_senders: &TrustedSenders,
     mut metadata: database::queries::github_webhook_deliveries::WebhookDeliveryMetadata,
-    replay_of: Option<time::OffsetDateTime>,
+    original: Option<OriginalDelivery>,
 ) -> Result<EvaluatedWebhook, database::Error> {
     let event = match parsed_ref {
         project_config::ParsedWebhookEvent::Ignored(reason) => {
@@ -2664,28 +2800,32 @@ async fn evaluate_parsed_webhook_in_tx(
         },
         project_config::WebhookEvent::CheckRerun(_) => unreachable!("handled above"),
     };
-    if let Some(originally_received_at) = replay_of
-        && let Some(latest_head) = database::queries::github_webhook_deliveries::latest_head_after(
+    if let Some(original) = original
+        && let Some(latest) = database::queries::github_webhook_deliveries::latest_head_after(
             connection,
             repo_id,
             create_input.ref_name.as_str(),
-            originally_received_at,
+            original.at,
         )
         .await?
-        && latest_head != create_input.head_sha.as_str()
+        && original.is_stale(
+            &latest,
+            create_input.head_sha.as_str(),
+            before.as_ref().map(database::types::Commit::as_str),
+        )
     {
         tracing::info!(
             delivery_id = delivery_id_ref.as_str(),
             event = event_name_ref.as_str(),
             project_id = *project.id,
             head_sha = create_input.head_sha.as_str(),
-            latest_head,
+            latest_head = latest.head_sha,
             "ignored replay of a GitHub webhook older than the ref's latest delivery"
         );
         return Ok(EvaluatedWebhook {
             outcome: IngestWebhookOutcome::Ignored {
                 delivery_id: delivery_id_ref.as_str().to_owned(),
-                reason: format!("a later delivery already moved the ref to {latest_head}"),
+                reason: format!("a later delivery already moved the ref to {}", latest.head_sha),
             },
             project_slug,
             superseded_events: Vec::new(),

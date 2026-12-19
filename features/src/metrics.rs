@@ -5,6 +5,7 @@ pub const JOBS_COMPLETED: &str = "garimpo.jobs.completed";
 pub const JOB_QUEUE_WAIT: &str = "garimpo.job.queue.wait";
 pub const JOB_RUN_DURATION: &str = "garimpo.job.run.duration";
 pub const GITHUB_WEBHOOKS: &str = "garimpo.github.webhooks";
+pub const GITHUB_WEBHOOKS_RECOVERED: &str = "garimpo.github.webhooks.recovered";
 pub const GITHUB_CHECK_RUN_FAILURES: &str = "garimpo.github.check_run.failures";
 pub const WORKER_NIX_BUILDS: &str = "garimpo.worker.nix.builds";
 pub const WORKER_EVAL_CACHE: &str = "garimpo.worker.eval.cache";
@@ -384,6 +385,7 @@ struct Instruments {
     job_queue_wait: opentelemetry::metrics::Histogram<f64>,
     job_run_duration: opentelemetry::metrics::Histogram<f64>,
     github_webhooks: opentelemetry::metrics::Counter<u64>,
+    github_webhooks_recovered: opentelemetry::metrics::Counter<u64>,
     github_check_run_failures: opentelemetry::metrics::Counter<u64>,
     worker_nix_builds: opentelemetry::metrics::Counter<u64>,
     worker_eval_cache: opentelemetry::metrics::Counter<u64>,
@@ -417,6 +419,13 @@ fn instruments() -> &'static Instruments {
         let github_webhooks = meter
             .u64_counter(GITHUB_WEBHOOKS)
             .with_description("GitHub webhook deliveries processed, by result and project")
+            .with_unit("{delivery}")
+            .build();
+        let github_webhooks_recovered = meter
+            .u64_counter(GITHUB_WEBHOOKS_RECOVERED)
+            .with_description(
+                "Missed GitHub webhook deliveries recovered from GitHub, by result and project",
+            )
             .with_unit("{delivery}")
             .build();
         let github_check_run_failures = meter
@@ -454,6 +463,7 @@ fn instruments() -> &'static Instruments {
             job_queue_wait,
             job_run_duration,
             github_webhooks,
+            github_webhooks_recovered,
             github_check_run_failures,
             worker_nix_builds,
             worker_eval_cache,
@@ -691,10 +701,10 @@ pub fn record_job_terminal(job: TerminalJob<'_>) {
     }
 }
 
-pub fn record_webhook_delivery(
+fn webhook_attributes(
     result: WebhookResult,
     project_slug: Option<&database::types::ProjectSlug>,
-) {
+) -> Vec<opentelemetry::KeyValue> {
     let mut attributes = Vec::with_capacity(2);
     attributes.push(opentelemetry::KeyValue::new(ATTR_WEBHOOK_RESULT, result.as_str()));
     if let Some(project_slug) = project_slug {
@@ -703,7 +713,21 @@ pub fn record_webhook_delivery(
             project_slug.as_str().to_owned(),
         ));
     }
-    instruments().github_webhooks.add(1, &attributes);
+    attributes
+}
+
+pub fn record_webhook_delivery(
+    result: WebhookResult,
+    project_slug: Option<&database::types::ProjectSlug>,
+) {
+    instruments().github_webhooks.add(1, &webhook_attributes(result, project_slug));
+}
+
+pub fn record_webhook_recovery(
+    result: WebhookResult,
+    project_slug: Option<&database::types::ProjectSlug>,
+) {
+    instruments().github_webhooks_recovered.add(1, &webhook_attributes(result, project_slug));
 }
 
 pub fn record_check_run_failure(
