@@ -236,10 +236,10 @@ mod tests {
             ]),
             Some(12)
         );
-        assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(33));
+        assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(34));
         let overflow = [pool("a", database_runtime::CONNECTIONS_MAX, 1); 65];
         assert_eq!(crate::databases::connections_total(&overflow), None);
-        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 73);
+        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 75);
     }
 
     #[test]
