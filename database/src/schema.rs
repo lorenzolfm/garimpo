@@ -898,6 +898,26 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::IanaTimeZone;
+
+    ci_schedules (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        name -> Nullable<NonEmptyText>,
+        cron_expression -> NonEmptyText,
+        branch -> NonEmptyText,
+        time_zone -> IanaTimeZone,
+        last_fired_minute -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::CronKey;
     use super::sql_types::PositiveInteger;
     use super::sql_types::CronOutcome;
@@ -1932,6 +1952,7 @@ diesel::joinable!(analyses -> projects (project_id));
 diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
 diesel::joinable!(analysis_rejections -> analyses (analysis_id));
 diesel::joinable!(analyst_insight_evidence -> analyst_insights (insight_id));
+diesel::joinable!(ci_schedules -> projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(data_source_feeds -> data_sources (data_source_id));

@@ -1273,3 +1273,99 @@ fn target_ci_slot_weight_defaults_to_none_and_enforces_bounds() {
         }],
     );
 }
+
+#[test]
+fn validates_trigger_schedules_defaults_limits_and_errors() {
+    let without_schedules = project_config::parse(minimal_mutation_config()).unwrap();
+    assert_eq!(without_schedules.triggers().schedules(), []);
+
+    let valid = format!(
+        "{}\n[[triggers.schedules]]\nname = \"weekly-audit\"\ncron = \"0 6 * * 1\"\n\n\
+         [[triggers.schedules]]\ncron = \"0 2 * * *\"\nbranch = \"release/1.0\"\n\
+         time_zone = \"America/New_York\"\n",
+        minimal_mutation_config(),
+    );
+    let parsed = project_config::parse(&valid).unwrap();
+    let schedules = parsed.triggers().schedules();
+    assert_eq!(schedules.len(), 2);
+    assert_eq!(schedules[0].name(), Some("weekly-audit"));
+    assert_eq!(schedules[0].cron(), "0 6 * * 1");
+    assert_eq!(schedules[0].branch(), None);
+    assert_eq!(schedules[0].time_zone(), "UTC");
+    assert_eq!(schedules[1].name(), None);
+    assert_eq!(schedules[1].cron(), "0 2 * * *");
+    assert_eq!(schedules[1].branch(), Some("release/1.0"));
+    assert_eq!(schedules[1].time_zone(), "America/New_York");
+
+    let unknown_key = format!(
+        "{}\n[[triggers.schedules]]\ncron = \"0 6 * * 1\"\nextra = true\n",
+        minimal_mutation_config(),
+    );
+    assert!(matches!(
+        project_config::parse(&unknown_key).unwrap_err().as_ref(),
+        [project_config::ValidationError::Syntax { .. }]
+    ));
+
+    let too_frequent =
+        format!("{}\n[[triggers.schedules]]\ncron = \"*/2 * * * *\"\n", minimal_mutation_config());
+    assert_eq!(
+        project_config::parse(&too_frequent).unwrap_err().into_vec(),
+        vec![project_config::ValidationError::TriggerScheduleIntervalTooShort {
+            path: String::from("triggers.schedules[0].cron"),
+            value: String::from("*/2 * * * *"),
+            min_minutes: project_config::CRON_MIN_INTERVAL_MINUTES,
+        }],
+    );
+
+    let bad_fields = format!(
+        "{}\n[[triggers.schedules]]\nname = \"  \"\ncron = \"bad cron\"\n\
+         branch = \"release/*\"\ntime_zone = \"../UTC\"\n",
+        minimal_mutation_config(),
+    );
+    let errors = project_config::parse(&bad_fields).unwrap_err().into_vec();
+    assert_eq!(errors.len(), 4);
+    assert!(matches!(
+        errors[0],
+        project_config::ValidationError::InvalidTriggerScheduleName { .. }
+    ));
+    assert!(matches!(
+        errors[1],
+        project_config::ValidationError::InvalidTriggerScheduleCron { .. }
+    ));
+    assert!(matches!(
+        errors[2],
+        project_config::ValidationError::InvalidTriggerScheduleBranch { .. }
+    ));
+    assert!(matches!(
+        errors[3],
+        project_config::ValidationError::InvalidTriggerScheduleTimeZone { .. }
+    ));
+
+    let dup_default_branch = format!(
+        "{}\n[[triggers.schedules]]\ncron = \"0 6 * * 1\"\n\n\
+         [[triggers.schedules]]\ncron = \"0 6 * * 1\"\nbranch = \"main\"\n",
+        minimal_mutation_config(),
+    );
+    assert_eq!(
+        project_config::parse(&dup_default_branch).unwrap_err().into_vec(),
+        vec![project_config::ValidationError::DuplicateTriggerSchedule {
+            path: String::from("triggers.schedules[1]"),
+        }],
+    );
+
+    let max = project_config::TRIGGER_SCHEDULES_MAX;
+    let mut too_many = String::from(minimal_mutation_config());
+    for index in 0..=max {
+        use std::fmt::Write as _;
+        writeln!(
+            &mut too_many,
+            "\n[[triggers.schedules]]\nname = \"s{index}\"\ncron = \"0 {} * * 1\"",
+            index % 24
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        project_config::parse(&too_many).unwrap_err().into_vec(),
+        vec![project_config::ValidationError::TooManyTriggerSchedules { count: max + 1, max }],
+    );
+}

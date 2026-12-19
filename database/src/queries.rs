@@ -18,6 +18,7 @@ pub mod analyses;
 pub mod analysts;
 pub mod ci_projects;
 pub mod ci_runs;
+pub mod ci_schedules;
 pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
@@ -132,6 +133,14 @@ pub(crate) mod sql_functions {
             at: diesel::sql_types::Timestamptz,
             time_zone: crate::schema::sql_types::IanaTimeZone,
         ) -> diesel::sql_types::Date;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "local_timestamp_in_time_zone"]
+        fn local_timestamp_in_time_zone(
+            at: diesel::sql_types::Timestamptz,
+            time_zone: crate::schema::sql_types::IanaTimeZone,
+        ) -> diesel::sql_types::Timestamp;
     }
 
     diesel::define_sql_function! {

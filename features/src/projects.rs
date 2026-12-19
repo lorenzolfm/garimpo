@@ -5,6 +5,11 @@ const _: () = assert!(CONFIG_BYTES_MAX == database::types::CONFIG_TOML_BYTES_MAX
 const _: () = assert!(
     project_config::TARGETS_MAX == database::queries::projects::TARGETS_PER_PROJECT_MAX as usize
 );
+#[expect(clippy::as_conversions, reason = "a u16 to a usize, which widens, as `From` isn't const")]
+const _: () = assert!(
+    project_config::TRIGGER_SCHEDULES_MAX
+        == database::queries::ci_schedules::CI_SCHEDULES_PER_PROJECT_MAX as usize
+);
 
 #[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +73,16 @@ pub enum SyncRepoConfigOutcome {
     InvalidConfig { reason: String, installation_updated: bool },
 }
 
+#[must_use]
+#[derive(Debug)]
+pub enum ApplyPreparedConfigOutcome {
+    Applied {
+        project: Box<database::queries::projects::ProjectRow>,
+        targets: Vec<database::queries::projects::TargetRow>,
+    },
+    InvalidConfig(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PreparedTarget {
     name: database::types::TargetName,
@@ -79,10 +94,19 @@ struct PreparedTarget {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct PreparedCiSchedule {
+    name: Option<database::types::NonEmptyText>,
+    cron_expression: database::types::NonEmptyText,
+    branch: database::types::NonEmptyText,
+    time_zone: database::types::IanaTimeZone,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedProjectConfig {
     slug: String,
     config_toml: database::types::ConfigToml,
     targets: Vec<PreparedTarget>,
+    ci_schedules: Vec<PreparedCiSchedule>,
 }
 
 impl PreparedProjectConfig {
@@ -163,8 +187,34 @@ fn prepare_config_sync(raw_toml: &str) -> Result<PreparedProjectConfig, String> 
         });
     }
 
+    let mut ci_schedules = Vec::with_capacity(parsed.triggers().schedules().len());
+    for schedule in parsed.triggers().schedules() {
+        let name = match schedule.name() {
+            Some(raw_name) => Some(
+                database::types::NonEmptyText::try_from(raw_name.to_owned())
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
+        let cron_expression = database::types::NonEmptyText::try_from(schedule.cron().to_owned())
+            .map_err(|error| error.to_string())?;
+        let resolved_branch =
+            schedule.branch().unwrap_or_else(|| parsed.project().default_branch());
+        let branch = database::types::NonEmptyText::try_from(resolved_branch.to_owned())
+            .map_err(|error| error.to_string())?;
+        let time_zone = database::types::IanaTimeZone::try_from(schedule.time_zone().to_owned())
+            .map_err(|error| error.to_string())?;
+        ci_schedules.push(PreparedCiSchedule { name, cron_expression, branch, time_zone });
+    }
+
     assert_eq!(targets.len(), total_targets);
-    Ok(PreparedProjectConfig { slug: parsed.project().slug().to_owned(), config_toml, targets })
+    assert_eq!(ci_schedules.len(), parsed.triggers().schedules().len());
+    Ok(PreparedProjectConfig {
+        slug: parsed.project().slug().to_owned(),
+        config_toml,
+        targets,
+        ci_schedules,
+    })
 }
 
 pub fn prepare_config_for_slug(
@@ -185,11 +235,29 @@ pub async fn apply_prepared_config_in_tx(
     connection: &mut database::WriteConnection<'_>,
     project_id: database::types::ProjectId,
     prepared: &PreparedProjectConfig,
-) -> Result<
-    (database::queries::projects::ProjectRow, Vec<database::queries::projects::TargetRow>),
-    database::Error,
-> {
-    write_synced_config(connection, project_id, prepared).await
+) -> Result<ApplyPreparedConfigOutcome, database::Error> {
+    if let Some(reason) = validate_schedule_time_zones(connection, &prepared.ci_schedules).await? {
+        return Ok(ApplyPreparedConfigOutcome::InvalidConfig(reason));
+    }
+    let (project, targets) = write_synced_config(connection, project_id, prepared).await?;
+    Ok(ApplyPreparedConfigOutcome::Applied { project: Box::new(project), targets })
+}
+
+async fn validate_schedule_time_zones(
+    connection: &mut database::ReadConnection<'_>,
+    schedules: &[PreparedCiSchedule],
+) -> Result<Option<String>, database::Error> {
+    for (index, schedule) in schedules.iter().enumerate() {
+        if !database::queries::schedules::is_valid_time_zone(connection, &schedule.time_zone)
+            .await?
+        {
+            return Ok(Some(format!(
+                "triggers.schedules[{index}].time_zone {:?} is not a recognized IANA time zone",
+                schedule.time_zone.as_str(),
+            )));
+        }
+    }
+    Ok(None)
 }
 
 pub async fn enqueue_unsynced_config_syncs(
@@ -255,6 +323,31 @@ async fn write_synced_config(
         database::queries::projects::disable_removed_targets(connection, project.id, &kept_names)
             .await?;
     assert!(disabled <= usize::from(database::queries::projects::TARGETS_PER_PROJECT_MAX));
+    let mut kept_schedule_ids = Vec::with_capacity(prepared.ci_schedules.len());
+    for schedule in &prepared.ci_schedules {
+        let upsert_schedule = database::queries::ci_schedules::UpsertCiSchedule {
+            project_id: project.id,
+            name: schedule.name.clone(),
+            cron_expression: schedule.cron_expression.clone(),
+            branch: schedule.branch.clone(),
+            time_zone: schedule.time_zone.clone(),
+        };
+        let upserted =
+            database::queries::ci_schedules::upsert_ci_schedule(connection, &upsert_schedule)
+                .await?;
+        assert_eq!(upserted.project_id, project.id);
+        kept_schedule_ids.push(upserted.id);
+    }
+    let removed_schedules = database::queries::ci_schedules::delete_removed_ci_schedules(
+        connection,
+        project.id,
+        &kept_schedule_ids,
+    )
+    .await?;
+    assert!(
+        removed_schedules
+            <= usize::from(database::queries::ci_schedules::CI_SCHEDULES_PER_PROJECT_MAX)
+    );
     let targets =
         database::queries::projects::list_targets_for_project(connection, project.id).await?;
     Ok((project, targets))
@@ -318,6 +411,11 @@ pub async fn sync_config(
         else {
             return Ok(SyncProjectConfigOutcome::NotFound);
         };
+        if let Some(reason) =
+            validate_schedule_time_zones(connection, &prepared.ci_schedules).await?
+        {
+            return Ok(SyncProjectConfigOutcome::InvalidConfig(reason));
+        }
         let (project, targets) = write_synced_config(connection, existing.id, &prepared).await?;
         Ok(SyncProjectConfigOutcome::Synced { project: Box::new(project), targets })
     })
@@ -379,6 +477,20 @@ pub async fn sync_repo_config_by_id(
                         "config project.slug '{}' does not match target project slug '{}'",
                         prepared_config.slug, &*existing.slug,
                     );
+                    database::queries::projects::record_config_sync_error(
+                        connection,
+                        existing.id,
+                        &reason,
+                    )
+                    .await?;
+                    return Ok(SyncRepoConfigOutcome::InvalidConfig {
+                        reason,
+                        installation_updated,
+                    });
+                }
+                if let Some(reason) =
+                    validate_schedule_time_zones(connection, &prepared_config.ci_schedules).await?
+                {
                     database::queries::projects::record_config_sync_error(
                         connection,
                         existing.id,
