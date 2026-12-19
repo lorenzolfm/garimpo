@@ -1,0 +1,707 @@
+<script lang="ts">
+  import { enhance } from "$app/forms";
+  import {
+    AlertBanner,
+    Button,
+    CheckboxInput,
+    DataTable,
+    FormField,
+    HiddenInput,
+    SectionHeading,
+    SelectInput,
+    StatusBadge,
+    SurfaceCard,
+    TextInput,
+    type DataTableColumns,
+  } from "$lib/components/ui";
+  import { formatTimestamp } from "$lib/format";
+  import {
+    TRIGGER_EVENT_OPTIONS,
+    formatSubscribedEvents,
+    type NotificationChannelKindView,
+    type ProjectNotificationChannelView,
+    type TriggerEventFilterView,
+  } from "$lib/notifications";
+  import type { ActionData, PageData } from "./$types";
+
+  let { data, form }: { data: PageData; form: ActionData } = $props();
+
+  type Panel =
+    | { mode: "closed" }
+    | {
+        mode: "create";
+        kind: NotificationChannelKindView;
+        name: string;
+        telegramChatId: string;
+        branchPattern: string;
+        enabled: boolean;
+        notifyOnFailure: boolean;
+        notifyOnRecovery: boolean;
+        notifyOnFuzzCrash: boolean;
+        triggerEvents: TriggerEventFilterView[];
+        problem?: string;
+      }
+    | {
+        mode: "edit";
+        channelId: string;
+        kind: NotificationChannelKindView;
+        targetPreview: string;
+        hasSigningSecret: boolean;
+        name: string;
+        telegramChatId: string;
+        branchPattern: string;
+        enabled: boolean;
+        notifyOnFailure: boolean;
+        notifyOnRecovery: boolean;
+        notifyOnFuzzCrash: boolean;
+        triggerEvents: TriggerEventFilterView[];
+        problem?: string;
+      }
+    | { mode: "delete"; channelId: string };
+
+  const channels = $derived(
+    data.notificationsState.kind === "loaded" ? data.notificationsState.channels : [],
+  );
+  const loadProblem = $derived(
+    data.notificationsState.kind === "error" ? data.notificationsState.problem : null,
+  );
+  const channelCount = $derived(
+    data.notificationsState.kind === "loaded" ? data.notificationsState.channels.length : null,
+  );
+  const atLimit = $derived(channelCount !== null && channelCount >= data.channelLimit);
+
+  function panelFor(result: ActionData, projectId: string): Panel {
+    if (result?.intent === "create" && "problem" in result && result.projectId === projectId) {
+      return {
+        mode: "create",
+        kind: result.kind,
+        name: result.name,
+        telegramChatId: result.telegramChatId,
+        branchPattern: result.branchPattern,
+        enabled: result.enabled,
+        notifyOnFailure: result.notifyOnFailure,
+        notifyOnRecovery: result.notifyOnRecovery,
+        notifyOnFuzzCrash: result.notifyOnFuzzCrash,
+        triggerEvents: result.triggerEvents,
+        problem: result.problem,
+      };
+    }
+    if (result?.intent === "update" && "problem" in result && result.projectId === projectId) {
+      const existing = channels.find((item) => item.id === result.channelId);
+      return {
+        mode: "edit",
+        channelId: result.channelId,
+        kind: result.kind,
+        targetPreview: existing?.targetPreview ?? "",
+        hasSigningSecret: existing?.hasSigningSecret ?? false,
+        name: result.name,
+        telegramChatId: result.telegramChatId,
+        branchPattern: result.branchPattern,
+        enabled: result.enabled,
+        notifyOnFailure: result.notifyOnFailure,
+        notifyOnRecovery: result.notifyOnRecovery,
+        notifyOnFuzzCrash: result.notifyOnFuzzCrash,
+        triggerEvents: result.triggerEvents,
+        problem: result.problem,
+      };
+    }
+    return { mode: "closed" };
+  }
+
+  let panel = $derived(panelFor(form, data.project.id));
+  let pending = $state<string | null>(null);
+
+  const kindOptions: readonly { value: NotificationChannelKindView; label: string }[] = [
+    { value: "telegram", label: "Telegram bot" },
+    { value: "webhook", label: "Generic HTTP webhook" },
+  ];
+
+  function openCreateForm() {
+    panel = {
+      mode: "create",
+      kind: "telegram",
+      name: "",
+      telegramChatId: "",
+      branchPattern: "",
+      enabled: true,
+      notifyOnFailure: true,
+      notifyOnRecovery: true,
+      notifyOnFuzzCrash: true,
+      triggerEvents: [],
+    };
+  }
+
+  function openEditForm(channel: ProjectNotificationChannelView) {
+    panel = {
+      mode: "edit",
+      channelId: channel.id,
+      kind: channel.kind,
+      targetPreview: channel.targetPreview,
+      hasSigningSecret: channel.hasSigningSecret,
+      name: channel.name,
+      telegramChatId: channel.telegramChatId ?? "",
+      branchPattern: channel.branchPattern ?? "",
+      enabled: channel.enabled,
+      notifyOnFailure: channel.notifyOnFailure,
+      notifyOnRecovery: channel.notifyOnRecovery,
+      notifyOnFuzzCrash: channel.notifyOnFuzzCrash,
+      triggerEvents: [...channel.triggerEvents],
+    };
+  }
+
+  function closeForm() {
+    panel = { mode: "closed" };
+  }
+
+  function toggleDelete(channelId: string) {
+    panel =
+      panel.mode === "delete" && panel.channelId === channelId
+        ? { mode: "closed" }
+        : { mode: "delete", channelId };
+  }
+
+  const columns: DataTableColumns = [
+    { label: "Channel" },
+    { label: "Subscriptions & filters" },
+    { label: "Last delivery" },
+    { label: "Actions", align: "right" },
+  ];
+</script>
+
+<div class="space-y-6">
+  <div class="flex flex-wrap items-start justify-between gap-4">
+    <div class="space-y-1">
+      <div class="flex flex-wrap items-center gap-2.5">
+        <SectionHeading title="Notifications" level="h2" />
+        {#if channelCount !== null}
+          <StatusBadge
+            tone={atLimit ? "warning" : "neutral"}
+            label={`${channelCount} / ${data.channelLimit} channels`}
+            size="sm"
+          />
+        {/if}
+      </div>
+      <p class="text-sm text-fg-secondary">
+        Deliver CI failures, recoveries, and fuzz crash alerts to Telegram chats or HTTPS webhooks.
+      </p>
+    </div>
+
+    <div class="flex flex-wrap items-center gap-2">
+      {#if panel.mode === "closed" || panel.mode === "delete"}
+        <Button
+          type="button"
+          variant="primary"
+          size="sm"
+          disabled={pending !== null || channelCount === null || atLimit}
+          onclick={openCreateForm}
+        >
+          Add channel
+        </Button>
+      {:else}
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          disabled={pending !== null}
+          onclick={closeForm}
+        >
+          Cancel
+        </Button>
+      {/if}
+    </div>
+  </div>
+
+  <SurfaceCard as="section" padding="sm" class="space-y-2 text-xs text-fg-secondary">
+    <p class="font-medium text-fg-primary">Delivery security and retry behavior</p>
+    <ul class="list-disc space-y-1 pl-4">
+      <li>
+        Telegram bot tokens, webhook URLs, and optional HMAC-SHA256 signing secrets are encrypted at
+        rest and write-only. Stored values are never returned after saving.
+      </li>
+      <li>
+        Webhook endpoints must use HTTPS and resolve to public IP addresses. Signed requests include
+        an <code class="font-mono text-fg-primary">X-Garimpo-Signature-256</code> header.
+      </li>
+      <li>
+        Deliveries run asynchronously via the transactional outbox with automatic backoff retries on
+        transient 5xx or network errors.
+      </li>
+    </ul>
+  </SurfaceCard>
+
+  {#if atLimit && panel.mode !== "edit"}
+    <AlertBanner tone="warning">
+      This project has reached the {data.channelLimit}-channel limit. Delete an unused channel
+      before adding a new one.
+    </AlertBanner>
+  {/if}
+
+  {#if loadProblem}
+    <AlertBanner tone="error">{loadProblem}</AlertBanner>
+  {/if}
+
+  {#if form?.intent === "create" && form.saved && form.channel.projectId === data.project.id}
+    <AlertBanner tone="ok">
+      Added {form.channel.kind === "telegram" ? "Telegram" : "webhook"} channel
+      <code class="font-mono">{form.channel.name}</code>.
+    </AlertBanner>
+  {/if}
+
+  {#if form?.intent === "update" && form.saved && form.channel.projectId === data.project.id}
+    <AlertBanner tone="ok">
+      Updated channel <code class="font-mono">{form.channel.name}</code>.
+    </AlertBanner>
+  {/if}
+
+  {#if form?.intent === "delete" && form.projectId === data.project.id}
+    <AlertBanner tone="ok">Deleted notification channel.</AlertBanner>
+  {/if}
+
+  {#if form?.intent === "test" && form.projectId === data.project.id}
+    {#if form.result.delivered}
+      <AlertBanner tone="ok">
+        Test notification delivered to <code class="font-mono">{form.channelName}</code>
+        {#if form.result.httpStatus !== null}
+          (HTTP {form.result.httpStatus})
+        {/if}.
+      </AlertBanner>
+    {:else}
+      <AlertBanner tone="error">
+        Test notification failed for <code class="font-mono">{form.channelName}</code>:
+        {form.result.error ?? "delivery failed"}
+        {#if form.result.httpStatus !== null}
+          (HTTP {form.result.httpStatus})
+        {/if}
+      </AlertBanner>
+    {/if}
+  {/if}
+
+  {#if form?.intent === "error"}
+    <AlertBanner tone="error">{form.problem}</AlertBanner>
+  {/if}
+
+  {#if panel.mode === "create" || panel.mode === "edit"}
+    <SurfaceCard as="section" padding="md" class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <SectionHeading
+          title={panel.mode === "edit" ? `Edit channel ${panel.name}` : "Add notification channel"}
+          level="h3"
+        />
+        <span class="font-mono text-xs text-fg-muted">
+          {panel.mode === "edit" ? "leave credentials blank to keep" : "write-only credentials"}
+        </span>
+      </div>
+
+      {#if panel.problem}
+        <AlertBanner tone="error">{panel.problem}</AlertBanner>
+      {/if}
+
+      <form
+        method="POST"
+        action={panel.mode === "edit" ? "?/update" : "?/create"}
+        class="space-y-5"
+        use:enhance={() => {
+          pending = panel.mode;
+          return async ({ update }) => {
+            try {
+              await update({ reset: false });
+            } finally {
+              pending = null;
+            }
+          };
+        }}
+      >
+        <HiddenInput name="projectId" value={data.project.id} />
+        {#if panel.mode === "edit"}
+          <HiddenInput name="channelId" value={panel.channelId} />
+          <HiddenInput name="kind" value={panel.kind} />
+        {/if}
+
+        <div class="grid gap-4 sm:grid-cols-2">
+          <FormField for="notify-name" label="Channel name">
+            <TextInput
+              id="notify-name"
+              name="name"
+              value={panel.name}
+              placeholder="release-alerts"
+              required
+              maxlength={64}
+            />
+          </FormField>
+
+          {#if panel.mode === "create"}
+            <SelectInput id="notify-kind" name="kind" label="Channel type" bind:value={panel.kind}>
+              {#each kindOptions as option (option.value)}
+                <option value={option.value}>{option.label}</option>
+              {/each}
+            </SelectInput>
+          {:else}
+            <div class="space-y-1.5">
+              <p class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
+                Current target
+              </p>
+              <p
+                class="rounded-control border border-border-subtle bg-surface-subtle px-3.5 py-2.5
+                       font-mono text-sm text-fg-primary"
+              >
+                {panel.kind === "telegram" ? "Telegram" : "Webhook"} · {panel.targetPreview}
+              </p>
+            </div>
+          {/if}
+        </div>
+
+        {#if panel.kind === "telegram"}
+          <div class="grid gap-4 sm:grid-cols-2">
+            <FormField
+              for="notify-telegram-token"
+              label={panel.mode === "edit"
+                ? "Rotate Telegram bot token (optional)"
+                : "Telegram bot token"}
+            >
+              <TextInput
+                id="notify-telegram-token"
+                name={panel.mode === "edit" ? "rotateTarget" : "telegramBotToken"}
+                type="password"
+                autocomplete="off"
+                mono
+                required={panel.mode === "create"}
+                placeholder={panel.mode === "edit"
+                  ? "Leave blank to keep existing bot token"
+                  : "123456789:AAH..."}
+              />
+              <p class="text-xs text-fg-muted">From @BotFather, formatted as 123456:ABC-DEF...</p>
+            </FormField>
+
+            <FormField for="notify-telegram-chat-id" label="Telegram chat ID">
+              <TextInput
+                id="notify-telegram-chat-id"
+                name="telegramChatId"
+                value={panel.telegramChatId}
+                mono
+                required={panel.mode === "create"}
+                placeholder="-1001234567890"
+              />
+              <p class="text-xs text-fg-muted">
+                Numeric group/chat ID (e.g. -1001234567890) or @channel
+              </p>
+            </FormField>
+          </div>
+        {:else}
+          <div class="grid gap-4 sm:grid-cols-2">
+            <FormField
+              for="notify-webhook-url"
+              label={panel.mode === "edit" ? "Rotate webhook URL (optional)" : "Webhook URL"}
+            >
+              <TextInput
+                id="notify-webhook-url"
+                name={panel.mode === "edit" ? "rotateTarget" : "webhookUrl"}
+                type="url"
+                autocomplete="off"
+                mono
+                required={panel.mode === "create"}
+                placeholder={panel.mode === "edit"
+                  ? "Leave blank to keep existing URL"
+                  : "https://hooks.example.com/garimpo"}
+              />
+              <p class="text-xs text-fg-muted">Must be HTTPS and resolve to a public IP</p>
+            </FormField>
+
+            <FormField
+              for="notify-signing-secret"
+              label={panel.mode === "edit"
+                ? "Replace HMAC-SHA256 signing secret (optional)"
+                : "HMAC-SHA256 signing secret (optional)"}
+            >
+              <TextInput
+                id="notify-signing-secret"
+                name="signingSecret"
+                type="password"
+                autocomplete="off"
+                mono
+                placeholder={panel.mode === "edit" && panel.hasSigningSecret
+                  ? "Secret configured — enter new value to rotate"
+                  : "Optional shared secret"}
+              />
+              <p class="text-xs text-fg-muted">
+                Sent as X-Garimpo-Signature-256: sha256=&lt;hex&gt;
+              </p>
+            </FormField>
+          </div>
+
+          {#if panel.mode === "edit" && panel.hasSigningSecret}
+            <CheckboxInput
+              name="clearSigningSecret"
+              label="Clear existing signing secret"
+              description="Stop signing requests unless a replacement secret is entered above."
+            />
+          {/if}
+        {/if}
+
+        <div class="space-y-2">
+          <p class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
+            Event subscriptions
+          </p>
+          <div class="grid gap-2.5 sm:grid-cols-3">
+            <CheckboxInput
+              name="notifyOnFailure"
+              checked={panel.notifyOnFailure}
+              label="Run failed"
+              description="CI, scheduled, or mutation run finishes failed."
+            />
+            <CheckboxInput
+              name="notifyOnRecovery"
+              checked={panel.notifyOnRecovery}
+              label="Run recovered"
+              description="Run succeeds after a prior failure on the same ref."
+            />
+            <CheckboxInput
+              name="notifyOnFuzzCrash"
+              checked={panel.notifyOnFuzzCrash}
+              label="Fuzz crash"
+              description="A fuzzing job records a crash."
+            />
+          </div>
+        </div>
+
+        <div class="grid gap-4 sm:grid-cols-2">
+          <FormField for="notify-branch-pattern" label="Branch / tag filter (optional)">
+            <TextInput
+              id="notify-branch-pattern"
+              name="branchPattern"
+              value={panel.branchPattern}
+              mono
+              placeholder="refs/heads/main"
+            />
+            <p class="text-xs text-fg-muted">
+              Leave blank for all refs, or use refs/heads/main or refs/heads/release/*
+            </p>
+          </FormField>
+
+          <div class="space-y-1.5">
+            <p class="text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
+              Trigger filter (optional)
+            </p>
+            <div class="grid grid-cols-2 gap-2">
+              {#each TRIGGER_EVENT_OPTIONS as option (option.value)}
+                <CheckboxInput
+                  name="triggerEvents"
+                  value={option.value}
+                  checked={panel.triggerEvents.includes(option.value)}
+                  label={option.label}
+                />
+              {/each}
+            </div>
+            <p class="text-xs text-fg-muted">Leave all unchecked to match every trigger.</p>
+          </div>
+        </div>
+
+        <CheckboxInput
+          name="enabled"
+          checked={panel.enabled}
+          label="Channel enabled"
+          description="Disabled channels retain configuration and can still be tested manually."
+        />
+
+        <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={pending !== null}
+            onclick={closeForm}
+          >
+            Cancel
+          </Button>
+          <Button type="submit" variant="primary" size="sm" disabled={pending !== null}>
+            {panel.mode === "edit" ? "Save changes" : "Create channel"}
+          </Button>
+        </div>
+      </form>
+    </SurfaceCard>
+  {/if}
+
+  {#if channels.length === 0 && !loadProblem}
+    <SurfaceCard as="section" padding="md" class="space-y-2 text-center">
+      <p class="text-sm font-medium text-fg-primary">No notification channels configured</p>
+      <p class="text-xs text-fg-secondary">
+        Add a Telegram bot or HTTPS webhook channel to get alerted on failures, recoveries, and fuzz
+        crashes.
+      </p>
+    </SurfaceCard>
+  {:else if channels.length > 0}
+    <DataTable caption="Project notification channels" {columns}>
+      {#each channels as channel (channel.id)}
+        {@const events = formatSubscribedEvents(channel)}
+        <tr class="border-t border-border-subtle align-top">
+          <td class="px-4 py-3">
+            <div class="space-y-1">
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-mono text-sm font-medium text-fg-primary">{channel.name}</span>
+                <StatusBadge
+                  tone={channel.kind === "telegram" ? "info" : "neutral"}
+                  label={channel.kind === "telegram" ? "Telegram" : "Webhook"}
+                  size="sm"
+                />
+                <StatusBadge
+                  tone={channel.enabled ? "ok" : "neutral"}
+                  label={channel.enabled ? "enabled" : "disabled"}
+                  size="sm"
+                />
+              </div>
+              <p class="font-mono text-xs text-fg-secondary">
+                {channel.targetPreview}
+                {#if channel.kind === "webhook" && channel.hasSigningSecret}
+                  · signed
+                {/if}
+              </p>
+            </div>
+          </td>
+
+          <td class="px-4 py-3">
+            <div class="space-y-1 text-xs">
+              <div class="flex flex-wrap gap-1">
+                {#each events as label (label)}
+                  <StatusBadge tone="neutral" {label} size="sm" />
+                {/each}
+              </div>
+              <p class="font-mono text-fg-secondary">
+                {channel.branchPattern ?? "all refs"}
+                {#if channel.triggerEvents.length > 0}
+                  · {channel.triggerEvents.join(", ")}
+                {/if}
+              </p>
+            </div>
+          </td>
+
+          <td class="px-4 py-3">
+            {#if channel.lastDeliveryStatus === "succeeded"}
+              <div class="space-y-1">
+                <StatusBadge
+                  tone="ok"
+                  label={channel.lastDeliveryHttpStatus
+                    ? `HTTP ${channel.lastDeliveryHttpStatus}`
+                    : "Delivered"}
+                  size="sm"
+                />
+                {#if channel.lastDeliveryAt}
+                  <p class="font-mono text-xs text-fg-muted">
+                    {formatTimestamp(channel.lastDeliveryAt)}
+                  </p>
+                {/if}
+              </div>
+            {:else if channel.lastDeliveryStatus === "failed"}
+              <div class="space-y-1">
+                <StatusBadge
+                  tone="error"
+                  label={channel.lastDeliveryHttpStatus
+                    ? `Failed (${channel.lastDeliveryHttpStatus})`
+                    : "Failed"}
+                  size="sm"
+                />
+                {#if channel.lastDeliveryError}
+                  <p
+                    class="max-w-xs truncate text-xs text-fg-secondary"
+                    title={channel.lastDeliveryError}
+                  >
+                    {channel.lastDeliveryError}
+                  </p>
+                {/if}
+                {#if channel.lastDeliveryAt}
+                  <p class="font-mono text-xs text-fg-muted">
+                    {formatTimestamp(channel.lastDeliveryAt)}
+                  </p>
+                {/if}
+              </div>
+            {:else}
+              <span class="text-xs text-fg-muted">Never delivered</span>
+            {/if}
+          </td>
+
+          <td class="px-4 py-3 text-right">
+            <div class="flex flex-wrap items-center justify-end gap-2">
+              <form
+                method="POST"
+                action="?/test"
+                use:enhance={() => {
+                  pending = `test:${channel.id}`;
+                  return async ({ update }) => {
+                    try {
+                      await update({ reset: false });
+                    } finally {
+                      pending = null;
+                    }
+                  };
+                }}
+              >
+                <HiddenInput name="projectId" value={data.project.id} />
+                <HiddenInput name="channelId" value={channel.id} />
+                <HiddenInput name="channelName" value={channel.name} />
+                <Button type="submit" variant="secondary" size="sm" disabled={pending !== null}>
+                  {pending === `test:${channel.id}` ? "Testing…" : "Send test"}
+                </Button>
+              </form>
+
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                disabled={pending !== null}
+                onclick={() => openEditForm(channel)}
+              >
+                Edit
+              </Button>
+
+              <Button
+                type="button"
+                variant="danger"
+                size="sm"
+                disabled={pending !== null}
+                onclick={() => toggleDelete(channel.id)}
+              >
+                Delete
+              </Button>
+            </div>
+
+            {#if panel.mode === "delete" && panel.channelId === channel.id}
+              <div
+                class="mt-2 flex flex-wrap items-center justify-end gap-2 rounded-control border
+                       border-border-subtle bg-surface-subtle px-3 py-2 text-xs"
+              >
+                <span class="text-fg-secondary">Delete {channel.name}?</span>
+                <form
+                  method="POST"
+                  action="?/delete"
+                  use:enhance={() => {
+                    pending = `delete:${channel.id}`;
+                    return async ({ update }) => {
+                      try {
+                        await update({ reset: false });
+                      } finally {
+                        pending = null;
+                      }
+                    };
+                  }}
+                >
+                  <HiddenInput name="projectId" value={data.project.id} />
+                  <HiddenInput name="channelId" value={channel.id} />
+                  <Button type="submit" variant="danger" size="sm" disabled={pending !== null}>
+                    Confirm
+                  </Button>
+                </form>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={pending !== null}
+                  onclick={closeForm}
+                >
+                  Cancel
+                </Button>
+              </div>
+            {/if}
+          </td>
+        </tr>
+      {/each}
+    </DataTable>
+  {/if}
+</div>

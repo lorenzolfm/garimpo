@@ -358,6 +358,7 @@ impl SentinelHarness {
             grafana_webhook_secret: Some(std::sync::Arc::new("grafana-key".parse().unwrap())),
             sentinel_config: Some(config),
             sentinel_sweeper: Some(sweeper),
+            notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::new(
                 features::github::TrustedSenders::default_owner(),
             ),
@@ -369,8 +370,13 @@ impl SentinelHarness {
         let outbox = garimpo::outbox::Outbox::new(garimpo::messages::HANDLERS)
             .unwrap()
             .polling_every(std::time::Duration::from_millis(50));
-        let outbox_context =
-            garimpo::outbox::Context { database: outbox_db, github: None, sentinel: Some(runtime) };
+        let outbox_context = garimpo::outbox::Context {
+            database: outbox_db,
+            cipher: Some(std::sync::Arc::new(seal::testing::cipher())),
+            github: None,
+            notifications: None,
+            sentinel: Some(runtime),
+        };
 
         let mut tasks = stop::Tasks::new();
         let (draining, drain) = stop::Draining::within(&tasks);

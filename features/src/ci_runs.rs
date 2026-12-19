@@ -441,6 +441,13 @@ pub async fn reap_stale(pool: &database::Pool) -> Result<Reaped, database::Error
                 })
                 .collect();
             crate::github::enqueue_run_check_run_reports(connection, &run_reports).await?;
+            let terminated_run_ids: Vec<database::types::RunId> = expired
+                .terminated_runs
+                .iter()
+                .map(|terminated_run| terminated_run.run_id)
+                .collect();
+            crate::notifications::enqueue_runs_notifications(connection, &terminated_run_ids)
+                .await?;
             let events =
                 crate::metrics::resolve_terminated_events(connection, &expired.terminated).await?;
             let expired_ids: Vec<(database::types::RunId, database::types::JobId)> = expired
@@ -652,15 +659,16 @@ pub async fn complete_job_with_summary(
                     }
                 }
                 crate::github::enqueue_check_run_reports(connection, &reports).await?;
-                if run.lifecycle.is_terminal()
-                    && (github_triggered || run.github_check_run_id.is_some())
-                {
-                    crate::github::enqueue_run_check_run_report(
-                        connection,
-                        run.id,
-                        crate::github::CheckRunStage::Completed,
-                    )
-                    .await?;
+                if run.lifecycle.is_terminal() {
+                    if github_triggered || run.github_check_run_id.is_some() {
+                        crate::github::enqueue_run_check_run_report(
+                            connection,
+                            run.id,
+                            crate::github::CheckRunStage::Completed,
+                        )
+                        .await?;
+                    }
+                    crate::notifications::enqueue_run_notifications(connection, run.id).await?;
                 }
                 let (state, worker, finished_at) = match job.lifecycle {
                     database::queries::ci_runs::JobLifecycle::Succeeded {
@@ -908,15 +916,16 @@ pub async fn release_lease(
                         }
                     }
                     crate::github::enqueue_check_run_reports(connection, &reports).await?;
-                    if run.lifecycle.is_terminal()
-                        && (github_triggered || run.github_check_run_id.is_some())
-                    {
-                        crate::github::enqueue_run_check_run_report(
-                            connection,
-                            run.id,
-                            crate::github::CheckRunStage::Completed,
-                        )
-                        .await?;
+                    if run.lifecycle.is_terminal() {
+                        if github_triggered || run.github_check_run_id.is_some() {
+                            crate::github::enqueue_run_check_run_report(
+                                connection,
+                                run.id,
+                                crate::github::CheckRunStage::Completed,
+                            )
+                            .await?;
+                        }
+                        crate::notifications::enqueue_run_notifications(connection, run.id).await?;
                     }
                     let database::queries::ci_runs::JobLifecycle::WorkerLost {
                         worker_id: lost_worker_id,
@@ -1006,16 +1015,19 @@ pub async fn release_unstarted_lease(
                             .map(|job| (job.job_id, crate::github::CheckRunStage::Completed))
                             .collect();
                     crate::github::enqueue_check_run_reports(connection, &reports).await?;
-                    if let Some(run_ref) = terminated_run
-                        && (crate::github::is_github_triggered(run_ref.trigger_event)
-                            || run_ref.github_check_run_id.is_some())
-                    {
-                        crate::github::enqueue_run_check_run_report(
-                            connection,
-                            run_ref.run_id,
-                            crate::github::CheckRunStage::Completed,
-                        )
-                        .await?;
+                    if let Some(run_ref) = terminated_run {
+                        if crate::github::is_github_triggered(run_ref.trigger_event)
+                            || run_ref.github_check_run_id.is_some()
+                        {
+                            crate::github::enqueue_run_check_run_report(
+                                connection,
+                                run_ref.run_id,
+                                crate::github::CheckRunStage::Completed,
+                            )
+                            .await?;
+                        }
+                        crate::notifications::enqueue_run_notifications(connection, run_ref.run_id)
+                            .await?;
                     }
                     crate::metrics::resolve_terminated_events(connection, terminated).await?
                 } else {

@@ -580,6 +580,7 @@ impl WalkingHarness {
         let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned_lister;
         let cloned_opener = std::sync::Arc::clone(&github_client);
         let opener: std::sync::Arc<dyn features::insights::IssueOpener> = cloned_opener;
+        let outbox_cipher = std::sync::Arc::clone(&cipher);
         let trusted_senders = std::sync::Arc::new(trusted_senders);
         let app_state = handlers::state::AppState {
             database: public_db.pool(),
@@ -602,6 +603,7 @@ impl WalkingHarness {
             grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
+            notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
         let webhook_state = handlers::rest::webhook::WebhookState {
@@ -620,7 +622,9 @@ impl WalkingHarness {
             .polling_every(std::time::Duration::from_millis(50));
         let outbox_context = garimpo::outbox::Context {
             database: outbox_db,
+            cipher: Some(outbox_cipher),
             github: Some(std::sync::Arc::clone(&github_client)),
+            notifications: None,
             sentinel: None,
         };
 
@@ -1190,7 +1194,9 @@ async fn deliver_from_another_reporter(
 
     let other = garimpo::outbox::Context {
         database: harness.public_db.clone(),
+        cipher: Some(std::sync::Arc::new(seal::testing::cipher())),
         github: Some(mock_client(harness.mock_addr)),
+        notifications: None,
         sentinel: None,
     };
     let id = garimpo::outbox::MessageId::try_from(1).unwrap();
@@ -6676,7 +6682,9 @@ async fn prepare_config_sync(
 
     let context = garimpo::outbox::Context {
         database: harness.public_db.clone(),
+        cipher: None,
         github: Some(std::sync::Arc::clone(&harness.github_client)),
+        notifications: None,
         sentinel: None,
     };
     Box::pin(database::within(

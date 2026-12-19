@@ -457,6 +457,11 @@ impl BranchPattern {
     }
 
     #[must_use]
+    pub fn matches_ref(&self, ref_name: &crate::types::GitRefName) -> bool {
+        glob_matches(self.as_str().as_bytes(), ref_name.as_str().as_bytes())
+    }
+
+    #[must_use]
     pub fn specificity(&self) -> (bool, usize) {
         let bytes = self.as_str().as_bytes();
         let exact = !bytes.contains(&b'*');
