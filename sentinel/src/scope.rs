@@ -137,8 +137,8 @@ impl MetricsScope {
         Ok(Self { matcher: Matcher::new("job", MatchOp::Regex, pattern) })
     }
 
-    pub fn scope(&self, query: &str) -> Result<ScopedPromql, Refused> {
-        ScopedPromql::new(crate::scope::promql::scope(query, &self.matcher)?)
+    pub fn scope(&self, query: &str, window_seconds: u32) -> Result<ScopedPromql, Refused> {
+        ScopedPromql::new(crate::scope::promql::scope(query, &self.matcher, window_seconds)?)
     }
 
     pub fn everything(&self) -> Result<ScopedPromql, Refused> {

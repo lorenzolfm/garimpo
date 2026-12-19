@@ -581,6 +581,48 @@ async fn triggered(
 }
 
 #[tokio::test]
+async fn an_analyst_never_sees_the_fleet_insight_that_names_other_projects() {
+    let harness = Harness::start().await;
+    harness
+        .client
+        .batch_execute(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, title,
+                 action, evidence_json, options_json, confidence, rank_score, baseline_value,
+                 baseline_window_start, baseline_window_end, baseline_sample_count,
+                 threshold_ratio, reflect_window_days, reflect_min_runs, state, fingerprint,
+                 created_at, updated_at)
+             SELECT uuidv7(), p.id, 'ci', metric::insight_metric, 'project', title, action,
+                 jsonb_build_object('affected_projects',
+                     (SELECT jsonb_agg(jsonb_build_object('id', id, 'slug', slug)) FROM projects)),
+                 '[]', 0.5, 0, 240, now() - INTERVAL '30 days', now() - INTERVAL '1 day', 60, 0.1,
+                 7, 50, 'open', fingerprint, now(), now()
+               FROM projects p
+               JOIN (VALUES
+                 ('elo', 'queue_wait_p95', 'Fleet', 'hello/check #1', 'metrics:queue-wait:fleet'),
+                 ('hello', 'run_duration_p95', 'Other', 'hello only', NULL),
+                 ('elo', 'run_duration_p95', 'Own', 'Warm the cache', NULL)
+               ) AS named (project, metric, title, action, fingerprint)
+                 ON named.project = p.slug::text",
+        )
+        .await
+        .unwrap();
+    for arguments in [serde_json::json!({}), serde_json::json!({"project": "elo"})] {
+        let found = harness.read("list_insights", arguments).await;
+        assert_eq!(found["insights"].as_array().unwrap().len(), 1, "{found}");
+        assert_eq!(found["insights"][0]["title"], "Own");
+    }
+    let grant = database::types::mcp::McpTokenGrant::Read { ttl: "1d".parse().unwrap() };
+    let reader = crate::serve::mcp_tests::mint_token(&harness.pool, "reader", grant).await;
+    let arguments = serde_json::json!({"project": "elo"});
+    let response =
+        crate::serve::mcp_tests::call_tool(&harness.router, &reader, "list_insights", arguments)
+            .await;
+    let found = crate::serve::mcp_tests::tool_json(&response);
+    assert_eq!(found["insights"].as_array().unwrap().len(), 3, "{found}");
+    harness.closer.close();
+}
+
+#[tokio::test]
 async fn read_tools_show_an_analyst_only_its_own_project() {
     let harness = Harness::start().await;
     let (own_run, own_job) = triggered(&harness.pool, &harness.elo).await;

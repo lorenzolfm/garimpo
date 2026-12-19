@@ -20,9 +20,12 @@ mod tests {
         sentinel::scope::TraceScope::new(&["elo", "elo-signet"]).unwrap()
     }
 
+    const HOUR: u32 = 3_600;
+    const WEEK: u32 = 7 * 24 * HOUR;
+
     fn promql(query: &str) -> Result<String, String> {
         metrics()
-            .scope(query)
+            .scope(query, HOUR)
             .map(|scoped| scoped.as_str().replace(PROMQL_SCOPE, "SCOPE"))
             .map_err(|refused| refused.to_string())
     }
@@ -138,6 +141,36 @@ mod tests {
             let refused = promql(query).expect_err(query);
             assert!(refused.contains(reason), "{query}: {refused}");
         }
+    }
+
+    #[test]
+    fn a_subquery_is_bounded_over_the_whole_window() {
+        for (query, window_seconds, allowed) in [
+            ("max_over_time(up[10s:1ms])", HOUR, false),
+            ("max_over_time(up[1h:1s])", HOUR, true),
+            ("max_over_time(up[1h:1s])", WEEK, false),
+            ("max_over_time(up[1h:])", WEEK, true),
+            ("max_over_time(max_over_time(up[10s:1s])[2h:1m])", HOUR, true),
+            ("max_over_time(max_over_time(up[10s:1s])[3h:1m])", HOUR, false),
+            ("1 + sum(max_over_time(up[10s:1ms]))", HOUR, false),
+        ] {
+            let scoped = metrics().scope(query, window_seconds);
+            assert_eq!(scoped.is_ok(), allowed, "{query} over {window_seconds}s: {scoped:?}");
+        }
+    }
+
+    #[test]
+    fn control_characters_are_quoted_with_four_digits() {
+        for (pipeline, scoped) in [
+            (r#"|= "\x1b[31m""#, r#"|= "\u001b[31m""#),
+            ("|= `\u{7}ab`", r#"|= "\u0007ab""#),
+            (r#"|= "\u0085""#, r#"|= "\u0085""#),
+            (r#"|= "\x00""#, r#"|= "\u0000""#),
+        ] {
+            assert_eq!(logql(pipeline).as_deref(), Ok(scoped), "{pipeline}");
+        }
+        assert_eq!(promql(r#"{a="\a"}"#).as_deref(), Ok(r#"{SCOPE, a="\u0007"}"#));
+        assert_eq!(traceql(r#"name = "\a""#).as_deref(), Ok(r#"&& ( name = "\u0007" )"#));
     }
 
     #[test]
@@ -428,21 +461,21 @@ mod tests {
     proptest::proptest! {
         #[test]
         fn hostile_promql_never_holds_an_unscoped_selector(query in hostile()) {
-            if let Ok(scoped) = metrics().scope(&query) {
+            if let Ok(scoped) = metrics().scope(&query, HOUR) {
                 assert_only_scoped_selectors(scoped.as_str());
             }
         }
 
         #[test]
         fn nested_promql_is_accepted_and_scoped_at_every_depth(query in nested()) {
-            let scoped = match metrics().scope(&query) {
+            let scoped = match metrics().scope(&query, HOUR) {
                 Err(refused) if refused.to_string().contains("over 2 subqueries") => return Ok(()),
                 other => other.unwrap(),
             };
             assert_only_scoped_selectors(scoped.as_str());
             let selectors = without_strings(scoped.as_str()).matches('{').count();
             proptest::prop_assert!(selectors >= 1);
-            let again = metrics().scope(scoped.as_str()).unwrap();
+            let again = metrics().scope(scoped.as_str(), HOUR).unwrap();
             let repeated = format!("{PROMQL_SCOPE}, {PROMQL_SCOPE}");
             let again = again.as_str().replace(&repeated, PROMQL_SCOPE);
             proptest::prop_assert_eq!(again, scoped.as_str());

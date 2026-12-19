@@ -2355,9 +2355,16 @@ pub(crate) async fn execute(
                 })
                 .transpose()?;
             let limit = parse_page_limit(args.limit)?;
-            match features::mcp::list_insights(pool, project, state, before_id, limit)
-                .await
-                .map_err(ToolCallError::Database)?
+            match features::mcp::list_insights(
+                pool,
+                token.reach(),
+                project,
+                state,
+                before_id,
+                limit,
+            )
+            .await
+            .map_err(ToolCallError::Database)?
             {
                 features::mcp::ListInsightsOutcome::ProjectNotFound => {
                     Err(ToolCallError::NotFound("project not found".to_owned()))

@@ -30,6 +30,7 @@ An `analyst` token is for an agent that studies one project. It is bound to that
 
 - The read tools answer only about the token's project. Where `project` is optional it defaults to that project, and any other project is `project not found`. `get_run` and `job_log` answer `not found` for another project's runs and jobs.
 - `list_workers` is hidden and forbidden, as workers belong to no project.
+- `list_insights` leaves out the fleet's queue insight, as it names the jobs of other projects.
 - `get_project_observability` also names every connected feed, so that `feed_public_id` can be given where several fit.
 
 ### CLI Commands
@@ -259,7 +260,7 @@ List what the project emits, in pages.
 | `offset` | integer (`>= 0`) | no | `0` | Cursor from a previous `next_offset`. Give the same `end` too. |
 | `limit` | integer (`1..=100`) | no | `50` | Maximum signals to return. |
 
-**Returns:** `{ signal, signals, total, next_offset, ... }`. A metric is `{ name, type, label_names }`, a log stream is `{ stream }` with its labels, and a span name is `{ service, span_name }`. Metrics and log streams come from at most 5000 series, and span names from a sample of at most 200 traces, so `total` counts only those seen.
+**Returns:** `{ signal, signals, total, next_offset, ... }`. A metric is `{ name, type, label_names }`, a log stream is `{ stream }` with its labels, and a span name is `{ service, span_name }`. A page's `label_names` come from at most 5000 series. Span names come from a sample of at most 200 traces, so their `total` counts only those seen.
 
 ### `query_metrics`
 

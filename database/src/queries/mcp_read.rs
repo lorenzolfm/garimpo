@@ -1,4 +1,5 @@
 use crate::Run as _;
+use diesel::PgExpressionMethods as _;
 use diesel::PgJsonbExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
@@ -865,9 +866,16 @@ pub async fn list_jobs_by_kind_filtered(
     Ok((jobs, next_before_job_id))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsightsOf {
+    EveryProject,
+    ProjectAndFleet(crate::types::ProjectId),
+    ProjectOnly(crate::types::ProjectId),
+}
+
 pub async fn list_insights_filtered(
     connection: &mut crate::ReadConnection<'_>,
-    project_id: Option<crate::types::ProjectId>,
+    of: InsightsOf,
     state: Option<crate::types::insights::InsightState>,
     before_id: Option<crate::types::InsightId>,
     limit: PageLimit,
@@ -880,14 +888,26 @@ pub async fn list_insights_filtered(
         .select(JoinedInsightRow::as_select())
         .order(crate::schema::insights::id.desc())
         .into_boxed();
-    if let Some(pid) = project_id {
-        let affected = serde_json::json!({"affected_projects": [{"id": *pid}]});
-        query = query.filter(
-            crate::schema::insights::project_id
-                .eq(pid)
-                .or(crate::schema::insights::evidence_json.contains(affected)),
-        );
-    }
+    query = match of {
+        InsightsOf::EveryProject => query,
+        InsightsOf::ProjectAndFleet(project) => {
+            let affected = serde_json::json!({"affected_projects": [{"id": *project}]});
+            query.filter(
+                crate::schema::insights::project_id
+                    .eq(project)
+                    .or(crate::schema::insights::evidence_json.contains(affected)),
+            )
+        },
+        InsightsOf::ProjectOnly(project) => {
+            let fleet = crate::types::insights::InsightFingerprint::parse(
+                crate::queries::insights::FLEET_QUEUE.to_owned(),
+            )
+            .unwrap_or_else(|_| unreachable!("valid queue fingerprint"));
+            query
+                .filter(crate::schema::insights::project_id.eq(project))
+                .filter(crate::schema::insights::fingerprint.is_distinct_from(fleet))
+        },
+    };
     if let Some(filter_state) = state {
         query = query.filter(crate::schema::insights::state.eq(filter_state));
     }

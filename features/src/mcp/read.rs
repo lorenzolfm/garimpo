@@ -584,13 +584,14 @@ pub async fn list_mutation_runs(
 
 pub async fn list_insights(
     pool: &database::Pool,
+    reach: database::types::mcp::McpTokenReach,
     project: Option<crate::mcp::ProjectFilter>,
     state: Option<database::types::insights::InsightState>,
     before_id: Option<database::types::InsightId>,
     limit: database::queries::mcp_read::PageLimit,
 ) -> Result<ListInsightsOutcome, database::Error> {
     pool.read(async move |connection| {
-        let project_id = match &project {
+        let found = match &project {
             None => None,
             Some(filter) => {
                 let Some(found) = crate::mcp::resolve_project_filter(connection, filter).await?
@@ -600,8 +601,19 @@ pub async fn list_insights(
                 Some(found.id)
             },
         };
+        let of = match (reach, found) {
+            (database::types::mcp::McpTokenReach::OneProject(own), _) => {
+                database::queries::mcp_read::InsightsOf::ProjectOnly(own)
+            },
+            (database::types::mcp::McpTokenReach::EveryProject, Some(project)) => {
+                database::queries::mcp_read::InsightsOf::ProjectAndFleet(project)
+            },
+            (database::types::mcp::McpTokenReach::EveryProject, None) => {
+                database::queries::mcp_read::InsightsOf::EveryProject
+            },
+        };
         let (insights, next_before_id) = database::queries::mcp_read::list_insights_filtered(
-            connection, project_id, state, before_id, limit,
+            connection, of, state, before_id, limit,
         )
         .await?;
         Ok(ListInsightsOutcome::Listed { insights, next_before_id })

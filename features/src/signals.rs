@@ -28,6 +28,8 @@ const _: () = assert!(LINES_DEFAULT <= LINES_MAX);
 const _: () = assert!(TRACES_DEFAULT <= TRACES_MAX);
 const _: () = assert!(SIGNALS_DEFAULT <= SIGNALS_MAX);
 const _: () = assert!(LINE_BYTES_MAX < RESULT_BYTES_MAX);
+const _: () =
+    assert!(sentinel::scope::QUERY_BYTES_MAX == database::types::mcp::SIGNAL_QUERY_BYTES_MAX);
 const _: () = assert!(WINDOW_SECONDS_MAX / POINTS_PER_SERIES_DEFAULT > STEP_SECONDS_MIN);
 const _: () = assert!(POINTS_PER_SERIES_DEFAULT <= POINTS_PER_SERIES_MAX);
 
@@ -604,21 +606,11 @@ fn labels_bytes(labels: &Labels) -> usize {
     labels.iter().map(|(name, value)| name.len() + value.len()).sum()
 }
 
-fn at_nanoseconds(nanoseconds: i128) -> time::OffsetDateTime {
-    time::OffsetDateTime::from_unix_timestamp_nanos(nanoseconds)
-        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
-}
-
 fn value_text(value: f64) -> String {
     if value.is_infinite() {
         return if value.is_sign_positive() { "+Inf" } else { "-Inf" }.to_owned();
     }
     value.to_string()
-}
-
-fn whole_seconds(seconds: f64) -> i64 {
-    time::Duration::try_from(std::time::Duration::try_from_secs_f64(seconds).unwrap_or_default())
-        .map_or(0, time::Duration::whole_seconds)
 }
 
 fn metrics_page(found: Vec<sentinel::sources::Series>, limit: usize) -> Page<MetricSeries> {
@@ -633,7 +625,7 @@ fn metrics_page(found: Vec<sentinel::sources::Series>, limit: usize) -> Page<Met
             .points
             .iter()
             .take(points_max)
-            .map(|(at, value)| (whole_seconds(*at), value_text(*value)))
+            .map(|(at, value)| (*at, value_text(*value)))
             .collect();
         let labels = cleaner.labels(&series.labels);
         let points_bytes: usize =
@@ -659,7 +651,7 @@ fn logs_page(found: Vec<sentinel::sources::StreamLine>, limit: usize) -> Page<Lo
         if !cleaner.fits(line.len() + service.as_ref().map_or(0, String::len)) {
             break;
         }
-        kept.push(LogLine { at: at_nanoseconds(found.timestamp_ns), service, line });
+        kept.push(LogLine { at: found.at, service, line });
     }
     cleaner.page(kept)
 }
@@ -702,7 +694,7 @@ fn spans_page(
             span_id: span.span_id,
             service: span.service,
             name,
-            started_at: at_nanoseconds(span.started_ns),
+            started_at: span.started_at,
             duration_ns: span.duration_ns,
             attributes,
         });
@@ -760,7 +752,8 @@ pub async fn query_metrics(
     assert!(request.limit.get() <= SERIES_MAX);
     let kind = SignalKind::Metrics;
     let grounds = or_refuse!(Grounds::of(garimpo, asker.project_id, kind, request.feed).await?);
-    let scoped = or_refuse!(grounds.metrics().and_then(|scope| scope.scope(&request.query)));
+    let scope = or_refuse!(grounds.metrics());
+    let scoped = or_refuse!(scope.scope(&request.query, request.window.seconds()));
     let place = grounds.place(request.window);
     let limit = one_more(request.limit);
     let found = or_refuse!(garimpo.reader.metrics(place, &scoped, step, limit).await);

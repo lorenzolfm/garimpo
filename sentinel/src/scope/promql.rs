@@ -560,7 +560,11 @@ fn duration_ms(text: &str) -> Option<u64> {
     (total > 0).then_some(total)
 }
 
-fn lookback_ms(expr: &Expr, subqueries: usize) -> Result<u64, crate::scope::Refused> {
+fn lookback_ms(
+    expr: &Expr,
+    evaluated_ms: u64,
+    subqueries: usize,
+) -> Result<u64, crate::scope::Refused> {
     Ok(match expr {
         Expr::Number(_) | Expr::Text(_) => 0,
         Expr::Selector { window, offset_ms, .. } => {
@@ -573,23 +577,26 @@ fn lookback_ms(expr: &Expr, subqueries: usize) -> Result<u64, crate::scope::Refu
                 )));
             }
             let step_ms = window.step_ms.unwrap_or(SUBQUERY_STEP_DEFAULT_MS);
-            if window.range_ms / step_ms > SUBQUERY_POINTS_MAX {
+            let inner_ms = evaluated_ms.saturating_add(window.range_ms);
+            if inner_ms / step_ms > SUBQUERY_POINTS_MAX {
                 return Err(crate::scope::Refused::new(format!(
-                    "a subquery has over {SUBQUERY_POINTS_MAX} points: use a larger step"
+                    "a subquery has over {SUBQUERY_POINTS_MAX} points across the window: use a \
+                     larger step or a shorter window"
                 )));
             }
-            lookback_ms(inner, subqueries + 1)?
+            lookback_ms(inner, inner_ms, subqueries + 1)?
                 .saturating_add(window.range_ms)
                 .saturating_add(*offset_ms)
         },
-        Expr::Unary { inner, .. } => lookback_ms(inner, subqueries)?,
+        Expr::Unary { inner, .. } => lookback_ms(inner, evaluated_ms, subqueries)?,
         Expr::Binary { sides, .. } => {
-            lookback_ms(&sides.0, subqueries)?.max(lookback_ms(&sides.1, subqueries)?)
+            let left_ms = lookback_ms(&sides.0, evaluated_ms, subqueries)?;
+            left_ms.max(lookback_ms(&sides.1, evaluated_ms, subqueries)?)
         },
         Expr::Call { arguments, .. } => {
             let mut most = 0;
             for argument in arguments {
-                most = lookback_ms(argument, subqueries)?.max(most);
+                most = lookback_ms(argument, evaluated_ms, subqueries)?.max(most);
             }
             most
         },
@@ -599,6 +606,7 @@ fn lookback_ms(expr: &Expr, subqueries: usize) -> Result<u64, crate::scope::Refu
 pub(super) fn scope(
     query: &str,
     scope: &crate::scope::Matcher,
+    window_seconds: u32,
 ) -> Result<String, crate::scope::Refused> {
     let cursor = crate::scope::lex::Cursor::new(query)?;
     let mut parser = Parser { cursor, nodes: 0, selectors: 0, depth: 0 };
@@ -606,7 +614,7 @@ pub(super) fn scope(
     if !parser.cursor.is_done() {
         return Err(parser.cursor.unexpected("the end of the query"));
     }
-    if lookback_ms(&expr, 0)? > LOOKBACK_MAX_DAYS * DAY_MS {
+    if lookback_ms(&expr, u64::from(window_seconds) * 1_000, 0)? > LOOKBACK_MAX_DAYS * DAY_MS {
         return Err(crate::scope::Refused::new(format!(
             "the ranges and offsets in the query reach over {LOOKBACK_MAX_DAYS} days back"
         )));

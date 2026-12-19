@@ -1635,7 +1635,7 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
         pool.read(async move |connection| {
             database::queries::mcp_read::list_insights_filtered(
                 connection,
-                Some(affected),
+                database::queries::mcp_read::InsightsOf::ProjectAndFleet(affected),
                 Some(database::types::insights::InsightState::Open),
                 None,
                 database::queries::mcp_read::PageLimit::DEFAULT,

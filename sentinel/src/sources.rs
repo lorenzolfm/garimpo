@@ -42,7 +42,7 @@ impl std::fmt::Display for SourceError {
                 write!(formatter, "response holds {count} {what}, more than {max}")
             },
             Self::InvalidValue { value } => write!(formatter, "{value:?} is not a sample value"),
-            Self::InvalidTime { value } => write!(formatter, "{value:?} is not an RFC 3339 time"),
+            Self::InvalidTime { value } => write!(formatter, "{value:?} is not a valid time"),
         }
     }
 }
@@ -551,7 +551,7 @@ pub type Labels = std::collections::BTreeMap<String, String>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Series {
     pub labels: Labels,
-    pub points: Vec<(f64, f64)>,
+    pub points: Vec<(i64, f64)>,
 }
 
 #[derive(serde::Deserialize)]
@@ -560,6 +560,22 @@ struct MatrixItem {
     metric: Labels,
     #[serde(default)]
     values: Vec<(f64, String)>,
+}
+
+fn whole_seconds(seconds: f64) -> Result<i64, SourceError> {
+    std::time::Duration::try_from_secs_f64(seconds)
+        .ok()
+        .and_then(|since_epoch| i64::try_from(since_epoch.as_secs()).ok())
+        .ok_or_else(|| SourceError::InvalidTime { value: seconds.to_string() })
+}
+
+fn at_nanoseconds(text: &str) -> Result<time::OffsetDateTime, SourceError> {
+    text.parse::<u64>()
+        .ok()
+        .and_then(|since_epoch| {
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(since_epoch)).ok()
+        })
+        .ok_or_else(|| SourceError::InvalidTime { value: text.to_owned() })
 }
 
 pub fn parse_matrix(body: &[u8]) -> Result<Vec<Series>, SourceError> {
@@ -576,7 +592,7 @@ pub fn parse_matrix(body: &[u8]) -> Result<Vec<Series>, SourceError> {
             let points = item
                 .values
                 .iter()
-                .map(|(at, value)| Ok((*at, parse_value(value)?)))
+                .map(|(at, value)| Ok((whole_seconds(*at)?, parse_value(value)?)))
                 .collect::<Result<_, SourceError>>()?;
             Ok(Series { labels: item.metric, points })
         })
@@ -593,7 +609,7 @@ fn at_most(what: &'static str, count: usize, max: usize) -> Result<(), SourceErr
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamLine {
     pub service: Option<String>,
-    pub timestamp_ns: i128,
+    pub at: time::OffsetDateTime,
     pub line: String,
 }
 
@@ -616,12 +632,11 @@ pub fn parse_stream_lines(body: &[u8]) -> Result<Vec<StreamLine>, SourceError> {
     for item in items {
         let service = item.stream.get("service_name");
         for (at, line) in item.values {
-            let timestamp_ns =
-                at.parse().map_err(|_| SourceError::InvalidTime { value: at.clone() })?;
-            lines.push(StreamLine { service: service.cloned(), timestamp_ns, line });
+            let at = at_nanoseconds(&at)?;
+            lines.push(StreamLine { service: service.cloned(), at, line });
         }
     }
-    lines.sort_by_key(|line| std::cmp::Reverse(line.timestamp_ns));
+    lines.sort_by_key(|line| std::cmp::Reverse(line.at));
     Ok(lines)
 }
 
@@ -673,7 +688,7 @@ pub struct Span {
     pub span_id: String,
     pub service: String,
     pub name: String,
-    pub started_ns: i128,
+    pub started_at: time::OffsetDateTime,
     pub duration_ns: u64,
     pub attributes: Labels,
 }
@@ -754,17 +769,16 @@ pub fn parse_spans(body: &[u8]) -> Result<FoundSpans, SourceError> {
                 .iter()
                 .map(|attribute| (attribute.key.clone(), attribute_text(&attribute.value)))
                 .collect();
-            let time = |value: &String| SourceError::InvalidTime { value: value.clone() };
             spans.push(Span {
                 trace_id: trace.trace_id.clone(),
                 span_id: raw.span_id,
                 service: attributes.remove("service.name").unwrap_or_default(),
                 name: raw.name,
-                started_ns: raw
-                    .start_time_unix_nano
+                started_at: at_nanoseconds(&raw.start_time_unix_nano)?,
+                duration_ns: raw
+                    .duration_nanos
                     .parse()
-                    .map_err(|_| time(&raw.start_time_unix_nano))?,
-                duration_ns: raw.duration_nanos.parse().map_err(|_| time(&raw.duration_nanos))?,
+                    .map_err(|_| SourceError::InvalidValue { value: raw.duration_nanos.clone() })?,
                 attributes,
             });
         }

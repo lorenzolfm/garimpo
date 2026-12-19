@@ -138,8 +138,9 @@ with any other `job`, or with none, stay out of reach.
 Refused queries:
 
 - **PromQL:** comments, the `@` modifier, negative offsets, unknown functions, labels starting with
-  `__` other than `__name__`, over 16 selectors, over 2 nested subqueries, and ranges or offsets
-  reaching over 14 days back.
+  `__` other than `__name__`, over 16 selectors, over 2 nested subqueries, a subquery with over
+  11000 points across the window and its own range, and ranges or offsets reaching over 14 days
+  back.
 - **LogQL:** a stream selector, a metric query, and the stages `line_format`, `label_format`,
   `unwrap`, `drop`, `keep` and `distinct`.
 - **TraceQL:** braces, pipelines, and fields that aren't the span's own, such as `rootServiceName`

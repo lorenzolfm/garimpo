@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 pub(super) struct Cursor<'a> {
     text: &'a str,
     at: usize,
@@ -169,7 +171,8 @@ pub(super) fn quote(value: &str) -> String {
             '\r' => quoted.push_str("\\r"),
             '\t' => quoted.push_str("\\t"),
             other if other.is_control() => {
-                quoted.extend(other.escape_unicode().filter(|part| !matches!(part, '{' | '}')));
+                write!(quoted, "\\u{:04x}", u32::from(other))
+                    .unwrap_or_else(|error| unreachable!("a String takes any text: {error}"));
             },
             other => quoted.push(other),
         }
