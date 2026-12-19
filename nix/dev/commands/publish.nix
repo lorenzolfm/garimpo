@@ -1,8 +1,8 @@
 { pkgs, ... }:
 {
   name = "publish";
-  usage = "";
-  help = "push the four images of a clean HEAD to GHCR, tagged <rev>";
+  usage = "[--allow-unpushed]";
+  help = "push the four images of origin/main HEAD to GHCR; --allow-unpushed overrides";
   tools = [
     pkgs.coreutils
     pkgs.gh
@@ -12,6 +12,18 @@
     pkgs.skopeo
   ];
   text = ''
+    allow_unpushed=false
+    case "$#:$*" in
+      0:) ;;
+      1:--allow-unpushed)
+        allow_unpushed=true
+        ;;
+      *)
+        echo "usage: dev publish [--allow-unpushed]" >&2
+        exit 2
+        ;;
+    esac
+
     registry="''${GARIMPO_REGISTRY:-ghcr.io/lorenzolfm}"
 
     if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
@@ -19,6 +31,22 @@
       exit 1
     fi
     rev="$(git rev-parse HEAD)"
+
+    if [ "$allow_unpushed" != true ]; then
+      if ! origin_main="$(git rev-parse --verify --quiet refs/remotes/origin/main)"; then
+        echo "dev publish: refs/remotes/origin/main not found;" \
+          "fetch origin or pass --allow-unpushed" >&2
+        exit 1
+      fi
+      if [ "$rev" != "$origin_main" ]; then
+        echo "dev publish: HEAD ($rev) does not match origin/main ($origin_main);" \
+          "push to main first or pass --allow-unpushed" >&2
+        exit 1
+      fi
+    fi
+
+    echo "dev publish: warning: local publishes do not create SLSA build provenance" \
+      "attestations; prefer pushing to main so CI publishes and attests the images" >&2
 
     if [ "''${GITHUB_ACTIONS:-}" = true ]; then
       login="''${GITHUB_ACTOR:?}"

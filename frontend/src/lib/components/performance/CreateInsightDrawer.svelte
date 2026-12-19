@@ -73,11 +73,35 @@
     };
   }
 
+  let previouslyFocused: HTMLElement | null = null;
+  let focusRestored = false;
+
+  function restoreFocus(): void {
+    if (focusRestored) return;
+    focusRestored = true;
+    if (previouslyFocused?.isConnected) {
+      previouslyFocused.focus();
+    }
+  }
+
+  function handleDialogClose(): void {
+    restoreFocus();
+    onclose();
+  }
+
   onMount(() => {
+    previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    focusRestored = false;
     const element = dialog;
     element.showModal();
     metricSelectEl.focus();
-    return () => element.close();
+    return () => {
+      if (element.open) {
+        element.close();
+      }
+      restoreFocus();
+    };
   });
 
   $effect(() => {
@@ -132,7 +156,7 @@
   oncancel={(event) => {
     if (submitting) event.preventDefault();
   }}
-  {onclose}
+  onclose={handleDialogClose}
   aria-labelledby="create-insight-drawer-title"
   class="fixed inset-y-0 right-0 left-auto m-0 h-dvh max-h-full w-[420px] max-w-full flex-col
          border-l border-border-default bg-surface shadow-2xl open:flex backdrop:bg-canvas/60

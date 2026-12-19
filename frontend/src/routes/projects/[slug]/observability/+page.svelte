@@ -1,6 +1,8 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
-  import { tick, untrack } from "svelte";
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
+  import { navigating, page } from "$app/state";
+  import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
   import {
     AlertBanner,
     Button,
@@ -36,7 +38,9 @@
     type ProjectProbeSeverityName,
     type ProjectProbeView,
   } from "$lib/observability";
-  import type { PageProps } from "./$types";
+  import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
+  import { tick, untrack } from "svelte";
+  import type { PageData, PageProps } from "./$types";
 
   interface ScopeFormValues {
     namespace: string;
@@ -61,6 +65,84 @@
 
   let { data, form }: PageProps = $props();
 
+  const slug = $derived(data.project.slug);
+  const perfState = $derived(data.state);
+  const readyPerformance = $derived(perfState.kind === "ready" ? perfState.performance : null);
+  const windowDays = $derived(data.windowDays);
+
+  let localCheckSelection = $state<string | null>(null);
+  let retryFailure = $state.raw<{ data: PageData; message: string } | null>(null);
+
+  afterNavigate(() => {
+    localCheckSelection = null;
+    retryFailure = null;
+  });
+
+  const serverSelectedCheck = $derived(perfState.selectedCheck);
+  const selectedCheckName = $derived(localCheckSelection ?? serverSelectedCheck);
+  const activeCheck = $derived(
+    readyPerformance
+      ? resolveActiveCheck(readyPerformance.checkDurationSeries, selectedCheckName)
+      : null,
+  );
+
+  let retrying = $state(false);
+  const isPending = $derived(
+    navigating.to?.route.id === "/projects/[slug]/observability" || retrying,
+  );
+
+  function selectWindow(days: WindowDays): void {
+    if (days === windowDays && perfState.kind === "ready") return;
+    const params = new URLSearchParams();
+    params.set("days", String(days));
+    const check = activeCheck?.checkName ?? selectedCheckName;
+    if (check !== null) params.set("check", check);
+    void goto(`/projects/${encodeURIComponent(slug)}/observability?${params.toString()}`).catch(
+      (caught) => {
+        console.error("Observability navigation failed:", caught);
+      },
+    );
+  }
+
+  function selectCheck(checkName: string): void {
+    if (readyPerformance === null) return;
+    if (!readyPerformance.checkDurationSeries.some((item) => item.checkName === checkName)) return;
+    if (selectedCheckName === checkName) return;
+    localCheckSelection = checkName;
+    const nextUrl = new URL(page.url.href);
+    nextUrl.searchParams.set("check", checkName);
+    try {
+      replaceState(nextUrl, page.state);
+    } catch (caught) {
+      console.error("Failed to sync selected check to URL:", caught);
+    }
+  }
+
+  async function retry(): Promise<void> {
+    if (isPending) return;
+    retrying = true;
+    retryFailure = null;
+    try {
+      await invalidate("garimpo:project-observability");
+    } catch (caught) {
+      console.error("Retry observability load failed:", caught);
+      const message =
+        caught instanceof Error && caught.message.trim().length > 0
+          ? caught.message.trim()
+          : "Retry request failed.";
+      retryFailure = { data, message };
+    } finally {
+      retrying = false;
+    }
+  }
+
+  const submitInPlace: SubmitFunction = () => {
+    return ({ update }) => update({ navigate: false });
+  };
+
+  const probes = $derived(data.probes);
+  const canManage = $derived(data.canManage);
+
   const formScopeValues = $derived.by((): ScopeFormValues | null => {
     if (!form || !("scopeValues" in form) || !form.scopeValues) {
       return null;
@@ -73,6 +155,22 @@
     }
     return form.probeValues as ProbeFormValues;
   });
+  const scopeError = $derived(form && "scopeError" in form ? form.scopeError : null);
+  const scopeSavedMessage = $derived(
+    form && "scopeSaved" in form && form.scopeSaved && "scopeMessage" in form
+      ? form.scopeMessage
+      : null,
+  );
+  const probeListError = $derived(form && "probeListError" in form ? form.probeListError : null);
+  const probeListMessage = $derived(
+    form && "probeListMessage" in form ? form.probeListMessage : null,
+  );
+  const probeError = $derived(form && "probeError" in form ? form.probeError : null);
+  const probeSavedMessage = $derived(
+    form && "probeSaved" in form && form.probeSaved && "probeMessage" in form
+      ? form.probeMessage
+      : null,
+  );
 
   let scopeNamespace = $state(
     untrack(() => formScopeValues?.namespace ?? data.observability?.namespace ?? "default"),
@@ -92,13 +190,27 @@
     untrack(() => formScopeValues?.enabled ?? data.observability?.enabled ?? true),
   );
 
+  function applyScopeValues(values: ScopeFormValues | null): void {
+    const saved = data.observability;
+    scopeNamespace = values?.namespace ?? saved?.namespace ?? "default";
+    scopeServiceNames = values?.serviceNames ?? (saved?.serviceNames ?? []).join(", ");
+    scopeLokiSelector = values?.lokiSelector ?? saved?.lokiSelector ?? "";
+    scopeTempoService = values?.tempoService ?? saved?.tempoService ?? "";
+    scopeEnabled = values?.enabled ?? saved?.enabled ?? true;
+  }
+
+  const savedScopeKey = $derived(JSON.stringify([slug, data.observability]));
+
   $effect(() => {
-    scopeNamespace = formScopeValues?.namespace ?? data.observability?.namespace ?? "default";
-    scopeServiceNames =
-      formScopeValues?.serviceNames ?? (data.observability?.serviceNames ?? []).join(", ");
-    scopeLokiSelector = formScopeValues?.lokiSelector ?? data.observability?.lokiSelector ?? "";
-    scopeTempoService = formScopeValues?.tempoService ?? data.observability?.tempoService ?? "";
-    scopeEnabled = formScopeValues?.enabled ?? data.observability?.enabled ?? true;
+    void savedScopeKey;
+    untrack(() => applyScopeValues(null));
+  });
+
+  $effect(() => {
+    const submitted = formScopeValues;
+    const saved = form && "scopeSaved" in form;
+    if (submitted === null && !saved) return;
+    untrack(() => applyScopeValues(submitted));
   });
 
   const parsedScopeServices = $derived(parseServiceNamesInput(scopeServiceNames));
@@ -182,7 +294,7 @@
   let pendingAction = $state<"toggle" | "delete" | null>(null);
 
   const probeColumns: DataTableColumns = $derived(
-    data.canManage
+    canManage
       ? [
           { label: "Probe" },
           { label: "Signal" },
@@ -248,510 +360,586 @@
   }
 </script>
 
-<div class="space-y-6">
-  {#if !data.canManage}
-    <AlertBanner tone="status" title="Read-only view">
-      <a href="/login" class="font-medium text-accent underline hover:text-accent-hover">Sign in</a>
-      to edit this project's Loki, Mimir, and Tempo observability scope or manage probes.
-    </AlertBanner>
-  {/if}
-
-  <SurfaceCard as="section" class="space-y-5" ariaLabelledby="scope-heading">
-    <div class="flex flex-wrap items-start justify-between gap-3">
-      <div class="space-y-1">
-        <SectionHeading id="scope-heading" level="h2" title="Runtime LGTM Scope" />
-        <p class="text-xs text-fg-secondary">
-          Configure the Kubernetes namespace, service names, optional Loki selector override, and
-          Tempo service name that route telemetry findings to <span class="font-mono"
-            >{data.project.slug}</span
-          >.
+<div class="space-y-8">
+  <section class="space-y-8" aria-busy={isPending}>
+    <div class="flex flex-wrap items-end justify-between gap-4">
+      <div>
+        <h2 class="text-lg font-semibold tracking-tight text-fg-primary">Observability</h2>
+        <p class="mt-1 text-sm text-fg-secondary">
+          CI latency, queue wait, machine utilisation, failure split, flaky checks, and tracked
+          insights for <span class="font-mono text-fg-primary">{slug}</span>.
         </p>
       </div>
-      {#if data.observability}
-        <StatusBadge
-          tone={data.observability.enabled ? "ok" : "neutral"}
-          label={data.observability.enabled ? "Enabled" : "Paused"}
-          live={false}
-          size="sm"
-        />
-      {:else}
-        <StatusBadge tone="neutral" label="Not configured" live={false} size="sm" />
-      {/if}
+
+      <div class="flex flex-wrap items-center gap-3">
+        <span
+          role="status"
+          aria-live="polite"
+          class={isPending ? "font-mono text-xs text-fg-muted" : "sr-only"}
+        >
+          {isPending ? "Updating…" : ""}
+        </span>
+
+        <div class="inline-flex gap-1" role="group" aria-label="Time window">
+          {#each windowOptions() as days (days)}
+            <Button
+              type="button"
+              variant={windowDays === days ? "primary" : "secondary"}
+              size="sm"
+              onclick={() => selectWindow(days)}
+              aria-pressed={windowDays === days}
+              class="font-mono"
+            >
+              {days}d
+            </Button>
+          {/each}
+        </div>
+      </div>
     </div>
 
-    {#if form?.scopeError}
-      <AlertBanner tone="error">{form.scopeError}</AlertBanner>
-    {:else if form?.scopeSaved && form?.scopeMessage}
-      <AlertBanner tone="ok">{form.scopeMessage}</AlertBanner>
+    {#if perfState.kind === "performance_error"}
+      {@const activeProblem =
+        retryFailure !== null && retryFailure.data === data
+          ? retryFailure.message
+          : perfState.problem}
+      <div
+        role="alert"
+        class="flex flex-col gap-3 rounded-card border border-status-error-border
+                 bg-status-error-bg px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+      >
+        <p class="text-sm text-status-error-text">
+          Could not load performance data: {activeProblem}
+        </p>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onclick={retry}
+          aria-disabled={isPending}
+          class="shrink-0 self-start aria-disabled:cursor-wait aria-disabled:opacity-70
+                 sm:self-auto"
+        >
+          {retrying ? "Retrying…" : "Retry"}
+        </Button>
+      </div>
+    {:else}
+      <PerformanceDashboard
+        performance={perfState.performance}
+        {activeCheck}
+        {isPending}
+        onSelectCheck={selectCheck}
+      />
+    {/if}
+  </section>
+
+  <div class="space-y-6">
+    {#if !canManage}
+      <AlertBanner tone="status" title="Read-only view">
+        <a href="/login" class="font-medium text-accent underline hover:text-accent-hover"
+          >Sign in</a
+        >
+        to edit this project's Loki, Mimir, and Tempo observability scope or manage probes.
+      </AlertBanner>
     {/if}
 
-    <form method="POST" action="?/saveScope" use:enhance class="space-y-4">
-      <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
-        <FormField for="obs-namespace" label="Kubernetes Namespace">
-          <TextInput
-            id="obs-namespace"
-            name="namespace"
-            mono
-            required
-            placeholder="default"
-            disabled={!data.canManage}
-            bind:value={scopeNamespace}
+    <SurfaceCard as="section" class="space-y-5" ariaLabelledby="scope-heading">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="space-y-1">
+          <SectionHeading id="scope-heading" level="h2" title="Runtime LGTM Scope" />
+          <p class="text-xs text-fg-secondary">
+            Configure the Kubernetes namespace, service names, optional Loki selector override, and
+            Tempo service name that route telemetry findings to
+            <span class="font-mono">{data.project.slug}</span>.
+          </p>
+        </div>
+        {#if data.observability}
+          <StatusBadge
+            tone={data.observability.enabled ? "ok" : "neutral"}
+            label={data.observability.enabled ? "Enabled" : "Paused"}
+            live={false}
+            size="sm"
           />
-        </FormField>
-
-        <FormField for="obs-tempo-service" label="Tempo Service (optional)">
-          <TextInput
-            id="obs-tempo-service"
-            name="tempoService"
-            mono
-            placeholder={data.project.slug}
-            disabled={!data.canManage}
-            bind:value={scopeTempoService}
-          />
-        </FormField>
-
-        <FormField for="obs-service-names" label="Service Names (comma or newline separated)">
-          <TextInput
-            id="obs-service-names"
-            name="serviceNames"
-            mono
-            placeholder={`${data.project.slug}, ${data.project.slug}-web`}
-            disabled={!data.canManage}
-            bind:value={scopeServiceNames}
-          />
-        </FormField>
-
-        <FormField for="obs-loki-selector" label="Loki Selector Override (optional)">
-          <TextInput
-            id="obs-loki-selector"
-            name="lokiSelector"
-            mono
-            placeholder={`{namespace="${scopeNamespace || "default"}"}`}
-            disabled={!data.canManage}
-            bind:value={scopeLokiSelector}
-          />
-        </FormField>
-      </div>
-
-      {#if parsedScopeServices.error}
-        <AlertBanner tone="warning">{parsedScopeServices.error}</AlertBanner>
-      {/if}
-
-      <div class="rounded-control border border-border-default bg-canvas px-3.5 py-2.5 text-xs">
-        <span class="font-semibold uppercase tracking-wider text-fg-secondary">
-          Effective Loki Selector Preview:
-        </span>
-        <code class="ml-2 font-mono text-fg-primary">{scopeLokiPreview}</code>
-      </div>
-
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <label class="inline-flex items-center gap-2 text-sm text-fg-primary">
-          <input
-            type="checkbox"
-            name="enabled"
-            disabled={!data.canManage}
-            bind:checked={scopeEnabled}
-            class="h-4 w-4 rounded border-border-default bg-canvas accent-accent"
-          />
-          <span>Enable observability scope and DB probes for {data.project.slug}</span>
-        </label>
-
-        {#if data.canManage}
-          <Button type="submit" variant="primary" size="sm">Save scope</Button>
+        {:else}
+          <StatusBadge tone="neutral" label="Not configured" live={false} size="sm" />
         {/if}
       </div>
-    </form>
-  </SurfaceCard>
 
-  <SurfaceCard as="section" class="space-y-4" ariaLabelledby="probes-heading">
-    <div class="flex flex-wrap items-baseline justify-between gap-2">
-      <div class="space-y-1">
-        <SectionHeading
-          id="probes-heading"
-          level="h2"
-          title={`Configured Probes (${data.probes.length}/${PROJECT_PROBES_MAX})`}
-        />
-        <p class="text-xs text-fg-secondary">
-          Active probes run during Sentinel sweeps and feed directly into {data.project.slug}
-          findings and Stitch-Loop insights.
-        </p>
+      {#if scopeError}
+        <AlertBanner tone="error">{scopeError}</AlertBanner>
+      {:else if scopeSavedMessage}
+        <AlertBanner tone="ok">{scopeSavedMessage}</AlertBanner>
+      {/if}
+
+      <form method="POST" action="?/saveScope" use:enhance={submitInPlace} class="space-y-4">
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
+          <FormField for="obs-namespace" label="Kubernetes Namespace">
+            <TextInput
+              id="obs-namespace"
+              name="namespace"
+              mono
+              required
+              placeholder="default"
+              disabled={!canManage}
+              bind:value={scopeNamespace}
+            />
+          </FormField>
+
+          <FormField for="obs-tempo-service" label="Tempo Service (optional)">
+            <TextInput
+              id="obs-tempo-service"
+              name="tempoService"
+              mono
+              placeholder={data.project.slug}
+              disabled={!canManage}
+              bind:value={scopeTempoService}
+            />
+          </FormField>
+
+          <FormField for="obs-service-names" label="Service Names (comma or newline separated)">
+            <TextInput
+              id="obs-service-names"
+              name="serviceNames"
+              mono
+              placeholder={`${data.project.slug}, ${data.project.slug}-web`}
+              disabled={!canManage}
+              bind:value={scopeServiceNames}
+            />
+          </FormField>
+
+          <FormField for="obs-loki-selector" label="Loki Selector Override (optional)">
+            <TextInput
+              id="obs-loki-selector"
+              name="lokiSelector"
+              mono
+              placeholder={`{namespace="${scopeNamespace || "default"}"}`}
+              disabled={!canManage}
+              bind:value={scopeLokiSelector}
+            />
+          </FormField>
+        </div>
+
+        {#if parsedScopeServices.error}
+          <AlertBanner tone="warning">{parsedScopeServices.error}</AlertBanner>
+        {/if}
+
+        <div class="rounded-control border border-border-default bg-canvas px-3.5 py-2.5 text-xs">
+          <span class="font-semibold uppercase tracking-wider text-fg-secondary">
+            Effective Loki Selector Preview:
+          </span>
+          <code class="ml-2 font-mono text-fg-primary">{scopeLokiPreview}</code>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <label class="inline-flex items-center gap-2 text-sm text-fg-primary">
+            <input
+              type="checkbox"
+              name="enabled"
+              disabled={!canManage}
+              bind:checked={scopeEnabled}
+              class="h-4 w-4 rounded border-border-default bg-canvas accent-accent"
+            />
+            <span>Enable observability scope and DB probes for {data.project.slug}</span>
+          </label>
+
+          {#if canManage}
+            <Button type="submit" variant="primary" size="sm">Save scope</Button>
+          {/if}
+        </div>
+      </form>
+    </SurfaceCard>
+
+    <SurfaceCard as="section" class="space-y-4" ariaLabelledby="probes-heading">
+      <div class="flex flex-wrap items-baseline justify-between gap-2">
+        <div class="space-y-1">
+          <SectionHeading
+            id="probes-heading"
+            level="h2"
+            title={`Configured Probes (${probes.length}/${PROJECT_PROBES_MAX})`}
+          />
+          <p class="text-xs text-fg-secondary">
+            Active probes run during Sentinel sweeps and feed directly into {data.project.slug}
+            findings and Stitch-Loop insights.
+          </p>
+        </div>
       </div>
-    </div>
 
-    {#if form?.probeListError}
-      <AlertBanner tone="error">{form.probeListError}</AlertBanner>
-    {:else if form?.probeListMessage}
-      <AlertBanner tone="ok">{form.probeListMessage}</AlertBanner>
-    {/if}
+      {#if probeListError}
+        <AlertBanner tone="error">{probeListError}</AlertBanner>
+      {:else if probeListMessage}
+        <AlertBanner tone="ok">{probeListMessage}</AlertBanner>
+      {/if}
 
-    {#if data.probes.length === 0}
-      <p
-        class="rounded-control border border-border-default bg-canvas px-4 py-6 text-sm
-               text-fg-secondary"
-      >
-        No observability probes configured for <span class="font-mono">{data.project.slug}</span>
-        yet. Add a Mimir metric probe, Loki log probe, or Tempo trace probe below.
-      </p>
-    {:else}
-      <DataTable
-        caption={`Configured observability probes for ${data.project.slug}`}
-        columns={probeColumns}
-        density="compact"
-      >
-        {#each data.probes as probe (probe.publicId)}
-          {@const isConfirmingDelete = confirmDeleteProbeId === probe.publicId}
-          {@const deletePanelId = `delete-probe-${probe.publicId}`}
-          <tr class="align-top text-xs hover:bg-surface-subtle/50">
-            <td class="px-4 py-3 font-mono font-semibold text-fg-primary">
-              {probe.name}
-            </td>
-            <td class="px-4 py-3 whitespace-nowrap">
-              <span class="font-mono text-fg-primary">{probe.kind}</span>
-              <span class="text-fg-muted"> / </span>
-              <span class="font-mono text-fg-secondary">{probe.datasourceUid}</span>
-            </td>
-            <td class="max-w-md px-4 py-3">
-              <code class="block break-all font-mono text-[11px] text-fg-secondary">
-                {probe.query}
-              </code>
-            </td>
-            <td class="px-4 py-3 whitespace-nowrap font-mono text-fg-primary">
-              <div>{formatProbeThreshold(probe.threshold)}</div>
-              <div class="text-[11px] text-fg-secondary">
-                {formatWindowSeconds(probe.windowSeconds)}
-              </div>
-            </td>
-            <td class="px-4 py-3 whitespace-nowrap">
-              <StatusBadge
-                tone={severityTone(probe.severity)}
-                label={probe.severity}
-                live={false}
-                size="sm"
-              />
-            </td>
-            <td class="px-4 py-3 whitespace-nowrap">
-              <StatusBadge
-                tone={probe.enabled ? "ok" : "neutral"}
-                label={probe.enabled ? "Active" : "Paused"}
-                live={false}
-                size="sm"
-              />
-            </td>
-            {#if data.canManage}
-              <td class="px-4 py-3 text-right whitespace-nowrap">
-                <div class="inline-flex items-center gap-1.5">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    aria-label={`Edit probe ${probe.name}`}
-                    disabled={pendingAction !== null}
-                    onclick={() => void startEditProbe(probe)}
-                  >
-                    Edit
-                  </Button>
+      {#if probes.length === 0}
+        <p
+          class="rounded-control border border-border-default bg-canvas px-4 py-6 text-sm
+                   text-fg-secondary"
+        >
+          No observability probes configured for
+          <span class="font-mono">{data.project.slug}</span>
+          yet. Add a Mimir metric probe, Loki log probe, or Tempo trace probe below.
+        </p>
+      {:else}
+        <DataTable
+          caption={`Configured observability probes for ${data.project.slug}`}
+          columns={probeColumns}
+          density="compact"
+        >
+          {#each probes as probe (probe.publicId)}
+            {@const isConfirmingDelete = confirmDeleteProbeId === probe.publicId}
+            {@const deletePanelId = `delete-probe-${probe.publicId}`}
+            <tr class="align-top text-xs hover:bg-surface-subtle/50">
+              <td class="px-4 py-3 font-mono font-semibold text-fg-primary">
+                {probe.name}
+              </td>
+              <td class="px-4 py-3 whitespace-nowrap">
+                <span class="font-mono text-fg-primary">{probe.kind}</span>
+                <span class="text-fg-muted"> / </span>
+                <span class="font-mono text-fg-secondary">{probe.datasourceUid}</span>
+              </td>
+              <td class="max-w-md px-4 py-3">
+                <code class="block break-all font-mono text-[11px] text-fg-secondary">
+                  {probe.query}
+                </code>
+              </td>
+              <td class="px-4 py-3 whitespace-nowrap font-mono text-fg-primary">
+                <div>{formatProbeThreshold(probe.threshold)}</div>
+                <div class="text-[11px] text-fg-secondary">
+                  {formatWindowSeconds(probe.windowSeconds)}
+                </div>
+              </td>
+              <td class="px-4 py-3 whitespace-nowrap">
+                <StatusBadge
+                  tone={severityTone(probe.severity)}
+                  label={probe.severity}
+                  live={false}
+                  size="sm"
+                />
+              </td>
+              <td class="px-4 py-3 whitespace-nowrap">
+                <StatusBadge
+                  tone={probe.enabled ? "ok" : "neutral"}
+                  label={probe.enabled ? "Active" : "Paused"}
+                  live={false}
+                  size="sm"
+                />
+              </td>
+              {#if canManage}
+                <td class="px-4 py-3 text-right whitespace-nowrap">
+                  <div class="inline-flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      aria-label={`Edit probe ${probe.name}`}
+                      disabled={pendingAction !== null}
+                      onclick={() => void startEditProbe(probe)}
+                    >
+                      Edit
+                    </Button>
+                    <form
+                      method="POST"
+                      action="?/toggleProbe"
+                      class="inline"
+                      use:enhance={() => {
+                        pendingAction = "toggle";
+                        const toggledId = probe.publicId;
+                        const nextEnabled = !probe.enabled;
+                        return async ({ result, update }) => {
+                          try {
+                            await update({ reset: false, navigate: false });
+                            if (result.type === "success" && editingProbeId === toggledId) {
+                              probeEnabled = nextEnabled;
+                            }
+                          } finally {
+                            pendingAction = null;
+                          }
+                        };
+                      }}
+                    >
+                      <HiddenInput name="probePublicId" value={probe.publicId} />
+                      <HiddenInput name="enabled" value={probe.enabled ? "false" : "true"} />
+                      <Button
+                        type="submit"
+                        variant="secondary"
+                        size="sm"
+                        aria-label={probe.enabled
+                          ? `Pause probe ${probe.name}`
+                          : `Enable probe ${probe.name}`}
+                        disabled={pendingAction !== null}
+                      >
+                        {probe.enabled ? "Pause" : "Enable"}
+                      </Button>
+                    </form>
+                    <Button
+                      type="button"
+                      variant={isConfirmingDelete ? "secondary" : "danger"}
+                      size="sm"
+                      aria-expanded={isConfirmingDelete}
+                      aria-controls={deletePanelId}
+                      aria-label={isConfirmingDelete
+                        ? `Cancel deleting probe ${probe.name}`
+                        : `Delete probe ${probe.name}`}
+                      disabled={pendingAction !== null}
+                      onclick={() => toggleDeleteProbe(probe.publicId)}
+                    >
+                      {isConfirmingDelete ? "Cancel" : "Delete"}
+                    </Button>
+                  </div>
+                </td>
+              {/if}
+            </tr>
+            {#if canManage && isConfirmingDelete}
+              <tr id={deletePanelId} class="bg-status-error-bg/40">
+                <td colspan={probeColumns.length} class="px-4 py-3">
                   <form
                     method="POST"
-                    action="?/toggleProbe"
-                    class="inline"
+                    action="?/deleteProbe"
+                    class="flex flex-wrap items-center justify-between gap-3"
                     use:enhance={() => {
-                      pendingAction = "toggle";
-                      const toggledId = probe.publicId;
-                      const nextEnabled = !probe.enabled;
+                      pendingAction = "delete";
+                      const deletingId = probe.publicId;
                       return async ({ result, update }) => {
                         try {
-                          await update({ reset: false });
-                          if (result.type === "success" && editingProbeId === toggledId) {
-                            probeEnabled = nextEnabled;
+                          await update({ reset: false, navigate: false });
+                          if (result.type === "success" && editingProbeId === deletingId) {
+                            resetProbeForm();
                           }
                         } finally {
+                          if (confirmDeleteProbeId === deletingId) {
+                            confirmDeleteProbeId = null;
+                          }
                           pendingAction = null;
                         }
                       };
                     }}
                   >
                     <HiddenInput name="probePublicId" value={probe.publicId} />
-                    <HiddenInput name="enabled" value={probe.enabled ? "false" : "true"} />
-                    <Button
-                      type="submit"
-                      variant="secondary"
-                      size="sm"
-                      aria-label={probe.enabled
-                        ? `Pause probe ${probe.name}`
-                        : `Enable probe ${probe.name}`}
-                      disabled={pendingAction !== null}
-                    >
-                      {probe.enabled ? "Pause" : "Enable"}
-                    </Button>
+                    <p class="text-xs text-fg-primary">
+                      Permanently delete
+                      <code class="font-mono font-semibold">{probe.name}</code>? Sentinel sweeps
+                      will stop evaluating this probe.
+                    </p>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={pendingAction !== null}
+                        onclick={() => toggleDeleteProbe(probe.publicId)}
+                      >
+                        Keep probe
+                      </Button>
+                      <Button
+                        type="submit"
+                        variant="danger"
+                        size="sm"
+                        disabled={pendingAction !== null}
+                      >
+                        {pendingAction === "delete" ? "Deleting..." : "Confirm delete"}
+                      </Button>
+                    </div>
                   </form>
-                  <Button
-                    type="button"
-                    variant={isConfirmingDelete ? "secondary" : "danger"}
-                    size="sm"
-                    aria-expanded={isConfirmingDelete}
-                    aria-controls={deletePanelId}
-                    aria-label={isConfirmingDelete
-                      ? `Cancel deleting probe ${probe.name}`
-                      : `Delete probe ${probe.name}`}
-                    disabled={pendingAction !== null}
-                    onclick={() => toggleDeleteProbe(probe.publicId)}
-                  >
-                    {isConfirmingDelete ? "Cancel" : "Delete"}
-                  </Button>
-                </div>
-              </td>
+                </td>
+              </tr>
             {/if}
-          </tr>
-          {#if data.canManage && isConfirmingDelete}
-            <tr id={deletePanelId} class="bg-status-error-bg/40">
-              <td colspan={probeColumns.length} class="px-4 py-3">
-                <form
-                  method="POST"
-                  action="?/deleteProbe"
-                  class="flex flex-wrap items-center justify-between gap-3"
-                  use:enhance={() => {
-                    pendingAction = "delete";
-                    const deletingId = probe.publicId;
-                    return async ({ result, update }) => {
-                      try {
-                        await update({ reset: false });
-                        if (result.type === "success" && editingProbeId === deletingId) {
-                          resetProbeForm();
-                        }
-                      } finally {
-                        if (confirmDeleteProbeId === deletingId) {
-                          confirmDeleteProbeId = null;
-                        }
-                        pendingAction = null;
-                      }
-                    };
-                  }}
-                >
-                  <HiddenInput name="probePublicId" value={probe.publicId} />
-                  <p class="text-xs text-fg-primary">
-                    Permanently delete
-                    <code class="font-mono font-semibold">{probe.name}</code>? Sentinel sweeps will
-                    stop evaluating this probe.
-                  </p>
-                  <div class="flex flex-wrap items-center gap-2">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      disabled={pendingAction !== null}
-                      onclick={() => toggleDeleteProbe(probe.publicId)}
-                    >
-                      Keep probe
-                    </Button>
-                    <Button
-                      type="submit"
-                      variant="danger"
-                      size="sm"
-                      disabled={pendingAction !== null}
-                    >
-                      {pendingAction === "delete" ? "Deleting..." : "Confirm delete"}
-                    </Button>
-                  </div>
-                </form>
-              </td>
-            </tr>
-          {/if}
-        {/each}
-      </DataTable>
-    {/if}
-  </SurfaceCard>
-
-  <SurfaceCard
-    as="section"
-    id="probe-editor"
-    class="space-y-5"
-    ariaLabelledby="probe-editor-heading"
-  >
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="space-y-1">
-        <SectionHeading
-          id="probe-editor-heading"
-          level="h2"
-          title={editingProbeId ? "Edit Probe" : "Add Probe"}
-        />
-        <p class="text-xs text-fg-secondary">
-          Validate and preview your probe definition before saving.
-        </p>
-      </div>
-      {#if editingProbeId}
-        <Button type="button" variant="secondary" size="sm" onclick={resetProbeForm}>
-          Cancel editing
-        </Button>
+          {/each}
+        </DataTable>
       {/if}
-    </div>
+    </SurfaceCard>
 
-    {#if form?.probeError}
-      <AlertBanner tone="error">{form.probeError}</AlertBanner>
-    {:else if form?.probeSaved && form?.probeMessage}
-      <AlertBanner tone="ok">{form.probeMessage}</AlertBanner>
-    {/if}
-
-    <form method="POST" action="?/saveProbe" use:enhance class="space-y-4">
-      <HiddenInput name="probePublicId" value={editingProbeId} />
-
-      <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
-        <FormField for="probe-name" label="Probe Name">
-          <TextInput
-            id="probe-name"
-            name="name"
-            mono
-            required
-            placeholder="http-5xx-rate"
-            disabled={!data.canManage}
-            bind:value={probeName}
-          />
-        </FormField>
-
-        <FormField for="probe-kind" label="Kind">
-          <SelectField
-            id="probe-kind"
-            name="kind"
-            disabled={!data.canManage}
-            bind:value={probeKind}
-            onchange={handleKindChange}
-          >
-            {#each PROBE_KIND_OPTIONS as kindOption (kindOption)}
-              <option value={kindOption}>{kindOption}</option>
-            {/each}
-          </SelectField>
-        </FormField>
-
-        <FormField for="probe-datasource" label="Datasource UID">
-          <SelectField
-            id="probe-datasource"
-            name="datasourceUid"
-            disabled={!data.canManage}
-            bind:value={probeDatasource}
-          >
-            {#each allowedDatasources as dsOption (dsOption)}
-              <option value={dsOption}>{dsOption}</option>
-            {/each}
-          </SelectField>
-        </FormField>
-      </div>
-
-      <FormField for="probe-query" label="Query (PromQL / LogQL / TraceQL)">
-        <TextareaInput
-          id="probe-query"
-          name="query"
-          rows={4}
-          mono
-          required
-          disabled={!data.canManage}
-          bind:value={probeQuery}
-          placeholder={probeKind === "logs"
-            ? scopeLokiPreview
-            : probeKind === "traces"
-              ? `{ resource.service.name = "${scopeTempoService || data.project.slug}" && ` +
-                "status = error }"
-              : `sum(rate(http_requests_total{namespace="${scopeNamespace || "default"}", ` +
-                'status=~"5.."}[5m]))'}
-        />
-      </FormField>
-
-      <div class="grid grid-cols-1 gap-4 md:grid-cols-4">
-        <FormField for="probe-comparator" label="Threshold Comparator">
-          <SelectField
-            id="probe-comparator"
-            name="thresholdComparator"
-            disabled={!data.canManage || probeKind === "logs"}
-            bind:value={probeComparator}
-          >
-            <option value="">None (default)</option>
-            {#each COMPARATOR_OPTIONS as comp (comp.value)}
-              <option value={comp.value}>{comp.label}</option>
-            {/each}
-          </SelectField>
-        </FormField>
-
-        <FormField for="probe-threshold-value" label="Threshold Value">
-          <TextInput
-            id="probe-threshold-value"
-            name="thresholdValue"
-            mono
-            placeholder={probeKind === "logs" ? "N/A for logs" : "0.05"}
-            disabled={!data.canManage || probeKind === "logs"}
-            bind:value={probeThresholdValue}
-          />
-        </FormField>
-
-        <FormField
-          for="probe-window-seconds"
-          label={`Window Seconds (${OBSERVABILITY_WINDOW_SECONDS_MIN}..` +
-            `${OBSERVABILITY_WINDOW_SECONDS_MAX})`}
-        >
-          <TextInput
-            id="probe-window-seconds"
-            name="windowSeconds"
-            mono
-            required
-            placeholder="3600"
-            disabled={!data.canManage}
-            bind:value={probeWindowSeconds}
-          />
-        </FormField>
-
-        <FormField for="probe-severity" label="Severity">
-          <SelectField
-            id="probe-severity"
-            name="severity"
-            disabled={!data.canManage}
-            bind:value={probeSeverity}
-          >
-            {#each SEVERITY_OPTIONS as sev (sev)}
-              <option value={sev}>{sev}</option>
-            {/each}
-          </SelectField>
-        </FormField>
-      </div>
-
-      <div
-        class="space-y-2 rounded-control border border-border-default bg-canvas px-3.5 py-3 text-xs"
-      >
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <span class="font-semibold uppercase tracking-wider text-fg-secondary">
-            Probe Preview &amp; Validation
-          </span>
-          <StatusBadge
-            tone={probeValidation.valid ? "ok" : "warning"}
-            label={probeValidation.valid ? "Valid" : "Needs attention"}
-            live={false}
-            size="sm"
-          />
-        </div>
-        <p class="font-mono text-fg-primary">{probeValidation.summary}</p>
-        {#if !probeValidation.valid}
-          <ul class="list-disc space-y-1 pl-5 text-status-warning-text">
-            {#each probeValidation.errors as issue (issue)}
-              <li>{issue}</li>
-            {/each}
-          </ul>
-        {/if}
-      </div>
-
+    <SurfaceCard
+      as="section"
+      id="probe-editor"
+      class="space-y-5"
+      ariaLabelledby="probe-editor-heading"
+    >
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <label class="inline-flex items-center gap-2 text-sm text-fg-primary">
-          <input
-            type="checkbox"
-            name="enabled"
-            disabled={!data.canManage}
-            bind:checked={probeEnabled}
-            class="h-4 w-4 rounded border-border-default bg-canvas accent-accent"
+        <div class="space-y-1">
+          <SectionHeading
+            id="probe-editor-heading"
+            level="h2"
+            title={editingProbeId ? "Edit Probe" : "Add Probe"}
           />
-          <span>Enable probe immediately</span>
-        </label>
-
-        {#if data.canManage}
-          <Button type="submit" variant="primary" size="sm">
-            {editingProbeId ? "Update probe" : "Save probe"}
+          <p class="text-xs text-fg-secondary">
+            Validate and preview your probe definition before saving.
+          </p>
+        </div>
+        {#if editingProbeId}
+          <Button type="button" variant="secondary" size="sm" onclick={resetProbeForm}>
+            Cancel editing
           </Button>
         {/if}
       </div>
-    </form>
-  </SurfaceCard>
+
+      {#if probeError}
+        <AlertBanner tone="error">{probeError}</AlertBanner>
+      {:else if probeSavedMessage}
+        <AlertBanner tone="ok">{probeSavedMessage}</AlertBanner>
+      {/if}
+
+      <form method="POST" action="?/saveProbe" use:enhance={submitInPlace} class="space-y-4">
+        <HiddenInput name="probePublicId" value={editingProbeId} />
+
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
+          <FormField for="probe-name" label="Probe Name">
+            <TextInput
+              id="probe-name"
+              name="name"
+              mono
+              required
+              placeholder="http-5xx-rate"
+              disabled={!canManage}
+              bind:value={probeName}
+            />
+          </FormField>
+
+          <FormField for="probe-kind" label="Kind">
+            <SelectField
+              id="probe-kind"
+              name="kind"
+              disabled={!canManage}
+              bind:value={probeKind}
+              onchange={handleKindChange}
+            >
+              {#each PROBE_KIND_OPTIONS as kindOption (kindOption)}
+                <option value={kindOption}>{kindOption}</option>
+              {/each}
+            </SelectField>
+          </FormField>
+
+          <FormField for="probe-datasource" label="Datasource UID">
+            <SelectField
+              id="probe-datasource"
+              name="datasourceUid"
+              disabled={!canManage}
+              bind:value={probeDatasource}
+            >
+              {#each allowedDatasources as dsOption (dsOption)}
+                <option value={dsOption}>{dsOption}</option>
+              {/each}
+            </SelectField>
+          </FormField>
+        </div>
+
+        <FormField for="probe-query" label="Query (PromQL / LogQL / TraceQL)">
+          <TextareaInput
+            id="probe-query"
+            name="query"
+            rows={4}
+            mono
+            required
+            disabled={!canManage}
+            bind:value={probeQuery}
+            placeholder={probeKind === "logs"
+              ? scopeLokiPreview
+              : probeKind === "traces"
+                ? `{ resource.service.name = "${scopeTempoService || data.project.slug}" && ` +
+                  "status = error }"
+                : `sum(rate(http_requests_total{namespace="${scopeNamespace || "default"}", ` +
+                  'status=~"5.."}[5m]))'}
+          />
+        </FormField>
+
+        <div class="grid grid-cols-1 gap-4 md:grid-cols-4">
+          <FormField for="probe-comparator" label="Threshold Comparator">
+            <SelectField
+              id="probe-comparator"
+              name="thresholdComparator"
+              disabled={!canManage || probeKind === "logs"}
+              bind:value={probeComparator}
+            >
+              <option value="">None (default)</option>
+              {#each COMPARATOR_OPTIONS as comp (comp.value)}
+                <option value={comp.value}>{comp.label}</option>
+              {/each}
+            </SelectField>
+          </FormField>
+
+          <FormField for="probe-threshold-value" label="Threshold Value">
+            <TextInput
+              id="probe-threshold-value"
+              name="thresholdValue"
+              mono
+              placeholder={probeKind === "logs" ? "N/A for logs" : "0.05"}
+              disabled={!canManage || probeKind === "logs"}
+              bind:value={probeThresholdValue}
+            />
+          </FormField>
+
+          <FormField
+            for="probe-window-seconds"
+            label={`Window Seconds (${OBSERVABILITY_WINDOW_SECONDS_MIN}..` +
+              `${OBSERVABILITY_WINDOW_SECONDS_MAX})`}
+          >
+            <TextInput
+              id="probe-window-seconds"
+              name="windowSeconds"
+              mono
+              required
+              placeholder="3600"
+              disabled={!canManage}
+              bind:value={probeWindowSeconds}
+            />
+          </FormField>
+
+          <FormField for="probe-severity" label="Severity">
+            <SelectField
+              id="probe-severity"
+              name="severity"
+              disabled={!canManage}
+              bind:value={probeSeverity}
+            >
+              {#each SEVERITY_OPTIONS as sev (sev)}
+                <option value={sev}>{sev}</option>
+              {/each}
+            </SelectField>
+          </FormField>
+        </div>
+
+        <div
+          class="space-y-2 rounded-control border border-border-default bg-canvas px-3.5 py-3
+                   text-xs"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <span class="font-semibold uppercase tracking-wider text-fg-secondary">
+              Probe Preview &amp; Validation
+            </span>
+            <StatusBadge
+              tone={probeValidation.valid ? "ok" : "warning"}
+              label={probeValidation.valid ? "Valid" : "Needs attention"}
+              live={false}
+              size="sm"
+            />
+          </div>
+          <p class="font-mono text-fg-primary">{probeValidation.summary}</p>
+          {#if !probeValidation.valid}
+            <ul class="list-disc space-y-1 pl-5 text-status-warning-text">
+              {#each probeValidation.errors as issue (issue)}
+                <li>{issue}</li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <label class="inline-flex items-center gap-2 text-sm text-fg-primary">
+            <input
+              type="checkbox"
+              name="enabled"
+              disabled={!canManage}
+              bind:checked={probeEnabled}
+              class="h-4 w-4 rounded border-border-default bg-canvas accent-accent"
+            />
+            <span>Enable probe immediately</span>
+          </label>
+
+          {#if canManage}
+            <Button type="submit" variant="primary" size="sm">
+              {editingProbeId ? "Update probe" : "Save probe"}
+            </Button>
+          {/if}
+        </div>
+      </form>
+    </SurfaceCard>
+  </div>
 </div>

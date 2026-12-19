@@ -553,6 +553,7 @@
                   --registry <host>          Registry hostname (default: ghcr.io)
                   --username <user>          Registry login username (required unless --dest-dir)
                   --tag-latest <name>        Additional tag to push (e.g. "main" when on branch tip)
+                  --extra-tag <name>         Additional immutable tag to push; may be repeated
                   --flake <ref>              Flake reference (default: .)
                   --dest-dir <path>          Copy images to local dir:<path> instead of pushing (for testing)
                   --digest-manifest <path>   Write JSON array of published image digests to <path>
@@ -584,6 +585,7 @@
                 registry="ghcr.io"
                 username=""
                 tag_latest=""
+                extra_tags=()
                 flake="."
                 dest_dir=""
                 digest_manifest=""
@@ -618,6 +620,14 @@
                     --tag-latest)
                       require_arg "$1" "$#" "''${2:-}"
                       tag_latest="$2"
+                      shift 2
+                      ;;
+                    --extra-tag)
+                      require_arg "$1" "$#" "''${2:-}"
+                      if [[ ! "$2" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+                        die_usage "--extra-tag is not a valid image tag: $2"
+                      fi
+                      extra_tags+=("$2")
                       shift 2
                       ;;
                     --flake)
@@ -724,6 +734,14 @@
                     "$registry" <<< "$REGISTRY_TOKEN"
                 fi
 
+                # The moving tag goes last, so it never precedes an immutable one.
+                if [[ -n "$tag_latest" ]]; then
+                  extra_tags+=("$tag_latest")
+                fi
+                tags_json="$(
+                  jq -nc '$ARGS.positional' --args "sha-''${sha}" "''${extra_tags[@]}"
+                )"
+
                 manifest_parts=()
                 count="$(jq 'length' <<< "$images_json")"
                 for ((i = 0; i < count; i++)); do
@@ -766,15 +784,17 @@
                   # Retag by digest from the registry, not by re-pushing the archive:
                   # --preserve-digests fails the copy unless the extra tag resolves to
                   # exactly the digest recorded (and attested) for sha-<sha>.
-                  if [[ -z "$dest_dir" && -n "$tag_latest" ]]; then
-                    skopeo --tmpdir "$work_dir" copy \
-                      --policy "$policy" \
-                      --retry-times 3 \
-                      --src-authfile "$authfile" \
-                      --dest-authfile "$authfile" \
-                      --preserve-digests \
-                      "docker://''${target}@''${digest}" \
-                      "docker://''${target}:''${tag_latest}"
+                  if [[ -z "$dest_dir" ]]; then
+                    for tag in "''${extra_tags[@]}"; do
+                      skopeo --tmpdir "$work_dir" copy \
+                        --policy "$policy" \
+                        --retry-times 3 \
+                        --src-authfile "$authfile" \
+                        --dest-authfile "$authfile" \
+                        --preserve-digests \
+                        "docker://''${target}@''${digest}" \
+                        "docker://''${target}:''${tag}"
+                    done
                   fi
 
                   record_file="$work_dir/record-$i.json"
@@ -782,13 +802,12 @@
                     --arg attr "$attr" \
                     --arg image "$target" \
                     --arg digest "$digest" \
-                    --arg sha_tag "sha-''${sha}" \
-                    --arg tag_latest "$tag_latest" \
+                    --argjson tags "$tags_json" \
                     '{
                       attr: $attr,
                       image: $image,
                       digest: $digest,
-                      tags: (if $tag_latest == "" then [$sha_tag] else [$sha_tag, $tag_latest] end)
+                      tags: $tags
                     }' > "$record_file"
                   manifest_parts+=("$record_file")
                 done
@@ -1209,6 +1228,7 @@
               assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1
               assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp --digest-manifest
               assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp --digest-manifest ""
+              assert_rejects --images-json '[{"attr":"pkg"}]' --repository owner/repo --sha abcdef1 --dest-dir /tmp --extra-tag 'bad/tag'
 
               dest_single="$TMPDIR/dest-single"
               manifest_single="$TMPDIR/out/single-digests.json"
@@ -1236,6 +1256,7 @@
                 --repository Owner/Repo \
                 --sha abcdef1 \
                 --tag-latest main \
+                --extra-tag abcdef1 \
                 --dest-dir "$dest_multi" \
                 --digest-manifest "$manifest_multi"
 
@@ -1247,11 +1268,11 @@
                 and .[0].attr == "packages.x86_64-linux.image"
                 and .[0].image == "ghcr.io/owner/repo"
                 and (.[0].digest | test("^sha256:[0-9a-f]{64}$"))
-                and .[0].tags == ["sha-abcdef1", "main"]
+                and .[0].tags == ["sha-abcdef1", "abcdef1", "main"]
                 and .[1].attr == "packages.x86_64-linux.fuzz-image"
                 and .[1].image == "ghcr.io/owner/repo-fuzz"
                 and (.[1].digest | test("^sha256:[0-9a-f]{64}$"))
-                and .[1].tags == ["sha-abcdef1", "main"]
+                and .[1].tags == ["sha-abcdef1", "abcdef1", "main"]
               ' "$manifest_multi" > /dev/null
 
               touch "$out"

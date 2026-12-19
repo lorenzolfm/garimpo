@@ -139,6 +139,8 @@ describe("/projects/[slug]/observability SSR rendering", () => {
       mode: "gate",
     },
     fuzzing: { unacknowledgedCrashes: [] },
+    windowDays: 30,
+    state: { kind: "performance_error", selectedCheck: null, problem: "timeout" },
     observability: {
       projectPublicId: "01900000-0000-7000-8000-000000000001",
       projectSlug: "garimpo",
@@ -194,6 +196,7 @@ describe("/projects/[slug]/observability SSR rendering", () => {
         },
       });
 
+      assert.match(body, /Could not load performance data: timeout/);
       assert.match(body, /Runtime LGTM Scope/);
       assert.match(body, /Effective Loki Selector Preview/);
       assert.match(body, /value="prod-ci"/);
