@@ -68,6 +68,57 @@ For completeness, the server also exports these infrastructure instruments:
 | `db.transaction.serialization_failures` | `database` | Counter (`u64`) | `{attempt}` | `db.transaction.mode` |
 | `db.transaction.exhausted` | `database` | Counter (`u64`) | `{transaction}` | `db.transaction.mode` |
 
+### UploadNar
+
+The existing `rpc.server.call.duration` histogram keeps its labels and finite buckets through
+10 seconds and adds 15, 30, 60 and 120 seconds. The HTTP histogram is unchanged.
+For p99 RPC latency in seconds, including setup, authorization and publication, use
+
+```promql
+histogram_quantile(0.99, sum by (le) (
+  rate(rpc_server_call_duration_bucket{rpc_method="garimpo.v1.WorkerService/UploadNar"}[6h])
+))
+```
+
+The `garimpo` meter records two histograms once the server successfully records the narinfo.
+An upload that transfers bytes and loses a publication race counts, even if its response says
+`AlreadyPresent`. A cache hit before transfer and any failed upload produce no upload samples.
+Use the RPC histogram grouped by `rpc_response_status_code` to investigate failures.
+
+`garimpo.nar.upload.duration` measures seconds per upload with a single label, `upload.phase`
+(`upload_phase` in Mimir). Each phase gets one observation per upload.
+
+| Phase | Measured work |
+| --- | --- |
+| `transfer` | Wall time from the chunk loop's start through sending the finish marker. |
+| `receive` | Total time awaiting and decoding stream messages, including end of stream. |
+| `backpressure` | Total time sending chunks and finish to the bounded writer channel. |
+| `storage` | Temp file setup, writes, compressed SHA-256, `sync_all` and close. |
+| `verify` | Reopen and read the file, decode zstd, check size and uncompressed SHA-256. |
+
+Do not add the phases. Transfer includes receive, backpressure and handler validation.
+Backpressure includes send overhead and scheduling delays even when the channel has room.
+Storage excludes waits for chunks and overlaps transfer. Verification follows file sync.
+Store locking, final placement and database work appear only in the overall RPC time.
+To compare p99 seconds by phase, use
+
+```promql
+histogram_quantile(0.99, sum by (le, upload_phase) (
+  rate(garimpo_nar_upload_duration_bucket[6h])
+))
+```
+
+`garimpo.nar.upload.throughput` has no labels. It divides actual compressed bytes by transfer
+seconds (`By/s`), skipping the rate if the clock reports zero elapsed time. A slow writer can
+reduce this rate by blocking sends. The buckets double from 64 KiB/s to 4 GiB/s.
+For median effective throughput in MiB/s, use
+
+```promql
+histogram_quantile(0.5, sum by (le) (
+  rate(garimpo_nar_upload_throughput_bucket[6h])
+)) / 1048576
+```
+
 ## Viewing Locally with `dev lgtm`
 
 1. Start the local LGTM stack (Loki, Tempo, Mimir, Alloy, Grafana):
