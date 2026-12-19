@@ -102,7 +102,7 @@ pub fn filter_steps_for_targets(
         nix.enabled = false;
     }
 
-    Ok(crate::config::CiConfig { nix, steps })
+    Ok(crate::config::CiConfig { nix, inputs: config.inputs.clone(), steps })
 }
 
 #[derive(Debug, Clone)]

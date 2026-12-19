@@ -73,6 +73,7 @@ pub enum RunTrigger {
     },
     Manual {
         base_sha: Option<crate::types::Commit>,
+        inputs: crate::types::ci::RunInputs,
     },
     Schedule {
         base_sha: Option<crate::types::Commit>,
@@ -98,7 +99,7 @@ impl RunTrigger {
     pub const fn base_sha(&self) -> Option<&crate::types::Commit> {
         match self {
             Self::Push { base_sha }
-            | Self::Manual { base_sha }
+            | Self::Manual { base_sha, .. }
             | Self::Schedule { base_sha }
             | Self::Idle { base_sha } => base_sha.as_ref(),
             Self::PullRequest { base_sha, .. } => Some(base_sha),
@@ -120,6 +121,17 @@ impl RunTrigger {
             Self::Push { .. } | Self::Manual { .. } | Self::Schedule { .. } | Self::Idle { .. } => {
                 None
             },
+        }
+    }
+
+    #[must_use]
+    pub const fn inputs(&self) -> Option<&crate::types::ci::RunInputs> {
+        match self {
+            Self::Manual { inputs, .. } => Some(inputs),
+            Self::Push { .. }
+            | Self::PullRequest { .. }
+            | Self::Schedule { .. }
+            | Self::Idle { .. } => None,
         }
     }
 }
@@ -221,6 +233,7 @@ struct RunRow {
     started_at: Option<time::OffsetDateTime>,
     finished_at: Option<time::OffsetDateTime>,
     updated_at: time::OffsetDateTime,
+    inputs_json: crate::types::ci::RunInputs,
 }
 
 impl RunRecord {
@@ -247,24 +260,29 @@ impl RunRecord {
             started_at,
             finished_at,
             updated_at,
+            inputs_json,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
         };
         let trigger = match (trigger_event, pr_number, base_sha) {
-            (crate::types::RunTriggerEvent::Push, None, base_sha) => RunTrigger::Push { base_sha },
+            (crate::types::RunTriggerEvent::Push, None, base_sha) if inputs_json.is_empty() => {
+                RunTrigger::Push { base_sha }
+            },
             (crate::types::RunTriggerEvent::PullRequest, Some(pr_number), Some(base_sha))
-                if ref_name.as_str().starts_with("refs/pull/") =>
+                if ref_name.as_str().starts_with("refs/pull/") && inputs_json.is_empty() =>
             {
                 RunTrigger::PullRequest { pr_number, base_sha, sender_is_bot: pr_sender_is_bot }
             },
             (crate::types::RunTriggerEvent::Manual, None, base_sha) => {
-                RunTrigger::Manual { base_sha }
+                RunTrigger::Manual { base_sha, inputs: inputs_json }
             },
-            (crate::types::RunTriggerEvent::Schedule, None, base_sha) => {
+            (crate::types::RunTriggerEvent::Schedule, None, base_sha) if inputs_json.is_empty() => {
                 RunTrigger::Schedule { base_sha }
             },
-            (crate::types::RunTriggerEvent::Idle, None, base_sha) => RunTrigger::Idle { base_sha },
+            (crate::types::RunTriggerEvent::Idle, None, base_sha) if inputs_json.is_empty() => {
+                RunTrigger::Idle { base_sha }
+            },
             _ => return Err(corrupt(format!("run {} has inconsistent trigger fields", *id))),
         };
         let cancellation = match (cancel_reason, superseded_by_run_id) {
@@ -1523,6 +1541,8 @@ async fn insert_run(
     let now = connection.now();
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());
     let run_public_id = crate::types::Uuidv7::new(now);
+    let empty_inputs = crate::types::ci::RunInputs::empty();
+    let inputs_json = input.trigger.inputs().unwrap_or(&empty_inputs);
     let run_row: RunRow = diesel::insert_into(crate::schema::runs::table)
         .values((
             crate::schema::runs::public_id.eq(run_public_id),
@@ -1543,6 +1563,7 @@ async fn insert_run(
             crate::schema::runs::started_at.eq(None::<time::OffsetDateTime>),
             crate::schema::runs::finished_at.eq(None::<time::OffsetDateTime>),
             crate::schema::runs::updated_at.eq(now),
+            crate::schema::runs::inputs_json.eq(inputs_json),
         ))
         .returning(RunRow::as_select())
         .get_one(connection)

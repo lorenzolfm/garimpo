@@ -108,6 +108,7 @@ pub enum ConfigError {
     DuplicateDependency { step: String, dependency: String },
     UnknownDependency { step: String, dependency: String },
     DependencyCycle(Vec<String>),
+    InvalidDispatchInput(project_config::DispatchInputError),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -214,6 +215,7 @@ impl std::fmt::Display for ConfigError {
             Self::DependencyCycle(nodes) => {
                 write!(f, "dependency cycle detected among steps: {}", nodes.join(" -> "))
             },
+            Self::InvalidDispatchInput(error) => write!(f, "{error}"),
         }
     }
 }
@@ -639,6 +641,7 @@ impl std::fmt::Display for TriggerEvent {
 pub struct RunContext {
     pub event: TriggerEvent,
     pub ref_name: String,
+    pub inputs: std::collections::BTreeMap<String, String>,
 }
 
 impl RunContext {
@@ -647,12 +650,24 @@ impl RunContext {
         let ref_name = ref_name.into();
         let event =
             if ref_name.starts_with("refs/tags/") { TriggerEvent::Tag } else { TriggerEvent::Push };
-        Self { event, ref_name }
+        Self { event, ref_name, inputs: std::collections::BTreeMap::new() }
     }
 
     #[must_use]
     pub fn pull_request(ref_name: impl Into<String>) -> Self {
-        Self { event: TriggerEvent::PullRequest, ref_name: ref_name.into() }
+        Self {
+            event: TriggerEvent::PullRequest,
+            ref_name: ref_name.into(),
+            inputs: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn workflow_dispatch(
+        ref_name: impl Into<String>,
+        inputs: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        Self { event: TriggerEvent::WorkflowDispatch, ref_name: ref_name.into(), inputs }
     }
 
     #[must_use]
@@ -1084,6 +1099,7 @@ impl StepConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CiConfig {
     pub nix: NixConfig,
+    pub inputs: project_config::DispatchInputSpecs,
     pub steps: Vec<StepConfig>,
 }
 
@@ -1099,6 +1115,7 @@ impl CiConfig {
     pub fn zero_config_flake(host_system: crate::NixSystem) -> Self {
         Self {
             nix: NixConfig { enabled: true, systems: vec![host_system], ..NixConfig::default() },
+            inputs: project_config::DispatchInputSpecs::default(),
             steps: Vec::new(),
         }
     }
@@ -1325,6 +1342,8 @@ impl CiConfig {
             Some(raw_nix) => parse_nix_config(raw_nix)?,
             None => NixConfig::default(),
         };
+        let inputs = project_config::validate_dispatch_inputs(raw.inputs)
+            .map_err(ConfigError::InvalidDispatchInput)?;
 
         let mut seen_steps = std::collections::BTreeSet::new();
         let mut group_members: std::collections::BTreeMap<StepName, Vec<StepName>> =
@@ -1389,7 +1408,7 @@ impl CiConfig {
             step.needs = resolved_needs;
         }
 
-        let config = Self { nix, steps };
+        let config = Self { nix, inputs, steps };
         config.validate_artifact_downloads()?;
         if config.nix.enabled {
             drop(config.topological_order()?);
@@ -2102,6 +2121,8 @@ const fn default_true() -> bool {
 #[serde(deny_unknown_fields)]
 struct RawCiConfig {
     nix: Option<RawNixConfig>,
+    #[serde(default)]
+    inputs: std::collections::BTreeMap<String, project_config::RawDispatchInput>,
     #[serde(default)]
     steps: Vec<RawStepConfig>,
 }
@@ -3660,5 +3681,54 @@ app = ["ios", "web"]
             .map(|step| step.name.as_str())
             .collect();
         assert_eq!(selected, ["app/web"]);
+    }
+
+    #[test]
+    fn parses_typed_dispatch_inputs_and_rejects_invalid_definitions() {
+        let valid = r#"
+[nix]
+enabled = false
+
+[inputs.environment]
+type = "choice"
+description = "Target deployment environment"
+options = ["staging", "production"]
+default = "staging"
+required = true
+
+[inputs.benchmark_filter]
+type = "string"
+default = "parser_bench"
+
+[inputs.concurrency]
+type = "number"
+default = 4
+
+[inputs.dry_run]
+type = "boolean"
+default = true
+
+[[steps]]
+name = "run"
+command = "echo ok"
+"#;
+        let parsed = crate::config::CiConfig::parse_toml(valid).unwrap();
+        assert_eq!(parsed.inputs.len(), 4);
+        assert_eq!(
+            parsed.inputs.get("environment").unwrap().default_value.as_deref(),
+            Some("staging")
+        );
+
+        let unknown_field = "[inputs.env]\ntype = 'string'\nunknown_key = 1\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(unknown_field),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let bad_default = "[inputs.env]\ntype = 'choice'\noptions = ['a', 'b']\ndefault = 'c'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(bad_default),
+            Err(crate::config::ConfigError::InvalidDispatchInput(_))
+        ));
     }
 }

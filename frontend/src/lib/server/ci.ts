@@ -29,6 +29,8 @@ import {
   RUNS_SHOW_MAX,
   parseStepArtifactPath,
   type AnnotationStyle as AnnotationStyleName,
+  type DispatchInputSpecView,
+  type DispatchInputTypeName,
   type JobView,
   type LogChunkView,
   type LogStreamName,
@@ -48,11 +50,13 @@ import type {
   WebhookDeliveryStatusName,
   WebhookDeliveryView,
 } from "$lib/webhooks";
-import type {
-  GetProjectPerformanceResponse,
-  GetRunResponse,
-  ListRunsResponse,
-  ListUndeclaredReposResponse,
+import {
+  DispatchInputType,
+  type DispatchInputSpec,
+  type GetProjectPerformanceResponse,
+  type GetRunResponse,
+  type ListRunsResponse,
+  type ListUndeclaredReposResponse,
 } from "$lib/proto/garimpo/v1/control";
 import type {
   Insight,
@@ -161,7 +165,41 @@ export function runView(run: Run): RunView {
     createdAt: iso(run.createdAt),
     startedAt: iso(run.startedAt),
     finishedAt: iso(run.finishedAt),
+    inputs: { ...(run.inputs ?? {}) },
   };
+}
+
+function dispatchInputTypeName(kind: DispatchInputType): DispatchInputTypeName {
+  switch (kind) {
+    case DispatchInputType.BOOLEAN:
+      return "boolean";
+    case DispatchInputType.CHOICE:
+      return "choice";
+    case DispatchInputType.NUMBER:
+      return "number";
+    default:
+      return "string";
+  }
+}
+
+export function dispatchInputSpecView(spec: DispatchInputSpec): DispatchInputSpecView {
+  return {
+    name: spec.name,
+    inputType: dispatchInputTypeName(spec.inputType),
+    description: spec.description ?? null,
+    defaultValue: spec.defaultValue ?? null,
+    required: spec.required,
+    options: [...(spec.options ?? [])],
+  };
+}
+
+export async function getDispatchInputs(
+  projectId: bigint,
+  branch: string,
+): Promise<DispatchInputSpecView[]> {
+  const client = control();
+  const response = await unary(client, client.getDispatchInputs, { projectId, branch });
+  return response.inputs.map(dispatchInputSpecView);
 }
 
 export function jobView(job: Job): JobView {

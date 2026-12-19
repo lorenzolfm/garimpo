@@ -25,6 +25,7 @@ service ControlService {
   rpc TestNotifyChannel(TestNotifyChannelRequest) returns (TestNotifyChannelResponse);
   rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
   rpc GetRun(GetRunRequest) returns (GetRunResponse);
+  rpc GetDispatchInputs(GetDispatchInputsRequest) returns (GetDispatchInputsResponse);
   rpc TriggerRun(TriggerRunRequest) returns (TriggerRunResponse);
   rpc CancelRun(CancelRunRequest) returns (CancelRunResponse);
   rpc RerunRun(RerunRunRequest) returns (RerunRunResponse);
@@ -227,6 +228,7 @@ message GetRunResponse {
 
 message ManualTriggerInput {
   optional string base_sha = 1;
+  map<string, string> inputs = 2;
 }
 
 message PushTriggerInput {
@@ -581,4 +583,30 @@ message ReplayWebhookDeliveryRequest {
 
 message ReplayWebhookDeliveryResponse {
   WebhookDelivery delivery = 1;
+}
+
+enum DispatchInputType {
+  DISPATCH_INPUT_TYPE_UNSPECIFIED = 0;
+  DISPATCH_INPUT_TYPE_STRING = 1;
+  DISPATCH_INPUT_TYPE_BOOLEAN = 2;
+  DISPATCH_INPUT_TYPE_CHOICE = 3;
+  DISPATCH_INPUT_TYPE_NUMBER = 4;
+}
+
+message DispatchInputSpec {
+  string name = 1;
+  DispatchInputType input_type = 2;
+  optional string description = 3;
+  optional string default_value = 4;
+  bool required = 5;
+  repeated string options = 6;
+}
+
+message GetDispatchInputsRequest {
+  int64 project_id = 1;
+  string branch = 2;
+}
+
+message GetDispatchInputsResponse {
+  repeated DispatchInputSpec inputs = 1;
 }

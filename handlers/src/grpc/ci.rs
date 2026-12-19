@@ -48,6 +48,39 @@ impl ControlGrpc {
         Self { state, timings }
     }
 
+    async fn fetch_dispatch_input_specs(
+        &self,
+        project: &database::queries::ci_projects::Project,
+        git_ref: &str,
+    ) -> Result<project_config::DispatchInputSpecs, tonic::Status> {
+        let Some(fetcher) = &self.state.repo_file_fetcher else {
+            return Ok(project_config::DispatchInputSpecs::default());
+        };
+        let fetched = fetcher
+            .fetch_repo_file(
+                &project.github_owner,
+                &project.github_repo,
+                project.installation_id,
+                features::github::CI_CONFIG_PATH,
+                git_ref,
+                features::github::REPO_CONFIG_BYTES_MAX,
+            )
+            .await
+            .map_err(|error| {
+                tonic::Status::unavailable(format!("failed to fetch ci.toml: {error}"))
+            })?;
+        match fetched {
+            features::github::RepoFileOutcome::Found(content) => {
+                project_config::parse_ci_toml_dispatch_inputs(&content).map_err(|error| {
+                    tonic::Status::invalid_argument(format!("invalid ci.toml inputs: {error}"))
+                })
+            },
+            features::github::RepoFileOutcome::NotFound => {
+                Ok(project_config::DispatchInputSpecs::default())
+            },
+        }
+    }
+
     async fn require_secret_admin(
         &self,
         metadata: &tonic::metadata::MetadataMap,
@@ -929,6 +962,32 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         updated_at: Some(crate::grpc::timestamp(run.updated_at)),
         root_flake_has_x86_64_linux_checks: run.root_flake_has_x86_64_linux_checks,
         public_id: Some(run.public_id.to_string()),
+        inputs: run
+            .trigger
+            .inputs()
+            .map(|inputs| {
+                inputs.as_map().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
+            })
+            .unwrap_or_default(),
+    }
+}
+
+fn proto_dispatch_input_spec(
+    spec: &project_config::DispatchInputSpec,
+) -> crate::proto::DispatchInputSpec {
+    let input_type = match spec.input_type {
+        project_config::DispatchInputType::String => crate::proto::DispatchInputType::String,
+        project_config::DispatchInputType::Boolean => crate::proto::DispatchInputType::Boolean,
+        project_config::DispatchInputType::Choice => crate::proto::DispatchInputType::Choice,
+        project_config::DispatchInputType::Number => crate::proto::DispatchInputType::Number,
+    };
+    crate::proto::DispatchInputSpec {
+        name: spec.name.clone(),
+        input_type: input_type.into(),
+        description: spec.description.clone(),
+        default_value: spec.default_value.clone(),
+        required: spec.required,
+        options: spec.options.clone(),
     }
 }
 
@@ -2818,7 +2877,8 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const TEST_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const GET_DISPATCH_INPUTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CANCEL_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const RERUN_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const RERUN_JOB_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -3597,10 +3657,53 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     .transpose()
                     .map_err(|error| tonic::Status::invalid_argument(format!("base_sha: {error}")))
             };
+            let ref_name = database::types::GitRefName::try_from(request.ref_name)
+                .map_err(|error| tonic::Status::invalid_argument(format!("ref_name: {error}")))?;
+            let head_sha = database::types::Commit::try_from(request.head_sha)
+                .map_err(|error| tonic::Status::invalid_argument(format!("head_sha: {error}")))?;
+            let actor = database::types::GithubActor::try_from(request.actor)
+                .map_err(|error| tonic::Status::invalid_argument(format!("actor: {error}")))?;
+            let jobs = parse_new_jobs(request.jobs)?;
             let trigger = match request.trigger {
                 crate::grpc::whole::public::trigger_run_request::Trigger::Manual(manual) => {
+                    let raw_inputs: std::collections::BTreeMap<String, String> =
+                        manual.inputs.into_iter().collect();
+                    let resolved = if self.state.repo_file_fetcher.is_some() {
+                        let project = self
+                            .state
+                            .database
+                            .read(async move |connection| {
+                                database::queries::ci_projects::find_project_by_id(
+                                    connection, project_id,
+                                )
+                                .await
+                            })
+                            .await
+                            .map_err(|error| crate::grpc::database_status(&error))?;
+                        if let Some(project) = project {
+                            let specs = self
+                                .fetch_dispatch_input_specs(&project, head_sha.as_str())
+                                .await?;
+                            project_config::resolve_dispatch_inputs(&specs, &raw_inputs).map_err(
+                                |error| tonic::Status::invalid_argument(error.to_string()),
+                            )?
+                        } else {
+                            project_config::validate_raw_dispatch_input_values(&raw_inputs)
+                                .map_err(|error| {
+                                    tonic::Status::invalid_argument(error.to_string())
+                                })?;
+                            raw_inputs
+                        }
+                    } else {
+                        project_config::validate_raw_dispatch_input_values(&raw_inputs)
+                            .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+                        raw_inputs
+                    };
+                    let inputs = database::types::ci::RunInputs::try_new(resolved)
+                        .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
                     database::queries::ci_runs::RunTrigger::Manual {
                         base_sha: parse_opt_sha(manual.base_sha)?,
+                        inputs,
                     }
                 },
                 crate::grpc::whole::public::trigger_run_request::Trigger::Push(push) => {
@@ -3631,13 +3734,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     }
                 },
             };
-            let ref_name = database::types::GitRefName::try_from(request.ref_name)
-                .map_err(|error| tonic::Status::invalid_argument(format!("ref_name: {error}")))?;
-            let head_sha = database::types::Commit::try_from(request.head_sha)
-                .map_err(|error| tonic::Status::invalid_argument(format!("head_sha: {error}")))?;
-            let actor = database::types::GithubActor::try_from(request.actor)
-                .map_err(|error| tonic::Status::invalid_argument(format!("actor: {error}")))?;
-            let jobs = parse_new_jobs(request.jobs)?;
             let input = database::queries::ci_runs::CreateRunInput {
                 project_id,
                 trigger,
@@ -3677,6 +3773,41 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         }
         .instrument(span)
         .await
+    }
+
+    async fn get_dispatch_inputs(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetDispatchInputsRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetDispatchInputsResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let project = self
+            .state
+            .database
+            .read(async move |connection| {
+                database::queries::ci_projects::find_project_by_id(connection, project_id).await
+            })
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+            .ok_or_else(|| tonic::Status::not_found("project not found"))?;
+        let git_ref = if request.branch.trim().is_empty() {
+            project.default_branch.to_string()
+        } else {
+            let trimmed = request.branch.trim();
+            let normalized = if trimmed.starts_with("refs/") {
+                trimmed.to_owned()
+            } else {
+                format!("refs/heads/{trimmed}")
+            };
+            let parsed = database::types::GitRefName::try_from(normalized)
+                .map_err(|error| tonic::Status::invalid_argument(format!("branch: {error}")))?;
+            parsed.as_str().strip_prefix("refs/heads/").unwrap_or(parsed.as_str()).to_owned()
+        };
+        let specs = self.fetch_dispatch_input_specs(&project, &git_ref).await?;
+        Ok(tonic::Response::new(crate::proto::GetDispatchInputsResponse {
+            inputs: specs.iter().map(proto_dispatch_input_spec).collect(),
+        }))
     }
 
     async fn cancel_run(

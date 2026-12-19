@@ -10,6 +10,7 @@ blind_index = { workspace = true }
 database = { workspace = true }
 features = { workspace = true }
 password = { workspace = true }
+project_config = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 seal = { workspace = true }

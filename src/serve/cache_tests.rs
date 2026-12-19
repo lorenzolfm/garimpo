@@ -449,6 +449,7 @@ impl CacheGrpcHarness {
             job_logs_watch,
             clone_token_minter: None,
             accessible_repo_lister: None,
+            repo_file_fetcher: None,
             issue_opener: None,
             data_source_connector: std::sync::Arc::new(
                 garimpo::data_sources::GrafanaConnector::new(

@@ -877,6 +877,23 @@ impl ScrubbedEnv {
         self.vars.insert(key.to_owned(), value);
     }
 
+    pub(crate) fn insert_dispatch_inputs(
+        &mut self,
+        inputs: &std::collections::BTreeMap<String, String>,
+        protected_keys: &std::collections::BTreeSet<String>,
+    ) {
+        for (name, value) in inputs {
+            if !project_config::is_valid_dispatch_input_name(name) || value.contains('\0') {
+                continue;
+            }
+            let env_key = project_config::dispatch_input_env_key(name);
+            if crate::config::is_reserved_env_key(&env_key) || protected_keys.contains(&env_key) {
+                continue;
+            }
+            self.vars.insert(env_key, value.clone());
+        }
+    }
+
     pub fn apply_to_tokio_command(&self, command: &mut tokio::process::Command) {
         command.env_clear();
         for (key, value) in &self.vars {

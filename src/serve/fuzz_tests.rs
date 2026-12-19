@@ -807,7 +807,10 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: head_sha.clone(),
@@ -962,7 +965,10 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha,

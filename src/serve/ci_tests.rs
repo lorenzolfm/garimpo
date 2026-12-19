@@ -173,7 +173,10 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "a".repeat(40),
@@ -575,7 +578,10 @@ async fn watch_run_releases_permits_on_client_drop_and_non_follow_logs_skip_watc
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "e".repeat(40),
@@ -718,7 +724,10 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "b".repeat(40),
@@ -1059,7 +1068,10 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
@@ -1262,7 +1274,10 @@ async fn control_grpc_returns_project_performance_and_insights() {
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
@@ -1601,7 +1616,10 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "c".repeat(40),
@@ -1871,7 +1889,10 @@ async fn control_list_runs_pages_with_before_id_and_rejects_non_positive_cursor(
             .trigger_run(crate::proto::TriggerRunRequest {
                 project_id: project.id,
                 trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                    crate::proto::ManualTriggerInput { base_sha: None },
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
                 )),
                 ref_name: "refs/heads/main".to_owned(),
                 head_sha: ch.repeat(40),
@@ -2630,7 +2651,10 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "b".repeat(40),
@@ -2692,7 +2716,10 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "c".repeat(40),
@@ -2783,7 +2810,10 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "d".repeat(40),

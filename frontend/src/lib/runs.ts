@@ -17,6 +17,7 @@ export type RunView = {
   createdAt: string | null;
   startedAt: string | null;
   finishedAt: string | null;
+  inputs?: Record<string, string>;
 };
 
 export function runPriorityLabel(run: RunView): string {
@@ -26,6 +27,48 @@ export function runPriorityLabel(run: RunView): string {
   if (run.prSenderIsBot === true) return `${label} (bot sender)`;
   if (run.prSenderIsBot === false) return `${label} (human sender)`;
   return `${label} (sender type unavailable)`;
+}
+
+export type DispatchInputTypeName = "string" | "boolean" | "choice" | "number";
+
+export type DispatchInputSpecView = {
+  name: string;
+  inputType: DispatchInputTypeName;
+  description: string | null;
+  defaultValue: string | null;
+  required: boolean;
+  options: string[];
+};
+
+export function formatDispatchInputLabel(name: string): string {
+  const words = name
+    .split("_")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (words.length === 0) {
+    return name;
+  }
+  const first = words[0];
+  const capitalized = first.charAt(0).toUpperCase() + first.slice(1);
+  return [capitalized, ...words.slice(1)].join(" ");
+}
+
+export function defaultDispatchInputValues(
+  specs: readonly DispatchInputSpecView[],
+): Record<string, string> {
+  const values: Record<string, string> = {};
+  for (const spec of specs) {
+    if (spec.defaultValue !== null) {
+      values[spec.name] = spec.defaultValue;
+    } else if (spec.inputType === "boolean") {
+      values[spec.name] = "false";
+    } else if (spec.inputType === "choice" && spec.options.length > 0) {
+      values[spec.name] = spec.options[0];
+    } else {
+      values[spec.name] = "";
+    }
+  }
+  return values;
 }
 
 export type JobView = {

@@ -239,6 +239,12 @@ async fn serve(
             let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned;
             lister
         });
+    let repo_file_fetcher: Option<std::sync::Arc<dyn features::github::RepoFileFetcher>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let fetcher: std::sync::Arc<dyn features::github::RepoFileFetcher> = cloned;
+            fetcher
+        });
     let issue_opener: Option<std::sync::Arc<dyn features::insights::IssueOpener>> =
         github_client.as_ref().map(|client| {
             let cloned = std::sync::Arc::clone(client);
@@ -251,6 +257,7 @@ async fn serve(
             trigger: github_client.clone().zip(webhook.as_ref()).map(|(github, config)| {
                 features::mcp::TriggerSettings {
                     github,
+                    repo_file_fetcher: repo_file_fetcher.clone(),
                     trusted_senders: config.trusted_senders.clone(),
                 }
             }),
@@ -309,6 +316,7 @@ async fn serve(
         job_logs_watch,
         clone_token_minter,
         accessible_repo_lister,
+        repo_file_fetcher,
         issue_opener,
         nar_writer,
         cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),

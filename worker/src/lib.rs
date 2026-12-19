@@ -1348,7 +1348,11 @@ fn run_local_with_sink(
         flake_ref_override: args.flake_ref.clone(),
     };
     let ref_name = args.branch.clone().unwrap_or_else(|| detect_git_branch(&args.repo_path));
-    let context = crate::config::RunContext { event: args.event, ref_name };
+    let context = crate::config::RunContext {
+        event: args.event,
+        ref_name,
+        inputs: std::collections::BTreeMap::new(),
+    };
     let reporter = crate::nix::MemoryEvalReporter::new();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1387,6 +1391,7 @@ fn load_or_zero_config(
         },
         crate::config::ConfigLoadOutcome::NoConfig => Ok(crate::config::CiConfig {
             nix: crate::config::NixConfig { enabled: false, ..crate::config::NixConfig::default() },
+            inputs: project_config::DispatchInputSpecs::default(),
             steps: Vec::new(),
         }),
     }

@@ -1,4 +1,5 @@
 mod cron;
+mod dispatch_inputs;
 mod error;
 mod schema;
 mod validate;
@@ -8,6 +9,24 @@ pub use crate::cron::CRON_EXPRESSION_MAX_LEN;
 pub use crate::cron::CRON_MIN_INTERVAL_MINUTES;
 pub use crate::cron::CronExpression;
 pub use crate::cron::CronParseError;
+pub use crate::dispatch_inputs::DISPATCH_INPUT_DESCRIPTION_MAX_LEN;
+pub use crate::dispatch_inputs::DISPATCH_INPUT_ENV_PREFIX;
+pub use crate::dispatch_inputs::DISPATCH_INPUT_NAME_MAX_LEN;
+pub use crate::dispatch_inputs::DISPATCH_INPUT_OPTIONS_MAX;
+pub use crate::dispatch_inputs::DISPATCH_INPUTS_MAX;
+pub use crate::dispatch_inputs::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX;
+pub use crate::dispatch_inputs::DispatchInputError;
+pub use crate::dispatch_inputs::DispatchInputSpec;
+pub use crate::dispatch_inputs::DispatchInputSpecs;
+pub use crate::dispatch_inputs::DispatchInputType;
+pub use crate::dispatch_inputs::RawDispatchInput;
+pub use crate::dispatch_inputs::dispatch_input_env_key;
+pub use crate::dispatch_inputs::is_valid_dispatch_input_name;
+pub use crate::dispatch_inputs::parse_ci_toml_dispatch_inputs;
+pub use crate::dispatch_inputs::resolve_dispatch_inputs;
+pub use crate::dispatch_inputs::validate_dispatch_inputs;
+pub use crate::dispatch_inputs::validate_raw_dispatch_input_values;
+pub use crate::dispatch_inputs::validate_serialized_payload_bounds;
 pub use crate::error::ParseError;
 pub use crate::error::ValidationError;
 pub use crate::schema::FuzzTarget;
@@ -121,8 +140,9 @@ pub fn parse_project_override(
     input: &str,
 ) -> Result<Option<crate::schema::ProjectConfig>, crate::error::ParseError> {
     if input.len() <= crate::validate::CONFIG_BYTES_MAX
-        && toml::from_str::<toml::Table>(input)
-            .is_ok_and(|table| table.keys().all(|key| matches!(key.as_str(), "nix" | "steps")))
+        && toml::from_str::<toml::Table>(input).is_ok_and(|table| {
+            table.keys().all(|key| matches!(key.as_str(), "nix" | "steps" | "inputs"))
+        })
     {
         return Ok(None);
     }

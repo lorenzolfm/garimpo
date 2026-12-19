@@ -3,6 +3,9 @@
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
   import { tick, untrack } from "svelte";
+  import DispatchRunModal, {
+    type DispatchRunProject,
+  } from "$lib/components/DispatchRunModal.svelte";
   import {
     AlertBanner,
     Button,
@@ -95,7 +98,14 @@
   let localFormOpen = $state(
     initialUpsert !== null || untrack(() => form?.action === "upsert" && Boolean(form.problem)),
   );
-  const pollingPausedByForm = $derived(localFormOpen || pending !== null);
+  type DispatchModalState = {
+    project: DispatchRunProject;
+    branch: string;
+    sha: string;
+    inputs: Record<string, string> | null;
+  };
+  let dispatchModal = $state<DispatchModalState | null>(null);
+  const pollingPausedByForm = $derived(localFormOpen || dispatchModal !== null || pending !== null);
   let advancedOpen = $state(initialAdvanced);
   let localFormDetails = $state<HTMLDetailsElement | undefined>(undefined);
   let slugValue = $state(initialUpsert?.slug ?? "");
@@ -231,6 +241,36 @@
     return () => clearInterval(timer);
   });
 
+  function openDispatchModal(project: DispatchRunProject, formEl: HTMLFormElement) {
+    const formData = new FormData(formEl);
+    const branch = String(formData.get("branch") ?? project.defaultBranch).trim();
+    const sha = String(formData.get("sha") ?? "").trim();
+    dispatchModal = {
+      project,
+      branch: branch.length > 0 ? branch : project.defaultBranch,
+      sha,
+      inputs: null,
+    };
+  }
+
+  function closeDispatchModal() {
+    dispatchModal = null;
+  }
+
+  $effect(() => {
+    if (form?.action === "run" && form.projectId && form.problem) {
+      const target = data.projects.find((candidate) => candidate.id === form.projectId);
+      if (target && (target.dispatchInputs ?? []).length > 0) {
+        dispatchModal = {
+          project: target,
+          branch: form.values?.branch ?? target.defaultBranch,
+          sha: form.values?.sha ?? "",
+          inputs: form.values?.inputs ?? null,
+        };
+      }
+    }
+  });
+
   function copySnippet(repository: string, snippet: string) {
     void copyController.copy(repository, snippet);
   }
@@ -359,6 +399,7 @@
           {@const syncErrorPreview = project.enabled
             ? formatConfigSyncErrorPreview(project.configSyncError)
             : null}
+          {@const hasDispatchInputs = (project.dispatchInputs ?? []).length > 0}
           <li class="space-y-3 px-6 py-5">
             <div class="flex flex-wrap items-center justify-between gap-4">
               <div class="min-w-0 space-y-1.5">
@@ -501,54 +542,101 @@
                 {/if}
               </div>
 
-              <form
-                method="POST"
-                action="?/run"
-                use:enhance={submit({ action: "run", projectId: project.id })}
-              >
-                <input type="hidden" name="projectId" value={project.id} />
-                <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
-                  <legend class="sr-only">Run {project.slug}</legend>
-                  <TextInput
-                    id={`run-branch-${project.id}`}
-                    name="branch"
-                    label="Branch"
-                    defaultValue={form?.action === "run" && form.projectId === project.id
-                      ? (form.values?.branch ?? defaultBranch)
-                      : defaultBranch}
-                    required
-                    size="sm"
-                    mono
-                    class="w-32"
-                  />
-                  <TextInput
-                    id={`run-sha-${project.id}`}
-                    name="sha"
-                    label="Commit (optional)"
-                    defaultValue={form?.action === "run" && form.projectId === project.id
-                      ? (form.values?.sha ?? "")
-                      : ""}
-                    placeholder="Latest on branch"
-                    pattern={"[0-9a-fA-F]{40}"}
-                    size="sm"
-                    mono
-                    class="w-44"
-                  />
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    size="sm"
-                    disabled={pending !== null || !project.enabled || !project.appVisible}
-                    aria-label={queuingProject === project.id
-                      ? `Queuing… ${project.slug}`
-                      : `Run now for ${project.slug}`}
-                  >
-                    {queuingProject === project.id ? "Queuing…" : "Run now"}
-                  </Button>
-                </fieldset>
-              </form>
+              {#if hasDispatchInputs}
+                <form
+                  onsubmit={(event) => {
+                    event.preventDefault();
+                    openDispatchModal(project, event.currentTarget);
+                  }}
+                >
+                  <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
+                    <legend class="sr-only">Run {project.slug}</legend>
+                    <TextInput
+                      id={`run-branch-${project.id}`}
+                      name="branch"
+                      label="Branch"
+                      defaultValue={form?.action === "run" && form.projectId === project.id
+                        ? (form.values?.branch ?? defaultBranch)
+                        : defaultBranch}
+                      required
+                      size="sm"
+                      mono
+                      class="w-32"
+                    />
+                    <TextInput
+                      id={`run-sha-${project.id}`}
+                      name="sha"
+                      label="Commit (optional)"
+                      defaultValue={form?.action === "run" && form.projectId === project.id
+                        ? (form.values?.sha ?? "")
+                        : ""}
+                      placeholder="Latest on branch"
+                      pattern={"[0-9a-fA-F]{40}"}
+                      size="sm"
+                      mono
+                      class="w-44"
+                    />
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      disabled={pending !== null || !project.enabled || !project.appVisible}
+                      aria-label={`Configure inputs and run ${project.slug}`}
+                    >
+                      Run now
+                    </Button>
+                  </fieldset>
+                </form>
+              {:else}
+                <form
+                  method="POST"
+                  action="?/run"
+                  use:enhance={submit({ action: "run", projectId: project.id })}
+                >
+                  <input type="hidden" name="projectId" value={project.id} />
+                  <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
+                    <legend class="sr-only">Run {project.slug}</legend>
+                    <TextInput
+                      id={`run-branch-${project.id}`}
+                      name="branch"
+                      label="Branch"
+                      defaultValue={form?.action === "run" && form.projectId === project.id
+                        ? (form.values?.branch ?? defaultBranch)
+                        : defaultBranch}
+                      required
+                      size="sm"
+                      mono
+                      class="w-32"
+                    />
+                    <TextInput
+                      id={`run-sha-${project.id}`}
+                      name="sha"
+                      label="Commit (optional)"
+                      defaultValue={form?.action === "run" && form.projectId === project.id
+                        ? (form.values?.sha ?? "")
+                        : ""}
+                      placeholder="Latest on branch"
+                      pattern={"[0-9a-fA-F]{40}"}
+                      size="sm"
+                      mono
+                      class="w-44"
+                    />
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      disabled={pending !== null || !project.enabled || !project.appVisible}
+                      aria-label={queuingProject === project.id
+                        ? `Queuing… ${project.slug}`
+                        : `Run now for ${project.slug}`}
+                    >
+                      {queuingProject === project.id ? "Queuing…" : "Run now"}
+                    </Button>
+                  </fieldset>
+                </form>
+              {/if}
             </div>
-            {#if form?.action === "run" && form.projectId === project.id && form.problem}
+            {#if form?.action === "run" && form.projectId === project.id && form.problem && !hasDispatchInputs}
               <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
             {/if}
           </li>
@@ -964,3 +1052,28 @@
     </details>
   </SurfaceCard>
 </div>
+
+<DispatchRunModal
+  open={dispatchModal !== null}
+  project={dispatchModal?.project ?? null}
+  initialBranch={dispatchModal?.branch ?? ""}
+  initialSha={dispatchModal?.sha ?? ""}
+  initialInputs={dispatchModal?.inputs ?? null}
+  errorMessage={form?.action === "run" &&
+  dispatchModal !== null &&
+  form.projectId === dispatchModal.project.id
+    ? (form.problem ?? null)
+    : null}
+  submitting={dispatchModal !== null && queuingProject === dispatchModal.project.id}
+  onSubmitStart={() => {
+    if (pending !== null || dispatchModal === null) {
+      return false;
+    }
+    pending = { action: "run", projectId: dispatchModal.project.id };
+    return true;
+  }}
+  onSubmitEnd={() => {
+    pending = null;
+  }}
+  onClose={closeDispatchModal}
+/>
