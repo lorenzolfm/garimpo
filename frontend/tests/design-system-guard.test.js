@@ -49,8 +49,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
   "lib/live-refresh.ts": 2,
   "lib/schedule.ts": 72,
   "routes/admin/totp/+page.svelte": 1,
-  "routes/projects/[slug]/+layout.svelte": 13,
-  "routes/projects/[slug]/+page.svelte": 7,
   "routes/schedule/+page.svelte": 16,
 });
 
