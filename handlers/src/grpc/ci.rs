@@ -92,7 +92,7 @@ impl ControlGrpc {
             &request.plaintext_value,
         )
         .await
-        .map_err(|error| secret_feature_status(&error))?;
+        .map_err(|error| secret_feature_status(&error, crate::grpc::database_status))?;
         match outcome {
             database::queries::ci_projects::UpsertProjectSecretOutcome::Upserted(meta) => {
                 Ok(proto_secret_meta(&meta))
@@ -320,11 +320,12 @@ fn extract_bearer_token(metadata: &tonic::metadata::MetadataMap) -> Result<&str,
 async fn authenticate_worker(
     pool: &database::Pool,
     metadata: &tonic::metadata::MetadataMap,
+    database_status: fn(&database::Error) -> tonic::Status,
 ) -> Result<database::queries::ci_workers::Worker, tonic::Status> {
     let token = extract_bearer_token(metadata)?;
     match features::ci_workers::authenticate_worker(pool, token)
         .await
-        .map_err(|error| crate::grpc::retried_database_status(&error))?
+        .map_err(|error| database_status(&error))?
     {
         features::ci_workers::AuthenticateWorkerOutcome::Authenticated(worker) => Ok(worker),
         features::ci_workers::AuthenticateWorkerOutcome::Unauthenticated => {
@@ -343,9 +344,12 @@ fn worker_feature_status(error: &features::ci_workers::Error) -> tonic::Status {
     }
 }
 
-fn secret_feature_status(error: &features::ci_projects::SecretError) -> tonic::Status {
+fn secret_feature_status(
+    error: &features::ci_projects::SecretError,
+    database_status: fn(&database::Error) -> tonic::Status,
+) -> tonic::Status {
     match error {
-        features::ci_projects::SecretError::Database(error) => crate::grpc::database_status(error),
+        features::ci_projects::SecretError::Database(error) => database_status(error),
         features::ci_projects::SecretError::Seal(seal::SealError::Empty) => {
             tonic::Status::invalid_argument("plaintext_value must not be empty")
         },
@@ -1164,7 +1168,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::HeartbeatRequest>,
     ) -> Result<tonic::Response<crate::proto::HeartbeatResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let blocked_ci_slots =
             parse_blocked_ci_slots(request.blocked_ci_slots, request.blocked_ci_slots_by)?;
@@ -1223,7 +1232,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::LeaseJobRequest>,
     ) -> Result<tonic::Response<crate::proto::LeaseJobResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let span = tracing::info_span!(
             "lease_job",
             worker_id = *worker.id,
@@ -1246,16 +1260,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 lease_ttl,
             )
             .await
-            .map_err(|error| match error {
-                features::ci_projects::SecretError::Database(error) => {
-                    crate::grpc::retried_database_status(&error)
-                },
-                features::ci_projects::SecretError::Seal(_)
-                | features::ci_projects::SecretError::Open(_)
-                | features::ci_projects::SecretError::OpenCancelled(_) => {
-                    secret_feature_status(&error)
-                },
-            })?;
+            .map_err(|error| secret_feature_status(&error, crate::grpc::retried_database_status))?;
             let assignment = match outcome {
                 features::ci_runs::LeaseAssignmentOutcome::Assigned {
                     leased,
@@ -1422,7 +1427,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::RenewLeaseRequest>,
     ) -> Result<tonic::Response<crate::proto::RenewLeaseResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
@@ -1478,7 +1488,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ReleaseLeaseRequest>,
     ) -> Result<tonic::Response<crate::proto::ReleaseLeaseResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
@@ -1521,7 +1536,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::WholeStream<crate::proto::StreamLogsRequest>>,
     ) -> Result<tonic::Response<crate::proto::StreamLogsResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let span = tracing::info_span!(
             "stream_logs",
             worker_id = *worker.id,
@@ -1648,7 +1668,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ReportEvalJobsRequest>,
     ) -> Result<tonic::Response<crate::proto::ReportEvalJobsResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let eval_job_id = database::types::JobId::try_from(request.eval_job_id)
             .map_err(|_| tonic::Status::invalid_argument("eval_job_id must be positive"))?;
@@ -1698,7 +1723,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::CompleteJobRequest>,
     ) -> Result<tonic::Response<crate::proto::CompleteJobResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
@@ -1825,7 +1855,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ReportRunFlakeChecksRequest>,
     ) -> Result<tonic::Response<crate::proto::ReportRunFlakeChecksResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
@@ -1852,7 +1887,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::QueryMissingPathsRequest>,
     ) -> Result<tonic::Response<crate::proto::QueryMissingPathsResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::database_status,
+        )
+        .await?;
         if self.state.nar_writer.is_none() {
             return Err(tonic::Status::failed_precondition(
                 "binary cache storage is not configured on this server",
@@ -1915,7 +1955,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::WholeStream<crate::proto::UploadNarRequest>>,
     ) -> Result<tonic::Response<crate::proto::UploadNarResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::database_status,
+        )
+        .await?;
         let Some(nar_writer) = self.state.nar_writer.as_ref().map(std::sync::Arc::clone) else {
             return Err(tonic::Status::failed_precondition(
                 "binary cache storage is not configured on this server",
@@ -2224,7 +2269,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             crate::grpc::whole::WholeStream<crate::proto::UploadJobArtifactRequest>,
         >,
     ) -> Result<tonic::Response<crate::proto::UploadJobArtifactResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let deadline = tokio::time::Instant::now() + UPLOAD_ARTIFACT_TIMEOUT;
         let mut stream = request.into_inner();
         let first_message = tokio::time::timeout_at(deadline, stream.message())
