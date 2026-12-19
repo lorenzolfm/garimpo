@@ -3841,6 +3841,7 @@ async fn queue_job(
     project_id: database::types::ProjectId,
     priority: database::types::ci::RunPriority,
     kind: database::types::JobKind,
+    label: &str,
     sha_seed: usize,
 ) -> Result<database::types::JobId, Box<dyn std::error::Error>> {
     let manual = database::queries::ci_runs::RunTrigger::Manual { base_sha: None };
@@ -3849,13 +3850,15 @@ async fn queue_job(
         database::types::ci::RunPriority::Normal => (manual, "lorenzolfm"),
         database::types::ci::RunPriority::Low => (manual, "google-labs-stitch[bot]"),
     };
+    let mut job = job_spec("check", kind, vec![], 1)?;
+    job.required_labels = database::types::ci::Labels::parse(vec![label.to_owned()])?;
     let input = database::queries::ci_runs::CreateRunInput {
         project_id,
         trigger,
         ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
         head_sha: database::types::Commit::try_from(format!("{sha_seed:040x}"))?,
         actor: database::types::GithubActor::try_from(actor)?,
-        jobs: vec![job_spec("check", kind, vec![], 1)?],
+        jobs: vec![job],
     };
     let created = pool
         .write(async |connection| database::queries::ci_runs::create_run(connection, &input).await)
@@ -3876,7 +3879,7 @@ async fn queue_jobs(
 ) -> Result<Vec<database::types::JobId>, Box<dyn std::error::Error>> {
     let mut jobs = Vec::new();
     for sha_seed in sha_seeds {
-        jobs.push(queue_job(pool, project_id, priority, kind, sha_seed).await?);
+        jobs.push(queue_job(pool, project_id, priority, kind, "nix", sha_seed).await?);
     }
     Ok(jobs)
 }
@@ -3884,6 +3887,7 @@ async fn queue_jobs(
 async fn fuzz_capable_worker(
     pool: &database::Pool,
     name: &str,
+    label: &str,
     max_concurrency: i16,
 ) -> Result<database::queries::ci_workers::Worker, Box<dyn std::error::Error>> {
     let caps = database::types::ci::WorkerCapabilities::new(
@@ -3892,7 +3896,7 @@ async fn fuzz_capable_worker(
         false,
     )
     .with_fuzz(true);
-    pair_worker_with_caps(pool, name, vec!["nix".to_owned()], caps, max_concurrency).await
+    pair_worker_with_caps(pool, name, vec![label.to_owned()], caps, max_concurrency).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3989,7 +3993,7 @@ async fn single_slot_ci_and_batch_queues_alternate_aged_and_high_priority_jobs()
     let setup = Setup::new().await;
     let pool = &setup.database;
     let project = create_sample_project(pool).await?;
-    let worker = fuzz_capable_worker(pool, "single-slot", 1).await?;
+    let worker = fuzz_capable_worker(pool, "single-slot", "nix", 1).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
     let low = database::types::ci::RunPriority::Low;
     let high = database::types::ci::RunPriority::High;
@@ -4075,6 +4079,8 @@ struct HeldJob {
 
 #[derive(Default)]
 struct AgingCoverage {
+    cases: usize,
+    queued: usize,
     ci_overtakes: usize,
     batch_overtakes: usize,
     capped: usize,
@@ -4082,27 +4088,28 @@ struct AgingCoverage {
 }
 
 async fn check_aging_case(
+    setup: &Setup,
+    project_id: database::types::ProjectId,
     case: &AgingCase,
     coverage: &mut AgingCoverage,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let setup = Setup::new().await;
     let pool = &setup.database;
-    let project_id = create_sample_project(pool).await?.id;
+    coverage.cases += 1;
+    let label = format!("aging-{}", coverage.cases);
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_hours(1))?;
-    let worker = fuzz_capable_worker(pool, "aging", case.max_concurrency).await?;
+    let worker = fuzz_capable_worker(pool, &label, &label, case.max_concurrency).await?;
     let (kind, slots) = if case.batch {
         (database::types::JobKind::Mutation, 1)
     } else {
         (database::types::JobKind::Step, usize::try_from(case.max_concurrency)?)
     };
     let now = || *setup.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut sha_seed = 0;
     let mut waiting: Vec<WaitingJob> = Vec::new();
     let mut held: Vec<HeldJob> = Vec::new();
     for (older, &priority) in case.backlog.iter().enumerate() {
         setup.advance(std::time::Duration::from_secs(1));
-        sha_seed += 1;
-        let id = queue_job(pool, project_id, priority, kind, sha_seed).await?;
+        coverage.queued += 1;
+        let id = queue_job(pool, project_id, priority, kind, &label, coverage.queued).await?;
         let leased_by = Some(1 + older * AGED_LEASE_GAP_MAX);
         waiting.push(WaitingJob { id, priority, queued_at: now(), leased_by });
     }
@@ -4111,8 +4118,8 @@ async fn check_aging_case(
     let mut last_overtook = false;
     for (lease_number, step) in (1..=leases_max).zip(case.steps.iter().cycle()) {
         if let Some(priority) = step.arrival {
-            sha_seed += 1;
-            let id = queue_job(pool, project_id, priority, kind, sha_seed).await?;
+            coverage.queued += 1;
+            let id = queue_job(pool, project_id, priority, kind, &label, coverage.queued).await?;
             waiting.push(WaitingJob { id, priority, queued_at: now(), leased_by: None });
         }
         if waiting.is_empty() {
@@ -4182,14 +4189,16 @@ fn every_aged_job_is_leased_within_a_bounded_number_of_leases() {
     };
     let mut runner = proptest::test_runner::TestRunner::new(config);
     let coverage = std::cell::RefCell::new(AgingCoverage::default());
+    let setup = runtime.block_on(Setup::new());
+    let project_id = runtime.block_on(create_sample_project(&setup.database)).unwrap().id;
     runner
         .run(&aging_cases(), |case| {
             runtime
-                .block_on(check_aging_case(&case, &mut coverage.borrow_mut()))
+                .block_on(check_aging_case(&setup, project_id, &case, &mut coverage.borrow_mut()))
                 .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))
         })
         .unwrap();
-    let AgingCoverage { ci_overtakes, batch_overtakes, capped, aged_arrivals } =
+    let AgingCoverage { ci_overtakes, batch_overtakes, capped, aged_arrivals, .. } =
         coverage.into_inner();
     assert!(ci_overtakes > 0 && batch_overtakes > 0 && capped > 0 && aged_arrivals > 0);
 }
