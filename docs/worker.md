@@ -118,6 +118,25 @@ The cleanup log reports indexed compressed bytes after each pass and warns when
 they still exceed the high watermark. Check volume usage separately for temporary
 files and downloads awaiting cleanup.
 
+## Log uploads
+
+The worker sends each log chunk with its offset in the output of the current lease.
+Garimpo stores a chunk once: a repeat succeeds without writing, and it refuses a gap
+the worker did not declare or an overlap that differs. A failed upload, including one
+whose commit outcome is unknown, can therefore be retried: up to 6 attempts within
+45 seconds. Meanwhile the worker buffers up to 4 MiB of new output and drops the rest.
+
+When an upload runs out of attempts or the buffer overflows, the next chunk declares
+the loss. Garimpo then writes `N bytes of log were lost to a failed upload` with the
+number of bytes it does not have. If the job ends first, the buffered rest gets one
+last attempt of up to 10 seconds. Bytes lost at the very end appear only in
+`garimpo.worker.log.bytes_lost`, which can also count bytes that did arrive when the
+answer to the last attempt was lost.
+
+Each lease says whether the server stores chunks by offset. Against an older server
+the worker sends no offsets and tries each upload once. An older worker sends no
+offsets, and garimpo appends its chunks as they arrive.
+
 ## Garbage collection during CI
 
 Put `nix-store` on the worker's PATH alongside `nix` and `nix-eval-jobs`. The worker

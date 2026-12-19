@@ -981,6 +981,8 @@ diesel::table! {
         data -> JobLogChunkData,
         byte_offset -> NonNegativeInteger,
         created_at -> Timestamptz,
+        lease_id -> Nullable<NonNegativeBigint>,
+        lease_offset -> Nullable<NonNegativeBigint>,
     }
 }
 

@@ -498,13 +498,12 @@ pub async fn renew_lease(
             .await?;
             let project_slug = if let database::queries::ci_runs::RenewLeaseOutcome::Renewed {
                 ref job,
-                started,
+                started: Some(trigger_event),
                 ..
             } = outcome
             {
-                if let Some(trigger_event) = started
-                    && (crate::github::is_github_triggered(trigger_event)
-                        || job.github_check_run_id.is_some())
+                if crate::github::is_github_triggered(trigger_event)
+                    || job.github_check_run_id.is_some()
                 {
                     crate::github::enqueue_check_run_report(
                         connection,

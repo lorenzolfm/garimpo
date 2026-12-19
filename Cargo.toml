@@ -74,6 +74,7 @@ hmac = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"] }
 opentelemetry-proto = { workspace = true }
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
+proptest = { workspace = true }
 seal = { workspace = true, features = ["testing"] }
 tokio = { workspace = true, features = ["io-util", "process", "test-util", "time"] }
 tokio-postgres = { workspace = true }

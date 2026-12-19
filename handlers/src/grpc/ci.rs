@@ -490,6 +490,32 @@ fn parse_log_stream(
     }
 }
 
+fn parse_log_position(
+    position: &crate::grpc::whole::public::LogPosition,
+) -> Result<database::queries::ci_runs::LogPosition, tonic::Status> {
+    database::queries::ci_runs::LogPosition::try_new(position.offset, position.lost_before)
+        .ok_or_else(|| {
+            tonic::Status::invalid_argument(
+                "position.lost_before must not exceed position.offset, which must be below 2^62",
+            )
+        })
+}
+
+fn log_position_refused(refusal: database::queries::ci_runs::LogPositionRefusal) -> tonic::Status {
+    match refusal {
+        database::queries::ci_runs::LogPositionRefusal::Gap { offset, stored_end } => {
+            tonic::Status::out_of_range(format!(
+                "a log chunk at offset {offset} leaves an undeclared gap after {stored_end}"
+            ))
+        },
+        database::queries::ci_runs::LogPositionRefusal::Overlap { offset, stored_end } => {
+            tonic::Status::already_exists(format!(
+                "a log chunk at offset {offset} differs from the log stored up to {stored_end}"
+            ))
+        },
+    }
+}
+
 fn parse_new_jobs(
     jobs: Vec<crate::grpc::whole::public::NewJobInput>,
 ) -> Result<Vec<database::queries::ci_runs::NewJobSpec>, tonic::Status> {
@@ -1173,7 +1199,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             rooted_runs,
         )
         .await
-        .map_err(|error| crate::grpc::database_status(&error))?;
+        .map_err(|error| crate::grpc::retried_database_status(&error))?;
         match outcome {
             database::queries::ci_workers::HeartbeatOutcome::Recorded(worker) => {
                 let drain_requested = matches!(
@@ -1356,6 +1382,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     Some(crate::proto::LeasedJobAssignment {
                         cache_substituter,
                         cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
+                        log_positions: true,
                         job: Some(proto_job(&leased.job)),
                         run: Some(proto_run(&leased.run)),
                         lease_id: leased.lease_id.get(),
@@ -1415,7 +1442,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 request.mark_running,
             )
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
+            .map_err(|error| crate::grpc::retried_database_status(&error))?;
             match outcome {
                 database::queries::ci_runs::RenewLeaseOutcome::Renewed {
                     lease_expires_at, ..
@@ -1463,7 +1490,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 lease_id,
             )
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?
+            .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
                 database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run }
                 | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost {
@@ -1526,7 +1553,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 let log_stream = parse_log_stream(&chunk.stream);
                 let data = database::types::ci::JobLogChunkData::try_new(chunk.data)
                     .map_err(|error| tonic::Status::invalid_argument(format!("data: {error}")))?;
-                batch.push(database::queries::ci_runs::LogChunkInput { stream: log_stream, data });
+                let position = chunk.position.as_ref().map(parse_log_position).transpose()?;
+                batch.push(database::queries::ci_runs::LogChunkInput {
+                    stream: log_stream,
+                    data,
+                    position,
+                });
                 chunks_received += 1;
                 if batch.len() == batch_max {
                     let outcome = features::ci_runs::append_log_chunks(
@@ -1537,7 +1569,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         &batch,
                     )
                     .await
-                    .map_err(|error| crate::grpc::database_status(&error))?;
+                    .map_err(|error| crate::grpc::retried_database_status(&error))?;
                     batch.clear();
                     match outcome {
                         database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
@@ -1549,6 +1581,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                                 truncated = true;
                                 break;
                             }
+                        },
+                        database::queries::ci_runs::AppendLogChunksOutcome::Refused(refusal) => {
+                            return Err(log_position_refused(refusal));
                         },
                         database::queries::ci_runs::AppendLogChunksOutcome::StaleLease => {
                             return Err(tonic::Status::failed_precondition(
@@ -1570,7 +1605,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     &batch,
                 )
                 .await
-                .map_err(|error| crate::grpc::database_status(&error))?
+                .map_err(|error| crate::grpc::retried_database_status(&error))?
                 {
                     database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
                         chunks_accepted += appended.chunks_accepted;
@@ -1578,6 +1613,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         total_bytes = u32::try_from(*appended.total_bytes)
                             .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"));
                         truncated = appended.truncated;
+                    },
+                    database::queries::ci_runs::AppendLogChunksOutcome::Refused(refusal) => {
+                        return Err(log_position_refused(refusal));
                     },
                     database::queries::ci_runs::AppendLogChunksOutcome::StaleLease => {
                         return Err(tonic::Status::failed_precondition(
@@ -1624,7 +1662,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 &new_jobs,
             )
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?
+            .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
                 database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs, .. }
                 | database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported {
@@ -1752,7 +1790,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 root_flake_has_x86_64_linux_checks,
             )
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?
+            .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
                 database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
                 | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run }
