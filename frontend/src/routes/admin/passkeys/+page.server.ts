@@ -32,12 +32,12 @@ export const load: PageServerLoad = async ({ locals }) => {
 
 export const actions: Actions = {
   remove: async ({ request, locals }) => {
-    const { token } = requireAuthenticatedSession(locals);
+    const { token, totpEnabled } = requireAuthenticatedSession(locals);
 
     const formData = await request.formData();
     const credentialId = readFormString(formData, "credentialId").trim();
     const password = readFormString(formData, "password");
-    const secondFactor = parseSecondFactor(formData, { allowNone: true });
+    const secondFactor = parseSecondFactor(formData, { allowNone: !totpEnabled });
     const kind = secondFactor.ok ? secondFactor.value.kind : secondFactor.kind;
 
     const parsedCredentialId = parseBase64UrlField(

@@ -12,12 +12,7 @@
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
-  const totpEnabled = $derived(
-    !data.mustChangePassword &&
-      Boolean(
-        data.totpEnabled ?? (data.admin?.status === "authenticated" && data.admin.totpEnabled),
-      ),
-  );
+  const totpEnabled = $derived(!data.mustChangePassword && data.totpEnabled);
   let secondFactorKind = $derived<"totp" | "recovery">(
     form?.secondFactorKind === "recovery" ? "recovery" : "totp",
   );
@@ -52,7 +47,7 @@
         submitting = true;
         return async ({ update }) => {
           submitting = false;
-          await update();
+          await update({ refreshAll: true });
         };
       }}
       class="space-y-4"

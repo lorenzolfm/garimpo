@@ -108,9 +108,11 @@
       </div>
 
       {#if form?.enrolError}
-        <AlertBanner tone={form.alreadyEnabled ? "warning" : "error"} role="alert">
-          {form.enrolError}
-        </AlertBanner>
+        <AlertBanner tone="error" role="alert">{form.enrolError}</AlertBanner>
+      {/if}
+
+      {#if form?.removeError}
+        <AlertBanner tone="error">{form.removeError}</AlertBanner>
       {/if}
 
       <form
@@ -120,7 +122,7 @@
           enrolling = true;
           return async ({ update }) => {
             enrolling = false;
-            await update();
+            await update({ refreshAll: true });
           };
         }}
       >
@@ -221,7 +223,7 @@
               confirming = true;
               return async ({ update }) => {
                 confirming = false;
-                await update();
+                await update({ refreshAll: true });
               };
             }}
             class="space-y-4 border-t border-border-subtle pt-4"
@@ -268,8 +270,14 @@
         <StatusBadge tone="ok" label="TOTP enabled" size="sm" live={false} />
       </div>
 
-      {#if form?.enrolError && form.alreadyEnabled}
-        <AlertBanner tone="warning" role="alert">{form.enrolError}</AlertBanner>
+      {#if form?.enrolError}
+        <AlertBanner tone={form.alreadyEnabled ? "warning" : "error"} role="alert">
+          {form.enrolError}
+        </AlertBanner>
+      {/if}
+
+      {#if form?.confirmError}
+        <AlertBanner tone="error">{form.confirmError}</AlertBanner>
       {/if}
 
       {#if form?.removeError}
@@ -283,7 +291,7 @@
           removing = true;
           return async ({ update }) => {
             removing = false;
-            await update();
+            await update({ refreshAll: true });
           };
         }}
         class="space-y-4"

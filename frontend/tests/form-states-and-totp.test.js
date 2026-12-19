@@ -367,6 +367,93 @@ describe("TOTP state propagation across admin security routes", () => {
   });
 });
 
+describe("step-up forms refuse what the backend would refuse", () => {
+  /**
+   * @param {string} path
+   * @param {string} session
+   * @param {Record<string, string>} fields
+   */
+  async function postAction(path, session, fields) {
+    const response = await fetch(`${origin}${path}`, {
+      method: "POST",
+      headers: { cookie: `garimpo_session=${session}`, origin, accept: "text/html" },
+      body: new URLSearchParams(fields),
+    });
+    return { status: response.status, body: await response.text() };
+  }
+
+  const passwordFields = {
+    currentPassword: "current password 1",
+    newPassword: "a new long password 1",
+    confirmPassword: "a new long password 1",
+  };
+
+  it("asks for a second factor on a stale /admin/password form when TOTP is on", async () => {
+    const { status, body } = await postAction("/admin/password", SESSION_ON, {
+      ...passwordFields,
+      secondFactorKind: "none",
+    });
+    assert.equal(status, 400);
+    assert.match(body, /Select a TOTP code or recovery code to confirm\./);
+    assert.match(body, /id="secondFactorCode"/);
+  });
+
+  it("does not offer None for a blank code on /admin/password when TOTP is on", async () => {
+    const { status, body } = await postAction("/admin/password", SESSION_ON, {
+      ...passwordFields,
+      secondFactorKind: "recovery",
+      secondFactorCode: "   ",
+    });
+    assert.equal(status, 400);
+    assert.match(body, /Enter a recovery code\./);
+    assert.doesNotMatch(body, /select None/);
+  });
+
+  it("asks for a second factor on a stale passkey removal when TOTP is on", async () => {
+    const { status, body } = await postAction("/admin/passkeys?/remove", SESSION_ON, {
+      credentialId: "AQID",
+      password: "current password 1",
+      secondFactorKind: "none",
+    });
+    assert.equal(status, 400);
+    assert.match(body, /Select a TOTP code or recovery code to confirm\./);
+  });
+
+  it("names only the add-passkey proofs that the backend accepts", () => {
+    const one = [{ credentialId: "cred-1", name: "Key", addedAt: "2026-01-01T00:00:00Z" }];
+    /**
+     * @param {boolean} totpEnabled
+     * @param {typeof one} items
+     */
+    const page = (totpEnabled, items) =>
+      render(passkeysPage, {
+        props: {
+          data: { pageTitle: "Passkeys", totpEnabled, passkeys: { ok: true, items } },
+          form: null,
+        },
+      }).body;
+
+    assert.match(page(false, []), /verification with your password\./);
+    assert.match(page(true, []), /verification with your password and TOTP\./);
+    assert.match(page(false, one), /verification with an existing passkey\./);
+    assert.match(page(true, one), /your password and TOTP or an existing passkey\./);
+  });
+
+  it("keeps a TOTP action error visible when the refreshed state flips the card", () => {
+    const removedElsewhere = render(totpPage, {
+      props: { data: { totpEnabled: false }, form: { removeError: "TOTP is off" } },
+    });
+    assert.match(removedElsewhere.body, /TOTP is off/);
+    assert.match(removedElsewhere.body, /action="\?\/enrol"/);
+
+    const confirmedElsewhere = render(totpPage, {
+      props: { data: { totpEnabled: true }, form: { confirmError: "no enrolment is pending" } },
+    });
+    assert.match(confirmedElsewhere.body, /no enrolment is pending/);
+    assert.match(confirmedElsewhere.body, /action="\?\/remove"/);
+  });
+});
+
 describe("projects form state preservation", () => {
   const sampleProject = {
     id: "7",
