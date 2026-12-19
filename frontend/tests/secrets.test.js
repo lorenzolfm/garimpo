@@ -450,6 +450,8 @@ describe("/projects/[slug]/secrets route", () => {
     assert.equal(html.includes(STORED_PLAINTEXT), false);
     assert.equal(html.includes(STORED_CIPHERTEXT), false);
     assert.equal(html.includes("another-secret-value-never-exposed"), false);
+    assert.match(html, /aria-label="Rotate secret DEPLOY_TOKEN"/);
+    assert.match(html, /aria-label="Rotate secret RELEASE_KEY"/);
 
     const dataResponse = await fetch(`${origin}/projects/${slug}/secrets/__data.json`, {
       headers: { cookie: `garimpo_session=${token}` },

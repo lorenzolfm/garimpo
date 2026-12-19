@@ -28,13 +28,21 @@ export type ProjectBranchRef = {
 export type CopyButtonIdleVariant = "primary" | "secondary";
 
 export type ProjectStatusKind =
-  "disabled" | "app_access_needed" | "no_linux_checks" | "ready" | "unchecked";
+  | "disabled"
+  | "app_access_needed"
+  | "config_sync_error"
+  | "no_linux_checks"
+  | "ready"
+  | "unchecked";
 
 export type ProjectStatusInput = {
   readonly enabled: boolean;
   readonly appVisible: boolean;
   readonly lastRunHasX8664LinuxChecks: boolean | null;
+  readonly configSyncError?: string | null;
 };
+
+export const CONFIG_SYNC_ERROR_PREVIEW_MAX_CHARS = 140;
 
 const PROJECT_STATUSES = {
   disabled: {
@@ -45,6 +53,11 @@ const PROJECT_STATUSES = {
   app_access_needed: {
     kind: "app_access_needed",
     label: "App access needed",
+    tone: "error",
+  },
+  config_sync_error: {
+    kind: "config_sync_error",
+    label: "Config sync failed",
     tone: "error",
   },
   no_linux_checks: {
@@ -91,6 +104,28 @@ function assertNonEmptyString(value: string, fieldName: string): void {
   }
 }
 
+export function hasConfigSyncError(configSyncError: string | null | undefined): boolean {
+  if (configSyncError === undefined || configSyncError === null) {
+    return false;
+  }
+  assertString(configSyncError, "configSyncError");
+  return configSyncError.trim().length > 0;
+}
+
+export function formatConfigSyncErrorPreview(
+  configSyncError: string | null | undefined,
+  maxChars = CONFIG_SYNC_ERROR_PREVIEW_MAX_CHARS,
+): string | null {
+  if (!hasConfigSyncError(configSyncError)) {
+    return null;
+  }
+  const singleLine = (configSyncError as string).replace(/\s+/g, " ").trim();
+  if (singleLine.length <= maxChars) {
+    return singleLine;
+  }
+  return `${singleLine.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+}
+
 export function projectStatus(project: ProjectStatusInput): ProjectStatus {
   assertBoolean(project.enabled, "project.enabled");
   assertBoolean(project.appVisible, "project.appVisible");
@@ -98,12 +133,16 @@ export function projectStatus(project: ProjectStatusInput): ProjectStatus {
   if (checks !== null && typeof checks !== "boolean") {
     throw new Error("Invariant violation: project.lastRunHasX8664LinuxChecks must be boolean|null");
   }
+  const syncFailed = hasConfigSyncError(project.configSyncError);
 
   if (!project.enabled) {
     return PROJECT_STATUSES.disabled;
   }
   if (!project.appVisible) {
     return PROJECT_STATUSES.app_access_needed;
+  }
+  if (syncFailed) {
+    return PROJECT_STATUSES.config_sync_error;
   }
   if (checks === false) {
     return PROJECT_STATUSES.no_linux_checks;

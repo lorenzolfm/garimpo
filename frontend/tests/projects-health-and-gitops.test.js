@@ -19,10 +19,14 @@ let matchDefaultBranchRuns;
 let normalizeDefaultBranch;
 /** @type {typeof import("../src/lib/projects").projectStatus} */
 let projectStatus;
+/** @type {typeof import("../src/lib/projects").formatConfigSyncErrorPreview} */
+let formatConfigSyncErrorPreview;
 /** @type {typeof import("../src/lib/projects").copyButtonVariant} */
 let copyButtonVariant;
 /** @type {import("svelte").Component<any>} */
 let projectsPage;
+/** @type {import("svelte").Component<any>} */
+let projectOverviewPage;
 
 before(async () => {
   vite = await createServer({
@@ -38,9 +42,12 @@ before(async () => {
     matchDefaultBranchRuns,
     normalizeDefaultBranch,
     projectStatus,
+    formatConfigSyncErrorPreview,
     copyButtonVariant,
   } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
+  projectOverviewPage = (await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.svelte"))
+    .default;
 });
 
 after(async () => {
@@ -167,6 +174,61 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
     );
     assert.equal(normalizeDefaultBranch("  trunk  "), "trunk");
     assert.equal(normalizeDefaultBranch("   "), "main");
+  });
+
+  it("prioritizes config_sync_error over ready/unchecked and truncates multiline previews", () => {
+    assert.deepEqual(
+      projectStatus({
+        enabled: true,
+        appVisible: true,
+        lastRunHasX8664LinuxChecks: true,
+        configSyncError: "unknown field `fuzz_timeout`",
+      }),
+      { kind: "config_sync_error", label: "Config sync failed", tone: "error" },
+    );
+    assert.deepEqual(
+      projectStatus({
+        enabled: true,
+        appVisible: true,
+        lastRunHasX8664LinuxChecks: false,
+        configSyncError: "invalid TOML",
+      }),
+      { kind: "config_sync_error", label: "Config sync failed", tone: "error" },
+    );
+    assert.deepEqual(
+      projectStatus({
+        enabled: true,
+        appVisible: true,
+        lastRunHasX8664LinuxChecks: null,
+        configSyncError: "invalid TOML",
+      }),
+      { kind: "config_sync_error", label: "Config sync failed", tone: "error" },
+    );
+    assert.deepEqual(
+      projectStatus({
+        enabled: false,
+        appVisible: true,
+        lastRunHasX8664LinuxChecks: true,
+        configSyncError: "invalid TOML",
+      }),
+      { kind: "disabled", label: "Disabled", tone: "neutral" },
+    );
+    assert.deepEqual(
+      projectStatus({
+        enabled: true,
+        appVisible: false,
+        lastRunHasX8664LinuxChecks: true,
+        configSyncError: "invalid TOML",
+      }),
+      { kind: "app_access_needed", label: "App access needed", tone: "error" },
+    );
+    assert.equal(formatConfigSyncErrorPreview("   \n  "), null);
+    assert.equal(
+      formatConfigSyncErrorPreview("line 1\n  line 2\t\tline 3"),
+      "line 1 line 2 line 3",
+    );
+    const truncated = formatConfigSyncErrorPreview("a".repeat(200), 20);
+    assert.equal(truncated, `${"a".repeat(19)}…`);
   });
 
   it("rejects duplicate IDs, corrupt inputs, oversized slices, and invalid idle variants", () => {
@@ -331,6 +393,8 @@ describe("projects page server loader with ListRuns", () => {
                 enabled: true,
                 managedInGit: true,
                 lastRunHasX8664LinuxChecks: true,
+                configSyncError: "garimpo.toml parse error at line 14",
+                configSyncErrorAt: { seconds: 1_765_879_500n, nanos: 0 },
               },
               {
                 id: 2n,
@@ -470,6 +534,10 @@ describe("projects page server loader with ListRuns", () => {
     assert.equal(data.problem, null);
     assert.equal(data.runsProblem, null);
     assert.equal(data.projects.length, 2);
+    assert.equal(data.projects[0].configSyncError, "garimpo.toml parse error at line 14");
+    assert.equal(data.projects[0].configSyncErrorAt, "2025-12-16T10:05:00.000Z");
+    assert.equal(data.projects[1].configSyncError, null);
+    assert.equal(data.projects[1].configSyncErrorAt, null);
     assert.deepEqual(data.projects[0].defaultBranchRun, {
       id: "204",
       state: "failed",
@@ -651,5 +719,75 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(body, primaryCopyPattern);
     assert.match(body, /local development \/ non-GitOps only/);
     assert.match(body, /bypass[\s\S]*projects\.toml/);
+  });
+
+  it("renders top-level banner, Config sync failed badge, and single-line row preview", () => {
+    const { body } = render(projectsPage, {
+      props: {
+        data: {
+          pageTitle: "Projects",
+          problem: null,
+          runsProblem: null,
+          projects: [
+            {
+              id: "1",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
+              githubRepoId: "1001",
+              defaultBranch: "main",
+              visibility: "private",
+              mode: "gate",
+              labels: ["x86_64-linux"],
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+              appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: true,
+              configSyncError: "garimpo.toml parse error at line 14:\nunknown field `fuzz_timeout`",
+              configSyncErrorAt: "2026-12-16T10:30:00.000Z",
+              defaultBranchRun: null,
+            },
+          ],
+          undeclaredState: { kind: "listed", repos: [] },
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /garimpo\.toml sync failed for 1 project/);
+    assert.match(body, /Inspect garimpo/);
+    assert.match(body, />Config sync failed</);
+    assert.doesNotMatch(body, />Ready</);
+    assert.match(body, /garimpo\.toml parse error at line 14: unknown field `fuzz_timeout`/);
+    assert.match(body, /href="\/projects\/garimpo"[^>]*>[\s\S]*View details/);
+  });
+
+  it("formats run state and trigger labels on the project overview page", () => {
+    const { body } = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "garimpo" },
+          fuzzing: { targets: [], unacknowledgedCrashes: [] },
+          runsProblem: null,
+          recentRuns: [
+            {
+              id: "42",
+              state: "succeeded",
+              refName: "refs/heads/main",
+              headSha: "5aa0b207abcdef1234567890abcdef1234567890",
+              trigger: "pull_request",
+              actor: "lorenzolfm",
+              createdAt: "2026-12-16T10:30:00.000Z",
+            },
+          ],
+        },
+      },
+    });
+
+    assert.match(body, />Succeeded</);
+    assert.match(body, /Pull request · lorenzolfm/);
+    assert.doesNotMatch(body, /pull_request/);
   });
 });

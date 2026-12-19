@@ -670,4 +670,51 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(disconnected.body, /Status unavailable while disconnected\./);
     assert.match(disconnected.body, /opacity-75/);
   });
+
+  it("flags projects with config sync errors instead of showing all-green", () => {
+    const data = briefing.deriveMorningBriefing(
+      makeSources({
+        projects: {
+          status: "ok",
+          data: [
+            {
+              id: "1",
+              slug: "garimpo",
+              defaultBranch: "main",
+              enabled: true,
+              configSyncError: "parse error at line 14\nunknown field `fuzz_timeout`",
+              configSyncErrorAt: NOW_ISO,
+            },
+            {
+              id: "2",
+              slug: "disabled-repo",
+              defaultBranch: "main",
+              enabled: false,
+              configSyncError: "ignored when disabled",
+              configSyncErrorAt: NOW_ISO,
+            },
+          ],
+        },
+        runs: {
+          status: "ok",
+          data: [makeRun({ id: "600", projectId: "1", state: "succeeded" })],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    assert.equal(data.defaultBranchFailures.status, "ok");
+    assert.equal(data.defaultBranchFailures.data.failureCount, 0);
+    assert.equal(data.defaultBranchFailures.data.configSyncErrorCount, 1);
+    assert.equal(data.defaultBranchFailures.data.configSyncErrors[0].href, "/projects/garimpo");
+
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+
+    assert.doesNotMatch(body, /All default branches green/);
+    assert.match(body, /1 config sync error/);
+    assert.match(body, /href="\/projects\/garimpo"/);
+    assert.match(body, /parse error at line 14 unknown field `fuzz_timeout`/);
+  });
 });

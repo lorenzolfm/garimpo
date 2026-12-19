@@ -660,6 +660,8 @@ fn proto_project(
         mode: mode.into(),
         cache_name: project.cache_name.as_ref().map(|name| name.as_str().to_owned()),
         default_branch: (*project.default_branch).to_owned(),
+        config_sync_error: project.config_sync_error.clone(),
+        config_sync_error_at: project.config_sync_error_at.map(crate::grpc::timestamp),
     }
 }
 
@@ -4658,5 +4660,47 @@ mod tests {
         let pending =
             super::proto_run(&sample_run_record(database::queries::ci_runs::RunLifecycle::Pending));
         assert_eq!(pending.superseded_by_run_id, None);
+    }
+
+    #[test]
+    fn proto_project_populates_config_sync_error_fields() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let error_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_123).unwrap();
+        let project = database::queries::ci_projects::Project {
+            id: database::types::ProjectId::try_from(7).unwrap(),
+            slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+            github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+            github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
+            github_repo_id: Some(database::types::PositiveBigint::try_from(1001).unwrap()),
+            installation_id: Some(database::types::PositiveBigint::try_from(42).unwrap()),
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            visibility: database::types::ProjectVisibility::Public,
+            mode: database::types::ProjectMode::Gate,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            config_override_toml: None,
+            config_sync_error: Some("parse error at line 14: unknown field".to_owned()),
+            config_sync_error_at: Some(error_at),
+            cache_name: None,
+            cache_push_branches: database::types::ci::CachePushBranches::default(),
+            enabled: true,
+            managed_in_git: true,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let mapped = super::proto_project(&project, Some(true));
+        assert_eq!(
+            mapped.config_sync_error.as_deref(),
+            Some("parse error at line 14: unknown field"),
+        );
+        assert_eq!(mapped.config_sync_error_at, Some(crate::grpc::timestamp(error_at)));
+
+        let mut clean = project;
+        clean.config_sync_error = None;
+        clean.config_sync_error_at = None;
+        let mapped_clean = super::proto_project(&clean, Some(true));
+        assert_eq!(mapped_clean.config_sync_error, None);
+        assert_eq!(mapped_clean.config_sync_error_at, None);
     }
 }

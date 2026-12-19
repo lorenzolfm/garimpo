@@ -21,6 +21,8 @@
     copyButtonLabel,
     copyButtonVariant,
     createCopyController,
+    formatConfigSyncErrorPreview,
+    hasConfigSyncError,
     normalizeDefaultBranch,
     projectStatus,
     type CopyFeedback,
@@ -92,6 +94,11 @@
   let modeValue = $state<"gate" | "shadow">(initialUpsert?.mode ?? "gate");
   let invisibleDeclared = $derived(
     data.projects.filter((project) => project.enabled && !project.appVisible),
+  );
+  let syncFailedProjects = $derived(
+    data.projects.filter(
+      (project) => project.enabled && hasConfigSyncError(project.configSyncError),
+    ),
   );
 
   $effect(() => {
@@ -280,6 +287,43 @@
     </AlertBanner>
   {/if}
 
+  {#if syncFailedProjects.length > 0}
+    <AlertBanner
+      tone="error"
+      title={`garimpo.toml sync failed for ${
+        syncFailedProjects.length === 1 ? "1 project" : `${syncFailedProjects.length} projects`
+      }`}
+    >
+      <p class="text-xs">
+        Config sync failed for
+        {#each syncFailedProjects as project, index (project.id)}
+          {#if index > 0},
+          {/if}<code class="font-mono text-fg-primary">{project.slug}</code>
+        {/each}. Fuzzing, mutation, and observability settings may be stale until fixed.
+        {#if syncFailedProjects.length === 1}
+          <a
+            href={`/projects/${syncFailedProjects[0].slug}`}
+            class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
+                   hover:text-accent"
+          >
+            Inspect {syncFailedProjects[0].slug}
+          </a>
+        {:else}
+          {#each syncFailedProjects as project, index (project.id)}
+            {#if index > 0}·{/if}
+            <a
+              href={`/projects/${project.slug}`}
+              class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
+                     hover:text-accent"
+            >
+              Inspect {project.slug}
+            </a>
+          {/each}
+        {/if}
+      </p>
+    </AlertBanner>
+  {/if}
+
   {#if form?.action === "run" && form.problem && !form.projectId}
     <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
@@ -298,6 +342,9 @@
           {@const status = projectStatus(project)}
           {@const defaultBranch = normalizeDefaultBranch(project.defaultBranch ?? "")}
           {@const defaultBranchRun = project.defaultBranchRun ?? null}
+          {@const syncErrorPreview = project.enabled
+            ? formatConfigSyncErrorPreview(project.configSyncError)
+            : null}
           <li class="space-y-3 px-6 py-5">
             <div class="flex flex-wrap items-center justify-between gap-4">
               <div class="min-w-0 space-y-1.5">
@@ -412,6 +459,23 @@
                     <code class="font-mono text-fg-primary">checks.x86_64-linux</code>
                     in the root flake.
                   </p>
+                {/if}
+                {#if syncErrorPreview}
+                  <div class="flex min-w-0 items-baseline gap-2 text-xs">
+                    <p
+                      title={project.configSyncError ?? undefined}
+                      class="min-w-0 truncate font-mono text-status-error-text"
+                    >
+                      {syncErrorPreview}
+                    </p>
+                    <a
+                      href={`/projects/${project.slug}`}
+                      class="shrink-0 font-medium text-fg-primary underline underline-offset-2
+                             transition-colors hover:text-accent"
+                    >
+                      View details
+                    </a>
+                  </div>
                 {/if}
               </div>
 

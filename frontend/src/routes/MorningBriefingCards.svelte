@@ -38,6 +38,10 @@
   function failureBadgeLabel(count: number): string {
     return `${count} recent ${count === 1 ? "failure" : "failures"}`;
   }
+
+  function configSyncBadgeLabel(count: number): string {
+    return `${count} config sync ${count === 1 ? "error" : "errors"}`;
+  }
 </script>
 
 {#snippet inlineError(problem: string, retryLabel: string)}
@@ -292,7 +296,7 @@
               </p>
               <a href="/projects" class={linkClass}>Register a project</a>
             </div>
-          {:else if failures.failureCount === 0}
+          {:else if failures.failureCount === 0 && failures.configSyncErrorCount === 0}
             <div class="mt-4 space-y-3">
               <StatusBadge size="sm" live={false} tone="ok" label="All default branches green" />
               <p class="text-sm leading-relaxed text-fg-secondary">
@@ -301,13 +305,23 @@
               </p>
             </div>
           {:else}
-            <div class="mt-4">
-              <StatusBadge
-                size="sm"
-                live={false}
-                tone="error"
-                label={failureBadgeLabel(failures.failureCount)}
-              />
+            <div class="mt-4 flex flex-wrap items-center gap-2">
+              {#if failures.failureCount > 0}
+                <StatusBadge
+                  size="sm"
+                  live={false}
+                  tone="error"
+                  label={failureBadgeLabel(failures.failureCount)}
+                />
+              {/if}
+              {#if failures.configSyncErrorCount > 0}
+                <StatusBadge
+                  size="sm"
+                  live={false}
+                  tone="error"
+                  label={configSyncBadgeLabel(failures.configSyncErrorCount)}
+                />
+              {/if}
             </div>
             <ul class="mt-4 space-y-2">
               {#each failures.items as item (item.id)}
@@ -325,6 +339,28 @@
                     <span class="shrink-0 font-mono text-[11px] text-fg-muted">
                       {formatTimestamp(item.finishedAt ?? item.createdAt)}
                     </span>
+                  </a>
+                </li>
+              {/each}
+              {#each failures.configSyncErrors as item (item.projectId)}
+                <li>
+                  <a
+                    href={item.href}
+                    class="group flex flex-col gap-1 rounded-control border border-border-subtle
+                           bg-surface-subtle px-3 py-2.5 transition-colors
+                           hover:border-border-strong hover:bg-surface-elevated"
+                  >
+                    <div class="flex items-baseline justify-between gap-2">
+                      <p class={rowTitleClass}>{item.projectSlug}</p>
+                      {#if item.errorAt}
+                        <span class="shrink-0 font-mono text-[11px] text-fg-muted">
+                          {formatTimestamp(item.errorAt)}
+                        </span>
+                      {/if}
+                    </div>
+                    <p title={item.error} class="truncate font-mono text-xs text-status-error-text">
+                      {item.error}
+                    </p>
                   </a>
                 </li>
               {/each}

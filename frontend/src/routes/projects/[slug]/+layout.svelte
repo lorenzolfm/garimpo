@@ -1,6 +1,6 @@
 <script lang="ts">
   import { page } from "$app/state";
-  import { AlertBanner } from "$lib/components/ui";
+  import { AlertBanner, StatusBadge } from "$lib/components/ui";
   import { formatTimestamp } from "$lib/format";
   import type { LayoutProps } from "./$types";
 
@@ -19,8 +19,8 @@
   <div class="space-y-3">
     <a
       href="/projects"
-      class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded px-2 text-xs font-medium
-             text-fg-secondary transition-colors hover:bg-zinc-900 hover:text-fg-primary"
+      class="-ml-2 inline-flex min-h-9 items-center gap-1.5 rounded-control px-2 text-xs font-medium
+             text-fg-secondary transition-colors hover:bg-surface-elevated hover:text-fg-primary"
     >
       ← Projects
     </a>
@@ -31,22 +31,14 @@
           <h1 class="font-mono text-2xl font-semibold tracking-tight text-fg-primary">
             {slug}
           </h1>
-          <span
-            class={`rounded border px-2 py-0.5 font-mono text-xs ${
-              data.project.enabled
-                ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
-                : "border-zinc-700 bg-zinc-900 text-fg-secondary"
-            }`}
-          >
-            {data.project.enabled ? "enabled" : "disabled"}
-          </span>
+          <StatusBadge
+            tone={data.project.enabled ? "ok" : "neutral"}
+            label={data.project.enabled ? "Enabled" : "Disabled"}
+            size="sm"
+            live={false}
+          />
           {#if data.project.mode === "shadow"}
-            <span
-              class="rounded border border-violet-500/40 bg-violet-500/10 px-2 py-0.5 font-mono
-                     text-xs text-violet-300"
-            >
-              shadow
-            </span>
+            <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
           {/if}
         </div>
         <p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
@@ -95,7 +87,7 @@
 
     <nav
       aria-label={`${slug} sections`}
-      class="flex flex-wrap items-center gap-1 border-b border-zinc-800"
+      class="flex flex-wrap items-center gap-1 border-b border-border-subtle"
     >
       <a
         href={`/projects/${slug}`}
@@ -121,12 +113,7 @@
       >
         <span>Fuzzing</span>
         {#if unackedCount > 0}
-          <span
-            class="inline-flex items-center rounded-full border border-rose-500/40 bg-rose-500/15
-                   px-2 py-0.5 font-mono text-[11px] font-semibold text-rose-200"
-          >
-            {unackedCount}
-          </span>
+          <StatusBadge tone="error" label={String(unackedCount)} size="sm" live={false} />
         {/if}
       </a>
       <a
