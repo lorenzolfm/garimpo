@@ -41,6 +41,9 @@ pub(super) fn judge_check(
     confirmed: &Confirmed,
     card: &database::queries::insights::OpenSuggestion,
 ) -> database::queries::insights::RecheckVerdict {
+    if let Some(verdict) = crate::insights::suggest::fuzzing::judge(inputs, confirmed, card) {
+        return verdict;
+    }
     let Some(kind) = crate::insights::suggest::CheckCard::of(&card.fingerprint) else {
         return database::queries::insights::RecheckVerdict::Keep;
     };
