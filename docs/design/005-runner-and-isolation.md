@@ -104,8 +104,9 @@ Every generated `batch/v1` `Job` enforces the following invariants (verified by 
    A Pod that Kubernetes reports as unable to start (`ImagePullBackOff`, `InvalidImageName`,
    `Unschedulable`) has 120 seconds to recover, the startup allowance inside
    `activeDeadlineSeconds`. The worker then deletes the Job and reports it as failed, with the
-   Kubernetes reason in the job's log and summary. A Job whose deadline passes before any
-   container ran also fails as never started, not as timed out.
+   Kubernetes reason in the job's log and summary. If Kubernetes stops reporting a block, a later
+   one gets a fresh 120 seconds. A Job whose deadline passes before any container ran also fails
+   as never started, not as timed out.
 8. **Deterministic labels:** `app: garimpo-job`, `app.kubernetes.io/managed-by: garimpo`,
    `garimpo.io/run-id`, `garimpo.io/project`, `garimpo.io/target`, and `garimpo.io/kind` on both
    Job metadata and Pod template metadata.

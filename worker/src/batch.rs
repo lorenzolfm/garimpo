@@ -463,7 +463,8 @@ impl Drop for LogReadFailures {
 #[derive(Debug)]
 enum StartWatch {
     Unseen,
-    Waiting { blocked: Option<(tokio::time::Instant, runner::StartBlock)> },
+    Waiting,
+    Blocked { since: tokio::time::Instant, block: runner::StartBlock },
     Started,
 }
 
@@ -473,41 +474,58 @@ impl StartWatch {
         state: &runner::JobState,
         now: tokio::time::Instant,
     ) -> Option<runner::StartBlock> {
-        let runner::JobState::Blocked(block) = state else {
-            if *state == runner::JobState::Running {
+        match state {
+            runner::JobState::Running => {
                 *self = Self::Started;
-            } else if *state == runner::JobState::Pending && matches!(self, Self::Unseen) {
-                *self = Self::Waiting { blocked: None };
-            }
-            return None;
-        };
-        match self {
-            Self::Started => None,
-            Self::Waiting { blocked: Some((_, last)) } => {
-                let changed = last.reason != block.reason;
-                last.clone_from(block);
-                changed.then(|| block.clone())
+                None
             },
-            Self::Unseen | Self::Waiting { blocked: None } => {
-                *self = Self::Waiting { blocked: Some((now, block.clone())) };
-                Some(block.clone())
+            runner::JobState::Pending => {
+                if !matches!(self, Self::Started) {
+                    *self = Self::Waiting;
+                }
+                None
             },
+            runner::JobState::Blocked(block) => self.observe_block(block, now),
+            runner::JobState::Succeeded
+            | runner::JobState::Failed { .. }
+            | runner::JobState::TimedOut
+            | runner::JobState::Cancelled => None,
         }
     }
 
-    fn gave_up(
-        &self,
-        state: &runner::JobState,
+    fn observe_block(
+        &mut self,
+        block: &runner::StartBlock,
         now: tokio::time::Instant,
     ) -> Option<runner::StartBlock> {
-        match (self, state) {
-            (Self::Waiting { blocked: Some((since, block)) }, runner::JobState::Blocked(_)) => {
+        let (since, changed) = match self {
+            Self::Started => return None,
+            Self::Unseen | Self::Waiting => (now, true),
+            Self::Blocked { since, block: last } => (*since, last.reason() != block.reason()),
+        };
+        assert!(since <= now);
+        *self = Self::Blocked { since, block: block.clone() };
+        changed.then(|| block.clone())
+    }
+
+    fn grace_expired(&self, now: tokio::time::Instant) -> Option<runner::StartBlock> {
+        match self {
+            Self::Blocked { since, block } => {
                 (now.saturating_duration_since(*since) >= START_GRACE).then(|| block.clone())
             },
-            (Self::Waiting { blocked }, runner::JobState::TimedOut) => Some(
-                blocked.as_ref().map_or_else(deadline_before_start, |(_, block)| block.clone()),
-            ),
-            _ => None,
+            Self::Unseen | Self::Waiting | Self::Started => None,
+        }
+    }
+
+    fn timed_out_before_start(&self, state: &runner::JobState) -> Option<runner::StartBlock> {
+        assert!(state.is_terminal());
+        if *state != runner::JobState::TimedOut {
+            return None;
+        }
+        match self {
+            Self::Blocked { block, .. } => Some(block.clone()),
+            Self::Waiting => Some(deadline_before_start()),
+            Self::Unseen | Self::Started => None,
         }
     }
 }
@@ -568,9 +586,12 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         if let Some(block) = start.observe(&state, now) {
             logs.system(&format!("waiting for the batch job to start: {block}")).await;
         }
-        if state.is_terminal() || start.gave_up(&state, now).is_some() {
+        if state.is_terminal() {
             final_state = Some(state);
             break;
+        }
+        if let Some(block) = start.grace_expired(now) {
+            return Err(abandon_unstarted(backend, &handle, block).await);
         }
         let Some(remaining) = poll_deadline.checked_duration_since(now) else {
             break;
@@ -608,7 +629,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         }
         return Err(BatchError::PollLimitExceeded);
     };
-    if let Some(block) = start.gave_up(&state, tokio::time::Instant::now()) {
+    if let Some(block) = start.timed_out_before_start(&state) {
         return Err(abandon_unstarted(backend, &handle, block).await);
     }
 
@@ -705,9 +726,12 @@ async fn collect_after_submit<R: runner::Runner>(
         if let Some(block) = start.observe(&state, now) {
             tracing::warn!(%handle, %block, "batch job has not started");
         }
-        if state.is_terminal() || start.gave_up(&state, now).is_some() {
+        if state.is_terminal() {
             final_state = Some(state);
             break;
+        }
+        if let Some(block) = start.grace_expired(now) {
+            return Err(abandon_unstarted(backend, &handle, block).await);
         }
         let Some(remaining) = poll_deadline.checked_duration_since(now) else {
             break;
@@ -725,7 +749,7 @@ async fn collect_after_submit<R: runner::Runner>(
         }
         return Err(BatchError::PollLimitExceeded);
     };
-    if let Some(block) = start.gave_up(&state, tokio::time::Instant::now()) {
+    if let Some(block) = start.timed_out_before_start(&state) {
         return Err(abandon_unstarted(backend, &handle, block).await);
     }
 
@@ -1865,6 +1889,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn cleared_start_block_restarts_the_grace_and_is_not_blamed_for_the_deadline() {
+        let mut polls = vec![pull_block("Unschedulable"); 10];
+        polls.extend(std::iter::repeat_n(runner::JobState::Pending, 200));
+        polls.extend(vec![pull_block("ErrImagePull"); 10]);
+        polls.extend([runner::JobState::Running, runner::JobState::Succeeded]);
+        let (result, _, _, cancelled) = run_scripted(polls, 400).await;
+        assert_eq!(result.unwrap(), runner::JobState::Succeeded);
+        assert!(!cancelled);
+
+        let mut polls = vec![pull_block("Unschedulable"); 10];
+        polls.extend(std::iter::repeat_n(runner::JobState::Pending, 130));
+        polls.push(runner::JobState::TimedOut);
+        let (result, _, _, _) = run_scripted(polls, 30).await;
+        assert!(matches!(
+            result.unwrap_err(),
+            crate::batch::BatchError::NeverStarted(block) if block.reason() == "DeadlineExceeded"
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn deadline_before_any_container_ran_is_not_a_fuzzing_timeout() {
         let mut polls = vec![runner::JobState::Pending; 150];
         polls.push(runner::JobState::TimedOut);
@@ -1873,7 +1917,7 @@ mod tests {
 
         assert!(matches!(
             result.unwrap_err(),
-            crate::batch::BatchError::NeverStarted(block) if block.reason == "DeadlineExceeded"
+            crate::batch::BatchError::NeverStarted(block) if block.reason() == "DeadlineExceeded"
         ));
     }
 

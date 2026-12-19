@@ -646,8 +646,8 @@ const fn is_lower_alnum(byte: u8) -> bool {
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct StartBlock {
-    pub reason: String,
-    pub message: Option<String>,
+    reason: String,
+    message: Option<String>,
 }
 
 impl StartBlock {
@@ -657,6 +657,11 @@ impl StartBlock {
             reason: single_line(reason),
             message: message.map(single_line).filter(|text| !text.is_empty()),
         }
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
     }
 }
 
