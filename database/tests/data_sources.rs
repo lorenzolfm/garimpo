@@ -1,5 +1,5 @@
-const UP: &str = include_str!("../../migrations/2026-12-19-013000-0000_data_sources/up.sql");
-const DOWN: &str = include_str!("../../migrations/2026-12-19-013000-0000_data_sources/down.sql");
+const UP: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_sources/up.sql");
+const DOWN: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_sources/down.sql");
 
 const OLD_PROBE: &str = "
   INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
