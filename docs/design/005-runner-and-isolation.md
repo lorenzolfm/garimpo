@@ -100,8 +100,12 @@ Every generated `batch/v1` `Job` enforces the following invariants (verified by 
    limit cleanly instead of jeopardizing `bitcoind` or `lnd`.
 7. **Private images through named pull secrets:** `imagePullSecrets` lists each
    `--batch-image-pull-secret` given to the worker (none by default). The Secret must exist in the
-   jobs namespace. Without it a private image such as `garimpo-fuzz` never pulls, and the Pod waits
-   in `ImagePullBackOff` until `activeDeadlineSeconds` ends the Job as timed out.
+   jobs namespace. Without it a private image such as `garimpo-fuzz` never pulls.
+   A Pod that Kubernetes reports as unable to start (`ImagePullBackOff`, `InvalidImageName`,
+   `Unschedulable`) has 120 seconds to recover, the startup allowance inside
+   `activeDeadlineSeconds`. The worker then deletes the Job and reports it as failed, with the
+   Kubernetes reason in the job's log and summary. A Job whose deadline passes before any
+   container ran also fails as never started, not as timed out.
 8. **Deterministic labels:** `app: garimpo-job`, `app.kubernetes.io/managed-by: garimpo`,
    `garimpo.io/run-id`, `garimpo.io/project`, `garimpo.io/target`, and `garimpo.io/kind` on both
    Job metadata and Pod template metadata.

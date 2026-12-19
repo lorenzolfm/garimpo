@@ -2107,6 +2107,22 @@ fn is_permanent_batch_spec_error(error: &crate::batch::BatchError) -> bool {
     )
 }
 
+fn never_started(
+    spec: &runner::RunSpec,
+    elapsed: std::time::Duration,
+    block: &runner::StartBlock,
+) -> Ending {
+    let kind = match spec.kind {
+        runner::RunKind::Fuzz => "Fuzz",
+        runner::RunKind::Mutation => "Mutation",
+    };
+    let (target, elapsed) = (&spec.target_name, elapsed_text(elapsed));
+    failed(
+        None,
+        format!("{kind} target `{target}` never started, gave up after {elapsed}: {block}"),
+    )
+}
+
 async fn finish_skipped_mutation_diff(
     context: &crate::agent::Context,
     job_id: i64,
@@ -2566,6 +2582,9 @@ async fn execute_batch(
             if is_permanent_batch_spec_error(&error) {
                 return (failed(None, format!("invalid batch job spec: {error}")), stats);
             }
+            if let crate::batch::BatchError::NeverStarted(block) = &error {
+                return (never_started(&spec, started.elapsed(), block), stats);
+            }
             return (infra_failed(format!("batch job runner failed: {error}")), stats);
         },
     };
@@ -2683,7 +2702,7 @@ async fn execute_batch(
             exit_code.filter(|&code| code != 0),
             format!("Fuzz target `{}` failed after {elapsed}: {reason}.", spec.target_name),
         ),
-        runner::JobState::Pending | runner::JobState::Running => {
+        runner::JobState::Pending | runner::JobState::Blocked(_) | runner::JobState::Running => {
             unreachable!("execute_leased always returns a terminal state")
         },
     };
@@ -8283,6 +8302,44 @@ command = \"true\"
         assert!(env.iter().any(|entry| {
             entry["name"] == "GARIMPO_TIME_BUDGET_SECONDS" && entry["value"] == "900"
         }));
+    }
+
+    #[test]
+    fn never_started_job_fails_with_the_kubernetes_reason_in_its_summary() {
+        let job = crate::proto::Job {
+            id: 1,
+            kind: i32::from(crate::proto::JobKind::Fuzz),
+            spec_json: r#"{"target":"totp_codes","image":"ghcr.io/lorenzolfm/garimpo-fuzz:main",
+                "binary":"/targets/totp_codes"}"#
+                .to_owned(),
+            ..Default::default()
+        };
+        let run = crate::proto::Run {
+            id: 1,
+            project_id: 1,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..Default::default()
+        };
+        let project =
+            crate::proto::Project { id: 1, slug: "garimpo".to_owned(), ..Default::default() };
+        let parsed = crate::job::parse_batch_job_spec(&job, &run, &project, 1).unwrap();
+        let block = runner::StartBlock::new("ImagePullBackOff", Some("401 Unauthorized"));
+
+        let ending =
+            crate::job::never_started(&parsed.spec, std::time::Duration::from_secs(122), &block);
+
+        assert_eq!(
+            summary(&ending),
+            (
+                "failed",
+                None,
+                concat!(
+                    "Fuzz target `totp_codes` never started, gave up after 2m 02s: ",
+                    "ImagePullBackOff: 401 Unauthorized",
+                )
+                .to_owned(),
+            ),
+        );
     }
 
     #[test]

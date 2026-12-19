@@ -14,6 +14,8 @@ const JOB_CONDITIONS_MAX: usize = 64;
 const JOB_PODS_MAX: usize = 64;
 const POD_CONTAINERS_MAX: usize = 32;
 const ACTIVE_JOBS_LIST_MAX: usize = 1_024;
+const POD_CONDITIONS_MAX: usize = 32;
+const NORMAL_WAITING_REASONS: [&str; 2] = ["ContainerCreating", "PodInitializing"];
 const DEADLINE_EXCEEDED_REASON: &str = "DeadlineExceeded";
 const POOL_IDLE_MAX: usize = 4;
 const POOL_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
@@ -628,8 +630,8 @@ impl crate::spec::Runner for K8sClient {
 
         let job_status = job.status.unwrap_or_default();
         let mut is_complete = false;
-        let mut failed_condition: Option<&K8sJobCondition> = None;
-        let mut failure_target: Option<&K8sJobCondition> = None;
+        let mut failed_condition: Option<&K8sCondition> = None;
+        let mut failure_target: Option<&K8sCondition> = None;
         for condition in job_status.conditions.iter().take(JOB_CONDITIONS_MAX) {
             if condition.status != "True" {
                 continue;
@@ -982,7 +984,39 @@ fn pod_active_state(pods: &[K8sPod]) -> crate::spec::JobState {
     let running = pods.iter().take(JOB_PODS_MAX).any(|pod| {
         pod.status.as_ref().and_then(|pod_status| pod_status.phase.as_deref()) == Some("Running")
     });
-    if running { crate::spec::JobState::Running } else { crate::spec::JobState::Pending }
+    if running {
+        return crate::spec::JobState::Running;
+    }
+    pods.iter()
+        .take(JOB_PODS_MAX)
+        .filter_map(|pod| pod.status.as_ref())
+        .find_map(pod_start_block)
+        .map_or(crate::spec::JobState::Pending, crate::spec::JobState::Blocked)
+}
+
+fn pod_start_block(status: &K8sPodStatus) -> Option<crate::spec::StartBlock> {
+    if status.phase.as_deref() != Some("Pending") {
+        return None;
+    }
+    let waiting = status
+        .container_statuses
+        .iter()
+        .take(POD_CONTAINERS_MAX)
+        .filter_map(|container| container.state.as_ref()?.waiting.as_ref())
+        .map(|waiting| (waiting.reason.as_deref(), waiting.message.as_deref()));
+    let unscheduled = status
+        .conditions
+        .iter()
+        .take(POD_CONDITIONS_MAX)
+        .filter(|condition| {
+            condition.condition_type == "PodScheduled" && condition.status == "False"
+        })
+        .map(|condition| (condition.reason.as_deref(), condition.message.as_deref()));
+    waiting.chain(unscheduled).find_map(|(reason, message)| {
+        let reason = reason.filter(|text| !text.is_empty())?;
+        (!NORMAL_WAITING_REASONS.contains(&reason))
+            .then(|| crate::spec::StartBlock::new(reason, message))
+    })
 }
 
 fn extract_pod_failure(pods: &[K8sPod]) -> (Option<i32>, Option<String>) {
@@ -1051,11 +1085,11 @@ struct K8sJobStatus {
     succeeded: Option<u32>,
     failed: Option<u32>,
     #[serde(default)]
-    conditions: Vec<K8sJobCondition>,
+    conditions: Vec<K8sCondition>,
 }
 
 #[derive(serde::Deserialize)]
-struct K8sJobCondition {
+struct K8sCondition {
     #[serde(rename = "type")]
     condition_type: String,
     status: String,
@@ -1079,6 +1113,8 @@ struct K8sPod {
 struct K8sPodStatus {
     phase: Option<String>,
     reason: Option<String>,
+    #[serde(default)]
+    conditions: Vec<K8sCondition>,
     #[serde(default, rename = "containerStatuses")]
     container_statuses: Vec<K8sContainerStatus>,
 }
@@ -1091,7 +1127,14 @@ struct K8sContainerStatus {
 
 #[derive(serde::Deserialize)]
 struct K8sContainerState {
+    waiting: Option<K8sContainerWaiting>,
     terminated: Option<K8sContainerTerminated>,
+}
+
+#[derive(serde::Deserialize)]
+struct K8sContainerWaiting {
+    reason: Option<String>,
+    message: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1221,10 +1264,12 @@ mod tests {
             status: Some(crate::k8s_client::K8sPodStatus {
                 phase: Some("Failed".to_owned()),
                 reason: None,
+                conditions: Vec::new(),
                 container_statuses: vec![
                     crate::k8s_client::K8sContainerStatus {
                         name: Some("sidecar".to_owned()),
                         state: Some(crate::k8s_client::K8sContainerState {
+                            waiting: None,
                             terminated: Some(crate::k8s_client::K8sContainerTerminated {
                                 exit_code: Some(0),
                                 reason: Some("Completed".to_owned()),
@@ -1235,6 +1280,7 @@ mod tests {
                     crate::k8s_client::K8sContainerStatus {
                         name: Some("runner".to_owned()),
                         state: Some(crate::k8s_client::K8sContainerState {
+                            waiting: None,
                             terminated: Some(crate::k8s_client::K8sContainerTerminated {
                                 exit_code: Some(137),
                                 reason: Some("OOMKilled".to_owned()),

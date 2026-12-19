@@ -10,6 +10,8 @@ pub const DEFAULT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from
 const ADAPTIVE_POLL_SCHEDULE: PollSchedule =
     PollSchedule::exponential(DEFAULT_POLL_INTERVAL, std::time::Duration::from_secs(2), 2);
 pub const K8S_POLL_MAX_INTERVAL: std::time::Duration = ADAPTIVE_POLL_SCHEDULE.max_interval();
+const START_GRACE: std::time::Duration = std::time::Duration::from_secs(1)
+    .saturating_mul(runner::k8s_manifest::ACTIVE_DEADLINE_GRACE_SECONDS);
 const DIR_ENTRIES_MAX: usize = 100_000;
 const LOG_READ_CHUNKS_MAX: usize = 1_024;
 const LOG_CHUNK_BYTES: usize = 65_536;
@@ -158,6 +160,7 @@ pub enum BatchError {
     UnsafePath(String),
     LimitExceeded(&'static str),
     PollLimitExceeded,
+    NeverStarted(runner::StartBlock),
 }
 
 impl std::fmt::Display for BatchError {
@@ -172,6 +175,7 @@ impl std::fmt::Display for BatchError {
             Self::PollLimitExceeded => {
                 formatter.write_str("batch job exceeded maximum poll iterations")
             },
+            Self::NeverStarted(block) => write!(formatter, "batch job never started: {block}"),
         }
     }
 }
@@ -185,7 +189,8 @@ impl std::error::Error for BatchError {
             Self::InvalidSpec(_)
             | Self::UnsafePath(_)
             | Self::LimitExceeded(_)
-            | Self::PollLimitExceeded => None,
+            | Self::PollLimitExceeded
+            | Self::NeverStarted(_) => None,
         }
     }
 }
@@ -455,6 +460,73 @@ impl Drop for LogReadFailures {
     }
 }
 
+#[derive(Debug)]
+enum StartWatch {
+    Unseen,
+    Waiting { blocked: Option<(tokio::time::Instant, runner::StartBlock)> },
+    Started,
+}
+
+impl StartWatch {
+    fn observe(
+        &mut self,
+        state: &runner::JobState,
+        now: tokio::time::Instant,
+    ) -> Option<runner::StartBlock> {
+        let runner::JobState::Blocked(block) = state else {
+            if *state == runner::JobState::Running {
+                *self = Self::Started;
+            } else if *state == runner::JobState::Pending && matches!(self, Self::Unseen) {
+                *self = Self::Waiting { blocked: None };
+            }
+            return None;
+        };
+        match self {
+            Self::Started => None,
+            Self::Waiting { blocked: Some((_, last)) } => {
+                let changed = last.reason != block.reason;
+                last.clone_from(block);
+                changed.then(|| block.clone())
+            },
+            Self::Unseen | Self::Waiting { blocked: None } => {
+                *self = Self::Waiting { blocked: Some((now, block.clone())) };
+                Some(block.clone())
+            },
+        }
+    }
+
+    fn gave_up(
+        &self,
+        state: &runner::JobState,
+        now: tokio::time::Instant,
+    ) -> Option<runner::StartBlock> {
+        match (self, state) {
+            (Self::Waiting { blocked: Some((since, block)) }, runner::JobState::Blocked(_)) => {
+                (now.saturating_duration_since(*since) >= START_GRACE).then(|| block.clone())
+            },
+            (Self::Waiting { blocked }, runner::JobState::TimedOut) => Some(
+                blocked.as_ref().map_or_else(deadline_before_start, |(_, block)| block.clone()),
+            ),
+            _ => None,
+        }
+    }
+}
+
+fn deadline_before_start() -> runner::StartBlock {
+    runner::StartBlock::new("DeadlineExceeded", Some("no container ran before the deadline"))
+}
+
+async fn abandon_unstarted<R: runner::Runner>(
+    backend: &R,
+    handle: &runner::JobHandle,
+    block: runner::StartBlock,
+) -> BatchError {
+    if let Err(cancel_error) = backend.cancel(handle).await {
+        tracing::warn!(%cancel_error, %handle, "failed to cancel a batch job that never started");
+    }
+    BatchError::NeverStarted(block)
+}
+
 pub async fn execute_leased_batch_job<R: runner::Runner>(
     backend: &R,
     spec: &runner::RunSpec,
@@ -480,6 +552,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     let poll_deadline = tokio::time::Instant::now() + budget;
     let mut current_interval = schedule.initial;
     let mut final_state = None;
+    let mut start = StartWatch::Unseen;
     let mut stopped_by = None;
     let mut log_bytes = Vec::new();
     let mut log_offset = 0_u64;
@@ -491,11 +564,14 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
             log_failures.record(error);
         }
         let state = backend.poll(&handle).await.map_err(BatchError::Runner)?;
-        if state.is_terminal() {
+        let now = tokio::time::Instant::now();
+        if let Some(block) = start.observe(&state, now) {
+            logs.system(&format!("waiting for the batch job to start: {block}")).await;
+        }
+        if state.is_terminal() || start.gave_up(&state, now).is_some() {
             final_state = Some(state);
             break;
         }
-        let now = tokio::time::Instant::now();
         let Some(remaining) = poll_deadline.checked_duration_since(now) else {
             break;
         };
@@ -532,6 +608,9 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         }
         return Err(BatchError::PollLimitExceeded);
     };
+    if let Some(block) = start.gave_up(&state, tokio::time::Instant::now()) {
+        return Err(abandon_unstarted(backend, &handle, block).await);
+    }
 
     let abandoned = matches!(
         stopped_by,
@@ -619,13 +698,17 @@ async fn collect_after_submit<R: runner::Runner>(
     let poll_deadline = tokio::time::Instant::now() + budget;
     let mut current_interval = schedule.initial;
     let mut final_state = None;
+    let mut start = StartWatch::Unseen;
     for _ in 0..POLL_ITERATIONS_MAX {
         let state = backend.poll(&handle).await.map_err(BatchError::Runner)?;
-        if state.is_terminal() {
+        let now = tokio::time::Instant::now();
+        if let Some(block) = start.observe(&state, now) {
+            tracing::warn!(%handle, %block, "batch job has not started");
+        }
+        if state.is_terminal() || start.gave_up(&state, now).is_some() {
             final_state = Some(state);
             break;
         }
-        let now = tokio::time::Instant::now();
         let Some(remaining) = poll_deadline.checked_duration_since(now) else {
             break;
         };
@@ -642,6 +725,9 @@ async fn collect_after_submit<R: runner::Runner>(
         }
         return Err(BatchError::PollLimitExceeded);
     };
+    if let Some(block) = start.gave_up(&state, tokio::time::Instant::now()) {
+        return Err(abandon_unstarted(backend, &handle, block).await);
+    }
 
     let mut log_bytes = Vec::new();
     let mut offset = 0_u64;
@@ -1568,6 +1654,7 @@ mod tests {
     struct ScriptedBatchRunner {
         polls: std::sync::Mutex<std::collections::VecDeque<ScriptedPoll>>,
         log_reads: std::sync::Mutex<std::collections::VecDeque<ScriptedLogRead>>,
+        cancelled: std::sync::atomic::AtomicBool,
     }
 
     impl ScriptedBatchRunner {
@@ -1575,6 +1662,7 @@ mod tests {
             Self {
                 polls: std::sync::Mutex::new(std::collections::VecDeque::from(polls)),
                 log_reads: std::sync::Mutex::new(std::collections::VecDeque::from(log_reads)),
+                cancelled: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -1642,7 +1730,10 @@ mod tests {
             'life1: 'async_trait,
             Self: 'async_trait,
         {
-            Box::pin(async move { Ok(()) })
+            Box::pin(async move {
+                self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
         }
 
         fn read_logs<'life0, 'life1, 'async_trait>(
@@ -1695,6 +1786,95 @@ mod tests {
             tokio::time::Instant::now() + std::time::Duration::from_secs(600),
             tokio::spawn(std::future::pending()),
         )
+    }
+
+    fn pull_block(reason: &str) -> runner::JobState {
+        let message = "failed to authorize: 401 Unauthorized";
+        runner::JobState::Blocked(runner::StartBlock::new(reason, Some(message)))
+    }
+
+    async fn run_scripted(
+        polls: Vec<runner::JobState>,
+        deadline_seconds: u32,
+    ) -> (Result<runner::JobState, crate::batch::BatchError>, String, std::time::Duration, bool)
+    {
+        let dir = crate::nix::TempDirGuard::create("garimpo-worker-never-started").unwrap();
+        let backend = ScriptedBatchRunner::new(
+            polls.into_iter().map(ScriptedPoll::State).collect(),
+            Vec::new(),
+        );
+        let (logs, mut rx) = crate::upload::channel();
+        let drained = tokio::spawn(async move {
+            let mut received = Vec::new();
+            while let Some((_stream, chunk)) = rx.recv().await {
+                received.extend_from_slice(&chunk);
+            }
+            String::from_utf8(received).unwrap()
+        });
+        let started = tokio::time::Instant::now();
+        let result = crate::batch::execute_leased_batch_job(
+            &backend,
+            &sample_spec(deadline_seconds),
+            dir.path(),
+            crate::batch::PollSchedule::fixed(std::time::Duration::from_secs(1)),
+            &logs,
+            &mut test_stopper(),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        drop(logs);
+        let cancelled = backend.cancelled.load(std::sync::atomic::Ordering::SeqCst);
+        (result.map(|report| report.state), drained.await.unwrap(), elapsed, cancelled)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unpullable_image_fails_early_with_the_kubernetes_reason_in_the_log() {
+        let mut polls = vec![runner::JobState::Pending, pull_block("ErrImagePull")];
+        polls.extend(std::iter::repeat_n(pull_block("ImagePullBackOff"), 1_000));
+
+        let (result, log, elapsed, cancelled) = run_scripted(polls, 400).await;
+
+        let error = result.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "batch job never started: ImagePullBackOff: failed to authorize: 401 Unauthorized",
+        );
+        assert_eq!(
+            log,
+            concat!(
+                "[garimpo-worker] waiting for the batch job to start: ",
+                "ErrImagePull: failed to authorize: 401 Unauthorized\n",
+                "[garimpo-worker] waiting for the batch job to start: ",
+                "ImagePullBackOff: failed to authorize: 401 Unauthorized\n",
+            ),
+        );
+        assert_eq!(elapsed, std::time::Duration::from_secs(1) + crate::batch::START_GRACE);
+        assert!(cancelled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn job_that_recovers_from_a_pull_error_keeps_its_own_outcome() {
+        let mut polls = vec![pull_block("ErrImagePull"); 60];
+        polls.extend(std::iter::repeat_n(runner::JobState::Running, 300));
+        polls.extend([runner::JobState::Pending, runner::JobState::TimedOut]);
+
+        let (result, _, _, cancelled) = run_scripted(polls, 400).await;
+
+        assert_eq!(result.unwrap(), runner::JobState::TimedOut);
+        assert!(!cancelled);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_before_any_container_ran_is_not_a_fuzzing_timeout() {
+        let mut polls = vec![runner::JobState::Pending; 150];
+        polls.push(runner::JobState::TimedOut);
+
+        let (result, _, _, _) = run_scripted(polls, 30).await;
+
+        assert!(matches!(
+            result.unwrap_err(),
+            crate::batch::BatchError::NeverStarted(block) if block.reason == "DeadlineExceeded"
+        ));
     }
 
     #[tokio::test(start_paused = true)]
