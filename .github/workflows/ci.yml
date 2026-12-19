@@ -3,6 +3,8 @@ name: github
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: '0 4 */5 * *'
   workflow_dispatch:
 
 permissions:
@@ -14,6 +16,7 @@ concurrency:
 
 jobs:
   nix:
+    if: ${{ github.event_name != 'schedule' }}
     runs-on: ${{ vars.SELF_HOSTED_RUNNER && fromJSON(vars.SELF_HOSTED_RUNNER) || 'ubuntu-latest' }}
     timeout-minutes: 90
     permissions:
@@ -77,6 +80,84 @@ jobs:
           gc-max-store-size: 4G
 
       - name: Run Nix checks and OCI image builds
+        run: |
+          set -euo pipefail
+          args=(
+            --flake .
+            --eval-workers 1
+            --eval-max-memory-size 2048
+            --extra-output packages.x86_64-linux.default
+            --extra-output packages.x86_64-linux.image
+            --extra-output packages.x86_64-linux.workerImage
+            --extra-output packages.x86_64-linux.webImage
+            --extra-output packages.x86_64-linux.fuzzImage
+            --extra-output packages.x86_64-linux.mutantsImage
+          )
+          nix run --no-update-lock-file path:./prototypes/shared-ci#nix-ci-run -- "${args[@]}"
+
+  warm-github-cache:
+    if: >-
+      ${{ vars.SELF_HOSTED_RUNNER != ''
+      && github.ref == 'refs/heads/main'
+      && (github.event_name == 'push'
+          || github.event_name == 'schedule'
+          || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Check whether cache-key inputs changed
+        id: cache-inputs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          should_build=true
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            if [[ -n "$BEFORE" && ! "$BEFORE" =~ ^0+$ ]] &&
+              git cat-file -e "${BEFORE}^{commit}" 2>/dev/null; then
+              status=0
+              git diff --quiet "$BEFORE" HEAD -- \
+                flake.nix flake.lock nix rust-toolchain.toml Cargo.lock \
+                Cargo.toml ':(glob)**/Cargo.toml' frontend/package-lock.json || status=$?
+              if [[ "$status" -eq 0 ]]; then
+                should_build=false
+              fi
+            fi
+          fi
+          echo "should_build=$should_build" >> "$GITHUB_OUTPUT"
+
+      - name: Install Nix
+        if: ${{ steps.cache-inputs.outputs.should_build == 'true' }}
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            keep-outputs = true
+            connect-timeout = 5
+            fallback = true
+
+      - name: Cache Nix store
+        if: ${{ steps.cache-inputs.outputs.should_build == 'true' }}
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with:
+          primary-key: >-
+            nix-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
+            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock',
+            '**/Cargo.toml', 'frontend/package-lock.json') }}
+          restore-prefixes-first-match: nix-ci-${{ runner.os }}-${{ runner.arch }}-
+          save: true
+          gc-max-store-size: 4G
+
+      - name: Warm Nix store via checks and OCI image builds
+        if: ${{ steps.cache-inputs.outputs.should_build == 'true' }}
         run: |
           set -euo pipefail
           args=(
