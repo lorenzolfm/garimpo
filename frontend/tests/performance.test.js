@@ -845,8 +845,9 @@ describe("performance page", () => {
     assert.match(body, /aria-label="Check"/);
     assert.match(body, /check-10 \(10 of 10\)/);
     assert.match(body, /Job duration: check-10/);
-    assert.match(body, /aria-pressed="true"[^>]*>check-10</);
-    assert.match(body, /aria-pressed="false"[^>]*>check-1</);
+    const markup = body.replace(/<!--[\s\S]*?-->/g, "");
+    assert.match(markup, /aria-pressed="true"[^>]*>check-10</);
+    assert.match(markup, /aria-pressed="false"[^>]*>check-1</);
   });
 
   it("preserves project and window controls on performance_error with alert and Retry", () => {
@@ -940,7 +941,7 @@ describe("performance page", () => {
       props: { ...baseProps, onTrack: () => {} },
     });
     assert.match(
-      withTrack,
+      withTrack.replace(/<!--[\s\S]*?-->/g, ""),
       new RegExp(
         '<button[^>]*type="button"[^>]*' +
           'aria-label="Track insight for Run duration \\(p50 / p95\\)"[^>]*>\\s*Track\\s*</button>',

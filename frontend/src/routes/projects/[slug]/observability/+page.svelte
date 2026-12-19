@@ -333,25 +333,18 @@
           {isPending ? "Updating…" : ""}
         </span>
 
-        <div
-          class="inline-flex rounded-control border border-border-default bg-surface p-0.5
-                   font-mono text-xs"
-          role="group"
-          aria-label="Time window"
-        >
+        <div class="inline-flex gap-1" role="group" aria-label="Time window">
           {#each windowOptions() as days (days)}
-            <button
+            <Button
               type="button"
+              variant={windowDays === days ? "primary" : "secondary"}
+              size="sm"
               onclick={() => selectWindow(days)}
               aria-pressed={windowDays === days}
-              class={`rounded px-2.5 py-1 transition-colors ${
-                windowDays === days
-                  ? "bg-accent text-canvas font-semibold"
-                  : "text-fg-secondary hover:text-fg-primary"
-              }`}
+              class="font-mono"
             >
               {days}d
-            </button>
+            </Button>
           {/each}
         </div>
       </div>
@@ -370,17 +363,17 @@
         <p class="text-sm text-status-error-text">
           Could not load performance data: {activeProblem}
         </p>
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           onclick={retry}
           aria-disabled={isPending}
-          class="shrink-0 self-start rounded-control border border-border-default
-                   bg-surface-elevated px-3 py-1.5 text-xs font-medium text-fg-primary
-                   transition-colors hover:border-border-strong hover:bg-surface
-                   aria-disabled:cursor-wait aria-disabled:opacity-70 sm:self-auto"
+          class="shrink-0 self-start aria-disabled:cursor-wait aria-disabled:opacity-70
+                 sm:self-auto"
         >
           {retrying ? "Retrying…" : "Retry"}
-        </button>
+        </Button>
       </div>
     {:else}
       <PerformanceDashboard

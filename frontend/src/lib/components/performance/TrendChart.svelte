@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from "$lib/components/ui";
   import {
     INSIGHT_STATES,
     annotationEncoding,
@@ -440,16 +441,16 @@
       {/if}
 
       {#if onTrack}
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           onclick={onTrack}
           aria-label={`Track insight for ${title}`}
-          class="min-h-6 rounded-control border border-border-default bg-surface-elevated px-2.5
-                 py-1 font-mono text-[11px] text-fg-secondary transition-colors
-                 hover:border-border-strong hover:text-fg-primary"
+          class="font-mono"
         >
           Track
-        </button>
+        </Button>
       {/if}
     </div>
   </div>

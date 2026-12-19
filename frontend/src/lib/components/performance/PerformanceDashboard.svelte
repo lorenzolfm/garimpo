@@ -2,7 +2,7 @@
   import { afterNavigate } from "$app/navigation";
   import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import TrendChart, { type ChartSeries } from "$lib/components/performance/TrendChart.svelte";
-  import { StatusBadge } from "$lib/components/ui";
+  import { Button, SelectField, StatusBadge } from "$lib/components/ui";
   import { workerStatusTone } from "$lib/machines";
   import {
     buildAnnotations,
@@ -181,14 +181,6 @@
   const WORKER_METRICS: readonly InsightMetricName[] = ["worker_utilisation"];
   const workerAnnotations = $derived(buildAnnotations(insights, workerDates, WORKER_METRICS));
 
-  function checkRowButtonClass(active: boolean): string {
-    const base =
-      "cursor-pointer rounded-control border px-2.5 py-1 text-left font-mono transition-colors";
-    return active
-      ? `${base} border-accent/40 bg-accent/15 font-semibold text-accent`
-      : `${base} border-transparent text-fg-primary hover:border-border-default hover:text-accent`;
-  }
-
   function issueUrl(repository: string, issueNumber: number): string {
     return `https://github.com/${repository}/issues/${issueNumber}`;
   }
@@ -230,11 +222,11 @@
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
         Infra vs code fails
       </div>
-      <div class="mt-2 font-mono text-lg font-semibold text-amber-300">
+      <div class="mt-2 font-mono text-lg font-semibold text-status-warning-text">
         {formatPercent(perf.summary.infraFailureRate)}
         <span class="text-xs font-normal text-fg-secondary">infra</span>
       </div>
-      <div class="mt-0.5 font-mono text-xs text-rose-300">
+      <div class="mt-0.5 font-mono text-xs text-status-error-text">
         {formatPercent(perf.summary.codeFailureRate)} code ({perf.summary.infraFailures}/
         {perf.summary.codeFailures} of {perf.summary.totalTerminalJobs})
       </div>
@@ -242,7 +234,7 @@
 
     <div class="surface-card rounded-card border border-border-default p-4">
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Flaky checks</div>
-      <div class="mt-2 font-mono text-lg font-semibold text-purple-300">
+      <div class="mt-2 font-mono text-lg font-semibold text-category-text">
         {formatPercent(perf.summary.flakyRate)}
       </div>
       <div class="mt-0.5 font-mono text-xs text-fg-secondary">
@@ -315,10 +307,10 @@
       {#if activeCheck !== null}
         <label class="flex items-center gap-2 text-xs text-fg-secondary">
           <span class="font-mono uppercase tracking-wider text-fg-muted">check</span>
-          <select
+          <SelectField
             aria-label="Check"
-            class="rounded-control border border-border-default bg-surface px-3 py-1.5 font-mono
-                 text-xs text-fg-primary focus:border-accent"
+            size="sm"
+            class="font-mono"
             value={activeCheck.checkName}
             onchange={(event) => onSelectCheck(event.currentTarget.value)}
           >
@@ -327,7 +319,7 @@
                 {check.checkName} ({index + 1} of {perf.checkDurationSeries.length})
               </option>
             {/each}
-          </select>
+          </SelectField>
         </label>
       {/if}
     </div>
@@ -382,17 +374,20 @@
                   }`}
                 >
                   <div class="flex items-center gap-2">
-                    <button
+                    <Button
                       type="button"
+                      variant="secondary"
+                      size="sm"
                       aria-pressed={isActive}
-                      onclick={(event) => {
+                      onclick={(event: MouseEvent) => {
                         event.stopPropagation();
                         onSelectCheck(check.checkName);
                       }}
-                      class={checkRowButtonClass(isActive)}
+                      class="text-left font-mono aria-pressed:font-semibold
+                             aria-pressed:text-accent"
                     >
                       {check.checkName}
-                    </button>
+                    </Button>
                     {#if isActive}
                       <span
                         class="rounded border border-accent/30 bg-accent/15 px-1.5 py-0.5
@@ -406,19 +401,19 @@
                 <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
                   {check.sampleCount}
                 </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-sky-300">
+                <td class="px-4 py-2.5 font-mono text-xs text-status-info-text">
                   {formatSeconds(check.p50Seconds)}
                 </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-amber-300">
+                <td class="px-4 py-2.5 font-mono text-xs text-status-warning-text">
                   {formatSeconds(check.p95Seconds)}
                 </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-amber-200">
+                <td class="px-4 py-2.5 font-mono text-xs text-status-warning-text">
                   {check.infraFailures}
                 </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-rose-300">
+                <td class="px-4 py-2.5 font-mono text-xs text-status-error-text">
                   {check.codeFailures}
                 </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-purple-300">
+                <td class="px-4 py-2.5 font-mono text-xs text-category-text">
                   {#if check.flakyCommits > 0}
                     {check.flakyCommits}/{check.evaluatedCommits} ({formatPercent(
                       check.evaluatedCommits > 0 ? check.flakyCommits / check.evaluatedCommits : 0,
@@ -428,23 +423,18 @@
                   {/if}
                 </td>
                 <td class="px-4 py-2.5 text-right">
-                  <button
+                  <Button
                     type="button"
-                    onclick={(event) => {
+                    variant="secondary"
+                    size="sm"
+                    onclick={(event: MouseEvent) => {
                       event.stopPropagation();
                       onSelectCheck(check.checkName);
                       openDrawer("job_duration_p95", `check:${check.checkName}`);
                     }}
-                    class={`rounded-control border px-2.5 py-1 text-xs font-medium
-                            transition-colors ${
-                              isActive
-                                ? "border-accent/40 bg-accent/15 text-accent hover:bg-accent/25"
-                                : "border-border-default bg-surface text-fg-secondary " +
-                                  "hover:border-border-strong hover:text-fg-primary"
-                            }`}
                   >
-                    Track
-                  </button>
+                    <span class={isActive ? "text-accent" : undefined}>Track</span>
+                  </Button>
                 </td>
               </tr>
             {/each}
@@ -531,21 +521,20 @@
                 <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
                   {formatSeconds(worker.totalBusySeconds)}
                 </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-emerald-300">
+                <td class="px-4 py-2.5 font-mono text-xs text-status-ok-text">
                   {formatPercent(worker.overallUtilisation)}
                 </td>
                 <td class="px-4 py-2.5 text-right">
-                  <button
+                  <Button
                     type="button"
+                    variant="secondary"
+                    size="sm"
                     onclick={() => {
                       openDrawer("worker_utilisation", `machine:${worker.workerName}`);
                     }}
-                    class="rounded-control border border-border-default bg-surface px-2.5 py-1
-                           text-xs font-medium text-fg-secondary transition-colors
-                           hover:border-border-strong hover:text-fg-primary"
                   >
                     Track
-                  </button>
+                  </Button>
                 </td>
               </tr>
             {/each}
@@ -563,8 +552,9 @@
           Changes tracked against their baseline metric and evaluated after deployment.
         </p>
       </div>
-      <button
+      <Button
         type="button"
+        size="sm"
         onclick={() => {
           const defaultScope = activeCheck ? `check:${activeCheck.checkName}` : "project";
           const defaultMetric: InsightMetricName = activeCheck
@@ -572,11 +562,9 @@
             : "run_duration_p95";
           openDrawer(defaultMetric, defaultScope);
         }}
-        class="rounded-control bg-accent px-3.5 py-1.5 text-xs font-semibold text-canvas
-               transition-colors hover:bg-accent-hover"
       >
         New insight
-      </button>
+      </Button>
     </div>
 
     {#if insights.length === 0}
