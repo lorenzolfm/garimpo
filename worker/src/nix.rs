@@ -1414,6 +1414,16 @@ mod tests {
         assert_eq!(pkg_job.short_name, "default");
         assert!(pkg_job.rebuild);
         assert_eq!(pkg_job.cache_status, crate::nix::EvalCacheStatus::NotBuilt);
+        let report = pkg_job.to_eval_report(".", &[]).unwrap();
+        let spec: serde_json::Value = serde_json::from_str(&report.spec_json).unwrap();
+        assert_eq!(spec["cache_status"], "not_built");
+        assert_eq!(spec["rebuild"], true);
+        for (status, stored) in [
+            (crate::nix::EvalCacheStatus::Local, "local"),
+            (crate::nix::EvalCacheStatus::Cached, "cached"),
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), stored);
+        }
 
         let error_line = r#"{"attr":"broken","attrPath":["broken"],"error":"assertion failed"}"#;
         let parsed_err = crate::nix::parse_eval_job_line(

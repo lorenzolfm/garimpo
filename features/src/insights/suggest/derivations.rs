@@ -1,17 +1,23 @@
 const PLANNED_MAX: usize = 1_024;
 const BUILT_MAX: usize = 1_024;
 const LISTED_JOBS_MAX: usize = 5;
+const STORE_DIR: &str = "/nix/store/";
+const STORE_HASH_BYTES: usize = 32;
+const DERIVATION_SUFFIX: &str = ".drv";
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Derivation(String);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DerivationBuild {
-    pub path: String,
+    pub derivation: Derivation,
     pub started_at: time::OffsetDateTime,
     pub last_output_at: time::OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildLog {
-    pub planned: std::collections::BTreeSet<String>,
+    pub planned: std::collections::BTreeSet<Derivation>,
     pub built: Vec<DerivationBuild>,
     reading_plan: bool,
 }
@@ -25,16 +31,30 @@ pub struct BuildScan {
     pub log: BuildLog,
 }
 
-fn derivation_name(path: &str) -> Option<&str> {
-    let (hash, name) = path.strip_prefix("/nix/store/")?.split_once('-')?;
-    let name = name.strip_suffix(".drv")?;
-    let valid = hash.len() == 32
-        && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        && !name.is_empty()
-        && name.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
-        });
-    valid.then_some(name)
+impl Derivation {
+    fn parse(path: &str) -> Option<Self> {
+        let (hash, name) = path.strip_prefix(STORE_DIR)?.split_once('-')?;
+        let name = name.strip_suffix(DERIVATION_SUFFIX)?;
+        let valid = hash.len() == STORE_HASH_BYTES
+            && hash.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && !name.is_empty()
+            && name.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'+' | b'-' | b'.' | b'_' | b'?' | b'=')
+            });
+        valid.then(|| Self(path.to_owned()))
+    }
+
+    fn name(&self) -> &str {
+        let start = STORE_DIR.len() + STORE_HASH_BYTES + 1;
+        let end = self.0.len() - DERIVATION_SUFFIX.len();
+        assert!(start < end);
+        &self.0[start..end]
+    }
+
+    fn logs_as(&self, prefix: &str) -> bool {
+        self.name().starts_with(prefix) && log_prefix(self.name()) == prefix
+    }
 }
 
 fn log_prefix(name: &str) -> &str {
@@ -49,9 +69,8 @@ impl BuildLog {
     pub(super) fn read_line(&mut self, derivation: &str, body: &str, at: time::OffsetDateTime) {
         if !derivation.is_empty() {
             self.reading_plan = false;
-            let current = self.built.iter_mut().rev().find(|build| {
-                derivation_name(&build.path).is_some_and(|name| log_prefix(name) == derivation)
-            });
+            let current =
+                self.built.iter_mut().rev().find(|build| build.derivation.logs_as(derivation));
             if let Some(build) = current {
                 build.last_output_at = build.last_output_at.max(at);
             }
@@ -63,9 +82,11 @@ impl BuildLog {
             self.reading_plan = true;
             return;
         }
-        if self.reading_plan && derivation_name(body).is_some() {
+        if self.reading_plan
+            && let Some(planned) = Derivation::parse(body)
+        {
             if self.planned.len() < PLANNED_MAX {
-                self.planned.insert(body.to_owned());
+                self.planned.insert(planned);
             }
             return;
         }
@@ -74,25 +95,16 @@ impl BuildLog {
             .strip_prefix("building '")
             .or_else(|| body.strip_prefix("checking outputs of '"))
             .and_then(|rest| rest.split_once('\''))
-            .map(|(path, _)| path)
-            .filter(|path| derivation_name(path).is_some());
-        if let Some(path) = building
+            .and_then(|(path, _)| Derivation::parse(path));
+        if let Some(derivation) = building
             && self.built.len() < BUILT_MAX
         {
-            self.built.push(DerivationBuild {
-                path: path.to_owned(),
-                started_at: at,
-                last_output_at: at,
-            });
+            self.built.push(DerivationBuild { derivation, started_at: at, last_output_at: at });
         }
     }
 
-    fn needed(&self) -> std::collections::BTreeSet<&str> {
-        self.planned
-            .iter()
-            .map(String::as_str)
-            .chain(self.built.iter().map(|build| build.path.as_str()))
-            .collect()
+    fn needed(&self) -> std::collections::BTreeSet<&Derivation> {
+        self.planned.iter().chain(self.built.iter().map(|build| &build.derivation)).collect()
     }
 }
 
@@ -114,7 +126,7 @@ impl BuildScan {
         let (build, seconds) = run
             .iter()
             .flat_map(|scan| &scan.log.built)
-            .filter(|build| needed.contains(build.path.as_str()))
+            .filter(|build| needed.contains(&build.derivation))
             .map(|build| (build, self.seconds_on(build)))
             .max_by(|(_, left), (_, right)| left.total_cmp(right))?;
         let duration = (self.finished_at - self.started_at).as_seconds_f64();
@@ -122,11 +134,11 @@ impl BuildScan {
             return None;
         }
         Some(Dominant {
-            name: derivation_name(&build.path)?,
+            name: build.derivation.name(),
             seconds,
             needed_by: run
                 .iter()
-                .filter(|scan| scan.log.needed().contains(build.path.as_str()))
+                .filter(|scan| scan.log.needed().contains(&build.derivation))
                 .map(|scan| scan.check_name.as_str())
                 .collect(),
         })
@@ -222,7 +234,17 @@ impl BuildFindings {
         findings
     }
 
+    pub(super) fn shared_by(&self, check: &str) -> Option<(&str, &SharedDerivation)> {
+        self.shared
+            .iter()
+            .find(|(_, shared)| shared.held_checks.contains(check))
+            .map(|(name, shared)| (name.as_str(), shared))
+    }
+
     pub(super) fn describe(&self, check: &str) -> String {
+        if let Some((name, shared)) = self.shared_by(check) {
+            return format!("{name} takes most of its time. {} need it.", shared.jobs_label());
+        }
         self.own.get(check).map_or_else(
             || {
                 "The sampled logs cannot show whether another check needs the derivation that \
@@ -242,9 +264,9 @@ impl BuildFindings {
         &'a self,
         check: &'a str,
     ) -> crate::insights::suggest::holds::Checks<'a> {
-        self.shared.values().find(|shared| shared.held_checks.contains(check)).map_or_else(
+        self.shared_by(check).map_or_else(
             || std::iter::once(check).collect(),
-            |shared| shared.held_checks.iter().map(String::as_str).collect(),
+            |(_, shared)| shared.held_checks.iter().map(String::as_str).collect(),
         )
     }
 }
@@ -384,10 +406,7 @@ mod tests {
         for check in ["image", "package"] {
             let replaced = database::queries::insights::OpenSuggestion {
                 id: database::types::InsightId::try_from(1).unwrap(),
-                fingerprint: crate::insights::suggest::check_fingerprint(
-                    "metrics:slowest-check",
-                    check,
-                ),
+                fingerprint: crate::insights::suggest::CheckCard::SlowestCheck.fingerprint(check),
                 scope_value: Some(
                     database::types::NonEmptyText::try_from(check.to_owned()).unwrap(),
                 ),
@@ -413,6 +432,25 @@ mod tests {
         );
         assert_eq!(cards.len(), 1);
         assert!((cards[0].rank_score.get() - 8.0 * 601.0 / 60.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_check_without_a_shared_card_still_names_the_derivation_it_shares() {
+        let jobs = [("image", 0, 703, false), ("package", 30, 600, false), ("lint", 0, 603, false)];
+        let runs =
+            (1..=8).map(|id| crate::insights::suggest::tests::completed_run(id, &jobs)).collect();
+        let scans = (1..=5)
+            .flat_map(|run| [image(run), package(run)])
+            .chain((6..=8).map(|run| scan("image", run, (0, 703), &[])))
+            .collect();
+        let cards = crate::insights::suggest::synthesize_suggestions(
+            &crate::insights::suggest::tests::inputs_for(runs, scans),
+        );
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].fingerprint.as_str(), "metrics:slowest-check:image");
+        let details = cards[0].evidence.details();
+        let expected = "app-tested-0.1.0 takes most of its time. image and package need it.";
+        assert!(details.iter().any(|line| line == expected), "{details:?}");
     }
 
     #[test]
@@ -465,11 +503,13 @@ mod tests {
             ],
         )
         .log;
-        assert_eq!(log.planned.iter().collect::<Vec<_>>(), [PACKAGE]);
+        let package = super::Derivation::parse(PACKAGE).unwrap();
+        assert_eq!(package.name(), "app-0.1.0");
+        assert_eq!(log.planned.iter().collect::<Vec<_>>(), [&package]);
         assert_eq!(
             log.built,
             [super::DerivationBuild {
-                path: PACKAGE.to_owned(),
+                derivation: package,
                 started_at: at(5),
                 last_output_at: at(9),
             }]

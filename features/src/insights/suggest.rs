@@ -6,6 +6,7 @@ mod recheck;
 
 pub use derivations::BuildLog;
 pub use derivations::BuildScan;
+pub use derivations::Derivation;
 pub use derivations::DerivationBuild;
 pub use holds::CompletedRun;
 pub use holds::FinishedJob;
@@ -21,7 +22,6 @@ const CARGO_LOG_COMMANDS_MAX: usize = 256;
 const CHECK_BUDGET_SECONDS: f64 = 300.0;
 const CI_MIN_SAMPLES: u32 = 5;
 const CI_MIN_WEEKLY_MINUTES: f64 = 10.0;
-const SHARED_DERIVATION_KEY: &str = "metrics:shared-derivation:";
 const FLAKY_CHECK_MIN_RATE: f64 = 0.05;
 const QUEUE_WAIT_P95_MIN_SECONDS: f64 = 60.0;
 const CACHE_RUNS_PER_CHECK: u32 = 8;
@@ -250,16 +250,48 @@ fn sanitize_fingerprint(prefix: &str, key: &str) -> database::types::insights::I
         .unwrap_or_else(|_| unreachable!("sanitized fingerprint matches InsightFingerprint bounds"))
 }
 
-fn check_fingerprint(prefix: &str, name: &str) -> database::types::insights::InsightFingerprint {
-    if let Ok(key) =
-        database::types::insights::InsightFingerprint::parse(format!("{prefix}:{name}"))
-    {
-        return key;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckCard {
+    SlowestCheck,
+    SharedDerivation,
+    FlakyCheck,
+    CargoCacheMiss,
+}
+
+impl CheckCard {
+    const ALL: [Self; 4] =
+        [Self::SlowestCheck, Self::SharedDerivation, Self::FlakyCheck, Self::CargoCacheMiss];
+
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::SlowestCheck => "metrics:slowest-check",
+            Self::SharedDerivation => "metrics:shared-derivation",
+            Self::FlakyCheck => "metrics:flaky-check",
+            Self::CargoCacheMiss => "metrics:cargo-cache-miss",
+        }
     }
-    let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(name.as_bytes()).into();
-    let hex = database::types::nix_cache::encode_hex_sha256(&digest.into());
-    database::types::insights::InsightFingerprint::parse(format!("{prefix}::{hex}"))
-        .unwrap_or_else(|_| unreachable!("check prefix and digest fit the fingerprint"))
+
+    fn of(fingerprint: &database::types::insights::InsightFingerprint) -> Option<Self> {
+        Self::ALL.into_iter().find(|card| {
+            fingerprint
+                .as_str()
+                .strip_prefix(card.prefix())
+                .is_some_and(|rest| rest.starts_with(':'))
+        })
+    }
+
+    fn fingerprint(self, name: &str) -> database::types::insights::InsightFingerprint {
+        let prefix = self.prefix();
+        if let Ok(key) =
+            database::types::insights::InsightFingerprint::parse(format!("{prefix}:{name}"))
+        {
+            return key;
+        }
+        let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(name.as_bytes()).into();
+        let hex = database::types::nix_cache::encode_hex_sha256(&digest.into());
+        database::types::insights::InsightFingerprint::parse(format!("{prefix}::{hex}"))
+            .unwrap_or_else(|_| unreachable!("check prefix and digest fit the fingerprint"))
+    }
 }
 
 fn make_title(raw: &str) -> database::types::insights::InsightTitle {
@@ -1072,10 +1104,6 @@ fn describe_durations(
     )
 }
 
-fn shared_fingerprint(name: &str) -> database::types::insights::InsightFingerprint {
-    check_fingerprint(SHARED_DERIVATION_KEY.trim_end_matches(':'), name)
-}
-
 fn suggest_shared_derivation(
     inputs: &SuggestionInputs,
     name: &str,
@@ -1131,7 +1159,7 @@ fn suggest_shared_derivation(
     );
     Some(SuggestedInsight {
         signal_kind: database::types::insights::InsightSignalKind::Metrics,
-        fingerprint: shared_fingerprint(name),
+        fingerprint: CheckCard::SharedDerivation.fingerprint(name),
         target,
         title: make_title(&format!("Building {name} holds up {jobs}")),
         summary: make_summary(&format!(
@@ -1140,7 +1168,8 @@ fn suggest_shared_derivation(
             format_duration_brief(typical)
         )),
         action: make_action(&format!(
-            "{jobs} need the same derivation, {name}. One job builds it while the others wait."
+            "{jobs} need the same derivation, {name}. Jobs that share a Nix store wait while one \
+             of them builds it."
         )),
         evidence,
         options: make_options(vec![
@@ -1208,7 +1237,7 @@ fn suggest_metrics_and_ci(
             inputs.daily_durations.get(&slowest.check_name).map_or(&[][..], Vec::as_slice),
         );
         let durations = describe_durations(slowest, typical);
-        let fp = check_fingerprint("metrics:slowest-check", &slowest.check_name);
+        let fp = CheckCard::SlowestCheck.fingerprint(&slowest.check_name);
         let metric = database::types::insights::InsightMetric::JobDurationP95;
         let scope = check_or_project_scope(&slowest.check_name);
         let target = database::types::insights::InsightTarget::try_new(metric, scope)
@@ -1301,7 +1330,7 @@ fn suggest_metrics_and_ci(
         ) else {
             continue;
         };
-        let fp = check_fingerprint("metrics:flaky-check", &flaky.check_name);
+        let fp = CheckCard::FlakyCheck.fingerprint(&flaky.check_name);
         let metric = database::types::insights::InsightMetric::FlakyRate;
         let scope = check_or_project_scope(&flaky.check_name);
         let target = database::types::insights::InsightTarget::try_new(metric, scope)
@@ -2989,9 +3018,17 @@ mod tests {
 
     #[test]
     fn check_identity_preserves_case_and_the_full_job_name() {
-        let key = |name| super::check_fingerprint("metrics:slowest-check", name);
+        let key = |name| super::CheckCard::SlowestCheck.fingerprint(name);
         assert_eq!(key("build").as_str(), "metrics:slowest-check:build");
         assert_ne!(key("Build"), key("build"));
+        for card in super::CheckCard::ALL {
+            assert_eq!(super::CheckCard::of(&card.fingerprint("build")), Some(card));
+            assert_eq!(super::CheckCard::of(&card.fingerprint(&"a".repeat(255))), Some(card));
+        }
+        let other = database::types::insights::InsightFingerprint::parse(
+            "metrics:slowest-checks:build".to_owned(),
+        );
+        assert_eq!(super::CheckCard::of(&other.unwrap()), None);
         let common = "a".repeat(127);
         assert_ne!(key(&format!("{common}1")), key(&format!("{common}2")));
     }
@@ -3480,7 +3517,7 @@ mod tests {
         };
         let card = database::queries::insights::OpenSuggestion {
             id: database::types::InsightId::try_from(1).unwrap(),
-            fingerprint: super::check_fingerprint("metrics:cargo-cache-miss", "clippy"),
+            fingerprint: super::CheckCard::CargoCacheMiss.fingerprint("clippy"),
             scope_value: Some(
                 database::types::NonEmptyText::try_from("clippy".to_owned()).unwrap(),
             ),

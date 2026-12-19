@@ -54,10 +54,10 @@ leaves cached jobs out. The follow-up metric is still the p95 over all jobs of t
 
 ## Shared derivations
 
-Nix lists the derivations that a job needs before it builds them. When two jobs of a run need the
-same one, the first builds it and the others wait without any output. The sweep times each build
-from the line that starts it to its last line of output, and looks for a derivation that fills
-more than half of a job.
+Nix lists the derivations that a job needs before it builds them. When two jobs of a run share a
+Nix store and need the same one, the first builds it and the others wait without any output. The
+sweep times each build from the line that starts it to its last line of output, and looks for a
+derivation that fills more than half of a job.
 
 When that holds in most of the sampled logs of a check, and another job listed the same
 derivation, the card names the derivation and the jobs that need it. The jobs that spend most of
@@ -65,9 +65,10 @@ their time on it count as one check, so a lead of a few seconds between them doe
 cost. Each run counts at most the build time of the derivation, projected from the sampled runs
 to all uncached runs.
 
-Otherwise the card stays with the check. Its evidence names the derivation that takes most of its
-time, or says that the sampled logs cannot show one. That happens when the job that built the
-derivation was not sampled, when another run built it, or when the build printed nothing.
+Otherwise, or when the shared cost is too low for its own card, the card stays with the check. Its
+evidence names the derivation that takes most of its time and any jobs that share it, or says that
+the sampled logs cannot show one. That happens when the job that built the derivation was not
+sampled, when another run built it, or when the build printed nothing.
 
 ## Cargo cache misses
 

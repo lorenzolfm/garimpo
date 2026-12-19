@@ -624,7 +624,7 @@ fn suggest_for_check(
     );
     Some(crate::insights::suggest::SuggestedInsight {
         signal_kind: database::types::insights::InsightSignalKind::Metrics,
-        fingerprint: crate::insights::suggest::check_fingerprint("metrics:cargo-cache-miss", check),
+        fingerprint: crate::insights::suggest::CheckCard::CargoCacheMiss.fingerprint(check),
         target,
         title: crate::insights::suggest::make_title(&format!(
             "Repeated Cargo dependency rebuilds in {check}"
