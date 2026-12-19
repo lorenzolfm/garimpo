@@ -16,20 +16,6 @@ fn proto_probe_kind(kind: database::types::observability::ProjectProbeKind) -> i
     }
 }
 
-fn proto_datasource_uid(uid: database::types::observability::ObservabilityDatasourceUid) -> i32 {
-    match uid {
-        database::types::observability::ObservabilityDatasourceUid::Mimir => {
-            crate::proto::ObservabilityDatasourceUid::Mimir.into()
-        },
-        database::types::observability::ObservabilityDatasourceUid::Loki => {
-            crate::proto::ObservabilityDatasourceUid::Loki.into()
-        },
-        database::types::observability::ObservabilityDatasourceUid::Tempo => {
-            crate::proto::ObservabilityDatasourceUid::Tempo.into()
-        },
-    }
-}
-
 fn proto_comparator(comparator: database::types::observability::ProbeThresholdComparator) -> i32 {
     match comparator {
         database::types::observability::ProbeThresholdComparator::Gt => {
@@ -90,8 +76,9 @@ fn proto_observability(
 
 fn proto_probe(
     project_public_id: database::types::Uuidv7,
-    row: &database::queries::observability::ProjectProbeRow,
+    saved: &database::queries::observability::ProjectProbeWithFeed,
 ) -> crate::proto::ProjectProbe {
+    let row = &saved.probe;
     let threshold = row.threshold().map(|t| crate::proto::ProbeThreshold {
         comparator: proto_comparator(t.comparator()),
         value: t.value(),
@@ -103,7 +90,6 @@ fn proto_probe(
         project_public_id: project_public_id.to_string(),
         name: row.name.as_str().to_owned(),
         kind: proto_probe_kind(row.kind),
-        datasource_uid: proto_datasource_uid(row.datasource_uid),
         query: row.query.as_str().to_owned(),
         threshold,
         window_seconds,
@@ -111,6 +97,19 @@ fn proto_probe(
         enabled: row.enabled,
         created_at: Some(crate::grpc::timestamp(row.created_at)),
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
+        feed: Some(proto_probe_feed(&saved.feed)),
+    }
+}
+
+fn proto_probe_feed(found: &database::queries::data_sources::FeedRef) -> crate::proto::ProbeFeed {
+    crate::proto::ProbeFeed {
+        public_id: found.feed.public_id.to_string(),
+        uid: found.feed.uid.as_str().to_owned(),
+        name: found.feed.name.as_str().to_owned(),
+        r#type: crate::grpc::data_sources::proto_feed_type(found.feed.feed_type).into(),
+        data_source_name: found.source.name.as_str().to_owned(),
+        data_source_enabled: found.source.enabled,
+        missing_since: found.feed.missing_since.map(crate::grpc::timestamp),
     }
 }
 
@@ -129,25 +128,6 @@ fn parse_probe_kind(
         },
         crate::proto::ProjectProbeKind::Unspecified => {
             Err(tonic::Status::invalid_argument("kind: must be metrics, logs, or traces"))
-        },
-    }
-}
-
-fn parse_datasource_uid(
-    raw: crate::proto::ObservabilityDatasourceUid,
-) -> Result<database::types::observability::ObservabilityDatasourceUid, tonic::Status> {
-    match raw {
-        crate::proto::ObservabilityDatasourceUid::Mimir => {
-            Ok(database::types::observability::ObservabilityDatasourceUid::Mimir)
-        },
-        crate::proto::ObservabilityDatasourceUid::Loki => {
-            Ok(database::types::observability::ObservabilityDatasourceUid::Loki)
-        },
-        crate::proto::ObservabilityDatasourceUid::Tempo => {
-            Ok(database::types::observability::ObservabilityDatasourceUid::Tempo)
-        },
-        crate::proto::ObservabilityDatasourceUid::Unspecified => {
-            Err(tonic::Status::invalid_argument("datasource_uid: must be mimir, loki, or tempo"))
         },
     }
 }
@@ -206,40 +186,6 @@ fn parse_window_seconds(
         .map_err(|error| tonic::Status::invalid_argument(format!("window_seconds: {error}")))
 }
 
-fn extract_bearer_token(
-    metadata: &tonic::metadata::MetadataMap,
-) -> Option<features::admin_sessions::Token> {
-    metadata
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.strip_prefix(crate::grpc::admin::BEARER))
-        .and_then(|token| features::admin_sessions::Token::from_text(token).ok())
-}
-
-fn observability_method(rpc_name: &'static str) -> database::queries::admin_logs::Method {
-    database::queries::admin_logs::Method::new(
-        database::queries::admin_logs::OBSERVABILITY_SERVICE,
-        rpc_name,
-    )
-    .unwrap_or_else(|error| unreachable!("static ObservabilityService method is valid: {error}"))
-}
-
-fn serialize_audit_body(value: &serde_json::Value) -> Vec<u8> {
-    let bytes = serde_json::to_vec(value)
-        .unwrap_or_else(|error| unreachable!("serde_json::Value serialization failed: {error}"));
-    if bytes.len() <= features::admin_logs::BODY_BYTES_MAX {
-        return bytes;
-    }
-    let summary = serde_json::json!({
-        "truncated": true,
-        "original_bytes": bytes.len(),
-    });
-    let summary_bytes = serde_json::to_vec(&summary)
-        .unwrap_or_else(|error| unreachable!("truncated summary JSON failed: {error}"));
-    assert!(summary_bytes.len() <= features::admin_logs::BODY_BYTES_MAX);
-    summary_bytes
-}
-
 impl Observability {
     async fn run_admin_write<R, F, Fut>(
         &self,
@@ -252,46 +198,11 @@ impl Observability {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<R, tonic::Status>>,
     {
-        let token = extract_bearer_token(metadata);
-        let body = serialize_audit_body(audit_body);
-        let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
-        let call = features::admin_logs::Call {
-            token: token.as_ref(),
-            method: observability_method(rpc_name),
-            body: &body,
-            trace_id,
-        };
-        let (opened, auth) = features::admin_logs::open_authenticated(
-            &self.state.database,
-            &*self.state.cipher,
-            call,
-        )
-        .await
-        .map_err(crate::grpc::admin::log_error)?;
-
-        let result = match auth {
-            features::admin_sessions::AuthenticateOutcome::NoSession => {
-                Err(tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))
-            },
-            features::admin_sessions::AuthenticateOutcome::MustChangePassword => {
-                Err(tonic::Status::permission_denied(crate::grpc::admin::MUST_CHANGE))
-            },
-            features::admin_sessions::AuthenticateOutcome::Full(_) => {
-                action().await.map(tonic::Response::new)
-            },
-        };
-
-        let code = crate::grpc::admin::logged_code(
-            result.as_ref().map_or_else(tonic::Status::code, |_| tonic::Code::Ok),
+        let method = crate::grpc::audited::method(
+            database::queries::admin_logs::OBSERVABILITY_SERVICE,
+            rpc_name,
         );
-        if let Err(error) = features::admin_logs::answer(&self.state.database, opened, code).await {
-            tracing::error!(
-                %error,
-                rpc = rpc_name,
-                "observability write ran and its audit log has no code"
-            );
-        }
-        result
+        crate::grpc::audited::write(&self.state, metadata, method, audit_body, action).await
     }
 }
 
@@ -476,7 +387,7 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             "probe_public_id": req.probe_public_id,
             "name": req.name,
             "kind": req.kind.as_str_name(),
-            "datasource_uid": req.datasource_uid.as_str_name(),
+            "feed_public_id": req.feed_public_id,
             "query": req.query,
             "threshold": req.threshold.as_ref().map(|t| serde_json::json!({
                 "comparator": t.comparator.as_str_name(),
@@ -512,7 +423,9 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
                 .parse::<database::types::sentinel::SentinelProbeName>()
                 .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
             let kind = parse_probe_kind(req.kind)?;
-            let datasource_uid = parse_datasource_uid(req.datasource_uid)?;
+            let feed = features::observability::FeedChoice::PublicId(
+                crate::grpc::domain::parse_uuid("feed_public_id", req.feed_public_id.trim())?,
+            );
             let query =
                 database::types::observability::ObservabilityProbeQuery::parse_trimmed(&req.query)
                     .map_err(|error| tonic::Status::invalid_argument(format!("query: {error}")))?;
@@ -528,23 +441,20 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
                 .transpose()?;
             let window_seconds = parse_window_seconds(req.window_seconds)?;
             let severity = parse_severity(req.severity)?;
-            let spec = database::types::observability::ValidatedProbeSpec::try_new(
-                kind,
-                datasource_uid,
-                query,
-                threshold,
-                window_seconds,
-                severity,
-            )
-            .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
-
             let outcome = features::observability::upsert_project_probe(
                 &self.state.database,
                 lookup,
                 features::observability::UpsertProjectProbeRequest {
                     probe_public_id,
                     name,
-                    spec,
+                    feed,
+                    draft: features::observability::ProbeDraft {
+                        kind,
+                        query,
+                        threshold,
+                        window_seconds,
+                        severity,
+                    },
                     enabled: req.enabled,
                 },
             )
@@ -580,6 +490,14 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
                 },
                 features::observability::UpsertProjectProbeOutcome::NameConflict => {
                     Err(tonic::Status::already_exists("a probe with that name already exists"))
+                },
+                features::observability::UpsertProjectProbeOutcome::UnusableFeed(unusable) => {
+                    Err(match unusable {
+                        features::observability::UnusableFeed::NotFound => {
+                            tonic::Status::not_found(unusable.to_string())
+                        },
+                        _ => tonic::Status::invalid_argument(unusable.to_string()),
+                    })
                 },
                 features::observability::UpsertProjectProbeOutcome::TooManyProbes => {
                     Err(tonic::Status::resource_exhausted(format!(

@@ -25,15 +25,16 @@
     PROBE_KIND_OPTIONS,
     PROJECT_PROBES_MAX,
     SEVERITY_OPTIONS,
-    allowedDatasourcesForKind,
     buildEffectiveLokiSelector,
-    defaultDatasourceForKind,
+    feedLabel,
+    feedsForKind,
     formatProbeThreshold,
     formatWindowSeconds,
+    missingSetupStep,
     parseServiceNamesInput,
     severityTone,
     validateProbeDraft,
-    type ObservabilityDatasourceUidName,
+    type ProbeFeedView,
     type ProjectProbeKindName,
     type ProjectProbeSeverityName,
     type ProjectProbeView,
@@ -54,7 +55,7 @@
     probePublicId: string;
     name: string;
     kind: string;
-    datasourceUid: string;
+    feedPublicId: string;
     query: string;
     thresholdComparator: string;
     thresholdValue: string;
@@ -161,6 +162,7 @@
       ? form.scopeMessage
       : null,
   );
+  const scopeSuggestion = $derived(form && "scopeSuggestion" in form ? form.scopeSuggestion : null);
   const probeListError = $derived(form && "probeListError" in form ? form.probeListError : null);
   const probeListMessage = $derived(
     form && "probeListMessage" in form ? form.probeListMessage : null,
@@ -227,12 +229,7 @@
   let probeKind = $state<ProjectProbeKindName>(
     untrack(() => (formProbeValues?.kind as ProjectProbeKindName | undefined) ?? "metrics"),
   );
-  let probeDatasource = $state<ObservabilityDatasourceUidName>(
-    untrack(
-      () =>
-        (formProbeValues?.datasourceUid as ObservabilityDatasourceUidName | undefined) ?? "mimir",
-    ),
-  );
+  let chosenFeedId = $state(untrack(() => formProbeValues?.feedPublicId ?? ""));
   let probeQuery = $state(untrack(() => formProbeValues?.query ?? ""));
   let probeComparator = $state(untrack(() => formProbeValues?.thresholdComparator ?? ""));
   let probeThresholdValue = $state(untrack(() => formProbeValues?.thresholdValue ?? ""));
@@ -255,7 +252,7 @@
     editingProbeId = formProbeValues.probePublicId;
     probeName = formProbeValues.name;
     probeKind = formProbeValues.kind as ProjectProbeKindName;
-    probeDatasource = formProbeValues.datasourceUid as ObservabilityDatasourceUidName;
+    chosenFeedId = formProbeValues.feedPublicId;
     probeQuery = formProbeValues.query;
     probeComparator = formProbeValues.thresholdComparator;
     probeThresholdValue = formProbeValues.thresholdValue;
@@ -264,12 +261,30 @@
     probeEnabled = formProbeValues.enabled;
   });
 
-  const allowedDatasources = $derived(allowedDatasourcesForKind(probeKind));
+  const savedFeed = $derived<ProbeFeedView | null>(
+    data.probes.find((probe) => probe.publicId === editingProbeId)?.feed ?? null,
+  );
+  const probeFeeds = $derived(feedsForKind(probeKind, data.feeds, savedFeed));
+  const probeFeed = $derived(
+    probeFeeds.find((feed) => feed.publicId === chosenFeedId) ?? probeFeeds[0] ?? null,
+  );
+  const serviceFeeds = $derived([
+    ...feedsForKind("logs", data.feeds),
+    ...feedsForKind("metrics", data.feeds),
+  ]);
+  const traceFeeds = $derived(data.feeds.filter((feed) => feed.usable && feed.type === "tempo"));
+  const missingStep = $derived(
+    missingSetupStep({
+      dataSources: data.dataSources,
+      mapped: data.observability !== null,
+      probes: data.probes.length,
+    }),
+  );
   const probeValidation = $derived(
     validateProbeDraft({
       name: probeName,
       kind: probeKind,
-      datasourceUid: probeDatasource,
+      feed: probeFeed,
       query: probeQuery,
       thresholdComparator: probeKind === "logs" ? "" : probeComparator,
       thresholdValue: probeKind === "logs" ? "" : probeThresholdValue,
@@ -280,10 +295,6 @@
   );
 
   function handleKindChange() {
-    const allowed = allowedDatasourcesForKind(probeKind);
-    if (!allowed.includes(probeDatasource)) {
-      probeDatasource = defaultDatasourceForKind(probeKind);
-    }
     if (probeKind === "logs") {
       probeComparator = "";
       probeThresholdValue = "";
@@ -323,7 +334,7 @@
     editingProbeId = probe.publicId;
     probeName = probe.name;
     probeKind = probe.kind;
-    probeDatasource = probe.datasourceUid;
+    chosenFeedId = probe.feed.publicId;
     probeQuery = probe.query;
     probeComparator = probe.threshold ? probe.threshold.comparator : "";
     probeThresholdValue = probe.threshold ? String(probe.threshold.value) : "";
@@ -350,7 +361,7 @@
     editingProbeId = "";
     probeName = "";
     probeKind = "metrics";
-    probeDatasource = "mimir";
+    chosenFeedId = "";
     probeQuery = "";
     probeComparator = "";
     probeThresholdValue = "";
@@ -438,7 +449,32 @@
         <a href="/login" class="font-medium text-accent underline hover:text-accent-hover"
           >Sign in</a
         >
-        to edit this project's Loki, Mimir, and Tempo observability scope or manage probes.
+        to edit this project's Loki, Prometheus, and Tempo observability scope or manage probes.
+      </AlertBanner>
+    {/if}
+
+    {#if data.feedsProblem}
+      <AlertBanner tone="error" title="The data sources didn't load"
+        >{data.feedsProblem}</AlertBanner
+      >
+    {/if}
+
+    {#if missingStep === "data-source"}
+      <AlertBanner tone="status" title="Step 1 of 3: no data source is connected">
+        Probes read a Grafana.
+        <a href="/data-sources" class="font-medium text-accent underline hover:text-accent-hover">
+          Connect one under Data sources
+        </a>
+        first.
+      </AlertBanner>
+    {:else if missingStep === "mapping"}
+      <AlertBanner tone="status" title="Step 2 of 3: no mapping yet">
+        No services are mapped to {data.project.slug}. Fill in the scope below, or choose a feed and
+        let garimpo suggest one, then save it.
+      </AlertBanner>
+    {:else if missingStep === "probe"}
+      <AlertBanner tone="status" title="Step 3 of 3: no probes yet">
+        The scope is saved. Add a probe below, and the next Sentinel sweep runs it.
       </AlertBanner>
     {/if}
 
@@ -468,6 +504,36 @@
         <AlertBanner tone="error">{scopeError}</AlertBanner>
       {:else if scopeSavedMessage}
         <AlertBanner tone="ok">{scopeSavedMessage}</AlertBanner>
+      {:else if scopeSuggestion}
+        <AlertBanner tone="status">{scopeSuggestion}</AlertBanner>
+      {/if}
+
+      {#if canManage && serviceFeeds.length + traceFeeds.length > 0}
+        <form
+          method="POST"
+          action="?/suggestScope"
+          use:enhance={submitInPlace}
+          class="grid grid-cols-1 items-end gap-4 rounded-control border border-border-default
+                 bg-canvas px-3.5 py-3 md:grid-cols-3"
+        >
+          <FormField for="suggest-service-feed" label="Services and namespace from">
+            <SelectField id="suggest-service-feed" name="serviceFeed" size="sm">
+              {#each serviceFeeds as feed (feed.publicId)}
+                <option value={feed.publicId}>{feedLabel(feed)}</option>
+              {/each}
+              <option value="">None</option>
+            </SelectField>
+          </FormField>
+          <FormField for="suggest-trace-feed" label="Tempo service from">
+            <SelectField id="suggest-trace-feed" name="traceFeed" size="sm">
+              {#each traceFeeds as feed (feed.publicId)}
+                <option value={feed.publicId}>{feedLabel(feed)}</option>
+              {/each}
+              <option value="">None</option>
+            </SelectField>
+          </FormField>
+          <Button type="submit" variant="secondary" size="sm">Suggest scope</Button>
+        </form>
       {/if}
 
       <form method="POST" action="?/saveScope" use:enhance={submitInPlace} class="space-y-4">
@@ -576,7 +642,9 @@
         >
           No observability probes configured for
           <span class="font-mono">{data.project.slug}</span>
-          yet. Add a Mimir metric probe, Loki log probe, or Tempo trace probe below.
+          yet. {missingStep === "data-source"
+            ? "They need a connected data source first."
+            : "Add a metric, log, or trace probe below."}
         </p>
       {:else}
         <DataTable
@@ -594,7 +662,10 @@
               <td class="px-4 py-3 whitespace-nowrap">
                 <span class="font-mono text-fg-primary">{probe.kind}</span>
                 <span class="text-fg-muted"> / </span>
-                <span class="font-mono text-fg-secondary">{probe.datasourceUid}</span>
+                <span class="font-mono text-fg-secondary">{probe.feed.uid}</span>
+                <div class="text-[11px] text-fg-secondary">
+                  {probe.feed.dataSourceName}{probe.feed.usable ? "" : " · not in use"}
+                </div>
               </td>
               <td class="max-w-md px-4 py-3">
                 <code class="block break-all font-mono text-[11px] text-fg-secondary">
@@ -807,15 +878,17 @@
             </SelectField>
           </FormField>
 
-          <FormField for="probe-datasource" label="Datasource UID">
+          <FormField for="probe-feed" label="Feed">
             <SelectField
-              id="probe-datasource"
-              name="datasourceUid"
-              disabled={!canManage}
-              bind:value={probeDatasource}
+              id="probe-feed"
+              name="feedPublicId"
+              disabled={!canManage || probeFeeds.length === 0}
+              bind:value={() => probeFeed?.publicId ?? "", (value) => (chosenFeedId = value)}
             >
-              {#each allowedDatasources as dsOption (dsOption)}
-                <option value={dsOption}>{dsOption}</option>
+              {#each probeFeeds as feed (feed.publicId)}
+                <option value={feed.publicId}>{feedLabel(feed)}</option>
+              {:else}
+                <option value="">No connected feed fits</option>
               {/each}
             </SelectField>
           </FormField>

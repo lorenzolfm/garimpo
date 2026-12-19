@@ -5,6 +5,13 @@ const _: () = assert!(MODEL_CONCURRENCY_MAX > 0);
 const _: () = assert!(!SWEEP_TIMEOUT.is_zero());
 
 pub struct SentinelRuntime {
+    configured: Option<Configured>,
+    connector: std::sync::Arc<crate::data_sources::GrafanaConnector>,
+    cipher: std::sync::Arc<seal::Cipher>,
+    sweep_lock: tokio::sync::Mutex<()>,
+}
+
+pub struct Configured {
     config: std::sync::Arc<sentinel::config::Config>,
     grafana: crate::sentinel::grafana::Grafana,
     github: crate::sentinel::github::GitHub,
@@ -12,10 +19,9 @@ pub struct SentinelRuntime {
     mcp: Option<crate::sentinel::mcp::Mcp>,
     model: Option<crate::sentinel::model::Model>,
     model_budget: tokio::sync::Mutex<sentinel::explain::CallBudget>,
-    sweep_lock: tokio::sync::Mutex<()>,
 }
 
-impl SentinelRuntime {
+impl Configured {
     #[must_use]
     pub fn new(
         config: std::sync::Arc<sentinel::config::Config>,
@@ -34,7 +40,6 @@ impl SentinelRuntime {
             mcp,
             model,
             model_budget: tokio::sync::Mutex::new(sentinel::explain::CallBudget::new(limit)),
-            sweep_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -46,70 +51,6 @@ impl SentinelRuntime {
     #[must_use]
     pub const fn github(&self) -> &crate::sentinel::github::GitHub {
         &self.github
-    }
-
-    pub async fn run_sweep(
-        &self,
-        pool: &database::Pool,
-    ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
-        let Ok(sweep_guard) = self.sweep_lock.try_lock() else {
-            return Err(features::sentinel::SweepError::AlreadyRunning);
-        };
-        let result = match tokio::time::timeout(SWEEP_TIMEOUT, self.run_sweep_locked(pool)).await {
-            Ok(outcome) => outcome,
-            Err(_) => Err(features::sentinel::SweepError::TimedOut),
-        };
-        drop(sweep_guard);
-        result
-    }
-
-    async fn run_sweep_locked(
-        &self,
-        pool: &database::Pool,
-    ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
-        let (now, tracked) = features::sentinel::load_tracked_findings(pool)
-            .await
-            .map_err(features::sentinel::SweepError::Database)?;
-
-        let login = self.login.as_deref();
-        let tests = features::sentinel::signals::load(pool, &self.config, true)
-            .await
-            .map_err(features::sentinel::SweepError::Ledger)?;
-        let (mut observed, project_observed, ledger_result) = tokio::join!(
-            crate::sentinel::sweep::observe(&self.config, &self.grafana, now),
-            crate::sentinel::sweep::observe_project_probes(
-                tests.project_probes,
-                &self.grafana,
-                now,
-            ),
-            crate::sentinel::sweep::fetch_ledger(&self.config, &self.github, login, tests.repos),
-        );
-        observed.findings.extend(project_observed.findings);
-        observed.failures.extend(project_observed.failures);
-        observed.findings.extend(tests.findings);
-        observed.failures.extend(tests.failures);
-        let (_, repo_ledgers) = ledger_result
-            .map_err(|error| features::sentinel::SweepError::Ledger(error.to_string()))?;
-
-        let findings_observed = u32::try_from(observed.findings.len()).unwrap_or(u32::MAX);
-        let probe_failures = u32::try_from(observed.failures.len()).unwrap_or(u32::MAX);
-        let failed_probes = observed.failures.into_iter().map(|(probe, _)| probe).collect();
-        let input = self
-            .prepare_plan(
-                now,
-                &observed.findings,
-                &tracked,
-                repo_ledgers,
-                features::sentinel::Coverage::Sweep { failed_probes, started_at: now },
-            )
-            .await;
-        let features::sentinel::CommittedPlan { actions, tally } = pool
-            .write(async move |connection| {
-                features::sentinel::commit_plan(connection, &input).await
-            })
-            .await
-            .map_err(features::sentinel::SweepError::Database)?;
-        Ok(features::sentinel::SweepSummary { findings_observed, probe_failures, tally, actions })
     }
 
     pub(crate) async fn prepare_notification(
@@ -130,7 +71,7 @@ impl SentinelRuntime {
         if tracked.is_empty() {
             return Ok(None);
         }
-        let tests = features::sentinel::signals::load(pool, &self.config, false).await?;
+        let tests = features::sentinel::signals::load(pool, Some(&self.config), false).await?;
         let ledger_started_at = pool.now().get();
         let (_, ledger) = crate::sentinel::sweep::fetch_ledger(
             &self.config,
@@ -402,6 +343,151 @@ impl SentinelRuntime {
             }
         }
         results
+    }
+}
+
+impl SentinelRuntime {
+    #[must_use]
+    pub fn new(
+        configured: Option<Configured>,
+        connector: std::sync::Arc<crate::data_sources::GrafanaConnector>,
+        cipher: std::sync::Arc<seal::Cipher>,
+    ) -> Self {
+        Self { configured, connector, cipher, sweep_lock: tokio::sync::Mutex::new(()) }
+    }
+
+    #[must_use]
+    pub const fn configured(&self) -> Option<&Configured> {
+        self.configured.as_ref()
+    }
+
+    pub async fn run_sweep(
+        &self,
+        pool: &database::Pool,
+    ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
+        let Ok(sweep_guard) = self.sweep_lock.try_lock() else {
+            return Err(features::sentinel::SweepError::AlreadyRunning);
+        };
+        let result = match tokio::time::timeout(SWEEP_TIMEOUT, self.run_sweep_locked(pool)).await {
+            Ok(outcome) => outcome,
+            Err(_) => Err(features::sentinel::SweepError::TimedOut),
+        };
+        drop(sweep_guard);
+        result
+    }
+
+    async fn run_sweep_locked(
+        &self,
+        pool: &database::Pool,
+    ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
+        let (now, tracked) = features::sentinel::load_tracked_findings(pool)
+            .await
+            .map_err(features::sentinel::SweepError::Database)?;
+        let config = self.configured.as_ref().map(|configured| &*configured.config);
+        let loaded = features::sentinel::signals::load(pool, config, true)
+            .await
+            .map_err(features::sentinel::SweepError::Ledger)?;
+        let sources = self.connected_grafanas(&loaded.connections);
+        let project_probes =
+            crate::sentinel::sweep::observe_project_probes(loaded.project_probes, &sources, now);
+        let (mut observed, project_observed, ledger_result) =
+            if let Some(configured) = &self.configured {
+                let (observed, project_observed, ledger) = tokio::join!(
+                    crate::sentinel::sweep::observe(&configured.config, &configured.grafana, now),
+                    project_probes,
+                    crate::sentinel::sweep::fetch_ledger(
+                        &configured.config,
+                        &configured.github,
+                        configured.login.as_deref(),
+                        loaded.repos,
+                    ),
+                );
+                (observed, project_observed, Some(ledger))
+            } else {
+                let none =
+                    crate::sentinel::sweep::Observed { findings: Vec::new(), failures: Vec::new() };
+                (none, project_probes.await, None)
+            };
+        for (probe, error) in &project_observed.failures {
+            tracing::warn!(probe = probe.as_str(), %error, "a project probe failed");
+        }
+        observed.findings.extend(project_observed.findings);
+        observed.failures.extend(project_observed.failures);
+        observed.findings.extend(loaded.findings);
+        observed.failures.extend(loaded.failures);
+
+        let findings_observed = u32::try_from(observed.findings.len()).unwrap_or(u32::MAX);
+        let probe_failures = u32::try_from(observed.failures.len()).unwrap_or(u32::MAX);
+        let failed_probes = observed.failures.into_iter().map(|(probe, _)| probe).collect();
+        let coverage = features::sentinel::Coverage::Sweep { failed_probes, started_at: now };
+        let input = match self.configured.as_ref().zip(ledger_result) {
+            Some((configured, ledger)) => {
+                let (_, repo_ledgers) = ledger
+                    .map_err(|error| features::sentinel::SweepError::Ledger(error.to_string()))?;
+                configured
+                    .prepare_plan(now, &observed.findings, &tracked, repo_ledgers, coverage)
+                    .await
+            },
+            None => plan_without_github(now, observed.findings, coverage),
+        };
+        let features::sentinel::CommittedPlan { actions, tally } = pool
+            .write(async move |connection| {
+                features::sentinel::commit_plan(connection, &input).await
+            })
+            .await
+            .map_err(features::sentinel::SweepError::Database)?;
+        Ok(features::sentinel::SweepSummary { findings_observed, probe_failures, tally, actions })
+    }
+
+    fn connected_grafanas(
+        &self,
+        connections: &[database::queries::data_sources::SealedConnection],
+    ) -> crate::sentinel::sweep::ConnectedGrafanas {
+        connections
+            .iter()
+            .map(|connection| {
+                let grafana = features::data_sources::open_token(&self.cipher, connection)
+                    .map_err(|_| "its saved token doesn't open: replace the token".to_owned())
+                    .and_then(|token| {
+                        self.connector
+                            .grafana(
+                                features::data_sources::Target {
+                                    base_url: &connection.base_url,
+                                    token: &token,
+                                },
+                                crate::sentinel::http::Limits::default(),
+                            )
+                            .map_err(|error| error.to_string())
+                    });
+                (connection.id, grafana)
+            })
+            .collect()
+    }
+}
+
+fn plan_without_github(
+    now: time::OffsetDateTime,
+    findings: Vec<sentinel::finding::Finding>,
+    coverage: features::sentinel::Coverage,
+) -> features::sentinel::CommitSweepInput {
+    let mut seen = std::collections::BTreeSet::new();
+    features::sentinel::CommitSweepInput {
+        ledger: Vec::new(),
+        active_items: findings
+            .into_iter()
+            .filter(|finding| seen.insert(finding.fingerprint()))
+            .map(|finding| features::sentinel::PlannedActiveItem {
+                finding,
+                decision: features::sentinel::PlannedActiveDecision::Held {
+                    hold: sentinel::triage::Hold::NoGithub,
+                    entry: None,
+                },
+            })
+            .collect(),
+        quiet_items: Vec::new(),
+        coverage,
+        ledger_started_at: now,
+        max_opened_per_day: 0,
     }
 }
 

@@ -940,9 +940,9 @@ pub(crate) fn write_version(out: &mut impl std::io::Write) -> std::io::Result<()
     out.flush()
 }
 
-pub(crate) fn build_sentinel_runtime(
+pub(crate) fn build_configured_sentinel(
     settings: &crate::environment::SentinelSettings,
-) -> Result<garimpo::sentinel::service::SentinelRuntime, String> {
+) -> Result<garimpo::sentinel::service::Configured, String> {
     let text = read_bounded(&settings.config, sentinel::config::CONFIG_BYTES_MAX)
         .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
     let config = sentinel::config::parse(&text)
@@ -999,7 +999,7 @@ pub(crate) fn build_sentinel_runtime(
         },
         None => None,
     };
-    Ok(garimpo::sentinel::service::SentinelRuntime::new(
+    Ok(garimpo::sentinel::service::Configured::new(
         std::sync::Arc::new(config),
         grafana,
         github,

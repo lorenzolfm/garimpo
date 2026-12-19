@@ -28,6 +28,21 @@ after(async () => {
   await vite.close();
 });
 
+/**
+ * @param {import("../src/lib/data-sources").FeedTypeName} type
+ * @param {Partial<import("../src/lib/observability").ProbeFeedView>} [over]
+ * @returns {import("../src/lib/observability").ProbeFeedView}
+ */
+function feed(type, over = {}) {
+  const [uid, last] = {
+    prometheus: ["mimir", "1"],
+    loki: ["loki", "2"],
+    tempo: ["tempo", "3"],
+  }[type];
+  const publicId = `01900000-0000-7000-8000-0000000000a${last}`;
+  return { publicId, uid, name: uid, type, dataSourceName: "homelab", usable: true, ...over };
+}
+
 describe("observability client validation and previews", () => {
   it("validates namespaces, service names, Loki selectors, and probe drafts", () => {
     assert.equal(obs.isValidKubernetesNamespace("default"), true);
@@ -56,7 +71,7 @@ describe("observability client validation and previews", () => {
     const defaultThresholdProbe = obs.validateProbeDraft({
       name: "http-5xx-rate",
       kind: "metrics",
-      datasourceUid: "mimir",
+      feed: feed("prometheus"),
       query: "sum(rate(http_5xx[5m]))",
       thresholdComparator: "",
       thresholdValue: "",
@@ -77,11 +92,11 @@ describe("observability client validation and previews", () => {
     );
   });
 
-  it("validates probe drafts and rejects incompatible datasource or log thresholds", () => {
+  it("validates probe drafts and rejects incompatible feed or log thresholds", () => {
     const validMetrics = obs.validateProbeDraft({
       name: "http-5xx-rate",
       kind: "metrics",
-      datasourceUid: "mimir",
+      feed: feed("prometheus"),
       query: "sum(rate(http_5xx[5m]))",
       thresholdComparator: "gt",
       thresholdValue: "0.05",
@@ -95,10 +110,10 @@ describe("observability client validation and previews", () => {
     assert.match(validMetrics.summary, /> 0.05/);
     assert.match(validMetrics.summary, /15m/);
 
-    const badDatasource = obs.validateProbeDraft({
+    const badFeed = obs.validateProbeDraft({
       name: "http-5xx-rate",
       kind: "metrics",
-      datasourceUid: "loki",
+      feed: feed("loki"),
       query: "up",
       thresholdComparator: "gt",
       thresholdValue: "0",
@@ -106,13 +121,13 @@ describe("observability client validation and previews", () => {
       severity: "warning",
       enabled: true,
     });
-    assert.equal(badDatasource.valid, false);
-    assert.ok(badDatasource.errors.some((msg) => msg.includes("require datasource mimir")));
+    assert.equal(badFeed.valid, false);
+    assert.ok(badFeed.errors.some((msg) => msg.includes("require a Prometheus feed")));
 
     const badLogThreshold = obs.validateProbeDraft({
       name: "error-logs",
       kind: "logs",
-      datasourceUid: "loki",
+      feed: feed("loki"),
       query: '{namespace="default"}',
       thresholdComparator: "gt",
       thresholdValue: "10",
@@ -125,8 +140,32 @@ describe("observability client validation and previews", () => {
   });
 });
 
+describe("feeds and setup steps", () => {
+  it("offers usable feeds of the kind, and keeps the one a probe already has", () => {
+    const off = feed("loki", { publicId: "off", usable: false });
+    const feeds = [feed("prometheus"), feed("loki"), off, feed("tempo")];
+    assert.deepEqual(obs.feedsForKind("logs", feeds), [feed("loki")]);
+    assert.deepEqual(obs.feedsForKind("logs", feeds, off), [feed("loki"), off]);
+    assert.deepEqual(obs.feedsForKind("logs", [], off), [off]);
+    assert.deepEqual(obs.feedsForKind("traces", feeds), [feed("tempo"), feed("prometheus")]);
+    assert.match(obs.feedLabel(off), /^homelab \/ loki \(Loki\) · not in use$/);
+  });
+
+  it("names the first step that is missing", () => {
+    const step = obs.missingSetupStep;
+    assert.equal(step({ dataSources: 0, mapped: true, probes: 1 }), "data-source");
+    assert.equal(step({ dataSources: 1, mapped: false, probes: 0 }), "mapping");
+    assert.equal(step({ dataSources: null, mapped: false, probes: 0 }), "mapping");
+    assert.equal(step({ dataSources: 1, mapped: true, probes: 0 }), "probe");
+    assert.equal(step({ dataSources: 1, mapped: true, probes: 1 }), null);
+  });
+});
+
 describe("/projects/[slug]/observability SSR rendering", () => {
   const baseData = {
+    dataSources: 1,
+    feeds: [feed("prometheus"), feed("loki"), feed("tempo")],
+    feedsProblem: null,
     pageTitle: "garimpo · Observability",
     canManage: true,
     project: {
@@ -159,7 +198,7 @@ describe("/projects/[slug]/observability SSR rendering", () => {
         projectPublicId: "01900000-0000-7000-8000-000000000001",
         name: "outbox-dead",
         kind: "metrics",
-        datasourceUid: "mimir",
+        feed: feed("prometheus"),
         query: 'garimpo_outbox{message_state="dead"}',
         threshold: { comparator: "gt", value: 0 },
         windowSeconds: 900,
@@ -173,7 +212,7 @@ describe("/projects/[slug]/observability SSR rendering", () => {
         projectPublicId: "01900000-0000-7000-8000-000000000001",
         name: "http-5xx-rate",
         kind: "metrics",
-        datasourceUid: "mimir",
+        feed: feed("prometheus"),
         query: 'sum(rate(http_requests_total{status=~"5.."}[5m]))',
         threshold: { comparator: "gt", value: 0.05 },
         windowSeconds: 300,
@@ -185,16 +224,18 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     ],
   };
 
+  /** @param {object} [over] */
+  function page(over = {}) {
+    return render(observabilityPage, {
+      props: { data: { ...baseData, ...over }, form: null },
+    }).body;
+  }
+
   it(
     "renders DataTable caption, probe-specific labels, deferred delete, semantic warning, " +
       "and clean copy",
     () => {
-      const { body } = render(observabilityPage, {
-        props: {
-          data: baseData,
-          form: null,
-        },
-      });
+      const body = page();
 
       assert.match(body, /Could not load performance data: timeout/);
       assert.match(body, /Runtime LGTM Scope/);
@@ -240,18 +281,35 @@ describe("/projects/[slug]/observability SSR rendering", () => {
   );
 
   it("omits Actions column and mutation controls when canManage is false", () => {
-    const { body } = render(observabilityPage, {
-      props: {
-        data: { ...baseData, canManage: false },
-        form: null,
-      },
-    });
-
+    const body = page({ canManage: false });
     const thTags = body.match(/<th\b[^>]*>/g) ?? [];
     assert.equal(thTags.length, 6, "expected 6 table headers when canManage is false");
     assert.doesNotMatch(body, />\s*Actions\s*<\/th>/);
     assert.doesNotMatch(body, /aria-label="Edit probe outbox-dead"/);
     assert.doesNotMatch(body, /aria-label="Delete probe outbox-dead"/);
     assert.doesNotMatch(body, /action="\?\/deleteProbe"/);
+  });
+
+  it("shows each feed by its data source and offers a suggested scope", () => {
+    const body = page();
+    assert.match(body, /homelab \/ mimir \(Prometheus\)/);
+    assert.match(body, /action="\?\/suggestScope"/);
+    assert.doesNotMatch(body, /Step \d of 3/);
+    assert.doesNotMatch(page({ canManage: false }), /suggestScope/);
+  });
+
+  it("says which setup step is missing", () => {
+    const unconnected = page({ dataSources: 0, feeds: [], observability: null, probes: [] });
+    assert.match(unconnected, /Step 1 of 3: no data source is connected/);
+    assert.match(unconnected, /href="\/data-sources"/);
+    assert.match(unconnected, /No connected feed fits/);
+    assert.match(page({ observability: null, probes: [] }), /Step 2 of 3: no mapping yet/);
+    assert.match(page({ probes: [] }), /Step 3 of 3: no probes yet/);
+  });
+
+  it("says when the data sources did not load", () => {
+    const body = page({ dataSources: null, feeds: [], feedsProblem: "Control is unavailable." });
+    assert.match(body, /Control is unavailable\./);
+    assert.doesNotMatch(body, /no data source is connected/);
   });
 });
