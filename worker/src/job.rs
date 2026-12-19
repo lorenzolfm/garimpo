@@ -3722,7 +3722,7 @@ async fn download_upstream_step_artifact(
     lease_id: i64,
     artifact_public_id: &str,
 ) -> Result<(crate::proto::UpstreamJobArtifact, Vec<u8>), String> {
-    let mut request = tonic::Request::new(crate::proto::DownloadUpstreamJobArtifactRequest {
+    let mut request = tonic::Request::new(crate::proto::GetUpstreamArtifactRequest {
         job_id,
         lease_id,
         artifact_uuid: artifact_public_id.to_owned(),
@@ -3730,7 +3730,7 @@ async fn download_upstream_step_artifact(
     request.set_timeout(ARTIFACT_UPLOAD_TIMEOUT);
     let mut stream = client
         .clone()
-        .download_upstream_job_artifact(request)
+        .get_upstream_artifact(request)
         .await
         .map_err(|status| format!("download artifact {artifact_public_id}: {status}"))?
         .into_inner();
@@ -3742,9 +3742,7 @@ async fn download_upstream_step_artifact(
         .map_err(|status| format!("reading artifact {artifact_public_id}: {status}"))?
     {
         match frame.payload {
-            Some(crate::proto::download_upstream_job_artifact_response::Payload::Artifact(
-                artifact,
-            )) => {
+            Some(crate::proto::get_upstream_artifact_response::Payload::Artifact(artifact)) => {
                 if meta.is_some() {
                     return Err(format!("duplicate metadata frame for {artifact_public_id}"));
                 }
@@ -3758,7 +3756,7 @@ async fn download_upstream_step_artifact(
                 }
                 meta = Some(artifact);
             },
-            Some(crate::proto::download_upstream_job_artifact_response::Payload::Chunk(chunk)) => {
+            Some(crate::proto::get_upstream_artifact_response::Payload::Chunk(chunk)) => {
                 if meta.is_none() {
                     return Err(format!("chunk received before metadata for {artifact_public_id}"));
                 }
@@ -3803,7 +3801,7 @@ async fn download_step_artifacts(
     logs: &crate::upload::Sender,
 ) -> Result<(), String> {
     for download in downloads {
-        let mut request = tonic::Request::new(crate::proto::ListUpstreamJobArtifactsRequest {
+        let mut request = tonic::Request::new(crate::proto::ListUpstreamArtifactsRequest {
             job_id,
             lease_id,
             upstream_job_name: download.from.as_str().to_owned(),
@@ -3811,7 +3809,7 @@ async fn download_step_artifacts(
         request.set_timeout(ARTIFACT_UPLOAD_TIMEOUT);
         let listed = client
             .clone()
-            .list_upstream_job_artifacts(request)
+            .list_upstream_artifacts(request)
             .await
             .map_err(|status| {
                 format!("Could not list artifacts from step `{}`: {status}.", download.from)

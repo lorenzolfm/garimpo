@@ -19,10 +19,8 @@ service WorkerService {
   rpc QueryMissingPaths(QueryMissingPathsRequest) returns (QueryMissingPathsResponse);
   rpc UploadNar(stream UploadNarRequest) returns (UploadNarResponse);
   rpc UploadJobArtifact(stream UploadJobArtifactRequest) returns (UploadJobArtifactResponse);
-  rpc ListUpstreamJobArtifacts(ListUpstreamJobArtifactsRequest)
-      returns (ListUpstreamJobArtifactsResponse);
-  rpc DownloadUpstreamJobArtifact(DownloadUpstreamJobArtifactRequest)
-      returns (stream DownloadUpstreamJobArtifactResponse);
+  rpc ListUpstreamArtifacts(ListUpstreamArtifactsRequest) returns (ListUpstreamArtifactsResponse);
+  rpc GetUpstreamArtifact(GetUpstreamArtifactRequest) returns (stream GetUpstreamArtifactResponse);
 }
 
 message PairRequest {
@@ -320,23 +318,23 @@ message UpstreamJobArtifact {
   string metadata_json = 6;
 }
 
-message ListUpstreamJobArtifactsRequest {
+message ListUpstreamArtifactsRequest {
   int64 job_id = 1;
   int64 lease_id = 2;
   string upstream_job_name = 3;
 }
 
-message ListUpstreamJobArtifactsResponse {
+message ListUpstreamArtifactsResponse {
   repeated UpstreamJobArtifact artifacts = 1;
 }
 
-message DownloadUpstreamJobArtifactRequest {
+message GetUpstreamArtifactRequest {
   int64 job_id = 1;
   int64 lease_id = 2;
   string artifact_uuid = 3;
 }
 
-message DownloadUpstreamJobArtifactResponse {
+message GetUpstreamArtifactResponse {
   oneof payload {
     UpstreamJobArtifact artifact = 1;
     bytes chunk = 2;

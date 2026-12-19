@@ -1104,10 +1104,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const QUERY_MISSING_PATHS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const UPLOAD_NAR_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const UPLOAD_JOB_ARTIFACT_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const LIST_UPSTREAM_JOB_ARTIFACTS_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const DOWNLOAD_UPSTREAM_JOB_ARTIFACT_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LIST_UPSTREAM_ARTIFACTS_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const GET_UPSTREAM_ARTIFACT_TRANSACTIONS: database::Budget = database::Budget::of(2);
 
-    type DownloadUpstreamJobArtifactStream = UpstreamArtifactPayloadStream;
+    type GetUpstreamArtifactStream = UpstreamArtifactPayloadStream;
 
     async fn pair(
         &self,
@@ -2459,11 +2459,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         }
     }
 
-    async fn list_upstream_job_artifacts(
+    async fn list_upstream_artifacts(
         &self,
-        request: tonic::Request<crate::grpc::whole::public::ListUpstreamJobArtifactsRequest>,
-    ) -> Result<tonic::Response<crate::proto::ListUpstreamJobArtifactsResponse>, tonic::Status>
-    {
+        request: tonic::Request<crate::grpc::whole::public::ListUpstreamArtifactsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListUpstreamArtifactsResponse>, tonic::Status> {
         let worker = authenticate_worker(
             &self.state.database,
             request.metadata(),
@@ -2491,7 +2490,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         {
             features::runs::ListUpstreamStepArtifactsOutcome::Listed { job_name, artifacts } => {
                 let job_name_str = job_name.as_str();
-                Ok(tonic::Response::new(crate::proto::ListUpstreamJobArtifactsResponse {
+                Ok(tonic::Response::new(crate::proto::ListUpstreamArtifactsResponse {
                     artifacts: artifacts
                         .iter()
                         .map(|row| proto_upstream_artifact(job_name_str, row))
@@ -2512,10 +2511,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         }
     }
 
-    async fn download_upstream_job_artifact(
+    async fn get_upstream_artifact(
         &self,
-        request: tonic::Request<crate::grpc::whole::public::DownloadUpstreamJobArtifactRequest>,
-    ) -> Result<tonic::Response<Self::DownloadUpstreamJobArtifactStream>, tonic::Status> {
+        request: tonic::Request<crate::grpc::whole::public::GetUpstreamArtifactRequest>,
+    ) -> Result<tonic::Response<Self::GetUpstreamArtifactStream>, tonic::Status> {
         let worker = authenticate_worker(
             &self.state.database,
             request.metadata(),
@@ -2586,7 +2585,7 @@ pub(crate) struct UpstreamArtifactPayloadStream {
 }
 
 impl tonic::codegen::tokio_stream::Stream for UpstreamArtifactPayloadStream {
-    type Item = Result<crate::proto::DownloadUpstreamJobArtifactResponse, tonic::Status>;
+    type Item = Result<crate::proto::GetUpstreamArtifactResponse, tonic::Status>;
 
     fn poll_next(
         self: std::pin::Pin<&mut Self>,
@@ -2594,15 +2593,11 @@ impl tonic::codegen::tokio_stream::Stream for UpstreamArtifactPayloadStream {
     ) -> std::task::Poll<Option<Self::Item>> {
         let this = self.get_mut();
         if let Some(artifact) = this.artifact.take() {
-            return std::task::Poll::Ready(Some(Ok(
-                crate::proto::DownloadUpstreamJobArtifactResponse {
-                    payload: Some(
-                        crate::proto::download_upstream_job_artifact_response::Payload::Artifact(
-                            artifact,
-                        ),
-                    ),
-                },
-            )));
+            return std::task::Poll::Ready(Some(Ok(crate::proto::GetUpstreamArtifactResponse {
+                payload: Some(crate::proto::get_upstream_artifact_response::Payload::Artifact(
+                    artifact,
+                )),
+            })));
         }
         if this.offset >= this.payload.len() {
             return std::task::Poll::Ready(None);
@@ -2613,10 +2608,8 @@ impl tonic::codegen::tokio_stream::Stream for UpstreamArtifactPayloadStream {
             .min(this.payload.len());
         let chunk = this.payload[this.offset..end].to_vec();
         this.offset = end;
-        std::task::Poll::Ready(Some(Ok(crate::proto::DownloadUpstreamJobArtifactResponse {
-            payload: Some(crate::proto::download_upstream_job_artifact_response::Payload::Chunk(
-                chunk,
-            )),
+        std::task::Poll::Ready(Some(Ok(crate::proto::GetUpstreamArtifactResponse {
+            payload: Some(crate::proto::get_upstream_artifact_response::Payload::Chunk(chunk)),
         })))
     }
 }
