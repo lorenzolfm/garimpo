@@ -4,10 +4,57 @@ pub const CHUNK_BYTES_MAX: usize = 65_536;
 pub const FLUSH_BYTES: usize = 256 * 1024;
 pub const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(300);
 pub const CHUNKS_PER_UPLOAD_MAX: usize = 512;
+pub const UPLOAD_BYTES_MAX: usize = 1024 * 1024;
+pub const BUFFER_BYTES_MAX: usize = 4 * 1024 * 1024;
+pub const BUFFER_CHUNKS_MAX: usize = 8192;
 const QUEUE_PIECES: usize = 64;
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const _: () = assert!(FLUSH_BYTES.div_ceil(CHUNK_BYTES_MAX) + 2 <= CHUNKS_PER_UPLOAD_MAX);
+const _: () = assert!(CHUNK_BYTES_MAX <= UPLOAD_BYTES_MAX);
+const _: () = assert!(FLUSH_BYTES <= UPLOAD_BYTES_MAX);
+const _: () = assert!(UPLOAD_BYTES_MAX <= BUFFER_BYTES_MAX);
+const _: () = assert!(CHUNKS_PER_UPLOAD_MAX <= BUFFER_CHUNKS_MAX);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Retries {
+    pub attempts_max: std::num::NonZeroU32,
+    pub backoff: std::time::Duration,
+    pub window: std::time::Duration,
+}
+
+impl Retries {
+    pub const DEFAULT: Self = Self {
+        attempts_max: std::num::NonZeroU32::new(6).unwrap(),
+        backoff: std::time::Duration::from_millis(500),
+        window: std::time::Duration::from_secs(45),
+    };
+
+    pub const AFTER_THE_END: Self = Self {
+        attempts_max: std::num::NonZeroU32::MIN,
+        backoff: std::time::Duration::ZERO,
+        window: std::time::Duration::from_secs(10),
+    };
+
+    fn backoff_after(self, attempt: u32) -> Option<std::time::Duration> {
+        assert!(attempt >= 1, "attempts count from 1");
+        (attempt < self.attempts_max.get())
+            .then(|| self.backoff.saturating_mul(1_u32 << (attempt - 1).min(31)))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivery {
+    Once(Retries),
+    Unpositioned,
+}
+
+impl Delivery {
+    #[must_use]
+    pub const fn of_lease(log_positions: bool) -> Self {
+        if log_positions { Self::Once(Retries::DEFAULT) } else { Self::Unpositioned }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stream {
@@ -27,37 +74,62 @@ impl Stream {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct Chunk {
+    stream: Stream,
+    data: Vec<u8>,
+    offset: u64,
+    lost_before: u64,
+}
+
+impl Chunk {
+    const fn begin(&self) -> u64 {
+        self.offset - self.lost_before
+    }
+}
+
+fn length(bytes: usize) -> u64 {
+    u64::try_from(bytes).unwrap_or_else(|_| unreachable!("a buffer's length fits in u64"))
+}
+
+fn data_bytes(chunks: &[Chunk]) -> u64 {
+    chunks.iter().map(|chunk| length(chunk.data.len())).sum()
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Pending {
-    chunks: Vec<(Stream, Vec<u8>)>,
+    chunks: std::collections::VecDeque<Chunk>,
     bytes: usize,
+    next_offset: u64,
+    lost: u64,
 }
 
 impl Pending {
     pub fn push(&mut self, stream: Stream, mut bytes: &[u8]) {
         while !bytes.is_empty() {
-            let room = match self.chunks.last() {
-                Some((last, data)) if *last == stream => CHUNK_BYTES_MAX - data.len(),
+            let room = match self.chunks.back() {
+                Some(last) if last.stream == stream && self.lost == 0 => {
+                    CHUNK_BYTES_MAX - last.data.len()
+                },
                 _ => 0,
             };
-            if room == 0 {
-                let take = bytes.len().min(CHUNK_BYTES_MAX);
-                let (head, tail) = bytes.split_at(take);
-                self.chunks.push((stream, head.to_vec()));
-                self.bytes += take;
-                bytes = tail;
-                continue;
-            }
-            let take = bytes.len().min(room);
+            let take = bytes.len().min(if room == 0 { CHUNK_BYTES_MAX } else { room });
             let (head, tail) = bytes.split_at(take);
-            if let Some((_, data)) = self.chunks.last_mut() {
-                data.extend_from_slice(head);
+            match self.chunks.back_mut() {
+                Some(last) if room > 0 => last.data.extend_from_slice(head),
+                _ => self.chunks.push_back(Chunk {
+                    stream,
+                    data: head.to_vec(),
+                    offset: self.next_offset,
+                    lost_before: std::mem::take(&mut self.lost),
+                }),
             }
             self.bytes += take;
+            self.next_offset += length(take);
             bytes = tail;
         }
-        assert!(self.chunks.iter().all(|(_, data)| !data.is_empty()));
-        assert!(self.chunks.iter().all(|(_, data)| data.len() <= CHUNK_BYTES_MAX));
+        assert!(self.chunks.back().is_none_or(|last| !last.data.is_empty()));
+        assert!(self.chunks.back().is_none_or(|last| last.data.len() <= CHUNK_BYTES_MAX));
     }
 
     #[must_use]
@@ -70,9 +142,42 @@ impl Pending {
         self.bytes >= FLUSH_BYTES || self.chunks.len() + 2 >= CHUNKS_PER_UPLOAD_MAX
     }
 
-    fn take(&mut self) -> Vec<(Stream, Vec<u8>)> {
-        self.bytes = 0;
-        std::mem::take(&mut self.chunks)
+    fn has_room(&self, bytes: usize) -> bool {
+        let divisor = if self.lost > 0 { 2 } else { 1 };
+        self.bytes + bytes <= BUFFER_BYTES_MAX / divisor
+            && self.chunks.len() + bytes.div_ceil(CHUNK_BYTES_MAX) < BUFFER_CHUNKS_MAX / divisor
+    }
+
+    fn push_or_lose(&mut self, stream: Stream, bytes: &[u8]) -> u64 {
+        if self.has_room(bytes.len()) {
+            self.push(stream, bytes);
+            return 0;
+        }
+        let lost = length(bytes.len());
+        self.next_offset += lost;
+        self.lost += lost;
+        lost
+    }
+
+    fn take(&mut self) -> Option<Vec<Chunk>> {
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        while let Some(chunk) = self.chunks.pop_front_if(|chunk| {
+            batch.len() < CHUNKS_PER_UPLOAD_MAX && bytes + chunk.data.len() <= UPLOAD_BYTES_MAX
+        }) {
+            bytes += chunk.data.len();
+            batch.push(chunk);
+        }
+        self.bytes -= bytes;
+        (!batch.is_empty()).then_some(batch)
+    }
+
+    fn give_up(&mut self, batch: &[Chunk]) {
+        let Some(first) = batch.first() else { return };
+        match self.chunks.front_mut() {
+            Some(next) => next.lost_before = next.offset - first.begin(),
+            None => self.lost = self.next_offset - first.begin(),
+        }
     }
 }
 
@@ -112,6 +217,10 @@ pub struct Uploaded {
 
 pub type Receiver = tokio::sync::mpsc::Receiver<(Stream, Vec<u8>)>;
 
+pub type Requests = Vec<crate::proto::StreamLogsRequest>;
+
+pub type Answer = Result<crate::proto::StreamLogsResponse, tonic::Status>;
+
 #[must_use]
 pub fn channel() -> (Sender, Receiver) {
     let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE_PIECES);
@@ -119,121 +228,243 @@ pub fn channel() -> (Sender, Receiver) {
 }
 
 pub fn start(
-    client: crate::agent::Client,
+    mut client: crate::agent::Client,
     job_id: i64,
     lease_id: i64,
+    delivery: Delivery,
 ) -> (Sender, tokio::task::JoinHandle<Uploaded>) {
     let (sender, receiver) = channel();
-    let task =
-        tokio::spawn(pump(client, job_id, lease_id, receiver).instrument(tracing::Span::current()));
+    let send = async move |requests: Requests, timeout| {
+        let mut request = tonic::Request::new(tokio_stream::iter(requests));
+        request.set_timeout(timeout);
+        client.stream_logs(request).await.map(tonic::Response::into_inner)
+    };
+    let task = tokio::spawn(
+        pump(send, job_id, lease_id, delivery, receiver).instrument(tracing::Span::current()),
+    );
     (sender, task)
 }
 
-struct Upload {
-    client: crate::agent::Client,
+struct Intake {
+    receiver: Receiver,
+    pending: Pending,
+    open: bool,
+    dropped_bytes: u64,
+}
+
+impl Intake {
+    async fn buffer_until<T>(&mut self, done: impl Future<Output = T>) -> T {
+        let mut done = std::pin::pin!(done);
+        loop {
+            tokio::select! {
+                biased;
+                output = &mut done => return output,
+                piece = self.receiver.recv(), if self.open => match piece {
+                    Some((stream, bytes)) => {
+                        let lost = self.pending.push_or_lose(stream, &bytes);
+                        self.dropped_bytes = self.dropped_bytes.saturating_add(lost);
+                    },
+                    None => self.open = false,
+                },
+            }
+        }
+    }
+}
+
+const fn may_succeed_later(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::Aborted
+            | tonic::Code::Cancelled
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Internal
+            | tonic::Code::Unavailable
+            | tonic::Code::Unknown
+    )
+}
+
+struct Upload<S> {
+    send: S,
     job_id: i64,
     lease_id: i64,
+    delivery: Delivery,
     end: End,
     dropped_bytes: u64,
-    unreported_drop: u64,
     duration: Option<std::time::Duration>,
 }
 
-impl Upload {
-    async fn flush(&mut self, pending: &mut Pending) {
-        let bytes = u64::try_from(pending.bytes()).unwrap_or(u64::MAX);
-        let mut chunks = pending.take();
-        if chunks.is_empty() {
-            return;
+impl<S: AsyncFnMut(Requests, std::time::Duration) -> Answer> Upload<S> {
+    fn requests(&self, batch: &[Chunk]) -> Requests {
+        let request = |stream: Stream, data, position| crate::proto::StreamLogsRequest {
+            job_id: self.job_id,
+            lease_id: self.lease_id,
+            stream: Some(stream.input()),
+            data,
+            position,
+        };
+        let mut requests = Vec::with_capacity(batch.len());
+        for chunk in batch {
+            let position = match self.delivery {
+                Delivery::Once(_) => Some(crate::proto::LogPosition {
+                    offset: chunk.offset,
+                    lost_before: chunk.lost_before,
+                }),
+                Delivery::Unpositioned => {
+                    if chunk.lost_before > 0 {
+                        let line = format!(
+                            "[garimpo-worker] {} bytes of log were lost to a failed upload\n",
+                            chunk.lost_before
+                        );
+                        requests.push(request(Stream::System, line.into_bytes(), None));
+                    }
+                    None
+                },
+            };
+            requests.push(request(chunk.stream, chunk.data.clone(), position));
         }
-        if self.end != End::Uploaded {
-            self.dropped_bytes = self.dropped_bytes.saturating_add(bytes);
-            return;
-        }
-        if self.unreported_drop > 0 {
-            let line = format!(
-                "[garimpo-worker] {} bytes of log were lost to a failed upload\n",
-                self.unreported_drop
-            );
-            chunks.insert(0, (Stream::System, line.into_bytes()));
-        }
-        let (job_id, lease_id) = (self.job_id, self.lease_id);
-        let requests: Vec<crate::proto::StreamLogsRequest> = chunks
-            .into_iter()
-            .map(|(stream, data)| crate::proto::StreamLogsRequest {
-                job_id,
-                lease_id,
-                stream: Some(stream.input()),
-                data,
-            })
-            .collect();
-        let mut request = tonic::Request::new(tokio_stream::iter(requests));
-        request.set_timeout(UPLOAD_TIMEOUT);
+        requests
+    }
+
+    async fn attempt(&mut self, batch: &[Chunk], timeout: std::time::Duration) -> Answer {
+        let requests = self.requests(batch);
         let started = tokio::time::Instant::now();
-        let response = self.client.stream_logs(request).await;
-        let elapsed = started.elapsed();
-        self.duration =
-            Some(self.duration.unwrap_or(std::time::Duration::ZERO).saturating_add(elapsed));
-        match response {
-            Ok(response) => {
-                self.unreported_drop = 0;
-                if response.into_inner().truncated {
-                    tracing::warn!(job_id, "the job's log reached garimpo's byte cap");
-                    self.end = End::Capped;
-                }
-            },
-            Err(status) if status.code() == tonic::Code::FailedPrecondition => {
-                tracing::warn!(job_id, %status, "garimpo refused the job's log: the lease is gone");
+        let answer = tokio::time::timeout(timeout, (self.send)(requests, timeout))
+            .await
+            .unwrap_or_else(|_| Err(tonic::Status::deadline_exceeded("the upload timed out")));
+        let spent = self.duration.unwrap_or(std::time::Duration::ZERO);
+        self.duration = Some(spent.saturating_add(started.elapsed()));
+        answer
+    }
+
+    async fn deliver(&mut self, batch: &[Chunk], intake: &mut Intake) -> Answer {
+        let Delivery::Once(retries) = self.delivery else {
+            return self.attempt(batch, UPLOAD_TIMEOUT).await;
+        };
+        let deadline = tokio::time::Instant::now() + retries.window;
+        let mut answer = self.attempt(batch, UPLOAD_TIMEOUT.min(retries.window)).await;
+        let mut attempt = 1;
+        loop {
+            let Err(status) = &answer else { return answer };
+            let Some(backoff) = retries.backoff_after(attempt) else { return answer };
+            let retry_at = tokio::time::Instant::now() + backoff;
+            if !may_succeed_later(status.code()) || retry_at >= deadline {
+                return answer;
+            }
+            tracing::warn!(job_id = self.job_id, attempt, %status, "a log upload failed; retrying");
+            intake.buffer_until(tokio::time::sleep_until(retry_at)).await;
+            let timeout = UPLOAD_TIMEOUT.min(deadline.duration_since(retry_at));
+            answer = intake.buffer_until(self.attempt(batch, timeout)).await;
+            attempt += 1;
+        }
+    }
+
+    async fn flush(&mut self, intake: &mut Intake) {
+        while let Some(batch) = intake.pending.take() {
+            let bytes = data_bytes(&batch);
+            if self.end != End::Uploaded {
                 self.dropped_bytes = self.dropped_bytes.saturating_add(bytes);
-                self.end = End::LeaseLost;
-            },
-            Err(status) => {
-                tracing::warn!(job_id, %status, bytes, "a log upload failed; its bytes are lost");
-                self.dropped_bytes = self.dropped_bytes.saturating_add(bytes);
-                self.unreported_drop = self.unreported_drop.saturating_add(bytes);
-            },
+                continue;
+            }
+            let job_id = self.job_id;
+            match self.deliver(&batch, intake).await {
+                Ok(response) => {
+                    if response.truncated {
+                        tracing::warn!(job_id, "the job's log reached garimpo's byte cap");
+                        self.end = End::Capped;
+                    }
+                },
+                Err(status) if status.code() == tonic::Code::FailedPrecondition => {
+                    tracing::warn!(
+                        job_id, %status, "garimpo refused the job's log: the lease is gone"
+                    );
+                    self.dropped_bytes = self.dropped_bytes.saturating_add(bytes);
+                    self.end = End::LeaseLost;
+                },
+                Err(status) => {
+                    tracing::warn!(
+                        job_id, %status, bytes, "a log upload failed; its bytes are lost"
+                    );
+                    self.dropped_bytes = self.dropped_bytes.saturating_add(bytes);
+                    intake.pending.give_up(&batch);
+                    if !intake.open {
+                        if self.delivery == Delivery::Once(Retries::AFTER_THE_END) {
+                            let unsent = length(intake.pending.bytes());
+                            self.dropped_bytes = self.dropped_bytes.saturating_add(unsent);
+                            return;
+                        }
+                        if matches!(self.delivery, Delivery::Once(_)) {
+                            self.delivery = Delivery::Once(Retries::AFTER_THE_END);
+                        }
+                    }
+                },
+            }
         }
     }
 }
 
-async fn pump(
-    client: crate::agent::Client,
+pub async fn pump(
+    send: impl AsyncFnMut(Requests, std::time::Duration) -> Answer,
     job_id: i64,
     lease_id: i64,
-    mut receiver: Receiver,
+    delivery: Delivery,
+    receiver: Receiver,
 ) -> Uploaded {
     let mut upload = Upload {
-        client,
+        send,
         job_id,
         lease_id,
+        delivery,
         end: End::Uploaded,
         dropped_bytes: 0,
-        unreported_drop: 0,
         duration: None,
     };
-    let mut pending = Pending::default();
+    let mut intake = Intake { receiver, pending: Pending::default(), open: true, dropped_bytes: 0 };
     let mut tick = tokio::time::interval(FLUSH_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
+    while intake.open {
         tokio::select! {
-            piece = receiver.recv() => {
-                let Some((stream, bytes)) = piece else {
-                    upload.flush(&mut pending).await;
-                    break;
-                };
-                pending.push(stream, &bytes);
-                if pending.is_full() {
-                    upload.flush(&mut pending).await;
+            piece = intake.receiver.recv() => {
+                if let Some((stream, bytes)) = piece {
+                    intake.pending.push(stream, &bytes);
+                } else {
+                    intake.open = false;
+                }
+                if !intake.open || intake.pending.is_full() {
+                    upload.flush(&mut intake).await;
                 }
             },
-            _ = tick.tick() => upload.flush(&mut pending).await,
+            _ = tick.tick() => upload.flush(&mut intake).await,
         }
     }
-    Uploaded { end: upload.end, dropped_bytes: upload.dropped_bytes, duration: upload.duration }
+    Uploaded {
+        end: upload.end,
+        dropped_bytes: upload.dropped_bytes.saturating_add(intake.dropped_bytes),
+        duration: upload.duration,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    const RETRIES: crate::upload::Retries = crate::upload::Retries::DEFAULT;
+
+    fn chunks(batch: Option<Vec<crate::upload::Chunk>>) -> Vec<(crate::upload::Stream, Vec<u8>)> {
+        batch.unwrap().into_iter().map(|chunk| (chunk.stream, chunk.data)).collect()
+    }
+
+    fn positions(requests: crate::upload::Requests) -> Vec<(u64, u64, usize)> {
+        requests
+            .into_iter()
+            .map(|request| {
+                let position = request.position.unwrap();
+                (position.offset, position.lost_before, request.data.len())
+            })
+            .collect()
+    }
+
+    fn accepted() -> crate::proto::StreamLogsResponse {
+        crate::proto::StreamLogsResponse::default()
+    }
+
     #[test]
     fn merges_a_stream_into_its_last_chunk_and_splits_at_the_chunk_cap() {
         let mut pending = crate::upload::Pending::default();
@@ -243,7 +474,7 @@ mod tests {
         pending.push(crate::upload::Stream::Stdout, b"f");
         assert_eq!(pending.bytes(), 6);
         assert_eq!(
-            pending.take(),
+            chunks(pending.take()),
             [
                 (crate::upload::Stream::Stdout, b"abcd".to_vec()),
                 (crate::upload::Stream::Stderr, b"e".to_vec()),
@@ -255,10 +486,11 @@ mod tests {
         let big = vec![7_u8; crate::upload::CHUNK_BYTES_MAX * 2 + 10];
         pending.push(crate::upload::Stream::Stdout, b"x");
         pending.push(crate::upload::Stream::Stdout, &big);
-        let chunks = pending.take();
+        let chunks = chunks(pending.take());
         let sizes: Vec<usize> = chunks.iter().map(|(_, data)| data.len()).collect();
         assert_eq!(sizes, [crate::upload::CHUNK_BYTES_MAX, crate::upload::CHUNK_BYTES_MAX, 11]);
         assert_eq!(sizes.iter().sum::<usize>(), big.len() + 1);
+        assert_eq!(pending.take(), None);
     }
 
     #[test]
@@ -268,5 +500,191 @@ mod tests {
         assert!(!pending.is_full());
         pending.push(crate::upload::Stream::Stderr, b"z");
         assert!(pending.is_full());
+    }
+
+    #[test]
+    fn a_batch_given_up_is_lost_before_the_next_chunk_with_all_it_had_lost() {
+        let mut pending = crate::upload::Pending::default();
+        pending.push(crate::upload::Stream::Stdout, b"first");
+        let first = pending.take().unwrap();
+        pending.give_up(&first);
+        pending.push(crate::upload::Stream::Stdout, b"second");
+        let second = pending.take().unwrap();
+        assert_eq!((second[0].offset, second[0].lost_before), (5, 5));
+
+        pending.push(crate::upload::Stream::Stdout, b"third");
+        pending.give_up(&second);
+        let third = pending.take().unwrap();
+        assert_eq!((third[0].offset, third[0].lost_before), (11, 11));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn output_past_the_buffer_is_dropped_while_retrying_and_declared_lost() {
+        let (sender, receiver) = crate::upload::channel();
+        let piece = crate::upload::CHUNK_BYTES_MAX;
+        let pieces = 2 * crate::upload::BUFFER_BYTES_MAX / piece;
+        let writer = tokio::spawn(async move {
+            sender.send(crate::upload::Stream::Stdout, b"start".to_vec()).await;
+            tokio::time::sleep(crate::upload::FLUSH_EVERY * 2).await;
+            for _ in 0..pieces {
+                sender.send(crate::upload::Stream::Stdout, vec![1; piece]).await;
+            }
+            tokio::time::sleep(RETRIES.window).await;
+            sender.send(crate::upload::Stream::Stdout, b"end".to_vec()).await;
+        });
+        let mut calls = 0;
+        let mut stored = Vec::new();
+        let uploaded = crate::upload::pump(
+            async |requests, _| {
+                calls += 1;
+                if calls < 4 {
+                    return Err(tonic::Status::unknown("commit canceled"));
+                }
+                stored.extend(positions(requests));
+                Ok(accepted())
+            },
+            1,
+            1,
+            crate::upload::Delivery::Once(RETRIES),
+            receiver,
+        )
+        .await;
+        writer.await.unwrap();
+
+        let written = u64::try_from(b"start".len() + pieces * piece + b"end".len()).unwrap();
+        let buffered = u64::try_from(b"start".len() + crate::upload::BUFFER_BYTES_MAX).unwrap();
+        let lost = written - 3 - buffered;
+        assert_eq!(uploaded.end, crate::upload::End::Uploaded);
+        assert_eq!(uploaded.dropped_bytes, lost);
+        assert_eq!(stored.last(), Some(&(written - 3, lost, 3)));
+        let mut end = 0;
+        for (offset, lost_before, bytes) in stored {
+            assert_eq!(offset - lost_before, end);
+            end = offset + u64::try_from(bytes).unwrap();
+        }
+        assert_eq!(end, written);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_upload_stops_at_its_attempts_and_a_hanging_one_at_its_window() {
+        for hangs in [false, true] {
+            let (sender, receiver) = crate::upload::channel();
+            sender.send(crate::upload::Stream::Stdout, b"lost".to_vec()).await;
+            drop(sender);
+            let started = tokio::time::Instant::now();
+            let mut calls = 0;
+            let uploaded = crate::upload::pump(
+                async |_, _| {
+                    calls += 1;
+                    if hangs {
+                        std::future::pending::<()>().await;
+                    }
+                    Err(tonic::Status::unavailable("down"))
+                },
+                1,
+                1,
+                crate::upload::Delivery::Once(RETRIES),
+                receiver,
+            )
+            .await;
+            assert_eq!(uploaded.dropped_bytes, 4);
+            assert_eq!(uploaded.end, crate::upload::End::Uploaded);
+            assert!(started.elapsed() <= RETRIES.window, "{:?}", started.elapsed());
+            assert_eq!(calls, if hangs { 2 } else { RETRIES.attempts_max.get() });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_rest_of_an_ended_log_gets_one_last_attempt_that_declares_the_loss() {
+        for recovers in [false, true] {
+            let (sender, receiver) = crate::upload::channel();
+            let writer = tokio::spawn(async move {
+                sender.send(crate::upload::Stream::Stdout, b"first".to_vec()).await;
+                tokio::time::sleep(crate::upload::FLUSH_EVERY * 2).await;
+                sender.send(crate::upload::Stream::Stdout, b"rest".to_vec()).await;
+            });
+            let mut calls = 0;
+            let mut stored = Vec::new();
+            let uploaded = crate::upload::pump(
+                async |requests, _| {
+                    calls += 1;
+                    if !recovers || calls <= RETRIES.attempts_max.get() {
+                        return Err(tonic::Status::unavailable("down"));
+                    }
+                    stored.extend(positions(requests));
+                    Ok(accepted())
+                },
+                1,
+                1,
+                crate::upload::Delivery::Once(RETRIES),
+                receiver,
+            )
+            .await;
+            writer.await.unwrap();
+            assert_eq!(calls, RETRIES.attempts_max.get() + 1);
+            assert_eq!(uploaded.dropped_bytes, if recovers { 5 } else { 9 });
+            assert_eq!(stored, if recovers { vec![(5, 5, 4)] } else { vec![] });
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_lease_or_a_refused_chunk_is_not_retried() {
+        for (status, end) in [
+            (tonic::Status::failed_precondition("stale"), crate::upload::End::LeaseLost),
+            (tonic::Status::out_of_range("gap"), crate::upload::End::Uploaded),
+        ] {
+            let (sender, receiver) = crate::upload::channel();
+            sender.send(crate::upload::Stream::Stdout, b"lost".to_vec()).await;
+            drop(sender);
+            let mut calls = 0;
+            let uploaded = crate::upload::pump(
+                async |_, _| {
+                    calls += 1;
+                    Err(status.clone())
+                },
+                1,
+                1,
+                crate::upload::Delivery::Once(RETRIES),
+                receiver,
+            )
+            .await;
+            assert_eq!((uploaded.end, uploaded.dropped_bytes, calls), (end, 4, 1));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_without_positions_gets_one_attempt_and_the_notice_from_the_worker() {
+        let (sender, receiver) = crate::upload::channel();
+        let writer = tokio::spawn(async move {
+            sender.send(crate::upload::Stream::Stdout, b"first".to_vec()).await;
+            tokio::time::sleep(crate::upload::FLUSH_EVERY * 2).await;
+            sender.send(crate::upload::Stream::Stdout, b"second".to_vec()).await;
+        });
+        let mut calls = 0;
+        let mut stored = Vec::new();
+        let uploaded = crate::upload::pump(
+            async |requests, _| {
+                calls += 1;
+                if calls == 1 {
+                    return Err(tonic::Status::unknown("commit canceled"));
+                }
+                for request in requests {
+                    assert_eq!(request.position, None);
+                    stored.extend(request.data);
+                }
+                Ok(accepted())
+            },
+            1,
+            1,
+            crate::upload::Delivery::of_lease(false),
+            receiver,
+        )
+        .await;
+        writer.await.unwrap();
+        assert_eq!((uploaded.dropped_bytes, calls), (5, 2));
+        assert_eq!(
+            String::from_utf8(stored).unwrap(),
+            "[garimpo-worker] 5 bytes of log were lost to a failed upload\nsecond"
+        );
     }
 }

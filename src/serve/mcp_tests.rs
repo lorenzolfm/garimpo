@@ -517,6 +517,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         .map(|data| database::queries::ci_runs::LogChunkInput {
             stream: database::types::JobLogStream::Stdout,
             data: database::types::ci::JobLogChunkData::try_new(data.clone()).unwrap(),
+            position: None,
         })
         .collect();
     let appended = database::within(
