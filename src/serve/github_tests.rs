@@ -6025,7 +6025,7 @@ github_repo_id = 7003
         assert_eq!(summary.config_sync_error, project.config_sync_error);
         assert_eq!(
             summary.config_sync_error_at.as_ref().map(|at| at.seconds),
-            project.config_sync_error_at.map(|at| at.unix_timestamp()),
+            project.config_sync_error_at.map(time::OffsetDateTime::unix_timestamp),
         );
         if slug == "broken" {
             assert!(
