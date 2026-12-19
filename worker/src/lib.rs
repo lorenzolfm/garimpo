@@ -69,7 +69,8 @@ options (run):
   --command <args>            what each job runs in its checkout, split on whitespace with
                               no shell (default: \"nix flake check -L\")
   --git-base-url <url>        clones <url>/<owner>/<repo>.git (default: https://github.com)
-  --lease-ttl-secs <n>        each lease's life, renewed at a third of it (default: 30)
+  --lease-ttl-secs <n>        each lease's life, renewed every 10 s or at a third of it if
+                              that is sooner (default: 180)
   --job-timeout-secs <n>      a job's time before it is killed as timed out (default: 10800)
   --nix-binary <bin>          path or name of nix binary (default: nix)
   --nix-eval-jobs <bin>       path or name of nix-eval-jobs binary (default: nix-eval-jobs)
