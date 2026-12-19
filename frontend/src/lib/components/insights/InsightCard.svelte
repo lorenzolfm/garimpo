@@ -65,7 +65,12 @@
   const stage = $derived(stitchStage(insight));
   const baselinePeriod = $derived(formatBaselinePeriod(insight));
   const reflectSummary = $derived(formatReflectSummary(insight));
-  const evidenceHref = $derived(safeEvidenceHref(insight.evidence.link));
+  const evidenceLink = $derived(
+    fleet && insight.metric === "queue_wait_p95" && insight.evidence.link === "/performance"
+      ? { link: "/machines", linkLabel: "View machines" }
+      : insight.evidence,
+  );
+  const evidenceHref = $derived(safeEvidenceHref(evidenceLink.link));
   const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
   const canHandoff = $derived(canHandoffStage(stage));
   const canDismiss = $derived(canDismissStage(stage));
@@ -260,7 +265,7 @@
             rel={evidenceExternal ? "noopener noreferrer" : undefined}
             class="text-accent underline underline-offset-2 hover:text-accent-hover"
           >
-            {insight.evidence.linkLabel ?? "View evidence"}
+            {evidenceLink.linkLabel ?? "View evidence"}
           </a>
         {/if}
       </div>

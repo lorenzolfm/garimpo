@@ -178,11 +178,9 @@ impl FleetQueue {
 
 #[cfg(test)]
 mod tests {
-    use super::FleetQueue;
-
     #[test]
     fn fleet_queue_suggestion_links_to_machines() {
-        let mut fleet = FleetQueue::default();
+        let mut fleet = super::FleetQueue::default();
         for run in 1..=5 {
             fleet.waits.push(180.0);
             fleet.delays.push(180.0);

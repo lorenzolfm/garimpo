@@ -703,25 +703,38 @@ describe("/insights Stitch-Loop page rendering", () => {
 
   it("focuses the matching card from focusId and renders the weekly ranking cue", () => {
     const items = sampleInsights();
-    const { body } = render(insightsPage, {
+    const data = {
+      projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+      selectedProjectSlug: null,
+      selectedSignal: "all",
+      selectedStage: "all",
+      showDismissed: true,
+      focusId: "102",
+      tabCounts: insightsLib.countBySignalTab(items),
+      stageCounts: insightsLib.countByStage(items),
+      insights: items,
+      problem: null,
+    };
+    const { body } = render(insightsPage, { props: { data, form: null } });
+    assert.doesNotMatch(body, /outside the current results/);
+    const missing = render(insightsPage, {
       props: {
         data: {
-          projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
-          selectedProjectSlug: null,
-          selectedSignal: "all",
-          selectedStage: "all",
-          showDismissed: true,
-          focusId: "102",
-          tabCounts: insightsLib.countBySignalTab(items),
-          stageCounts: insightsLib.countByStage(items),
-          insights: items,
-          problem: null,
+          ...data,
+          selectedProjectSlug: "garimpo",
+          selectedSignal: "metrics",
+          focusId: "999",
         },
         form: null,
       },
     });
+    assert.match(
+      missing.body,
+      /href="\/insights\?signal=metrics&amp;dismissed=1&amp;focus=999#insight-card-999"/,
+    );
+    assert.doesNotMatch(missing.body, /<article[^>]*class="[^"]*border-accent/);
 
-    assert.match(body, /Ranked by estimated weekly CI minutes lost/);
+    assert.match(body, /CI suggestions are ranked by estimated minutes lost per week/);
     assert.match(body, /Estimates\s+can overlap across cards\./);
     assert.match(
       body,
@@ -736,6 +749,7 @@ it("shows affected projects, weekly cost and recurrence history on a fleet card"
   const insight = {
     ...base,
     signalKind: "ci",
+    metric: "queue_wait_p95",
     title: "Fleet CI queue wait",
     expectedImpact: "~42.0 min lost/week",
     evidence: {
@@ -758,6 +772,17 @@ it("shows affected projects, weekly cost and recurrence history on a fleet card"
   assert.match(card.body, /42.0 min lost\/week/);
   assert.match(card.body, /href="\/machines"[^>]*>\s*View machines\s*<\/a>/);
   assert.match(card.body, /href="\/insights\?dismissed=1&amp;focus=92#insight-card-92"/);
+
+  const legacy = render(insightCard, {
+    props: {
+      insight: {
+        ...insight,
+        evidence: { ...insight.evidence, link: "/performance", linkLabel: "View performance" },
+      },
+    },
+  });
+  assert.match(legacy.body, /href="\/machines"[^>]*>\s*View machines\s*<\/a>/);
+  assert.doesNotMatch(legacy.body, /View performance/);
 
   const filteredCard = render(insightCard, {
     props: { insight, actionQuery: "project=alpha&signal=metrics&stage=open" },

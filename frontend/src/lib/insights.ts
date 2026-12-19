@@ -100,10 +100,9 @@ export const STAGE_FILTER_PILLS = Object.freeze([
 
 export type StageFilterId = (typeof STAGE_FILTER_PILLS)[number]["id"];
 
-export type CardSelection =
-  | { kind: "none" }
-  | { kind: "focused"; insightId: string }
-  | { kind: "dismiss_armed"; insightId: string };
+type InitialCardSelection = { kind: "none" } | { kind: "focused"; insightId: string };
+
+export type CardSelection = InitialCardSelection | { kind: "dismiss_armed"; insightId: string };
 
 export type InsightsProjectOption = {
   id: string;
@@ -182,7 +181,7 @@ export function canDismissStage(stage: StitchStage): boolean {
 export function initialCardSelection(
   focusId: string | null | undefined,
   insights: readonly StitchInsightView[],
-): CardSelection {
+): InitialCardSelection {
   if (!focusId) return { kind: "none" };
   const match = insights.find((item) => item.id === focusId);
   return match ? { kind: "focused", insightId: match.id } : { kind: "none" };
