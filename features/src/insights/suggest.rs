@@ -2855,6 +2855,19 @@ mod tests {
         let (saved, confirmed) = super::ranked_suggestions(&inputs);
         assert_eq!(saved.len(), super::SUGGESTIONS_PER_PROJECT_MAX);
         assert_eq!(confirmed.len(), saved.len() + 1);
+        let unsaved = confirmed
+            .iter()
+            .find(|key| saved.iter().all(|suggestion| suggestion.fingerprint != **key))
+            .unwrap();
+        let card = database::queries::insights::OpenSuggestion {
+            id: database::types::InsightId::try_from(1).unwrap(),
+            fingerprint: unsaved.clone(),
+            scope_value: None,
+        };
+        assert_eq!(
+            super::recheck::judge_check(&inputs, &confirmed, &card),
+            database::queries::insights::RecheckVerdict::Confirmed
+        );
     }
 
     #[test]

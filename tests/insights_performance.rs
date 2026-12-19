@@ -1921,6 +1921,25 @@ async fn ci_sweep_confirms_from_recent_runs_and_drops_removed_checks() {
     assert!(reason("metrics:slowest-check:removed").contains("no longer include this check"));
     assert!(reason("metrics:queue-wait:fleet").contains("no longer confirm"));
 
+    let recheck = |verdict: database::queries::insights::RecheckVerdict| {
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                database::queries::insights::recheck_open_suggestions(
+                    connection,
+                    database::queries::insights::RecheckScope::Project(project_id),
+                    &|_| verdict.clone(),
+                )
+                .await
+            }),
+        )
+    };
+    recheck(database::queries::insights::RecheckVerdict::Confirmed).await.unwrap();
+    let confirmed = list(false).await.unwrap();
+    assert_eq!(keys(&confirmed), keys(&open));
+    assert!(confirmed.iter().all(|card| card.recheck_note.is_none()));
+    sweep().await.unwrap();
+
     let opener = RecordingIssueOpener {
         opened: std::sync::Mutex::new(Vec::new()),
         next_number: std::sync::atomic::AtomicI32::new(700),

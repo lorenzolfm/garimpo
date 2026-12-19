@@ -43,8 +43,11 @@ pub(super) fn judge_check(
     let slow = key.starts_with("metrics:slowest-check:");
     let flaky = key.starts_with("metrics:flaky-check:");
     let cache = key.starts_with("metrics:cargo-cache-miss:");
-    if !(slow || flaky || cache) || confirmed.contains(&card.fingerprint) {
+    if !(slow || flaky || cache) {
         return database::queries::insights::RecheckVerdict::Keep;
+    }
+    if confirmed.contains(&card.fingerprint) {
+        return database::queries::insights::RecheckVerdict::Confirmed;
     }
     let Some(check) = card.scope_value.as_deref() else {
         return database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED);
@@ -80,7 +83,7 @@ pub(super) fn judge_queue(
     card: &database::queries::insights::OpenSuggestion,
 ) -> database::queries::insights::RecheckVerdict {
     if confirmed.contains(&card.fingerprint) {
-        return database::queries::insights::RecheckVerdict::Keep;
+        return database::queries::insights::RecheckVerdict::Confirmed;
     }
     if !confirmed.is_empty() {
         return database::queries::insights::RecheckVerdict::Expire(FLEET_REPLACED);

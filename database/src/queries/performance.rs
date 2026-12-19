@@ -38,6 +38,11 @@ const LATEST_CHECKS_MAX_NZ: std::num::NonZeroU16 =
 const _: () = assert!(WINDOW_RUNS_MAX > 0);
 const _: () = assert!(WINDOW_JOBS_MAX >= WINDOW_RUNS_MAX);
 const _: () = assert!(WINDOW_WORKERS_MAX > 0);
+#[expect(clippy::as_conversions, reason = "a u16 widens to a usize, as `From` isn't const")]
+const _: () = assert!(
+    crate::types::RunTriggerEvent::ALL.len() * (LATEST_REFS_PER_EVENT + 1)
+        <= LATEST_RUNS_MAX as usize
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerformanceRun {

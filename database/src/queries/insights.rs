@@ -770,6 +770,7 @@ pub struct OpenSuggestion {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RecheckVerdict {
     Keep,
+    Confirmed,
     Expire(&'static str),
     Unverified(String),
 }
@@ -845,6 +846,7 @@ async fn settle_suggestions(
     assert!(ids.len() <= usize::from(LIST_LIMIT_MAX));
     let (state, expiry_reason, recheck_note) = match verdict {
         RecheckVerdict::Keep => return Ok(()),
+        RecheckVerdict::Confirmed => (crate::types::insights::InsightState::Open, None, None),
         RecheckVerdict::Expire(reason) => {
             (crate::types::insights::InsightState::Dismissed, Some((*reason).to_owned()), None)
         },
