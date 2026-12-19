@@ -40,20 +40,33 @@ pub fn filter_steps_for_targets(
     }
 
     let mut name_to_index = std::collections::BTreeMap::new();
+    let mut group_to_indices: std::collections::BTreeMap<&str, Vec<usize>> =
+        std::collections::BTreeMap::new();
     for (index, step) in config.steps.iter().enumerate() {
         name_to_index.insert(step.name.as_str(), index);
+        if let Some(group) = &step.group {
+            group_to_indices.entry(group.as_str()).or_default().push(index);
+        }
     }
     assert_eq!(name_to_index.len(), config.steps.len(), "step names must be unique");
 
     let mut included = vec![false; config.steps.len()];
     let mut stack = Vec::with_capacity(config.steps.len());
     for target in requested {
-        let Some(&index) = name_to_index.get(target.as_str()) else {
+        if let Some(&index) = name_to_index.get(target.as_str()) {
+            if !included[index] {
+                included[index] = true;
+                stack.push(index);
+            }
+        } else if let Some(indices) = group_to_indices.get(target.as_str()) {
+            for &index in indices {
+                if !included[index] {
+                    included[index] = true;
+                    stack.push(index);
+                }
+            }
+        } else {
             return Err(PipelineError::UnknownStep(target.as_str().to_owned()));
-        };
-        if !included[index] {
-            included[index] = true;
-            stack.push(index);
         }
     }
 
@@ -1443,5 +1456,73 @@ command = "echo cleanup"
             &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::ConditionNotMet),
         );
         assert_eq!(pass_by_name["cleanup"], &crate::step::StepStatus::Succeeded);
+    }
+
+    #[test]
+    fn filter_steps_for_targets_supports_matrix_groups_and_single_instances() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "prepare"
+command = "echo prepare"
+
+[[steps]]
+name = "test"
+needs = ["prepare"]
+command = "echo {matrix.arch}-{matrix.profile}"
+[steps.matrix]
+arch = ["x86_64-linux", "aarch64-linux"]
+profile = ["debug", "release"]
+exclude = [{ arch = "aarch64-linux", profile = "release" }]
+
+[[steps]]
+name = "publish"
+needs = ["test"]
+command = "echo publish"
+
+[[steps]]
+name = "unrelated"
+command = "echo unrelated"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+
+        let group_target = crate::config::StepName::parse("test").unwrap();
+        let group_filtered =
+            crate::pipeline::filter_steps_for_targets(&config, &[group_target]).unwrap();
+        let group_names: Vec<&str> = group_filtered.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            group_names,
+            vec![
+                "prepare",
+                "test/x86_64-linux/debug",
+                "test/x86_64-linux/release",
+                "test/aarch64-linux/debug",
+            ]
+        );
+
+        let single_target = crate::config::StepName::parse("test/x86_64-linux/debug").unwrap();
+        let single_filtered =
+            crate::pipeline::filter_steps_for_targets(&config, &[single_target]).unwrap();
+        let single_names: Vec<&str> =
+            single_filtered.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(single_names, vec!["prepare", "test/x86_64-linux/debug"]);
+
+        let publish_target = crate::config::StepName::parse("publish").unwrap();
+        let publish_filtered =
+            crate::pipeline::filter_steps_for_targets(&config, &[publish_target]).unwrap();
+        let publish_names: Vec<&str> =
+            publish_filtered.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            publish_names,
+            vec![
+                "prepare",
+                "test/x86_64-linux/debug",
+                "test/x86_64-linux/release",
+                "test/aarch64-linux/debug",
+                "publish",
+            ]
+        );
     }
 }

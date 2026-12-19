@@ -9,6 +9,14 @@ import type {
   SweepInsightsResult,
 } from "$lib/insights";
 import type { PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
+import {
+  NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
+  type NotificationChannelKindView,
+  type NotificationDeliveryStatusView,
+  type ProjectNotificationChannelView,
+  type TestDeliveryView,
+  type TriggerEventFilterView,
+} from "$lib/notifications";
 import type {
   InsightLifecycleView,
   InsightMetricName,
@@ -50,6 +58,7 @@ import type {
   Job,
   JobLogChunk,
   Project,
+  ProjectNotificationChannelMeta,
   ProjectSecretMeta,
   Run,
   WebhookDelivery,
@@ -62,6 +71,8 @@ import {
   JobKind,
   JobLogStream,
   JobState,
+  NotificationChannelKind,
+  NotificationDeliveryStatus,
   ProjectMode,
   RunCancelReason,
   RunPriority,
@@ -1340,6 +1351,278 @@ export async function deleteProjectSecret(
     },
     { metadata: authMetadata(token) },
   );
+}
+
+const NOTIFICATION_TIMEOUT_MS = 15_000;
+
+function notificationChannelKindView(kind: NotificationChannelKind): NotificationChannelKindView {
+  switch (kind) {
+    case NotificationChannelKind.TELEGRAM:
+      return "telegram";
+    case NotificationChannelKind.WEBHOOK:
+      return "webhook";
+    default:
+      throw new InvalidResponseError(`Unknown NotificationChannelKind: ${kind}`);
+  }
+}
+
+function notificationDeliveryStatusView(
+  status: NotificationDeliveryStatus | undefined,
+): NotificationDeliveryStatusView | null {
+  if (status === undefined || status === NotificationDeliveryStatus.UNSPECIFIED) {
+    return null;
+  }
+  switch (status) {
+    case NotificationDeliveryStatus.SUCCEEDED:
+      return "succeeded";
+    case NotificationDeliveryStatus.FAILED:
+      return "failed";
+    default:
+      throw new InvalidResponseError(`Unknown NotificationDeliveryStatus: ${status}`);
+  }
+}
+
+function triggerEventToProto(event: TriggerEventFilterView): RunTriggerEvent {
+  switch (event) {
+    case "push":
+      return RunTriggerEvent.PUSH;
+    case "pull_request":
+      return RunTriggerEvent.PULL_REQUEST;
+    case "schedule":
+      return RunTriggerEvent.SCHEDULE;
+    case "idle":
+      return RunTriggerEvent.IDLE;
+    case "manual":
+      return RunTriggerEvent.MANUAL;
+  }
+}
+
+function triggerEventFromProto(event: RunTriggerEvent): TriggerEventFilterView {
+  switch (event) {
+    case RunTriggerEvent.PUSH:
+      return "push";
+    case RunTriggerEvent.PULL_REQUEST:
+      return "pull_request";
+    case RunTriggerEvent.SCHEDULE:
+      return "schedule";
+    case RunTriggerEvent.IDLE:
+      return "idle";
+    case RunTriggerEvent.MANUAL:
+      return "manual";
+    default:
+      throw new InvalidResponseError(`Unknown RunTriggerEvent: ${event}`);
+  }
+}
+
+function notificationChannelView(
+  channel: ProjectNotificationChannelMeta,
+): ProjectNotificationChannelView {
+  return {
+    id: channel.id.toString(),
+    projectId: channel.projectId.toString(),
+    name: channel.name,
+    kind: notificationChannelKindView(channel.kind),
+    targetPreview: channel.targetPreview,
+    telegramChatId: channel.telegramChatId ?? null,
+    hasSigningSecret: channel.hasSigningSecret,
+    enabled: channel.enabled,
+    notifyOnFailure: channel.notifyOnFailure,
+    notifyOnRecovery: channel.notifyOnRecovery,
+    notifyOnFuzzCrash: channel.notifyOnFuzzCrash,
+    branchPattern: channel.branchPattern ?? null,
+    triggerEvents: channel.triggerEvents.map((event) => triggerEventFromProto(event)),
+    lastDeliveryAt: iso(channel.lastDeliveryAt),
+    lastDeliveryStatus: notificationDeliveryStatusView(channel.lastDeliveryStatus),
+    lastDeliveryHttpStatus: channel.lastDeliveryHttpStatus ?? null,
+    lastDeliveryError: channel.lastDeliveryError ?? null,
+    createdAt: requireIso(channel.createdAt, "ProjectNotificationChannelMeta.createdAt"),
+    updatedAt: requireIso(channel.updatedAt, "ProjectNotificationChannelMeta.updatedAt"),
+  };
+}
+
+export async function listProjectNotificationChannels(
+  token: string,
+  projectId: bigint,
+): Promise<ProjectNotificationChannelView[]> {
+  invariant(projectId > 0n, "listProjectNotificationChannels requires a positive projectId");
+  const client = control();
+  const response = await unary(
+    client,
+    client.listNotifyChannels,
+    { projectId },
+    { metadata: authMetadata(token) },
+  );
+  if (response.channels.length > NOTIFICATION_CHANNELS_PER_PROJECT_MAX) {
+    throw new InvalidResponseError(
+      `ListNotifyChannels returned ${response.channels.length} channels, exceeding ` +
+        `${NOTIFICATION_CHANNELS_PER_PROJECT_MAX}`,
+    );
+  }
+  return response.channels.map((channel) => notificationChannelView(channel));
+}
+
+export async function createProjectNotificationChannel(
+  token: string,
+  params: {
+    projectId: bigint;
+    name: string;
+    target:
+      | { kind: "telegram"; botToken: string; chatId: string }
+      | { kind: "webhook"; url: string; signingSecret: Uint8Array | null };
+    enabled: boolean;
+    notifyOnFailure: boolean;
+    notifyOnRecovery: boolean;
+    notifyOnFuzzCrash: boolean;
+    branchPattern: string | null;
+    triggerEvents: TriggerEventFilterView[];
+  },
+): Promise<ProjectNotificationChannelView> {
+  invariant(
+    params.projectId > 0n,
+    "createProjectNotificationChannel requires a positive projectId",
+  );
+  const client = control();
+  const response = await unary(
+    client,
+    client.createNotifyChannel,
+    {
+      projectId: params.projectId,
+      name: params.name,
+      target:
+        params.target.kind === "telegram"
+          ? {
+              oneofKind: "telegram",
+              telegram: {
+                botToken: params.target.botToken,
+                chatId: params.target.chatId,
+              },
+            }
+          : {
+              oneofKind: "webhook",
+              webhook: {
+                url: params.target.url,
+                signingSecret: params.target.signingSecret ?? undefined,
+              },
+            },
+      enabled: params.enabled,
+      notifyOnFailure: params.notifyOnFailure,
+      notifyOnRecovery: params.notifyOnRecovery,
+      notifyOnFuzzCrash: params.notifyOnFuzzCrash,
+      branchPattern: params.branchPattern ?? undefined,
+      triggerEvents: params.triggerEvents.map((event) => triggerEventToProto(event)),
+    },
+    { metadata: authMetadata(token), timeoutMs: NOTIFICATION_TIMEOUT_MS },
+  );
+  if (!response.channel) {
+    throw new InvalidResponseError("CreateNotifyChannel response missing channel metadata");
+  }
+  return notificationChannelView(response.channel);
+}
+
+export async function updateProjectNotificationChannel(
+  token: string,
+  params: {
+    projectId: bigint;
+    channelId: bigint;
+    name: string;
+    rotateTarget?: string;
+    telegramChatId?: string;
+    replaceSigningSecret?: Uint8Array;
+    clearSigningSecret: boolean;
+    enabled: boolean;
+    notifyOnFailure: boolean;
+    notifyOnRecovery: boolean;
+    notifyOnFuzzCrash: boolean;
+    branchPattern: string | null;
+    triggerEvents: TriggerEventFilterView[];
+  },
+): Promise<ProjectNotificationChannelView> {
+  invariant(
+    params.projectId > 0n,
+    "updateProjectNotificationChannel requires a positive projectId",
+  );
+  invariant(
+    params.channelId > 0n,
+    "updateProjectNotificationChannel requires a positive channelId",
+  );
+  const client = control();
+  const response = await unary(
+    client,
+    client.updateNotifyChannel,
+    {
+      projectId: params.projectId,
+      channelId: params.channelId,
+      name: params.name,
+      rotateTarget: params.rotateTarget,
+      telegramChatId: params.telegramChatId,
+      replaceSigningSecret: params.replaceSigningSecret,
+      clearSigningSecret: params.clearSigningSecret,
+      enabled: params.enabled,
+      notifyOnFailure: params.notifyOnFailure,
+      notifyOnRecovery: params.notifyOnRecovery,
+      notifyOnFuzzCrash: params.notifyOnFuzzCrash,
+      branchPattern: params.branchPattern ?? undefined,
+      triggerEvents: params.triggerEvents.map((event) => triggerEventToProto(event)),
+    },
+    { metadata: authMetadata(token), timeoutMs: NOTIFICATION_TIMEOUT_MS },
+  );
+  if (!response.channel) {
+    throw new InvalidResponseError("UpdateNotifyChannel response missing channel metadata");
+  }
+  return notificationChannelView(response.channel);
+}
+
+export async function deleteProjectNotificationChannel(
+  token: string,
+  params: {
+    projectId: bigint;
+    channelId: bigint;
+  },
+): Promise<void> {
+  invariant(
+    params.projectId > 0n,
+    "deleteProjectNotificationChannel requires a positive projectId",
+  );
+  invariant(
+    params.channelId > 0n,
+    "deleteProjectNotificationChannel requires a positive channelId",
+  );
+  const client = control();
+  await unary(
+    client,
+    client.deleteNotifyChannel,
+    {
+      projectId: params.projectId,
+      channelId: params.channelId,
+    },
+    { metadata: authMetadata(token) },
+  );
+}
+
+export async function testProjectNotificationChannel(
+  token: string,
+  params: {
+    projectId: bigint;
+    channelId: bigint;
+  },
+): Promise<TestDeliveryView> {
+  invariant(params.projectId > 0n, "testProjectNotificationChannel requires a positive projectId");
+  invariant(params.channelId > 0n, "testProjectNotificationChannel requires a positive channelId");
+  const client = control();
+  const response = await unary(
+    client,
+    client.testNotifyChannel,
+    {
+      projectId: params.projectId,
+      channelId: params.channelId,
+    },
+    { metadata: authMetadata(token), timeoutMs: NOTIFICATION_TIMEOUT_MS },
+  );
+  return {
+    delivered: response.delivered,
+    httpStatus: response.httpStatus ?? null,
+    error: response.error ?? null,
+  };
 }
 
 function parseStepArtifactName(metadataJson: string): string | null {

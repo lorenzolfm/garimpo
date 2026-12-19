@@ -1376,6 +1376,9 @@ pub(crate) async fn cancel_slot_in_tx(
                 })
                 .collect();
             database::queries::schedules::notify_run_changed(connection, run.id).await?;
+            if !newly_cancelled.is_empty() {
+                crate::notifications::enqueue_run_notifications(connection, run.id).await?;
+            }
             events = crate::metrics::resolve_project_terminal_events(
                 connection,
                 run.project_id,
@@ -2103,6 +2106,9 @@ pub(crate) async fn tick_schedules_in_tx(
                     connection, run_id, grace_std,
                 )
                 .await?;
+                if outcome.run_concluded {
+                    crate::notifications::enqueue_run_notifications(connection, run_id).await?;
+                }
                 summary.moved_to_stopping =
                     summary.moved_to_stopping.saturating_add(outcome.moved_to_stopping);
                 if !outcome.any_stopping {
@@ -2123,6 +2129,9 @@ pub(crate) async fn tick_schedules_in_tx(
                 let outcome =
                     database::queries::schedules::force_kill_run_for_slot(connection, run_id)
                         .await?;
+                if outcome.run_concluded {
+                    crate::notifications::enqueue_run_notifications(connection, run_id).await?;
+                }
                 summary.preempted = summary.preempted.saturating_add(outcome.preempted_count);
                 summary.preempted_jobs.extend(outcome.preempted_jobs);
                 let Some(&slot_id) = slot_by_run_id.get(&run_id) else {

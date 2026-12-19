@@ -31,6 +31,7 @@ pub mod mcp_read;
 pub mod mcp_tokens;
 pub mod metrics;
 pub mod nix_cache;
+pub mod notifications;
 pub mod observability;
 pub mod outbox;
 pub mod performance;

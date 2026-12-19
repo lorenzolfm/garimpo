@@ -710,6 +710,113 @@ fn proto_secret_meta(
     }
 }
 
+fn proto_trigger_event(event: database::types::RunTriggerEvent) -> i32 {
+    match event {
+        database::types::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push.into(),
+        database::types::RunTriggerEvent::PullRequest => {
+            crate::proto::RunTriggerEvent::PullRequest.into()
+        },
+        database::types::RunTriggerEvent::Manual => crate::proto::RunTriggerEvent::Manual.into(),
+        database::types::RunTriggerEvent::Schedule => {
+            crate::proto::RunTriggerEvent::Schedule.into()
+        },
+        database::types::RunTriggerEvent::Idle => crate::proto::RunTriggerEvent::Idle.into(),
+    }
+}
+
+fn proto_notification_channel_meta(
+    meta: &database::queries::notifications::NotificationChannelMeta,
+) -> crate::proto::ProjectNotificationChannelMeta {
+    let (kind, telegram_chat_id, has_signing_secret) = match &meta.target {
+        database::queries::notifications::ChannelTargetMeta::Telegram { chat_id } => (
+            crate::proto::NotificationChannelKind::Telegram,
+            Some(chat_id.as_str().to_owned()),
+            false,
+        ),
+        database::queries::notifications::ChannelTargetMeta::Webhook { has_signing_secret } => {
+            (crate::proto::NotificationChannelKind::Webhook, None, *has_signing_secret)
+        },
+    };
+    let last_delivery = meta.last_delivery.as_ref();
+    let last_delivery_status = last_delivery.map(|delivery| match delivery.outcome.status() {
+        database::types::notifications::NotificationDeliveryStatus::Succeeded => {
+            crate::proto::NotificationDeliveryStatus::Succeeded.into()
+        },
+        database::types::notifications::NotificationDeliveryStatus::Failed => {
+            crate::proto::NotificationDeliveryStatus::Failed.into()
+        },
+    });
+    crate::proto::ProjectNotificationChannelMeta {
+        id: *meta.id,
+        project_id: *meta.project_id,
+        name: meta.name.as_str().to_owned(),
+        kind: kind.into(),
+        target_preview: meta.target_preview.as_str().to_owned(),
+        telegram_chat_id,
+        has_signing_secret,
+        enabled: meta.enabled,
+        notify_on_failure: meta.notify_on_failure,
+        notify_on_recovery: meta.notify_on_recovery,
+        notify_on_fuzz_crash: meta.notify_on_fuzz_crash,
+        branch_pattern: meta.branch_pattern.as_ref().map(|p| p.as_str().to_owned()),
+        trigger_events: meta.trigger_events.iter().copied().map(proto_trigger_event).collect(),
+        last_delivery_at: last_delivery.map(|delivery| crate::grpc::timestamp(delivery.at)),
+        last_delivery_status,
+        last_delivery_http_status: last_delivery
+            .and_then(|delivery| delivery.outcome.http_status())
+            .map(|http_status| u32::from(http_status.get())),
+        last_delivery_error: last_delivery
+            .and_then(|delivery| delivery.outcome.error())
+            .map(str::to_owned),
+        created_at: Some(crate::grpc::timestamp(meta.created_at)),
+        updated_at: Some(crate::grpc::timestamp(meta.updated_at)),
+    }
+}
+
+fn parse_notify_trigger_events(
+    raw: &[crate::proto::RunTriggerEvent],
+) -> Result<Vec<database::types::RunTriggerEvent>, tonic::Status> {
+    let mut parsed = Vec::with_capacity(raw.len());
+    for &item in raw {
+        let event = match item {
+            crate::proto::RunTriggerEvent::Push => database::types::RunTriggerEvent::Push,
+            crate::proto::RunTriggerEvent::PullRequest => {
+                database::types::RunTriggerEvent::PullRequest
+            },
+            crate::proto::RunTriggerEvent::Manual => database::types::RunTriggerEvent::Manual,
+            crate::proto::RunTriggerEvent::Schedule => database::types::RunTriggerEvent::Schedule,
+            crate::proto::RunTriggerEvent::Idle => database::types::RunTriggerEvent::Idle,
+            crate::proto::RunTriggerEvent::Unspecified => {
+                return Err(tonic::Status::invalid_argument("trigger_events must be specified"));
+            },
+        };
+        if !parsed.contains(&event) {
+            parsed.push(event);
+        }
+    }
+    Ok(parsed)
+}
+
+fn notification_feature_status(
+    error: &features::notifications::NotificationError,
+) -> tonic::Status {
+    match error {
+        features::notifications::NotificationError::Validation(validation) => {
+            tonic::Status::invalid_argument(validation.to_string())
+        },
+        features::notifications::NotificationError::SenderNotConfigured => {
+            tonic::Status::failed_precondition("notification delivery is not configured")
+        },
+        features::notifications::NotificationError::Seal(_)
+        | features::notifications::NotificationError::Open(_) => {
+            tonic::Status::internal("notification encryption error")
+        },
+        features::notifications::NotificationError::Database(db) => {
+            crate::grpc::database_status(db)
+        },
+    }
+}
+
 fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
     let trigger_event = match run.trigger.event() {
         database::types::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push,
@@ -2639,6 +2746,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const SAVE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_PROJECT_SECRETS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const DELETE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_NOTIFY_CHANNELS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const CREATE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const UPDATE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const DELETE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const TEST_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -3083,6 +3195,237 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             },
             database::queries::ci_projects::DeleteProjectSecretOutcome::NotFound => {
                 Err(tonic::Status::not_found("project secret not found"))
+            },
+        }
+    }
+
+    async fn list_notify_channels(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListNotifyChannelsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListNotifyChannelsResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let outcome = features::notifications::list_project_notification_channels(
+            &self.state.database,
+            project_id,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            database::queries::notifications::ListNotificationChannelsOutcome::Listed(channels) => {
+                Ok(tonic::Response::new(crate::proto::ListNotifyChannelsResponse {
+                    channels: channels.iter().map(proto_notification_channel_meta).collect(),
+                }))
+            },
+            database::queries::notifications::ListNotificationChannelsOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn create_notify_channel(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::CreateNotifyChannelRequest>,
+    ) -> Result<tonic::Response<crate::proto::CreateNotifyChannelResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let name = database::types::notifications::NotificationChannelName::parse(&request.name)
+            .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
+        let branch_pattern = request
+            .branch_pattern
+            .filter(|raw| !raw.trim().is_empty())
+            .map(database::types::ci::BranchPattern::parse)
+            .transpose()
+            .map_err(|error| tonic::Status::invalid_argument(format!("branch_pattern: {error}")))?;
+        let trigger_events = parse_notify_trigger_events(&request.trigger_events)?;
+        let target = match request.target {
+            crate::grpc::whole::public::create_notify_channel_request::Target::Telegram(tg) => {
+                let chat_id = database::types::notifications::TelegramChatId::parse(&tg.chat_id)
+                    .map_err(|error| {
+                        tonic::Status::invalid_argument(format!("chat_id: {error}"))
+                    })?;
+                features::notifications::CreateChannelTarget::Telegram {
+                    bot_token: zeroize::Zeroizing::new(tg.bot_token),
+                    chat_id,
+                }
+            },
+            crate::grpc::whole::public::create_notify_channel_request::Target::Webhook(wh) => {
+                features::notifications::CreateChannelTarget::Webhook {
+                    url: zeroize::Zeroizing::new(wh.url),
+                    signing_secret: wh.signing_secret.map(zeroize::Zeroizing::new),
+                }
+            },
+        };
+        let outcome = features::notifications::create_project_notification_channel(
+            &self.state.database,
+            &self.state.cipher,
+            self.state.notification_sender.as_deref(),
+            features::notifications::CreateChannelRequest {
+                project_id,
+                name,
+                target,
+                enabled: request.enabled,
+                notify_on_failure: request.notify_on_failure,
+                notify_on_recovery: request.notify_on_recovery,
+                notify_on_fuzz_crash: request.notify_on_fuzz_crash,
+                branch_pattern,
+                trigger_events,
+            },
+        )
+        .await
+        .map_err(|error| notification_feature_status(&error))?;
+        match outcome {
+            database::queries::notifications::CreateNotificationChannelOutcome::Created(meta) => {
+                Ok(tonic::Response::new(crate::proto::CreateNotifyChannelResponse {
+                    channel: Some(proto_notification_channel_meta(&meta)),
+                }))
+            },
+            database::queries::notifications::CreateNotificationChannelOutcome::AlreadyExists => {
+                Err(tonic::Status::already_exists("notification channel name already exists"))
+            },
+            database::queries::notifications::CreateNotificationChannelOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+            database::queries::notifications::CreateNotificationChannelOutcome::LimitReached => {
+                Err(tonic::Status::resource_exhausted(
+                    "project reached maximum notification channel count",
+                ))
+            },
+        }
+    }
+
+    async fn update_notify_channel(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::UpdateNotifyChannelRequest>,
+    ) -> Result<tonic::Response<crate::proto::UpdateNotifyChannelResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let channel_id = database::types::NotificationChannelId::try_from(request.channel_id)
+            .map_err(|_| tonic::Status::invalid_argument("channel_id must be positive"))?;
+        let name = database::types::notifications::NotificationChannelName::parse(&request.name)
+            .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
+        let branch_pattern = request
+            .branch_pattern
+            .filter(|raw| !raw.trim().is_empty())
+            .map(database::types::ci::BranchPattern::parse)
+            .transpose()
+            .map_err(|error| tonic::Status::invalid_argument(format!("branch_pattern: {error}")))?;
+        let telegram_chat_id = request
+            .telegram_chat_id
+            .filter(|raw| !raw.trim().is_empty())
+            .map(|raw| database::types::notifications::TelegramChatId::parse(&raw))
+            .transpose()
+            .map_err(|error| {
+                tonic::Status::invalid_argument(format!("telegram_chat_id: {error}"))
+            })?;
+        let trigger_events = parse_notify_trigger_events(&request.trigger_events)?;
+        let signing_secret = match (request.clear_signing_secret, request.replace_signing_secret) {
+            (false, None) => features::notifications::SigningSecretChange::Keep,
+            (true, None) => features::notifications::SigningSecretChange::Clear,
+            (false, Some(secret)) => features::notifications::SigningSecretChange::Replace(
+                zeroize::Zeroizing::new(secret),
+            ),
+            (true, Some(secret)) => {
+                drop(zeroize::Zeroizing::new(secret));
+                return Err(tonic::Status::invalid_argument(
+                    "clear_signing_secret and replace_signing_secret exclude each other",
+                ));
+            },
+        };
+        let outcome = features::notifications::update_project_notification_channel(
+            &self.state.database,
+            &self.state.cipher,
+            self.state.notification_sender.as_deref(),
+            features::notifications::UpdateChannelRequest {
+                project_id,
+                channel_id,
+                name,
+                rotate_target: request.rotate_target.map(zeroize::Zeroizing::new),
+                telegram_chat_id,
+                signing_secret,
+                enabled: request.enabled,
+                notify_on_failure: request.notify_on_failure,
+                notify_on_recovery: request.notify_on_recovery,
+                notify_on_fuzz_crash: request.notify_on_fuzz_crash,
+                branch_pattern,
+                trigger_events,
+            },
+        )
+        .await
+        .map_err(|error| notification_feature_status(&error))?;
+        match outcome {
+            database::queries::notifications::UpdateNotificationChannelOutcome::Updated(meta) => {
+                Ok(tonic::Response::new(crate::proto::UpdateNotifyChannelResponse {
+                    channel: Some(proto_notification_channel_meta(&meta)),
+                }))
+            },
+            database::queries::notifications::UpdateNotificationChannelOutcome::AlreadyExists => {
+                Err(tonic::Status::already_exists("notification channel name already exists"))
+            },
+            database::queries::notifications::UpdateNotificationChannelOutcome::NotFound => {
+                Err(tonic::Status::not_found("notification channel not found"))
+            },
+        }
+    }
+
+    async fn delete_notify_channel(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::DeleteNotifyChannelRequest>,
+    ) -> Result<tonic::Response<crate::proto::DeleteNotifyChannelResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let channel_id = database::types::NotificationChannelId::try_from(request.channel_id)
+            .map_err(|_| tonic::Status::invalid_argument("channel_id must be positive"))?;
+        let outcome = features::notifications::delete_project_notification_channel(
+            &self.state.database,
+            project_id,
+            channel_id,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            database::queries::notifications::DeleteNotificationChannelOutcome::Deleted => {
+                Ok(tonic::Response::new(crate::proto::DeleteNotifyChannelResponse {}))
+            },
+            database::queries::notifications::DeleteNotificationChannelOutcome::NotFound => {
+                Err(tonic::Status::not_found("notification channel not found"))
+            },
+        }
+    }
+
+    async fn test_notify_channel(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::TestNotifyChannelRequest>,
+    ) -> Result<tonic::Response<crate::proto::TestNotifyChannelResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let channel_id = database::types::NotificationChannelId::try_from(request.channel_id)
+            .map_err(|_| tonic::Status::invalid_argument("channel_id must be positive"))?;
+        let outcome = features::notifications::test_project_notification_channel(
+            &self.state.database,
+            &self.state.cipher,
+            self.state.notification_sender.as_deref(),
+            project_id,
+            channel_id,
+        )
+        .await
+        .map_err(|error| notification_feature_status(&error))?;
+        match outcome {
+            features::notifications::TestNotificationChannelOutcome::Tested(delivery) => {
+                Ok(tonic::Response::new(crate::proto::TestNotifyChannelResponse {
+                    delivered: delivery.status()
+                        == database::types::notifications::NotificationDeliveryStatus::Succeeded,
+                    http_status: delivery.http_status().map(|status| u32::from(status.get())),
+                    error: delivery.error().map(str::to_owned),
+                }))
+            },
+            features::notifications::TestNotificationChannelOutcome::NotFound => {
+                Err(tonic::Status::not_found("notification channel not found"))
             },
         }
     }

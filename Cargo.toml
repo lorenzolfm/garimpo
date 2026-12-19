@@ -20,6 +20,7 @@ database_runtime = { workspace = true }
 features = { workspace = true }
 getrandom = { workspace = true }
 handlers = { workspace = true }
+hmac = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }

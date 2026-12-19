@@ -182,6 +182,25 @@ impl Permission {
         database::queries::admin_user_permissions::PermissionMethod::ControlDeleteProjectSecret,
     );
 
+    pub const CONTROL_LIST_NOTIFY_CHANNELS: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlListNotifyChannels,
+    );
+
+    pub const CONTROL_CREATE_NOTIFY_CHANNEL: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlCreateNotifyChannel,
+    );
+
+    pub const CONTROL_UPDATE_NOTIFY_CHANNEL: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlUpdateNotifyChannel,
+    );
+
+    pub const CONTROL_DELETE_NOTIFY_CHANNEL: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlDeleteNotifyChannel,
+    );
+
+    pub const CONTROL_TEST_NOTIFY_CHANNEL: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlTestNotifyChannel);
+
     pub const CONTROL_LIST_RUNS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlListRuns);
 
@@ -298,7 +317,7 @@ impl Permission {
     pub const RUNS_GET_MUTATION_REPORT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetMutationReport);
 
-    pub const CONTROL_PLANE: [Self; 47] = [
+    pub const CONTROL_PLANE: [Self; 52] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
@@ -310,6 +329,11 @@ impl Permission {
         Self::CONTROL_SAVE_PROJECT_SECRET,
         Self::CONTROL_LIST_PROJECT_SECRETS,
         Self::CONTROL_DELETE_PROJECT_SECRET,
+        Self::CONTROL_LIST_NOTIFY_CHANNELS,
+        Self::CONTROL_CREATE_NOTIFY_CHANNEL,
+        Self::CONTROL_UPDATE_NOTIFY_CHANNEL,
+        Self::CONTROL_DELETE_NOTIFY_CHANNEL,
+        Self::CONTROL_TEST_NOTIFY_CHANNEL,
         Self::CONTROL_LIST_RUNS,
         Self::CONTROL_GET_RUN,
         Self::CONTROL_TRIGGER_RUN,
