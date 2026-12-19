@@ -7,6 +7,7 @@
     multiple?: false;
     value?: T;
     defaultValue?: T;
+    element?: HTMLSelectElement;
     class?: string;
     children: Snippet;
   }
@@ -14,6 +15,7 @@
   let {
     size = "md",
     value = $bindable(),
+    element = $bindable(),
     class: className = "",
     children,
     ...rest
@@ -26,6 +28,7 @@
 </script>
 
 <select
+  bind:this={element}
   bind:value
   class={[
     "w-full rounded-control border border-border-default bg-canvas text-fg-primary",

@@ -2,7 +2,13 @@
   import { afterNavigate } from "$app/navigation";
   import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import TrendChart, { type ChartSeries } from "$lib/components/performance/TrendChart.svelte";
-  import { Button, SelectField, StatusBadge } from "$lib/components/ui";
+  import {
+    Button,
+    DataTable,
+    SelectField,
+    StatusBadge,
+    type DataTableColumns,
+  } from "$lib/components/ui";
   import { workerStatusTone } from "$lib/machines";
   import {
     buildAnnotations,
@@ -181,8 +187,37 @@
   const WORKER_METRICS: readonly InsightMetricName[] = ["worker_utilisation"];
   const workerAnnotations = $derived(buildAnnotations(insights, workerDates, WORKER_METRICS));
 
+  const CHECK_COLUMNS: DataTableColumns = [
+    { label: "check" },
+    { label: "runs" },
+    { label: "p50" },
+    { label: "p95" },
+    { label: "infra fails" },
+    { label: "code fails" },
+    { label: "flaky" },
+    { label: "action", align: "right" },
+  ];
+
+  const WORKER_COLUMNS: DataTableColumns = [
+    { label: "machine" },
+    { label: "status" },
+    { label: "slots" },
+    { label: "busy time" },
+    { label: "utilisation" },
+    { label: "action", align: "right" },
+  ];
+
   function issueUrl(repository: string, issueNumber: number): string {
     return `https://github.com/${repository}/issues/${issueNumber}`;
+  }
+
+  function insightsUrl(projectSlug: string, focusId?: string): string {
+    const params = new URLSearchParams({ project: projectSlug });
+    if (focusId !== undefined) {
+      params.set("focus", focusId);
+      return `/insights?${params}#insight-card-${encodeURIComponent(focusId)}`;
+    }
+    return `/insights?${params.toString()}`;
   }
 
   function evaluationOf(insight: InsightView): InsightEvaluationView | null {
@@ -340,107 +375,87 @@
     {#if perf.checkDurationSeries.length === 0}
       <p class="text-sm text-fg-secondary">No completed checks in this window.</p>
     {:else}
-      <div class="overflow-x-auto rounded-lg border border-border-default">
-        <table class="w-full text-left text-sm">
-          <thead
-            class="bg-surface-elevated font-mono text-[11px] uppercase tracking-wider
-                 text-fg-muted"
+      <DataTable caption="Check performance summary" density="compact" columns={CHECK_COLUMNS}>
+        {#each perf.checkDurationSeries as check, idx (check.checkName)}
+          {@const isActive = activeCheck?.checkName === check.checkName}
+          <tr
+            data-check-row={check.checkName}
+            data-selected={isActive ? "true" : undefined}
+            onclick={() => onSelectCheck(check.checkName)}
+            class={`cursor-pointer transition-colors ${
+              isActive ? "bg-accent/10" : "hover:bg-surface-elevated/60"
+            }`}
           >
-            <tr>
-              <th scope="col" class="px-4 py-2.5">check</th>
-              <th scope="col" class="px-4 py-2.5">runs</th>
-              <th scope="col" class="px-4 py-2.5">p50</th>
-              <th scope="col" class="px-4 py-2.5">p95</th>
-              <th scope="col" class="px-4 py-2.5">infra fails</th>
-              <th scope="col" class="px-4 py-2.5">code fails</th>
-              <th scope="col" class="px-4 py-2.5">flaky</th>
-              <th scope="col" class="px-4 py-2.5 text-right">action</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-border-subtle bg-surface">
-            {#each perf.checkDurationSeries as check, idx (check.checkName)}
-              {@const isActive = activeCheck?.checkName === check.checkName}
-              <tr
-                data-check-row={check.checkName}
-                data-selected={isActive ? "true" : undefined}
-                onclick={() => onSelectCheck(check.checkName)}
-                class={`cursor-pointer transition-colors ${
-                  isActive ? "bg-accent/10" : "hover:bg-surface-elevated/60"
-                }`}
-              >
-                <td
-                  class={`px-4 py-2.5 font-mono font-medium ${
-                    isActive ? "border-l-2 border-l-accent pl-3.5" : ""
-                  }`}
+            <td
+              class={`px-4 py-2.5 font-mono font-medium ${
+                isActive ? "border-l-2 border-l-accent pl-3.5" : ""
+              }`}
+            >
+              <div class="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  aria-pressed={isActive}
+                  onclick={(event: MouseEvent) => {
+                    event.stopPropagation();
+                    onSelectCheck(check.checkName);
+                  }}
+                  class="text-left font-mono aria-pressed:font-semibold aria-pressed:text-accent"
                 >
-                  <div class="flex items-center gap-2">
-                    <Button
-                      type="button"
-                      variant="secondary"
-                      size="sm"
-                      aria-pressed={isActive}
-                      onclick={(event: MouseEvent) => {
-                        event.stopPropagation();
-                        onSelectCheck(check.checkName);
-                      }}
-                      class="text-left font-mono aria-pressed:font-semibold
-                             aria-pressed:text-accent"
-                    >
-                      {check.checkName}
-                    </Button>
-                    {#if isActive}
-                      <span
-                        class="rounded border border-accent/30 bg-accent/15 px-1.5 py-0.5
-                               font-mono text-[10px] text-accent"
-                      >
-                        rank {idx + 1}
-                      </span>
-                    {/if}
-                  </div>
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
-                  {check.sampleCount}
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-status-info-text">
-                  {formatSeconds(check.p50Seconds)}
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-status-warning-text">
-                  {formatSeconds(check.p95Seconds)}
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-status-warning-text">
-                  {check.infraFailures}
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-status-error-text">
-                  {check.codeFailures}
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-category-text">
-                  {#if check.flakyCommits > 0}
-                    {check.flakyCommits}/{check.evaluatedCommits} ({formatPercent(
-                      check.evaluatedCommits > 0 ? check.flakyCommits / check.evaluatedCommits : 0,
-                    )})
-                  {:else}
-                    0
-                  {/if}
-                </td>
-                <td class="px-4 py-2.5 text-right">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onclick={(event: MouseEvent) => {
-                      event.stopPropagation();
-                      onSelectCheck(check.checkName);
-                      openDrawer("job_duration_p95", `check:${check.checkName}`);
-                    }}
+                  {check.checkName}
+                </Button>
+                {#if isActive}
+                  <span
+                    class="rounded border border-accent/30 bg-accent/15 px-1.5 py-0.5
+                           font-mono text-[10px] text-accent"
                   >
-                    <span class={isActive ? "text-accent" : undefined}>Track</span>
-                  </Button>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
+                    rank {idx + 1}
+                  </span>
+                {/if}
+              </div>
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+              {check.sampleCount}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-status-info-text">
+              {formatSeconds(check.p50Seconds)}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-status-warning-text">
+              {formatSeconds(check.p95Seconds)}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-status-warning-text">
+              {check.infraFailures}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-status-error-text">
+              {check.codeFailures}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-category-text">
+              {#if check.flakyCommits > 0}
+                {check.flakyCommits}/{check.evaluatedCommits} ({formatPercent(
+                  check.evaluatedCommits > 0 ? check.flakyCommits / check.evaluatedCommits : 0,
+                )})
+              {:else}
+                0
+              {/if}
+            </td>
+            <td class="px-4 py-2.5 text-right">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onclick={(event: MouseEvent) => {
+                  event.stopPropagation();
+                  onSelectCheck(check.checkName);
+                  openDrawer("job_duration_p95", `check:${check.checkName}`);
+                }}
+              >
+                <span class={isActive ? "text-accent" : undefined}>Track</span>
+              </Button>
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
     {/if}
   </div>
 
@@ -480,67 +495,49 @@
         }}
       />
 
-      <div class="overflow-x-auto rounded-lg border border-border-default">
-        <table class="w-full text-left text-sm">
-          <thead
-            class="bg-surface-elevated font-mono text-[11px] uppercase tracking-wider
-                 text-fg-muted"
-          >
-            <tr>
-              <th scope="col" class="px-4 py-2.5">machine</th>
-              <th scope="col" class="px-4 py-2.5">status</th>
-              <th scope="col" class="px-4 py-2.5">slots</th>
-              <th scope="col" class="px-4 py-2.5">busy time</th>
-              <th scope="col" class="px-4 py-2.5">utilisation</th>
-              <th scope="col" class="px-4 py-2.5 text-right">action</th>
-            </tr>
-          </thead>
-          <tbody class="divide-y divide-border-subtle bg-surface">
-            {#each perf.workerUtilisation as worker (worker.workerId)}
-              <tr class="hover:bg-surface-elevated/60">
-                <td class="px-4 py-2.5 font-mono font-semibold text-fg-primary">
-                  <a
-                    href="/machines"
-                    class="underline-offset-4 transition-colors
-                           hover:text-accent hover:underline"
-                  >
-                    {worker.workerName}
-                  </a>
-                </td>
-                <td class="px-4 py-2.5">
-                  <StatusBadge
-                    tone={workerStatusTone(worker.status)}
-                    label={worker.status}
-                    size="sm"
-                    live={false}
-                  />
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
-                  {worker.maxConcurrency}
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
-                  {formatSeconds(worker.totalBusySeconds)}
-                </td>
-                <td class="px-4 py-2.5 font-mono text-xs text-status-ok-text">
-                  {formatPercent(worker.overallUtilisation)}
-                </td>
-                <td class="px-4 py-2.5 text-right">
-                  <Button
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onclick={() => {
-                      openDrawer("worker_utilisation", `machine:${worker.workerName}`);
-                    }}
-                  >
-                    Track
-                  </Button>
-                </td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
+      <DataTable caption="Worker utilisation summary" density="compact" columns={WORKER_COLUMNS}>
+        {#each perf.workerUtilisation as worker (worker.workerId)}
+          <tr class="hover:bg-surface-elevated/60">
+            <td class="px-4 py-2.5 font-mono font-semibold text-fg-primary">
+              <a
+                href="/machines"
+                class="underline-offset-4 transition-colors hover:text-accent hover:underline"
+              >
+                {worker.workerName}
+              </a>
+            </td>
+            <td class="px-4 py-2.5">
+              <StatusBadge
+                tone={workerStatusTone(worker.status)}
+                label={worker.status}
+                size="sm"
+                live={false}
+              />
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+              {worker.maxConcurrency}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+              {formatSeconds(worker.totalBusySeconds)}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-status-ok-text">
+              {formatPercent(worker.overallUtilisation)}
+            </td>
+            <td class="px-4 py-2.5 text-right">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onclick={() => {
+                  openDrawer("worker_utilisation", `machine:${worker.workerName}`);
+                }}
+              >
+                Track
+              </Button>
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
     {/if}
   </div>
 
@@ -552,19 +549,30 @@
           Changes tracked against their baseline metric and evaluated after deployment.
         </p>
       </div>
-      <Button
-        type="button"
-        size="sm"
-        onclick={() => {
-          const defaultScope = activeCheck ? `check:${activeCheck.checkName}` : "project";
-          const defaultMetric: InsightMetricName = activeCheck
-            ? "job_duration_p95"
-            : "run_duration_p95";
-          openDrawer(defaultMetric, defaultScope);
-        }}
-      >
-        New insight
-      </Button>
+      <div class="flex flex-wrap items-center gap-2">
+        <a
+          href={insightsUrl(perf.project.slug)}
+          class="inline-flex items-center gap-1 rounded-control border border-border-default
+                 bg-surface px-3 py-1.5 text-xs font-medium text-fg-secondary transition-colors
+                 hover:border-border-strong hover:text-fg-primary"
+        >
+          <span>View all in Insights</span>
+          <span aria-hidden="true">→</span>
+        </a>
+        <Button
+          type="button"
+          size="sm"
+          onclick={() => {
+            const defaultScope = activeCheck ? `check:${activeCheck.checkName}` : "project";
+            const defaultMetric: InsightMetricName = activeCheck
+              ? "job_duration_p95"
+              : "run_duration_p95";
+            openDrawer(defaultMetric, defaultScope);
+          }}
+        >
+          New insight
+        </Button>
+      </div>
     </div>
 
     {#if insights.length === 0}
@@ -579,12 +587,12 @@
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="space-y-1">
                 <div class="flex flex-wrap items-center gap-2">
-                  <span
-                    class={"rounded border px-2 py-0.5 font-mono text-[11px] font-medium " +
-                      insightStateTone(insight.state)}
-                  >
-                    {insightStateLabel(insight.state)}
-                  </span>
+                  <StatusBadge
+                    tone={insightStateTone(insight.state)}
+                    label={insightStateLabel(insight.state)}
+                    size="sm"
+                    live={false}
+                  />
                   <span class="font-mono text-xs text-fg-secondary">
                     {metricLabel(insight.metric)}
                   </span>
@@ -653,13 +661,24 @@
               </div>
             </div>
 
-            <div class="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-fg-muted">
-              {#if insight.state !== "open"}
-                <span>tracking since {formatTime(insight.trackingStartedAt)}</span>
-              {/if}
-              {#if evaluation !== null}
-                <span>evaluated {formatTime(evaluation.evaluatedAt)}</span>
-              {/if}
+            <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div class="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-fg-muted">
+                {#if insight.state !== "open"}
+                  <span>tracking since {formatTime(insight.trackingStartedAt)}</span>
+                {/if}
+                {#if evaluation !== null}
+                  <span>evaluated {formatTime(evaluation.evaluatedAt)}</span>
+                {/if}
+              </div>
+              <a
+                href={insightsUrl(perf.project.slug, insight.id)}
+                class="inline-flex items-center gap-1 text-xs font-medium text-accent
+                       underline-offset-4 transition-colors hover:text-accent-hover
+                       hover:underline"
+              >
+                <span>Open in Insights</span>
+                <span aria-hidden="true">→</span>
+              </a>
             </div>
           </article>
         {/each}

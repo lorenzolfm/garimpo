@@ -1,3 +1,4 @@
+import type { StatusTone } from "$lib/components/ui";
 import { parseMachineName, type WorkerStatusName } from "./machines.ts";
 
 export const INSIGHT_STATES = Object.freeze([
@@ -555,18 +556,18 @@ export function insightStateLabel(state: InsightStateName): string {
   }
 }
 
-export function insightStateTone(state: InsightStateName): string {
+export function insightStateTone(state: InsightStateName): StatusTone {
   switch (state) {
     case "improved":
-      return "border-emerald-500/40 bg-emerald-500/10 text-emerald-300";
+      return "ok";
     case "worse":
-      return "border-rose-500/40 bg-rose-500/10 text-rose-300";
+      return "error";
     case "tracking":
-      return "border-sky-500/40 bg-sky-500/10 text-sky-300";
+      return "info";
     case "no_change":
-      return "border-zinc-600 bg-zinc-800/80 text-zinc-300";
+      return "neutral";
     case "open":
-      return "border-amber-500/40 bg-amber-500/10 text-amber-300";
+      return "warning";
   }
 }
 
