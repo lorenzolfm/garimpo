@@ -41,19 +41,9 @@ const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
 const PALETTE_CLASS_BASELINE = Object.freeze({
   "lib/components/MarkdownSummary.svelte": 15,
   "lib/components/MutationReport.svelte": 3,
-  "lib/components/ShardCoverageBar.svelte": 6,
   "lib/components/TestTimings.svelte": 3,
-  "lib/components/performance/CreateInsightDrawer.svelte": 5,
-  "lib/components/schedule/SlotBookingForm.svelte": 1,
-  "lib/components/schedule/SlotDetailPanel.svelte": 18,
-  "lib/components/schedule/WeekCalendar.svelte": 3,
   "lib/live-refresh.ts": 2,
-  "lib/performance.ts": 15,
-  "lib/schedule.ts": 72,
   "routes/admin/totp/+page.svelte": 1,
-  "routes/projects/[slug]/+layout.svelte": 13,
-  "routes/projects/[slug]/+page.svelte": 7,
-  "routes/schedule/+page.svelte": 16,
 });
 
 /**
@@ -64,11 +54,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
 const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "lib/components/MutationReport.svelte": 2,
   "lib/components/insights/InsightCard.svelte": 4,
-  "lib/components/performance/CreateInsightDrawer.svelte": 14,
-  "lib/components/performance/TrendChart.svelte": 3,
-  "lib/components/schedule/SlotBookingForm.svelte": 26,
-  "lib/components/schedule/SlotDetailPanel.svelte": 11,
-  "lib/components/schedule/WeekCalendar.svelte": 2,
   "routes/+error.svelte": 1,
   "routes/+layout.svelte": 2,
   "routes/+page.svelte": 1,
@@ -79,10 +64,8 @@ const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "routes/insights/+page.svelte": 1,
   "routes/login/+page.svelte": 1,
   "routes/machines/+page.svelte": 9,
-  "routes/performance/+page.svelte": 3,
   "routes/projects/+page.svelte": 5,
   "routes/projects/[slug]/observability/+page.svelte": 2,
-  "routes/schedule/+page.svelte": 6,
 });
 
 /**

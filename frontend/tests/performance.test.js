@@ -266,7 +266,10 @@ describe("performance helpers", () => {
       },
     });
     assert.match(body, /No samples in this window yet/);
-    assert.match(body, /aria-expanded="false"[^>]*>\s*Table\s*<\/button>/);
+    assert.match(
+      body.replace(/<!--[\s\S]*?-->/g, ""),
+      /aria-expanded="false"[^>]*>\s*Table\s*<\/button>/,
+    );
     assert.doesNotMatch(body, /role="slider"/);
   });
 
@@ -667,7 +670,10 @@ describe("performance page", () => {
     assert.match(body, /data-y-axis/);
     assert.match(body, /data-x-axis/);
     assert.match(body, /data-chart-readout/);
-    assert.match(body, /aria-expanded="false"[^>]*>\s*Table\s*<\/button>/);
+    assert.match(
+      body.replace(/<!--[\s\S]*?-->/g, ""),
+      /aria-expanded="false"[^>]*>\s*Table\s*<\/button>/,
+    );
     assert.match(body, /IMP #74/);
     assert.match(body, /IMP improved/);
     assert.match(body, /stroke-dasharray="6 2"/);
@@ -956,6 +962,147 @@ describe("performance page", () => {
           'aria-label="Track insight for Run duration \\(p50 / p95\\)"[^>]*>\\s*Track\\s*</button>',
       ),
     );
+  });
+
+  it("maps every insight state to a semantic StatusTone", () => {
+    assert.equal(perfLib.insightStateTone("improved"), "ok");
+    assert.equal(perfLib.insightStateTone("worse"), "error");
+    assert.equal(perfLib.insightStateTone("tracking"), "info");
+    assert.equal(perfLib.insightStateTone("no_change"), "neutral");
+    assert.equal(perfLib.insightStateTone("open"), "warning");
+  });
+
+  it("links tracked insights to /insights?project and /insights?project&focus", () => {
+    const { body } = render(performancePage, {
+      props: {
+        data: {
+          pageTitle: "Performance",
+          windowDays: 30,
+          state: {
+            kind: "ready",
+            selectedSlug: "garimpo",
+            selectedCheck: "workerImage",
+            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            performance: {
+              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              windowStart: "2026-11-14T00:00:00.000Z",
+              windowEnd: "2026-12-14T00:00:00.000Z",
+              summary: {
+                totalRuns: 10,
+                runP50Seconds: 100,
+                runP95Seconds: 200,
+                queueWaitP50Seconds: 2,
+                queueWaitP95Seconds: 5,
+                totalTerminalJobs: 100,
+                infraFailures: 1,
+                codeFailures: 2,
+                infraFailureRate: 0.01,
+                codeFailureRate: 0.02,
+                flakyPairs: 1,
+                evaluatedPairs: 18,
+                flakyRate: 1 / 18,
+              },
+              runDurationDaily: [],
+              checkDurationSeries: [
+                {
+                  checkName: "workerImage",
+                  sampleCount: 42,
+                  p50Seconds: 108,
+                  p95Seconds: 192,
+                  infraFailures: 1,
+                  codeFailures: 2,
+                  flakyCommits: 1,
+                  evaluatedCommits: 18,
+                  daily: [],
+                },
+              ],
+              queueWaitDaily: [],
+              workerUtilisation: [
+                {
+                  workerId: "w-1",
+                  workerName: "builder-01",
+                  status: "online",
+                  maxConcurrency: 4,
+                  totalBusySeconds: 3600,
+                  overallUtilisation: 0.5,
+                  daily: [],
+                },
+              ],
+              failureRateDaily: [],
+              flakyRateDaily: [],
+              flakyChecks: [],
+              insights: [
+                {
+                  id: "42",
+                  projectId: "1",
+                  metric: "job_duration_p95",
+                  scope: { kind: "check", name: "workerImage" },
+                  title: "Pre-warm workerImage closure in Attic cache",
+                  action: "Push base runtime closure to local binary cache.",
+                  baselineValue: 268,
+                  baselineWindowStart: "2026-11-01T00:00:00.000Z",
+                  baselineWindowEnd: "2026-12-01T00:00:00.000Z",
+                  baselineSampleCount: 30,
+                  thresholdRatio: 0.1,
+                  reflectWindowDays: 7,
+                  reflectMinRuns: 50,
+                  createdAt: "2026-12-01T00:00:00.000Z",
+                  updatedAt: "2026-12-10T00:00:00.000Z",
+                  state: "improved",
+                  githubIssueNumber: 142,
+                  trackingStartedAt: "2026-12-02T00:00:00.000Z",
+                  evaluation: {
+                    resultValue: 192,
+                    sampleCount: 42,
+                    evaluatedAt: "2026-12-10T00:00:00.000Z",
+                  },
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    assert.match(body, /<caption[^>]*>\s*Check performance summary\s*<\/caption>/);
+    assert.match(body, /<caption[^>]*>\s*Worker utilisation summary\s*<\/caption>/);
+    assert.match(body, /data-check-row="workerImage"/);
+    assert.match(body, /data-selected="true"/);
+    assert.match(body, /href="\/insights\?project=garimpo"/);
+    assert.match(body, /View all in Insights/);
+    assert.match(body, /href="\/insights\?project=garimpo&amp;focus=42#insight-card-42"/);
+    assert.match(body, /Open in Insights/);
+    assert.match(body, /border-status-ok-border bg-status-ok-bg text-status-ok-text/);
+  });
+
+  it("links /machines in CreateInsightDrawer when no workers are enrolled", async () => {
+    const { default: CreateInsightDrawer } = await vite.ssrLoadModule(
+      "/src/lib/components/performance/CreateInsightDrawer.svelte",
+    );
+    const { body } = render(CreateInsightDrawer, {
+      props: {
+        projectSlug: "garimpo",
+        checkNames: ["workerImage"],
+        machineNames: [],
+        initialMetric: "worker_utilisation",
+        initialScope: "",
+        onclose: () => {},
+      },
+    });
+
+    assert.match(body, /role="status"/);
+    assert.match(
+      body,
+      /border-status-warning-border bg-status-warning-bg text-status-warning-text/,
+    );
+    assert.match(body, /<a[^>]*href="\/machines"[^>]*>\/machines<\/a>/);
+    const threshold = body.match(/<input[^>]*name="thresholdPercent"[^>]*>/)?.[0];
+    assert.ok(threshold);
+    assert.match(threshold, /type="number"/);
+    assert.match(threshold, /value="10"/);
+    assert.match(threshold, /min="0\.1"/);
+    assert.match(threshold, /step="any"/);
+    assert.match(body, /type="hidden"[^>]*name="projectSlug"[^>]*value="garimpo"/);
   });
 });
 

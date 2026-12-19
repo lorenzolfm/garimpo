@@ -44,7 +44,7 @@
           class={[
             "h-2 w-3 rounded-[2px] border",
             covered
-              ? "border-emerald-400/60 bg-emerald-500/40"
+              ? "border-status-ok-dot/60 bg-status-ok-bg"
               : "border-border-default bg-surface-subtle",
             isNext && "ring-1 ring-accent ring-offset-1 ring-offset-surface",
           ]}
@@ -58,7 +58,7 @@
       <span class="text-fg-primary">
         {summary}
         {#if coverage.recentSlotsCount > 0}
-          <span class="text-emerald-300">({percent}%)</span>
+          <span class="text-status-ok-text">({percent}%)</span>
         {/if}
       </span>
       <span class="text-fg-secondary">
@@ -75,7 +75,7 @@
             "inline-flex min-w-7 items-center justify-center rounded border px-1.5 py-0.5 ",
             "font-mono text-[11px]",
             covered
-              ? "border-emerald-400/50 bg-emerald-500/15 text-emerald-200"
+              ? "border-status-ok-border bg-status-ok-bg text-status-ok-text"
               : "border-border-default bg-surface-subtle text-fg-muted",
             isNext && "ring-1 ring-accent ring-offset-1 ring-offset-surface",
           ]}

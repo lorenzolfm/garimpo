@@ -12,6 +12,7 @@
 <script lang="ts" generics="T extends string = string">
   interface Props {
     label: string;
+    hideLabel?: boolean;
     options: readonly SegmentedToggleOption<T>[];
     value: T;
     onchange?: (value: T) => void;
@@ -25,6 +26,7 @@
 
   let {
     label,
+    hideLabel = false,
     options,
     value = $bindable(),
     onchange,
@@ -72,10 +74,12 @@
   }
 </script>
 
-<div class={["flex flex-col gap-1.5", className]}>
+<div class={[hideLabel ? "inline-flex" : "flex flex-col gap-1.5", className]}>
   <span
     id={labelId}
-    class="block font-mono text-[11px] font-medium uppercase tracking-wider text-fg-secondary"
+    class={hideLabel
+      ? "sr-only"
+      : "block font-mono text-[11px] font-medium uppercase tracking-wider text-fg-secondary"}
   >
     {label}
   </span>

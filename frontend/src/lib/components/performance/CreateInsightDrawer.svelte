@@ -1,6 +1,15 @@
 <script lang="ts">
   import { enhance, type SubmitFunction } from "$app/forms";
   import {
+    AlertBanner,
+    Button,
+    FormField,
+    HiddenInput,
+    SelectField,
+    TextInput,
+    TextareaInput,
+  } from "$lib/components/ui";
+  import {
     ALL_INSIGHT_METRICS,
     buildScopeOptions,
     metricLabel,
@@ -36,7 +45,7 @@
   }: Props = $props();
 
   let dialog: HTMLDialogElement;
-  let metricSelectEl: HTMLSelectElement;
+  let metricSelectEl: HTMLSelectElement | undefined = $state();
   let problemEl: HTMLParagraphElement | undefined = $state();
   let metric = $state(untrack(() => initialMetric));
   let scope = $state(untrack(() => initialScope));
@@ -95,7 +104,7 @@
     focusRestored = false;
     const element = dialog;
     element.showModal();
-    metricSelectEl.focus();
+    metricSelectEl?.focus();
     return () => {
       if (element.open) {
         element.close();
@@ -146,8 +155,17 @@
 
 {#snippet fieldError(name: FieldName)}
   {#if fieldErrors[name]}
-    <p id={`error-${name}`} class="text-xs text-rose-300">{fieldErrors[name]}</p>
+    <p id={`error-${name}`} class="text-xs text-status-error-text">{fieldErrors[name]}</p>
   {/if}
+{/snippet}
+
+{#snippet issueLabel()}
+  <span class="flex items-center justify-between">
+    <span>GitHub issue</span>
+    <span class="font-mono text-[11px] font-normal normal-case tracking-normal text-fg-muted">
+      Optional
+    </span>
+  </span>
 {/snippet}
 
 <dialog
@@ -171,18 +189,19 @@
         Baseline is measured automatically from the past {baselineDays ?? 30} days.
       </p>
     </div>
-    <button
+    <Button
       type="button"
+      variant="plain"
       aria-label="Close drawer"
       disabled={submitting}
       onclick={() => dialog.close()}
       class="rounded-control p-1.5 text-fg-secondary transition-colors hover:bg-surface-elevated
-               hover:text-fg-primary"
+             hover:text-fg-primary"
     >
       <svg class="h-4 w-4" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8">
         <path d="M3.5 3.5l9 9M12.5 3.5l-9 9" stroke-linecap="round" />
       </svg>
-    </button>
+    </Button>
   </div>
 
   <form
@@ -197,57 +216,42 @@
     }}
     class="flex-1 space-y-4 overflow-y-auto px-6 py-5"
   >
-    <input type="hidden" name="projectSlug" value={projectSlug} />
+    <HiddenInput name="projectSlug" value={projectSlug} />
 
     {#if failure}
       <p
         bind:this={problemEl}
         tabindex="-1"
         role="alert"
-        class="rounded-control border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs
-                 text-rose-300"
+        class="rounded-control border border-status-error-border bg-status-error-bg px-3 py-2
+               text-xs text-status-error-text"
       >
         {failure.problem}
       </p>
     {/if}
 
     <fieldset disabled={submitting} class="min-w-0 space-y-4">
-      <div class="space-y-1.5">
-        <label
-          for="insight-metric"
-          class="block font-mono text-[11px] uppercase tracking-wider text-fg-muted"
-        >
-          Metric
-        </label>
-        <select
-          bind:this={metricSelectEl}
+      <FormField for="insight-metric" label="Metric">
+        <SelectField
+          bind:element={metricSelectEl}
           id="insight-metric"
           {...fieldAttributes("metric")}
           bind:value={metric}
-          class="w-full rounded-control border border-border-default bg-canvas px-3 py-2 text-sm
-                 text-fg-primary focus:border-accent"
         >
           {#each metricOptions as m (m)}
             <option value={m}>{metricLabel(m)}</option>
           {/each}
-        </select>
+        </SelectField>
         {@render fieldError("metric")}
-      </div>
+      </FormField>
 
-      <div class="space-y-1.5">
-        <label
-          for="insight-scope"
-          class="block font-mono text-[11px] uppercase tracking-wider text-fg-muted"
-        >
-          Scope
-        </label>
-        <select
+      <FormField for="insight-scope" label="Scope">
+        <SelectField
           id="insight-scope"
           {...fieldAttributes("scope")}
           bind:value={scope}
           disabled={scopeOptions.length === 0}
-          class="w-full rounded-control border border-border-default bg-canvas px-3 py-2 font-mono
-                 text-xs text-fg-primary focus:border-accent disabled:opacity-50"
+          class="font-mono text-xs"
         >
           {#if scopeOptions.length === 0}
             <option value="">No compatible targets available</option>
@@ -256,23 +260,21 @@
               <option value={option.value}>{option.label}</option>
             {/each}
           {/if}
-        </select>
+        </SelectField>
         {#if scopeOptions.length === 0}
-          <p class="text-xs text-amber-300">
-            This metric requires an enrolled machine. Enroll a worker on /machines first.
-          </p>
+          <AlertBanner tone="warning" class="px-3 py-2 text-xs">
+            This metric requires an enrolled machine. Enroll a worker on
+            <a href="/machines" class="font-mono underline underline-offset-2 hover:text-fg-primary"
+              >/machines</a
+            >
+            first.
+          </AlertBanner>
         {/if}
         {@render fieldError("scope")}
-      </div>
+      </FormField>
 
-      <div class="space-y-1.5">
-        <label
-          for="insight-title"
-          class="block font-mono text-[11px] uppercase tracking-wider text-fg-muted"
-        >
-          Title
-        </label>
-        <input
+      <FormField for="insight-title" label="Title">
+        <TextInput
           id="insight-title"
           {...fieldAttributes("title")}
           bind:value={title}
@@ -280,20 +282,12 @@
           required
           maxlength={200}
           placeholder="Reduce workerImage build time"
-          class="w-full rounded-control border border-border-default bg-canvas px-3 py-2 text-sm
-                 text-fg-primary placeholder:text-fg-muted focus:border-accent"
         />
         {@render fieldError("title")}
-      </div>
+      </FormField>
 
-      <div class="space-y-1.5">
-        <label
-          for="insight-action"
-          class="block font-mono text-[11px] uppercase tracking-wider text-fg-muted"
-        >
-          Planned action
-        </label>
-        <textarea
+      <FormField for="insight-action" label="Planned action">
+        <TextareaInput
           id="insight-action"
           {...fieldAttributes("action")}
           bind:value={action}
@@ -301,37 +295,28 @@
           required
           maxlength={1024}
           placeholder="Enable Nix store layer caching for workerImage derivation"
-          class="w-full resize-none rounded-control border border-border-default bg-canvas px-3
-                 py-2 text-sm text-fg-primary placeholder:text-fg-muted focus:border-accent"
-        ></textarea>
+          class="resize-none"
+        />
         {@render fieldError("action")}
-      </div>
+      </FormField>
 
-      <div class="space-y-1.5">
-        <div class="flex items-center justify-between">
-          <label
-            for="insight-issue"
-            class="block font-mono text-[11px] uppercase tracking-wider text-fg-muted"
-          >
-            GitHub issue
-          </label>
-          <span class="font-mono text-[11px] text-fg-muted">Optional</span>
-        </div>
-        <input
+      <FormField for="insight-issue" label={issueLabel}>
+        <TextInput
           id="insight-issue"
           {...fieldAttributes("githubIssueNumber")}
           type="text"
           inputmode="numeric"
+          mono
+          size="sm"
           placeholder="#142"
-          class="w-full rounded-control border border-border-default bg-canvas px-3 py-2 font-mono
-                 text-xs text-fg-primary placeholder:text-fg-muted focus:border-accent"
         />
         {@render fieldError("githubIssueNumber")}
-      </div>
+      </FormField>
 
       <div class="pt-1">
-        <button
+        <Button
           type="button"
+          variant="plain"
           aria-expanded={showAdvanced}
           onclick={() => {
             showAdvanced = !showAdvanced;
@@ -354,93 +339,69 @@
           >
             <path d="M6 3.5L10.5 8 6 12.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
-        </button>
+        </Button>
 
         <div
           class:hidden={!showAdvanced}
           class="mt-3 grid grid-cols-2 gap-3 rounded-control border border-border-subtle
                  bg-surface-elevated/60 p-3"
         >
-          <div class="space-y-1">
-            <label
-              for="insight-baseline-days"
-              class="block font-mono text-[10px] uppercase tracking-wider text-fg-muted"
-            >
-              Baseline days
-            </label>
-            <input
+          <FormField for="insight-baseline-days" label="Baseline days" density="sm">
+            <TextInput
               id="insight-baseline-days"
               {...fieldAttributes("baselineDays")}
               type="number"
+              size="sm"
+              mono
               min={1}
               max={365}
               bind:value={baselineDays}
-              class="w-full rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                     font-mono text-xs text-fg-primary focus:border-accent"
             />
             {@render fieldError("baselineDays")}
-          </div>
+          </FormField>
 
-          <div class="space-y-1">
-            <label
-              for="insight-threshold-pct"
-              class="block font-mono text-[10px] uppercase tracking-wider text-fg-muted"
-            >
-              Threshold (%)
-            </label>
-            <input
+          <FormField for="insight-threshold-pct" label="Threshold (%)" density="sm">
+            <TextInput
               id="insight-threshold-pct"
               {...fieldAttributes("thresholdPercent")}
               type="number"
+              size="sm"
+              mono
               min={0.1}
               max={100}
               step="any"
               bind:value={thresholdPercent}
-              class="w-full rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                     font-mono text-xs text-fg-primary focus:border-accent"
             />
             {@render fieldError("thresholdPercent")}
-          </div>
+          </FormField>
 
-          <div class="space-y-1">
-            <label
-              for="insight-reflect-days"
-              class="block font-mono text-[10px] uppercase tracking-wider text-fg-muted"
-            >
-              Reflect window (d)
-            </label>
-            <input
+          <FormField for="insight-reflect-days" label="Reflect window (d)" density="sm">
+            <TextInput
               id="insight-reflect-days"
               {...fieldAttributes("reflectWindowDays")}
               type="number"
+              size="sm"
+              mono
               min={1}
               max={365}
               bind:value={reflectWindowDays}
-              class="w-full rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                     font-mono text-xs text-fg-primary focus:border-accent"
             />
             {@render fieldError("reflectWindowDays")}
-          </div>
+          </FormField>
 
-          <div class="space-y-1">
-            <label
-              for="insight-reflect-runs"
-              class="block font-mono text-[10px] uppercase tracking-wider text-fg-muted"
-            >
-              Min runs
-            </label>
-            <input
+          <FormField for="insight-reflect-runs" label="Min runs" density="sm">
+            <TextInput
               id="insight-reflect-runs"
               {...fieldAttributes("reflectMinRuns")}
               type="number"
+              size="sm"
+              mono
               min={1}
               max={100000}
               bind:value={reflectMinRuns}
-              class="w-full rounded-control border border-border-default bg-canvas px-2.5 py-1.5
-                     font-mono text-xs text-fg-primary focus:border-accent"
             />
             {@render fieldError("reflectMinRuns")}
-          </div>
+          </FormField>
         </div>
       </div>
     </fieldset>
@@ -448,26 +409,25 @@
 
   <div
     class="flex items-center justify-end gap-3 border-t border-border-subtle bg-surface px-6
-             py-4"
+           py-4"
   >
-    <button
+    <Button
       type="button"
+      variant="secondary"
+      size="sm"
       disabled={submitting}
       onclick={() => dialog.close()}
-      class="rounded-control border border-border-default bg-surface-elevated px-4 py-2 text-xs
-               font-medium text-fg-primary transition-colors hover:border-border-strong"
     >
       Cancel
-    </button>
-    <button
+    </Button>
+    <Button
       type="submit"
+      variant="primary"
+      size="sm"
       form="create-insight-form"
       disabled={submitting || scopeOptions.length === 0}
-      class="rounded-control bg-accent px-4 py-2 text-xs font-semibold text-canvas
-               transition-colors hover:bg-accent-hover disabled:cursor-not-allowed
-               disabled:opacity-50"
     >
       {submitting ? "Creating..." : "Create insight"}
-    </button>
+    </Button>
   </div>
 </dialog>

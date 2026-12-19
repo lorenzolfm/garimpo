@@ -2,17 +2,32 @@
   import type { Snippet } from "svelte";
   import type { HTMLInputAttributes } from "svelte/elements";
 
-  interface Props extends Omit<HTMLInputAttributes, "size" | "class" | "value"> {
-    label?: string | Snippet;
-    type?: "text" | "password" | "email" | "search" | "tel" | "url" | "datetime-local";
-    defaultValue?: string;
-    value?: string;
-    element?: HTMLInputElement;
-    size?: "sm" | "md";
-    mono?: boolean;
-    class?: string;
-    wrapperClass?: string;
-  }
+  type InputValue =
+    | { type: "number"; value?: number; defaultValue?: number }
+    | {
+        type?:
+          | "text"
+          | "password"
+          | "email"
+          | "search"
+          | "tel"
+          | "url"
+          | "datetime-local"
+          | "date"
+          | "time";
+        value?: string;
+        defaultValue?: string;
+      };
+
+  type Props = Omit<HTMLInputAttributes, "size" | "class" | keyof InputValue> &
+    InputValue & {
+      label?: string | Snippet;
+      element?: HTMLInputElement;
+      size?: "sm" | "md";
+      mono?: boolean;
+      class?: string;
+      wrapperClass?: string;
+    };
 
   const controlId = $props.id();
   let {

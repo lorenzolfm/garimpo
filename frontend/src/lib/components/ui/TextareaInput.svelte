@@ -5,6 +5,7 @@
   interface Props extends Omit<HTMLTextareaAttributes, "class" | "value"> {
     label?: string | Snippet;
     value?: string;
+    element?: HTMLTextAreaElement;
     size?: "sm" | "md";
     mono?: boolean;
     class?: string;
@@ -16,6 +17,7 @@
     id = controlId,
     label,
     value = $bindable(),
+    element = $bindable(),
     size = "md",
     mono = false,
     class: className = "",
@@ -36,6 +38,7 @@
 
 {#snippet textareaControl()}
   <textarea
+    bind:this={element}
     {id}
     {...rest}
     bind:value

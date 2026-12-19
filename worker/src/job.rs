@@ -6691,6 +6691,8 @@ mod tests {
                 mode: i32::from(crate::proto::ProjectMode::Gate),
                 cache_name: None,
                 default_branch: "main".to_owned(),
+                config_sync_error: None,
+                config_sync_error_at: None,
             }),
             clone_token: None,
             cache_push_name: None,
@@ -7065,6 +7067,8 @@ mod tests {
             last_run_has_x86_64_linux_checks: None,
             cache_name: None,
             default_branch: "main".to_owned(),
+            config_sync_error: None,
+            config_sync_error_at: None,
         };
         let run = crate::proto::Run {
             id: 10,
@@ -7423,6 +7427,8 @@ mod tests {
             last_run_has_x86_64_linux_checks: None,
             cache_name: None,
             default_branch: "main".to_owned(),
+            config_sync_error: None,
+            config_sync_error_at: None,
         };
         let run = crate::proto::Run {
             id: 11,
@@ -8133,6 +8139,8 @@ command = \"true\"
             last_run_has_x86_64_linux_checks: None,
             cache_name: None,
             default_branch: "main".to_owned(),
+            config_sync_error: None,
+            config_sync_error_at: None,
         };
         let run = crate::proto::Run {
             id: 1,
