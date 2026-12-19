@@ -53,6 +53,7 @@ pub struct Insight {
     pub chosen_option: Option<crate::types::insights::InsightTitle>,
     pub expiry_reason: Option<crate::types::NonEmptyText>,
     pub previous_insight_id: Option<crate::types::InsightId>,
+    pub recheck_note: Option<crate::types::NonEmptyText>,
     pub baseline_value: crate::types::insights::MetricValue,
     pub baseline_window_start: time::OffsetDateTime,
     pub baseline_window_end: time::OffsetDateTime,
@@ -234,6 +235,7 @@ struct InsightRow {
     chosen_option: Option<crate::types::insights::InsightTitle>,
     expiry_reason: Option<crate::types::NonEmptyText>,
     previous_insight_id: Option<crate::types::InsightId>,
+    recheck_note: Option<crate::types::NonEmptyText>,
     baseline_value: f64,
     baseline_window_start: time::OffsetDateTime,
     baseline_window_end: time::OffsetDateTime,
@@ -297,6 +299,7 @@ impl Insight {
             chosen_option,
             expiry_reason,
             previous_insight_id,
+            recheck_note,
             baseline_value,
             baseline_window_start,
             baseline_window_end,
@@ -315,6 +318,9 @@ impl Insight {
             created_at,
             updated_at,
         } = row;
+        let unfiled =
+            state == crate::types::insights::InsightState::Open && github_issue_number.is_none();
+        let recheck_note = recheck_note.filter(|_| unfiled);
         if updated_at < created_at {
             return Err(corrupt_insight(id, "updated_at precedes created_at"));
         }
@@ -507,6 +513,7 @@ impl Insight {
             chosen_option,
             expiry_reason,
             previous_insight_id,
+            recheck_note,
             baseline_value,
             baseline_window_start,
             baseline_window_end,
@@ -649,6 +656,7 @@ pub async fn upsert_suggested_insight(
                 crate::schema::insights::expected_impact.eq(&input.expected_impact),
                 crate::schema::insights::confidence.eq(input.confidence.get()),
                 crate::schema::insights::rank_score.eq(input.rank_score.get()),
+                crate::schema::insights::recheck_note.eq(None::<crate::types::NonEmptyText>),
                 crate::schema::insights::updated_at.eq(now),
             ))
             .returning(InsightRow::as_select())
@@ -745,17 +753,37 @@ pub async fn upsert_suggested_insight(
     }
 }
 
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
 #[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
-struct OpenSuggestion {
-    id: crate::types::InsightId,
-    fingerprint: Option<crate::types::insights::InsightFingerprint>,
+pub struct OpenSuggestion {
+    pub id: crate::types::InsightId,
+    #[diesel(
+        select_expression = crate::schema::insights::fingerprint.assume_not_null(),
+        select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::insights::fingerprint>,
+    )]
+    pub fingerprint: crate::types::insights::InsightFingerprint,
+    pub scope_value: Option<crate::types::NonEmptyText>,
 }
 
-pub async fn expire_unconfirmed_ci(
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecheckVerdict {
+    Keep,
+    Expire(&'static str),
+    Unverified(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecheckScope {
+    Project(crate::types::ProjectId),
+    FleetQueue,
+}
+
+pub async fn recheck_open_suggestions(
     connection: &mut crate::WriteConnection<'_>,
-    project: Option<crate::types::ProjectId>,
-    confirmed: &std::collections::BTreeSet<crate::types::insights::InsightFingerprint>,
+    scope: RecheckScope,
+    judge: &(dyn Fn(&OpenSuggestion) -> RecheckVerdict + Sync),
 ) -> Result<(), crate::Error> {
     let now = connection.now();
     let mut after = None;
@@ -771,15 +799,18 @@ pub async fn expire_unconfirmed_ci(
             )
             .filter(crate::schema::insights::updated_at.le(now))
             .into_boxed();
-        if let Some(project_id) = project {
-            query = query.filter(crate::schema::insights::project_id.eq(project_id));
-        } else {
-            let queues = [FLEET_QUEUE, LEGACY_QUEUE].map(|key| {
-                crate::types::insights::InsightFingerprint::parse(key.to_owned())
-                    .unwrap_or_else(|_| unreachable!("valid queue fingerprint"))
-            });
-            query = query.filter(crate::schema::insights::fingerprint.eq_any(queues));
-        }
+        query = match scope {
+            RecheckScope::Project(project_id) => {
+                query.filter(crate::schema::insights::project_id.eq(project_id))
+            },
+            RecheckScope::FleetQueue => {
+                let queues = [FLEET_QUEUE, LEGACY_QUEUE].map(|key| {
+                    crate::types::insights::InsightFingerprint::parse(key.to_owned())
+                        .unwrap_or_else(|_| unreachable!("valid queue fingerprint"))
+                });
+                query.filter(crate::schema::insights::fingerprint.eq_any(queues))
+            },
+        };
         if let Some(last) = after {
             query = query.filter(crate::schema::insights::id.gt(last));
         }
@@ -788,56 +819,67 @@ pub async fn expire_unconfirmed_ci(
             .select(OpenSuggestion::as_select())
             .load_up_to(connection, LIST_LIMIT_MAX_NZ)
             .await?;
-        let mut stale = Vec::new();
+        let mut by_verdict: std::collections::BTreeMap<
+            RecheckVerdict,
+            Vec<crate::types::InsightId>,
+        > = std::collections::BTreeMap::new();
         for row in &rows {
-            let Some(fp) = &row.fingerprint else { continue };
-            let key = fp.as_str();
-            if (project.is_none()
-                || key.starts_with("metrics:slowest-check:")
-                || key.starts_with("metrics:flaky-check:")
-                || key.starts_with("metrics:cargo-cache-miss:"))
-                && !confirmed.contains(fp)
-            {
-                stale.push(row.id);
-            }
+            by_verdict.entry(judge(row)).or_default().push(row.id);
         }
-        if !stale.is_empty() {
-            let reason = if project.is_none() && !confirmed.is_empty() {
-                "The fleet queue insight now covers shared worker capacity."
-            } else {
-                "The latest CI sweep no longer confirms this suggestion."
-            };
-            let reason = crate::types::NonEmptyText::try_from(reason.to_owned())
-                .unwrap_or_else(|_| unreachable!("non-empty reason"));
-            diesel::update(
-                crate::schema::insights::table
-                    .filter(crate::schema::insights::id.eq_any(&stale))
-                    .filter(
-                        crate::schema::insights::state
-                            .eq(crate::types::insights::InsightState::Open),
-                    )
-                    .filter(crate::schema::insights::github_issue_number.is_null())
-                    .filter(
-                        crate::schema::insights::handoff_until
-                            .is_null()
-                            .or(crate::schema::insights::handoff_until.le(now)),
-                    )
-                    .filter(crate::schema::insights::updated_at.le(now)),
-            )
-            .set((
-                crate::schema::insights::state.eq(crate::types::insights::InsightState::Dismissed),
-                crate::schema::insights::handoff_until.eq(None::<time::OffsetDateTime>),
-                crate::schema::insights::expiry_reason.eq(Some(reason)),
-                crate::schema::insights::updated_at.eq(now),
-            ))
-            .execute_at_most(connection, stale.len())
-            .await?;
+        for (verdict, ids) in by_verdict {
+            settle_suggestions(connection, &verdict, &ids).await?;
         }
         if rows.len() < usize::from(LIST_LIMIT_MAX) {
             break;
         }
         after = rows.last().map(|row| row.id);
     }
+    Ok(())
+}
+
+async fn settle_suggestions(
+    connection: &mut crate::WriteConnection<'_>,
+    verdict: &RecheckVerdict,
+    ids: &[crate::types::InsightId],
+) -> Result<(), crate::Error> {
+    assert!(ids.len() <= usize::from(LIST_LIMIT_MAX));
+    let (state, expiry_reason, recheck_note) = match verdict {
+        RecheckVerdict::Keep => return Ok(()),
+        RecheckVerdict::Expire(reason) => {
+            (crate::types::insights::InsightState::Dismissed, Some((*reason).to_owned()), None)
+        },
+        RecheckVerdict::Unverified(note) => {
+            (crate::types::insights::InsightState::Open, None, Some(note.clone()))
+        },
+    };
+    let [expiry_reason, recheck_note] = [expiry_reason, recheck_note].map(|text| {
+        text.map(|raw| {
+            crate::types::NonEmptyText::try_from(raw)
+                .unwrap_or_else(|_| unreachable!("recheck verdicts explain themselves"))
+        })
+    });
+    let now = connection.now();
+    diesel::update(
+        crate::schema::insights::table
+            .filter(crate::schema::insights::id.eq_any(ids))
+            .filter(crate::schema::insights::state.eq(crate::types::insights::InsightState::Open))
+            .filter(crate::schema::insights::github_issue_number.is_null())
+            .filter(
+                crate::schema::insights::handoff_until
+                    .is_null()
+                    .or(crate::schema::insights::handoff_until.le(now)),
+            )
+            .filter(crate::schema::insights::updated_at.le(now)),
+    )
+    .set((
+        crate::schema::insights::state.eq(state),
+        crate::schema::insights::handoff_until.eq(None::<time::OffsetDateTime>),
+        crate::schema::insights::expiry_reason.eq(expiry_reason),
+        crate::schema::insights::recheck_note.eq(recheck_note),
+        crate::schema::insights::updated_at.eq(now),
+    ))
+    .execute_at_most(connection, ids.len())
+    .await?;
     Ok(())
 }
 
@@ -933,6 +975,7 @@ pub async fn link_insight_issue(
         crate::schema::insights::handoff_until.eq(None::<time::OffsetDateTime>),
         crate::schema::insights::github_issue_number.eq(Some(github_issue_number)),
         crate::schema::insights::chosen_option.eq(chosen_option),
+        crate::schema::insights::recheck_note.eq(None::<crate::types::NonEmptyText>),
         crate::schema::insights::updated_at.eq(now),
     ))
     .returning(InsightRow::as_select())
@@ -968,6 +1011,7 @@ pub async fn dismiss_insight(
     .set((
         crate::schema::insights::state.eq(crate::types::insights::InsightState::Dismissed),
         crate::schema::insights::handoff_until.eq(None::<time::OffsetDateTime>),
+        crate::schema::insights::recheck_note.eq(None::<crate::types::NonEmptyText>),
         crate::schema::insights::updated_at.eq(now),
     ))
     .returning(InsightRow::as_select())

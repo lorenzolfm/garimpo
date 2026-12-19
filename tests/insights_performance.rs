@@ -1383,6 +1383,43 @@ async fn worker_jobs_window_cap_keeps_the_most_recent_starts() {
     close.close();
 }
 
+async fn seed_evaluated_run(
+    client: &tokio_postgres::Client,
+    project_id: database::types::ProjectId,
+    (event, ref_name): (&str, &str),
+    at: time::OffsetDateTime,
+    eval_state: &str,
+    checks: &[&str],
+) {
+    let at = f64::from(u32::try_from(at.unix_timestamp()).unwrap());
+    client
+        .execute(
+            "WITH run AS (INSERT INTO runs (public_id, project_id, trigger_event, ref_name, \
+             head_sha, base_sha, pr_number, actor, state, version, priority, created_at, \
+             started_at, finished_at, updated_at) \
+             VALUES (uuidv7(), $1, $2::text::run_trigger_event, $3::text, repeat('e', 40), \
+             CASE WHEN $2::text = 'pull_request' THEN repeat('f', 40) END, \
+             CASE WHEN $2::text = 'pull_request' THEN 1 END, 'lorenzolfm', \
+             CASE WHEN $5::text = 'succeeded' THEN 'succeeded' ELSE 'failed' END::run_state, \
+             1, 'normal', to_timestamp($4), to_timestamp($4), to_timestamp($4), \
+             to_timestamp($4)) RETURNING id, created_at) \
+             INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch, \
+             required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id, \
+             summary_json, exit_code, created_at, started_at, finished_at, updated_at) \
+             SELECT uuidv7(), id, name, \
+             CASE WHEN name = 'nix-eval' THEN 'nix_eval' ELSE 'step' END::job_kind, \
+             ARRAY[]::text[], 'x86_64', ARRAY[]::text[], '{}', \
+             CASE WHEN name = 'nix-eval' THEN $5::text ELSE 'cancelled' END::job_state, \
+             2, 3, CASE WHEN name = 'nix-eval' THEN (SELECT min(id) FROM workers) END, 1, '{}', \
+             CASE WHEN name = 'nix-eval' THEN ($5::text <> 'succeeded')::int END, created_at, \
+             CASE WHEN name = 'nix-eval' THEN created_at END, created_at, created_at \
+             FROM run, unnest(array_prepend('nix-eval', $6::text[])) AS name",
+            &[&*project_id, &event, &ref_name, &at, &eval_state, &checks],
+        )
+        .await
+        .unwrap();
+}
+
 #[derive(Default)]
 struct RecordingIssueOpener {
     opened: std::sync::Mutex<Vec<(String, String, Vec<String>)>>,
@@ -1459,13 +1496,17 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
         let id: i64 = client
             .query_one(
                 "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
-             scope_kind, title, action, evidence_json, options_json, confidence, rank_score, \
-             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
-             threshold_ratio, reflect_window_days, reflect_min_runs, state, created_at, \
-             updated_at) \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             state, created_at, updated_at) \
              VALUES (uuidv7(), $1, 'metrics', $2::text, \
              CASE WHEN $2::text = 'metrics:queue-wait:project' THEN 'queue_wait_p95' \
-             ELSE 'job_duration_p95' END::insight_metric, 'project', 'Legacy', 'Original', \
+             ELSE 'job_duration_p95' END::insight_metric, \
+             CASE WHEN $2::text = 'metrics:queue-wait:project' THEN 'project' \
+             ELSE 'check' END::insight_scope_kind, \
+             CASE WHEN $2::text <> 'metrics:queue-wait:project' \
+             THEN split_part($2::text, ':', 3) END, 'Legacy', 'Original', \
              '{}', '[]', 0.5, 90, 400, '2026-12-01', '2026-12-10', 3, 0.1, 7, 50, 'open', \
              '2026-12-10', '2026-12-10') RETURNING id",
                 &[&*project, &key],
@@ -1475,6 +1516,9 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
             .get(0);
         original.insert(id);
     }
+    let current = ["queued", "nix-flake-check", "tests", "minor", "tiny", "rare"];
+    let main = ("push", "refs/heads/main");
+    seed_evaluated_run(&client, root, main, now, "succeeded", &current).await;
     let mut seeds = Vec::new();
     for i in 0..5_u32 {
         let at = now - time::Duration::days(i64::from(i) + 1);
@@ -1560,7 +1604,12 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     let first = sweep(7).await.unwrap();
     assert_eq!((first.created, first.updated), (1, 2));
     let cards = list(false).await.unwrap();
-    assert_eq!(cards.len(), 3);
+    assert_eq!(cards.len(), 4);
+    let (unverified, cards): (Vec<_>, Vec<_>) =
+        cards.into_iter().partition(|card| card.recheck_note.is_some());
+    assert_eq!(unverified.len(), 1);
+    assert_eq!(unverified[0].target.scope().to_string(), "check:rare");
+    assert!(unverified[0].recheck_note.as_deref().unwrap().contains("3 of the 5 needed"));
     assert_eq!(cards.iter().map(|c| c.rank_score.get()).collect::<Vec<_>>(), [50., 50., 25.]);
     let fleet = cards.iter().find(|c| c.title.as_str() == "Fleet CI queue wait").unwrap();
     for name in ["garimpo", "app-2", "app-3", "app-4", "app-5"] {
@@ -1621,7 +1670,10 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     }
     let history = list(true).await.unwrap();
     assert_eq!(history.len(), 20);
-    assert_eq!(history.iter().filter(|c| c.expiry_reason.is_some()).count(), 17);
+    let removed = "The project's latest complete runs no longer include this check.";
+    let expired: Vec<_> = history.iter().filter_map(|c| c.expiry_reason.as_deref()).collect();
+    assert_eq!(expired.len(), 16);
+    assert_eq!(expired.iter().filter(|reason| **reason == removed).count(), 9);
     assert_eq!(sweep(7).await.unwrap().updated, 3);
     *clock.lock().unwrap() = now + time::Duration::days(8);
     let fleet_id = fleet.id;
@@ -1635,10 +1687,12 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     };
     let until = reserve().await.unwrap().unwrap();
     assert!(reserve().await.unwrap().is_none());
-    sweep(7).await.unwrap();
+    sweep(30).await.unwrap();
     let pending = list(false).await.unwrap();
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].id, fleet_id);
+    assert_eq!(pending.len(), 4);
+    for card in &pending {
+        assert_eq!(card.recheck_note.is_none(), card.id == fleet_id);
+    }
     database::within(
         database::Budget::of(1),
         pool.write(async move |connection| {
@@ -1647,12 +1701,54 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     )
     .await
     .unwrap();
-    sweep(7).await.unwrap();
+    sweep(30).await.unwrap();
+    let quiet = list(false).await.unwrap();
+    assert_eq!(quiet.len(), 4);
+    for card in &quiet {
+        assert!(card.recheck_note.as_deref().unwrap().starts_with("No recent runs."));
+    }
+    let record = |from: time::OffsetDateTime, wait: i64, duration: i64| {
+        let mut runs = Vec::new();
+        for day in 0..5_u32 {
+            for name in ["queued", "nix-flake-check", "tests", "rare"] {
+                let created_at = from + time::Duration::days(i64::from(day));
+                let wait = if name == "queued" { wait } else { 0 };
+                let duration = if name == "queued" { 10 } else { duration };
+                let started_at = created_at + time::Duration::seconds(wait);
+                runs.push(database::queries::performance::SeedCompletedRun {
+                    project_id: root,
+                    worker_id,
+                    head_sha: fixed_sha(day),
+                    check_name: database::types::JobName::try_from(name).unwrap(),
+                    job_state: database::types::JobState::Succeeded,
+                    exit_code: Some(0),
+                    summary_markdown: None,
+                    created_at,
+                    started_at,
+                    finished_at: started_at + time::Duration::seconds(duration),
+                });
+            }
+        }
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                for run in &runs {
+                    database::queries::performance::seed_completed_run(connection, run).await?;
+                }
+                Ok(())
+            }),
+        )
+    };
+    record(now + time::Duration::days(9), 0, 30).await.unwrap();
+    *clock.lock().unwrap() = now + time::Duration::days(14);
+    sweep(30).await.unwrap();
     assert_eq!(list(false).await.unwrap(), Vec::new());
-    let returned = sweep(14).await.unwrap();
-    assert_eq!(returned.created, 3);
+    record(now + time::Duration::days(22), 600, 900).await.unwrap();
+    *clock.lock().unwrap() = now + time::Duration::days(27);
+    let returned = sweep(30).await.unwrap();
+    assert_eq!(returned.created, 4);
     for card in list(false).await.unwrap() {
-        let earlier = cards.iter().find(|old| old.fingerprint == card.fingerprint).unwrap();
+        let earlier = quiet.iter().find(|old| old.fingerprint == card.fingerprint).unwrap();
         assert_eq!(card.previous_insight_id, Some(earlier.id));
         assert_ne!(card.id, earlier.id);
     }
@@ -1680,8 +1776,177 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     .await
     .unwrap();
     assert!(matches!(dismissed, features::insights::DismissInsightOutcome::Dismissed(_)));
-    assert_eq!(sweep(14).await.unwrap().skipped, 1);
+    assert_eq!(sweep(30).await.unwrap().skipped, 1);
     assert!(list(false).await.unwrap().iter().all(|card| card.fingerprint != fleet.fingerprint));
+    close.close();
+}
+
+#[tokio::test]
+async fn ci_sweep_confirms_from_recent_runs_and_drops_removed_checks() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now - time::Duration::days(40)));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+
+    let record = |name: &str, days_ago: i64, runs: u32, wait: i64, duration: i64| {
+        let seeds: Vec<_> = (0..runs)
+            .map(|index| {
+                let created_at =
+                    now - time::Duration::days(days_ago) + time::Duration::hours(i64::from(index));
+                let started_at = created_at + time::Duration::seconds(wait);
+                database::queries::performance::SeedCompletedRun {
+                    project_id,
+                    worker_id,
+                    head_sha: fixed_sha(index),
+                    check_name: database::types::JobName::try_from(name).unwrap(),
+                    job_state: database::types::JobState::Succeeded,
+                    exit_code: Some(0),
+                    summary_markdown: None,
+                    created_at,
+                    started_at,
+                    finished_at: started_at + time::Duration::seconds(duration),
+                }
+            })
+            .collect();
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                for seed in &seeds {
+                    database::queries::performance::seed_completed_run(connection, seed).await?;
+                }
+                Ok(())
+            }),
+        )
+    };
+    let sweep = || {
+        database::within(
+            database::Budget::of(1),
+            features::insights::suggest::sweep_all_projects(
+                &pool,
+                features::insights::BaselineDays::DEFAULT,
+            ),
+        )
+    };
+    let list = |history| {
+        database::within(
+            database::Budget::of(1),
+            features::insights::list_insights_filtered(
+                &pool,
+                None,
+                None,
+                history,
+                None,
+                database::queries::insights::LIST_LIMIT_MAX_NZ,
+            ),
+        )
+    };
+    let keys = |cards: &[database::queries::insights::Insight]| -> Vec<String> {
+        let mut keys: Vec<_> = cards
+            .iter()
+            .map(|card| card.fingerprint.as_ref().unwrap().as_str().to_owned())
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    record("removed", 16, 10, 3_000, 900).await.unwrap();
+    record("release", 16, 10, 0, 900).await.unwrap();
+    record("regressed", 16, 30, 0, 30).await.unwrap();
+    *clock.lock().unwrap() = now - time::Duration::days(14);
+    sweep().await.unwrap();
+    let before = list(false).await.unwrap();
+    assert_eq!(
+        keys(&before),
+        [
+            "metrics:queue-wait:fleet",
+            "metrics:slowest-check:release",
+            "metrics:slowest-check:removed",
+        ]
+    );
+
+    let main = ("push", "refs/heads/main");
+    let pull = ("pull_request", "refs/pull/1/head");
+    let at = |days| now - time::Duration::days(days);
+    let everything = ["removed", "release", "regressed"];
+    seed_evaluated_run(&client, project_id, main, at(13), "succeeded", &everything).await;
+    seed_evaluated_run(&client, project_id, main, at(12), "succeeded", &["release"]).await;
+    seed_evaluated_run(&client, project_id, pull, at(13), "succeeded", &everything).await;
+    record("regressed", 3, 6, 5, 900).await.unwrap();
+    record("removed", 3, 6, 5, 900).await.unwrap();
+    record("fuzz:parser", 3, 6, 5, 900).await.unwrap();
+    *clock.lock().unwrap() = now;
+    sweep().await.unwrap();
+    let still_in_a_pull_request = list(false).await.unwrap();
+    assert!(keys(&still_in_a_pull_request).contains(&"metrics:slowest-check:removed".to_owned()));
+
+    let rest = ["regressed"];
+    seed_evaluated_run(&client, project_id, pull, at(2), "succeeded", &rest).await;
+    seed_evaluated_run(&client, project_id, pull, at(1), "failed", &[]).await;
+    sweep().await.unwrap();
+    let open = list(false).await.unwrap();
+    assert_eq!(
+        keys(&open),
+        [
+            "metrics:slowest-check:fuzz:parser",
+            "metrics:slowest-check:regressed",
+            "metrics:slowest-check:release",
+        ]
+    );
+    let find = |key: &str| open.iter().find(|card| keys(&[(*card).clone()]) == [key]).unwrap();
+    let release = find("metrics:slowest-check:release");
+    assert!(before.iter().any(|card| card.id == release.id));
+    assert!(release.recheck_note.as_deref().unwrap().starts_with("No recent runs."));
+    let regressed = find("metrics:slowest-check:regressed");
+    assert_eq!(regressed.recheck_note, None);
+    assert_eq!(
+        regressed.baseline_window_end - regressed.baseline_window_start,
+        time::Duration::WEEK
+    );
+    assert!(regressed.evidence.summary().contains("from 2026-12-07 to 2026-12-14"));
+    assert!(regressed.summary.as_ref().unwrap().as_str().contains("2026-11-28"));
+
+    let history = list(true).await.unwrap();
+    let reason = |key: &str| {
+        history
+            .iter()
+            .filter(|card| keys(&[(*card).clone()]) == [key])
+            .find_map(|card| card.expiry_reason.clone())
+            .unwrap()
+    };
+    assert!(reason("metrics:slowest-check:removed").contains("no longer include this check"));
+    assert!(reason("metrics:queue-wait:fleet").contains("no longer confirm"));
+
+    let opener = RecordingIssueOpener {
+        opened: std::sync::Mutex::new(Vec::new()),
+        next_number: std::sync::atomic::AtomicI32::new(700),
+    };
+    let filed = database::within(
+        database::Budget::of(2),
+        features::insights::handoff_insight_to_github(&pool, Some(&opener), release.id, None),
+    )
+    .await
+    .unwrap();
+    let features::insights::HandoffInsightOutcome::Filed { insight, .. } = filed else {
+        panic!("expected Filed outcome, got {filed:?}");
+    };
+    assert_eq!(insight.recheck_note, None);
+    client
+        .execute("UPDATE insights SET recheck_note = 'Stale' WHERE state = 'open'", &[])
+        .await
+        .unwrap();
+    for card in list(true).await.unwrap() {
+        let unfiled = matches!(
+            card.lifecycle,
+            database::types::insights::InsightLifecycle::Open { github_issue_number: None }
+        );
+        assert_eq!(card.recheck_note.is_some(), unfiled);
+    }
+    assert!(opener.opened.lock().unwrap()[0].1.contains("- No recent runs."));
     close.close();
 }
 

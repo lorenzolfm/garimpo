@@ -616,6 +616,9 @@ pub fn render_handoff_issue(
         let label = insight.evidence.link_label().unwrap_or("Evidence link");
         lines.push(format_evidence_reference(link, label, details_base_url));
     }
+    if let Some(note) = insight.recheck_note.as_deref() {
+        lines.push(format!("- {note}"));
+    }
     if insight.evidence.sample_count() > 0 {
         lines.push(format!("- Sample count: {}", insight.evidence.sample_count()));
     }

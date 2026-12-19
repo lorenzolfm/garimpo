@@ -1,0 +1,89 @@
+const REMOVED: &str = "The project's latest complete runs no longer include this check.";
+const UNCONFIRMED: &str = "Recent runs no longer confirm this suggestion.";
+const FLEET_REPLACED: &str = "The fleet queue insight now covers shared worker capacity.";
+
+pub(super) type Confirmed =
+    std::collections::BTreeSet<database::types::insights::InsightFingerprint>;
+
+pub(super) fn recent_period(
+    end: time::OffsetDateTime,
+    days: crate::insights::BaselineDays,
+) -> String {
+    let start = end - time::Duration::days(i64::from(days.days()));
+    format!("{} to {}", start.date(), end.date())
+}
+
+fn unless_too_few(
+    samples: u32,
+    noun: &str,
+    days: crate::insights::BaselineDays,
+) -> database::queries::insights::RecheckVerdict {
+    let days = days.days();
+    let needed = crate::insights::suggest::CI_MIN_SAMPLES;
+    if samples == 0 {
+        return database::queries::insights::RecheckVerdict::Unverified(format!(
+            "No recent {noun}. The last {days} days have nothing to check this card against."
+        ));
+    }
+    if samples < needed {
+        return database::queries::insights::RecheckVerdict::Unverified(format!(
+            "Too few recent {noun}. The last {days} days have {samples} of the {needed} needed \
+             to check this card."
+        ));
+    }
+    database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED)
+}
+
+pub(super) fn judge_check(
+    inputs: &crate::insights::suggest::SuggestionInputs,
+    confirmed: &Confirmed,
+    card: &database::queries::insights::OpenSuggestion,
+) -> database::queries::insights::RecheckVerdict {
+    let key = card.fingerprint.as_str();
+    let slow = key.starts_with("metrics:slowest-check:");
+    let flaky = key.starts_with("metrics:flaky-check:");
+    let cache = key.starts_with("metrics:cargo-cache-miss:");
+    if !(slow || flaky || cache) || confirmed.contains(&card.fingerprint) {
+        return database::queries::insights::RecheckVerdict::Keep;
+    }
+    let Some(check) = card.scope_value.as_deref() else {
+        return database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED);
+    };
+    if inputs.is_removed(check) {
+        return database::queries::insights::RecheckVerdict::Expire(REMOVED);
+    }
+    let (samples, noun) = if slow {
+        let series = inputs.check_duration_series.iter().find(|series| series.check_name == check);
+        (series.map(|series| series.sample_count), "runs")
+    } else if flaky {
+        let commits = inputs.flaky_checks.iter().find(|flaky| flaky.check_name == check);
+        (commits.map(|flaky| flaky.evaluated_commits), "runs on distinct commits")
+    } else {
+        (inputs.successful_runs.get(check).copied(), "successful runs")
+    };
+    let verdict = unless_too_few(samples.unwrap_or(0), noun, inputs.recent_days);
+    let expires = matches!(verdict, database::queries::insights::RecheckVerdict::Expire(_));
+    if cache && expires && !inputs.scanned_checks.contains(check) {
+        return database::queries::insights::RecheckVerdict::Unverified(format!(
+            "The latest sweep did not read the logs of this check. It reads up to {} checks \
+             per project.",
+            crate::insights::suggest::CARGO_SCAN_CHECKS_MAX
+        ));
+    }
+    verdict
+}
+
+pub(super) fn judge_queue(
+    runs: u32,
+    days: crate::insights::BaselineDays,
+    confirmed: &Confirmed,
+    card: &database::queries::insights::OpenSuggestion,
+) -> database::queries::insights::RecheckVerdict {
+    if confirmed.contains(&card.fingerprint) {
+        return database::queries::insights::RecheckVerdict::Keep;
+    }
+    if !confirmed.is_empty() {
+        return database::queries::insights::RecheckVerdict::Expire(FLEET_REPLACED);
+    }
+    unless_too_few(runs, "runs", days)
+}

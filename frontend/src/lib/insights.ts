@@ -69,6 +69,7 @@ export type StitchInsightView = {
   rankScore: number;
   expiryReason?: string;
   previousInsightId?: string;
+  recheckNote?: string;
   chosenOption: string | null;
   baselineValue: number;
   baselineWindowStart: string | null;
@@ -379,6 +380,24 @@ export function effortLabel(effort: OptionEffortName): string {
     case "high":
       return "High effort";
   }
+}
+
+const SWEPT_METRIC = /^metrics:(slowest-check|flaky-check|cargo-cache-miss|queue-wait):/;
+
+const PERIOD_DAY = new Intl.DateTimeFormat("en-GB", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  timeZone: "UTC",
+});
+
+export function formatBaselinePeriod(insight: StitchInsightView): string | null {
+  const { fingerprint, baselineWindowStart, baselineWindowEnd } = insight;
+  if (fingerprint !== null && !SWEPT_METRIC.test(fingerprint)) return null;
+  if (baselineWindowStart === null || baselineWindowEnd === null) return null;
+  const [start, end] = [baselineWindowStart, baselineWindowEnd].map((raw) => new Date(raw));
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
+  return `${PERIOD_DAY.format(start)} to ${PERIOD_DAY.format(end)}`;
 }
 
 export function formatConfidence(confidence: number): string {
