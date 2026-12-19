@@ -1027,6 +1027,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "garimpo-cli"
+version = "0.1.0"
+dependencies = [
+ "garimpo-cli",
+ "prost",
+ "prost-types",
+ "proto_build",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "garimpo-worker"
 version = "0.1.0"
 dependencies = [

@@ -98,6 +98,7 @@ workspace = true
 members = [
   "artifacts",
   "blind_index",
+  "cli",
   "database",
   "database_runtime",
   "doctest_macros",
