@@ -11,6 +11,7 @@ export type RunView = {
   actor: string;
   state: string;
   cancelReason: string | null;
+  supersededByRunId: string | null;
   createdAt: string | null;
   startedAt: string | null;
   finishedAt: string | null;
@@ -69,9 +70,15 @@ export function streamLabel(stream: LogStreamName): LogStreamBadge["label"] | nu
 export function streamBadgeClass(stream: BadgedLogStreamName): string {
   switch (stream) {
     case "stderr":
-      return `${STREAM_BADGE_BASE_CLASS} border-zinc-700 bg-zinc-900 text-zinc-300`;
+      return (
+        `${STREAM_BADGE_BASE_CLASS} border-status-neutral-border bg-status-neutral-bg ` +
+        "text-status-neutral-text"
+      );
     case "system":
-      return `${STREAM_BADGE_BASE_CLASS} border-amber-500/40 bg-amber-500/10 text-amber-300`;
+      return (
+        `${STREAM_BADGE_BASE_CLASS} border-status-warning-border bg-status-warning-bg ` +
+        "text-status-warning-text"
+      );
     default:
       return assertNeverLogStream(stream);
   }

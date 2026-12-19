@@ -128,6 +128,8 @@ export function runView(run: Run): RunView {
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),
+    supersededByRunId:
+      run.supersededByRunId === undefined ? null : run.supersededByRunId.toString(),
     createdAt: iso(run.createdAt),
     startedAt: iso(run.startedAt),
     finishedAt: iso(run.finishedAt),

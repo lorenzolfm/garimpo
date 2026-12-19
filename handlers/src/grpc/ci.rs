@@ -684,15 +684,21 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         database::types::RunTriggerEvent::Schedule => crate::proto::RunTriggerEvent::Schedule,
         database::types::RunTriggerEvent::Idle => crate::proto::RunTriggerEvent::Idle,
     };
-    let (state, cancel_reason, started_at, finished_at) = match run.lifecycle {
+    let (state, cancel_reason, superseded_by_run_id, started_at, finished_at) = match run.lifecycle
+    {
         database::queries::ci_runs::RunLifecycle::Pending => {
-            (crate::proto::RunState::Pending, None, None, None)
+            (crate::proto::RunState::Pending, None, None, None, None)
         },
-        database::queries::ci_runs::RunLifecycle::Running { started_at } => {
-            (crate::proto::RunState::Running, None, Some(crate::grpc::timestamp(started_at)), None)
-        },
+        database::queries::ci_runs::RunLifecycle::Running { started_at } => (
+            crate::proto::RunState::Running,
+            None,
+            None,
+            Some(crate::grpc::timestamp(started_at)),
+            None,
+        ),
         database::queries::ci_runs::RunLifecycle::Succeeded { started_at, finished_at } => (
             crate::proto::RunState::Succeeded,
+            None,
             None,
             Some(crate::grpc::timestamp(started_at)),
             Some(crate::grpc::timestamp(finished_at)),
@@ -700,27 +706,29 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at } => (
             crate::proto::RunState::Failed,
             None,
+            None,
             Some(crate::grpc::timestamp(started_at)),
             Some(crate::grpc::timestamp(finished_at)),
         ),
         database::queries::ci_runs::RunLifecycle::Cancelled { started_at, finished_at, reason } => {
-            let reason = match reason {
+            let (reason, superseded_by_run_id) = match reason {
                 database::queries::ci_runs::RunCancellation::UserRequested => {
-                    crate::proto::RunCancelReason::UserRequested
+                    (crate::proto::RunCancelReason::UserRequested, None)
                 },
-                database::queries::ci_runs::RunCancellation::Superseded { .. } => {
-                    crate::proto::RunCancelReason::Superseded
+                database::queries::ci_runs::RunCancellation::Superseded { by_run_id } => {
+                    (crate::proto::RunCancelReason::Superseded, by_run_id.map(|id| *id))
                 },
                 database::queries::ci_runs::RunCancellation::Timeout => {
-                    crate::proto::RunCancelReason::Timeout
+                    (crate::proto::RunCancelReason::Timeout, None)
                 },
                 database::queries::ci_runs::RunCancellation::Untrusted => {
-                    crate::proto::RunCancelReason::Untrusted
+                    (crate::proto::RunCancelReason::Untrusted, None)
                 },
             };
             (
                 crate::proto::RunState::Cancelled,
                 Some(reason.into()),
+                superseded_by_run_id,
                 started_at.map(crate::grpc::timestamp),
                 Some(crate::grpc::timestamp(finished_at)),
             )
@@ -745,6 +753,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         .into(),
         state: state.into(),
         cancel_reason,
+        superseded_by_run_id,
         version: *run.version,
         created_at: Some(crate::grpc::timestamp(run.created_at)),
         started_at,
@@ -4356,5 +4365,80 @@ mod tests {
                 "head_sha",
             );
         }
+    }
+
+    fn sample_run_record(
+        lifecycle: database::queries::ci_runs::RunLifecycle,
+    ) -> database::queries::ci_runs::RunRecord {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        database::queries::ci_runs::RunRecord {
+            id: database::types::RunId::try_from(4821).unwrap(),
+            project_id: database::types::ProjectId::try_from(7).unwrap(),
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            priority: database::types::ci::RunPriority::Normal,
+            lifecycle,
+            version: database::types::PositiveBigint::try_from(1).unwrap(),
+            root_flake_has_x86_64_linux_checks: Some(true),
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn proto_run_populates_superseded_by_run_id_only_when_superseded_with_replacement() {
+        let finished_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_060).unwrap();
+        let replacement = database::types::RunId::try_from(4824).unwrap();
+
+        let superseded_with_id = super::proto_run(&sample_run_record(
+            database::queries::ci_runs::RunLifecycle::Cancelled {
+                started_at: None,
+                finished_at,
+                reason: database::queries::ci_runs::RunCancellation::Superseded {
+                    by_run_id: Some(replacement),
+                },
+            },
+        ));
+        assert_eq!(superseded_with_id.state, i32::from(crate::proto::RunState::Cancelled));
+        assert_eq!(
+            superseded_with_id.cancel_reason,
+            Some(i32::from(crate::proto::RunCancelReason::Superseded)),
+        );
+        assert_eq!(superseded_with_id.superseded_by_run_id, Some(4824));
+
+        let superseded_without_id = super::proto_run(&sample_run_record(
+            database::queries::ci_runs::RunLifecycle::Cancelled {
+                started_at: None,
+                finished_at,
+                reason: database::queries::ci_runs::RunCancellation::Superseded { by_run_id: None },
+            },
+        ));
+        assert_eq!(
+            superseded_without_id.cancel_reason,
+            Some(i32::from(crate::proto::RunCancelReason::Superseded)),
+        );
+        assert_eq!(superseded_without_id.superseded_by_run_id, None);
+
+        for reason in [
+            database::queries::ci_runs::RunCancellation::UserRequested,
+            database::queries::ci_runs::RunCancellation::Timeout,
+            database::queries::ci_runs::RunCancellation::Untrusted,
+        ] {
+            let cancelled = super::proto_run(&sample_run_record(
+                database::queries::ci_runs::RunLifecycle::Cancelled {
+                    started_at: None,
+                    finished_at,
+                    reason,
+                },
+            ));
+            assert_eq!(cancelled.superseded_by_run_id, None, "unexpected id for {reason:?}");
+        }
+
+        let pending =
+            super::proto_run(&sample_run_record(database::queries::ci_runs::RunLifecycle::Pending));
+        assert_eq!(pending.superseded_by_run_id, None);
     }
 }

@@ -29,6 +29,7 @@
   } from "$lib/components/ui";
   import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
+    buildRunsUrl,
     formatDuration,
     formatTime,
     formatWorkerLabel,
@@ -843,7 +844,29 @@
         run.finishedAt,
         now,
       )}
-      {#if run.cancelReason}· cancel reason: {runCancelReasonLabel(run.cancelReason)}{/if}
+      {#if run.cancelReason}
+        · cancel reason: {runCancelReasonLabel(run.cancelReason)}
+        {#if run.cancelReason === "superseded"}
+          {#if run.supersededByRunId}
+            <a
+              href={`/runs/${run.supersededByRunId}`}
+              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium text-accent
+                     underline-offset-2 transition-colors hover:text-accent-hover hover:underline"
+            >
+              Superseded by #{run.supersededByRunId} →
+            </a>
+          {:else}
+            {@const branch = run.refName.replace(/^refs\/heads\//, "")}
+            <a
+              href={buildRunsUrl({ projectId: run.projectId, branch })}
+              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium text-accent
+                     underline-offset-2 transition-colors hover:text-accent-hover hover:underline"
+            >
+              View newer runs on {branch} →
+            </a>
+          {/if}
+        {/if}
+      {/if}
     </span>
     {#each data.mcpActions as action}
       {@const label =
@@ -948,31 +971,29 @@
                   {submittingCancel ? "Cancelling…" : "Confirm cancel"}
                 </Button>
               </form>
-              <button
-                bind:this={keepRunningButton}
+              <Button
+                bind:element={keepRunningButton}
                 type="button"
+                variant="secondary"
+                size="sm"
                 disabled={submittingCancel}
                 onclick={() => void dismissCancelConfirmation()}
-                class="inline-flex min-h-9 items-center rounded-control border border-border-default
-                       bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary
-                       transition-colors hover:border-border-strong hover:bg-surface
-                       disabled:cursor-not-allowed disabled:opacity-60"
+                class="min-h-9"
               >
                 Keep running
-              </button>
+              </Button>
             </div>
           {:else}
-            <button
-              bind:this={cancelTriggerButton}
+            <Button
+              bind:element={cancelTriggerButton}
               type="button"
+              variant="secondary"
+              size="sm"
               onclick={() => void openCancelConfirmation()}
-              class="inline-flex min-h-9 items-center rounded-control border border-border-default
-                     bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary
-                     transition-colors hover:border-status-error-border
-                     hover:text-status-error-text"
+              class="min-h-9 hover:border-status-error-border hover:text-status-error-text"
             >
               Cancel run
-            </button>
+            </Button>
           {/if}
         {:else}
           <div class="flex flex-wrap items-center gap-2">
@@ -985,11 +1006,10 @@
                 <HiddenInput name="mode" value="failed_only" />
                 <Button
                   type="submit"
-                  variant="secondary"
+                  variant="warning"
                   size="sm"
                   disabled={rerunning !== null}
-                  class="min-h-9 border-status-warning-border bg-status-warning-bg
-                         text-status-warning-text hover:border-accent hover:bg-surface-elevated"
+                  class="min-h-9"
                 >
                   {rerunning?.kind === "failed_only" ? "Rerunning failed…" : "Rerun failed jobs"}
                 </Button>
@@ -1006,7 +1026,7 @@
                 variant="secondary"
                 size="sm"
                 disabled={rerunning !== null}
-                class="min-h-9 bg-surface-elevated hover:bg-surface"
+                class="min-h-9"
               >
                 {rerunning?.kind === "all" ? "Rerunning all…" : "Rerun all jobs"}
               </Button>
@@ -1084,13 +1104,14 @@
       <div class="mt-2.5 flex flex-wrap gap-2">
         {#each failingJobs as job (job.id)}
           {@const active = selectedJobEntry?.job.id === job.id}
-          <button
+          <Button
             type="button"
+            variant="plain"
             aria-current={active ? "true" : undefined}
             onclick={() => selectJob(job)}
             class={[
               "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
-                "font-mono text-xs font-medium transition-colors",
+                "font-mono text-xs font-medium",
               active
                 ? "border-accent bg-surface-elevated text-fg-primary"
                 : "border-status-error-border bg-surface/80 text-status-error-text " +
@@ -1102,7 +1123,7 @@
             {#if job.exitCode !== null}
               <span class="shrink-0 text-[11px] text-fg-muted">exit {job.exitCode}</span>
             {/if}
-          </button>
+          </Button>
         {/each}
       </div>
     </section>
@@ -1114,34 +1135,36 @@
       aria-label="Filter jobs"
       class="inline-flex rounded-control border border-border-default bg-surface p-0.5"
     >
-      <button
+      <Button
         type="button"
+        variant="plain"
         aria-pressed={jobFilter === "all"}
         onclick={() => setJobFilter("all")}
         class={[
           "inline-flex min-h-9 items-center rounded-sm border px-2.5 font-mono text-xs " +
-            "font-medium transition-colors",
+            "font-medium",
           jobFilter === "all"
             ? "border-accent/60 bg-surface-elevated text-fg-primary"
             : "border-transparent text-fg-secondary hover:text-fg-primary",
         ]}
       >
         All ({jobs.length})
-      </button>
-      <button
+      </Button>
+      <Button
         type="button"
+        variant="plain"
         aria-pressed={jobFilter === "failed"}
         onclick={() => setJobFilter("failed")}
         class={[
           "inline-flex min-h-9 items-center rounded-sm border px-2.5 font-mono text-xs " +
-            "font-medium transition-colors",
+            "font-medium",
           jobFilter === "failed"
             ? "border-accent/60 bg-surface-elevated text-fg-primary"
             : "border-transparent text-fg-secondary hover:text-fg-primary",
         ]}
       >
         Failed ({failingJobs.length})
-      </button>
+      </Button>
     </div>
   {/snippet}
 
@@ -1149,30 +1172,31 @@
     {#if visibleJobs.length === 0}
       <div class="px-3.5 py-6 text-center">
         <p class="font-mono text-xs text-fg-muted">No failing jobs in this run.</p>
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           onclick={() => setJobFilter("all")}
-          class="mt-2.5 inline-flex min-h-9 items-center rounded-control border
-                 border-border-default bg-surface-elevated px-3 font-mono text-xs font-medium
-                 text-fg-primary transition-colors hover:border-border-strong hover:bg-surface"
+          class="mt-2.5 min-h-9 font-mono"
         >
           Show all jobs
-        </button>
+        </Button>
       </div>
     {:else}
       <div data-job-list class="divide-y divide-border-subtle">
         {#each visibleJobs as job, index (job.id)}
           {@const active = selectedJobEntry?.job.id === job.id}
           {@const sidebarWorker = formatWorkerLabel(job.workerId, data.workerNames)}
-          <button
+          <Button
             type="button"
+            variant="plain"
+            fullWidth
             data-job-item
             aria-current={active ? "true" : undefined}
             onclick={() => selectJob(job, { closeMobile: closeOnSelect })}
-            onkeydown={(event) => handleJobListKeydown(event, index)}
+            onkeydown={(event: KeyboardEvent) => handleJobListKeydown(event, index)}
             class={[
-              "flex min-h-11 w-full flex-col gap-1.5 border-l-2 px-3.5 py-2.5 text-left " +
-                "transition-colors",
+              "flex min-h-11 flex-col gap-1.5 border-l-2 px-3.5 py-2.5 text-left",
               active
                 ? "border-l-accent bg-surface-elevated text-fg-primary"
                 : "border-l-transparent text-fg-secondary hover:bg-surface-subtle " +
@@ -1201,7 +1225,7 @@
                 <span class="truncate">· {sidebarWorker}</span>
               {/if}
             </div>
-          </button>
+          </Button>
         {/each}
       </div>
     {/if}
@@ -1220,14 +1244,16 @@
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">
-        <button
-          bind:this={mobileSelectorTrigger}
+        <Button
+          bind:element={mobileSelectorTrigger}
           type="button"
+          variant="plain"
+          fullWidth
           aria-expanded={mobileJobsOpen}
           aria-controls="mobile-job-drawer"
           onclick={() => (mobileJobsOpen = !mobileJobsOpen)}
-          class="flex min-h-11 w-full items-center justify-between gap-3 bg-surface-header/60 px-4
-                 py-2.5 text-left transition-colors hover:bg-surface-elevated"
+          class="flex min-h-11 items-center justify-between gap-3 bg-surface-header/60 px-4 py-2.5
+                 text-left hover:bg-surface-elevated"
         >
           <div class="min-w-0 flex-1">
             <span class="block font-mono text-xs text-fg-muted">
@@ -1248,7 +1274,7 @@
               {mobileJobsOpen ? "▲" : "▼"}
             </span>
           </div>
-        </button>
+        </Button>
         {#if mobileJobsOpen}
           <div id="mobile-job-drawer" class="border-t border-border-subtle">
             <div class="border-b border-border-subtle bg-surface-header/40 px-3.5 py-2.5">
@@ -1322,15 +1348,14 @@
                 · wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
                 {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
               </div>
-              <button
+              <Button
                 type="button"
+                variant="secondary"
+                size="sm"
                 disabled={!hasOutput}
                 aria-label={copyButtonAriaLabel(copyFeedback, selectedJob.id, selectedJob.name)}
                 onclick={() => void copyLogs(selectedJob)}
-                class="inline-flex min-h-9 items-center gap-1.5 rounded-control border
-                       border-border-default bg-surface-elevated px-3 text-xs font-medium
-                       text-fg-primary transition-colors hover:border-border-strong
-                       hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50"
+                class="min-h-9 gap-1.5"
               >
                 <svg
                   aria-hidden="true"
@@ -1347,7 +1372,7 @@
                   />
                 </svg>
                 <span>{copyButtonText(copyFeedback, selectedJob.id)}</span>
-              </button>
+              </Button>
               {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
                 <form
                   method="POST"
@@ -1358,21 +1383,19 @@
                     name: selectedJob.name,
                   }))}
                 >
-                  <input type="hidden" name="jobId" value={selectedJob.id} />
-                  <button
+                  <HiddenInput name="jobId" value={selectedJob.id} />
+                  <Button
                     type="submit"
+                    variant="warning"
+                    size="sm"
                     disabled={rerunning !== null}
                     aria-label={`Rerun job ${selectedJob.name}`}
-                    class="inline-flex min-h-9 items-center rounded-control border
-                           border-status-warning-border bg-status-warning-bg px-3 text-xs
-                           font-medium text-status-warning-text transition-colors
-                           hover:border-accent hover:bg-surface-elevated
-                           disabled:cursor-not-allowed disabled:opacity-50"
+                    class="min-h-9"
                   >
                     {rerunning?.kind === "job" && rerunning.id === selectedJob.id
                       ? "Rerunning…"
                       : "Rerun job"}
-                  </button>
+                  </Button>
                 </form>
               {/if}
             </div>
