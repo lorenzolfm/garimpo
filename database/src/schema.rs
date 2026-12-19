@@ -853,6 +853,21 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::JobState;
+    use super::sql_types::CiSummaryMarkdown;
+
+    job_attempt_outcomes (job_id, attempt) {
+        job_id -> Int8,
+        attempt -> NonNegativeSmallint,
+        state -> JobState,
+        summary_markdown -> Nullable<CiSummaryMarkdown>,
+        finished_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::JobLogStream;
     use super::sql_types::JobLogChunkData;
@@ -1513,6 +1528,7 @@ diesel::joinable!(github_webhook_deliveries -> runs (deduplicated_run_id));
 diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
+diesel::joinable!(job_attempt_outcomes -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));
 diesel::joinable!(jobs -> targets (target_id));

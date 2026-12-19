@@ -1686,6 +1686,157 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
 }
 
 #[tokio::test]
+async fn sweep_expires_a_flaky_check_whose_runs_had_other_events_or_bases() {
+    const COMMITS: u32 = 8;
+    const PUSHES_WITHOUT_BASE: u32 = 3;
+
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now - time::Duration::days(10)));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    *clock.lock().unwrap() = now;
+
+    let check = database::types::JobName::try_from("lint").unwrap();
+    let seed = |commit: u32, hours: i64, job_state| {
+        let at = now - time::Duration::days(3) + time::Duration::hours(hours);
+        database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: fixed_sha(commit),
+            check_name: check.clone(),
+            job_state,
+            exit_code: Some(i32::from(job_state != database::types::JobState::Succeeded)),
+            summary_markdown: None,
+            created_at: at,
+            started_at: at,
+            finished_at: at + time::Duration::seconds(280),
+        }
+    };
+    let push = |commit: u32| database::queries::performance::SeedTrigger::Push {
+        base_sha: (commit >= PUSHES_WITHOUT_BASE).then(|| fixed_sha(100 + commit)),
+    };
+    let mut recorded = Vec::new();
+    let mut push_passes = Vec::new();
+    for commit in 0..COMMITS {
+        recorded.push((seed(commit, 0, database::types::JobState::Failed), push(commit)));
+        recorded.push((
+            seed(commit, 1, database::types::JobState::Succeeded),
+            database::queries::performance::SeedTrigger::PullRequest { base_sha: fixed_sha(200) },
+        ));
+        push_passes.push((seed(commit, 2, database::types::JobState::Succeeded), push(commit)));
+    }
+    let save = |runs: Vec<_>| {
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                for (run, trigger) in &runs {
+                    database::queries::performance::seed_triggered_run(connection, run, trigger)
+                        .await?;
+                }
+                Ok(())
+            }),
+        )
+    };
+    save(recorded).await.unwrap();
+
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let open_id: i64 = client
+        .query_one(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             state, created_at, updated_at) \
+             VALUES (uuidv7(), $1, 'metrics', 'metrics:flaky-check:lint', 'flaky_rate', 'check', \
+             'lint', 'Stabilize flaky check lint', 'Diagnose lint', '{}', '[]', 0.5, 50, 0.065, \
+             '2026-12-01', '2026-12-10', 123, 0.1, 7, 50, 'open', '2026-12-10', '2026-12-10') \
+             RETURNING id",
+            &[&*project_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let sweep = || {
+        database::within(
+            database::Budget::of(1),
+            features::insights::suggest::sweep_all_projects(
+                &pool,
+                features::insights::BaselineDays::try_new(7).unwrap(),
+            ),
+        )
+    };
+    let list = |history| {
+        database::within(
+            database::Budget::of(1),
+            features::insights::list_insights_filtered(
+                &pool,
+                None,
+                None,
+                history,
+                None,
+                database::queries::insights::LIST_LIMIT_MAX_NZ,
+            ),
+        )
+    };
+    let measure = || async {
+        let outcome = database::within(
+            database::Budget::of(1),
+            features::insights::create_insight_for_project(
+                &pool,
+                &features::insights::CreateInsightInput {
+                    project_slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+                    target: database::types::insights::InsightTarget::try_new(
+                        database::types::insights::InsightMetric::FlakyRate,
+                        database::types::insights::InsightScope::Check(check.clone()),
+                    )
+                    .unwrap(),
+                    title: database::types::insights::InsightTitle::parse("Lint".to_owned())
+                        .unwrap(),
+                    action: database::types::insights::InsightAction::parse("Measure".to_owned())
+                        .unwrap(),
+                    github_issue_number: None,
+                    baseline_days: features::insights::BaselineDays::try_new(7).unwrap(),
+                    threshold_ratio: database::types::insights::ThresholdRatio::try_new(0.10)
+                        .unwrap(),
+                    reflect_window_days: database::types::insights::ReflectWindowDays::try_new(7)
+                        .unwrap(),
+                    reflect_min_runs: database::types::insights::ReflectMinRuns::try_new(50)
+                        .unwrap(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let features::insights::CreateInsightOutcome::Created(insight) = outcome else {
+            panic!("expected a measured insight");
+        };
+        (insight.baseline_value.get(), *insight.baseline_sample_count)
+    };
+
+    sweep().await.unwrap();
+    assert_eq!(list(false).await.unwrap(), Vec::new());
+    let history = list(true).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(*history[0].id, open_id);
+    assert!(history[0].expiry_reason.is_some());
+    assert_eq!(measure().await, (0.0, 8));
+
+    save(push_passes).await.unwrap();
+    sweep().await.unwrap();
+    let current = list(false).await.unwrap();
+    let flaky = current.iter().find(|card| card.previous_insight_id.is_some()).unwrap();
+    assert_eq!(flaky.previous_insight_id.map(|id| *id), Some(open_id));
+    assert!((flaky.baseline_value.get() - 1.0).abs() < 1e-9);
+    assert_eq!(measure().await, (1.0, 8));
+    close.close();
+}
+
+#[tokio::test]
 async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     let test_db = database::testing::test_database().await;
     let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();

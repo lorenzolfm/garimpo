@@ -13,7 +13,10 @@ in days. Estimates can overlap, so adding the cards together can overstate savin
   The card compares the first and last daily p95 with samples. It names the longest
   timed Cargo step found in sampled logs or identifies missing timing data.
 - **Flaky checks** need at least five evaluated commits and a failure-then-pass rate of
-  at least 5%. The estimate charges one median check duration per flaky commit.
+  at least 5%. The estimate charges one median check duration per flaky commit. The failure
+  and the pass must share the check, head commit, event and base commit, because a run with
+  another event or base can do different work. Earlier attempts of a run count too, from the
+  release that began keeping their outcomes.
 - **Cargo cache misses** require five distinct runs that each rebuilt at least five
   external crates after restoring artifacts. The estimate projects the sampled build
   time, including zero for scans without misses, over successful runs of the check.
