@@ -458,6 +458,10 @@ pub mod sql_types {
     pub struct Sha256;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "signal_query_text"))]
+    pub struct SignalQueryText;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "slot_status"))]
     pub struct SlotStatus;
 
@@ -1097,6 +1101,7 @@ diesel::table! {
         created_at -> Timestamptz,
         expires_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
+        project_id -> Nullable<Int8>,
     }
 }
 
@@ -1520,6 +1525,30 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
+    use super::sql_types::DataSourceFeedType;
+    use super::sql_types::ProjectProbeKind;
+    use super::sql_types::SignalQueryText;
+    use super::sql_types::PositiveInteger;
+
+    signal_queries (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        token_id -> Int8,
+        project_id -> Int8,
+        feed_id -> Int8,
+        feed_type -> DataSourceFeedType,
+        kind -> ProjectProbeKind,
+        query -> SignalQueryText,
+        window_start -> Timestamptz,
+        window_end -> Timestamptz,
+        step_seconds -> Nullable<PositiveInteger>,
+        asked_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
     use super::sql_types::BatchKind;
     use super::sql_types::CapacityUnitId;
     use super::sql_types::SlotStatus;
@@ -1646,6 +1675,7 @@ diesel::joinable!(mcp_run_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_run_actions -> runs (run_id));
 diesel::joinable!(mcp_schedule_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_schedule_actions -> mcp_tokens (token_id));
+diesel::joinable!(mcp_tokens -> projects (project_id));
 diesel::joinable!(nix_cache_access -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_job_paths -> jobs (job_id));
 diesel::joinable!(nix_cache_job_paths -> nix_caches (cache_id));

@@ -1,0 +1,946 @@
+pub const WINDOW_SECONDS_DEFAULT: u32 = 3_600;
+pub const WINDOW_SECONDS_MIN: u32 = 60;
+pub const WINDOW_SECONDS_MAX: u32 = 7 * 24 * 3_600;
+pub const STEP_SECONDS_MIN: u32 = 15;
+pub const POINTS_PER_SERIES_MAX: u32 = 250;
+pub const SERIES_DEFAULT: u16 = 20;
+pub const SERIES_MAX: u16 = 50;
+pub const LINES_DEFAULT: u16 = 50;
+pub const LINES_MAX: u16 = 200;
+pub const TRACES_DEFAULT: u16 = 20;
+pub const TRACES_MAX: u16 = 50;
+pub const SPANS_PER_TRACE_MAX: u16 = 10;
+pub const SIGNALS_DEFAULT: u16 = 50;
+pub const SIGNALS_MAX: u16 = 100;
+pub const SERIES_DESCRIBED_MAX: u16 = 5_000;
+pub const TRACES_SAMPLED_MAX: u16 = 200;
+pub const LABELS_MAX: usize = 32;
+pub const LABEL_BYTES_MAX: usize = 256;
+pub const LINE_BYTES_MAX: usize = 2_048;
+pub const REASON_BYTES_MAX: usize = 512;
+pub const RESULT_BYTES_MAX: usize = 65_536;
+
+const POINTS_PER_SERIES_DEFAULT: u32 = 120;
+const POINT_OVERHEAD_BYTES: usize = 16;
+
+const _: () = assert!(SERIES_DEFAULT <= SERIES_MAX);
+const _: () = assert!(LINES_DEFAULT <= LINES_MAX);
+const _: () = assert!(TRACES_DEFAULT <= TRACES_MAX);
+const _: () = assert!(SIGNALS_DEFAULT <= SIGNALS_MAX);
+const _: () = assert!(LINE_BYTES_MAX < RESULT_BYTES_MAX);
+const _: () =
+    assert!(sentinel::scope::QUERY_BYTES_MAX == database::types::mcp::SIGNAL_QUERY_BYTES_MAX);
+const _: () = assert!(WINDOW_SECONDS_MAX / POINTS_PER_SERIES_DEFAULT > STEP_SECONDS_MIN);
+const _: () = assert!(POINTS_PER_SERIES_DEFAULT <= POINTS_PER_SERIES_MAX);
+
+pub type Labels = std::collections::BTreeMap<String, String>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Window {
+    start: time::OffsetDateTime,
+    end: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidWindow(&'static str);
+
+impl std::fmt::Display for InvalidWindow {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for InvalidWindow {}
+
+impl Window {
+    pub fn ending(
+        end: Option<time::OffsetDateTime>,
+        seconds: Option<u32>,
+        now: time::OffsetDateTime,
+    ) -> Result<Self, InvalidWindow> {
+        let seconds = seconds.unwrap_or(WINDOW_SECONDS_DEFAULT);
+        if !(WINDOW_SECONDS_MIN..=WINDOW_SECONDS_MAX).contains(&seconds) {
+            return Err(InvalidWindow("window_seconds must be in 60..=604800"));
+        }
+        let end = end.unwrap_or(now);
+        if end > now {
+            return Err(InvalidWindow("end must not be in the future"));
+        }
+        let end = end.to_offset(time::UtcOffset::UTC);
+        let end = end - time::Duration::nanoseconds(i64::from(end.nanosecond()));
+        let start = end
+            .checked_sub(time::Duration::seconds(i64::from(seconds)))
+            .filter(|start| start.unix_timestamp() >= 0)
+            .ok_or(InvalidWindow("the window must start after 1970"))?;
+        assert!(start < end);
+        Ok(Self { start, end })
+    }
+
+    #[must_use]
+    pub const fn start(&self) -> time::OffsetDateTime {
+        self.start
+    }
+
+    #[must_use]
+    pub const fn end(&self) -> time::OffsetDateTime {
+        self.end
+    }
+
+    fn seconds(&self) -> u32 {
+        u32::try_from((self.end - self.start).whole_seconds())
+            .unwrap_or_else(|_| unreachable!("a window is 60..=604800 seconds"))
+    }
+
+    pub fn step(&self, asked: Option<u32>) -> Result<std::num::NonZeroU32, InvalidStep> {
+        let intervals_max = POINTS_PER_SERIES_MAX - 1;
+        let least = self.seconds().div_ceil(intervals_max).max(STEP_SECONDS_MIN);
+        let step = asked.unwrap_or_else(|| {
+            self.seconds().div_ceil(POINTS_PER_SERIES_DEFAULT).max(STEP_SECONDS_MIN)
+        });
+        std::num::NonZeroU32::new(step)
+            .filter(|step| (least..=self.seconds()).contains(&step.get()))
+            .ok_or(InvalidStep { least, most: self.seconds() })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidStep {
+    least: u32,
+    most: u32,
+}
+
+impl std::fmt::Display for InvalidStep {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { least, most } = self;
+        write!(
+            formatter,
+            "step_seconds must be in {least}..={most} for this window: a series has at most \
+             {POINTS_PER_SERIES_MAX} points"
+        )
+    }
+}
+
+impl std::error::Error for InvalidStep {}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Place<'a> {
+    pub target: crate::data_sources::Target<'a>,
+    pub uid: &'a database::types::data_sources::DataSourceFeedUid,
+    pub window: Window,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unread {
+    Failed(crate::data_sources::Failure),
+    Rejected(String),
+    TooLarge,
+}
+
+pub type Reading<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T, Unread>> + Send + 'a>>;
+
+pub type MetricTypes = std::collections::BTreeMap<String, String>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DescribedSeries {
+    pub series: Vec<Labels>,
+    pub types: MetricTypes,
+}
+
+pub trait SignalReader: Send + Sync + 'static {
+    fn metric_names<'a>(
+        &'a self,
+        place: Place<'a>,
+        scoped: &'a sentinel::scope::ScopedPromql,
+    ) -> Reading<'a, Vec<String>>;
+
+    fn described_series<'a>(
+        &'a self,
+        place: Place<'a>,
+        scoped: &'a sentinel::scope::ScopedPromql,
+        limit: u32,
+    ) -> Reading<'a, DescribedSeries>;
+
+    fn metrics<'a>(
+        &'a self,
+        place: Place<'a>,
+        scoped: &'a sentinel::scope::ScopedPromql,
+        step: std::num::NonZeroU32,
+        limit: u32,
+    ) -> Reading<'a, Vec<sentinel::sources::Series>>;
+
+    fn log_streams<'a>(
+        &'a self,
+        place: Place<'a>,
+        scoped: &'a sentinel::scope::ScopedLogql,
+    ) -> Reading<'a, Vec<Labels>>;
+
+    fn log_lines<'a>(
+        &'a self,
+        place: Place<'a>,
+        scoped: &'a sentinel::scope::ScopedLogql,
+        limit: u32,
+    ) -> Reading<'a, Vec<sentinel::sources::StreamLine>>;
+
+    fn spans<'a>(
+        &'a self,
+        place: Place<'a>,
+        scoped: &'a sentinel::scope::ScopedTraceql,
+        traces: u32,
+        spans_per_trace: u32,
+    ) -> Reading<'a, sentinel::sources::FoundSpans>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalKind {
+    Metrics,
+    Logs,
+    Traces,
+}
+
+impl SignalKind {
+    const fn feed_type(self) -> database::types::data_sources::DataSourceFeedType {
+        match self {
+            Self::Metrics => database::types::data_sources::DataSourceFeedType::Prometheus,
+            Self::Logs => database::types::data_sources::DataSourceFeedType::Loki,
+            Self::Traces => database::types::data_sources::DataSourceFeedType::Tempo,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cut {
+    Series,
+    Lines,
+    LineBytes,
+    Traces,
+    SpansPerTrace,
+    Labels,
+    LabelBytes,
+    ResultBytes,
+}
+
+impl Cut {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Series => "series",
+            Self::Lines => "lines",
+            Self::LineBytes => "line_bytes",
+            Self::Traces => "traces",
+            Self::SpansPerTrace => "spans_per_trace",
+            Self::Labels => "labels",
+            Self::LabelBytes => "label_bytes",
+            Self::ResultBytes => "result_bytes",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    NoMapping,
+    MappingDisabled,
+    NoMappedService,
+    Feed(crate::observability::UnusableFeed),
+    FeedOfAnotherType(database::types::data_sources::DataSourceFeedType),
+    DataSourceDisabled,
+    TokenUnreadable,
+    Query(sentinel::scope::Refused),
+    DataSource(crate::data_sources::Failure),
+    Rejected(String),
+    TooLarge,
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoMapping => formatter.write_str(
+                "the project has no observability mapping, so no signal is known to be its own",
+            ),
+            Self::MappingDisabled => {
+                formatter.write_str("the project's observability mapping is disabled")
+            },
+            Self::NoMappedService => formatter.write_str(
+                "the project's observability mapping names no service, so no signal is known to \
+                 be its own",
+            ),
+            Self::Feed(error) => write!(formatter, "{error}"),
+            Self::FeedOfAnotherType(wanted) => {
+                write!(formatter, "feed_public_id must name a {} feed", wanted.label())
+            },
+            Self::DataSourceDisabled => formatter.write_str("the feed's data source is disabled"),
+            Self::TokenUnreadable => {
+                formatter.write_str("the data source's stored credentials can't be read")
+            },
+            Self::Query(refused) => write!(formatter, "query refused: {refused}"),
+            Self::DataSource(failure) => write!(formatter, "the data source failed: {failure}"),
+            Self::Rejected(reason) => {
+                write!(formatter, "the data source rejected the query: {reason}")
+            },
+            Self::TooLarge => formatter.write_str(
+                "the data source's answer is too large to read: narrow the query or the window",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+impl From<sentinel::scope::Refused> for Refusal {
+    fn from(refused: sentinel::scope::Refused) -> Self {
+        Self::Query(refused)
+    }
+}
+
+impl From<Unread> for Refusal {
+    fn from(unread: Unread) -> Self {
+        match unread {
+            Unread::Failed(failure) => Self::DataSource(failure),
+            Unread::Rejected(reason) => {
+                Self::Rejected(clipped(&sentinel::redact::redact(&reason).text, REASON_BYTES_MAX))
+            },
+            Unread::TooLarge => Self::TooLarge,
+        }
+    }
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome<T> {
+    Read(T),
+    Refused(Refusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Asker {
+    pub token_id: database::types::McpTokenId,
+    pub project_id: database::types::ProjectId,
+}
+
+#[derive(Clone, Copy)]
+pub struct Garimpo<'a> {
+    pub pool: &'a database::Pool,
+    pub cipher: &'a seal::Cipher,
+    pub reader: &'a dyn SignalReader,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FeedUsed {
+    pub public_id: database::types::Uuidv7,
+    pub data_source: database::types::data_sources::DataSourceName,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page<T> {
+    pub items: Vec<T>,
+    pub cuts: std::collections::BTreeSet<Cut>,
+    pub redacted: usize,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answered<T> {
+    pub result_id: database::types::Uuidv7,
+    pub feed: FeedUsed,
+    pub window: Window,
+    pub page: Page<T>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricSeries {
+    pub labels: Labels,
+    pub points: Vec<(i64, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogLine {
+    pub at: time::OffsetDateTime,
+    pub service: Option<String>,
+    pub line: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpanFound {
+    pub trace_id: String,
+    pub span_id: String,
+    pub service: String,
+    pub name: String,
+    pub started_at: time::OffsetDateTime,
+    pub duration_ns: u64,
+    pub attributes: Labels,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MetricSignal {
+    pub name: String,
+    pub metric_type: Option<String>,
+    pub labels: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SpanSignal {
+    pub service: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Signals {
+    Metrics(Page<MetricSignal>),
+    Logs(Page<Labels>),
+    Traces(Page<SpanSignal>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub feed: FeedUsed,
+    pub window: Window,
+    pub signals: Signals,
+    pub total: usize,
+    pub next_offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListRequest {
+    pub kind: SignalKind,
+    pub feed: crate::observability::FeedChoice,
+    pub window: Window,
+    pub offset: usize,
+    pub limit: std::num::NonZeroU16,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryRequest {
+    pub feed: crate::observability::FeedChoice,
+    pub window: Window,
+    pub query: database::types::mcp::SignalQueryText,
+    pub limit: std::num::NonZeroU16,
+}
+
+struct Grounds {
+    project_slug: database::types::ProjectSlug,
+    mapping: database::queries::observability::ProjectObservabilityRow,
+    services: Vec<database::types::observability::ObservabilityServiceName>,
+    feed: database::queries::data_sources::FeedRef,
+    base_url: database::types::data_sources::DataSourceBaseUrl,
+    token: crate::data_sources::Token,
+}
+
+impl Grounds {
+    async fn of(
+        garimpo: Garimpo<'_>,
+        project_id: database::types::ProjectId,
+        kind: SignalKind,
+        choice: crate::observability::FeedChoice,
+    ) -> Result<Result<Self, Refusal>, database::Error> {
+        let found = garimpo
+            .pool
+            .read(async move |connection| {
+                let project =
+                    database::queries::mcp_read::get_project_ref_by_id(connection, project_id)
+                        .await?;
+                let mapping = database::queries::observability::get_project_observability(
+                    connection, project_id,
+                )
+                .await?;
+                let Some(mapping) = mapping else {
+                    return Ok(Err(Refusal::NoMapping));
+                };
+                if !mapping.enabled {
+                    return Ok(Err(Refusal::MappingDisabled));
+                }
+                if mapping.service_names.is_empty() {
+                    return Ok(Err(Refusal::NoMappedService));
+                }
+                let feed = match feed_for(connection, kind.feed_type(), choice).await? {
+                    Ok(feed) => feed,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let sealed = database::queries::data_sources::get_sealed_connection(
+                    connection,
+                    feed.source.public_id,
+                )
+                .await?;
+                let Some(sealed) = sealed else {
+                    unreachable!("a feed's data source exists in the same snapshot");
+                };
+                Ok(Ok((project.slug, mapping, feed, sealed)))
+            })
+            .await?;
+        let (project_slug, mapping, feed, sealed) = match found {
+            Ok(found) => found,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let token = match crate::data_sources::open_token(garimpo.cipher, &sealed) {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::error!(%error, "a data source's token doesn't open");
+                return Ok(Err(Refusal::TokenUnreadable));
+            },
+        };
+        let services = mapping.service_names_list();
+        assert_ne!(services, []);
+        let base_url = sealed.base_url;
+        Ok(Ok(Self { project_slug, mapping, services, feed, base_url, token }))
+    }
+
+    fn place(&self, window: Window) -> Place<'_> {
+        let target = crate::data_sources::Target { base_url: &self.base_url, token: &self.token };
+        Place { target, uid: &self.feed.feed.uid, window }
+    }
+
+    fn service_names(&self) -> Vec<&str> {
+        self.services
+            .iter()
+            .map(database::types::observability::ObservabilityServiceName::as_str)
+            .collect()
+    }
+
+    fn metrics(&self) -> Result<sentinel::scope::MetricsScope, sentinel::scope::Refused> {
+        let groups = [self.project_slug.as_str(), self.mapping.namespace.as_str()];
+        sentinel::scope::MetricsScope::new(&self.service_names(), &groups)
+    }
+
+    fn logs(&self) -> Result<sentinel::scope::LogScope, sentinel::scope::Refused> {
+        if let Some(selector) = &self.mapping.loki_selector {
+            return sentinel::scope::LogScope::from_selector(selector.as_str());
+        }
+        sentinel::scope::LogScope::new(self.mapping.namespace.as_str(), &self.service_names())
+    }
+
+    fn traces(&self) -> Result<sentinel::scope::TraceScope, sentinel::scope::Refused> {
+        match &self.mapping.tempo_service {
+            Some(service) => sentinel::scope::TraceScope::new(&[service.as_str()]),
+            None => sentinel::scope::TraceScope::new(&self.service_names()),
+        }
+    }
+
+    fn feed_used(&self) -> FeedUsed {
+        FeedUsed { public_id: self.feed.feed.public_id, data_source: self.feed.source.name.clone() }
+    }
+}
+
+async fn feed_for(
+    connection: &mut database::ReadConnection<'_>,
+    wanted: database::types::data_sources::DataSourceFeedType,
+    choice: crate::observability::FeedChoice,
+) -> Result<Result<database::queries::data_sources::FeedRef, Refusal>, database::Error> {
+    let public_id = match choice {
+        crate::observability::FeedChoice::Default => {
+            let only = crate::observability::only_feed(connection, wanted).await?;
+            return Ok(only.map_err(Refusal::Feed));
+        },
+        crate::observability::FeedChoice::PublicId(public_id) => public_id,
+    };
+    let found = database::queries::data_sources::get_feed(connection, public_id).await?;
+    let Some(found) = found else {
+        return Ok(Err(Refusal::Feed(crate::observability::UnusableFeed::NotFound)));
+    };
+    Ok(if found.feed.feed_type != wanted {
+        Err(Refusal::FeedOfAnotherType(wanted))
+    } else if !found.source.enabled {
+        Err(Refusal::DataSourceDisabled)
+    } else if found.feed.missing_since.is_some() {
+        Err(Refusal::Feed(crate::observability::UnusableFeed::Missing(found.feed.uid)))
+    } else {
+        Ok(found)
+    })
+}
+
+fn clipped(text: &str, bytes_max: usize) -> String {
+    text[..text.floor_char_boundary(bytes_max)].to_owned()
+}
+
+struct Cleaner {
+    cuts: std::collections::BTreeSet<Cut>,
+    redacted: usize,
+    bytes: usize,
+}
+
+impl Cleaner {
+    const fn new() -> Self {
+        Self { cuts: std::collections::BTreeSet::new(), redacted: 0, bytes: 0 }
+    }
+
+    fn clip(&mut self, redaction: sentinel::redact::Redaction, max: usize, cut: Cut) -> String {
+        self.redacted += redaction.count;
+        if redaction.text.len() <= max {
+            return redaction.text;
+        }
+        self.cuts.insert(cut);
+        clipped(&redaction.text, max)
+    }
+
+    fn name(&mut self, text: &str) -> String {
+        self.clip(sentinel::redact::redact(text), LABEL_BYTES_MAX, Cut::LabelBytes)
+    }
+
+    fn labels(&mut self, labels: &Labels) -> Labels {
+        if labels.len() > LABELS_MAX {
+            self.cuts.insert(Cut::Labels);
+        }
+        labels
+            .iter()
+            .take(LABELS_MAX)
+            .map(|(name, value)| {
+                let value = sentinel::redact::redact_named(name, value);
+                (self.name(name), self.clip(value, LABEL_BYTES_MAX, Cut::LabelBytes))
+            })
+            .collect()
+    }
+
+    fn fits(&mut self, bytes: usize) -> bool {
+        if self.bytes + bytes > RESULT_BYTES_MAX {
+            self.cuts.insert(Cut::ResultBytes);
+            return false;
+        }
+        self.bytes += bytes;
+        true
+    }
+
+    fn page<T>(self, items: Vec<T>) -> Page<T> {
+        assert!(self.bytes <= RESULT_BYTES_MAX);
+        Page { items, cuts: self.cuts, redacted: self.redacted, bytes: self.bytes }
+    }
+}
+
+fn labels_bytes(labels: &Labels) -> usize {
+    labels.iter().map(|(name, value)| name.len() + value.len()).sum()
+}
+
+fn value_text(value: f64) -> String {
+    if value.is_infinite() {
+        return if value.is_sign_positive() { "+Inf" } else { "-Inf" }.to_owned();
+    }
+    value.to_string()
+}
+
+fn metrics_page(found: Vec<sentinel::sources::Series>, limit: usize) -> Page<MetricSeries> {
+    let mut cleaner = Cleaner::new();
+    if found.len() > limit {
+        cleaner.cuts.insert(Cut::Series);
+    }
+    let points_max = usize::try_from(POINTS_PER_SERIES_MAX).unwrap_or(usize::MAX);
+    let mut kept = Vec::new();
+    for series in found.into_iter().take(limit) {
+        let points: Vec<(i64, String)> = series
+            .points
+            .iter()
+            .take(points_max)
+            .map(|(at, value)| (*at, value_text(*value)))
+            .collect();
+        let labels = cleaner.labels(&series.labels);
+        let points_bytes: usize =
+            points.iter().map(|(_, value)| value.len() + POINT_OVERHEAD_BYTES).sum();
+        if !cleaner.fits(labels_bytes(&labels) + points_bytes) {
+            break;
+        }
+        kept.push(MetricSeries { labels, points });
+    }
+    cleaner.page(kept)
+}
+
+fn logs_page(found: Vec<sentinel::sources::StreamLine>, limit: usize) -> Page<LogLine> {
+    let mut cleaner = Cleaner::new();
+    if found.len() > limit {
+        cleaner.cuts.insert(Cut::Lines);
+    }
+    let mut kept = Vec::new();
+    for found in found.into_iter().take(limit) {
+        let line =
+            cleaner.clip(sentinel::redact::redact(&found.line), LINE_BYTES_MAX, Cut::LineBytes);
+        let service = found.service.map(|service| cleaner.name(&service));
+        if !cleaner.fits(line.len() + service.as_ref().map_or(0, String::len)) {
+            break;
+        }
+        kept.push(LogLine { at: found.at, service, line });
+    }
+    cleaner.page(kept)
+}
+
+fn spans_page(
+    found: sentinel::sources::FoundSpans,
+    scope: &sentinel::scope::TraceScope,
+    limit: usize,
+) -> Page<SpanFound> {
+    let mut cleaner = Cleaner::new();
+    if found.traces > limit {
+        cleaner.cuts.insert(Cut::Traces);
+    }
+    if found.more_spans {
+        cleaner.cuts.insert(Cut::SpansPerTrace);
+    }
+    let mut traces = std::collections::BTreeSet::new();
+    let mut kept = Vec::new();
+    for span in found.spans {
+        if !scope.holds(&span.service) {
+            continue;
+        }
+        traces.insert(span.trace_id.clone());
+        if traces.len() > limit {
+            break;
+        }
+        let name = cleaner.name(&span.name);
+        let attributes = cleaner.labels(&span.attributes);
+        if !cleaner.fits(
+            span.trace_id.len()
+                + span.span_id.len()
+                + span.service.len()
+                + name.len()
+                + labels_bytes(&attributes),
+        ) {
+            break;
+        }
+        kept.push(SpanFound {
+            trace_id: span.trace_id,
+            span_id: span.span_id,
+            service: span.service,
+            name,
+            started_at: span.started_at,
+            duration_ns: span.duration_ns,
+            attributes,
+        });
+    }
+    cleaner.page(kept)
+}
+
+async fn answered<T>(
+    garimpo: Garimpo<'_>,
+    asker: Asker,
+    grounds: &Grounds,
+    signal: database::queries::signal_queries::Signal,
+    request: QueryRequest,
+    page: Page<T>,
+) -> Result<Outcome<Answered<T>>, database::Error> {
+    let window = request.window;
+    let record = database::queries::signal_queries::NewSignalQuery {
+        token_id: asker.token_id,
+        project_id: asker.project_id,
+        feed_id: grounds.feed.feed.id,
+        signal,
+        query: request.query,
+        window_start: window.start,
+        window_end: window.end,
+    };
+    let result_id = garimpo
+        .pool
+        .write(async move |connection| {
+            database::queries::signal_queries::record(connection, &record).await
+        })
+        .await?;
+    let feed = grounds.feed_used();
+    Ok(Outcome::Read(Answered { result_id, feed, window, page }))
+}
+
+macro_rules! or_refuse {
+    ($result:expr) => {
+        match $result {
+            Ok(value) => value,
+            Err(refusal) => return Ok(Outcome::Refused(refusal.into())),
+        }
+    };
+}
+
+fn one_more(limit: std::num::NonZeroU16) -> u32 {
+    u32::from(limit.get()) + 1
+}
+
+pub async fn query_metrics(
+    garimpo: Garimpo<'_>,
+    asker: Asker,
+    request: QueryRequest,
+    step: std::num::NonZeroU32,
+) -> Result<Outcome<Answered<MetricSeries>>, database::Error> {
+    assert!(request.limit.get() <= SERIES_MAX);
+    let kind = SignalKind::Metrics;
+    let grounds = or_refuse!(Grounds::of(garimpo, asker.project_id, kind, request.feed).await?);
+    let scope = or_refuse!(grounds.metrics());
+    let scoped = or_refuse!(scope.scope(&request.query, request.window.seconds()));
+    let place = grounds.place(request.window);
+    let limit = one_more(request.limit);
+    let found = or_refuse!(garimpo.reader.metrics(place, &scoped, step, limit).await);
+    let page = metrics_page(found, usize::from(request.limit.get()));
+    let step = i32::try_from(step.get())
+        .ok()
+        .and_then(|step| database::types::PositiveInteger::try_from(step).ok())
+        .unwrap_or_else(|| unreachable!("a step is at most {WINDOW_SECONDS_MAX} seconds"));
+    let signal = database::queries::signal_queries::Signal::Metrics { step };
+    answered(garimpo, asker, &grounds, signal, request, page).await
+}
+
+pub async fn query_logs(
+    garimpo: Garimpo<'_>,
+    asker: Asker,
+    request: QueryRequest,
+) -> Result<Outcome<Answered<LogLine>>, database::Error> {
+    assert!(request.limit.get() <= LINES_MAX);
+    let grounds =
+        or_refuse!(Grounds::of(garimpo, asker.project_id, SignalKind::Logs, request.feed).await?);
+    let scoped = or_refuse!(grounds.logs().and_then(|scope| scope.scope(&request.query)));
+    let place = grounds.place(request.window);
+    let limit = one_more(request.limit);
+    let found = or_refuse!(garimpo.reader.log_lines(place, &scoped, limit).await);
+    let page = logs_page(found, usize::from(request.limit.get()));
+    let signal = database::queries::signal_queries::Signal::Logs;
+    answered(garimpo, asker, &grounds, signal, request, page).await
+}
+
+pub async fn query_traces(
+    garimpo: Garimpo<'_>,
+    asker: Asker,
+    request: QueryRequest,
+) -> Result<Outcome<Answered<SpanFound>>, database::Error> {
+    assert!(request.limit.get() <= TRACES_MAX);
+    let kind = SignalKind::Traces;
+    let grounds = or_refuse!(Grounds::of(garimpo, asker.project_id, kind, request.feed).await?);
+    let scope = or_refuse!(grounds.traces());
+    let scoped = or_refuse!(scope.scope(&request.query));
+    let place = grounds.place(request.window);
+    let limit = one_more(request.limit);
+    let spans = u32::from(SPANS_PER_TRACE_MAX);
+    let found = or_refuse!(garimpo.reader.spans(place, &scoped, limit, spans).await);
+    let page = spans_page(found, &scope, usize::from(request.limit.get()));
+    let signal = database::queries::signal_queries::Signal::Traces;
+    answered(garimpo, asker, &grounds, signal, request, page).await
+}
+
+struct Slice<T> {
+    items: Vec<T>,
+    total: usize,
+}
+
+impl<T> Slice<T> {
+    fn of(all: std::collections::BTreeSet<T>, request: &ListRequest) -> Self {
+        let total = all.len();
+        let limit = usize::from(request.limit.get());
+        Self { items: all.into_iter().skip(request.offset).take(limit).collect(), total }
+    }
+}
+
+async fn list_metrics(
+    garimpo: Garimpo<'_>,
+    grounds: &Grounds,
+    request: &ListRequest,
+) -> Result<(Signals, usize), Refusal> {
+    let place = grounds.place(request.window);
+    let scope = grounds.metrics()?;
+    let names = garimpo.reader.metric_names(place, &scope.everything()?).await?;
+    let Slice { items: names, total } = Slice::of(names.into_iter().collect(), request);
+    let mut cleaner = Cleaner::new();
+    if names.is_empty() {
+        return Ok((Signals::Metrics(cleaner.page(Vec::new())), total));
+    }
+    let scoped = scope.metrics_named(&names)?;
+    let limit = u32::from(SERIES_DESCRIBED_MAX);
+    let described = garimpo.reader.described_series(place, &scoped, limit).await?;
+    if described.series.len() >= usize::from(SERIES_DESCRIBED_MAX) {
+        cleaner.cuts.insert(Cut::Series);
+    }
+    let mut labels: std::collections::BTreeMap<&str, std::collections::BTreeSet<&str>> =
+        std::collections::BTreeMap::new();
+    for series in &described.series {
+        if let Some(name) = series.get("__name__") {
+            let of_metric = labels.entry(name).or_default();
+            of_metric
+                .extend(series.keys().map(String::as_str).filter(|label| *label != "__name__"));
+        }
+    }
+    let mut kept = Vec::new();
+    for name in &names {
+        let found = labels.remove(name.as_str()).unwrap_or_default();
+        if found.len() > LABELS_MAX {
+            cleaner.cuts.insert(Cut::Labels);
+        }
+        let labels: Vec<String> =
+            found.into_iter().take(LABELS_MAX).map(|label| cleaner.name(label)).collect();
+        let metric_type = described.types.get(name).map(|metric_type| cleaner.name(metric_type));
+        let name = cleaner.name(name);
+        let bytes = name.len()
+            + metric_type.as_ref().map_or(0, String::len)
+            + labels.iter().map(String::len).sum::<usize>();
+        if !cleaner.fits(bytes) {
+            break;
+        }
+        kept.push(MetricSignal { name, metric_type, labels });
+    }
+    Ok((Signals::Metrics(cleaner.page(kept)), total))
+}
+
+async fn list_logs(
+    garimpo: Garimpo<'_>,
+    grounds: &Grounds,
+    request: &ListRequest,
+) -> Result<(Signals, usize), Refusal> {
+    let scoped = grounds.logs()?.everything()?;
+    let found = garimpo.reader.log_streams(grounds.place(request.window), &scoped).await?;
+    let Slice { items, total } = Slice::of(found.into_iter().collect(), request);
+    let mut cleaner = Cleaner::new();
+    let mut kept = Vec::new();
+    for stream in items {
+        let labels = cleaner.labels(&stream);
+        if !cleaner.fits(labels_bytes(&labels)) {
+            break;
+        }
+        kept.push(labels);
+    }
+    Ok((Signals::Logs(cleaner.page(kept)), total))
+}
+
+async fn list_traces(
+    garimpo: Garimpo<'_>,
+    grounds: &Grounds,
+    request: &ListRequest,
+) -> Result<(Signals, usize), Refusal> {
+    let scope = grounds.traces()?;
+    let scoped = scope.scope("")?;
+    let traces = u32::from(TRACES_SAMPLED_MAX);
+    let spans = u32::from(SPANS_PER_TRACE_MAX);
+    let place = grounds.place(request.window);
+    let found = garimpo.reader.spans(place, &scoped, traces, spans).await?;
+    let mut cleaner = Cleaner::new();
+    if found.traces >= usize::from(TRACES_SAMPLED_MAX) {
+        cleaner.cuts.insert(Cut::Traces);
+    }
+    if found.more_spans {
+        cleaner.cuts.insert(Cut::SpansPerTrace);
+    }
+    let names = found
+        .spans
+        .into_iter()
+        .filter(|span| scope.holds(&span.service))
+        .map(|span| SpanSignal { service: span.service, name: span.name })
+        .collect();
+    let Slice { items, total } = Slice::of(names, request);
+    let mut kept = Vec::new();
+    for SpanSignal { service, name } in items {
+        let name = cleaner.name(&name);
+        if !cleaner.fits(service.len() + name.len()) {
+            break;
+        }
+        kept.push(SpanSignal { service, name });
+    }
+    Ok((Signals::Traces(cleaner.page(kept)), total))
+}
+
+pub async fn list_signals(
+    garimpo: Garimpo<'_>,
+    asker: Asker,
+    request: ListRequest,
+) -> Result<Outcome<Listed>, database::Error> {
+    assert!(request.limit.get() <= SIGNALS_MAX);
+    let grounds =
+        or_refuse!(Grounds::of(garimpo, asker.project_id, request.kind, request.feed).await?);
+    let listed = match request.kind {
+        SignalKind::Metrics => list_metrics(garimpo, &grounds, &request).await,
+        SignalKind::Logs => list_logs(garimpo, &grounds, &request).await,
+        SignalKind::Traces => list_traces(garimpo, &grounds, &request).await,
+    };
+    let (signals, total) = or_refuse!(listed);
+    let returned = match &signals {
+        Signals::Metrics(page) => page.items.len(),
+        Signals::Logs(page) => page.items.len(),
+        Signals::Traces(page) => page.items.len(),
+    };
+    let next = request.offset.saturating_add(returned);
+    let next_offset = (returned > 0 && next < total).then_some(next);
+    let feed = grounds.feed_used();
+    Ok(Outcome::Read(Listed { feed, window: request.window, signals, total, next_offset }))
+}

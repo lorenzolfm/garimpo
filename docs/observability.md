@@ -117,3 +117,39 @@ Rules garimpo keeps:
 - garimpo keeps at most 64 feeds of one Grafana: first those that probes use, then those it
   already knows.
 - A datasource that disappears from Grafana is marked missing at the next check. Its probes stay.
+
+### Analyst Queries
+
+An MCP token of scope `analyst` reads the signals of one project through this Grafana: see
+[Signal Tools](mcp.md#signal-tools-analyst-scope-only). The project's saved scope decides what it
+can read. garimpo parses every query and writes the scoped one itself, so a query that it doesn't
+fully understand is refused.
+
+| Signal | Scope added | What the caller writes |
+| --- | --- | --- |
+| Logs | The scope's Loki selector, or `namespace` and `service_name` from the scope | A pipeline, after the selector |
+| Metrics | A `job` matcher in every selector | PromQL |
+| Traces | `resource.service.name` is the scope's Tempo service, or one of its services | A condition on one span |
+
+For metrics, `job` must be a service of the project, alone or after a `/` and the project's slug,
+its namespace, or one of its services (for `elo`: `elo`, `elo-signet`, `elo/elo-signet`). Series
+with any other `job`, or with none, stay out of reach.
+
+Refused queries:
+
+- **PromQL:** comments, the `@` modifier, negative offsets, unknown functions, labels starting with
+  `__` other than `__name__`, over 16 selectors, over 2 nested subqueries, a subquery with over
+  11000 points across the window and its own range, and ranges or offsets reaching over 14 days
+  back.
+- **LogQL:** a stream selector, a metric query, and the stages `line_format`, `label_format`,
+  `unwrap`, `drop`, `keep` and `distinct`.
+- **TraceQL:** braces, pipelines, and fields that aren't the span's own, such as `rootServiceName`
+  and `parent.*`.
+
+Limits to know about:
+
+- Widening a project's scope widens what its analyst tokens can read, at once.
+- Traces are matched by service name alone. Two projects that share a service name see each
+  other's spans.
+- Secrets of known shapes are replaced by `[REDACTED]` in signal results. This catches accidents
+  and isn't a boundary: a secret of an unknown shape passes. `job_log` isn't redacted.

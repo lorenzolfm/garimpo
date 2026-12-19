@@ -468,6 +468,26 @@ pub async fn list(
     .await
 }
 
+pub(crate) async fn only(
+    pool: &database::Pool,
+    id: database::types::ProjectId,
+    after: Option<database::types::ProjectId>,
+) -> Result<ListProjectsPage, database::Error> {
+    if after.is_some_and(|after| after >= id) {
+        return Ok(ListProjectsPage { projects: Vec::new(), next_after: None });
+    }
+    pool.read(async move |connection| {
+        let project = database::queries::projects::get_by_id(connection, id).await?;
+        let targets =
+            database::queries::projects::list_targets_for_projects(connection, &[id]).await?;
+        let projects = project
+            .into_iter()
+            .map(|project| ProjectWithTargets { project, targets: targets.clone() });
+        Ok(ListProjectsPage { projects: projects.collect(), next_after: None })
+    })
+    .await
+}
+
 pub async fn set_project_enabled(
     pool: &database::Pool,
     public_id: database::types::Uuidv7,
