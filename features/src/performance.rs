@@ -45,6 +45,8 @@ pub enum TargetMeasurement {
     NoSamples,
 }
 
+const NO_WORK_SECONDS_MAX: f64 = 1.0;
+
 const CACHE_ERROR_PATTERNS: &[&str] = &[
     "pushing build outputs to garimpo cache failed",
     "unable to download '",
@@ -219,6 +221,8 @@ pub struct CheckDurationSeries {
     pub sample_count: u32,
     pub p50_seconds: Option<f64>,
     pub p95_seconds: Option<f64>,
+    pub cached_count: u32,
+    pub uncached_p50_seconds: Option<f64>,
     pub infra_failures: u32,
     pub code_failures: u32,
     pub evaluated_commits: u32,
@@ -339,6 +343,16 @@ fn ratio(numerator: u32, denominator: u32) -> f64 {
 fn non_negative_seconds(start: time::OffsetDateTime, end: time::OffsetDateTime) -> f64 {
     let raw = (end - start).as_seconds_f64();
     if raw.is_finite() && raw > 0.0 { raw } else { 0.0 }
+}
+
+pub(crate) fn is_cached(job: &database::queries::performance::PerformanceJob) -> bool {
+    let (Some(started_at), Some(finished_at)) = (job.started_at, job.finished_at) else {
+        return false;
+    };
+    job.kind == database::types::JobKind::NixBuild
+        && job.state == database::types::JobState::Succeeded
+        && (job.output_existed
+            || non_negative_seconds(started_at, finished_at) < NO_WORK_SECONDS_MAX)
 }
 
 fn build_day_keys(start: time::OffsetDateTime, end: time::OffsetDateTime) -> Vec<time::Date> {
@@ -771,6 +785,8 @@ pub fn compute_project_performance(
 
     let mut check_durations_all: std::collections::BTreeMap<&str, Vec<f64>> =
         std::collections::BTreeMap::new();
+    let mut uncached_durations: std::collections::BTreeMap<&str, Vec<f64>> =
+        std::collections::BTreeMap::new();
     let mut check_durations_by_day: std::collections::BTreeMap<
         &str,
         std::collections::BTreeMap<time::Date, Vec<f64>>,
@@ -798,6 +814,9 @@ pub fn compute_project_performance(
         {
             let secs = non_negative_seconds(started_at, finished_at);
             check_durations_all.entry(name).or_default().push(secs);
+            if !is_cached(job) {
+                uncached_durations.entry(name).or_default().push(secs);
+            }
             check_durations_by_day.entry(name).or_default().entry(day).or_default().push(secs);
         }
         match class {
@@ -846,11 +865,15 @@ pub fn compute_project_performance(
                 .collect();
             let (evaluated_commits, flaky_commits) =
                 flaky_by_check.get(check_name).copied().unwrap_or((0, 0));
+            let uncached = uncached_durations.get(check_name).map_or(&[][..], Vec::as_slice);
+            assert!(uncached.len() <= samples.len());
             CheckDurationSeries {
                 check_name: check_name.to_owned(),
                 sample_count: u32_count(samples.len()),
                 p50_seconds: percentile(&samples, 0.50),
                 p95_seconds: percentile(&samples, 0.95),
+                cached_count: u32_count(samples.len() - uncached.len()),
+                uncached_p50_seconds: percentile(uncached, 0.50),
                 infra_failures: check_infra_failures.get(check_name).copied().unwrap_or(0),
                 code_failures: check_code_failures.get(check_name).copied().unwrap_or(0),
                 evaluated_commits,
@@ -1206,7 +1229,10 @@ mod tests {
             trigger_event: database::types::RunTriggerEvent::Push,
             base_sha: None,
             earlier_attempts: Vec::new(),
+            run_state: database::types::RunState::Succeeded,
             name: database::types::JobName::try_from(name).unwrap(),
+            kind: database::types::JobKind::NixBuild,
+            output_existed: false,
             depends_on: database::types::ci::JobDependencies::empty(),
             state,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
@@ -1217,6 +1243,35 @@ mod tests {
             started_at,
             finished_at,
         }
+    }
+
+    #[test]
+    fn only_successful_nix_builds_without_work_count_as_cached() {
+        let build = |output_existed, seconds| {
+            let at = time::OffsetDateTime::UNIX_EPOCH;
+            let mut job = sample_job(
+                1,
+                1,
+                "1111111111111111111111111111111111111111",
+                "package",
+                database::types::JobState::Succeeded,
+                None,
+                at,
+                Some(at),
+                Some(at + time::Duration::seconds(seconds)),
+            );
+            job.output_existed = output_existed;
+            job
+        };
+        assert!(super::is_cached(&build(true, 30)));
+        assert!(super::is_cached(&build(false, 0)));
+        assert!(!super::is_cached(&build(false, 1)));
+        let mut failed = build(true, 0);
+        failed.state = database::types::JobState::Failed;
+        assert!(!super::is_cached(&failed));
+        let mut step = build(false, 0);
+        step.kind = database::types::JobKind::Step;
+        assert!(!super::is_cached(&step));
     }
 
     #[test]
