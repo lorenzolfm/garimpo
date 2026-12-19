@@ -122,6 +122,7 @@ export interface ProjectScheduleOption {
   slug: string;
   enabled: boolean;
   config: ProjectConfigState;
+  configSyncError?: string | null;
 }
 
 export interface WorkerOption {
@@ -536,18 +537,29 @@ export function missingTargetsNotice(
   switch (project.config.status) {
     case "not_synced": {
       const noun = context.kind === "booking" ? "schedule" : "slot";
+      if (project.configSyncError) {
+        return (
+          `${project.slug}'s garimpo.toml failed to sync: ${project.configSyncError}. ` +
+          `Fix garimpo.toml on its default branch before starting this ${noun}.`
+        );
+      }
       return (
         `${project.slug}'s garimpo.toml has never been synced. ` +
         `Push to its default branch or run SyncProjectConfig to import targets ` +
         `before starting this ${noun}.`
       );
     }
-    case "synced":
-      return context.kind === "booking"
-        ? `${project.slug} has no enabled ${kind} targets. ` +
+    case "synced": {
+      const base =
+        context.kind === "booking"
+          ? `${project.slug} has no enabled ${kind} targets. ` +
             `You can save the schedule, but starting it requires at least one enabled target.`
-        : `No enabled ${kind} targets are configured for ${project.slug}. ` +
+          : `No enabled ${kind} targets are configured for ${project.slug}. ` +
             `Enable at least one ${kind} target before starting this slot.`;
+      return project.configSyncError
+        ? `${base} Latest garimpo.toml sync failed: ${project.configSyncError}.`
+        : base;
+    }
     default:
       return assertNever(project.config);
   }

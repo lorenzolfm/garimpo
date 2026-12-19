@@ -1881,4 +1881,50 @@ describe("schedule end-to-end HTTP flow", () => {
     assert.equal(disabledRes.status, 200);
     assert.doesNotMatch(disabledHtml, /<dialog[^>]*aria-labelledby="booking-form-heading"/);
   });
+
+  it("surfaces garimpo.toml sync errors in missingTargetsNotice", () => {
+    const failedUnsynced = {
+      publicId: OTHER_PROJECT_ID,
+      slug: "garimpo",
+      enabled: true,
+      config: /** @type {const} */ ({ status: "not_synced" }),
+      configSyncError: "unknown field `bogus`",
+    };
+    const neverSynced = {
+      publicId: OTHER_PROJECT_ID,
+      slug: "garimpo",
+      enabled: true,
+      config: /** @type {const} */ ({ status: "not_synced" }),
+      configSyncError: null,
+    };
+    const failedSynced = {
+      publicId: ELO_PROJECT_ID,
+      slug: "elo",
+      enabled: true,
+      config: { status: /** @type {const} */ ("synced"), targets: [] },
+      configSyncError: "invalid TOML syntax",
+    };
+
+    const bookingFailed = scheduleLib.missingTargetsNotice(failedUnsynced, "fuzz", {
+      kind: "booking",
+    });
+    assert.match(bookingFailed, /garimpo's garimpo\.toml failed to sync: unknown field `bogus`/);
+    assert.doesNotMatch(bookingFailed, /has never been synced/);
+
+    const slotFailed = scheduleLib.missingTargetsNotice(failedUnsynced, "mutation", {
+      kind: "slot",
+      fallbackSlug: "garimpo",
+    });
+    assert.match(slotFailed, /before starting this slot\./);
+
+    const bookingNeverSynced = scheduleLib.missingTargetsNotice(neverSynced, "fuzz", {
+      kind: "booking",
+    });
+    assert.match(bookingNeverSynced, /has never been synced/);
+
+    const syncedWithError = scheduleLib.missingTargetsNotice(failedSynced, "fuzz", {
+      kind: "booking",
+    });
+    assert.match(syncedWithError, /Latest garimpo\.toml sync failed: invalid TOML syntax\./);
+  });
 });
