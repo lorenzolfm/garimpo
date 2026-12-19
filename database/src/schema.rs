@@ -982,6 +982,23 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::NonNegativeInteger;
+
+    job_test_reports (job_id, attempt) {
+        job_id -> Int8,
+        attempt -> NonNegativeSmallint,
+        report_json -> Jsonb,
+        passed_count -> NonNegativeInteger,
+        failed_count -> NonNegativeInteger,
+        errored_count -> NonNegativeInteger,
+        skipped_count -> NonNegativeInteger,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::JobName;
     use super::sql_types::JobKind;
@@ -1636,6 +1653,7 @@ diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_attempt_outcomes -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
+diesel::joinable!(job_test_reports -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));
 diesel::joinable!(jobs -> targets (target_id));
 diesel::joinable!(jobs -> workers (worker_id));

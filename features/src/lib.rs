@@ -20,6 +20,7 @@ pub mod forwarded;
 pub mod fuzz;
 pub mod github;
 pub mod insights;
+pub mod junit;
 pub mod mcp;
 pub mod mcp_tokens;
 pub mod metrics;

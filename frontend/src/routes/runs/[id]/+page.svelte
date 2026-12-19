@@ -12,8 +12,10 @@
   } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
+  import TestReport from "$lib/components/TestReport.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
+  import { reportHasContent } from "$lib/junit-report";
   import MutationReport from "$lib/components/MutationReport.svelte";
   import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
@@ -1410,7 +1412,12 @@
             <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
           {/if}
           {#if selectedJob.finishedAt && report?.attempt === selectedJob.attempt}
-            <TestTimings suites={report.suites} />
+            {#if reportHasContent(report.junit)}
+              <TestReport report={report.junit} />
+            {/if}
+            {#if report.suites.length > 0}
+              <TestTimings suites={report.suites} />
+            {/if}
           {/if}
           {#if jobCargoTimings.length > 0}
             <CargoTimings timings={jobCargoTimings} />

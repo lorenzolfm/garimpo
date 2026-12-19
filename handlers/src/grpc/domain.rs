@@ -114,6 +114,9 @@ fn proto_artifact_kind(value: database::types::ArtifactKind) -> i32 {
         database::types::ArtifactKind::MutationReport => {
             crate::proto::ArtifactKind::MutationReport.into()
         },
+        database::types::ArtifactKind::JunitReport => {
+            crate::proto::ArtifactKind::JunitReport.into()
+        },
     }
 }
 
@@ -1070,6 +1073,9 @@ impl crate::grpc::whole::public::RunsService for Runs {
             },
             crate::grpc::whole::public::artifact_kind_choice::Kind::MutationReport(()) => {
                 database::types::ArtifactKind::MutationReport
+            },
+            crate::grpc::whole::public::artifact_kind_choice::Kind::JunitReport(()) => {
+                database::types::ArtifactKind::JunitReport
             },
         });
         let span = tracing::info_span!(

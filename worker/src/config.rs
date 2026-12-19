@@ -9,6 +9,8 @@ pub const MAX_STEPS: usize = 256;
 pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_LABEL_LEN: usize = 64;
 pub const MAX_ATTR_LEN: usize = 256;
+pub const MAX_JUNIT_REPORT_PATTERNS: usize = 16;
+pub const MAX_JUNIT_PATTERN_LEN: usize = 256;
 
 const _: () = assert!(MAX_CONFIG_BYTES > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
@@ -77,6 +79,9 @@ pub enum ConfigError {
     InvalidMaxAttempts { step: String, attempts: u32, max_attempts: u32 },
     InvalidAction { step: String, reason: &'static str },
     InvalidSandbox { step: String, reason: &'static str },
+    InvalidJunitReport { step: String, value: String, reason: &'static str },
+    TooManyJunitReports { step: String, count: usize, max: usize },
+    DuplicateJunitReport { step: String, pattern: String },
     SelfDependency(String),
     DuplicateDependency { step: String, dependency: String },
     UnknownDependency { step: String, dependency: String },
@@ -143,6 +148,18 @@ impl std::fmt::Display for ConfigError {
             },
             Self::InvalidSandbox { step, reason } => {
                 write!(f, "step {step:?} has invalid sandbox: {reason}")
+            },
+            Self::InvalidJunitReport { step, value, reason } => {
+                write!(f, "step {step:?} has invalid junit_reports pattern {value:?}: {reason}")
+            },
+            Self::TooManyJunitReports { step, count, max } => {
+                write!(
+                    f,
+                    "step {step:?} declares {count} junit_reports patterns, exceeding maximum {max}"
+                )
+            },
+            Self::DuplicateJunitReport { step, pattern } => {
+                write!(f, "step {step:?} repeats junit_reports pattern {pattern:?}")
             },
             Self::SelfDependency(step) => write!(f, "step {step:?} cannot depend on itself"),
             Self::DuplicateDependency { step, dependency } => {
@@ -798,6 +815,57 @@ impl NixConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct JunitReportPattern(String);
+
+impl JunitReportPattern {
+    pub fn parse(step: &str, raw: &str) -> Result<Self, ConfigError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_JUNIT_PATTERN_LEN {
+            return Err(ConfigError::InvalidJunitReport {
+                step: step.to_owned(),
+                value: raw.to_owned(),
+                reason: "must be 1..=256 characters",
+            });
+        }
+        if trimmed.starts_with('/') || trimmed.contains('\\') {
+            return Err(ConfigError::InvalidJunitReport {
+                step: step.to_owned(),
+                value: raw.to_owned(),
+                reason: "must be a relative POSIX path inside the workspace",
+            });
+        }
+        if trimmed.bytes().any(|b| b == 0 || b.is_ascii_control()) {
+            return Err(ConfigError::InvalidJunitReport {
+                step: step.to_owned(),
+                value: raw.to_owned(),
+                reason: "must not contain NUL or control characters",
+            });
+        }
+        for segment in trimmed.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err(ConfigError::InvalidJunitReport {
+                    step: step.to_owned(),
+                    value: raw.to_owned(),
+                    reason: "must not contain empty, '.', or '..' path segments",
+                });
+            }
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for JunitReportPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepConfig {
     pub name: StepName,
@@ -812,6 +880,7 @@ pub struct StepConfig {
     pub secrets: Vec<SecretName>,
     pub action: StepAction,
     pub sandbox: SandboxMode,
+    pub junit_reports: Vec<JunitReportPattern>,
 }
 
 impl StepConfig {
@@ -1189,6 +1258,30 @@ fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
 
     let action = parse_step_action(name.as_str(), raw.command, raw.nix_run, raw.nix_shell)?;
     let sandbox = parse_sandbox(name.as_str(), raw.sandbox)?;
+    let raw_junit = match raw.junit_reports {
+        Some(RawJunitReports::Single(single)) => vec![single],
+        Some(RawJunitReports::Multiple(multiple)) => multiple,
+        None => Vec::new(),
+    };
+    if raw_junit.len() > MAX_JUNIT_REPORT_PATTERNS {
+        return Err(ConfigError::TooManyJunitReports {
+            step: name.as_str().to_owned(),
+            count: raw_junit.len(),
+            max: MAX_JUNIT_REPORT_PATTERNS,
+        });
+    }
+    let mut junit_reports = Vec::with_capacity(raw_junit.len());
+    let mut seen_junit = std::collections::BTreeSet::new();
+    for raw_pattern in raw_junit {
+        let pattern = JunitReportPattern::parse(name.as_str(), &raw_pattern)?;
+        if !seen_junit.insert(pattern.clone()) {
+            return Err(ConfigError::DuplicateJunitReport {
+                step: name.as_str().to_owned(),
+                pattern: pattern.as_str().to_owned(),
+            });
+        }
+        junit_reports.push(pattern);
+    }
 
     Ok(StepConfig {
         name,
@@ -1203,6 +1296,7 @@ fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
         secrets,
         action,
         sandbox,
+        junit_reports,
     })
 }
 
@@ -1418,6 +1512,14 @@ struct RawStepConfig {
     nix_run: Option<RawNixRun>,
     nix_shell: Option<RawNixShell>,
     sandbox: Option<RawSandbox>,
+    junit_reports: Option<RawJunitReports>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum RawJunitReports {
+    Single(String),
+    Multiple(Vec<String>),
 }
 
 #[derive(serde::Deserialize)]
@@ -1900,6 +2002,47 @@ command = "echo cleanup"
         assert!(matches!(
             crate::config::CiConfig::parse_toml(unknown_when),
             Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+    }
+
+    #[test]
+    fn parses_and_validates_junit_reports() {
+        let single = r#"
+[[steps]]
+name = "unit"
+command = "cargo nextest run"
+junit_reports = "target/nextest/default/junit.xml"
+"#;
+        let cfg = crate::config::CiConfig::parse_toml(single).unwrap();
+        assert_eq!(cfg.steps[0].junit_reports.len(), 1);
+        assert_eq!(cfg.steps[0].junit_reports[0].as_str(), "target/nextest/default/junit.xml");
+
+        let multiple = r#"
+[[steps]]
+name = "all"
+command = "pytest"
+junit_reports = ["reports/junit-*.xml", "packages/**/junit.xml"]
+"#;
+        let cfg = crate::config::CiConfig::parse_toml(multiple).unwrap();
+        assert_eq!(cfg.steps[0].junit_reports.len(), 2);
+
+        let traversal = "[[steps]]\nname = 'a'\ncommand = 'true'\njunit_reports = '../out.xml'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(traversal),
+            Err(crate::config::ConfigError::InvalidJunitReport { .. })
+        ));
+
+        let absolute = "[[steps]]\nname = 'a'\ncommand = 'true'\njunit_reports = '/tmp/out.xml'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(absolute),
+            Err(crate::config::ConfigError::InvalidJunitReport { .. })
+        ));
+
+        let duplicate =
+            "[[steps]]\nname = 'a'\ncommand = 'true'\njunit_reports = ['a.xml', 'a.xml']\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(duplicate),
+            Err(crate::config::ConfigError::DuplicateJunitReport { .. })
         ));
     }
 }
