@@ -325,6 +325,46 @@ message GetJobTestTimingsResponse {
 message JobTestTimings {
   uint32 attempt = 1;
   repeated NextestSuite suites = 2;
+  optional JunitTestReport junit = 3;
+}
+
+enum JunitFailureKind {
+  JUNIT_FAILURE_KIND_UNSPECIFIED = 0;
+  JUNIT_FAILURE_KIND_FAILURE = 1;
+  JUNIT_FAILURE_KIND_ERROR = 2;
+}
+
+message JunitSuiteSummary {
+  string name = 1;
+  uint32 passed = 2;
+  uint32 failed = 3;
+  uint32 errored = 4;
+  uint32 skipped = 5;
+  optional uint32 duration_ms = 6;
+}
+
+message JunitTestFailure {
+  string suite = 1;
+  optional string classname = 2;
+  string name = 3;
+  JunitFailureKind kind = 4;
+  optional uint32 duration_ms = 5;
+  optional string message = 6;
+  optional string trace = 7;
+  bool trace_truncated = 8;
+  optional string artifact_public_id = 9;
+}
+
+message JunitTestReport {
+  uint32 passed = 1;
+  uint32 failed = 2;
+  uint32 errored = 3;
+  uint32 skipped = 4;
+  optional uint32 duration_ms = 5;
+  repeated JunitSuiteSummary suites = 6;
+  repeated JunitTestFailure failures = 7;
+  uint32 truncated_failures = 8;
+  repeated string warnings = 9;
 }
 
 message NextestSuite {

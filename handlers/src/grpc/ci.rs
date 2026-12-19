@@ -2196,6 +2196,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             crate::grpc::whole::public::artifact_kind_input::Kind::MutationReport(()) => {
                 database::types::ArtifactKind::MutationReport
             },
+            crate::grpc::whole::public::artifact_kind_input::Kind::JunitReport(()) => {
+                database::types::ArtifactKind::JunitReport
+            },
         };
         let relative_path = meta
             .relative_path
@@ -2362,7 +2365,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const RERUN_JOB_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const WATCH_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const STREAM_JOB_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CREATE_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -3227,29 +3230,41 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .for_job(job_id, attempt)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
-        let report = (!suites.is_empty()).then(|| crate::proto::JobTestTimings {
-            attempt: request.attempt,
-            suites: suites
-                .iter()
-                .map(|suite| crate::proto::NextestSuite {
-                    test_count: suite.test_count,
-                    total_ms: suite.total_ms,
-                    slowest: suite
-                        .slowest
-                        .iter()
-                        .map(|test| crate::proto::SlowTest {
+        let junit =
+            match features::junit::get_job_test_report(&self.state.database, job_id, attempt)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                features::junit::GetJobTestReportOutcome::Found(report) => {
+                    Some(proto_junit_test_report(*report))
+                },
+                features::junit::GetJobTestReportOutcome::NotFound => None,
+            };
+        let report =
+            (!suites.is_empty() || junit.is_some()).then(|| crate::proto::JobTestTimings {
+                attempt: request.attempt,
+                suites: suites
+                    .iter()
+                    .map(|suite| crate::proto::NextestSuite {
+                        test_count: suite.test_count,
+                        total_ms: suite.total_ms,
+                        slowest: suite
+                            .slowest
+                            .iter()
+                            .map(|test| crate::proto::SlowTest {
+                                name: test.name.clone(),
+                                ms: test.ms,
+                                main_ms: test.main_ms,
+                            })
+                            .collect(),
+                        last: suite.last.as_ref().map(|test| crate::proto::FinalTest {
                             name: test.name.clone(),
-                            ms: test.ms,
-                            main_ms: test.main_ms,
-                        })
-                        .collect(),
-                    last: suite.last.as_ref().map(|test| crate::proto::FinalTest {
-                        name: test.name.clone(),
-                        alone_ms: test.alone_ms,
-                    }),
-                })
-                .collect(),
-        });
+                            alone_ms: test.alone_ms,
+                        }),
+                    })
+                    .collect(),
+                junit,
+            });
         Ok(tonic::Response::new(crate::proto::GetJobTestTimingsResponse { report }))
     }
 
@@ -4368,6 +4383,54 @@ async fn drain_log_pages(
         }
     }
     true
+}
+
+fn proto_junit_test_report(
+    report: features::junit::JunitTestReport,
+) -> crate::proto::JunitTestReport {
+    crate::proto::JunitTestReport {
+        passed: report.passed,
+        failed: report.failed,
+        errored: report.errored,
+        skipped: report.skipped,
+        duration_ms: report.duration_ms,
+        suites: report
+            .suites
+            .into_iter()
+            .map(|suite| crate::proto::JunitSuiteSummary {
+                name: suite.name,
+                passed: suite.passed,
+                failed: suite.failed,
+                errored: suite.errored,
+                skipped: suite.skipped,
+                duration_ms: suite.duration_ms,
+            })
+            .collect(),
+        failures: report
+            .failures
+            .into_iter()
+            .map(|failure| crate::proto::JunitTestFailure {
+                suite: failure.suite,
+                classname: failure.classname,
+                name: failure.name,
+                kind: match failure.kind {
+                    features::junit::JunitFailureKind::Failure => {
+                        crate::proto::JunitFailureKind::Failure.into()
+                    },
+                    features::junit::JunitFailureKind::Error => {
+                        crate::proto::JunitFailureKind::Error.into()
+                    },
+                },
+                duration_ms: failure.duration_ms,
+                message: failure.message,
+                trace: failure.trace,
+                trace_truncated: failure.trace_truncated,
+                artifact_public_id: failure.artifact_public_id,
+            })
+            .collect(),
+        truncated_failures: report.truncated_failures,
+        warnings: report.warnings,
+    }
 }
 
 #[cfg(test)]

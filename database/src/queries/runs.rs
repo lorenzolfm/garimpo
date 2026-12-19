@@ -885,11 +885,12 @@ pub async fn list_retention_artifacts(
 ) -> Result<Vec<JobArtifactRow>, crate::Error> {
     crate::schema::job_artifacts::table
         .filter(
-            crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::MutationReport).or(
-                crate::schema::job_artifacts::kind
+            crate::schema::job_artifacts::kind
+                .eq(crate::types::ArtifactKind::MutationReport)
+                .or(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::JunitReport))
+                .or(crate::schema::job_artifacts::kind
                     .eq(crate::types::ArtifactKind::Crash)
-                    .and(crate::schema::job_artifacts::acknowledged_at.is_not_null()),
-            ),
+                    .and(crate::schema::job_artifacts::acknowledged_at.is_not_null())),
         )
         .order((
             crate::schema::job_artifacts::created_at.asc(),
