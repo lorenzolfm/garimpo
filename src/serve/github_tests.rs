@@ -134,6 +134,7 @@ struct MockGithubState {
     fail_first_clone_token: std::sync::atomic::AtomicBool,
     fail_first_contents_fetch: std::sync::atomic::AtomicBool,
     fail_first_in_progress: std::sync::atomic::AtomicBool,
+    reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
 }
@@ -161,6 +162,7 @@ impl MockGithubState {
             fail_first_clone_token: std::sync::atomic::AtomicBool::new(false),
             fail_first_contents_fetch: std::sync::atomic::AtomicBool::new(false),
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
+            reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
             verifier,
         })
@@ -475,6 +477,15 @@ async fn mock_github_handler(
             return (
                 axum::http::StatusCode::BAD_GATEWAY,
                 axum::Json(serde_json::json!({ "message": "transient in_progress 502" })),
+            )
+                .into_response();
+        }
+        if parsed["output"].get("annotations").is_some()
+            && state.reject_annotations.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return (
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                axum::Json(serde_json::json!({ "message": "invalid annotations" })),
             )
                 .into_response();
         }
@@ -7339,4 +7350,62 @@ async fn completed_job_check_run_batches_annotations_in_50s_and_omits_when_empty
         .collect();
     assert_eq!(empty_completed.len(), 1);
     assert!(empty_completed[0].body["output"].get("annotations").is_none());
+}
+
+#[tokio::test]
+async fn completed_job_check_run_is_reported_without_annotations_github_rejects() {
+    let harness = WalkingHarness::start(false).await;
+    harness.mock_state.reject_annotations.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (mut control, mut worker, bearer) = setup_push_worker(&harness).await;
+
+    let accepted = push_commit(&harness, "main", &"f".repeat(40)).await;
+    let job_id = accepted["job_id"].as_i64().unwrap();
+    let job_check_id = wait_for_job_check_run_id(&mut control, accepted_run_id(&accepted)).await;
+    let job_check_path = format!("/repos/lorenzolfm/garimpo/check-runs/{job_check_id}");
+    let lease = wait_for_lease(&mut worker, &bearer).await.unwrap();
+    start_push_job(&mut worker, &bearer, job_id, lease.lease_id).await;
+
+    let summary_json = serde_json::json!({
+        "annotations": [{
+            "path": "src/lib.rs",
+            "start_line": 1,
+            "end_line": 1,
+            "annotation_level": "failure",
+            "message": "rejected",
+        }],
+    })
+    .to_string();
+    worker
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id,
+                lease_id: lease.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                    crate::proto::JobFailedInput { exit_code: Some(1), summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: Some(summary_json),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let delivered = harness.mock_state.recorded().await.iter().any(|req| {
+                req.method == "PATCH"
+                    && req.path == job_check_path
+                    && req.body["status"] == "completed"
+                    && req.body["conclusion"] == "failure"
+                    && req.body["output"].get("annotations").is_none()
+            });
+            if delivered {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the completed check run was reported without annotations");
 }

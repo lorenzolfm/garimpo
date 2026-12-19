@@ -18,6 +18,16 @@ pub enum AnnotationLevel {
     Failure,
 }
 
+impl AnnotationLevel {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Failure => 0,
+            Self::Warning => 1,
+            Self::Notice => 2,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct DiagnosticAnnotation {
     pub path: String,
@@ -42,47 +52,55 @@ pub fn extract_annotations(
         return Vec::new();
     }
     let masked_first = masker.mask_str(raw_logs);
-    let cleaned = crate::secrets::strip_ansi(&masked_first);
+    let mut cleaned = crate::secrets::strip_ansi(&masked_first);
+    cleaned.retain(is_log_text);
     let sanitized = masker.mask_str(&cleaned);
 
     let mut results = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut pending_rustc: Option<(AnnotationLevel, String, Option<String>)> = None;
+    let mut pending_rustc = std::collections::HashMap::new();
 
     for raw_line in sanitized.lines() {
-        if results.len() >= ANNOTATIONS_MAX {
-            break;
-        }
-        let line = raw_line.trim_end_matches('\r');
-        if let Some(annotation) = parse_workflow_command(line) {
-            pending_rustc = None;
-            if seen.insert(annotation.clone()) {
-                results.push(annotation);
-            }
-            continue;
-        }
-        if let Some((level, message, title)) = pending_rustc.take()
-            && let Some(annotation) =
-                parse_rustc_location_line(line, level, &message, title.as_deref())
-        {
-            if seen.insert(annotation.clone()) {
-                results.push(annotation);
-            }
-            continue;
-        }
-        if let Some(header) = parse_rustc_header(line) {
-            pending_rustc = Some(header);
-            continue;
-        }
-        if let Some(annotation) = parse_compiler_line(line)
+        let (source, line) = split_nix_log_prefix(raw_line.trim_end_matches('\r'));
+        let header = pending_rustc.remove(source);
+        let annotation = if let Some(annotation) = parse_workflow_command(line, masker) {
+            Some(annotation)
+        } else if let Some(annotation) = header.and_then(|(level, message, title)| {
+            parse_rustc_location_line(line, level, message, title)
+        }) {
+            Some(annotation)
+        } else if let Some(next_header) = parse_rustc_header(line) {
+            pending_rustc.insert(source, next_header);
+            None
+        } else {
+            parse_compiler_line(line)
+        };
+        if let Some(annotation) = annotation
             && seen.insert(annotation.clone())
         {
             results.push(annotation);
         }
     }
 
-    assert!(results.len() <= ANNOTATIONS_MAX);
+    results.sort_by_key(|annotation| annotation.annotation_level.rank());
+    results.truncate(ANNOTATIONS_MAX);
     results
+}
+
+fn is_log_text(character: char) -> bool {
+    !character.is_control() || matches!(character, '\n' | '\r' | '\t')
+}
+
+fn split_nix_log_prefix(line: &str) -> (&str, &str) {
+    let Some((name, rest)) = line.trim_start().split_once("> ") else {
+        return ("", line);
+    };
+    let is_store_name =
+        name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"+-._?=".contains(&byte));
+    if !is_store_name || name.starts_with('-') {
+        return ("", line);
+    }
+    (name, rest)
 }
 
 #[must_use]
@@ -207,81 +225,30 @@ fn build_annotation(
     })
 }
 
-fn unescape_workflow_data(input: &str) -> String {
+const WORKFLOW_DATA_ESCAPES: &[(&str, char)] = &[("25", '%'), ("0A", '\n'), ("0D", '\r')];
+const WORKFLOW_PROPERTY_ESCAPES: &[(&str, char)] =
+    &[("25", '%'), ("0A", '\n'), ("0D", '\r'), ("3A", ':'), ("2C", ',')];
+
+fn unescape_workflow(input: &str, escapes: &[(&str, char)]) -> String {
     let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let code = &input[index..index + 3];
-            if code.eq_ignore_ascii_case("%25") {
-                out.push('%');
-                index += 3;
-                continue;
-            }
-            if code.eq_ignore_ascii_case("%0A") {
-                out.push('\n');
-                index += 3;
-                continue;
-            }
-            if code.eq_ignore_ascii_case("%0D") {
-                out.push('\r');
-                index += 3;
-                continue;
-            }
-        }
-        let Some(ch) = input[index..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        index += ch.len_utf8();
+    let mut parts = input.split('%');
+    out.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let decoded = escapes.iter().find_map(|&(code, character)| {
+            let head = part.get(..code.len())?;
+            head.eq_ignore_ascii_case(code).then(|| (character, &part[code.len()..]))
+        });
+        let (character, rest) = decoded.unwrap_or(('%', part));
+        out.push(character);
+        out.push_str(rest);
     }
     out
 }
 
-fn unescape_workflow_property(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let code = &input[index..index + 3];
-            if code.eq_ignore_ascii_case("%25") {
-                out.push('%');
-                index += 3;
-                continue;
-            }
-            if code.eq_ignore_ascii_case("%0A") {
-                out.push('\n');
-                index += 3;
-                continue;
-            }
-            if code.eq_ignore_ascii_case("%0D") {
-                out.push('\r');
-                index += 3;
-                continue;
-            }
-            if code.eq_ignore_ascii_case("%3A") {
-                out.push(':');
-                index += 3;
-                continue;
-            }
-            if code.eq_ignore_ascii_case("%2C") {
-                out.push(',');
-                index += 3;
-                continue;
-            }
-        }
-        let Some(ch) = input[index..].chars().next() else {
-            break;
-        };
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
-}
-
-fn parse_workflow_command(line: &str) -> Option<DiagnosticAnnotation> {
+fn parse_workflow_command(
+    line: &str,
+    masker: &crate::secrets::SecretMasker,
+) -> Option<DiagnosticAnnotation> {
     let trimmed = line.trim_start();
     let rest = trimmed.strip_prefix("::")?;
     let (header, raw_message) = rest.split_once("::")?;
@@ -309,7 +276,8 @@ fn parse_workflow_command(line: &str) -> Option<DiagnosticAnnotation> {
                 continue;
             };
             let key = key.trim();
-            let value = unescape_workflow_property(value.trim());
+            let value =
+                masker.mask_str(&unescape_workflow(value.trim(), WORKFLOW_PROPERTY_ESCAPES));
             match key {
                 "file" => file = Some(value),
                 "line" => line_num = value.parse::<u32>().ok(),
@@ -325,11 +293,11 @@ fn parse_workflow_command(line: &str) -> Option<DiagnosticAnnotation> {
     let path = file?;
     let start_line = line_num?;
     let end_line = end_line.unwrap_or(start_line);
-    let message = unescape_workflow_data(raw_message);
+    let message = masker.mask_str(&unescape_workflow(raw_message, WORKFLOW_DATA_ESCAPES));
     build_annotation(&path, start_line, end_line, col, end_col, level, &message, title.as_deref())
 }
 
-fn parse_rustc_header(line: &str) -> Option<(AnnotationLevel, String, Option<String>)> {
+fn parse_rustc_header(line: &str) -> Option<(AnnotationLevel, &str, Option<&str>)> {
     let trimmed = line.trim_start();
     let (level, after_prefix) = if let Some(rest) = trimmed.strip_prefix("error") {
         (AnnotationLevel::Failure, rest)
@@ -341,7 +309,7 @@ fn parse_rustc_header(line: &str) -> Option<(AnnotationLevel, String, Option<Str
     let (title, message) = if let Some(rest) = after_prefix.strip_prefix('[') {
         let (code, tail) = rest.split_once("]: ")?;
         let code = code.trim();
-        let title = if code.is_empty() { None } else { Some(code.to_owned()) };
+        let title = (!code.is_empty()).then_some(code);
         (title, tail)
     } else {
         let tail = after_prefix.strip_prefix(": ")?;
@@ -352,7 +320,7 @@ fn parse_rustc_header(line: &str) -> Option<(AnnotationLevel, String, Option<Str
     if message.is_empty() {
         return None;
     }
-    Some((level, message.to_owned(), title))
+    Some((level, message, title))
 }
 
 fn parse_rustc_location_line(
@@ -381,8 +349,17 @@ fn parse_compiler_line(line: &str) -> Option<DiagnosticAnnotation> {
     let trimmed = line.trim_start();
     let (loc_part, rest) = trimmed.split_once(": ")?;
     let (path, line_num, col) = parse_location_spec(loc_part)?;
+    if !is_compiler_path(path) {
+        return None;
+    }
     let (level, title, message) = parse_severity_and_message(rest)?;
     build_annotation(path, line_num, line_num, col, None, level, message, title)
+}
+
+fn is_compiler_path(path: &str) -> bool {
+    let is_number_like =
+        path.starts_with(|first: char| first.is_ascii_digit()) && !path.contains(['/', '\\']);
+    !is_number_like && !path.contains(char::is_whitespace)
 }
 
 fn parse_severity_and_message(rest: &str) -> Option<(AnnotationLevel, Option<&str>, &str)> {
@@ -509,19 +486,19 @@ scripts/check.sh:7: note: consider quoting\n\
         assert_eq!(annotations[0].title.as_deref(), Some("E0308"));
         assert_eq!(annotations[0].message, "mismatched types");
 
-        assert_eq!(annotations[1].path, "worker/src/step.rs");
-        assert_eq!(annotations[1].start_line, 108);
-        assert_eq!(annotations[1].annotation_level, crate::annotations::AnnotationLevel::Warning);
-        assert_eq!(annotations[1].message, "unused variable: `foo`");
-
-        assert_eq!(annotations[2].path, "src/main.c");
-        assert_eq!(annotations[2].start_line, 15);
-        assert_eq!(annotations[2].start_column, Some(3));
+        assert_eq!(annotations[2].path, "worker/src/step.rs");
+        assert_eq!(annotations[2].start_line, 108);
         assert_eq!(annotations[2].annotation_level, crate::annotations::AnnotationLevel::Warning);
+        assert_eq!(annotations[2].message, "unused variable: `foo`");
 
-        assert_eq!(annotations[3].path, "src/app.ts");
-        assert_eq!(annotations[3].title.as_deref(), Some("TS2322"));
-        assert_eq!(annotations[3].annotation_level, crate::annotations::AnnotationLevel::Failure);
+        assert_eq!(annotations[3].path, "src/main.c");
+        assert_eq!(annotations[3].start_line, 15);
+        assert_eq!(annotations[3].start_column, Some(3));
+        assert_eq!(annotations[3].annotation_level, crate::annotations::AnnotationLevel::Warning);
+
+        assert_eq!(annotations[1].path, "src/app.ts");
+        assert_eq!(annotations[1].title.as_deref(), Some("TS2322"));
+        assert_eq!(annotations[1].annotation_level, crate::annotations::AnnotationLevel::Failure);
 
         assert_eq!(annotations[4].path, "scripts/check.sh");
         assert_eq!(annotations[4].start_line, 7);
@@ -587,5 +564,83 @@ scripts/check.sh:7: note: consider quoting\n\
         let arr = parsed["annotations"].as_array().unwrap();
         assert_ne!(arr.len(), 0);
         assert!(arr.len() <= crate::annotations::ANNOTATIONS_MAX);
+    }
+
+    #[test]
+    fn keeps_multibyte_text_after_percent_signs_and_drops_nul_bytes() {
+        let logs = "::error file=src/a.rs,line=1,title=50%a\u{e9}::100%\u{20ac} \0done 5%\n";
+        let annotations =
+            crate::annotations::extract_annotations(logs, &crate::secrets::SecretMasker::empty());
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].title.as_deref(), Some("50%a\u{e9}"));
+        assert_eq!(annotations[0].message, "100%\u{20ac} done 5%");
+    }
+
+    #[test]
+    fn masks_secrets_revealed_by_unescaping() {
+        let secret = crate::secrets::SecretValue::new("pa%ss:word,123");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+        let logs = "::error file=src/a.rs,line=1,title=pa%25ss%3Aword%2C123::pa%25ss:word,123\n";
+        let annotations = crate::annotations::extract_annotations(logs, &masker);
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].title.as_deref(), Some("[REDACTED]"));
+        assert_eq!(annotations[0].message, "[REDACTED]");
+    }
+
+    #[test]
+    fn parses_interleaved_nix_build_logs_and_deduplicates_the_failure_excerpt() {
+        let logs = "\
+\x1b[2mgarimpo-clippy> \x1b[0merror[E0308]: mismatched types\n\
+other> error: something else\n\
+garimpo-clippy>   --> src/lib.rs:4:2\n\
+other>   --> src/other.rs:8:1\n\
+other> src/main.c:15:3: warning: implicit declaration\n\
+error: Cannot build '/nix/store/abc-garimpo-clippy.drv'.\n\
+       Last 2 log lines:\n\
+       > error[E0308]: mismatched types\n\
+       >   --> src/lib.rs:4:2\n";
+        let annotations =
+            crate::annotations::extract_annotations(logs, &crate::secrets::SecretMasker::empty());
+        let found: Vec<(&str, u32, &str)> = annotations
+            .iter()
+            .map(|item| (item.path.as_str(), item.start_line, item.message.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("src/lib.rs", 4, "mismatched types"),
+                ("src/other.rs", 8, "something else"),
+                ("src/main.c", 15, "implicit declaration"),
+            ]
+        );
+    }
+
+    #[test]
+    fn ignores_timestamps_and_addresses_that_look_like_locations() {
+        let logs = "\
+12:34:56: error: clock\n\
+2026-12-18 12:34:56: error: date\n\
+2026-12-18T12:34:56: error: timestamp\n\
+127.0.0.1:8080: error: address\n\
+Makefile:3: error: real\n";
+        let annotations =
+            crate::annotations::extract_annotations(logs, &crate::secrets::SecretMasker::empty());
+        assert_eq!(annotations.len(), 1);
+        assert_eq!(annotations[0].path, "Makefile");
+    }
+
+    #[test]
+    fn keeps_failures_when_warnings_exceed_the_cap() {
+        let mut logs = String::new();
+        for line_num in 1..=150_u32 {
+            let line = format!("src/noisy.c:{line_num}: warning: noise\n");
+            logs.push_str(&line);
+        }
+        logs.push_str("src/broken.c:9: error: broken\n");
+        let annotations =
+            crate::annotations::extract_annotations(&logs, &crate::secrets::SecretMasker::empty());
+        assert_eq!(annotations.len(), crate::annotations::ANNOTATIONS_MAX);
+        assert_eq!(annotations[0].path, "src/broken.c");
+        assert_eq!(annotations[1].start_line, 1);
     }
 }

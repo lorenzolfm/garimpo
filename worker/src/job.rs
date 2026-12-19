@@ -3877,21 +3877,26 @@ async fn execute_step(
     (ending, stats)
 }
 
+fn whole_tail_lines(tail: &[u8]) -> &[u8] {
+    if tail.len() < crate::process::STDERR_TAIL_BYTES_MAX {
+        return tail;
+    }
+    tail.iter().position(|&byte| byte == b'\n').map_or(&[], |newline| &tail[newline + 1..])
+}
+
 fn annotations_summary_json_from_tails(
     stdout_tail: &[u8],
     stderr_tail: &[u8],
     masker: &crate::secrets::SecretMasker,
 ) -> Option<String> {
-    let mut combined = String::with_capacity(stdout_tail.len() + stderr_tail.len() + 1);
-    if !stdout_tail.is_empty() {
-        combined.push_str(&String::from_utf8_lossy(stdout_tail));
+    let stdout_lines = whole_tail_lines(stdout_tail);
+    let stderr_lines = whole_tail_lines(stderr_tail);
+    let mut combined = String::with_capacity(stdout_lines.len() + stderr_lines.len() + 1);
+    combined.push_str(&String::from_utf8_lossy(stdout_lines));
+    if !combined.is_empty() && !combined.ends_with('\n') {
+        combined.push('\n');
     }
-    if !stderr_tail.is_empty() {
-        if !combined.is_empty() && !combined.ends_with('\n') {
-            combined.push('\n');
-        }
-        combined.push_str(&String::from_utf8_lossy(stderr_tail));
-    }
+    combined.push_str(&String::from_utf8_lossy(stderr_lines));
     let annotations = crate::annotations::extract_annotations(&combined, masker);
     crate::annotations::build_annotations_summary_json(&annotations)
 }
@@ -8527,12 +8532,25 @@ command = \"true\"
         let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
         let items = parsed["annotations"].as_array().unwrap();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0]["path"], "src/lib.rs");
-        assert_eq!(items[0]["annotation_level"], "warning");
-        assert_eq!(items[1]["path"], "src/main.rs");
-        assert_eq!(items[1]["annotation_level"], "failure");
+        assert_eq!(items[0]["path"], "src/main.rs");
+        assert_eq!(items[0]["annotation_level"], "failure");
+        assert_eq!(items[1]["path"], "src/lib.rs");
+        assert_eq!(items[1]["annotation_level"], "warning");
 
         let empty = crate::job::annotations_summary_json_from_tails(b"all good\n", b"", &masker);
         assert!(empty.is_none());
+    }
+
+    #[test]
+    fn annotations_summary_json_from_tails_skips_the_cut_first_line_of_a_full_tail() {
+        let mut tail = b"rc/cut.rs:1:1: error: cut\nsrc/whole.rs:2:1: error: whole\n".to_vec();
+        tail.resize(crate::process::STDERR_TAIL_BYTES_MAX, b'x');
+        let masker = crate::secrets::SecretMasker::empty();
+        let json = crate::job::annotations_summary_json_from_tails(b"", &tail, &masker)
+            .expect("annotations summary_json");
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let items = parsed["annotations"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["path"], "src/whole.rs");
     }
 }
