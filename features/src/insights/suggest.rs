@@ -1,6 +1,7 @@
 mod cargo;
 mod derivations;
 mod fleet;
+pub(crate) mod fuzzing;
 mod holds;
 mod recheck;
 
@@ -8,6 +9,7 @@ pub use derivations::BuildLog;
 pub use derivations::BuildScan;
 pub use derivations::Derivation;
 pub use derivations::DerivationBuild;
+pub use fuzzing::NoWorkRuns;
 pub use holds::CompletedRun;
 pub use holds::FinishedJob;
 
@@ -61,6 +63,8 @@ pub struct FuzzTargetRunStats {
     pub target_name: String,
     pub total_runs: u32,
     pub crashed_runs: u32,
+    pub no_work_runs: u32,
+    pub latest_no_work: fuzzing::NoWorkRuns,
     pub latest_execs_per_sec: Option<u64>,
     pub previous_execs_per_sec: Option<u64>,
     pub stagnant_runs: u32,
@@ -497,6 +501,7 @@ fn is_trace_finding(finding: &SentinelFindingSignal) -> bool {
 }
 
 fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
+    fuzzing::suggest_no_work(inputs, out);
     let kind = database::types::insights::InsightSignalKind::Fuzz;
     for crash in &inputs.fuzz_crashes {
         let fp = sanitize_fingerprint("fuzz:crash", &crash.signature);
@@ -596,7 +601,7 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                 / f64::from(target_stats.total_runs))
             .clamp(0.0, 1.0);
             if crash_rate >= FUZZ_CRASH_RATE_THRESHOLD {
-                let fp = sanitize_fingerprint("fuzz:crash-rate", &target_stats.target_name);
+                let fp = fuzzing::crash_rate_fingerprint(&target_stats.target_name);
                 let metric = database::types::insights::InsightMetric::FailureRate;
                 let scope = check_or_project_scope(&format!("fuzz:{}", target_stats.target_name));
                 let target = database::types::insights::InsightTarget::try_new(metric, scope)
@@ -660,7 +665,7 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                         target_stats.target_name
                     )),
                     summary: make_summary(&format!(
-                        "{} failed {}/{} recent fuzz runs.",
+                        "{} crashed in {}/{} recent fuzz runs.",
                         target_stats.target_name,
                         target_stats.crashed_runs,
                         target_stats.total_runs
@@ -2429,39 +2434,22 @@ async fn collect_project_inputs(
     }
     let fuzz_crashes: Vec<FuzzCrashSignal> = crash_groups.into_values().collect();
 
+    let runs_by_target: Vec<_> = targets
+        .iter()
+        .filter(|target| target.kind == database::types::JobKind::Fuzz)
+        .map(|target| (target, fuzzing::finished_runs(&fuzz_jobs, target)))
+        .filter(|(_, matching)| !matching.is_empty())
+        .collect();
+    let sampled: Vec<_> =
+        runs_by_target.iter().flat_map(|(_, matching)| matching.iter().copied()).collect();
+    let results_by_job = fuzzing::load_results(connection, &sampled).await?;
+
     let mut fuzz_targets = Vec::new();
-    for target in targets.iter().filter(|t| t.kind == database::types::JobKind::Fuzz) {
-        let matching: Vec<&database::queries::runs::JobRow> = fuzz_jobs
-            .iter()
-            .filter(|job| {
-                matches!(
-                    job.state,
-                    database::types::JobState::Succeeded
-                        | database::types::JobState::Crashed
-                        | database::types::JobState::TimedOut
-                        | database::types::JobState::Failed
-                ) && (job.target_id == Some(target.id)
-                    || job.name.as_str().strip_prefix("fuzz:").unwrap_or(&job.name)
-                        == target.name.as_str())
-            })
-            .take(10)
-            .collect();
-        if matching.is_empty() {
-            continue;
-        }
+    for (target, matching) in runs_by_target {
+        let results: Vec<_> =
+            matching.iter().filter_map(|job| results_by_job.get(&job.id).copied()).collect();
+        assert_eq!(results.len(), matching.len());
         let total_runs = u32::try_from(matching.len()).unwrap_or(u32::MAX);
-        let crashed_runs = u32::try_from(
-            matching
-                .iter()
-                .filter(|job| {
-                    matches!(
-                        job.state,
-                        database::types::JobState::Crashed | database::types::JobState::TimedOut
-                    )
-                })
-                .count(),
-        )
-        .unwrap_or(u32::MAX);
         let latest = matching[0];
         let latest_execs_per_sec = latest.summary_json["execs_per_sec"].as_u64();
         let previous_execs_per_sec =
@@ -2483,7 +2471,13 @@ async fn collect_project_inputs(
         fuzz_targets.push(FuzzTargetRunStats {
             target_name: target.name.clone().into_string(),
             total_runs,
-            crashed_runs,
+            crashed_runs: fuzzing::crashed_runs(&results),
+            no_work_runs: fuzzing::no_work_runs(&results),
+            latest_no_work: if target.enabled {
+                fuzzing::latest_no_work(&results)
+            } else {
+                fuzzing::NoWorkRuns::default()
+            },
             latest_execs_per_sec,
             previous_execs_per_sec,
             stagnant_runs,
@@ -2908,6 +2902,8 @@ mod tests {
                 target_name: "seal_open".to_owned(),
                 total_runs: 5,
                 crashed_runs: 2,
+                no_work_runs: 0,
+                latest_no_work: super::fuzzing::NoWorkRuns::default(),
                 latest_execs_per_sec: Some(400),
                 previous_execs_per_sec: Some(1000),
                 stagnant_runs: 4,

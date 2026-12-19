@@ -1,0 +1,367 @@
+const RUNS_PER_TARGET_MAX: usize = 10;
+const CRASH_RATE_PREFIX: &str = "fuzz:crash-rate";
+const NO_WORK: &str = "fuzz:no-work";
+const NO_WORK_MIN_RUNS: u32 = 3;
+const NO_WORK_NAMED_MAX: usize = 3;
+const CRASHES_UNCONFIRMED: &str = "Recent runs of this fuzz target no longer confirm the crash \
+                                   rate. A run that timed out without a crash does not count.";
+const WORK_RESUMED: &str = "Recent fuzz runs no longer confirm that a target does no work.";
+const FINISHED: [database::types::JobState; 4] = [
+    database::types::JobState::Succeeded,
+    database::types::JobState::Crashed,
+    database::types::JobState::TimedOut,
+    database::types::JobState::Failed,
+];
+const _: () = assert!(RUNS_PER_TARGET_MAX >= 3);
+const _: () = assert!(NO_WORK_NAMED_MAX > 0);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NoWorkRuns {
+    pub timed_out: u32,
+    pub failed: u32,
+}
+
+impl NoWorkRuns {
+    const fn total(self) -> u32 {
+        self.timed_out.saturating_add(self.failed)
+    }
+
+    fn describe(self) -> String {
+        match (self.timed_out, self.failed) {
+            (timed_out, 0) => format!("{timed_out} timed out"),
+            (0, failed) => format!("{failed} failed"),
+            (timed_out, failed) => format!("{timed_out} timed out, {failed} failed"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RunResult {
+    Crashed,
+    TimedOutWithoutWork,
+    FailedWithoutWork,
+    Other,
+}
+
+impl RunResult {
+    fn of(state: database::types::JobState, metrics: &crate::fuzz::FuzzMetrics) -> Self {
+        assert!(FINISHED.contains(&state));
+        if state == database::types::JobState::Crashed || metrics.crashes_found > 0 {
+            return Self::Crashed;
+        }
+        if metrics.executions.unwrap_or(0) > 0 {
+            return Self::Other;
+        }
+        if state == database::types::JobState::TimedOut {
+            return Self::TimedOutWithoutWork;
+        }
+        if state == database::types::JobState::Failed {
+            return Self::FailedWithoutWork;
+        }
+        Self::Other
+    }
+
+    const fn did_no_work(self) -> bool {
+        matches!(self, Self::TimedOutWithoutWork | Self::FailedWithoutWork)
+    }
+}
+
+fn count(runs: usize) -> u32 {
+    u32::try_from(runs).unwrap_or(u32::MAX)
+}
+
+pub(super) fn crashed_runs(results: &[RunResult]) -> u32 {
+    count(results.iter().filter(|result| **result == RunResult::Crashed).count())
+}
+
+pub(super) fn no_work_runs(results: &[RunResult]) -> u32 {
+    count(results.iter().filter(|result| result.did_no_work()).count())
+}
+
+pub(super) fn latest_no_work(results: &[RunResult]) -> NoWorkRuns {
+    let mut runs = NoWorkRuns::default();
+    for result in results {
+        match result {
+            RunResult::TimedOutWithoutWork => runs.timed_out += 1,
+            RunResult::FailedWithoutWork => runs.failed += 1,
+            RunResult::Crashed | RunResult::Other => break,
+        }
+    }
+    runs
+}
+
+fn target_of(name: &str) -> &str {
+    name.strip_prefix("fuzz:").unwrap_or(name)
+}
+
+pub(super) fn finished_runs<'jobs>(
+    jobs: &'jobs [database::queries::runs::JobRow],
+    target: &database::queries::projects::TargetRow,
+) -> Vec<&'jobs database::queries::runs::JobRow> {
+    jobs.iter()
+        .filter(|job| {
+            FINISHED.contains(&job.state)
+                && (job.target_id == Some(target.id)
+                    || target_of(job.name.as_str()) == target.name.as_str())
+        })
+        .take(RUNS_PER_TARGET_MAX)
+        .collect()
+}
+
+pub(super) async fn load_results(
+    connection: &mut database::ReadConnection<'_>,
+    jobs: &[&database::queries::runs::JobRow],
+) -> Result<std::collections::BTreeMap<database::types::JobId, RunResult>, database::Error> {
+    let ids: Vec<_> = jobs
+        .iter()
+        .map(|job| job.id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let artifacts = database::queries::fuzz::list_artifacts_for_jobs(connection, &ids).await?;
+    let mut by_job = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for artifact in &artifacts {
+        by_job.entry(artifact.job_id).or_default().push(artifact);
+    }
+    Ok(jobs
+        .iter()
+        .map(|job| {
+            let artifacts = by_job.get(&job.id).map_or(&[][..], Vec::as_slice);
+            let metrics = crate::fuzz::extract_fuzz_metrics(job, artifacts);
+            (job.id, RunResult::of(job.state, &metrics))
+        })
+        .collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FuzzCard {
+    CrashRate,
+    NoWork,
+}
+
+impl FuzzCard {
+    pub(crate) fn of(fingerprint: &database::types::insights::InsightFingerprint) -> Option<Self> {
+        if fingerprint.as_str() == NO_WORK {
+            return Some(Self::NoWork);
+        }
+        fingerprint
+            .as_str()
+            .strip_prefix(CRASH_RATE_PREFIX)
+            .is_some_and(|rest| rest.starts_with(':'))
+            .then_some(Self::CrashRate)
+    }
+
+    const fn counts(self, result: RunResult) -> bool {
+        match self {
+            Self::CrashRate => matches!(result, RunResult::Crashed),
+            Self::NoWork => result.did_no_work(),
+        }
+    }
+}
+
+pub(super) fn crash_rate_fingerprint(
+    target: &str,
+) -> database::types::insights::InsightFingerprint {
+    crate::insights::suggest::sanitize_fingerprint(CRASH_RATE_PREFIX, target)
+}
+
+pub(crate) async fn measure(
+    connection: &mut database::ReadConnection<'_>,
+    project_id: database::types::ProjectId,
+    card: FuzzCard,
+    target: &database::types::insights::InsightTarget,
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+) -> Result<crate::performance::TargetMeasurement, database::Error> {
+    assert!(window_end >= window_start);
+    let jobs = database::queries::fuzz::list_fuzz_jobs_for_project(connection, project_id).await?;
+    let in_scope: Vec<_> = jobs
+        .iter()
+        .filter(|job| {
+            FINISHED.contains(&job.state)
+                && job.finished_at.is_some_and(|at| at >= window_start && at < window_end)
+                && match target.scope() {
+                    database::types::insights::InsightScope::Check(check) => {
+                        target_of(job.name.as_str()) == target_of(check.as_str())
+                    },
+                    database::types::insights::InsightScope::Project
+                    | database::types::insights::InsightScope::Machine(_) => true,
+                }
+        })
+        .collect();
+    let results = load_results(connection, &in_scope).await?;
+    if results.is_empty() {
+        return Ok(crate::performance::TargetMeasurement::NoSamples);
+    }
+    let total = count(results.len());
+    let counted = count(results.values().filter(|result| card.counts(**result)).count());
+    let value = database::types::insights::MetricValue::try_new(
+        target.metric(),
+        f64::from(counted) / f64::from(total),
+    )
+    .unwrap_or_else(|_| unreachable!("a share of runs is a valid ratio"));
+    Ok(crate::performance::TargetMeasurement::Measured {
+        value,
+        sample_count: crate::insights::suggest::make_sample_count(total),
+    })
+}
+
+pub(super) fn judge(
+    inputs: &crate::insights::suggest::SuggestionInputs,
+    confirmed: &crate::insights::suggest::recheck::Confirmed,
+    card: &database::queries::insights::OpenSuggestion,
+) -> Option<database::queries::insights::RecheckVerdict> {
+    let kind = FuzzCard::of(&card.fingerprint)?;
+    if confirmed.contains(&card.fingerprint) {
+        return Some(database::queries::insights::RecheckVerdict::Confirmed);
+    }
+    let (holds_evidence, reason) = match kind {
+        FuzzCard::CrashRate => (
+            inputs
+                .fuzz_targets
+                .iter()
+                .find(|stats| crash_rate_fingerprint(&stats.target_name) == card.fingerprint)
+                .is_some_and(|stats| {
+                    stats.crashed_runs == 0
+                        || stats.total_runs >= crate::insights::suggest::FUZZ_CRASH_RATE_MIN_RUNS
+                }),
+            CRASHES_UNCONFIRMED,
+        ),
+        FuzzCard::NoWork => (
+            inputs.fuzz_targets.iter().any(|stats| stats.total_runs >= NO_WORK_MIN_RUNS),
+            WORK_RESUMED,
+        ),
+    };
+    Some(if holds_evidence {
+        database::queries::insights::RecheckVerdict::Expire(reason)
+    } else {
+        database::queries::insights::RecheckVerdict::Unverified(
+            "Too few finished fuzz runs to check this card against.".to_owned(),
+        )
+    })
+}
+
+pub(super) fn suggest_no_work(
+    inputs: &crate::insights::suggest::SuggestionInputs,
+    out: &mut Vec<crate::insights::suggest::SuggestedInsight>,
+) {
+    let idle: Vec<_> = inputs
+        .fuzz_targets
+        .iter()
+        .filter(|stats| stats.latest_no_work.total() >= NO_WORK_MIN_RUNS)
+        .collect();
+    let Some(first) = idle.first() else {
+        return;
+    };
+    let kind = database::types::insights::InsightSignalKind::Fuzz;
+    let metric = database::types::insights::InsightMetric::FailureRate;
+    let runs = idle.iter().fold(NoWorkRuns::default(), |sum, stats| NoWorkRuns {
+        timed_out: sum.timed_out.saturating_add(stats.latest_no_work.timed_out),
+        failed: sum.failed.saturating_add(stats.latest_no_work.failed),
+    });
+    let sampled = inputs
+        .fuzz_targets
+        .iter()
+        .fold(0_u32, |sum, stats| sum.saturating_add(stats.total_runs))
+        .max(1);
+    let no_work =
+        inputs.fuzz_targets.iter().fold(0_u32, |sum, stats| sum.saturating_add(stats.no_work_runs));
+    let share = (f64::from(no_work) / f64::from(sampled)).clamp(0.0, 1.0);
+
+    let (subject, title) = if idle.len() == 1 {
+        let name = &first.target_name;
+        (format!("Fuzz target {name}"), format!("Fuzz target {name} does no work"))
+    } else {
+        let mut names: Vec<_> =
+            idle.iter().take(NO_WORK_NAMED_MAX).map(|stats| stats.target_name.as_str()).collect();
+        let rest = idle.len() - names.len();
+        let more = format!("{rest} more");
+        if rest > 0 {
+            names.push(&more);
+        }
+        (
+            format!("{} fuzz targets ({})", idle.len(), names.join(", ")),
+            format!("{} fuzz targets do no work", idle.len()),
+        )
+    };
+    let ended = runs.describe();
+    let finding =
+        format!("{subject} recorded no executions in the latest {} runs: {ended}.", runs.total());
+
+    let shown = database::types::insights::INSIGHT_EVIDENCE_DETAILS_MAX;
+    let listed = if idle.len() > shown { shown - 1 } else { idle.len() };
+    let mut details: Vec<_> = idle
+        .iter()
+        .take(listed)
+        .map(|stats| {
+            let latest = stats.latest_no_work;
+            let runs = latest.total();
+            format!("{}: latest {runs} runs: {}", stats.target_name, latest.describe())
+        })
+        .collect();
+    if idle.len() > listed {
+        details.push(format!("{} more targets", idle.len() - listed));
+    }
+
+    let confidence =
+        crate::insights::suggest::make_confidence(0.75 + f64::from(runs.total().min(10)) * 0.02);
+    out.push(crate::insights::suggest::SuggestedInsight {
+        signal_kind: kind,
+        fingerprint: database::types::insights::InsightFingerprint::parse(NO_WORK.to_owned())
+            .unwrap_or_else(|_| unreachable!("valid fuzz fingerprint")),
+        target: database::types::insights::InsightTarget::try_new(
+            metric,
+            database::types::insights::InsightScope::Project,
+        )
+        .unwrap_or_else(|_| unreachable!("FailureRate accepts Project scope")),
+        title: crate::insights::suggest::make_title(&title),
+        summary: crate::insights::suggest::make_summary(&finding),
+        action: crate::insights::suggest::make_action(
+            "Read the log of the latest run and find out why it ended before the fuzzer started.",
+        ),
+        evidence: crate::insights::suggest::make_evidence(
+            &finding,
+            Some("fuzz_runs_without_executions"),
+            None,
+            Some(&format!("/projects/{}/fuzzing", inputs.project_slug)),
+            Some("View fuzzing targets"),
+            runs.total(),
+            details,
+        ),
+        options: crate::insights::suggest::make_options(vec![
+            crate::insights::suggest::make_option(
+                "Fix what stops the fuzzer from starting",
+                "Check the image, the build and the pod events of the latest run. \
+                 Targets that share one cause recover together.",
+                database::types::insights::OptionEffort::Medium,
+                true,
+            ),
+            crate::insights::suggest::make_option(
+                "Raise the time limit of the run",
+                "Helps only when setup uses up the limit, and takes more of the booked slot.",
+                database::types::insights::OptionEffort::Low,
+                false,
+            ),
+            crate::insights::suggest::make_option(
+                "Disable the target until it can run",
+                "Frees the slot for other targets, but leaves this code without fuzzing.",
+                database::types::insights::OptionEffort::Low,
+                false,
+            ),
+        ]),
+        expected_impact: crate::insights::suggest::make_impact(
+            "Fuzzing slots run the targets again instead of ending without any executions",
+        ),
+        confidence,
+        rank_score: crate::insights::suggest::make_rank(
+            80.0 + share * 20.0,
+            confidence,
+            kind,
+            &inputs.outcome_history,
+        ),
+        baseline_value: database::types::insights::MetricValue::try_new(metric, share)
+            .unwrap_or_else(|_| unreachable!("clamped ratio is valid")),
+        baseline_days: inputs.window_days,
+        baseline_sample_count: crate::insights::suggest::make_sample_count(sampled),
+    });
+}

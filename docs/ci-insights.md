@@ -111,6 +111,21 @@ only when it ran before the rebuild, because a later one can reuse what the rebu
 When a run has several causes, aligning is recommended only when it accounts for more rebuilt
 crates than the others together.
 
+## Fuzz targets
+
+Each sweep reads the latest ten finished runs of every fuzz target. A finished run succeeded,
+failed, crashed or timed out.
+
+- **Crash rate** needs three finished runs, of which at least 20% crashed. A run counts as crashed
+  when it ended as crashed or recorded a crash, acknowledged or not. A run that hit its time limit
+  without a crash does not count.
+- **No work** is raised when the latest three or more runs of an enabled target timed out or failed
+  without recording any executions. This usually means that the fuzzer never started. A run that
+  fuzzed until its time limit recorded executions, so it does not count. Each project has one card.
+  It names the targets and says how their runs ended.
+
+Follow-up counts runs by the same rules, so a run that only timed out does not look like a crash.
+
 ## History and ownership
 
 A full sweep combines queue samples across up to 256 enabled projects. A larger fleet
@@ -134,6 +149,10 @@ Each applicable sweep checks every unfiled CI suggestion again:
 - A slow-check card expires when a shared derivation card covers its check.
 - It expires when the project's latest complete runs no longer include the check, and no new
   card is raised for that check.
+
+Crash-rate and no-work cards for fuzz targets follow their own rules. They expire when the latest
+finished runs no longer confirm them, and stay open with a note when fewer than three finished runs
+remain to check. A crash-rate card also expires when none of the remaining runs crashed.
 
 A complete run passed or failed after its evaluation succeeded, so it lists every check. The
 sweep looks back at least 30 days. For each trigger event it takes the latest complete run on

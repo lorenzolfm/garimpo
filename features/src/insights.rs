@@ -360,6 +360,17 @@ async fn measure_target_on_connection(
             .unwrap_or_else(|_| unreachable!("run count is non-negative")),
         });
     }
+    if let Some(card) = fingerprint.and_then(suggest::fuzzing::FuzzCard::of) {
+        return suggest::fuzzing::measure(
+            connection,
+            project_id,
+            card,
+            target,
+            window_start,
+            window_end,
+        )
+        .await;
+    }
     let needs_runs = matches!(
         metric,
         database::types::insights::InsightMetric::RunDurationP50
