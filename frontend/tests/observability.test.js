@@ -126,71 +126,132 @@ describe("observability client validation and previews", () => {
 });
 
 describe("/projects/[slug]/observability SSR rendering", () => {
-  it("renders scope form, effective Loki preview, probe table with scope='col', and editor", () => {
+  const baseData = {
+    pageTitle: "garimpo · Observability",
+    canManage: true,
+    project: {
+      publicId: "01900000-0000-7000-8000-000000000001",
+      slug: "garimpo",
+      repository: "lorenzolfm/garimpo",
+      defaultBranch: "main",
+      visibility: "public",
+      enabled: true,
+      mode: "gate",
+    },
+    fuzzing: { unacknowledgedCrashes: [] },
+    windowDays: 30,
+    state: { kind: "performance_error", selectedCheck: null, problem: "timeout" },
+    observability: {
+      projectPublicId: "01900000-0000-7000-8000-000000000001",
+      projectSlug: "garimpo",
+      namespace: "prod-ci",
+      serviceNames: ["garimpo", "garimpo-web"],
+      lokiSelector: null,
+      effectiveLokiSelector: '{namespace="prod-ci", service_name=~"garimpo|garimpo-web"}',
+      tempoService: "garimpo",
+      enabled: true,
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+    },
+    probes: [
+      {
+        publicId: "01900000-0000-7000-8000-000000000091",
+        projectPublicId: "01900000-0000-7000-8000-000000000001",
+        name: "outbox-dead",
+        kind: "metrics",
+        datasourceUid: "mimir",
+        query: 'garimpo_outbox{message_state="dead"}',
+        threshold: { comparator: "gt", value: 0 },
+        windowSeconds: 900,
+        severity: "critical",
+        enabled: true,
+        createdAt: "2026-12-17T00:00:00.000Z",
+        updatedAt: "2026-12-17T00:00:00.000Z",
+      },
+      {
+        publicId: "01900000-0000-7000-8000-000000000092",
+        projectPublicId: "01900000-0000-7000-8000-000000000001",
+        name: "http-5xx-rate",
+        kind: "metrics",
+        datasourceUid: "mimir",
+        query: 'sum(rate(http_requests_total{status=~"5.."}[5m]))',
+        threshold: { comparator: "gt", value: 0.05 },
+        windowSeconds: 300,
+        severity: "warning",
+        enabled: false,
+        createdAt: "2026-12-17T00:00:00.000Z",
+        updatedAt: "2026-12-17T00:00:00.000Z",
+      },
+    ],
+  };
+
+  it(
+    "renders DataTable caption, probe-specific labels, deferred delete, semantic warning, " +
+      "and clean copy",
+    () => {
+      const { body } = render(observabilityPage, {
+        props: {
+          data: baseData,
+          form: null,
+        },
+      });
+
+      assert.match(body, /Could not load performance data: timeout/);
+      assert.match(body, /Runtime LGTM Scope/);
+      assert.match(body, /Effective Loki Selector Preview/);
+      assert.match(body, /value="prod-ci"/);
+      assert.match(body, /value="garimpo, garimpo-web"/);
+      assert.match(body, /service_name=~.*garimpo\|garimpo-web/);
+      assert.match(body, /outbox-dead/);
+      assert.match(body, /garimpo_outbox/);
+      assert.match(body, /Probe Preview/);
+      assert.doesNotMatch(body, /Set both threshold comparator and numeric value/);
+
+      assert.match(
+        body,
+        /<caption\b[^>]*>\s*Configured observability probes for garimpo\s*<\/caption>/,
+      );
+      const thTags = body.match(/<th\b[^>]*>/g) ?? [];
+      assert.equal(thTags.length, 7, "expected 7 table headers when canManage is true");
+      for (const tag of thTags) {
+        assert.match(tag, /scope="col"/, `expected scope="col" on ${tag}`);
+      }
+
+      assert.match(body, /aria-label="Edit probe outbox-dead"/);
+      assert.match(body, /aria-label="Pause probe outbox-dead"/);
+      assert.match(body, /aria-label="Delete probe outbox-dead"/);
+      assert.match(body, /aria-label="Enable probe http-5xx-rate"/);
+      const outboxDeletePanelId = "delete-probe-01900000-0000-7000-8000-000000000091";
+      assert.match(
+        body,
+        new RegExp(`aria-expanded="false"[^>]*aria-controls="${outboxDeletePanelId}"`),
+      );
+
+      assert.doesNotMatch(body, /action="\?\/deleteProbe"/);
+      assert.doesNotMatch(body, /Confirm delete/);
+
+      assert.match(body, /text-status-warning-text/);
+      assert.doesNotMatch(body, /text-amber-200/);
+
+      assert.match(body, /Validate and preview your probe definition before saving\./);
+      assert.doesNotMatch(body, /Postgres/);
+      assert.match(body, /id="probe-editor"/);
+    },
+  );
+
+  it("omits Actions column and mutation controls when canManage is false", () => {
     const { body } = render(observabilityPage, {
       props: {
-        data: {
-          pageTitle: "garimpo · Observability",
-          canManage: true,
-          project: {
-            publicId: "01900000-0000-7000-8000-000000000001",
-            slug: "garimpo",
-            repository: "lorenzolfm/garimpo",
-            defaultBranch: "main",
-            visibility: "public",
-            enabled: true,
-            mode: "gate",
-          },
-          fuzzing: { unacknowledgedCrashes: [] },
-          windowDays: 30,
-          state: { kind: "performance_error", selectedCheck: null, problem: "timeout" },
-          observability: {
-            projectPublicId: "01900000-0000-7000-8000-000000000001",
-            projectSlug: "garimpo",
-            namespace: "prod-ci",
-            serviceNames: ["garimpo", "garimpo-web"],
-            lokiSelector: null,
-            effectiveLokiSelector: '{namespace="prod-ci", service_name=~"garimpo|garimpo-web"}',
-            tempoService: "garimpo",
-            enabled: true,
-            createdAt: "2026-12-17T00:00:00.000Z",
-            updatedAt: "2026-12-17T00:00:00.000Z",
-          },
-          probes: [
-            {
-              publicId: "01900000-0000-7000-8000-000000000091",
-              projectPublicId: "01900000-0000-7000-8000-000000000001",
-              name: "outbox-dead",
-              kind: "metrics",
-              datasourceUid: "mimir",
-              query: 'garimpo_outbox{message_state="dead"}',
-              threshold: { comparator: "gt", value: 0 },
-              windowSeconds: 900,
-              severity: "critical",
-              enabled: true,
-              createdAt: "2026-12-17T00:00:00.000Z",
-              updatedAt: "2026-12-17T00:00:00.000Z",
-            },
-          ],
-        },
+        data: { ...baseData, canManage: false },
         form: null,
       },
     });
 
-    assert.match(body, /Could not load performance data: timeout/);
-    assert.match(body, /Runtime LGTM Scope/);
-    assert.match(body, /Effective Loki Selector Preview/);
-    assert.match(body, /value="prod-ci"/);
-    assert.match(body, /value="garimpo, garimpo-web"/);
-    assert.match(body, /service_name=~.*garimpo\|garimpo-web/);
-    assert.match(body, /outbox-dead/);
-    assert.match(body, /garimpo_outbox/);
-    assert.match(body, /Probe Preview/);
-    assert.doesNotMatch(body, /Set both threshold comparator and numeric value/);
     const thTags = body.match(/<th\b[^>]*>/g) ?? [];
-    assert.ok(thTags.length >= 6, "expected table headers");
-    for (const tag of thTags) {
-      assert.match(tag, /scope="col"/, `expected scope="col" on ${tag}`);
-    }
+    assert.equal(thTags.length, 6, "expected 6 table headers when canManage is false");
+    assert.doesNotMatch(body, />\s*Actions\s*<\/th>/);
+    assert.doesNotMatch(body, /aria-label="Edit probe outbox-dead"/);
+    assert.doesNotMatch(body, /aria-label="Delete probe outbox-dead"/);
+    assert.doesNotMatch(body, /action="\?\/deleteProbe"/);
   });
 });
