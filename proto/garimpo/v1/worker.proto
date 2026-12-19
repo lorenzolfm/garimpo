@@ -19,6 +19,8 @@ service WorkerService {
   rpc QueryMissingPaths(QueryMissingPathsRequest) returns (QueryMissingPathsResponse);
   rpc UploadNar(stream UploadNarRequest) returns (UploadNarResponse);
   rpc UploadJobArtifact(stream UploadJobArtifactRequest) returns (UploadJobArtifactResponse);
+  rpc ListUpstreamArtifacts(ListUpstreamArtifactsRequest) returns (ListUpstreamArtifactsResponse);
+  rpc GetUpstreamArtifact(GetUpstreamArtifactRequest) returns (stream GetUpstreamArtifactResponse);
 }
 
 message PairRequest {
@@ -269,6 +271,7 @@ message ArtifactKindInput {
     google.protobuf.Empty crash = 1;
     google.protobuf.Empty corpus_summary = 2;
     google.protobuf.Empty mutation_report = 3;
+    google.protobuf.Empty step_artifact = 4;
   }
 }
 
@@ -295,5 +298,37 @@ message UploadJobArtifactResponse {
   oneof outcome {
     google.protobuf.Empty created = 2;
     google.protobuf.Empty already_present = 3;
+  }
+}
+
+message UpstreamJobArtifact {
+  string public_id = 1;
+  string job_name = 2;
+  string relative_path = 3;
+  uint64 size_bytes = 4;
+  bytes sha256 = 5;
+  string metadata_json = 6;
+}
+
+message ListUpstreamArtifactsRequest {
+  int64 job_id = 1;
+  int64 lease_id = 2;
+  string upstream_job_name = 3;
+}
+
+message ListUpstreamArtifactsResponse {
+  repeated UpstreamJobArtifact artifacts = 1;
+}
+
+message GetUpstreamArtifactRequest {
+  int64 job_id = 1;
+  int64 lease_id = 2;
+  string artifact_uuid = 3;
+}
+
+message GetUpstreamArtifactResponse {
+  oneof payload {
+    UpstreamJobArtifact artifact = 1;
+    bytes chunk = 2;
   }
 }

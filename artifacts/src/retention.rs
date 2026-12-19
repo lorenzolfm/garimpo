@@ -1,4 +1,5 @@
 pub const DEFAULT_LOG_RETENTION_DAYS: u64 = 30;
+pub const DEFAULT_STEP_ARTIFACT_RETENTION_DAYS: u64 = 30;
 pub const DEFAULT_REPORT_RETENTION_DAYS: u64 = 90;
 pub const DEFAULT_REPORT_MIN_KEEP_PER_GROUP: u32 = 20;
 pub const RETENTION_ARTIFACTS_MAX: usize = 100_000;
@@ -6,6 +7,7 @@ pub const RETENTION_ARTIFACTS_MAX: usize = 100_000;
 const SECONDS_PER_DAY: u64 = 86_400;
 
 const _: () = assert!(DEFAULT_LOG_RETENTION_DAYS > 0);
+const _: () = assert!(DEFAULT_STEP_ARTIFACT_RETENTION_DAYS > 0);
 const _: () = assert!(DEFAULT_REPORT_RETENTION_DAYS >= DEFAULT_LOG_RETENTION_DAYS);
 const _: () = assert!(RETENTION_ARTIFACTS_MAX > 0);
 const _: () = assert!(u32::BITS <= usize::BITS);
@@ -16,6 +18,7 @@ pub enum ArtifactKind {
     Crash { acknowledged_at: Option<time::OffsetDateTime> },
     MutationReport { group_key: String },
     Log,
+    StepArtifact,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +32,7 @@ pub struct ArtifactRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetentionPolicy {
     pub log_max_age: std::time::Duration,
+    pub step_artifact_max_age: std::time::Duration,
     pub report_max_age: std::time::Duration,
     pub report_min_keep_per_group: u32,
     pub acknowledged_crash_max_age: Option<std::time::Duration>,
@@ -40,6 +44,9 @@ impl Default for RetentionPolicy {
         Self {
             log_max_age: std::time::Duration::from_secs(
                 DEFAULT_LOG_RETENTION_DAYS * SECONDS_PER_DAY,
+            ),
+            step_artifact_max_age: std::time::Duration::from_secs(
+                DEFAULT_STEP_ARTIFACT_RETENTION_DAYS * SECONDS_PER_DAY,
             ),
             report_max_age: std::time::Duration::from_secs(
                 DEFAULT_REPORT_RETENTION_DAYS * SECONDS_PER_DAY,
@@ -111,7 +118,8 @@ pub fn plan_pruning(
             },
             ArtifactKind::Corpus
             | ArtifactKind::Crash { acknowledged_at: None }
-            | ArtifactKind::Log => {},
+            | ArtifactKind::Log
+            | ArtifactKind::StepArtifact => {},
         }
         total_bytes += u128::from(record.size_bytes);
     }
@@ -126,6 +134,9 @@ pub fn plan_pruning(
                 .acknowledged_crash_max_age
                 .is_some_and(|max_age| age_at_least(now, *acknowledged_at, max_age)),
             ArtifactKind::Log => age_at_least(now, record.created_at, policy.log_max_age),
+            ArtifactKind::StepArtifact => {
+                age_at_least(now, record.created_at, policy.step_artifact_max_age)
+            },
             ArtifactKind::MutationReport { .. } => {
                 !protected_reports.contains(&index)
                     && age_at_least(now, record.created_at, policy.report_max_age)
@@ -150,7 +161,7 @@ pub fn plan_pruning(
                 .enumerate()
                 .filter(|(index, record)| decisions[*index].is_none() && record.size_bytes > 0)
                 .filter_map(|(index, record)| match &record.kind {
-                    ArtifactKind::Log => Some((0, index)),
+                    ArtifactKind::Log | ArtifactKind::StepArtifact => Some((0, index)),
                     ArtifactKind::MutationReport { .. } if !protected_reports.contains(&index) => {
                         Some((1, index))
                     },

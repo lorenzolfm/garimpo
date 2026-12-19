@@ -11,6 +11,7 @@
     type CargoTiming,
   } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
+  import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
@@ -389,7 +390,9 @@
       statusAnnouncement = "Stream ended.";
       source.close();
       clearInterval(timer);
-      if (jobs.some((job) => job.kind === "fuzz" || job.kind === "mutation")) {
+      if (
+        jobs.some((job) => job.kind === "step" || job.kind === "fuzz" || job.kind === "mutation")
+      ) {
         void invalidateAll();
       }
     });
@@ -1085,6 +1088,10 @@
         statusAnnouncement = message;
       }}
     />
+  {/if}
+
+  {#if (data.stepArtifacts?.length ?? 0) > 0}
+    <RunArtifactsSection runId={run.id} artifacts={data.stepArtifacts ?? []} />
   {/if}
 
   {#if failingJobs.length > 0}
