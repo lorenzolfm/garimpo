@@ -34,6 +34,11 @@
   --color-status-warning-dot: var(--color-amber-400);
   --color-status-warning-text: var(--color-amber-200);
 
+  --color-status-missed-bg: rgb(154 52 18 / 0.35);
+  --color-status-missed-border: rgb(251 146 60 / 0.35);
+  --color-status-missed-dot: var(--color-orange-400);
+  --color-status-missed-text: var(--color-orange-200);
+
   --color-status-info-bg: rgb(12 74 110 / 0.35);
   --color-status-info-border: rgb(14 165 233 / 0.25);
   --color-status-info-dot: var(--color-sky-400);
