@@ -45,17 +45,26 @@ pub struct InitArgs {
     pub force: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetectionResult {
-    pub template: InitTemplate,
-    pub nix_preferred_over_cargo: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemplateSelection {
+    Requested(InitTemplate),
+    Detected(InitTemplate),
+    DetectedNixOverCargo,
+}
+
+impl TemplateSelection {
+    #[must_use]
+    pub const fn template(self) -> InitTemplate {
+        match self {
+            Self::Requested(template) | Self::Detected(template) => template,
+            Self::DetectedNixOverCargo => InitTemplate::Nix,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitOutcome {
-    pub template: InitTemplate,
-    pub detected_from_repo: bool,
-    pub nix_preferred_over_cargo: bool,
+    pub selection: TemplateSelection,
     pub written_paths: Vec<std::path::PathBuf>,
 }
 
@@ -134,13 +143,8 @@ const NODE_CI_TOML: &str = "\
 enabled = false
 
 [[steps]]
-name = \"install\"
-command = [\"npm\", \"ci\"]
-
-[[steps]]
 name = \"test\"
-needs = [\"install\"]
-command = [\"npm\", \"test\"]
+command = \"npm ci && npm test\"
 ";
 
 const MINIMAL_CI_TOML: &str = "\
@@ -163,22 +167,21 @@ pub const fn render_ci_toml(template: InitTemplate) -> &'static str {
 }
 
 #[must_use]
-pub fn detect_template(dir: &std::path::Path) -> DetectionResult {
-    let has_flake = dir.join("flake.nix").is_file();
+pub fn detect_template(dir: &std::path::Path) -> TemplateSelection {
     let has_cargo = dir.join("Cargo.toml").is_file();
-    if has_flake {
-        return DetectionResult {
-            template: InitTemplate::Nix,
-            nix_preferred_over_cargo: has_cargo,
-        };
+    if dir.join(crate::config::FLAKE_FILE_NAME).is_file() {
+        if has_cargo {
+            return TemplateSelection::DetectedNixOverCargo;
+        }
+        return TemplateSelection::Detected(InitTemplate::Nix);
     }
     if has_cargo {
-        return DetectionResult { template: InitTemplate::Rust, nix_preferred_over_cargo: false };
+        return TemplateSelection::Detected(InitTemplate::Rust);
     }
     if dir.join("package.json").is_file() {
-        return DetectionResult { template: InitTemplate::Node, nix_preferred_over_cargo: false };
+        return TemplateSelection::Detected(InitTemplate::Node);
     }
-    DetectionResult { template: InitTemplate::Minimal, nix_preferred_over_cargo: false }
+    TemplateSelection::Detected(InitTemplate::Minimal)
 }
 
 fn sanitize_slug(dir: &std::path::Path) -> String {
@@ -239,15 +242,24 @@ fn check_target_path(path: &std::path::Path, force: bool) -> Result<(), InitErro
 }
 
 fn write_target_file(path: &std::path::Path, content: &str, force: bool) -> Result<(), InitError> {
-    if force
-        && let Ok(meta) = std::fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        std::fs::remove_file(path)
-            .map_err(|source| InitError::Io { path: path.to_path_buf(), source })?;
+    use std::io::Write as _;
+
+    let io_error = |source| InitError::Io { path: path.to_path_buf(), source };
+    if force {
+        match std::fs::remove_file(path) {
+            Ok(()) => {},
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(source) => return Err(io_error(source)),
+        }
     }
-    std::fs::write(path, content)
-        .map_err(|source| InitError::Io { path: path.to_path_buf(), source })
+    let mut file = match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(InitError::AlreadyExists(path.to_path_buf()));
+        },
+        Err(source) => return Err(io_error(source)),
+    };
+    file.write_all(content.as_bytes()).map_err(io_error)
 }
 
 pub fn run_init(args: &InitArgs) -> Result<InitOutcome, InitError> {
@@ -262,13 +274,9 @@ pub fn run_init(args: &InitArgs) -> Result<InitOutcome, InitError> {
         return Err(InitError::NotADirectory(args.dir.clone()));
     }
 
-    let (template, detected_from_repo, nix_preferred_over_cargo) =
-        if let Some(explicit) = args.template {
-            (explicit, false, false)
-        } else {
-            let detected = detect_template(&args.dir);
-            (detected.template, true, detected.nix_preferred_over_cargo)
-        };
+    let selection =
+        args.template.map_or_else(|| detect_template(&args.dir), TemplateSelection::Requested);
+    let template = selection.template();
 
     let ci_content = render_ci_toml(template);
     let validated_ci = crate::config::CiConfig::parse_toml(ci_content)
@@ -276,7 +284,9 @@ pub fn run_init(args: &InitArgs) -> Result<InitOutcome, InitError> {
     assert_eq!(validated_ci.nix.enabled, template == InitTemplate::Nix);
 
     let project_content = if args.project_config {
-        let rendered = render_project_config_toml(&args.dir);
+        let resolved_dir = std::fs::canonicalize(&args.dir)
+            .map_err(|source| InitError::Io { path: args.dir.clone(), source })?;
+        let rendered = render_project_config_toml(&resolved_dir);
         let validated_project =
             project_config::parse(&rendered).map_err(InitError::InvalidGeneratedProjectConfig)?;
         assert_ne!(validated_project.fuzz_targets(), []);
@@ -304,7 +314,7 @@ pub fn run_init(args: &InitArgs) -> Result<InitOutcome, InitError> {
         written_paths.push(path);
     }
 
-    Ok(InitOutcome { template, detected_from_repo, nix_preferred_over_cargo, written_paths })
+    Ok(InitOutcome { selection, written_paths })
 }
 
 #[cfg(test)]
@@ -341,36 +351,87 @@ mod tests {
     }
 
     #[test]
+    fn node_preset_installs_and_tests_in_the_same_checkout() {
+        let rendered = crate::init::render_ci_toml(crate::init::InitTemplate::Node);
+        let parsed = crate::config::CiConfig::parse_toml(rendered).unwrap();
+        assert_eq!(parsed.steps.len(), 1);
+        assert_eq!(
+            parsed.steps[0].action,
+            crate::config::StepAction::Command(crate::config::CommandSpec::Shell(
+                "npm ci && npm test".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn project_slug_comes_from_the_resolved_directory() {
+        let dir = crate::nix::TempDirGuard::create("garimpo-init-slug").unwrap();
+        let repo = dir.path().join("My_App");
+        std::fs::create_dir_all(repo.join("nested")).unwrap();
+
+        let args = crate::init::InitArgs {
+            dir: repo.join("nested/.."),
+            template: Some(crate::init::InitTemplate::Minimal),
+            project_config: true,
+            force: false,
+        };
+        drop(crate::init::run_init(&args).unwrap());
+        let text = std::fs::read_to_string(repo.join("garimpo.toml")).unwrap();
+        let parsed = project_config::parse(&text).unwrap();
+        assert_eq!(parsed.project().slug(), "my-app");
+    }
+
+    #[test]
+    fn write_never_replaces_a_file_that_appeared_after_the_check() {
+        let dir = crate::nix::TempDirGuard::create("garimpo-init-race").unwrap();
+        let path = dir.path().join("ci.toml");
+        crate::init::check_target_path(&path, false).unwrap();
+        std::fs::write(&path, "raced").unwrap();
+
+        let err = crate::init::write_target_file(&path, "generated", false).unwrap_err();
+        assert!(matches!(err, crate::init::InitError::AlreadyExists(_)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "raced");
+    }
+
+    #[test]
     fn detects_flake_cargo_package_json_and_minimal_presets() {
         let flake_dir = crate::nix::TempDirGuard::create("garimpo-init-flake").unwrap();
         std::fs::write(flake_dir.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
         let flake_detected = crate::init::detect_template(flake_dir.path());
-        assert_eq!(flake_detected.template, crate::init::InitTemplate::Nix);
-        assert!(!flake_detected.nix_preferred_over_cargo);
+        assert_eq!(
+            flake_detected,
+            crate::init::TemplateSelection::Detected(crate::init::InitTemplate::Nix)
+        );
 
         let both_dir = crate::nix::TempDirGuard::create("garimpo-init-both").unwrap();
         std::fs::write(both_dir.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
         std::fs::write(both_dir.path().join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
         let both_detected = crate::init::detect_template(both_dir.path());
-        assert_eq!(both_detected.template, crate::init::InitTemplate::Nix);
-        assert!(both_detected.nix_preferred_over_cargo);
+        assert_eq!(both_detected, crate::init::TemplateSelection::DetectedNixOverCargo);
+        assert_eq!(both_detected.template(), crate::init::InitTemplate::Nix);
 
         let rust_dir = crate::nix::TempDirGuard::create("garimpo-init-rust").unwrap();
         std::fs::write(rust_dir.path().join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
         let rust_detected = crate::init::detect_template(rust_dir.path());
-        assert_eq!(rust_detected.template, crate::init::InitTemplate::Rust);
-        assert!(!rust_detected.nix_preferred_over_cargo);
+        assert_eq!(
+            rust_detected,
+            crate::init::TemplateSelection::Detected(crate::init::InitTemplate::Rust)
+        );
 
         let node_dir = crate::nix::TempDirGuard::create("garimpo-init-node").unwrap();
         std::fs::write(node_dir.path().join("package.json"), "{}\n").unwrap();
         let node_detected = crate::init::detect_template(node_dir.path());
-        assert_eq!(node_detected.template, crate::init::InitTemplate::Node);
-        assert!(!node_detected.nix_preferred_over_cargo);
+        assert_eq!(
+            node_detected,
+            crate::init::TemplateSelection::Detected(crate::init::InitTemplate::Node)
+        );
 
         let empty_dir = crate::nix::TempDirGuard::create("garimpo-init-empty").unwrap();
         let empty_detected = crate::init::detect_template(empty_dir.path());
-        assert_eq!(empty_detected.template, crate::init::InitTemplate::Minimal);
-        assert!(!empty_detected.nix_preferred_over_cargo);
+        assert_eq!(
+            empty_detected,
+            crate::init::TemplateSelection::Detected(crate::init::InitTemplate::Minimal)
+        );
     }
 
     #[test]

@@ -943,8 +943,8 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
         },
         Command::Init(args) => {
             let outcome = crate::init::run_init(args).map_err(RunError::Init)?;
-            writeln!(out, "template: {}", outcome.template).map_err(RunError::Write)?;
-            if outcome.detected_from_repo && outcome.nix_preferred_over_cargo {
+            writeln!(out, "template: {}", outcome.selection.template()).map_err(RunError::Write)?;
+            if outcome.selection == crate::init::TemplateSelection::DetectedNixOverCargo {
                 writeln!(
                     out,
                     "note: detected both flake.nix and Cargo.toml; selected nix template \

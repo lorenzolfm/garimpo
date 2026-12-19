@@ -798,6 +798,10 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(rust.ciToml, /cargo/);
     assert.equal(rust.initCommand, "garimpo-worker init --template rust");
 
+    const node = starterCiTemplate("node");
+    assert.equal(node.ciToml.match(/\[\[steps\]\]/g)?.length, 1);
+    assert.match(node.ciToml, /command = "npm ci && npm test"/);
+
     /** @type {string[]} */
     const written = [];
     const controller = createCopyController({

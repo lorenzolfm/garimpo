@@ -173,7 +173,7 @@
       copyFeedback = next;
     },
     onError: (caught) => {
-      console.error("Copying projects.toml snippet failed:", caught);
+      console.error("Copying snippet failed:", caught);
     },
   });
 
@@ -235,6 +235,9 @@
   }
 
   function openStarterCiConfig() {
+    if (starterTemplateId === "nix") {
+      starterTemplateId = "minimal";
+    }
     starterCiOpen = true;
     queueMicrotask(() => {
       starterCiDetails?.scrollIntoView({ behavior: "smooth", block: "nearest" });

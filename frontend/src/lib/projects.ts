@@ -46,12 +46,8 @@ export const STARTER_CI_TEMPLATES: readonly StarterCiTemplate[] = [
       "[nix]\n" +
       "enabled = false\n\n" +
       "[[steps]]\n" +
-      'name = "install"\n' +
-      'command = ["npm", "ci"]\n\n' +
-      "[[steps]]\n" +
       'name = "test"\n' +
-      'needs = ["install"]\n' +
-      'command = ["npm", "test"]\n',
+      'command = "npm ci && npm test"\n',
     initCommand: "garimpo-worker init --template node",
   },
   {
