@@ -1,4 +1,5 @@
 use crate::Run as _;
+use diesel::PgAnyJsonExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
@@ -72,7 +73,10 @@ pub struct PerformanceJob {
     pub trigger_event: crate::types::RunTriggerEvent,
     pub base_sha: Option<crate::types::Commit>,
     pub earlier_attempts: Vec<AttemptOutcome>,
+    pub run_state: crate::types::RunState,
     pub name: crate::types::JobName,
+    pub kind: crate::types::JobKind,
+    pub output_existed: bool,
     pub depends_on: crate::types::ci::JobDependencies,
     pub state: crate::types::JobState,
     pub attempt: crate::types::NonNegativeSmallint,
@@ -128,6 +132,10 @@ struct PerformanceRunRow {
     finished_at: Option<time::OffsetDateTime>,
 }
 
+type SpecText = diesel::dsl::Nullable<
+    diesel::dsl::RetrieveAsText<crate::schema::jobs::spec_json, &'static str>,
+>;
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 struct PerformanceJobRow {
@@ -142,7 +150,25 @@ struct PerformanceJobRow {
     #[diesel(select_expression = crate::schema::runs::base_sha)]
     #[diesel(select_expression_type = crate::schema::runs::base_sha)]
     base_sha: Option<crate::types::Commit>,
+    #[diesel(select_expression = crate::schema::runs::state)]
+    #[diesel(select_expression_type = crate::schema::runs::state)]
+    run_state: crate::types::RunState,
     name: crate::types::JobName,
+    kind: crate::types::JobKind,
+    #[diesel(
+        select_expression = crate::schema::jobs::spec_json
+            .retrieve_as_text("cache_status")
+            .nullable(),
+        select_expression_type = SpecText,
+    )]
+    cache_status: Option<String>,
+    #[diesel(
+        select_expression = crate::schema::jobs::spec_json
+            .retrieve_as_text("rebuild")
+            .nullable(),
+        select_expression_type = SpecText,
+    )]
+    rebuild: Option<String>,
     depends_on: crate::types::ci::JobDependencies,
     state: crate::types::JobState,
     attempt: crate::types::NonNegativeSmallint,
@@ -262,7 +288,11 @@ pub async fn list_project_jobs_in_window(
             trigger_event: row.trigger_event,
             base_sha: row.base_sha,
             earlier_attempts: earlier_attempts.remove(&row.id).unwrap_or_default(),
+            run_state: row.run_state,
             name: row.name,
+            kind: row.kind,
+            output_existed: row.rebuild.as_deref() != Some("true")
+                && matches!(row.cache_status.as_deref(), Some("local" | "cached")),
             depends_on: row.depends_on,
             state: row.state,
             attempt: row.attempt,

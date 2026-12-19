@@ -253,6 +253,30 @@ impl CostTotals {
         }
     }
 
+    fn total(&self) -> f64 {
+        self.estimated() + self.upper_bound
+    }
+
+    fn capped_at(self, seconds: f64) -> Self {
+        let total = self.total();
+        if total <= seconds {
+            return self;
+        }
+        let share = seconds / total;
+        assert!((0.0..=1.0).contains(&share));
+        Self {
+            measured: self.measured * share,
+            crate_share: self.crate_share * share,
+            upper_bound: self.upper_bound * share,
+        }
+    }
+
+    fn include(&mut self, other: Self) {
+        self.measured += other.measured;
+        self.crate_share += other.crate_share;
+        self.upper_bound += other.upper_bound;
+    }
+
     fn estimated(&self) -> f64 {
         self.measured + self.crate_share
     }
@@ -301,7 +325,7 @@ impl WeeklyCost {
                 confidence: if costs.measured >= costs.crate_share { 0.82 } else { 0.60 },
             });
         }
-        let total = costs.estimated() + costs.upper_bound;
+        let total = costs.total();
         let bound = crate::insights::suggest::weekly_rank(samples, total * scale, days)?.get();
         let floor = crate::insights::suggest::CI_MIN_WEEKLY_MINUTES;
         let rank = (floor * bound / (floor + bound)).min(UPPER_BOUND_RANK_MAX);
@@ -488,6 +512,7 @@ fn describe_job(
 
 pub(super) fn suggest_cache_misses(
     inputs: &crate::insights::suggest::SuggestionInputs,
+    findings: &crate::insights::suggest::derivations::BuildFindings,
     out: &mut Vec<crate::insights::suggest::SuggestedInsight>,
 ) {
     let clean_times = CleanTimes::collect(&inputs.cargo_scans);
@@ -501,7 +526,9 @@ pub(super) fn suggest_cache_misses(
     }
     for (check, jobs) in by_check {
         let Some(latest) = jobs.values().next_back() else { continue };
-        if let Some(suggestion) = suggest_for_check(inputs, &clean_times, check, &jobs, latest) {
+        if let Some(suggestion) =
+            suggest_for_check(inputs, findings, &clean_times, check, &jobs, latest)
+        {
             out.push(suggestion);
         }
     }
@@ -509,6 +536,7 @@ pub(super) fn suggest_cache_misses(
 
 fn suggest_for_check(
     inputs: &crate::insights::suggest::SuggestionInputs,
+    findings: &crate::insights::suggest::derivations::BuildFindings,
     clean_times: &CleanTimes,
     check: &str,
     jobs: &std::collections::BTreeMap<
@@ -524,11 +552,25 @@ fn suggest_for_check(
         return None;
     }
     let mut costs = CostTotals::default();
-    for miss in jobs.values().flat_map(|scan| scan.misses()) {
-        costs.add(clean_times.cost(miss));
+    let mut held_costs = CostTotals::default();
+    let mut held_runs = 0_u32;
+    let checks = findings.checks_held_with(check);
+    for (run_id, scan) in jobs {
+        let mut job_costs = CostTotals::default();
+        for miss in scan.misses() {
+            job_costs.add(clean_times.cost(miss));
+        }
+        let held = inputs
+            .completed_runs
+            .iter()
+            .find(|run| run.run_id == *run_id)
+            .map_or(0.0, |run| run.held_by(&checks));
+        held_runs += u32::from(held > 0.0);
+        costs.include(job_costs);
+        held_costs.include(job_costs.capped_at(held));
     }
     let scale = f64::from(runs) / f64::from(scanned);
-    let weekly = WeeklyCost::new(costs, count, scale, inputs.recent_days)?;
+    let weekly = WeeklyCost::new(held_costs, count, scale, inputs.recent_days)?;
     let metric = database::types::insights::InsightMetric::JobDurationP95;
     let target = database::types::insights::InsightTarget::try_new(
         metric,
@@ -549,7 +591,12 @@ fn suggest_for_check(
     let mut details = vec![
         affected.clone(),
         format!("Rebuild cost per affected run: {}.", costs.describe(f64::from(count))),
-        format!("Projected {count} misses in {scanned} scans across {runs} successful runs."),
+        format!(
+            "Projected {count} misses in {scanned} scans across {runs} uncached successful runs. \
+             The check held {held_runs} of those {count} runs open, for {} of the rebuild cost \
+             per run.",
+            crate::insights::suggest::format_duration_brief(held_costs.total() / f64::from(count))
+        ),
     ];
     for miss in misses.iter().take(LISTED_COMMANDS_MAX) {
         details.push(format!(
@@ -577,7 +624,7 @@ fn suggest_for_check(
     );
     Some(crate::insights::suggest::SuggestedInsight {
         signal_kind: database::types::insights::InsightSignalKind::Metrics,
-        fingerprint: crate::insights::suggest::check_fingerprint("metrics:cargo-cache-miss", check),
+        fingerprint: crate::insights::suggest::CheckCard::CargoCacheMiss.fingerprint(check),
         target,
         title: crate::insights::suggest::make_title(&format!(
             "Repeated Cargo dependency rebuilds in {check}"
@@ -612,7 +659,11 @@ mod tests {
         lines.join("\n").replace("] in ", "] target(s) in ")
     }
 
-    fn inputs(jobs: &[(&str, String)], runs: u32) -> crate::insights::suggest::SuggestionInputs {
+    fn inputs(
+        jobs: &[(&str, String)],
+        runs: u32,
+        held_seconds: i64,
+    ) -> crate::insights::suggest::SuggestionInputs {
         let mut cargo_scans = Vec::new();
         for (index, (check, log)) in (0_i64..).zip(jobs) {
             let scan = crate::insights::suggest::scan_cargo_log(&[
@@ -620,6 +671,7 @@ mod tests {
                     stream: database::types::JobLogStream::Stderr,
                     data: database::types::ci::JobLogChunkData::try_from(log.as_bytes().to_vec())
                         .unwrap(),
+                    created_at: time::OffsetDateTime::UNIX_EPOCH,
                 },
             ]);
             for run in 0..i64::from(crate::insights::suggest::CACHE_RUNS_PER_CHECK) {
@@ -648,6 +700,8 @@ mod tests {
                     sample_count: runs,
                     p50_seconds: Some(100.0),
                     p95_seconds: Some(JOB_P95_SECONDS),
+                    cached_count: 0,
+                    uncached_p50_seconds: Some(100.0),
                     infra_failures: 0,
                     code_failures: 0,
                     evaluated_commits: runs,
@@ -659,6 +713,14 @@ mod tests {
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
             mutation_clusters: Vec::new(),
+            completed_runs: cargo_scans
+                .iter()
+                .map(|scan: &crate::insights::suggest::CargoJobScan| {
+                    let jobs = [(scan.check_name.as_str(), 0, held_seconds, false)];
+                    crate::insights::suggest::tests::completed_run(*scan.run_id, &jobs)
+                })
+                .collect(),
+            build_scans: Vec::new(),
             cargo_scans,
             sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
@@ -670,7 +732,7 @@ mod tests {
         jobs: &[(&str, String)],
         runs: u32,
     ) -> Vec<crate::insights::suggest::SuggestedInsight> {
-        crate::insights::suggest::synthesize_suggestions(&inputs(jobs, runs))
+        crate::insights::suggest::synthesize_suggestions(&inputs(jobs, runs, 3_600))
     }
 
     fn recommended(card: &crate::insights::suggest::SuggestedInsight) -> (&str, &str) {
@@ -831,6 +893,20 @@ mod tests {
         assert!(cards[1].title.as_str().ends_with("unsplit"));
         assert_eq!(cards[1].expected_impact.as_str(), "At most 400.0 min lost/week");
         assert!(cards[0].rank_score.get() > cards[1].rank_score.get());
+    }
+
+    #[test]
+    fn rebuilds_cost_at_most_the_time_that_the_check_held_the_run() {
+        let jobs = [("clippy", log(&[("cargo clippy --workspace", 40, 40, "240")]))];
+        let rank = |held| {
+            crate::insights::suggest::synthesize_suggestions(&inputs(&jobs, 40, held))
+                .first()
+                .map(|card| card.rank_score.get())
+        };
+        assert_eq!(rank(3_600), Some(80.0));
+        assert_eq!(rank(120), Some(80.0));
+        assert_eq!(rank(30), Some(20.0));
+        assert_eq!(rank(0), None);
     }
 
     #[test]

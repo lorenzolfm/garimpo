@@ -382,7 +382,8 @@ export function effortLabel(effort: OptionEffortName): string {
   }
 }
 
-const SWEPT_METRIC = /^metrics:(slowest-check|flaky-check|cargo-cache-miss|queue-wait):/;
+const SWEPT_METRIC =
+  /^metrics:(slowest-check|shared-derivation|flaky-check|cargo-cache-miss|queue-wait):/;
 
 const PERIOD_DAY = new Intl.DateTimeFormat("en-GB", {
   day: "numeric",

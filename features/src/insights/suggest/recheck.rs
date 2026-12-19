@@ -1,5 +1,6 @@
 const REMOVED: &str = "The project's latest complete runs no longer include this check.";
 const UNCONFIRMED: &str = "Recent runs no longer confirm this suggestion.";
+const SHARED_REPLACED: &str = "The insight about a shared derivation now covers this check.";
 const FLEET_REPLACED: &str = "The fleet queue insight now covers shared worker capacity.";
 
 pub(super) type Confirmed =
@@ -36,16 +37,13 @@ fn unless_too_few(
 
 pub(super) fn judge_check(
     inputs: &crate::insights::suggest::SuggestionInputs,
+    findings: &crate::insights::suggest::derivations::BuildFindings,
     confirmed: &Confirmed,
     card: &database::queries::insights::OpenSuggestion,
 ) -> database::queries::insights::RecheckVerdict {
-    let key = card.fingerprint.as_str();
-    let slow = key.starts_with("metrics:slowest-check:");
-    let flaky = key.starts_with("metrics:flaky-check:");
-    let cache = key.starts_with("metrics:cargo-cache-miss:");
-    if !(slow || flaky || cache) {
+    let Some(kind) = crate::insights::suggest::CheckCard::of(&card.fingerprint) else {
         return database::queries::insights::RecheckVerdict::Keep;
-    }
+    };
     if confirmed.contains(&card.fingerprint) {
         return database::queries::insights::RecheckVerdict::Confirmed;
     }
@@ -55,21 +53,35 @@ pub(super) fn judge_check(
     if inputs.is_removed(check) {
         return database::queries::insights::RecheckVerdict::Expire(REMOVED);
     }
-    let (samples, noun) = if slow {
-        let series = inputs.check_duration_series.iter().find(|series| series.check_name == check);
-        (series.map(|series| series.sample_count), "runs")
-    } else if flaky {
-        let commits = inputs.flaky_checks.iter().find(|flaky| flaky.check_name == check);
-        (commits.map(|flaky| flaky.evaluated_commits), "runs on distinct commits")
-    } else {
-        (inputs.successful_runs.get(check).copied(), "successful runs")
+    if kind == crate::insights::suggest::CheckCard::SlowestCheck
+        && let Some((name, _)) = findings.shared_by(check)
+        && confirmed
+            .contains(&crate::insights::suggest::CheckCard::SharedDerivation.fingerprint(name))
+    {
+        return database::queries::insights::RecheckVerdict::Expire(SHARED_REPLACED);
+    }
+    let (samples, noun, from_logs) = match kind {
+        crate::insights::suggest::CheckCard::SlowestCheck
+        | crate::insights::suggest::CheckCard::SharedDerivation => {
+            let series =
+                inputs.check_duration_series.iter().find(|series| series.check_name == check);
+            let from_logs = kind == crate::insights::suggest::CheckCard::SharedDerivation;
+            (series.map(|series| series.sample_count), "runs", from_logs)
+        },
+        crate::insights::suggest::CheckCard::FlakyCheck => {
+            let commits = inputs.flaky_checks.iter().find(|flaky| flaky.check_name == check);
+            (commits.map(|flaky| flaky.evaluated_commits), "runs on distinct commits", false)
+        },
+        crate::insights::suggest::CheckCard::CargoCacheMiss => {
+            (inputs.successful_runs.get(check).copied(), "uncached successful runs", true)
+        },
     };
     let verdict = unless_too_few(samples.unwrap_or(0), noun, inputs.recent_days);
     let expires = matches!(verdict, database::queries::insights::RecheckVerdict::Expire(_));
-    if cache && expires && !inputs.scanned_checks.contains(check) {
+    if from_logs && expires && !inputs.scanned_checks.contains(check) {
         return database::queries::insights::RecheckVerdict::Unverified(format!(
-            "The latest sweep did not read the logs of this check. It reads up to {} checks \
-             per project.",
+            "The latest sweep did not read the logs of this check. It skips cached runs and \
+             reads up to {} checks per project.",
             crate::insights::suggest::CARGO_SCAN_CHECKS_MAX
         ));
     }
