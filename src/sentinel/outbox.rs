@@ -73,7 +73,8 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
     ) -> Result<(), crate::outbox::Error> {
         let pool = context.database.pool();
         let action_id = message.action_id();
-        let Some(runtime) = context.sentinel else {
+        let Some(configured) = context.sentinel.as_ref().and_then(|runtime| runtime.configured())
+        else {
             tracing::warn!(
                 outbox_id = *id,
                 action_id = *action_id,
@@ -122,7 +123,7 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
                 .await;
         }
 
-        let github = runtime.github().with_timeout(OUTBOX_GITHUB_REQUEST_TIMEOUT);
+        let github = configured.github().with_timeout(OUTBOX_GITHUB_REQUEST_TIMEOUT);
         let fingerprint = action.fingerprint;
         match *payload {
             features::sentinel::SentinelWritePayload::Open { repo, title, body, labels } => {
@@ -356,8 +357,12 @@ impl crate::outbox::Prepared for features::sentinel::webhook::TriageNotification
         context: crate::outbox::Context,
         message: Self,
     ) -> Result<Self::Plan, crate::outbox::Error> {
-        let runtime = context.sentinel.ok_or("Sentinel is not configured")?;
-        runtime.prepare_notification(&context.database.pool(), message).await
+        let configured = context
+            .sentinel
+            .as_ref()
+            .and_then(|runtime| runtime.configured())
+            .ok_or("Sentinel is not configured")?;
+        configured.prepare_notification(&context.database.pool(), message).await
     }
 
     async fn commit(

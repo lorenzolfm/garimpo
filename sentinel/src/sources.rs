@@ -7,6 +7,8 @@ pub const LINE_MAX_BYTES: usize = 64 * 1024;
 pub const ALERTS_MAX: usize = 5_000;
 pub const TRACES_MAX: usize = 500;
 pub const ANNOTATION_MAX_CHARS: usize = 4_096;
+pub const DATASOURCES_MAX: usize = 1_000;
+pub const LABEL_VALUES_MAX: usize = 10_000;
 
 const _: () = assert!(SERIES_MAX > 0);
 
@@ -447,4 +449,99 @@ impl AlertFields {
             state,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Datasource {
+    pub uid: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "type")]
+    pub plugin: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenReach {
+    ReadsOnly,
+    Changes,
+}
+
+const READING_VERBS: [&str; 6] = ["read", "list", "query", "get", "access", "explore"];
+
+#[derive(serde::Deserialize)]
+struct GrafanaHealth {
+    database: String,
+}
+
+pub fn parse_grafana_health(body: &[u8]) -> Result<String, SourceError> {
+    bounded(body)?;
+    let health: GrafanaHealth = json(body)?;
+    Ok(health.database)
+}
+
+pub fn parse_datasources(body: &[u8]) -> Result<Vec<Datasource>, SourceError> {
+    bounded(body)?;
+    let listed: Vec<Datasource> = json(body)?;
+    if listed.len() > DATASOURCES_MAX {
+        return Err(SourceError::TooMany {
+            what: "datasources",
+            count: listed.len(),
+            max: DATASOURCES_MAX,
+        });
+    }
+    Ok(listed)
+}
+
+pub fn parse_token_reach(body: &[u8]) -> Result<TokenReach, SourceError> {
+    bounded(body)?;
+    let granted: std::collections::BTreeMap<String, Vec<String>> = json(body)?;
+    let reads = |action: &String| {
+        action.rsplit([':', '.']).next().is_some_and(|verb| READING_VERBS.contains(&verb))
+    };
+    Ok(if granted.keys().all(reads) { TokenReach::ReadsOnly } else { TokenReach::Changes })
+}
+
+#[derive(serde::Deserialize)]
+struct LabelValues {
+    status: String,
+    #[serde(default)]
+    data: Option<Vec<String>>,
+}
+
+pub fn parse_label_values(body: &[u8]) -> Result<Vec<String>, SourceError> {
+    bounded(body)?;
+    let answer: LabelValues = json(body)?;
+    if answer.status != "success" {
+        return Err(SourceError::Failed { error_type: answer.status, error: String::new() });
+    }
+    bounded_values(answer.data.unwrap_or_default())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TempoTagValues {
+    #[serde(default)]
+    tag_values: Vec<TempoTagValue>,
+}
+
+#[derive(serde::Deserialize)]
+struct TempoTagValue {
+    value: String,
+}
+
+pub fn parse_tempo_tag_values(body: &[u8]) -> Result<Vec<String>, SourceError> {
+    bounded(body)?;
+    let answer: TempoTagValues = json(body)?;
+    bounded_values(answer.tag_values.into_iter().map(|found| found.value).collect())
+}
+
+fn bounded_values(values: Vec<String>) -> Result<Vec<String>, SourceError> {
+    if values.len() > LABEL_VALUES_MAX {
+        return Err(SourceError::TooMany {
+            what: "label values",
+            count: values.len(),
+            max: LABEL_VALUES_MAX,
+        });
+    }
+    Ok(values)
 }

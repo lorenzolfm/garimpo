@@ -15,6 +15,11 @@ pub struct DomainTextError {
 
 impl DomainTextError {
     #[must_use]
+    pub const fn new(domain: &'static str, reason: &'static str) -> Self {
+        Self { domain, reason }
+    }
+
+    #[must_use]
     pub const fn reason(&self) -> &'static str {
         self.reason
     }
@@ -65,7 +70,7 @@ macro_rules! validated_text_domain {
         }
 
         impl TryFrom<&str> for $name {
-            type Error = DomainTextError;
+            type Error = crate::types::DomainTextError;
 
             fn try_from(text: &str) -> Result<Self, Self::Error> {
                 Self::try_from(text.to_owned())
@@ -73,18 +78,18 @@ macro_rules! validated_text_domain {
         }
 
         impl TryFrom<String> for $name {
-            type Error = DomainTextError;
+            type Error = crate::types::DomainTextError;
 
             fn try_from(text: String) -> Result<Self, Self::Error> {
                 if let Err(reason) = $check(&text) {
-                    return Err(DomainTextError { domain: $domain, reason });
+                    return Err(crate::types::DomainTextError::new($domain, reason));
                 }
                 Ok(Self(text))
             }
         }
 
         impl std::str::FromStr for $name {
-            type Err = DomainTextError;
+            type Err = crate::types::DomainTextError;
 
             fn from_str(text: &str) -> Result<Self, Self::Err> {
                 Self::try_from(text.to_owned())
@@ -116,6 +121,8 @@ macro_rules! validated_text_domain {
         }
     };
 }
+
+pub(crate) use validated_text_domain;
 
 fn check_github_login(value: &str) -> Result<(), &'static str> {
     if value.is_empty() || value.len() > GITHUB_LOGIN_MAX_LEN || value.contains("--") {

@@ -372,6 +372,10 @@
     {:else if icon === "sentinel"}
       <path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" />
       <circle cx="12" cy="12" r="3" />
+    {:else if icon === "data-sources"}
+      <ellipse cx="12" cy="5" rx="9" ry="3" />
+      <path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5" />
+      <path d="M3 12c0 1.7 4 3 9 3s9-1.3 9-3" />
     {:else if icon === "admin"}
       <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
     {:else}
@@ -411,7 +415,7 @@
         <span
           class="hidden rounded-control border border-border-default bg-surface-subtle px-2.5 py-0.5
                  font-mono text-xs font-medium whitespace-nowrap text-fg-secondary sm:inline-flex
-                 lg:hidden xl:inline-flex"
+                 lg:hidden"
         >
           control plane
         </span>

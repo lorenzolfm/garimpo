@@ -1,6 +1,13 @@
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 
+const GRAFANA_DATASOURCES: &str = r#"[
+    {"uid":"mimir","name":"Mimir","type":"prometheus"},
+    {"uid":"loki","name":"Loki","type":"loki"},
+    {"uid":"tempo","name":"Tempo","type":"tempo"},
+    {"uid":"db","name":"Postgres","type":"grafana-postgresql-datasource"}
+]"#;
+
 #[derive(Debug, Clone)]
 struct RecordedRequest {
     method: String,
@@ -77,6 +84,12 @@ impl MockServers {
                         (200_u16, state.lock().unwrap().mimir_json.clone())
                     } else if req.target.contains("/api/datasources/proxy/uid/tempo/api/search") {
                         (200_u16, state.lock().unwrap().tempo_json.clone())
+                    } else if req.target == "/api/health" {
+                        (200_u16, r#"{"database":"ok"}"#.to_owned())
+                    } else if req.target == "/api/datasources" {
+                        (200_u16, GRAFANA_DATASOURCES.to_owned())
+                    } else if req.target == "/api/access-control/user/permissions" {
+                        (200_u16, r#"{"datasources:query":["datasources:*"]}"#.to_owned())
                     } else {
                         (404_u16, "{}".to_owned())
                     };
@@ -260,6 +273,9 @@ struct SentinelHarness {
     observability_client: crate::proto::observability_service_client::ObservabilityServiceClient<
         tonic::transport::Channel,
     >,
+    data_sources_client: crate::proto::data_sources_service_client::DataSourcesServiceClient<
+        tonic::transport::Channel,
+    >,
     mocks: MockServers,
     test_db: database::testing::TestDatabase,
     pool: database::Pool,
@@ -306,20 +322,28 @@ impl SentinelHarness {
             garimpo::sentinel::github::ACCEPT,
         )
         .unwrap();
+        let cipher = std::sync::Arc::new(seal::testing::cipher());
+        let connector = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
+            garimpo::github::client::SharedTls::default(),
+        ));
         let runtime = std::sync::Arc::new(garimpo::sentinel::service::SentinelRuntime::new(
-            std::sync::Arc::clone(&config),
-            garimpo::sentinel::grafana::Grafana::new(grafana_http),
-            garimpo::sentinel::github::GitHub::new(github_http),
-            Some("sentinel-bot".to_owned()),
-            None,
-            None,
+            Some(garimpo::sentinel::service::Configured::new(
+                std::sync::Arc::clone(&config),
+                garimpo::sentinel::grafana::Grafana::new(grafana_http),
+                garimpo::sentinel::github::GitHub::new(github_http),
+                Some("sentinel-bot".to_owned()),
+                None,
+                None,
+            )),
+            std::sync::Arc::clone(&connector),
+            std::sync::Arc::clone(&cipher),
         ));
 
         let cloned_runtime = std::sync::Arc::clone(&runtime);
         let sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> = cloned_runtime;
         let app_state = handlers::state::AppState {
             database: public_db.pool(),
-            cipher: std::sync::Arc::new(seal::testing::cipher()),
+            cipher,
             indexes: std::sync::Arc::new(blind_index::testing::indexes()),
             run_watch: features::watch::Hub::stopped(),
             job_logs_watch: features::watch::Hub::stopped(),
@@ -327,6 +351,7 @@ impl SentinelHarness {
             clone_token_minter: None,
             accessible_repo_lister: None,
             issue_opener: None,
+            data_source_connector: connector,
             cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
@@ -360,13 +385,18 @@ impl SentinelHarness {
         let client =
             crate::proto::sentinel_service_client::SentinelServiceClient::new(channel.clone());
         let observability_client =
-            crate::proto::observability_service_client::ObservabilityServiceClient::new(channel);
+            crate::proto::observability_service_client::ObservabilityServiceClient::new(
+                channel.clone(),
+            );
+        let data_sources_client =
+            crate::proto::data_sources_service_client::DataSourcesServiceClient::new(channel);
         let pool = public_db.pool();
 
         Self {
             router,
             client,
             observability_client,
+            data_sources_client,
             mocks,
             test_db,
             pool,
@@ -374,6 +404,31 @@ impl SentinelHarness {
             drain: Some(drain),
             closers: vec![close_public, close_outbox, close_sessions],
         }
+    }
+
+    async fn connect_grafana(
+        &mut self,
+        admin_token: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        self.data_sources_client
+            .connect(with_admin_bearer(
+                crate::proto::ConnectRequest {
+                    name: "homelab".to_owned(),
+                    base_url: self.mocks.grafana_url.clone(),
+                    token: "connected-grafana-secret".to_owned(),
+                    allow_plain_http: true,
+                },
+                admin_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .data_source
+            .unwrap()
+            .feeds
+            .into_iter()
+            .map(|feed| (feed.uid, feed.public_id))
+            .collect()
     }
 
     async fn filing(
@@ -1697,6 +1752,9 @@ min_active_minutes = 0
         r#"{namespace="ops-prod", service_name="ops-api"}"#
     );
 
+    let feeds = harness.connect_grafana(&admin_token).await;
+    assert_eq!(feeds.keys().collect::<Vec<_>>(), ["loki", "mimir", "tempo"]);
+
     let metric_probe = harness
         .observability_client
         .upsert_probe(with_admin_bearer(
@@ -1707,7 +1765,7 @@ min_active_minutes = 0
                 probe_public_id: None,
                 name: "ops-5xx".to_owned(),
                 kind: i32::from(crate::proto::ProjectProbeKind::Metrics),
-                datasource_uid: i32::from(crate::proto::ObservabilityDatasourceUid::Mimir),
+                feed_public_id: feeds["mimir"].clone(),
                 query: "sum(rate(http_5xx[5m]))".to_owned(),
                 threshold: Some(crate::proto::ProbeThreshold {
                     comparator: i32::from(crate::proto::ProbeThresholdComparator::Gt),
@@ -1735,7 +1793,7 @@ min_active_minutes = 0
                 probe_public_id: None,
                 name: "ops-trace-errors".to_owned(),
                 kind: i32::from(crate::proto::ProjectProbeKind::Traces),
-                datasource_uid: i32::from(crate::proto::ObservabilityDatasourceUid::Tempo),
+                feed_public_id: feeds["tempo"].clone(),
                 query: "{ status = error }".to_owned(),
                 threshold: Some(crate::proto::ProbeThreshold {
                     comparator: i32::from(crate::proto::ProbeThresholdComparator::Gte),
@@ -1765,6 +1823,15 @@ min_active_minutes = 0
         .into_inner();
     assert!(fetched.observability.is_some());
     assert_eq!(fetched.probes.len(), 2);
+    let mut read_from: Vec<(String, String)> = fetched
+        .probes
+        .iter()
+        .map(|probe| probe.feed.as_ref().unwrap())
+        .map(|feed| (feed.data_source_name.clone(), feed.uid.clone()))
+        .collect();
+    read_from.sort();
+    let homelab = |uid: &str| ("homelab".to_owned(), uid.to_owned());
+    assert_eq!(read_from, [homelab("mimir"), homelab("tempo")]);
 
     let audit_count: i64 = db
         .query_one(

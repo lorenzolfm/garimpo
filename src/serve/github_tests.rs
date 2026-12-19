@@ -621,6 +621,11 @@ impl WalkingHarness {
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
             issue_opener: Some(opener),
+            data_source_connector: std::sync::Arc::new(
+                garimpo::data_sources::GrafanaConnector::new(
+                    garimpo::github::client::SharedTls::default(),
+                ),
+            ),
             cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),

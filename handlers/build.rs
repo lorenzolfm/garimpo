@@ -19,6 +19,7 @@ const PUBLIC_PROTO_FILES: &[&str] = &[
     "garimpo/v1/worker.proto",
     "garimpo/v1/schedules.proto",
     "garimpo/v1/sentinel.proto",
+    "garimpo/v1/data_sources.proto",
     "garimpo/v1/observability.proto",
 ];
 
@@ -291,7 +292,7 @@ const HELPERS: &str = "crate::grpc::whole";
 
 const MESSAGE_DEPTH_MAX: usize = 32;
 
-const MESSAGES_COUNT_MAX: usize = 128;
+const MESSAGES_COUNT_MAX: usize = 256;
 
 const EMPTY: &str = ".google.protobuf.Empty";
 

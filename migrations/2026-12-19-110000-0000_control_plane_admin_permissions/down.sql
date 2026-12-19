@@ -18,7 +18,8 @@ ALTER DOMAIN admin_method
 ALTER DOMAIN admin_method
   ADD CONSTRAINT admin_method_of_the_admin_service CHECK (
     VALUE ~ (
-      '^/garimpo\.(admin\.v1\.AdminService|v1\.(SchedulesService|ObservabilityService))/'
+      '^/garimpo\.(admin\.v1\.AdminService|'
+      || 'v1\.(SchedulesService|ObservabilityService|DataSourcesService))/'
       || '[A-Z][A-Za-z0-9]{0,63}$'
     )
   );

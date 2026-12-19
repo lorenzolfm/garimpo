@@ -327,11 +327,12 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                         "enum": ["metrics", "logs", "traces"],
                         "description": "Probe signal kind."
                     },
-                    "datasource_uid": {
+                    "feed_public_id": {
                         "type": "string",
-                        "enum": ["mimir", "loki", "tempo"],
-                        "description": "Grafana datasource UID (defaults to mimir/loki/tempo \
-                                        matching kind)."
+                        "description": "Feed public_id (UUIDv7) from get_project_observability. \
+                                        metrics needs a prometheus feed, logs a loki feed, traces \
+                                        a tempo or prometheus feed. Defaults to the probe's \
+                                        current feed, or the only connected feed for the kind."
                     },
                     "query": {
                         "type": "string",
@@ -738,7 +739,7 @@ struct UpsertProjectProbeArgs {
     probe_id: Option<String>,
     name: String,
     kind: String,
-    datasource_uid: Option<String>,
+    feed_public_id: Option<String>,
     query: String,
     threshold: Option<ProbeThresholdArg>,
     window_seconds: Option<i32>,
@@ -1269,7 +1270,10 @@ pub(crate) struct McpProjectProbeOutput {
     pub(crate) public_id: String,
     pub(crate) name: String,
     pub(crate) kind: String,
+    pub(crate) feed_public_id: String,
+    pub(crate) feed_type: String,
     pub(crate) datasource_uid: String,
+    pub(crate) data_source: String,
     pub(crate) query: String,
     pub(crate) threshold: Option<McpProbeThresholdOutput>,
     pub(crate) window_seconds: i32,
@@ -1280,11 +1284,24 @@ pub(crate) struct McpProjectProbeOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct McpFeedOutput {
+    pub(crate) public_id: String,
+    pub(crate) name: String,
+    #[serde(rename = "type")]
+    pub(crate) feed_type: String,
+    pub(crate) datasource_uid: String,
+    pub(crate) data_source: String,
+    pub(crate) enabled: bool,
+    pub(crate) missing_since: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct GetProjectObservabilityOutput {
     pub(crate) project_public_id: String,
     pub(crate) project_slug: String,
     pub(crate) observability: Option<McpProjectObservabilityOutput>,
     pub(crate) probes: Vec<McpProjectProbeOutput>,
+    pub(crate) feeds: Vec<McpFeedOutput>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1475,12 +1492,30 @@ fn map_observability_row(
     }
 }
 
-fn map_probe_row(row: &database::queries::observability::ProjectProbeRow) -> McpProjectProbeOutput {
+fn map_feed(found: &database::queries::data_sources::FeedRef) -> McpFeedOutput {
+    McpFeedOutput {
+        public_id: found.feed.public_id.to_string(),
+        name: found.feed.name.as_str().to_owned(),
+        feed_type: found.feed.feed_type.label().to_owned(),
+        datasource_uid: found.feed.uid.as_str().to_owned(),
+        data_source: found.source.name.as_str().to_owned(),
+        enabled: found.source.enabled,
+        missing_since: found.feed.missing_since.map(format_timestamp),
+    }
+}
+
+fn map_probe(
+    saved: &database::queries::observability::ProjectProbeWithFeed,
+) -> McpProjectProbeOutput {
+    let row = &saved.probe;
     McpProjectProbeOutput {
         public_id: row.public_id.to_string(),
         name: row.name.as_str().to_owned(),
         kind: row.kind.as_str().to_owned(),
-        datasource_uid: row.datasource_uid.as_str().to_owned(),
+        feed_public_id: saved.feed.feed.public_id.to_string(),
+        feed_type: saved.feed.feed.feed_type.label().to_owned(),
+        datasource_uid: saved.feed.feed.uid.as_str().to_owned(),
+        data_source: saved.feed.source.name.as_str().to_owned(),
         query: row.query.as_str().to_owned(),
         threshold: row.threshold().map(|t| McpProbeThresholdOutput {
             comparator: t.comparator().as_symbol().to_owned(),
@@ -2354,12 +2389,13 @@ pub(crate) async fn execute(
                             configured.effective_loki_selector.clone(),
                         )
                     });
-                    let probes = view.probes.iter().map(map_probe_row).collect();
+                    let probes = view.probes.iter().map(map_probe).collect();
                     let output = GetProjectObservabilityOutput {
                         project_public_id: view.project_public_id.to_string(),
                         project_slug: view.project_slug.into_string(),
                         observability,
                         probes,
+                        feeds: view.feeds.iter().map(map_feed).collect(),
                     };
                     Ok(serde_json::to_value(output).unwrap_or_else(|error| {
                         unreachable!("typed MCP output serializes: {error}")
@@ -2527,12 +2563,13 @@ fn parse_write(
                 .trim()
                 .parse::<database::types::observability::ProjectProbeKind>()
                 .map_err(|error| Some(format!("kind: {error}")))?;
-            let datasource_uid = match args.datasource_uid.as_deref() {
-                Some(raw) => raw
-                    .trim()
-                    .parse::<database::types::observability::ObservabilityDatasourceUid>()
-                    .map_err(|error| Some(format!("datasource_uid: {error}")))?,
-                None => kind.default_datasource_uid(),
+            let feed = match args.feed_public_id.as_deref() {
+                Some(raw) => features::observability::FeedChoice::PublicId(
+                    raw.trim().parse::<database::types::Uuidv7>().map_err(|error| {
+                        Some(format!("feed_public_id must be a UUIDv7: {error}"))
+                    })?,
+                ),
+                None => features::observability::FeedChoice::Default,
             };
             let query =
                 database::types::observability::ObservabilityProbeQuery::parse_trimmed(&args.query)
@@ -2561,22 +2598,20 @@ fn parse_write(
                     .map_err(|error| Some(format!("severity: {error}")))?,
                 None => database::types::observability::ProjectProbeSeverity::Warning,
             };
-            let spec = database::types::observability::ValidatedProbeSpec::try_new(
-                kind,
-                datasource_uid,
-                query,
-                threshold,
-                window_seconds,
-                severity,
-            )
-            .map_err(|error| Some(error.to_string()))?;
             Ok(features::mcp::WriteRequest::UpsertProjectProbe(Box::new(
                 features::mcp::UpsertProjectProbeWrite {
                     project,
                     request: features::observability::UpsertProjectProbeRequest {
                         probe_public_id,
                         name,
-                        spec,
+                        feed,
+                        draft: features::observability::ProbeDraft {
+                            kind,
+                            query,
+                            threshold,
+                            window_seconds,
+                            severity,
+                        },
                         enabled: args.enabled,
                     },
                 },
@@ -2770,7 +2805,7 @@ async fn execute_write(
             let output = UpsertProjectProbeOutput {
                 project_public_id: project_public_id.to_string(),
                 project_slug: project_slug.into_string(),
-                probe: map_probe_row(&probe),
+                probe: map_probe(&probe),
                 created,
                 actor,
             };
@@ -2786,7 +2821,7 @@ async fn execute_write(
             let output = DeleteProjectProbeOutput {
                 project_public_id: project_public_id.to_string(),
                 project_slug: project_slug.into_string(),
-                deleted_probe: map_probe_row(&probe),
+                deleted_probe: map_probe(&probe),
                 actor,
             };
             Ok(serde_json::to_value(output)

@@ -158,7 +158,7 @@ fn no_session() -> tonic::Status {
     tonic::Status::unauthenticated(NO_SESSION)
 }
 
-async fn full_session(
+pub(super) async fn full_session(
     database: &database::Pool,
     token: &features::admin_sessions::Token,
 ) -> Result<features::admin_sessions::FullSession, tonic::Status> {

@@ -9,6 +9,7 @@ pub enum Hold {
     SweepBudget,
     DayBudget,
     CommentBudget,
+    NoGithub,
 }
 
 impl std::fmt::Display for Hold {
@@ -24,6 +25,7 @@ impl std::fmt::Display for Hold {
             Self::SweepBudget => formatter.write_str("max_opened_per_sweep reached"),
             Self::DayBudget => formatter.write_str("max_opened_per_day reached"),
             Self::CommentBudget => formatter.write_str("max_comments_per_sweep reached"),
+            Self::NoGithub => formatter.write_str("no SENTINEL_CONFIG, so no GitHub to file it on"),
         }
     }
 }

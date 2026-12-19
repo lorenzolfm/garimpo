@@ -149,7 +149,7 @@ pub fn explore_links(
 ) -> Vec<Link> {
     let from = now - time::Duration::HOUR * 6;
     let mut links: Vec<Link> = Vec::new();
-    if let Some(grafana) = grafana_url {
+    if let Some(grafana) = grafana_url.filter(|_| !evidence.is_from_project_probe()) {
         match evidence {
             crate::finding::Evidence::Metric(metric) => links.push(Link {
                 label: "Open the query in Grafana Explore".to_owned(),

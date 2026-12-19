@@ -1,5 +1,7 @@
 pub mod admin;
+mod audited;
 mod ci;
+mod data_sources;
 mod domain;
 mod observability;
 mod schedules;
@@ -51,8 +53,9 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let worker = crate::grpc::ci::WorkerGrpc::new(state.clone(), state.test_timings.clone());
     let schedules = crate::grpc::schedules::Schedules { state: state.clone() };
     let sentinel = crate::grpc::sentinel::Sentinel { state: state.clone() };
+    let data_sources = crate::grpc::data_sources::DataSources { state: state.clone() };
     let observability = crate::grpc::observability::Observability { state };
-    crate::grpc::whole::public::routes(Ci, worker, schedules, sentinel, observability)
+    crate::grpc::whole::public::routes(Ci, worker, schedules, sentinel, data_sources, observability)
 }
 
 #[cfg(test)]

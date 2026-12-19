@@ -1,0 +1,118 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service DataSourcesService {
+  rpc Connect(ConnectRequest) returns (ConnectResponse);
+  rpc List(DataSourcesServiceListRequest) returns (DataSourcesServiceListResponse);
+  rpc Check(DataSourcesServiceCheckRequest) returns (DataSourcesServiceCheckResponse);
+  rpc Update(DataSourcesServiceUpdateRequest) returns (DataSourcesServiceUpdateResponse);
+  rpc Disconnect(DisconnectRequest) returns (DisconnectResponse);
+  rpc SuggestMapping(SuggestMappingRequest) returns (SuggestMappingResponse);
+}
+
+enum DataSourceKind {
+  DATA_SOURCE_KIND_UNSPECIFIED = 0;
+  DATA_SOURCE_KIND_GRAFANA = 1;
+}
+
+enum DataSourceFeedType {
+  DATA_SOURCE_FEED_TYPE_UNSPECIFIED = 0;
+  DATA_SOURCE_FEED_TYPE_PROMETHEUS = 1;
+  DATA_SOURCE_FEED_TYPE_LOKI = 2;
+  DATA_SOURCE_FEED_TYPE_TEMPO = 3;
+}
+
+enum DataSourceCheckOutcome {
+  DATA_SOURCE_CHECK_OUTCOME_UNSPECIFIED = 0;
+  DATA_SOURCE_CHECK_OUTCOME_HEALTHY = 1;
+  DATA_SOURCE_CHECK_OUTCOME_UNREACHABLE = 2;
+  DATA_SOURCE_CHECK_OUTCOME_REDIRECTED = 3;
+  DATA_SOURCE_CHECK_OUTCOME_NOT_GRAFANA = 4;
+  DATA_SOURCE_CHECK_OUTCOME_TOKEN_REFUSED = 5;
+  DATA_SOURCE_CHECK_OUTCOME_NO_USABLE_FEED = 6;
+}
+
+enum DataSourceTokenAccess {
+  DATA_SOURCE_TOKEN_ACCESS_UNSPECIFIED = 0;
+  DATA_SOURCE_TOKEN_ACCESS_VIEWER = 1;
+  DATA_SOURCE_TOKEN_ACCESS_ELEVATED = 2;
+  DATA_SOURCE_TOKEN_ACCESS_UNKNOWN = 3;
+}
+
+message DataSourceFeed {
+  string public_id = 1;
+  string uid = 2;
+  string name = 3;
+  DataSourceFeedType type = 4;
+  google.protobuf.Timestamp missing_since = 5;
+}
+
+message DataSource {
+  string public_id = 1;
+  string name = 2;
+  DataSourceKind kind = 3;
+  string base_url = 4;
+  bool enabled = 5;
+  DataSourceTokenAccess token_access = 6;
+  google.protobuf.Timestamp last_checked_at = 7;
+  DataSourceCheckOutcome last_check_outcome = 8;
+  repeated DataSourceFeed feeds = 9;
+  google.protobuf.Timestamp created_at = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message ConnectRequest {
+  string name = 1;
+  string base_url = 2;
+  string token = 3;
+  bool allow_plain_http = 4;
+}
+
+message ConnectResponse {
+  DataSource data_source = 1;
+}
+
+message DataSourcesServiceListRequest {}
+
+message DataSourcesServiceListResponse {
+  repeated DataSource data_sources = 1;
+}
+
+message DataSourcesServiceCheckRequest {
+  string public_id = 1;
+}
+
+message DataSourcesServiceCheckResponse {
+  DataSource data_source = 1;
+  optional string failure = 2;
+}
+
+message DataSourcesServiceUpdateRequest {
+  string public_id = 1;
+  string name = 2;
+  bool enabled = 3;
+  optional string token = 4;
+}
+
+message DataSourcesServiceUpdateResponse {
+  DataSource data_source = 1;
+}
+
+message DisconnectRequest {
+  string public_id = 1;
+}
+
+message DisconnectResponse {}
+
+message SuggestMappingRequest {
+  string project_public_id = 1;
+  repeated string feed_public_ids = 2;
+}
+
+message SuggestMappingResponse {
+  repeated string service_names = 1;
+  repeated string namespaces = 2;
+  repeated string tempo_services = 3;
+}

@@ -100,6 +100,7 @@ fn holds_explain_themselves_in_one_line() {
         (sentinel::triage::Hold::SweepBudget, "max_opened_per_sweep reached"),
         (sentinel::triage::Hold::DayBudget, "max_opened_per_day reached"),
         (sentinel::triage::Hold::CommentBudget, "max_comments_per_sweep reached"),
+        (sentinel::triage::Hold::NoGithub, "no SENTINEL_CONFIG, so no GitHub to file it on"),
     ];
     for (hold, text) in cases {
         assert_eq!(hold.to_string(), text);
