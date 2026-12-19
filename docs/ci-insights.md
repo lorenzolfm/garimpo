@@ -1,9 +1,14 @@
 # CI insights
 
 The sweep ranks CI suggestions by estimated minutes lost per week. Each needs at least
-five samples and ten minutes of weekly impact. The default window is 30 days. The sweep
-multiplies the estimated minutes in the window by seven and divides by the window length
-in days. Estimates can overlap, so adding the cards together can overstate savings.
+five samples and ten minutes of weekly impact from the last 7 days. The daily trend covers
+the whole sweep window, 30 days by default. A sweep window shorter than 7 days also shortens
+the period that confirms a card. The sweep multiplies the estimated minutes in that period by
+seven and divides by its length in days. Estimates can overlap, so adding the cards together
+can overstate savings.
+
+The evidence names the dates that its numbers cover. The metric beside it is the value that
+the card was raised on, with its own dates, and follow-up compares against it.
 
 - **Queue wait** counts distinct runs and sums first-attempt job waits after dependencies
   finish. A fleet p95 of at least one minute triggers the check. The card lists projects
@@ -40,7 +45,23 @@ Garimpo. The GitHub issue includes aggregate capacity and wait statistics. A han
 reserves the card for five minutes so a concurrent sweep cannot change or expire it
 while GitHub creates the issue. A failed request releases the reservation.
 
-An unfiled CI suggestion expires when the next applicable sweep no longer confirms it.
+Each applicable sweep checks every unfiled CI suggestion again:
+
+- It expires when at least five recent samples no longer confirm it.
+- It stays open with a note when the last 7 days have fewer than five samples. Its evidence
+  keeps the numbers and dates from the last sweep that confirmed it. No new card is raised
+  from so few samples. A Cargo cache card also stays open when the sweep reached its limit of
+  16 checks before reading the logs of that check.
+- It expires when the project's latest complete runs no longer include the check, and no new
+  card is raised for that check.
+
+A complete run passed or failed after its evaluation succeeded, so it lists every check. The
+sweep looks back at least 30 days. For each trigger event it takes the latest complete run on
+the default branch and on the three other refs that ran most recently. A check counts as
+removed only when none of those runs has it, so one pull request that deletes a check does not
+hide it while other refs still run it. Without a complete run, no check counts as removed. Fuzz
+and mutation batch jobs never count as removed because their runs list only scheduled targets.
+
 **Show dismissed and expired** includes the reason and the original evidence. A recurrence
 links to the previous occurrence. Explicit dismissal keeps suppressing the same problem.
 Manual insights and suggestions linked to GitHub issues retain their existing lifecycle.

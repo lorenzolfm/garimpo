@@ -819,6 +819,7 @@ diesel::table! {
         handoff_until -> Nullable<Timestamptz>,
         expiry_reason -> Nullable<NonEmptyText>,
         previous_insight_id -> Nullable<Int8>,
+        recheck_note -> Nullable<NonEmptyText>,
     }
 }
 

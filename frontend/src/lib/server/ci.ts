@@ -780,6 +780,7 @@ export function stitchInsightView(insight: Insight): StitchInsightView {
     rankScore: insight.rankScore,
     expiryReason: insight.expiryReason,
     previousInsightId: insight.previousInsightId?.toString(),
+    recheckNote: insight.recheckNote,
     chosenOption: insight.chosenOption ?? null,
     baselineValue: insight.baselineValue,
     baselineWindowStart: iso(insight.baselineWindowStart),
