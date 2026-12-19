@@ -358,6 +358,9 @@ impl SentinelHarness {
             sentinel_config: Some(config),
             sentinel_sweeper: Some(sweeper),
             notification_sender: None,
+            webhook_trusted_senders: std::sync::Arc::new(
+                features::github::TrustedSenders::default_owner(),
+            ),
         };
 
         let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

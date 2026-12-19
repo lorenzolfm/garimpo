@@ -40,6 +40,11 @@ import {
   type ProjectSecretMetaView,
 } from "$lib/secrets";
 import type {
+  WebhookDeliveryDetailView,
+  WebhookDeliveryStatusName,
+  WebhookDeliveryView,
+} from "$lib/webhooks";
+import type {
   GetProjectPerformanceResponse,
   ListRunsResponse,
   ListUndeclaredReposResponse,
@@ -54,6 +59,7 @@ import type {
   ProjectNotificationChannelMeta,
   ProjectSecretMeta,
   Run,
+  WebhookDelivery,
   Worker,
 } from "$lib/proto/garimpo/v1/types";
 import {
@@ -70,6 +76,7 @@ import {
   RunPriority,
   RunState,
   RunTriggerEvent,
+  WebhookDeliveryStatus,
   WorkerArch,
   WorkerOs,
   WorkerStatus,
@@ -1527,4 +1534,171 @@ export async function testProjectNotificationChannel(
     httpStatus: response.httpStatus ?? null,
     error: response.error ?? null,
   };
+}
+
+function webhookDeliveryStatusName(status: WebhookDeliveryStatus): WebhookDeliveryStatusName {
+  switch (status) {
+    case WebhookDeliveryStatus.ACCEPTED:
+      return "accepted";
+    case WebhookDeliveryStatus.DEDUPLICATED:
+      return "deduplicated";
+    case WebhookDeliveryStatus.DUPLICATE:
+      return "duplicate";
+    case WebhookDeliveryStatus.IGNORED:
+      return "ignored";
+    case WebhookDeliveryStatus.REJECTED:
+      return "rejected";
+    case WebhookDeliveryStatus.BAD_REQUEST:
+      return "bad_request";
+    case WebhookDeliveryStatus.INVALID_SIGNATURE:
+      return "invalid_signature";
+    case WebhookDeliveryStatus.UNSPECIFIED:
+      return "unknown";
+  }
+}
+
+function protoWebhookDeliveryStatus(
+  status: WebhookDeliveryStatusName | null | undefined,
+): WebhookDeliveryStatus | undefined {
+  switch (status) {
+    case "accepted":
+      return WebhookDeliveryStatus.ACCEPTED;
+    case "deduplicated":
+      return WebhookDeliveryStatus.DEDUPLICATED;
+    case "duplicate":
+      return WebhookDeliveryStatus.DUPLICATE;
+    case "ignored":
+      return WebhookDeliveryStatus.IGNORED;
+    case "rejected":
+      return WebhookDeliveryStatus.REJECTED;
+    case "bad_request":
+      return WebhookDeliveryStatus.BAD_REQUEST;
+    case "invalid_signature":
+      return WebhookDeliveryStatus.INVALID_SIGNATURE;
+    default:
+      return undefined;
+  }
+}
+
+function webhookDeliveryView(delivery: WebhookDelivery): WebhookDeliveryView {
+  if (!delivery.deliveryId) {
+    throw new InvalidResponseError("WebhookDelivery.delivery_id must be non-empty");
+  }
+  return {
+    deliveryId: delivery.deliveryId,
+    eventName: delivery.eventName,
+    receivedAt: iso(delivery.receivedAt),
+    status: webhookDeliveryStatusName(delivery.status),
+    reason: delivery.reason ?? null,
+    httpStatus: delivery.httpStatus ?? null,
+    projectId: delivery.projectId !== undefined ? delivery.projectId.toString() : null,
+    githubRepoId: delivery.githubRepoId !== undefined ? delivery.githubRepoId.toString() : null,
+    action: delivery.action ?? null,
+    refName: delivery.refName ?? null,
+    headSha: delivery.headSha ?? null,
+    actor: delivery.actor ?? null,
+    runId: delivery.runId !== undefined ? delivery.runId.toString() : null,
+    deduplicatedRunId:
+      delivery.deduplicatedRunId !== undefined ? delivery.deduplicatedRunId.toString() : null,
+    jobId: delivery.jobId !== undefined ? delivery.jobId.toString() : null,
+    replayedFromDeliveryId: delivery.replayedFromDeliveryId ?? null,
+    payloadAvailable: delivery.payloadAvailable,
+    payloadExpired: delivery.payloadExpired,
+    payloadBytes: delivery.payloadBytes ?? null,
+    payloadExpiresAt: iso(delivery.payloadExpiresAt),
+  };
+}
+
+export interface WebhookDeliveryListFilters {
+  status?: WebhookDeliveryStatusName | null;
+  eventName?: string | null;
+  limit?: number;
+  beforeDeliveryId?: string | null;
+}
+
+export async function listProjectWebhookDeliveries(
+  token: string,
+  projectId: bigint,
+  filters: WebhookDeliveryListFilters = {},
+): Promise<{ deliveries: WebhookDeliveryView[]; nextBeforeDeliveryId: string | null }> {
+  invariant(projectId > 0n, "listProjectWebhookDeliveries requires a positive projectId");
+  const client = control();
+  const response = await unary(
+    client,
+    client.listWebhookDeliveries,
+    {
+      scope: { oneofKind: "projectId", projectId },
+      status: protoWebhookDeliveryStatus(filters.status),
+      eventName: filters.eventName || undefined,
+      limit: filters.limit ?? 50,
+      beforeDeliveryId: filters.beforeDeliveryId || undefined,
+    },
+    { metadata: authMetadata(token) },
+  );
+  return {
+    deliveries: response.deliveries.map(webhookDeliveryView),
+    nextBeforeDeliveryId: response.nextBeforeDeliveryId ?? null,
+  };
+}
+
+export async function listUnmatchedWebhookDeliveries(
+  token: string,
+  filters: WebhookDeliveryListFilters = {},
+): Promise<{ deliveries: WebhookDeliveryView[]; nextBeforeDeliveryId: string | null }> {
+  const client = control();
+  const response = await unary(
+    client,
+    client.listWebhookDeliveries,
+    {
+      scope: { oneofKind: "unmatched", unmatched: {} },
+      status: protoWebhookDeliveryStatus(filters.status),
+      eventName: filters.eventName || undefined,
+      limit: filters.limit ?? 50,
+      beforeDeliveryId: filters.beforeDeliveryId || undefined,
+    },
+    { metadata: authMetadata(token) },
+  );
+  return {
+    deliveries: response.deliveries.map(webhookDeliveryView),
+    nextBeforeDeliveryId: response.nextBeforeDeliveryId ?? null,
+  };
+}
+
+export async function getWebhookDelivery(
+  token: string,
+  deliveryId: string,
+): Promise<WebhookDeliveryDetailView> {
+  invariant(deliveryId.trim().length > 0, "getWebhookDelivery requires a deliveryId");
+  const client = control();
+  const response = await unary(
+    client,
+    client.getWebhookDelivery,
+    { deliveryId },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.delivery) {
+    throw new InvalidResponseError("GetWebhookDelivery response missing delivery");
+  }
+  return {
+    delivery: webhookDeliveryView(response.delivery),
+    payloadJson: response.payloadJson ?? null,
+  };
+}
+
+export async function replayWebhookDelivery(
+  token: string,
+  deliveryId: string,
+): Promise<WebhookDeliveryView> {
+  invariant(deliveryId.trim().length > 0, "replayWebhookDelivery requires a deliveryId");
+  const client = control();
+  const response = await unary(
+    client,
+    client.replayWebhookDelivery,
+    { deliveryId },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.delivery) {
+    throw new InvalidResponseError("ReplayWebhookDelivery response missing delivery");
+  }
+  return webhookDeliveryView(response.delivery);
 }

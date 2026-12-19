@@ -457,6 +457,9 @@ impl CacheGrpcHarness {
             sentinel_config: None,
             sentinel_sweeper: None,
             notification_sender: None,
+            webhook_trusted_senders: std::sync::Arc::new(
+                features::github::TrustedSenders::default_owner(),
+            ),
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

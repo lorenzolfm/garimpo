@@ -502,6 +502,10 @@ pub mod sql_types {
     pub struct WebauthnPublicKey;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "webhook_delivery_status"))]
+    pub struct WebhookDeliveryStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "webhook_role"))]
     pub struct WebhookRole;
 
@@ -837,12 +841,30 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::NonEmptyText;
+    use super::sql_types::WebhookDeliveryStatus;
+    use super::sql_types::PositiveBigint;
 
     github_webhook_deliveries (delivery_id) {
         delivery_id -> NonEmptyText,
         event_name -> NonEmptyText,
         received_at -> Timestamptz,
         deduplicated_run_id -> Nullable<Int8>,
+        status -> Nullable<WebhookDeliveryStatus>,
+        reason -> Nullable<Text>,
+        http_status -> Nullable<Int2>,
+        project_id -> Nullable<Int8>,
+        github_repo_id -> Nullable<PositiveBigint>,
+        action -> Nullable<Text>,
+        ref_name -> Nullable<Text>,
+        head_sha -> Nullable<Text>,
+        actor -> Nullable<Text>,
+        run_id -> Nullable<Int8>,
+        job_id -> Nullable<Int8>,
+        replayed_from_delivery_id -> Nullable<NonEmptyText>,
+        payload -> Nullable<Bytea>,
+        payload_bytes -> Nullable<Int4>,
+        payload_expires_at -> Nullable<Timestamptz>,
+        payload_pruned_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -1648,7 +1670,8 @@ diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(data_source_feeds -> data_sources (data_source_id));
 diesel::joinable!(github_ref_heads -> projects (project_id));
 diesel::joinable!(github_run_refs -> runs (run_id));
-diesel::joinable!(github_webhook_deliveries -> runs (deduplicated_run_id));
+diesel::joinable!(github_webhook_deliveries -> jobs (job_id));
+diesel::joinable!(github_webhook_deliveries -> projects (project_id));
 diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));

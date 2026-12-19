@@ -1970,6 +1970,106 @@ async fn ci_sweep_confirms_from_recent_runs_and_drops_removed_checks() {
 }
 
 #[tokio::test]
+async fn sweep_counts_every_cargo_command_that_rebuilt_dependencies() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), clock);
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+
+    let seeds: Vec<_> = (0..6_u32)
+        .map(|day| {
+            let created_at = now - time::Duration::days(i64::from(day) + 1);
+            database::queries::performance::SeedCompletedRun {
+                project_id,
+                worker_id,
+                head_sha: fixed_sha(day),
+                check_name: database::types::JobName::try_from("clippy").unwrap(),
+                job_state: database::types::JobState::Succeeded,
+                exit_code: Some(0),
+                summary_markdown: None,
+                created_at,
+                started_at: created_at,
+                finished_at: created_at + time::Duration::seconds(280),
+            }
+        })
+        .collect();
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            for seed in &seeds {
+                database::queries::performance::seed_completed_run(connection, seed).await?;
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+    let log = concat!(
+        "app-clippy> decompressing cargo artifacts from /nix/store/abc-app-deps/target.tar.zst\n",
+        "app-clippy> +++ command cargo clippy --locked --all-targets --workspace\n",
+        "app-clippy>     Checking seal v0.1.0 (/build/source/seal)\n",
+        "app-clippy>     Checking totp v0.1.0 (/build/source/totp)\n",
+        "app-clippy>     Finished `dev` profile [unoptimized] target(s) in 20.00s\n",
+        "app-clippy> +++ command cargo clippy --locked -p seal --lib\n",
+        "app-clippy>     Checking aead v0.6.1\n",
+        "app-clippy>     Checking aes v0.9.4\n",
+        "app-clippy>    Compiling getrandom v0.4.3\n",
+        "app-clippy>     Checking seal v0.1.0 (/build/source/seal)\n",
+        "app-clippy>     Finished `dev` profile [unoptimized] target(s) in 2m 00s\n",
+        "app-clippy> +++ command cargo clippy --locked -p totp --lib\n",
+        "app-clippy>     Checking hmac v0.13.0\n",
+        "app-clippy>     Checking sha1 v0.11.0\n",
+        "app-clippy>     Checking digest v0.11.3\n",
+        "app-clippy>     Checking totp v0.1.0 (/build/source/totp)\n",
+        "app-clippy>     Finished `dev` profile [unoptimized] target(s) in 2m 00s\n",
+    );
+    client
+        .execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at) \
+             SELECT id, 0, 'stderr', $1::bytea, 0, finished_at FROM jobs",
+            &[&log.as_bytes()],
+        )
+        .await
+        .unwrap();
+
+    database::within(
+        database::Budget::of(1),
+        features::insights::suggest::sweep_all_projects(
+            &pool,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+    .unwrap();
+    let cards = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(
+            &pool,
+            Some(project_id),
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cards.len(), 1);
+    let card = &cards[0];
+    assert_eq!(card.fingerprint.as_ref().unwrap().as_str(), "metrics:cargo-cache-miss:clippy");
+    assert!((card.rank_score.get() - 18.0).abs() < 1e-6);
+    let summary = card.summary.as_ref().unwrap().as_str();
+    assert!(summary.contains("2 of 3 Cargo commands"), "{summary}");
+    assert!(summary.contains("rebuilt 6 external crates"), "{summary}");
+    let option = card.options.as_slice().iter().find(|option| option.recommended()).unwrap();
+    assert!(option.title().contains("package selections"));
+    assert!(option.tradeoffs().contains("`-p seal --lib`, `-p totp --lib`"));
+    close.close();
+}
+
+#[tokio::test]
 async fn sweep_expires_a_flaky_check_whose_runs_had_other_events_or_bases() {
     const COMMITS: u32 = 8;
     const PUSHES_WITHOUT_BASE: u32 = 3;

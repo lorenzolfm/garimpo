@@ -278,6 +278,11 @@ async fn serve(
         sender
     });
     let outbox_cipher = std::sync::Arc::clone(&cipher);
+    let webhook_trusted_senders = std::sync::Arc::new(
+        webhook.as_ref().map_or_else(features::github::TrustedSenders::default_owner, |settings| {
+            settings.trusted_senders.clone()
+        }),
+    );
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -296,6 +301,7 @@ async fn serve(
         sentinel_sweeper: Some(sentinel_sweeper),
         data_source_connector: grafana_connector,
         notification_sender,
+        webhook_trusted_senders,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
