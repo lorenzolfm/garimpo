@@ -324,7 +324,7 @@ async fn authenticate_worker(
     let token = extract_bearer_token(metadata)?;
     match features::ci_workers::authenticate_worker(pool, token)
         .await
-        .map_err(|error| crate::grpc::database_status(&error))?
+        .map_err(|error| crate::grpc::retried_database_status(&error))?
     {
         features::ci_workers::AuthenticateWorkerOutcome::Authenticated(worker) => Ok(worker),
         features::ci_workers::AuthenticateWorkerOutcome::Unauthenticated => {
@@ -1246,7 +1246,16 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 lease_ttl,
             )
             .await
-            .map_err(|error| secret_feature_status(&error))?;
+            .map_err(|error| match error {
+                features::ci_projects::SecretError::Database(error) => {
+                    crate::grpc::retried_database_status(&error)
+                },
+                features::ci_projects::SecretError::Seal(_)
+                | features::ci_projects::SecretError::Open(_)
+                | features::ci_projects::SecretError::OpenCancelled(_) => {
+                    secret_feature_status(&error)
+                },
+            })?;
             let assignment = match outcome {
                 features::ci_runs::LeaseAssignmentOutcome::Assigned {
                     leased,
