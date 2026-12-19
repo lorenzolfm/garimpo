@@ -57,6 +57,10 @@ Each step gets one attempt by default. Set `max_attempts` from 1 to 100 to retry
 timeouts. The limit includes the first attempt. With `allow_failure = true`, an exhausted failure
 or timeout stays visible and counts as success for dependencies and the run.
 
+Set `junit_reports` on a step to show its test results on the run page and in the GitHub check, for
+example `junit_reports = ["target/nextest/default/junit.xml", "packages/**/junit.xml"]`. Paths are
+relative to the repository root. `*` matches within one path segment and `**` matches any number.
+
 By default, `when.status = "on_success"` requires successful dependencies. Use `"on_failure"`
 to run after at least one dependency fails, or `"always"` to run after all dependencies finish
 regardless of outcome. A skipped failure hook does not trigger another failure hook. Branch and

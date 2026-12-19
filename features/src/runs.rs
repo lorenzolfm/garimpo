@@ -676,16 +676,26 @@ pub async fn record_job_artifact_for_lease(
             return Ok(UploadJobArtifactOutcome::DigestMismatch);
         }
     }
+    let junit_report = payload
+        .as_deref()
+        .filter(|_| input.kind == database::types::ArtifactKind::JunitReport)
+        .map(|bytes| crate::junit::parse_junit_artifact(&input.relative_path, bytes));
     let outcome = pool
         .write(async move |connection| {
-            database::queries::runs::record_job_artifact_for_lease(
+            let outcome = database::queries::runs::record_job_artifact_for_lease(
                 connection,
                 worker_id,
                 lease_id,
                 &input,
                 payload.as_deref(),
             )
-            .await
+            .await?;
+            if let database::queries::runs::RecordJobArtifactOutcome::Created(row) = &outcome
+                && let Some(report) = &junit_report
+            {
+                crate::junit::merge_leased_job_test_report(connection, row, report.clone()).await?;
+            }
+            Ok(outcome)
         })
         .await?;
     Ok(match outcome {

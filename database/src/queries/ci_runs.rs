@@ -4874,6 +4874,7 @@ pub struct JobCheckContext {
     pub run: RunRecord,
     pub job: JobRecord,
     pub summary_json: serde_json::Value,
+    pub test_report_json: Option<serde_json::Value>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -4904,7 +4905,8 @@ pub async fn get_job_check_context(
         .await?;
     let run = RunRecord::from_row(run_row)?;
     let project = crate::queries::ci_projects::get_project(connection, run.project_id).await?;
-    Ok(Some(JobCheckContext { project, run, job, summary_json }))
+    let test_report_json = get_job_test_report(connection, job.id, job.attempt).await?;
+    Ok(Some(JobCheckContext { project, run, job, summary_json, test_report_json }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5065,5 +5067,66 @@ pub async fn earlier_main_test_jobs(
         .order(crate::schema::runs::id.desc())
         .select(FinishedTestJob::as_select())
         .load_up_to(connection, MAIN_TEST_JOBS_MAX)
+        .await
+}
+
+#[derive(diesel::Queryable, diesel::Selectable)]
+#[diesel(table_name = crate::schema::job_test_reports, check_for_backend(diesel::pg::Pg))]
+struct JobTestReportRow {
+    report_json: serde_json::Value,
+}
+
+pub async fn get_job_test_report(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+    attempt: crate::types::NonNegativeSmallint,
+) -> Result<Option<serde_json::Value>, crate::Error> {
+    let row: Option<JobTestReportRow> = crate::schema::job_test_reports::table
+        .filter(crate::schema::job_test_reports::job_id.eq(job_id))
+        .filter(crate::schema::job_test_reports::attempt.eq(attempt))
+        .select(JobTestReportRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    Ok(row.map(|item| item.report_json))
+}
+
+pub async fn upsert_job_test_report(
+    connection: &mut crate::WriteConnection<'_>,
+    job_id: crate::types::JobId,
+    attempt: crate::types::NonNegativeSmallint,
+    report_json: &serde_json::Value,
+) -> Result<(), crate::Error> {
+    assert!(report_json.is_object(), "job_test_reports.report_json must be a JSON object");
+    assert!(*attempt > 0, "a leased job has started at least one attempt");
+    let now = connection.now();
+    diesel::insert_into(crate::schema::job_test_reports::table)
+        .values((
+            crate::schema::job_test_reports::job_id.eq(job_id),
+            crate::schema::job_test_reports::attempt.eq(attempt),
+            crate::schema::job_test_reports::report_json.eq(report_json),
+            crate::schema::job_test_reports::updated_at.eq(now),
+        ))
+        .on_conflict((
+            crate::schema::job_test_reports::job_id,
+            crate::schema::job_test_reports::attempt,
+        ))
+        .do_update()
+        .set((
+            crate::schema::job_test_reports::report_json.eq(report_json),
+            crate::schema::job_test_reports::updated_at.eq(now),
+        ))
+        .execute_one(connection)
+        .await?;
+    Ok(())
+}
+
+pub async fn get_job_current_attempt(
+    connection: &mut crate::ReadConnection<'_>,
+    job_id: crate::types::JobId,
+) -> Result<crate::types::NonNegativeSmallint, crate::Error> {
+    crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .select(crate::schema::jobs::attempt)
+        .load_one(connection)
         .await
 }
