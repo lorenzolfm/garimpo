@@ -378,4 +378,97 @@ cargo check -p worker -pshared
       assert.equal((body.match(/tabindex="0"/g) ?? []).length, 2);
     }
   });
+
+  it("renders collapsible groups, toolbar controls, and hides ::endgroup::", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+    const text = [
+      "::group::Restore Nix cargo cache",
+      "copying store paths",
+      "::endgroup::",
+      "--- Run cargo clippy --all-targets",
+      "Checking garimpo-worker",
+      "error[E0308]: mismatched types",
+      "+++ Upload build artifacts",
+      "uploaded report.xml",
+    ].join("\n");
+    const { body } = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: { segments: [{ stream: "stdout", text: `${text}\n` }], bytes: text.length + 1 },
+        connection: "ended",
+        pinnedPage: null,
+        onPinnedPageChange: () => {},
+      },
+    });
+
+    assert.match(body, /Expand all/);
+    assert.match(body, /Collapse all/);
+    assert.match(body, /Restore Nix cargo cache/);
+    assert.match(body, /1 line</);
+    assert.match(body, /data-group-id="group-1"[^>]*aria-expanded="false"/);
+    assert.doesNotMatch(body, /copying store paths/);
+    assert.doesNotMatch(body, /::endgroup::/);
+    assert.match(
+      body,
+      /data-group-id="group-4"[^>]*data-group-error="true"[^>]*aria-expanded="true"/,
+    );
+    assert.match(body, /href="#job-101-L4"/);
+    assert.match(body, /href="#job-101-L6"/);
+    assert.match(body, /mismatched types/);
+    assert.match(body, /data-group-id="group-7"[^>]*aria-expanded="true"/);
+    assert.match(body, /uploaded report\.xml/);
+  });
+
+  it("omits Expand all and Collapse all for mid-line +++ prefixes and diff headers", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+    const text = [
+      "garimpo-clippy> +++ command cargo clippy --all-targets --workspace",
+      "--- a/src/lib.rs",
+      "+++ b/src/lib.rs",
+      "ok",
+    ].join("\n");
+    const { body } = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: { segments: [{ stream: "stderr", text: `${text}\n` }], bytes: text.length + 1 },
+        connection: "ended",
+        pinnedPage: null,
+        onPinnedPageChange: () => {},
+      },
+    });
+
+    assert.doesNotMatch(body, /Expand all/);
+    assert.doesNotMatch(body, /Collapse all/);
+    assert.doesNotMatch(body, /data-group-header="true"/);
+    assert.match(body, /garimpo-clippy> \+\+\+ command cargo clippy/);
+  });
+
+  it("renders a continuation header when an open group spans into the next page", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+    const text =
+      `::group::Compile workspace\n${"compiling crate\n".repeat(999)}` +
+      "error[E0308]: mismatched types\n::endgroup::\n";
+    const { body } = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: { segments: [{ stream: "stdout", text }], bytes: text.length },
+        connection: "ended",
+        pinnedPage: 1,
+        onPinnedPageChange: () => {},
+      },
+    });
+
+    assert.match(body, /data-group-continuation="true"/);
+    assert.match(body, /Compile workspace/);
+    assert.match(body, /\(continued\)/);
+    assert.match(body, /href="#job-101-L1001"/);
+    assert.match(body, /mismatched types/);
+    assert.doesNotMatch(body, /::endgroup::/);
+  });
 });

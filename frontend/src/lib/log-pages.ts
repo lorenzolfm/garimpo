@@ -4,8 +4,11 @@ import {
   findFirstErrorLine,
   indexLogLines,
   parsePageAnsiRuns,
+  scanLogGroups,
+  type LogGroup,
   type LogLine,
   type LogSegment,
+  type MutableLogGroup,
   type StreamStyles,
 } from "$lib/run-log";
 
@@ -24,6 +27,11 @@ export class LogPages {
   readonly #segments: readonly LogSegment[];
   readonly #starts: Position[] = [{ segment: 0, offset: 0 }];
   readonly #startStyles: StreamStyles[] = [new Map()];
+  readonly #startGroupIds: (readonly string[])[] = [[]];
+  readonly #committedGroups = new Map<string, MutableLogGroup>();
+  readonly #committedStack: string[] = [];
+  #tailGroups = new Map<string, MutableLogGroup>();
+  #tailNewGroupIds: string[] = [];
   #cursor: Position = { segment: 0, offset: 0 };
   #lineCount = 0;
   #partial: LogSegment["stream"] | null = null;
@@ -49,6 +57,8 @@ export class LogPages {
             this.#startStyles.push(
               parsePageAnsiRuns(lines, this.#startStyles[completed]).endStyles,
             );
+            scanLogGroups(lines, this.#committedGroups, this.#committedStack);
+            this.#startGroupIds.push([...this.#committedStack]);
             this.#firstError ??= findFirstErrorLine(lines)?.number ?? null;
           }
           this.#lineCount++;
@@ -61,6 +71,22 @@ export class LogPages {
     }
     const lastPage = this.#starts.length - 1;
     this.#tail = this.#readPage(lastPage);
+    this.#tailGroups = new Map<string, MutableLogGroup>();
+    const tailStack: string[] = [];
+    for (const id of this.#committedStack) {
+      const base = this.#committedGroups.get(id);
+      if (base !== undefined) {
+        this.#tailGroups.set(id, { ...base });
+        tailStack.push(id);
+      }
+    }
+    scanLogGroups(this.#tail, this.#tailGroups, tailStack);
+    this.#tailNewGroupIds = [];
+    for (const id of this.#tailGroups.keys()) {
+      if (!this.#committedGroups.has(id)) {
+        this.#tailNewGroupIds.push(id);
+      }
+    }
     return {
       lastPage,
       lineCount: this.#lineCount,
@@ -78,6 +104,53 @@ export class LogPages {
       throw new Error("Invariant violation: missing log page styles");
     }
     return styles;
+  }
+
+  hasGroups(): boolean {
+    return this.#committedGroups.size > 0 || this.#tailNewGroupIds.length > 0;
+  }
+
+  group(id: string): LogGroup | undefined {
+    return this.#tailGroups.get(id) ?? this.#committedGroups.get(id);
+  }
+
+  groups(): LogGroup[] {
+    const all: LogGroup[] = [];
+    for (const [id, group] of this.#committedGroups) {
+      all.push(this.#tailGroups.get(id) ?? group);
+    }
+    for (const id of this.#tailNewGroupIds) {
+      const group = this.#tailGroups.get(id);
+      if (group !== undefined) {
+        all.push(group);
+      }
+    }
+    return all;
+  }
+
+  startGroups(page: number): LogGroup[] {
+    const ids = this.#startGroupIds[page];
+    if (ids === undefined) {
+      throw new Error("Invariant violation: missing log page groups");
+    }
+    const result: LogGroup[] = [];
+    for (const id of ids) {
+      const group = this.group(id);
+      if (group !== undefined) {
+        result.push(group);
+      }
+    }
+    return result;
+  }
+
+  enclosingGroupsForLine(lineNumber: number): LogGroup[] {
+    const result: LogGroup[] = [];
+    for (const group of this.groups()) {
+      if (group.startLine < lineNumber && lineNumber <= group.endLine) {
+        result.push(group);
+      }
+    }
+    return result;
   }
 
   #readPage(page: number) {
