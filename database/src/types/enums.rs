@@ -676,6 +676,58 @@ impl ArtifactKind {
 
 impl_pg_enum!(ArtifactKind as "artifact_kind" over ArtifactKind);
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::WebhookDeliveryStatus)]
+pub enum WebhookDeliveryStatus {
+    Accepted,
+    Deduplicated,
+    Duplicate,
+    Ignored,
+    Rejected,
+    BadRequest,
+    InvalidSignature,
+}
+
+impl WebhookDeliveryStatus {
+    pub const ALL: &[Self] = &[
+        Self::Accepted,
+        Self::Deduplicated,
+        Self::Duplicate,
+        Self::Ignored,
+        Self::Rejected,
+        Self::BadRequest,
+        Self::InvalidSignature,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Deduplicated => "deduplicated",
+            Self::Duplicate => "duplicate",
+            Self::Ignored => "ignored",
+            Self::Rejected => "rejected",
+            Self::BadRequest => "bad_request",
+            Self::InvalidSignature => "invalid_signature",
+        }
+    }
+}
+
+impl_pg_enum!(
+    WebhookDeliveryStatus as "webhook_delivery_status" over WebhookDeliveryStatus
+);
+
 #[cfg(test)]
 mod tests {
     #[test]

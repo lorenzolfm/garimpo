@@ -1,0 +1,329 @@
+<script lang="ts">
+  import { enhance } from "$app/forms";
+  import {
+    AlertBanner,
+    Button,
+    CopyButton,
+    HiddenInput,
+    SelectField,
+    StatusBadge,
+    SurfaceCard,
+  } from "$lib/components/ui";
+  import {
+    WEBHOOK_EVENT_OPTIONS,
+    WEBHOOK_STATUS_OPTIONS,
+    formatPayloadBytes,
+    formatWebhookPayload,
+    replayDisabledReason,
+    shortSha,
+    webhookStatusMeta,
+    type WebhookDeliveriesLoadState,
+    type WebhookDeliveryDetailView,
+    type WebhookDeliveryStatusName,
+    type WebhookDeliveryView,
+  } from "$lib/webhooks";
+
+  export interface WebhookActionForm {
+    intent?: "inspect" | "replay" | "error";
+    problem?: string;
+    inspected?: WebhookDeliveryDetailView;
+    replayed?: WebhookDeliveryView;
+    replayedSourceId?: string;
+  }
+
+  interface Props {
+    mode: "project" | "unmatched";
+    basePath: string;
+    deliveriesState: WebhookDeliveriesLoadState;
+    selectedStatus: WebhookDeliveryStatusName | null;
+    selectedEvent: string | null;
+    form: WebhookActionForm | null;
+  }
+
+  let { mode, basePath, deliveriesState, selectedStatus, selectedEvent, form }: Props = $props();
+
+  let statusFilter = $derived(selectedStatus ?? "");
+  let eventFilter = $derived(selectedEvent ?? "");
+  let inspectedDelivery = $derived(form?.intent === "inspect" ? (form.inspected ?? null) : null);
+  let inspectedPrettyJson = $derived(
+    inspectedDelivery ? formatWebhookPayload(inspectedDelivery.payloadJson) : null,
+  );
+  let pendingDeliveryId = $state<string | null>(null);
+  let pendingAction = $state<"inspect" | "replay" | null>(null);
+
+  function formatTimestamp(iso: string | null): string {
+    if (!iso) {
+      return "—";
+    }
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) {
+      return iso;
+    }
+    return parsed
+      .toISOString()
+      .replace("T", " ")
+      .replace(/\.\d{3}Z$/, " UTC");
+  }
+
+  function linkedRunId(delivery: WebhookDeliveryView): string | null {
+    return delivery.runId ?? delivery.deduplicatedRunId;
+  }
+
+  function hasActiveFilters(): boolean {
+    return selectedStatus !== null || selectedEvent !== null;
+  }
+</script>
+
+<div class="space-y-4">
+  {#if form?.problem}
+    <AlertBanner tone="error" title="Webhook action failed">
+      {form.problem}
+    </AlertBanner>
+  {/if}
+
+  {#if form?.intent === "replay" && form.replayed}
+    {@const replayed = form.replayed}
+    {@const replayMeta = webhookStatusMeta(replayed.status)}
+    {@const replayRunId = linkedRunId(replayed)}
+    <AlertBanner tone="ok" title="Webhook replayed">
+      <div class="flex flex-wrap items-center gap-2 text-xs">
+        <span>
+          Replayed <code class="font-mono text-fg-primary">{form.replayedSourceId}</code> as
+          <code class="font-mono text-fg-primary">{replayed.deliveryId}</code>:
+        </span>
+        <StatusBadge tone={replayMeta.tone} label={replayMeta.label} size="sm" live={false} />
+        {#if replayed.reason}
+          <span class="text-fg-secondary">{replayed.reason}</span>
+        {/if}
+        {#if replayRunId}
+          <a href={`/runs/${replayRunId}`} class="font-mono text-accent underline">
+            View run #{replayRunId}
+          </a>
+        {/if}
+      </div>
+    </AlertBanner>
+  {/if}
+
+  <SurfaceCard>
+    <form method="GET" action={basePath} class="flex flex-wrap items-end gap-3 p-4">
+      <div class="min-w-44 flex-1 space-y-1">
+        <label for="webhook-status-filter" class="block text-xs font-medium text-fg-secondary">
+          Outcome
+        </label>
+        <SelectField id="webhook-status-filter" name="status" size="sm" value={statusFilter}>
+          <option value="">All outcomes</option>
+          {#each WEBHOOK_STATUS_OPTIONS as option (option.value)}
+            <option value={option.value}>{option.label}</option>
+          {/each}
+        </SelectField>
+      </div>
+
+      <div class="min-w-44 flex-1 space-y-1">
+        <label for="webhook-event-filter" class="block text-xs font-medium text-fg-secondary">
+          Event
+        </label>
+        <SelectField id="webhook-event-filter" name="event" size="sm" value={eventFilter}>
+          <option value="">All events</option>
+          {#each WEBHOOK_EVENT_OPTIONS as eventName (eventName)}
+            <option value={eventName}>{eventName}</option>
+          {/each}
+        </SelectField>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <Button type="submit" variant="primary" size="sm">Apply filters</Button>
+        {#if hasActiveFilters()}
+          <Button href={basePath} variant="secondary" size="sm">Reset</Button>
+        {/if}
+      </div>
+    </form>
+  </SurfaceCard>
+
+  {#if deliveriesState.kind === "error"}
+    <AlertBanner tone="error" title="Could not load webhook deliveries">
+      {deliveriesState.problem}
+    </AlertBanner>
+  {:else if deliveriesState.deliveries.length === 0}
+    <SurfaceCard>
+      <div class="p-8 text-center">
+        <p class="text-sm font-medium text-fg-primary">No webhook deliveries recorded</p>
+        <p class="mt-1 text-xs text-fg-secondary">
+          {#if hasActiveFilters()}
+            Try clearing the status or event filter to see older deliveries.
+          {:else if mode === "unmatched"}
+            Invalid-signature, malformed, and unregistered-repository deliveries will appear here.
+          {:else}
+            Recent GitHub webhook deliveries for this project will appear here with payloads
+            retained for 7 days.
+          {/if}
+        </p>
+      </div>
+    </SurfaceCard>
+  {:else}
+    <div class="space-y-3">
+      {#each deliveriesState.deliveries as delivery (delivery.deliveryId)}
+        {@const meta = webhookStatusMeta(delivery.status)}
+        {@const runId = linkedRunId(delivery)}
+        {@const disabledReason = replayDisabledReason(delivery)}
+        {@const sha = shortSha(delivery.headSha)}
+        {@const isInspected = inspectedDelivery?.delivery.deliveryId === delivery.deliveryId}
+        {@const isInspecting =
+          pendingAction === "inspect" && pendingDeliveryId === delivery.deliveryId}
+        {@const isReplaying =
+          pendingAction === "replay" && pendingDeliveryId === delivery.deliveryId}
+        <SurfaceCard>
+          <div class="space-y-3 p-4">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+              <div class="min-w-0 flex-1 space-y-1.5">
+                <div class="flex flex-wrap items-center gap-2">
+                  <StatusBadge tone={meta.tone} label={meta.label} size="sm" live={false} />
+                  <span
+                    class="rounded border border-border-subtle bg-canvas px-2 py-0.5 font-mono
+                           text-xs text-fg-primary"
+                  >
+                    {delivery.eventName}{#if delivery.action}
+                      <span class="text-fg-secondary"> · {delivery.action}</span>
+                    {/if}
+                  </span>
+                  {#if delivery.httpStatus !== null}
+                    <span class="font-mono text-xs text-fg-secondary">
+                      HTTP {delivery.httpStatus}
+                    </span>
+                  {/if}
+                  {#if delivery.replayedFromDeliveryId}
+                    <span
+                      class="rounded border border-accent/35 bg-accent/10 px-2 py-0.5 font-mono
+                             text-xs text-accent"
+                    >
+                      replayed from {delivery.replayedFromDeliveryId}
+                    </span>
+                  {/if}
+                </div>
+
+                <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
+                  <span class="inline-flex items-center gap-1.5 font-mono text-fg-primary">
+                    <span>{delivery.deliveryId}</span>
+                    <CopyButton value={delivery.deliveryId} label="Copy ID" />
+                  </span>
+                  <span>{formatTimestamp(delivery.receivedAt)}</span>
+                  {#if mode === "unmatched" && delivery.githubRepoId}
+                    <span class="font-mono">repo #{delivery.githubRepoId}</span>
+                  {/if}
+                  {#if delivery.refName}
+                    <span class="font-mono">{delivery.refName}</span>
+                  {/if}
+                  {#if sha}
+                    <span class="font-mono">{sha}</span>
+                  {/if}
+                  {#if delivery.actor}
+                    <span>by <span class="font-mono text-fg-primary">{delivery.actor}</span></span>
+                  {/if}
+                </div>
+
+                {#if delivery.reason}
+                  <p class="text-xs text-fg-secondary">{delivery.reason}</p>
+                {/if}
+              </div>
+
+              <div class="flex flex-wrap items-center gap-2">
+                {#if runId}
+                  <Button href={`/runs/${runId}`} variant="secondary" size="sm">
+                    Run #{runId}
+                  </Button>
+                {/if}
+
+                <form
+                  method="POST"
+                  action="?/inspect"
+                  use:enhance={() => {
+                    pendingDeliveryId = delivery.deliveryId;
+                    pendingAction = "inspect";
+                    return async ({ update }) => {
+                      await update({ reset: false });
+                      pendingDeliveryId = null;
+                      pendingAction = null;
+                    };
+                  }}
+                >
+                  <HiddenInput name="deliveryId" value={delivery.deliveryId} />
+                  <Button type="submit" variant="secondary" size="sm" disabled={isInspecting}>
+                    {isInspecting
+                      ? "Loading…"
+                      : isInspected
+                        ? "Refresh payload"
+                        : "Inspect payload"}
+                  </Button>
+                </form>
+
+                <form
+                  method="POST"
+                  action="?/replay"
+                  use:enhance={() => {
+                    pendingDeliveryId = delivery.deliveryId;
+                    pendingAction = "replay";
+                    return async ({ update }) => {
+                      await update({ reset: false });
+                      pendingDeliveryId = null;
+                      pendingAction = null;
+                    };
+                  }}
+                >
+                  <HiddenInput name="deliveryId" value={delivery.deliveryId} />
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={disabledReason !== null || isReplaying}
+                    title={disabledReason ?? "Replay this webhook delivery"}
+                  >
+                    {isReplaying ? "Replaying…" : "Replay"}
+                  </Button>
+                </form>
+              </div>
+            </div>
+
+            <div
+              class="flex flex-wrap items-center justify-between gap-2 border-t
+                     border-border-subtle pt-2 text-xs text-fg-secondary"
+            >
+              <div class="flex flex-wrap items-center gap-3">
+                <span>Payload: {formatPayloadBytes(delivery.payloadBytes)}</span>
+                {#if delivery.payloadAvailable && delivery.payloadExpiresAt}
+                  <span>Retained until {formatTimestamp(delivery.payloadExpiresAt)}</span>
+                {:else if disabledReason}
+                  <span>{disabledReason}</span>
+                {/if}
+              </div>
+              {#if delivery.jobId}
+                <span class="font-mono">job #{delivery.jobId}</span>
+              {/if}
+            </div>
+
+            {#if isInspected}
+              <div class="space-y-2 rounded-control border border-border-default bg-canvas p-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <span class="font-mono text-xs font-medium text-fg-primary">
+                    Raw webhook payload
+                  </span>
+                  {#if inspectedPrettyJson}
+                    <CopyButton value={inspectedPrettyJson} label="Copy JSON" />
+                  {/if}
+                </div>
+                {#if inspectedPrettyJson}
+                  <pre
+                    class="max-h-96 overflow-auto rounded border border-border-subtle
+                           bg-surface-card p-3 font-mono text-xs leading-relaxed
+                           text-fg-primary">{inspectedPrettyJson}</pre>
+                {:else}
+                  <p class="text-xs text-fg-secondary">
+                    {disabledReason ?? "No raw payload is stored for this delivery."}
+                  </p>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        </SurfaceCard>
+      {/each}
+    </div>
+  {/if}
+</div>

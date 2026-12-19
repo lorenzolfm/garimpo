@@ -1546,6 +1546,438 @@ pub(crate) fn effective_trusted<'a>(
     }
 }
 
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetWebhookDeliveryOutcome {
+    Found(Box<database::queries::github_webhook_deliveries::WebhookDeliveryDetail>),
+    NotFound,
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayWebhookDeliveryOutcome {
+    Replayed(Box<database::queries::github_webhook_deliveries::WebhookDeliverySummary>),
+    NotFound,
+    PayloadExpired,
+    PayloadUnavailable,
+}
+
+pub async fn list_webhook_deliveries(
+    pool: &database::Pool,
+    filter: &database::queries::github_webhook_deliveries::WebhookDeliveryFilter,
+) -> Result<database::queries::github_webhook_deliveries::WebhookDeliveryPage, database::Error> {
+    let filter = filter.clone();
+    pool.read(async move |connection| {
+        database::queries::github_webhook_deliveries::list_deliveries(connection, &filter).await
+    })
+    .await
+}
+
+pub async fn get_webhook_delivery(
+    pool: &database::Pool,
+    delivery_id: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
+) -> Result<GetWebhookDeliveryOutcome, database::Error> {
+    let delivery_id = delivery_id.clone();
+    let detail = pool
+        .read(async move |connection| {
+            database::queries::github_webhook_deliveries::get_delivery(connection, &delivery_id)
+                .await
+        })
+        .await?;
+    Ok(match detail {
+        Some(found) => GetWebhookDeliveryOutcome::Found(Box::new(found)),
+        None => GetWebhookDeliveryOutcome::NotFound,
+    })
+}
+
+pub async fn prune_expired_webhook_payloads(
+    pool: &database::Pool,
+) -> Result<database::queries::github_webhook_deliveries::PrunePayloadsSummary, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::github_webhook_deliveries::prune_expired_payloads(
+            connection,
+            database::queries::github_webhook_deliveries::WEBHOOK_PAYLOAD_CAP_PER_SCOPE,
+        )
+        .await
+    })
+    .await
+}
+
+pub async fn record_webhook_header_rejection(
+    pool: &database::Pool,
+    event_header: Option<&str>,
+    status: database::types::WebhookDeliveryStatus,
+    http_status: i16,
+    reason: &str,
+) -> Result<(), database::Error> {
+    let prefix = match status {
+        database::types::WebhookDeliveryStatus::InvalidSignature => "invalid-sig",
+        database::types::WebhookDeliveryStatus::BadRequest => "bad-req",
+        database::types::WebhookDeliveryStatus::Accepted
+        | database::types::WebhookDeliveryStatus::Deduplicated
+        | database::types::WebhookDeliveryStatus::Duplicate
+        | database::types::WebhookDeliveryStatus::Ignored
+        | database::types::WebhookDeliveryStatus::Rejected => "header-err",
+    };
+    let event_name = event_header
+        .and_then(|raw| {
+            database::queries::github_webhook_deliveries::WebhookEventName::parse(raw).ok()
+        })
+        .unwrap_or_else(database::queries::github_webhook_deliveries::WebhookEventName::unknown);
+    persist_unmatched_outcome(
+        pool,
+        UnmatchedDeliveryId::Synthetic(prefix),
+        event_name,
+        status,
+        http_status,
+        reason.to_owned(),
+        database::queries::github_webhook_deliveries::WebhookDeliveryMetadata::default(),
+        None,
+    )
+    .await
+}
+
+pub async fn replay_webhook_delivery(
+    pool: &database::Pool,
+    trusted_senders: &TrustedSenders,
+    delivery_id: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
+) -> Result<ReplayWebhookDeliveryOutcome, database::Error> {
+    let parent_id = delivery_id.clone();
+    let trusted_senders = trusted_senders.clone();
+    let (outcome, metric_result, project_slug, superseded_events) = pool
+        .write(async move |connection| {
+            let Some(detail) =
+                database::queries::github_webhook_deliveries::get_delivery(connection, &parent_id)
+                    .await?
+            else {
+                return Ok((ReplayWebhookDeliveryOutcome::NotFound, None, None, Vec::new()));
+            };
+            let Some(payload) = detail.payload else {
+                let missing = if detail.summary.payload_expired {
+                    ReplayWebhookDeliveryOutcome::PayloadExpired
+                } else {
+                    ReplayWebhookDeliveryOutcome::PayloadUnavailable
+                };
+                return Ok((missing, None, None, Vec::new()));
+            };
+
+            let replay_id =
+                database::queries::github_webhook_deliveries::WebhookDeliveryId::synthetic(
+                    "replay",
+                    connection.now(),
+                );
+            database::queries::github_webhook_deliveries::record_replay_delivery(
+                connection,
+                &replay_id,
+                &detail.summary.event_name,
+                &parent_id,
+            )
+            .await?;
+
+            let base_metadata = extract_verified_payload_metadata(&payload);
+            let parsed = match project_config::parse_github_webhook(
+                detail.summary.event_name.as_str(),
+                &payload,
+            ) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    let message = error.to_string();
+                    let record =
+                        database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                            status: database::types::WebhookDeliveryStatus::BadRequest,
+                            reason: Some(&message),
+                            http_status: 400,
+                            metadata: base_metadata,
+                            run_id: None,
+                            deduplicated_run_id: None,
+                            job_id: None,
+                            payload: Some(&payload),
+                        };
+                    let summary =
+                        database::queries::github_webhook_deliveries::update_delivery_outcome(
+                            connection, &replay_id, &record,
+                        )
+                        .await?;
+                    return Ok((
+                        ReplayWebhookDeliveryOutcome::Replayed(Box::new(summary)),
+                        Some(crate::metrics::WebhookResult::BadRequest),
+                        None,
+                        Vec::new(),
+                    ));
+                },
+            };
+
+            let evaluated = evaluate_parsed_webhook_in_tx(
+                connection,
+                &replay_id,
+                &detail.summary.event_name,
+                &parsed,
+                &trusted_senders,
+                base_metadata,
+            )
+            .await?;
+            let metric = webhook_metric_result(&evaluated.outcome);
+            let record = build_delivery_outcome_record(
+                &evaluated.outcome,
+                evaluated.metadata,
+                Some(&payload),
+            );
+            let summary = database::queries::github_webhook_deliveries::update_delivery_outcome(
+                connection, &replay_id, &record,
+            )
+            .await?;
+            Ok((
+                ReplayWebhookDeliveryOutcome::Replayed(Box::new(summary)),
+                Some(metric),
+                evaluated.project_slug,
+                evaluated.superseded_events,
+            ))
+        })
+        .await?;
+
+    crate::metrics::record_terminal_events(&superseded_events);
+    if let Some(result) = metric_result {
+        crate::metrics::record_webhook_delivery(result, project_slug.as_ref());
+    }
+    Ok(outcome)
+}
+
+fn webhook_metric_result(outcome: &IngestWebhookOutcome) -> crate::metrics::WebhookResult {
+    match outcome {
+        IngestWebhookOutcome::InvalidSignature(_) => {
+            crate::metrics::WebhookResult::InvalidSignature
+        },
+        IngestWebhookOutcome::BadRequest(_) => crate::metrics::WebhookResult::BadRequest,
+        IngestWebhookOutcome::Duplicate { .. } => crate::metrics::WebhookResult::Duplicate,
+        IngestWebhookOutcome::Deduplicated { .. } => crate::metrics::WebhookResult::Deduplicated,
+        IngestWebhookOutcome::Ignored { .. } => crate::metrics::WebhookResult::Ignored,
+        IngestWebhookOutcome::Rejected { .. } => crate::metrics::WebhookResult::Rejected,
+        IngestWebhookOutcome::Accepted(_) => crate::metrics::WebhookResult::Accepted,
+    }
+}
+
+fn extract_verified_payload_metadata(
+    payload: &[u8],
+) -> database::queries::github_webhook_deliveries::WebhookDeliveryMetadata {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(payload) else {
+        return database::queries::github_webhook_deliveries::WebhookDeliveryMetadata::default();
+    };
+    let action = value.get("action").and_then(serde_json::Value::as_str).map(str::to_owned);
+    let github_repo_id = value
+        .get("repository")
+        .and_then(|repo| repo.get("id"))
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|id| database::types::PositiveBigint::try_from(id).ok());
+    let ref_name = value.get("ref").and_then(serde_json::Value::as_str).map(str::to_owned);
+    let head_sha = value
+        .get("after")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            value
+                .get("pull_request")
+                .and_then(|pr| pr.get("head"))
+                .and_then(|head| head.get("sha"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .map(str::to_owned);
+    let actor = value
+        .get("sender")
+        .and_then(|sender| sender.get("login"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    database::queries::github_webhook_deliveries::WebhookDeliveryMetadata {
+        project_id: None,
+        github_repo_id,
+        action,
+        ref_name,
+        head_sha,
+        actor,
+    }
+}
+
+fn enrich_metadata_from_event(
+    metadata: &mut database::queries::github_webhook_deliveries::WebhookDeliveryMetadata,
+    event: &project_config::WebhookEvent,
+) {
+    if let Some(raw_repo_id) = event.repository_id()
+        && let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get())
+        && let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64)
+    {
+        metadata.github_repo_id = Some(repo_id);
+    }
+    metadata.head_sha = Some(event.commit_sha().to_owned());
+    if let Some(sender) = event.sender_login() {
+        metadata.actor = Some(sender.to_owned());
+    }
+    match event {
+        project_config::WebhookEvent::Push(push) => {
+            metadata.ref_name = Some(push.ref_name());
+        },
+        project_config::WebhookEvent::PullRequest(pr) => {
+            metadata.ref_name = Some(format!("refs/pull/{}/head", pr.number()));
+            if metadata.actor.is_none()
+                && let Some(author) = pr.author_login()
+            {
+                metadata.actor = Some(author.to_owned());
+            }
+        },
+        project_config::WebhookEvent::CheckRerun(_) => {},
+    }
+}
+
+fn build_delivery_outcome_record<'a>(
+    outcome: &'a IngestWebhookOutcome,
+    metadata: database::queries::github_webhook_deliveries::WebhookDeliveryMetadata,
+    payload: Option<&'a [u8]>,
+) -> database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord<'a> {
+    match outcome {
+        IngestWebhookOutcome::Accepted(accepted) => {
+            database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                status: database::types::WebhookDeliveryStatus::Accepted,
+                reason: None,
+                http_status: 202,
+                metadata,
+                run_id: Some(accepted.run_id),
+                deduplicated_run_id: None,
+                job_id: Some(accepted.job_id),
+                payload,
+            }
+        },
+        IngestWebhookOutcome::Deduplicated { run_id, .. } => {
+            database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                status: database::types::WebhookDeliveryStatus::Deduplicated,
+                reason: Some("deduplicated against an existing run for this commit"),
+                http_status: 200,
+                metadata,
+                run_id: None,
+                deduplicated_run_id: Some(*run_id),
+                job_id: None,
+                payload,
+            }
+        },
+        IngestWebhookOutcome::Duplicate { .. } => {
+            database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                status: database::types::WebhookDeliveryStatus::Duplicate,
+                reason: Some("duplicate delivery"),
+                http_status: 200,
+                metadata,
+                run_id: None,
+                deduplicated_run_id: None,
+                job_id: None,
+                payload: None,
+            }
+        },
+        IngestWebhookOutcome::Ignored { reason, .. } => {
+            database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                status: database::types::WebhookDeliveryStatus::Ignored,
+                reason: Some(reason.as_str()),
+                http_status: 200,
+                metadata,
+                run_id: None,
+                deduplicated_run_id: None,
+                job_id: None,
+                payload,
+            }
+        },
+        IngestWebhookOutcome::Rejected { reason, .. } => {
+            database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                status: database::types::WebhookDeliveryStatus::Rejected,
+                reason: Some(reason.as_str()),
+                http_status: 403,
+                metadata,
+                run_id: None,
+                deduplicated_run_id: None,
+                job_id: None,
+                payload,
+            }
+        },
+        IngestWebhookOutcome::BadRequest(message) => {
+            database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                status: database::types::WebhookDeliveryStatus::BadRequest,
+                reason: Some(message.as_str()),
+                http_status: 400,
+                metadata,
+                run_id: None,
+                deduplicated_run_id: None,
+                job_id: None,
+                payload,
+            }
+        },
+        IngestWebhookOutcome::InvalidSignature(_) => {
+            database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                status: database::types::WebhookDeliveryStatus::InvalidSignature,
+                reason: Some("invalid webhook signature"),
+                http_status: 401,
+                metadata,
+                run_id: None,
+                deduplicated_run_id: None,
+                job_id: None,
+                payload: None,
+            }
+        },
+    }
+}
+
+struct EvaluatedWebhook {
+    outcome: IngestWebhookOutcome,
+    project_slug: Option<database::types::ProjectSlug>,
+    superseded_events: Vec<crate::metrics::TerminalJobEvent>,
+    metadata: database::queries::github_webhook_deliveries::WebhookDeliveryMetadata,
+}
+
+enum UnmatchedDeliveryId {
+    Explicit(database::queries::github_webhook_deliveries::WebhookDeliveryId),
+    Synthetic(&'static str),
+}
+
+async fn persist_unmatched_outcome(
+    pool: &database::Pool,
+    delivery_id: UnmatchedDeliveryId,
+    event_name: database::queries::github_webhook_deliveries::WebhookEventName,
+    status: database::types::WebhookDeliveryStatus,
+    http_status: i16,
+    reason: String,
+    metadata: database::queries::github_webhook_deliveries::WebhookDeliveryMetadata,
+    payload: Option<Vec<u8>>,
+) -> Result<(), database::Error> {
+    let shared = std::sync::Arc::new((delivery_id, event_name, reason, metadata, payload));
+    let outcome = pool
+        .write(async move |connection| {
+            let shared = std::sync::Arc::clone(&shared);
+            let (delivery_id, event_name, reason, metadata, payload) = &*shared;
+            let record =
+                database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                    status,
+                    reason: Some(reason.as_str()),
+                    http_status,
+                    metadata: metadata.clone(),
+                    run_id: None,
+                    deduplicated_run_id: None,
+                    job_id: None,
+                    payload: payload.as_deref(),
+                };
+            let source = match delivery_id {
+                UnmatchedDeliveryId::Explicit(id) => {
+                    database::queries::github_webhook_deliveries::DeliveryIdSource::Explicit(id)
+                },
+                UnmatchedDeliveryId::Synthetic(prefix) => {
+                    database::queries::github_webhook_deliveries::DeliveryIdSource::Synthetic(
+                        prefix,
+                    )
+                },
+            };
+            database::queries::github_webhook_deliveries::record_standalone_delivery(
+                connection, source, event_name, &record,
+            )
+            .await
+        })
+        .await?;
+    if outcome == database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Duplicate {
+        tracing::debug!("unmatched webhook delivery ID collided with existing row");
+    }
+    Ok(())
+}
+
 async fn ingest_github_webhook_inner(
     pool: &database::Pool,
     secret: &WebhookSecret,
@@ -1555,8 +1987,25 @@ async fn ingest_github_webhook_inner(
     signature_header: Option<&str>,
     payload: &[u8],
 ) -> Result<IngestedWebhook, database::Error> {
+    let fallback_event = event_header
+        .and_then(|raw| {
+            database::queries::github_webhook_deliveries::WebhookEventName::parse(raw).ok()
+        })
+        .unwrap_or_else(database::queries::github_webhook_deliveries::WebhookEventName::unknown);
+
     let Some(signature) = signature_header else {
         tracing::warn!("rejected GitHub webhook: missing X-Hub-Signature-256 header");
+        persist_unmatched_outcome(
+            pool,
+            UnmatchedDeliveryId::Synthetic("invalid-sig"),
+            fallback_event,
+            database::types::WebhookDeliveryStatus::InvalidSignature,
+            401,
+            "missing X-Hub-Signature-256 header".to_owned(),
+            database::queries::github_webhook_deliveries::WebhookDeliveryMetadata::default(),
+            None,
+        )
+        .await?;
         return Ok((
             IngestWebhookOutcome::InvalidSignature(project_config::SignatureCheck::MalformedHeader),
             None,
@@ -1566,66 +2015,137 @@ async fn ingest_github_webhook_inner(
     let check = project_config::verify_github_signature(secret.expose(), payload, signature);
     if check != project_config::SignatureCheck::Valid {
         tracing::warn!(reason = %check, "rejected GitHub webhook: invalid signature");
+        persist_unmatched_outcome(
+            pool,
+            UnmatchedDeliveryId::Synthetic("invalid-sig"),
+            fallback_event,
+            database::types::WebhookDeliveryStatus::InvalidSignature,
+            401,
+            check.to_string(),
+            database::queries::github_webhook_deliveries::WebhookDeliveryMetadata::default(),
+            None,
+        )
+        .await?;
         return Ok((IngestWebhookOutcome::InvalidSignature(check), None, Vec::new()));
     }
 
+    let base_metadata = extract_verified_payload_metadata(payload);
+
     let Some(raw_delivery) = delivery_header else {
-        return Ok((
-            IngestWebhookOutcome::BadRequest("missing X-GitHub-Delivery header".to_owned()),
-            None,
-            Vec::new(),
-        ));
+        let message = "missing X-GitHub-Delivery header".to_owned();
+        persist_unmatched_outcome(
+            pool,
+            UnmatchedDeliveryId::Synthetic("bad-req"),
+            fallback_event,
+            database::types::WebhookDeliveryStatus::BadRequest,
+            400,
+            message.clone(),
+            base_metadata,
+            Some(payload.to_vec()),
+        )
+        .await?;
+        return Ok((IngestWebhookOutcome::BadRequest(message), None, Vec::new()));
     };
     let delivery_id = match database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
         raw_delivery.to_owned(),
     ) {
         Ok(id) => id,
         Err(error) => {
-            return Ok((
-                IngestWebhookOutcome::BadRequest(format!("X-GitHub-Delivery: {error}")),
-                None,
-                Vec::new(),
-            ));
+            let message = format!("X-GitHub-Delivery: {error}");
+            persist_unmatched_outcome(
+                pool,
+                UnmatchedDeliveryId::Synthetic("bad-req"),
+                fallback_event,
+                database::types::WebhookDeliveryStatus::BadRequest,
+                400,
+                message.clone(),
+                base_metadata,
+                Some(payload.to_vec()),
+            )
+            .await?;
+            return Ok((IngestWebhookOutcome::BadRequest(message), None, Vec::new()));
         },
     };
     let Some(raw_event) = event_header else {
-        return Ok((
-            IngestWebhookOutcome::BadRequest("missing X-GitHub-Event header".to_owned()),
-            None,
-            Vec::new(),
-        ));
+        let message = "missing X-GitHub-Event header".to_owned();
+        persist_unmatched_outcome(
+            pool,
+            UnmatchedDeliveryId::Explicit(delivery_id),
+            database::queries::github_webhook_deliveries::WebhookEventName::unknown(),
+            database::types::WebhookDeliveryStatus::BadRequest,
+            400,
+            message.clone(),
+            base_metadata,
+            Some(payload.to_vec()),
+        )
+        .await?;
+        return Ok((IngestWebhookOutcome::BadRequest(message), None, Vec::new()));
     };
     let event_name = match database::queries::github_webhook_deliveries::WebhookEventName::parse(
         raw_event.to_owned(),
     ) {
         Ok(name) => name,
         Err(error) => {
-            return Ok((
-                IngestWebhookOutcome::BadRequest(format!("X-GitHub-Event: {error}")),
-                None,
-                Vec::new(),
-            ));
+            let message = format!("X-GitHub-Event: {error}");
+            persist_unmatched_outcome(
+                pool,
+                UnmatchedDeliveryId::Explicit(delivery_id),
+                database::queries::github_webhook_deliveries::WebhookEventName::unknown(),
+                database::types::WebhookDeliveryStatus::BadRequest,
+                400,
+                message.clone(),
+                base_metadata,
+                Some(payload.to_vec()),
+            )
+            .await?;
+            return Ok((IngestWebhookOutcome::BadRequest(message), None, Vec::new()));
         },
     };
 
     let parsed = match project_config::parse_github_webhook(event_name.as_str(), payload) {
         Ok(parsed) => parsed,
         Err(error) => {
+            let message = error.to_string();
             tracing::warn!(
                 delivery_id = delivery_id.as_str(),
                 event = event_name.as_str(),
                 %error,
                 "rejected malformed GitHub webhook payload"
             );
-            return Ok((IngestWebhookOutcome::BadRequest(error.to_string()), None, Vec::new()));
+            persist_unmatched_outcome(
+                pool,
+                UnmatchedDeliveryId::Explicit(delivery_id),
+                event_name,
+                database::types::WebhookDeliveryStatus::BadRequest,
+                400,
+                message.clone(),
+                base_metadata,
+                Some(payload.to_vec()),
+            )
+            .await?;
+            return Ok((IngestWebhookOutcome::BadRequest(message), None, Vec::new()));
         },
     };
 
-    let shared = std::sync::Arc::new((delivery_id, event_name, parsed, trusted_senders.clone()));
+    let shared = std::sync::Arc::new((
+        delivery_id,
+        event_name,
+        parsed,
+        trusted_senders.clone(),
+        base_metadata,
+        payload.to_vec(),
+    ));
     let (outcome, project_slug, superseded_events) = pool
         .write(async move |connection| {
             let shared = std::sync::Arc::clone(&shared);
-            let (delivery_id_ref, event_name_ref, parsed_ref, trusted_senders) = &*shared;
+            let (
+                delivery_id_ref,
+                event_name_ref,
+                parsed_ref,
+                trusted_senders,
+                base_metadata,
+                payload_bytes,
+            ) = &*shared;
             let recorded = database::queries::github_webhook_deliveries::record_delivery(
                 connection,
                 delivery_id_ref,
@@ -1640,6 +2160,46 @@ async fn ingest_github_webhook_inner(
                     event = event_name_ref.as_str(),
                     "ignored duplicate GitHub webhook delivery"
                 );
+                let mut dup_metadata = base_metadata.clone();
+                if let Some(existing) = database::queries::github_webhook_deliveries::get_delivery(
+                    connection,
+                    delivery_id_ref,
+                )
+                .await?
+                {
+                    dup_metadata.project_id = existing.summary.project_id;
+                    if dup_metadata.github_repo_id.is_none() {
+                        dup_metadata.github_repo_id = existing.summary.github_repo_id;
+                    }
+                }
+                let dup_reason = format!("duplicate delivery of {}", delivery_id_ref.as_str());
+                let dup_record =
+                    database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                        status: database::types::WebhookDeliveryStatus::Duplicate,
+                        reason: Some(&dup_reason),
+                        http_status: 200,
+                        metadata: dup_metadata,
+                        run_id: None,
+                        deduplicated_run_id: None,
+                        job_id: None,
+                        payload: None,
+                    };
+                let dup_logged =
+                    database::queries::github_webhook_deliveries::record_standalone_delivery(
+                        connection,
+                        database::queries::github_webhook_deliveries::DeliveryIdSource::Synthetic(
+                            "dup",
+                        ),
+                        event_name_ref,
+                        &dup_record,
+                    )
+                    .await?;
+                if matches!(
+                    dup_logged,
+                    database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Duplicate
+                ) {
+                    tracing::debug!("duplicate delivery audit ID collided with existing row");
+                }
                 return Ok((
                     IngestWebhookOutcome::Duplicate {
                         delivery_id: delivery_id_ref.as_str().to_owned(),
@@ -1649,399 +2209,28 @@ async fn ingest_github_webhook_inner(
                 ));
             }
 
-            let event = match parsed_ref {
-                project_config::ParsedWebhookEvent::Ignored(reason) => {
-                    tracing::info!(
-                        delivery_id = delivery_id_ref.as_str(),
-                        event = event_name_ref.as_str(),
-                        %reason,
-                        "ignored GitHub webhook event"
-                    );
-                    return Ok((
-                        IngestWebhookOutcome::Ignored {
-                            delivery_id: delivery_id_ref.as_str().to_owned(),
-                            reason: reason.to_string(),
-                        },
-                        None,
-                        Vec::new(),
-                    ));
-                },
-                project_config::ParsedWebhookEvent::Event(event) => event,
-            };
-
-            let Some(raw_repo_id) = event.repository_id() else {
-                let reason = "webhook payload is missing repository.id".to_owned();
-                tracing::warn!(
-                    delivery_id = delivery_id_ref.as_str(),
-                    event = event_name_ref.as_str(),
-                    %reason,
-                    "rejected GitHub webhook"
-                );
-                return Ok((
-                    IngestWebhookOutcome::Rejected {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
-                    },
-                    None,
-                    Vec::new(),
-                ));
-            };
-            let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get()) else {
-                let reason = "repository.id exceeds positive bigint range".to_owned();
-                tracing::warn!(
-                    delivery_id = delivery_id_ref.as_str(),
-                    event = event_name_ref.as_str(),
-                    %reason,
-                    "rejected GitHub webhook"
-                );
-                return Ok((
-                    IngestWebhookOutcome::Rejected {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
-                    },
-                    None,
-                    Vec::new(),
-                ));
-            };
-            let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64) else {
-                let reason = "repository.id must be positive".to_owned();
-                return Ok((
-                    IngestWebhookOutcome::Rejected {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
-                    },
-                    None,
-                    Vec::new(),
-                ));
-            };
-
-            let Some(project) =
-                database::queries::ci_projects::find_project_by_github_repo_id(connection, repo_id)
-                    .await?
-            else {
-                let reason = format!("repository id {} is not registered", raw_repo_id.get());
-                tracing::warn!(
-                    delivery_id = delivery_id_ref.as_str(),
-                    event = event_name_ref.as_str(),
-                    repo_id = raw_repo_id.get(),
-                    "rejected GitHub webhook for unregistered repository"
-                );
-                return Ok((
-                    IngestWebhookOutcome::Rejected {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
-                    },
-                    None,
-                    Vec::new(),
-                ));
-            };
-            let project_slug = Some(project.slug.clone());
-            if !project.enabled {
-                let reason = format!("project '{}' is disabled", project.slug.as_str());
-                tracing::warn!(
-                    delivery_id = delivery_id_ref.as_str(),
-                    event = event_name_ref.as_str(),
-                    project_id = *project.id,
-                    "rejected GitHub webhook for disabled project"
-                );
-                return Ok((
-                    IngestWebhookOutcome::Rejected {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
-                    },
-                    project_slug,
-                    Vec::new(),
-                ));
-            }
-            if project.installation_id.is_none() {
-                let reason = format!(
-                    "GitHub App is not installed on '{}/{}'",
-                    project.github_owner.as_str(),
-                    project.github_repo.as_str()
-                );
-                tracing::error!(
-                    delivery_id = delivery_id_ref.as_str(),
-                    event = event_name_ref.as_str(),
-                    project_id = *project.id,
-                    github_owner = project.github_owner.as_str(),
-                    github_repo = project.github_repo.as_str(),
-                    "rejected GitHub webhook: App not installed on repository"
-                );
-                return Ok((
-                    IngestWebhookOutcome::Rejected {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
-                    },
-                    project_slug,
-                    Vec::new(),
-                ));
-            }
-
-            let expected_repo_url = format!(
-                "https://github.com/{}/{}",
-                project.github_owner.as_str(),
-                project.github_repo.as_str()
-            );
-            if !event.repo_url().eq_ignore_ascii_case(&expected_repo_url) {
-                let reason = "webhook repository URL does not match registered project".to_owned();
-                tracing::warn!(
-                    delivery_id = delivery_id_ref.as_str(),
-                    event = event_name_ref.as_str(),
-                    project_id = *project.id,
-                    webhook_url = event.repo_url(),
-                    "rejected GitHub webhook: repository URL mismatch"
-                );
-                return Ok((
-                    IngestWebhookOutcome::Rejected {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
-                    },
-                    project_slug,
-                    Vec::new(),
-                ));
-            }
-
-            let effective_trusted: Vec<_> = effective_trusted(&project, trusted_senders)
-                .into_iter()
-                .map(database::types::GithubActor::as_str)
-                .collect();
-            let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
-            let sync_config = if let project_config::WebhookEvent::Push(push) = event {
-                let branch = push.branch();
-                if branch.is_some()
-                    && trust == project_config::TrustCheck::Trusted
-                    && let Ok(input) = build_push_run_input(&project, push)
-                {
-                    database::queries::mcp_actions::remember_push(connection, repo_id, &input)
-                        .await?;
-                }
-                let is_default = branch == Some(&*project.default_branch);
-                if !is_default && !accepts_additional_push(connection, &project, push).await? {
-                    let reason = if push.is_tag() {
-                        "tag excluded by push triggers"
-                    } else {
-                        "push to a branch other than the default branch"
-                    };
-                    tracing::info!(
-                        delivery_id = delivery_id_ref.as_str(),
-                        project = project.slug.as_str(),
-                        ref_name = push.ref_name(),
-                        reason,
-                        "ignored GitHub push"
-                    );
-                    return Ok((
-                        IngestWebhookOutcome::Ignored {
-                            delivery_id: delivery_id_ref.as_str().to_owned(),
-                            reason: reason.to_owned(),
-                        },
-                        project_slug,
-                        Vec::new(),
-                    ));
-                }
-                is_default
-            } else {
-                false
-            };
-
-            if effective_trusted.is_empty() {
-                let reason = "project has no sender in the trusted allowlist".to_owned();
-                tracing::warn!(
-                    delivery_id = delivery_id_ref.as_str(),
-                    event = event_name_ref.as_str(),
-                    project_id = *project.id,
-                    "rejected GitHub webhook: empty effective trusted allowlist"
-                );
-                return Ok((
-                    IngestWebhookOutcome::Rejected {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
-                    },
-                    project_slug,
-                    Vec::new(),
-                ));
-            }
-
-            if trust != project_config::TrustCheck::Trusted {
-                let reason = trust.to_string();
-                tracing::warn!(
-                    delivery_id = delivery_id_ref.as_str(),
-                    event = event_name_ref.as_str(),
-                    project_id = *project.id,
-                    %reason,
-                    "rejected untrusted GitHub webhook"
-                );
-                return Ok((
-                    IngestWebhookOutcome::Rejected {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason,
-                    },
-                    project_slug,
-                    Vec::new(),
-                ));
-            }
-
-            let input = match event {
-                project_config::WebhookEvent::CheckRerun(check_rerun) => {
-                    let outcome = handle_check_rerun_in_tx(
-                        connection,
-                        delivery_id_ref.as_str(),
-                        event_name_ref.as_str(),
-                        &project,
-                        check_rerun,
-                    )
-                    .await?;
-                    return Ok((outcome, project_slug, Vec::new()));
-                },
-                project_config::WebhookEvent::Push(push) => build_push_run_input(&project, push),
-                project_config::WebhookEvent::PullRequest(pull_request) => {
-                    build_pull_request_run_input(&project, pull_request)
-                },
-            };
-            let create_input = match input {
-                Ok(input) => input,
-                Err(reason) => {
-                    tracing::warn!(
-                        delivery_id = delivery_id_ref.as_str(),
-                        event = event_name_ref.as_str(),
-                        project_id = *project.id,
-                        %reason,
-                        "rejected GitHub webhook: invalid run fields"
-                    );
-                    return Ok((
-                        IngestWebhookOutcome::Rejected {
-                            delivery_id: delivery_id_ref.as_str().to_owned(),
-                            reason,
-                        },
-                        project_slug,
-                        Vec::new(),
-                    ));
-                },
-            };
-
-            assert_eq!(create_input.project_id, project.id);
-            assert!(is_github_triggered(create_input.trigger.event()));
-
-            let (source_ref, before) = match event {
-                project_config::WebhookEvent::Push(_) => {
-                    (None, create_input.trigger.base_sha().copied())
-                },
-                project_config::WebhookEvent::PullRequest(pr) => {
-                    assert!(pr.is_same_repository());
-                    let source = pr.head_branch().map(|name| format!("refs/heads/{name}"));
-                    let before = pr.before_sha().map(|sha| {
-                        database::types::Commit::try_from(sha)
-                            .unwrap_or_else(|_| unreachable!("validated PR before SHA"))
-                    });
-                    (source, before)
-                },
-                project_config::WebhookEvent::CheckRerun(_) => unreachable!("handled above"),
-            };
-            let Some(update) = database::queries::ci_runs::prepare_webhook_ref(
+            let evaluated = evaluate_parsed_webhook_in_tx(
                 connection,
-                project.id,
-                &create_input.ref_name,
-                source_ref.as_deref(),
-                create_input.head_sha,
-                before,
+                delivery_id_ref,
+                event_name_ref,
+                parsed_ref,
+                trusted_senders,
+                base_metadata.clone(),
             )
-            .await?
-            else {
-                return Ok((
-                    IngestWebhookOutcome::Ignored {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        reason: "the ref has already moved past this commit".to_owned(),
-                    },
-                    project_slug,
-                    Vec::new(),
-                ));
-            };
-
-            if let Some(existing_run_id) =
-                database::queries::ci_runs::find_matching_webhook_run(connection, &create_input)
-                    .await?
-            {
-                tracing::info!(
-                    delivery_id = delivery_id_ref.as_str(),
-                    event = event_name_ref.as_str(),
-                    project = project.slug.as_str(),
-                    project_id = *project.id,
-                    run_id = *existing_run_id,
-                    head_sha = create_input.head_sha.as_str(),
-                    "deduplicated GitHub webhook for existing commit"
-                );
-                database::queries::github_webhook_deliveries::record_deduplication(
-                    connection,
-                    delivery_id_ref,
-                    existing_run_id,
-                )
-                .await?;
-                if sync_config {
-                    enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
-                }
-                let superseded_events =
-                    observe_webhook_ref(connection, existing_run_id, update).await?;
-                return Ok((
-                    IngestWebhookOutcome::Deduplicated {
-                        delivery_id: delivery_id_ref.as_str().to_owned(),
-                        run_id: existing_run_id,
-                    },
-                    project_slug,
-                    superseded_events,
-                ));
-            }
-
-            let created =
-                database::queries::ci_runs::create_webhook_run(connection, &create_input).await?;
-            let run_with_jobs = match created {
-                database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => {
-                    run_with_jobs
-                },
-                database::queries::ci_runs::CreateRunOutcome::ProjectNotFound
-                | database::queries::ci_runs::CreateRunOutcome::ProjectDisabled
-                | database::queries::ci_runs::CreateRunOutcome::AppNotInstalled
-                | database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef
-                | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
-                    let reason = format!("unable to create run: {created:?}");
-                    return Ok((
-                        IngestWebhookOutcome::Rejected {
-                            delivery_id: delivery_id_ref.as_str().to_owned(),
-                            reason,
-                        },
-                        project_slug,
-                        Vec::new(),
-                    ));
-                },
-            };
-            let Some(job) = run_with_jobs.jobs.first() else {
-                unreachable!("webhook run creates exactly one job");
-            };
-            enqueue_run_check_run_report(connection, run_with_jobs.run.id, CheckRunStage::Queued)
-                .await?;
-            enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
-            if sync_config {
-                enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
-            }
-            let superseded_events =
-                observe_webhook_ref(connection, run_with_jobs.run.id, update).await?;
-            tracing::info!(
-                delivery_id = delivery_id_ref.as_str(),
-                event = event_name_ref.as_str(),
-                project = project.slug.as_str(),
-                project_id = *project.id,
-                run_id = *run_with_jobs.run.id,
-                job_id = *job.id,
-                head_sha = run_with_jobs.run.head_sha.as_str(),
-                "accepted GitHub webhook and queued run"
+            .await?;
+            let record = build_delivery_outcome_record(
+                &evaluated.outcome,
+                evaluated.metadata,
+                Some(payload_bytes.as_slice()),
             );
-            Ok((
-                IngestWebhookOutcome::Accepted(AcceptedWebhook {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    run_id: run_with_jobs.run.id,
-                    job_id: job.id,
-                }),
-                project_slug,
-                superseded_events,
-            ))
+            let summary = database::queries::github_webhook_deliveries::update_delivery_outcome(
+                connection,
+                delivery_id_ref,
+                &record,
+            )
+            .await?;
+            drop(summary);
+            Ok((evaluated.outcome, evaluated.project_slug, evaluated.superseded_events))
         })
         .await?;
     let span = tracing::Span::current();
@@ -2063,6 +2252,426 @@ async fn ingest_github_webhook_inner(
         | IngestWebhookOutcome::Rejected { .. } => {},
     }
     Ok((outcome, project_slug, superseded_events))
+}
+
+async fn evaluate_parsed_webhook_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    delivery_id_ref: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
+    event_name_ref: &database::queries::github_webhook_deliveries::WebhookEventName,
+    parsed_ref: &project_config::ParsedWebhookEvent,
+    trusted_senders: &TrustedSenders,
+    mut metadata: database::queries::github_webhook_deliveries::WebhookDeliveryMetadata,
+) -> Result<EvaluatedWebhook, database::Error> {
+    let event = match parsed_ref {
+        project_config::ParsedWebhookEvent::Ignored(reason) => {
+            if let Some(repo_id) = metadata.github_repo_id
+                && let Some(project) =
+                    database::queries::ci_projects::find_project_by_github_repo_id(
+                        connection, repo_id,
+                    )
+                    .await?
+            {
+                metadata.project_id = Some(project.id);
+            }
+            tracing::info!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                %reason,
+                "ignored GitHub webhook event"
+            );
+            return Ok(EvaluatedWebhook {
+                outcome: IngestWebhookOutcome::Ignored {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason: reason.to_string(),
+                },
+                project_slug: None,
+                superseded_events: Vec::new(),
+                metadata,
+            });
+        },
+        project_config::ParsedWebhookEvent::Event(event) => event,
+    };
+
+    enrich_metadata_from_event(&mut metadata, event);
+
+    let Some(raw_repo_id) = event.repository_id() else {
+        let reason = "webhook payload is missing repository.id".to_owned();
+        tracing::warn!(
+            delivery_id = delivery_id_ref.as_str(),
+            event = event_name_ref.as_str(),
+            %reason,
+            "rejected GitHub webhook"
+        );
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug: None,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    };
+    let Ok(repo_id_i64) = i64::try_from(raw_repo_id.get()) else {
+        let reason = "repository.id exceeds positive bigint range".to_owned();
+        tracing::warn!(
+            delivery_id = delivery_id_ref.as_str(),
+            event = event_name_ref.as_str(),
+            %reason,
+            "rejected GitHub webhook"
+        );
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug: None,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    };
+    let Ok(repo_id) = database::types::PositiveBigint::try_from(repo_id_i64) else {
+        let reason = "repository.id must be positive".to_owned();
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug: None,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    };
+    metadata.github_repo_id = Some(repo_id);
+
+    let Some(project) =
+        database::queries::ci_projects::find_project_by_github_repo_id(connection, repo_id).await?
+    else {
+        let reason = format!("repository id {} is not registered", raw_repo_id.get());
+        tracing::warn!(
+            delivery_id = delivery_id_ref.as_str(),
+            event = event_name_ref.as_str(),
+            repo_id = raw_repo_id.get(),
+            "rejected GitHub webhook for unregistered repository"
+        );
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug: None,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    };
+    metadata.project_id = Some(project.id);
+    let project_slug = Some(project.slug.clone());
+    if !project.enabled {
+        let reason = format!("project '{}' is disabled", project.slug.as_str());
+        tracing::warn!(
+            delivery_id = delivery_id_ref.as_str(),
+            event = event_name_ref.as_str(),
+            project_id = *project.id,
+            "rejected GitHub webhook for disabled project"
+        );
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    }
+    if project.installation_id.is_none() {
+        let reason = format!(
+            "GitHub App is not installed on '{}/{}'",
+            project.github_owner.as_str(),
+            project.github_repo.as_str()
+        );
+        tracing::error!(
+            delivery_id = delivery_id_ref.as_str(),
+            event = event_name_ref.as_str(),
+            project_id = *project.id,
+            github_owner = project.github_owner.as_str(),
+            github_repo = project.github_repo.as_str(),
+            "rejected GitHub webhook: App not installed on repository"
+        );
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    }
+
+    let expected_repo_url = format!(
+        "https://github.com/{}/{}",
+        project.github_owner.as_str(),
+        project.github_repo.as_str()
+    );
+    if !event.repo_url().eq_ignore_ascii_case(&expected_repo_url) {
+        let reason = "webhook repository URL does not match registered project".to_owned();
+        tracing::warn!(
+            delivery_id = delivery_id_ref.as_str(),
+            event = event_name_ref.as_str(),
+            project_id = *project.id,
+            webhook_url = event.repo_url(),
+            "rejected GitHub webhook: repository URL mismatch"
+        );
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    }
+
+    let effective_trusted: Vec<_> = effective_trusted(&project, trusted_senders)
+        .into_iter()
+        .map(database::types::GithubActor::as_str)
+        .collect();
+    let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
+    let sync_config = if let project_config::WebhookEvent::Push(push) = event {
+        let branch = push.branch();
+        if branch.is_some()
+            && trust == project_config::TrustCheck::Trusted
+            && let Ok(input) = build_push_run_input(&project, push)
+        {
+            database::queries::mcp_actions::remember_push(connection, repo_id, &input).await?;
+        }
+        let is_default = branch == Some(&*project.default_branch);
+        if !is_default && !accepts_additional_push(connection, &project, push).await? {
+            let reason = if push.is_tag() {
+                "tag excluded by push triggers"
+            } else {
+                "push to a branch other than the default branch"
+            };
+            tracing::info!(
+                delivery_id = delivery_id_ref.as_str(),
+                project = project.slug.as_str(),
+                ref_name = push.ref_name(),
+                reason,
+                "ignored GitHub push"
+            );
+            return Ok(EvaluatedWebhook {
+                outcome: IngestWebhookOutcome::Ignored {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason: reason.to_owned(),
+                },
+                project_slug,
+                superseded_events: Vec::new(),
+                metadata,
+            });
+        }
+        is_default
+    } else {
+        false
+    };
+
+    if effective_trusted.is_empty() {
+        let reason = "project has no sender in the trusted allowlist".to_owned();
+        tracing::warn!(
+            delivery_id = delivery_id_ref.as_str(),
+            event = event_name_ref.as_str(),
+            project_id = *project.id,
+            "rejected GitHub webhook: empty effective trusted allowlist"
+        );
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    }
+
+    if trust != project_config::TrustCheck::Trusted {
+        let reason = trust.to_string();
+        tracing::warn!(
+            delivery_id = delivery_id_ref.as_str(),
+            event = event_name_ref.as_str(),
+            project_id = *project.id,
+            %reason,
+            "rejected untrusted GitHub webhook"
+        );
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason,
+            },
+            project_slug,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    }
+
+    let input = match event {
+        project_config::WebhookEvent::CheckRerun(check_rerun) => {
+            let outcome = handle_check_rerun_in_tx(
+                connection,
+                delivery_id_ref.as_str(),
+                event_name_ref.as_str(),
+                &project,
+                check_rerun,
+            )
+            .await?;
+            return Ok(EvaluatedWebhook {
+                outcome,
+                project_slug,
+                superseded_events: Vec::new(),
+                metadata,
+            });
+        },
+        project_config::WebhookEvent::Push(push) => build_push_run_input(&project, push),
+        project_config::WebhookEvent::PullRequest(pull_request) => {
+            build_pull_request_run_input(&project, pull_request)
+        },
+    };
+    let create_input = match input {
+        Ok(input) => input,
+        Err(reason) => {
+            tracing::warn!(
+                delivery_id = delivery_id_ref.as_str(),
+                event = event_name_ref.as_str(),
+                project_id = *project.id,
+                %reason,
+                "rejected GitHub webhook: invalid run fields"
+            );
+            return Ok(EvaluatedWebhook {
+                outcome: IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                project_slug,
+                superseded_events: Vec::new(),
+                metadata,
+            });
+        },
+    };
+
+    assert_eq!(create_input.project_id, project.id);
+    assert!(is_github_triggered(create_input.trigger.event()));
+
+    let (source_ref, before) = match event {
+        project_config::WebhookEvent::Push(_) => (None, create_input.trigger.base_sha().copied()),
+        project_config::WebhookEvent::PullRequest(pr) => {
+            assert!(pr.is_same_repository());
+            let source = pr.head_branch().map(|name| format!("refs/heads/{name}"));
+            let before = pr.before_sha().map(|sha| {
+                database::types::Commit::try_from(sha)
+                    .unwrap_or_else(|_| unreachable!("validated PR before SHA"))
+            });
+            (source, before)
+        },
+        project_config::WebhookEvent::CheckRerun(_) => unreachable!("handled above"),
+    };
+    let Some(update) = database::queries::ci_runs::prepare_webhook_ref(
+        connection,
+        project.id,
+        &create_input.ref_name,
+        source_ref.as_deref(),
+        create_input.head_sha,
+        before,
+    )
+    .await?
+    else {
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Ignored {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                reason: "the ref has already moved past this commit".to_owned(),
+            },
+            project_slug,
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    };
+
+    if let Some(existing_run_id) =
+        database::queries::ci_runs::find_matching_webhook_run(connection, &create_input).await?
+    {
+        tracing::info!(
+            delivery_id = delivery_id_ref.as_str(),
+            event = event_name_ref.as_str(),
+            project = project.slug.as_str(),
+            project_id = *project.id,
+            run_id = *existing_run_id,
+            head_sha = create_input.head_sha.as_str(),
+            "deduplicated GitHub webhook for existing commit"
+        );
+        if sync_config {
+            enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
+        }
+        let superseded_events = observe_webhook_ref(connection, existing_run_id, update).await?;
+        return Ok(EvaluatedWebhook {
+            outcome: IngestWebhookOutcome::Deduplicated {
+                delivery_id: delivery_id_ref.as_str().to_owned(),
+                run_id: existing_run_id,
+            },
+            project_slug,
+            superseded_events,
+            metadata,
+        });
+    }
+
+    let created = database::queries::ci_runs::create_webhook_run(connection, &create_input).await?;
+    let run_with_jobs = match created {
+        database::queries::ci_runs::CreateRunOutcome::Created(run_with_jobs) => run_with_jobs,
+        database::queries::ci_runs::CreateRunOutcome::ProjectNotFound
+        | database::queries::ci_runs::CreateRunOutcome::ProjectDisabled
+        | database::queries::ci_runs::CreateRunOutcome::AppNotInstalled
+        | database::queries::ci_runs::CreateRunOutcome::InvalidTriggerRef
+        | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
+            let reason = format!("unable to create run: {created:?}");
+            return Ok(EvaluatedWebhook {
+                outcome: IngestWebhookOutcome::Rejected {
+                    delivery_id: delivery_id_ref.as_str().to_owned(),
+                    reason,
+                },
+                project_slug,
+                superseded_events: Vec::new(),
+                metadata,
+            });
+        },
+    };
+    let Some(job) = run_with_jobs.jobs.first() else {
+        unreachable!("webhook run creates exactly one job");
+    };
+    enqueue_run_check_run_report(connection, run_with_jobs.run.id, CheckRunStage::Queued).await?;
+    enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+    if sync_config {
+        enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
+    }
+    let superseded_events = observe_webhook_ref(connection, run_with_jobs.run.id, update).await?;
+    tracing::info!(
+        delivery_id = delivery_id_ref.as_str(),
+        event = event_name_ref.as_str(),
+        project = project.slug.as_str(),
+        project_id = *project.id,
+        run_id = *run_with_jobs.run.id,
+        job_id = *job.id,
+        head_sha = run_with_jobs.run.head_sha.as_str(),
+        "accepted GitHub webhook and queued run"
+    );
+    Ok(EvaluatedWebhook {
+        outcome: IngestWebhookOutcome::Accepted(AcceptedWebhook {
+            delivery_id: delivery_id_ref.as_str().to_owned(),
+            run_id: run_with_jobs.run.id,
+            job_id: job.id,
+        }),
+        project_slug,
+        superseded_events,
+        metadata,
+    })
 }
 
 async fn observe_webhook_ref(
@@ -4120,6 +4729,389 @@ memory_mib = 512
         assert!(matches!(
             detail.run.lifecycle,
             database::queries::ci_runs::RunLifecycle::Succeeded { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn webhook_delivery_log_records_every_outcome_and_never_stores_unverified_payloads() {
+        const SECRET: &str = "webhook-secret";
+        const HEAD_SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+        let project = setup_webhook_project(&pool, "garimpo", "garimpo", 200, None).await;
+        let secret = SECRET.parse().unwrap();
+        let trusted = crate::github::TrustedSenders::default_owner();
+
+        let valid_payload = serde_json::to_vec(&serde_json::json!({
+            "ref": "refs/heads/main",
+            "after": HEAD_SHA,
+            "sender": { "login": "lorenzolfm" },
+            "repository": { "id": 200, "html_url": "https://github.com/lorenzolfm/garimpo" }
+        }))
+        .unwrap();
+        let bad_sig_outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("attacker-delivery-id"),
+            Some("push"),
+            Some("sha256=0000000000000000000000000000000000000000000000000000000000000000"),
+            &valid_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            bad_sig_outcome,
+            crate::github::IngestWebhookOutcome::InvalidSignature(_)
+        ));
+
+        let malformed_body = b"{not-json";
+        let malformed_sig = sign_test_webhook(SECRET, malformed_body);
+        let malformed_outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-malformed"),
+            Some("push"),
+            Some(&malformed_sig),
+            malformed_body,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(malformed_outcome, crate::github::IngestWebhookOutcome::BadRequest(_)));
+
+        let unregistered_payload = serde_json::to_vec(&serde_json::json!({
+            "ref": "refs/heads/main",
+            "after": HEAD_SHA,
+            "sender": { "login": "lorenzolfm" },
+            "repository": { "id": 999, "html_url": "https://github.com/lorenzolfm/unknown" }
+        }))
+        .unwrap();
+        let unregistered_sig = sign_test_webhook(SECRET, &unregistered_payload);
+        let unregistered_outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-unregistered"),
+            Some("push"),
+            Some(&unregistered_sig),
+            &unregistered_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            unregistered_outcome,
+            crate::github::IngestWebhookOutcome::Rejected { .. }
+        ));
+
+        let valid_sig = sign_test_webhook(SECRET, &valid_payload);
+        let accepted = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-accepted"),
+            Some("push"),
+            Some(&valid_sig),
+            &valid_payload,
+        )
+        .await
+        .unwrap();
+        let crate::github::IngestWebhookOutcome::Accepted(accepted) = accepted else {
+            panic!("expected accepted, got {accepted:?}");
+        };
+
+        let duplicate = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-accepted"),
+            Some("push"),
+            Some(&valid_sig),
+            &valid_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(duplicate, crate::github::IngestWebhookOutcome::Duplicate { .. }));
+
+        let deduplicated = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-dedup"),
+            Some("push"),
+            Some(&valid_sig),
+            &valid_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(deduplicated, crate::github::IngestWebhookOutcome::Deduplicated { .. }));
+
+        let rejected_payload = serde_json::to_vec(&serde_json::json!({
+            "ref": "refs/heads/main",
+            "after": HEAD_SHA,
+            "sender": { "login": "outsider" },
+            "repository": { "id": 200, "html_url": "https://github.com/lorenzolfm/garimpo" }
+        }))
+        .unwrap();
+        let rejected_sig = sign_test_webhook(SECRET, &rejected_payload);
+        let rejected = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-rejected"),
+            Some("push"),
+            Some(&rejected_sig),
+            &rejected_payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(rejected, crate::github::IngestWebhookOutcome::Rejected { .. }));
+
+        let unmatched = crate::github::list_webhook_deliveries(
+            &pool,
+            &database::queries::github_webhook_deliveries::WebhookDeliveryFilter {
+                scope:
+                    database::queries::github_webhook_deliveries::WebhookDeliveryScope::Unmatched,
+                status: None,
+                event_name: None,
+                limit: 20,
+                before_delivery_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(unmatched.deliveries.len(), 3);
+        let invalid_row = unmatched
+            .deliveries
+            .iter()
+            .find(|item| {
+                item.status == Some(database::types::WebhookDeliveryStatus::InvalidSignature)
+            })
+            .expect("invalid_signature row must exist");
+        assert_ne!(invalid_row.delivery_id.as_str(), "attacker-delivery-id");
+        assert!(!invalid_row.payload_available);
+        assert!(invalid_row.payload_bytes.is_none());
+        let crate::github::GetWebhookDeliveryOutcome::Found(invalid_detail) =
+            crate::github::get_webhook_delivery(&pool, &invalid_row.delivery_id).await.unwrap()
+        else {
+            panic!("invalid_signature detail must exist");
+        };
+        assert!(invalid_detail.payload.is_none());
+
+        let unregistered_row = unmatched
+            .deliveries
+            .iter()
+            .find(|item| item.delivery_id.as_str() == "delivery-unregistered")
+            .expect("unregistered row must exist");
+        assert_eq!(unregistered_row.github_repo_id.map(|id| *id), Some(999));
+        assert!(unregistered_row.payload_available);
+
+        let project_rows = crate::github::list_webhook_deliveries(
+            &pool,
+            &database::queries::github_webhook_deliveries::WebhookDeliveryFilter {
+                scope: database::queries::github_webhook_deliveries::WebhookDeliveryScope::Project(
+                    project.id,
+                ),
+                status: None,
+                event_name: None,
+                limit: 20,
+                before_delivery_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(project_rows.deliveries.len(), 4);
+        let accepted_row = project_rows
+            .deliveries
+            .iter()
+            .find(|item| item.delivery_id.as_str() == "delivery-accepted")
+            .expect("accepted row must exist");
+        assert_eq!(accepted_row.status, Some(database::types::WebhookDeliveryStatus::Accepted));
+        assert_eq!(accepted_row.run_id, Some(accepted.run_id));
+        assert_eq!(accepted_row.job_id, Some(accepted.job_id));
+        assert_eq!(accepted_row.actor.as_deref(), Some("lorenzolfm"));
+        assert_eq!(accepted_row.ref_name.as_deref(), Some("refs/heads/main"));
+        assert!(accepted_row.payload_available);
+        assert!(
+            project_rows
+                .deliveries
+                .iter()
+                .any(|item| item.status == Some(database::types::WebhookDeliveryStatus::Duplicate))
+        );
+        assert!(project_rows.deliveries.iter().any(|item| {
+            item.status == Some(database::types::WebhookDeliveryStatus::Deduplicated)
+        }));
+        assert!(
+            project_rows
+                .deliveries
+                .iter()
+                .any(|item| item.status == Some(database::types::WebhookDeliveryStatus::Rejected))
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_delivery_replay_re_evaluates_after_config_fix_and_links_origin() {
+        const SECRET: &str = "webhook-secret";
+        const HEAD_SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+        let project = setup_webhook_project(&pool, "garimpo", "garimpo", 300, None).await;
+        let secret = SECRET.parse().unwrap();
+        let trusted = crate::github::TrustedSenders::default_owner();
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "ref": "refs/heads/release/1.0",
+            "after": HEAD_SHA,
+            "sender": { "login": "lorenzolfm" },
+            "repository": { "id": 300, "html_url": "https://github.com/lorenzolfm/garimpo" }
+        }))
+        .unwrap();
+        let sig = sign_test_webhook(SECRET, &payload);
+        let ignored = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-release-ignored"),
+            Some("push"),
+            Some(&sig),
+            &payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(ignored, crate::github::IngestWebhookOutcome::Ignored { .. }));
+
+        let synced_toml = "\
+[project]
+slug = \"garimpo\"
+repo_url = \"https://github.com/lorenzolfm/garimpo\"
+default_branch = \"main\"
+
+[triggers]
+on_push = true
+branches = [\"main\", \"release/*\"]
+
+[[fuzz_targets]]
+name = \"parser\"
+image = \"ghcr.io/lorenzolfm/garimpo:main\"
+binary = \"/targets/parser\"
+default_duration_seconds = 300
+cpu_millicores = 1000
+memory_mib = 512
+";
+        let config = database::types::ConfigToml::try_from(synced_toml).unwrap();
+        pool.write(async |connection| {
+            database::queries::projects::save_synced_config(connection, project.id, &config).await
+        })
+        .await
+        .unwrap();
+
+        let origin_id = database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+            "delivery-release-ignored",
+        )
+        .unwrap();
+        let crate::github::ReplayWebhookDeliveryOutcome::Replayed(replayed) =
+            crate::github::replay_webhook_delivery(&pool, &trusted, &origin_id).await.unwrap()
+        else {
+            panic!("expected replay to succeed");
+        };
+        assert!(replayed.delivery_id.as_str().starts_with("replay-"));
+        assert_eq!(
+            replayed.replayed_from_delivery_id.as_ref().map(|id| id.as_str()),
+            Some("delivery-release-ignored")
+        );
+        assert_eq!(replayed.status, Some(database::types::WebhookDeliveryStatus::Accepted));
+        assert!(replayed.run_id.is_some());
+        assert!(replayed.job_id.is_some());
+
+        let crate::github::ReplayWebhookDeliveryOutcome::Replayed(second_replay) =
+            crate::github::replay_webhook_delivery(&pool, &trusted, &origin_id).await.unwrap()
+        else {
+            panic!("expected second replay to deduplicate");
+        };
+        assert_eq!(
+            second_replay.status,
+            Some(database::types::WebhookDeliveryStatus::Deduplicated)
+        );
+        assert_eq!(second_replay.deduplicated_run_id, replayed.run_id);
+    }
+
+    #[tokio::test]
+    async fn webhook_payload_pruning_clears_expired_payloads_and_blocks_replay() {
+        const SECRET: &str = "webhook-secret";
+        const HEAD_SHA: &str = "cccccccccccccccccccccccccccccccccccccccc";
+        let test_db = database::testing::test_database().await;
+        let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+        let pool =
+            database::testing::pool(test_db.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+                .unwrap();
+        let _project = setup_webhook_project(&pool, "garimpo", "garimpo", 400, None).await;
+        let secret = SECRET.parse().unwrap();
+        let trusted = crate::github::TrustedSenders::default_owner();
+
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "ref": "refs/heads/main",
+            "after": HEAD_SHA,
+            "sender": { "login": "lorenzolfm" },
+            "repository": { "id": 400, "html_url": "https://github.com/lorenzolfm/garimpo" }
+        }))
+        .unwrap();
+        let sig = sign_test_webhook(SECRET, &payload);
+        let outcome = crate::github::ingest_github_webhook(
+            &pool,
+            &secret,
+            &trusted,
+            Some("delivery-to-expire"),
+            Some("push"),
+            Some(&sig),
+            &payload,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, crate::github::IngestWebhookOutcome::Accepted(_)));
+
+        let (client, connection) =
+            tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        client
+            .execute(
+                "UPDATE github_webhook_deliveries \
+                 SET payload_expires_at = NOW() - INTERVAL '1 hour' \
+                 WHERE delivery_id = 'delivery-to-expire'",
+                &[],
+            )
+            .await
+            .unwrap();
+
+        let pruned = crate::github::prune_expired_webhook_payloads(&pool).await.unwrap();
+        assert_eq!(pruned.pruned_count, 1);
+
+        let expire_id = database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+            "delivery-to-expire",
+        )
+        .unwrap();
+        let crate::github::GetWebhookDeliveryOutcome::Found(detail) =
+            crate::github::get_webhook_delivery(&pool, &expire_id).await.unwrap()
+        else {
+            panic!("pruned delivery metadata must remain");
+        };
+        assert!(!detail.summary.payload_available);
+        assert!(detail.summary.payload_expired);
+        assert!(detail.summary.payload_bytes.is_some());
+        assert!(detail.payload.is_none());
+
+        let replay_expired =
+            crate::github::replay_webhook_delivery(&pool, &trusted, &expire_id).await.unwrap();
+        assert!(matches!(
+            replay_expired,
+            crate::github::ReplayWebhookDeliveryOutcome::PayloadExpired
         ));
     }
 }

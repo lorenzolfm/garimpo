@@ -62,11 +62,26 @@ enum WebhookStatusBody {
     Accepted { delivery_id: String, run_id: i64, job_id: i64 },
 }
 
-fn refuse_webhook(
+async fn refuse_webhook(
+    database: &database::Pool,
+    event_header: Option<String>,
     status: axum::http::StatusCode,
     result: features::metrics::WebhookResult,
+    delivery_status: database::types::WebhookDeliveryStatus,
     message: &'static str,
 ) -> crate::rest::Refusal {
+    let http_status = i16::try_from(status.as_u16()).unwrap_or(500);
+    if let Err(error) = features::github::record_webhook_header_rejection(
+        database,
+        event_header.as_deref(),
+        delivery_status,
+        http_status,
+        message,
+    )
+    .await
+    {
+        tracing::warn!(%error, "failed to record webhook header rejection");
+    }
     features::metrics::record_webhook_delivery(result, None);
     crate::rest::Refusal::new(status, message)
 }
@@ -94,57 +109,81 @@ async fn handle_github_webhook_in_span(
 ) -> Result<axum::response::Response, crate::rest::Refusal> {
     use axum::response::IntoResponse as _;
 
+    let raw_event_hint = match single_header_str(&headers, "x-github-event") {
+        HeaderLookup::Present(value) => Some(value.to_owned()),
+        HeaderLookup::Missing | HeaderLookup::Duplicate | HeaderLookup::NotAscii => None,
+    };
     let signature = match single_header_str(&headers, "x-hub-signature-256") {
-        HeaderLookup::Present(value) => Some(value),
+        HeaderLookup::Present(value) => Some(value.to_owned()),
         HeaderLookup::Missing => None,
         HeaderLookup::Duplicate | HeaderLookup::NotAscii => {
             return Err(refuse_webhook(
+                &state.database,
+                raw_event_hint,
                 axum::http::StatusCode::UNAUTHORIZED,
                 features::metrics::WebhookResult::InvalidSignature,
+                database::types::WebhookDeliveryStatus::InvalidSignature,
                 "invalid webhook signature",
-            ));
+            )
+            .await);
         },
     };
     let delivery = match single_header_str(&headers, "x-github-delivery") {
         HeaderLookup::Present(value) => {
             tracing::Span::current().record("delivery_id", value);
-            Some(value)
+            Some(value.to_owned())
         },
         HeaderLookup::Missing => None,
         HeaderLookup::Duplicate => {
             return Err(refuse_webhook(
+                &state.database,
+                raw_event_hint,
                 axum::http::StatusCode::BAD_REQUEST,
                 features::metrics::WebhookResult::BadRequest,
+                database::types::WebhookDeliveryStatus::BadRequest,
                 "duplicate X-GitHub-Delivery header",
-            ));
+            )
+            .await);
         },
         HeaderLookup::NotAscii => {
             return Err(refuse_webhook(
+                &state.database,
+                raw_event_hint,
                 axum::http::StatusCode::BAD_REQUEST,
                 features::metrics::WebhookResult::BadRequest,
+                database::types::WebhookDeliveryStatus::BadRequest,
                 "X-GitHub-Delivery: must be valid ASCII",
-            ));
+            )
+            .await);
         },
     };
     let event = match single_header_str(&headers, "x-github-event") {
         HeaderLookup::Present(value) => {
             tracing::Span::current().record("event", value);
-            Some(value)
+            Some(value.to_owned())
         },
         HeaderLookup::Missing => None,
         HeaderLookup::Duplicate => {
             return Err(refuse_webhook(
+                &state.database,
+                None,
                 axum::http::StatusCode::BAD_REQUEST,
                 features::metrics::WebhookResult::BadRequest,
+                database::types::WebhookDeliveryStatus::BadRequest,
                 "duplicate X-GitHub-Event header",
-            ));
+            )
+            .await);
         },
         HeaderLookup::NotAscii => {
             return Err(refuse_webhook(
+                &state.database,
+                None,
                 axum::http::StatusCode::BAD_REQUEST,
                 features::metrics::WebhookResult::BadRequest,
+                database::types::WebhookDeliveryStatus::BadRequest,
                 "X-GitHub-Event: must be valid ASCII",
-            ));
+            )
+            .await);
         },
     };
 
@@ -152,9 +191,9 @@ async fn handle_github_webhook_in_span(
         &state.database,
         &state.secret,
         &state.trusted_senders,
-        delivery,
-        event,
-        signature,
+        delivery.as_deref(),
+        event.as_deref(),
+        signature.as_deref(),
         &body,
     )
     .await
