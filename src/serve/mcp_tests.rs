@@ -2001,6 +2001,27 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
     closer.close();
 }
 
+async fn seed_feeds(client: &tokio_postgres::Client) {
+    client
+        .batch_execute(
+            "INSERT INTO data_sources (public_id, name, kind, base_url, token, token_access,
+                 enabled, last_checked_at, last_check_outcome, created_at, updated_at)
+             VALUES ('01900000-0000-7000-8000-000000000001'::uuidv7, 'homelab', 'grafana',
+                 'https://grafana.example.com', decode('0001' || repeat('00', 40), 'hex'), 'viewer',
+                 true, now(), 'healthy', now(), now());
+             INSERT INTO data_source_feeds (public_id, data_source_id, uid, name, feed_type,
+                 created_at, updated_at)
+             SELECT feed.public_id::uuidv7, source.id, feed.uid, feed.uid,
+                 feed.feed_type::data_source_feed_type, now(), now()
+               FROM data_sources source, (VALUES
+                 ('01900000-0000-7000-8000-000000000002', 'mimir', 'prometheus'),
+                 ('01900000-0000-7000-8000-000000000003', 'loki', 'loki')
+               ) AS feed (public_id, uid, feed_type);",
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
     let test_database = database::testing::test_database().await;
@@ -2019,6 +2040,28 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
     let project = upsert_test_project(&pool, "garimpo", 401, true).await;
     assert_eq!(project.slug.as_str(), "garimpo");
 
+    let nothing_connected = call_tool(
+        &router,
+        &writer,
+        "upsert_project_probe",
+        serde_json::json!({
+            "project": "garimpo",
+            "name": "http-5xx",
+            "kind": "metrics",
+            "query": "up"
+        }),
+    )
+    .await;
+    assert_eq!(nothing_connected["result"]["isError"], serde_json::json!(true));
+    assert!(
+        nothing_connected["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("connect a Grafana first"),
+        "{nothing_connected}"
+    );
+    seed_feeds(&client).await;
+
     let initial = tool_json(
         &call_tool(
             &router,
@@ -2031,6 +2074,13 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
     assert_eq!(initial["project_slug"], serde_json::json!("garimpo"));
     assert_eq!(initial["observability"], serde_json::Value::Null);
     assert_eq!(initial["probes"], serde_json::json!([]));
+    let feeds = initial["feeds"].as_array().unwrap();
+    let feed_of = |uid: &str| {
+        let found = feeds.iter().find(|feed| feed["datasource_uid"] == uid).unwrap();
+        assert_eq!(found["data_source"], serde_json::json!("homelab"));
+        found["feed_public_id"].clone()
+    };
+    let (mimir, loki) = (feed_of("mimir"), feed_of("loki"));
 
     let denied = call_tool(
         &router,
@@ -2072,7 +2122,6 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
                 "project": "garimpo",
                 "name": "http-5xx",
                 "kind": "metrics",
-                "datasource_uid": "mimir",
                 "query": "sum(rate(http_5xx[5m]))",
                 "threshold": { "comparator": ">", "value": 0.05 },
                 "window_seconds": 900,
@@ -2096,7 +2145,7 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
                 "probe_id": probe_id,
                 "name": "http-5xx",
                 "kind": "metrics",
-                "datasource_uid": "mimir",
+                "feed_public_id": mimir,
                 "query": "sum(rate(http_5xx[15m]))",
                 "threshold": { "comparator": ">=", "value": 1.0 },
                 "window_seconds": 1800,
@@ -2117,7 +2166,7 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
             "project": "garimpo",
             "name": "bad-log-probe",
             "kind": "logs",
-            "datasource_uid": "loki",
+            "feed_public_id": loki,
             "query": r#"{namespace="prod-ci"}"#,
             "threshold": { "comparator": ">", "value": 1.0 }
         }),
@@ -2193,7 +2242,7 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
         )
         .await
         .unwrap();
-    assert_eq!(audit_rows.len(), 8);
+    assert_eq!(audit_rows.len(), 9);
     let action_count: i64 = client
         .query_one("SELECT count(*) FROM mcp_observability_actions", &[])
         .await

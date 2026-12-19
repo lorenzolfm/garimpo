@@ -7,6 +7,7 @@ export type NavSectionIcon =
   | "performance"
   | "insights"
   | "sentinel"
+  | "data-sources"
   | "admin";
 
 export type NavSectionHref =
@@ -18,9 +19,10 @@ export type NavSectionHref =
   | "/performance"
   | "/insights"
   | "/sentinel"
+  | "/data-sources"
   | "/admin";
 
-export type NavChordKey = "o" | "p" | "m" | "r" | "s" | "f" | "i" | "n" | "a";
+export type NavChordKey = "o" | "p" | "m" | "r" | "s" | "f" | "i" | "n" | "d" | "a";
 
 export interface NavSection {
   href: NavSectionHref;
@@ -108,6 +110,14 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     chordKey: "n",
     keywords: ["alerts", "inbox", "sweeps"],
     owns: (id: string) => id === "/sentinel" || id.startsWith("/sentinel/"),
+  },
+  {
+    href: "/data-sources",
+    label: "Data sources",
+    icon: "data-sources",
+    chordKey: "d",
+    keywords: ["grafana", "loki", "prometheus", "tempo", "observability"],
+    owns: (id: string) => id === "/data-sources",
   },
   {
     href: "/admin",

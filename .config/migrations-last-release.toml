@@ -25,5 +25,6 @@ migrations = [
   "2026-12-18-103000-0000_worker_blocked_ci_slots",
   "2026-12-18-120000-0000_lease_time_fuzz_budget",
   "2026-12-19-001500-0000_ci_insight_history",
+  "2026-12-19-013000-0000_data_sources",
   "2026-12-19-070500-0000_project_config_sync_error",
 ]

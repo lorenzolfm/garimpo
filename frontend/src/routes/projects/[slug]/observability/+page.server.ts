@@ -1,12 +1,11 @@
 import { isValidProjectSlug } from "$lib/fuzz";
 import {
   COMPARATOR_OPTIONS,
-  DATASOURCE_UID_OPTIONS,
   OBSERVABILITY_WINDOW_SECONDS_MAX,
   OBSERVABILITY_WINDOW_SECONDS_MIN,
   PROBE_KIND_OPTIONS,
   SEVERITY_OPTIONS,
-  isAllowedDatasource,
+  feedsOfSources,
   isValidKubernetesNamespace,
   isValidLokiSelector,
   isValidProbeName,
@@ -15,7 +14,7 @@ import {
   isValidUuid,
   normalizeProbeQueryInput,
   parseServiceNamesInput,
-  type ObservabilityDatasourceUidName,
+  type ProbeFeedView,
   type ProbeThresholdComparatorName,
   type ProbeThresholdView,
   type ProjectProbeKindName,
@@ -31,6 +30,7 @@ import {
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import { getProjectPerformance, grpcCode, grpcProblem } from "$lib/server/ci";
 import { handleCreateInsightAction } from "$lib/server/insights";
+import { dataSourcesProblem, listDataSources, suggestMapping } from "$lib/server/data-sources";
 import {
   deleteProjectProbe,
   getProjectObservabilityBySlug,
@@ -42,6 +42,25 @@ import {
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
+
+interface ConnectedFeeds {
+  dataSources: number | null;
+  feeds: ProbeFeedView[];
+  feedsProblem: string | null;
+}
+
+async function connectedFeeds(session: App.Locals["session"]): Promise<ConnectedFeeds> {
+  if (session?.status !== "authenticated") {
+    return { dataSources: null, feeds: [], feedsProblem: null };
+  }
+  try {
+    const sources = await listDataSources(session.token);
+    return { dataSources: sources.length, feeds: feedsOfSources(sources), feedsProblem: null };
+  } catch (caught) {
+    const feedsProblem = dataSourcesProblem(caught).message;
+    return { dataSources: null, feeds: [], feedsProblem };
+  }
+}
 
 function nonEmptyProblem(caught: unknown): string {
   const message = grpcProblem(caught).trim();
@@ -90,8 +109,12 @@ export const load: PageServerLoad = async ({ params, parent, locals, url, depend
     });
 
   let obsData;
+  let connected: ConnectedFeeds;
   try {
-    obsData = await observabilityPromise;
+    [obsData, connected] = await Promise.all([
+      observabilityPromise,
+      connectedFeeds(locals.session),
+    ]);
   } catch (caught) {
     if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
       error(404, "No such project.");
@@ -105,6 +128,7 @@ export const load: PageServerLoad = async ({ params, parent, locals, url, depend
 
   const state = await performancePromise;
   return {
+    ...connected,
     pageTitle: `${slug} · Observability`,
     canManage: locals.session !== null,
     observability: obsData.observability,
@@ -117,12 +141,6 @@ export const load: PageServerLoad = async ({ params, parent, locals, url, depend
 function parseKind(raw: string): ProjectProbeKindName | null {
   return PROBE_KIND_OPTIONS.includes(raw as ProjectProbeKindName)
     ? (raw as ProjectProbeKindName)
-    : null;
-}
-
-function parseDatasource(raw: string): ObservabilityDatasourceUidName | null {
-  return DATASOURCE_UID_OPTIONS.includes(raw as ObservabilityDatasourceUidName)
-    ? (raw as ObservabilityDatasourceUidName)
     : null;
 }
 
@@ -213,6 +231,54 @@ export const actions: Actions = {
     }
   },
 
+  suggestScope: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const slug = event.params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { scopeError: "Unknown project." });
+    }
+    const form = await event.request.formData();
+    const feeds = [
+      readFormString(form, "serviceFeed").trim(),
+      readFormString(form, "traceFeed").trim(),
+    ].filter((feed) => feed.length > 0);
+    if (feeds.length === 0 || !feeds.every(isValidUuid)) {
+      return fail(400, { scopeError: "Choose a feed to read the labels of." });
+    }
+    try {
+      const current = await getProjectObservabilityBySlug(slug);
+      const found = await suggestMapping(session.token, current.projectPublicId, feeds);
+      if (found.serviceNames.length === 0 && found.tempoServices.length === 0) {
+        return fail(404, {
+          scopeError:
+            `No service in these feeds is named ${slug} or starts with ${slug}-. ` +
+            "Fill in the scope by hand.",
+        });
+      }
+      const saved = current.observability;
+      const tempoService = found.tempoServices.includes(slug) ? slug : found.tempoServices[0];
+      const others = found.namespaces.slice(1);
+      return {
+        scopeSuggestion:
+          "Suggested from the labels. Nothing is saved until you check it and choose Save scope." +
+          (others.length > 0 ? ` The services also run in ${others.join(", ")}.` : ""),
+        scopeValues: {
+          namespace: found.namespaces[0] ?? saved?.namespace ?? "default",
+          serviceNames: (found.serviceNames.length > 0
+            ? found.serviceNames
+            : (saved?.serviceNames ?? [])
+          ).join(", "),
+          lokiSelector: saved?.lokiSelector ?? "",
+          tempoService: tempoService ?? saved?.tempoService ?? "",
+          enabled: saved?.enabled ?? true,
+        },
+      };
+    } catch (caught) {
+      const problem = dataSourcesProblem(caught);
+      return fail(problem.status, { scopeError: problem.message });
+    }
+  },
+
   saveProbe: async (event) => {
     const session = requireAuthenticatedSession(event.locals);
     const slug = event.params.slug;
@@ -223,7 +289,7 @@ export const actions: Actions = {
     const probePublicIdRaw = readFormString(form, "probePublicId").trim();
     const name = readFormString(form, "name").trim();
     const kindRaw = readFormString(form, "kind").trim();
-    const datasourceRaw = readFormString(form, "datasourceUid").trim();
+    const feedPublicId = readFormString(form, "feedPublicId").trim();
     const query = normalizeProbeQueryInput(readFormString(form, "query"));
     const comparatorRaw = readFormString(form, "thresholdComparator").trim();
     const thresholdValueRaw = readFormString(form, "thresholdValue").trim();
@@ -235,7 +301,7 @@ export const actions: Actions = {
       probePublicId: probePublicIdRaw,
       name,
       kind: kindRaw,
-      datasourceUid: datasourceRaw,
+      feedPublicId,
       query,
       thresholdComparator: comparatorRaw,
       thresholdValue: thresholdValueRaw,
@@ -259,12 +325,8 @@ export const actions: Actions = {
     if (!kind) {
       return fail(400, { probeError: "Kind must be metrics, logs, or traces.", probeValues });
     }
-    const datasourceUid = parseDatasource(datasourceRaw);
-    if (!datasourceUid || !isAllowedDatasource(kind, datasourceUid)) {
-      return fail(400, {
-        probeError: `Datasource "${datasourceRaw}" is not valid for ${kind} probes.`,
-        probeValues,
-      });
+    if (!isValidUuid(feedPublicId)) {
+      return fail(400, { probeError: "Choose a feed of a connected data source.", probeValues });
     }
     if (!isValidProbeQuery(query)) {
       return fail(400, {
@@ -328,7 +390,7 @@ export const actions: Actions = {
         probePublicId: probePublicIdRaw.length > 0 ? probePublicIdRaw : null,
         name,
         kind,
-        datasourceUid,
+        feedPublicId,
         query,
         threshold,
         windowSeconds,

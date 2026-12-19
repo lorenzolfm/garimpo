@@ -1,6 +1,7 @@
 pub const SAMPLED_SUBJECTS_MAX: usize = 20;
 
 const GRAFANA_CONCURRENCY_MAX: usize = 8;
+const PROJECT_PROBES_TIME_MAX: std::time::Duration = std::time::Duration::from_secs(75);
 const TEMPO_SEARCH_LIMIT: u32 = 50;
 const GITHUB_LEDGER_CONCURRENCY_MAX: usize = 8;
 const MODEL_CONCURRENCY_MAX: usize = 4;
@@ -302,7 +303,7 @@ async fn observe_project_probe(
                 Err(error) => Err((target.probe_name, error.to_string())),
             }
         },
-        features::sentinel::observability::ProjectProbeDispatch::TracesMimir {
+        features::sentinel::observability::ProjectProbeDispatch::TracesPrometheus {
             comparison,
             threshold,
         } => {
@@ -381,17 +382,63 @@ async fn observe_project_logs(
     Ok(findings)
 }
 
+pub(crate) type ConnectedGrafanas = std::collections::BTreeMap<
+    database::types::DataSourceId,
+    Result<crate::sentinel::grafana::Grafana, String>,
+>;
+
+async fn observe_one_source(
+    probes: Vec<features::sentinel::observability::ProjectProbeTarget>,
+    grafana: crate::sentinel::grafana::Grafana,
+    now: time::OffsetDateTime,
+    deadline: tokio::time::Instant,
+) -> Vec<Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)>> {
+    let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(GRAFANA_CONCURRENCY_MAX));
+    run_bounded(probes, GRAFANA_CONCURRENCY_MAX, |target| {
+        let (grafana, limit) = (grafana.clone(), std::sync::Arc::clone(&limit));
+        async move {
+            let name = target.probe_name.clone();
+            let probe = observe_project_probe(target, grafana.clone(), limit, now);
+            match tokio::time::timeout_at(deadline, probe).await {
+                Ok(Ok(found)) => Ok(found),
+                Ok(Err((name, error))) => Err((name, grafana.redact(&error))),
+                Err(_) => Err((name, "its data source took too long to answer".to_owned())),
+            }
+        }
+    })
+    .await
+}
+
 pub(crate) async fn observe_project_probes(
     probes: Vec<features::sentinel::observability::ProjectProbeTarget>,
-    grafana: &crate::sentinel::grafana::Grafana,
+    sources: &ConnectedGrafanas,
     now: time::OffsetDateTime,
 ) -> Observed {
-    let grafana_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(GRAFANA_CONCURRENCY_MAX));
     let expected = probes.len();
-    let results = run_bounded(probes, GRAFANA_CONCURRENCY_MAX, |target| {
-        observe_project_probe(target, grafana.clone(), std::sync::Arc::clone(&grafana_limit), now)
+    let deadline = tokio::time::Instant::now() + PROJECT_PROBES_TIME_MAX;
+    let mut by_source: std::collections::BTreeMap<_, Vec<_>> = std::collections::BTreeMap::new();
+    for probe in probes {
+        by_source.entry(probe.data_source_id).or_default().push(probe);
+    }
+    let mut results = Vec::with_capacity(expected);
+    let mut reachable = Vec::with_capacity(by_source.len());
+    for (source, probes) in by_source {
+        match sources.get(&source) {
+            Some(Ok(grafana)) => reachable.push((probes, grafana.clone())),
+            Some(Err(reason)) => {
+                results.extend(
+                    probes.into_iter().map(|probe| Err((probe.probe_name, reason.clone()))),
+                );
+            },
+            None => unreachable!("every probe's data source was loaded with it"),
+        }
+    }
+    let at_once = reachable.len().max(1);
+    let answered = run_bounded(reachable, at_once, |(probes, grafana)| {
+        observe_one_source(probes, grafana, now, deadline)
     })
     .await;
+    results.extend(answered.into_iter().flatten());
     assert_eq!(results.len(), expected);
     let mut observed = Observed { findings: Vec::new(), failures: Vec::new() };
     for result in results {
@@ -611,31 +658,34 @@ pub async fn sweep(
     budget.clamp_limit(config.policy().max_model_calls_per_day());
     assert!(budget.limit() <= config.policy().max_model_calls_per_day());
     let tests = match clients.pool {
-        Some(pool) => {
-            features::sentinel::signals::load(pool, config, true).await.map_err(Error::Projects)?
-        },
+        Some(pool) => features::sentinel::signals::load(pool, Some(config), true)
+            .await
+            .map_err(Error::Projects)?,
         None if config.test_probes().is_empty() => {
             features::sentinel::signals::Observations::default()
         },
         None => return Err(Error::Projects("test probes require DATABASE_URL".to_owned())),
     };
     let project_probe_count = tests.project_probes.len();
-    let (mut observed, project_observed, ledger_result) = tokio::join!(
+    let (mut observed, ledger_result) = tokio::join!(
         observe(config, clients.grafana, now),
-        observe_project_probes(tests.project_probes, clients.grafana, now),
         fetch_ledger(config, clients.github, clients.login, tests.repos),
     );
-    observed.findings.extend(project_observed.findings);
-    observed.failures.extend(project_observed.failures);
     observed.findings.extend(tests.findings);
     observed.failures.extend(tests.failures);
     writeln!(
         out,
         "sentinel: {} probes, {} findings, {} probes failed",
-        config.probe_count() + project_probe_count,
+        config.probe_count(),
         observed.findings.len(),
         observed.failures.len()
     )?;
+    if project_probe_count > 0 {
+        writeln!(
+            out,
+            "  ({project_probe_count} project probes run only in the server's own sweep)"
+        )?;
+    }
     for (probe, error) in &observed.failures {
         writeln!(out, "  ! probe {probe}: {error}")?;
     }

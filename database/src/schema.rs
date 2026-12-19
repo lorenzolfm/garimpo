@@ -106,6 +106,38 @@ pub mod sql_types {
     pub struct CronOutcome;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "data_source_base_url"))]
+    pub struct DataSourceBaseUrl;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "data_source_check_outcome"))]
+    pub struct DataSourceCheckOutcome;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "data_source_feed_name"))]
+    pub struct DataSourceFeedName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "data_source_feed_type"))]
+    pub struct DataSourceFeedType;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "data_source_feed_uid"))]
+    pub struct DataSourceFeedUid;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "data_source_kind"))]
+    pub struct DataSourceKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "data_source_name"))]
+    pub struct DataSourceName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "data_source_token_access"))]
+    pub struct DataSourceTokenAccess;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "days_of_week_mask"))]
     pub struct DaysOfWeekMask;
 
@@ -276,10 +308,6 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "non_negative_smallint"))]
     pub struct NonNegativeSmallint;
-
-    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
-    #[diesel(postgres_type(name = "observability_datasource_uid"))]
-    pub struct ObservabilityDatasourceUid;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "observability_loki_selector"))]
@@ -714,6 +742,52 @@ diesel::table! {
         enabled -> Bool,
         changed_at -> Timestamptz,
         changed_by_admin_user_id -> Int4,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::DataSourceFeedUid;
+    use super::sql_types::DataSourceFeedName;
+    use super::sql_types::DataSourceFeedType;
+
+    data_source_feeds (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        data_source_id -> Int8,
+        uid -> DataSourceFeedUid,
+        name -> DataSourceFeedName,
+        feed_type -> DataSourceFeedType,
+        missing_since -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::DataSourceName;
+    use super::sql_types::DataSourceKind;
+    use super::sql_types::DataSourceBaseUrl;
+    use super::sql_types::SealedSensitive;
+    use super::sql_types::DataSourceTokenAccess;
+    use super::sql_types::DataSourceCheckOutcome;
+
+    data_sources (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        name -> DataSourceName,
+        kind -> DataSourceKind,
+        base_url -> DataSourceBaseUrl,
+        token -> SealedSensitive,
+        token_access -> DataSourceTokenAccess,
+        enabled -> Bool,
+        last_checked_at -> Timestamptz,
+        last_check_outcome -> DataSourceCheckOutcome,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
     }
 }
 
@@ -1188,7 +1262,7 @@ diesel::table! {
     use super::sql_types::Uuidv7;
     use super::sql_types::SentinelProbeName;
     use super::sql_types::ProjectProbeKind;
-    use super::sql_types::ObservabilityDatasourceUid;
+    use super::sql_types::DataSourceFeedType;
     use super::sql_types::ObservabilityProbeQuery;
     use super::sql_types::ProbeThresholdComparator;
     use super::sql_types::ObservabilityWindowSeconds;
@@ -1200,7 +1274,7 @@ diesel::table! {
         project_id -> Int8,
         name -> SentinelProbeName,
         kind -> ProjectProbeKind,
-        datasource_uid -> ObservabilityDatasourceUid,
+        feed_type -> DataSourceFeedType,
         query -> ObservabilityProbeQuery,
         threshold_value -> Nullable<Float8>,
         threshold_comparator -> Nullable<ProbeThresholdComparator>,
@@ -1209,6 +1283,7 @@ diesel::table! {
         enabled -> Bool,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        feed_id -> Int8,
     }
 }
 
@@ -1529,6 +1604,7 @@ diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id))
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
+diesel::joinable!(data_source_feeds -> data_sources (data_source_id));
 diesel::joinable!(github_ref_heads -> projects (project_id));
 diesel::joinable!(github_run_refs -> runs (run_id));
 diesel::joinable!(github_webhook_deliveries -> runs (deduplicated_run_id));

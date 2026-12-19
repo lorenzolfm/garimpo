@@ -251,6 +251,7 @@ pub enum TransportError {
     TlsConfig(String),
     Transport(String),
     Timeout { after: std::time::Duration },
+    NotPrivate,
     InvalidResponse(String),
 }
 
@@ -260,6 +261,9 @@ impl std::fmt::Display for TransportError {
             Self::TlsConfig(message) => write!(formatter, "TLS config error: {message}"),
             Self::Transport(message) => write!(formatter, "HTTP transport error: {message}"),
             Self::Timeout { after } => write!(formatter, "no answer within {after:?}"),
+            Self::NotPrivate => formatter.write_str(
+                "plain http is only for a private or in-cluster host, and this one is public",
+            ),
             Self::InvalidResponse(message) => write!(formatter, "invalid HTTP response: {message}"),
         }
     }
@@ -270,7 +274,7 @@ impl std::error::Error for TransportError {}
 pub struct TransportRequest<'a> {
     pub method: http::Method,
     pub path_and_query: &'a str,
-    pub auth_header: (http::HeaderName, http::HeaderValue),
+    pub auth_header: Option<(http::HeaderName, http::HeaderValue)>,
     pub accept: &'static str,
     pub user_agent: &'static str,
     pub extra_headers: &'a [(http::HeaderName, http::HeaderValue)],
@@ -290,6 +294,7 @@ pub struct HttpTransport {
     request_timeout: std::time::Duration,
     response_body_max_bytes: usize,
     response_frames_max: usize,
+    private_hosts_only: bool,
     pool: std::sync::Arc<std::sync::Mutex<Vec<PooledConnection>>>,
 }
 
@@ -348,6 +353,16 @@ impl SharedTls {
     }
 }
 
+const fn is_private(address: std::net::IpAddr) -> bool {
+    match address.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [first, second, ..] = v4.octets();
+            v4.is_private() || v4.is_loopback() || (first == 100 && second & 0xc0 == 64)
+        },
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),
+    }
+}
+
 impl HttpTransport {
     pub fn new(
         base_url: ApiBaseUrl,
@@ -376,6 +391,7 @@ impl HttpTransport {
             request_timeout,
             response_body_max_bytes,
             response_frames_max,
+            private_hosts_only: false,
             pool: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
         })
     }
@@ -390,6 +406,12 @@ impl HttpTransport {
     pub const fn with_timeout(mut self, timeout: std::time::Duration) -> Self {
         assert!(!timeout.is_zero());
         self.request_timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub const fn private_hosts_only(mut self) -> Self {
+        self.private_hosts_only = true;
         self
     }
 
@@ -418,9 +440,11 @@ impl HttpTransport {
             .method(request.method.clone())
             .uri(uri_path)
             .header(http::header::HOST, &self.base_url.authority)
-            .header(request.auth_header.0.clone(), request.auth_header.1.clone())
             .header(http::header::ACCEPT, request.accept)
             .header(http::header::USER_AGENT, request.user_agent);
+        if let Some((name, value)) = &request.auth_header {
+            builder = builder.header(name, value);
+        }
         for (name, value) in request.extra_headers {
             builder = builder.header(name, value);
         }
@@ -461,7 +485,15 @@ impl HttpTransport {
     async fn connect(&self) -> Result<PooledConnection, TransportError> {
         let connect_host =
             self.base_url.host.trim_start_matches('[').trim_end_matches(']').to_owned();
-        let tcp = tokio::net::TcpStream::connect((connect_host.as_str(), self.base_url.port))
+        let addresses: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((connect_host.as_str(), self.base_url.port))
+                .await
+                .map_err(|error| TransportError::Transport(format!("connect failed: {error}")))?
+                .collect();
+        if self.private_hosts_only && !addresses.iter().all(|found| is_private(found.ip())) {
+            return Err(TransportError::NotPrivate);
+        }
+        let tcp = tokio::net::TcpStream::connect(addresses.as_slice())
             .await
             .map_err(|error| TransportError::Transport(format!("connect failed: {error}")))?;
         drop(tcp.set_nodelay(true));
@@ -639,6 +671,7 @@ impl From<TransportError> for GithubError {
             TransportError::Transport(message) => Self::Transport(message),
             TransportError::Timeout { .. } => Self::Timeout,
             TransportError::InvalidResponse(message) => Self::InvalidResponse(message),
+            TransportError::NotPrivate => Self::Transport(error.to_string()),
         }
     }
 }
@@ -2085,7 +2118,7 @@ impl Client {
             .send(TransportRequest {
                 method: http::Method::GET,
                 path_and_query: path,
-                auth_header: (http::header::AUTHORIZATION, authorization),
+                auth_header: Some((http::header::AUTHORIZATION, authorization)),
                 accept,
                 user_agent: USER_AGENT,
                 extra_headers: &extra_headers,
@@ -2156,7 +2189,7 @@ impl Client {
             .send(TransportRequest {
                 method,
                 path_and_query: path,
-                auth_header: (http::header::AUTHORIZATION, authorization),
+                auth_header: Some((http::header::AUTHORIZATION, authorization)),
                 accept: GITHUB_ACCEPT,
                 user_agent: USER_AGENT,
                 extra_headers: &extra_headers,
@@ -2695,10 +2728,10 @@ mod tests {
                 .send(crate::github::client::TransportRequest {
                     method: http::Method::GET,
                     path_and_query: "/ping",
-                    auth_header: (
+                    auth_header: Some((
                         http::header::AUTHORIZATION,
                         http::HeaderValue::from_static("Bearer test"),
-                    ),
+                    )),
                     accept: "application/json",
                     user_agent: "garimpo-test",
                     extra_headers: &[],
