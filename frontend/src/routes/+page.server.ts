@@ -20,6 +20,7 @@ import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
   collectRunsPages,
   grpcProblem,
+  iso,
   listInsights,
   listProjects,
   listWorkers,
@@ -77,6 +78,8 @@ const DEFAULT_BRIEFING_DEPS: MorningBriefingLoaderDeps = {
         slug: project.slug,
         defaultBranch: project.defaultBranch,
         enabled: project.enabled,
+        configSyncError: project.configSyncError ?? null,
+        configSyncErrorAt: iso(project.configSyncErrorAt),
       };
     });
   },

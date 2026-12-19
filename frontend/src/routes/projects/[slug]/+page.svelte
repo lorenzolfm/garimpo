@@ -1,6 +1,7 @@
 <script lang="ts">
   import { AlertBanner, DataTable, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
+  import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import { formatTime, shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
 
@@ -58,8 +59,9 @@
       </div>
       <a
         href={`/projects/${slug}/fuzzing`}
-        class="inline-flex min-h-9 items-center rounded border border-amber-400/50 bg-amber-400/10
-               px-3.5 text-xs font-semibold text-amber-200 transition-colors hover:bg-amber-400/20"
+        class="inline-flex min-h-9 items-center rounded-control border border-accent/50
+               bg-accent/10 px-3.5 text-xs font-semibold text-accent transition-colors
+               hover:bg-accent/20"
       >
         Open Fuzzing tab
       </a>
@@ -77,17 +79,22 @@
     {:else}
       <DataTable caption={`Recent runs for ${slug}`} columns={runColumns} density="compact">
         {#each data.recentRuns as run (run.id)}
-          <tr class="hover:bg-zinc-900/60">
+          <tr class="hover:bg-surface-subtle">
             <td class="px-4 py-2.5 font-mono text-xs">
               <a
                 href={`/runs/${run.id}`}
-                class="font-semibold text-amber-300 hover:text-amber-200 hover:underline"
+                class="font-semibold text-accent hover:text-accent-hover hover:underline"
               >
                 #{run.id}
               </a>
             </td>
             <td class="px-4 py-2.5">
-              <StatusBadge tone={stateTone(run.state)} label={run.state} size="sm" live={false} />
+              <StatusBadge
+                tone={stateTone(run.state)}
+                label={runStateLabel(run.state)}
+                size="sm"
+                live={false}
+              />
             </td>
             <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
               {run.refName.replace(/^refs\/heads\//, "")}
@@ -96,7 +103,7 @@
               {shortSha(run.headSha)}
             </td>
             <td class="px-4 py-2.5 font-mono text-xs text-fg-muted">
-              {run.trigger} · {run.actor}
+              {runTriggerLabel(run.trigger)} · {run.actor}
             </td>
             <td class="px-4 py-2.5 text-right font-mono text-xs text-fg-muted">
               {formatTime(run.createdAt)}

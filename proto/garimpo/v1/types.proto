@@ -248,6 +248,8 @@ message Project {
   ProjectMode mode = 16;
   optional string cache_name = 17;
   string default_branch = 18;
+  optional string config_sync_error = 19;
+  optional google.protobuf.Timestamp config_sync_error_at = 20;
 }
 
 message ProjectSecretMeta {

@@ -690,7 +690,20 @@ fn proto_project(
         mode: mode.into(),
         cache_name: project.cache_name.as_ref().map(|name| name.as_str().to_owned()),
         default_branch: (*project.default_branch).to_owned(),
+        config_sync_error: None,
+        config_sync_error_at: None,
     }
+}
+
+fn proto_listed_project(
+    listed: &database::queries::ci_projects::ListedProject,
+) -> crate::proto::Project {
+    let mut project = proto_project(&listed.project, listed.last_run_has_x86_64_linux_checks);
+    if let Some(error) = &listed.config_sync_error {
+        project.config_sync_error = Some(error.message.clone());
+        project.config_sync_error_at = Some(crate::grpc::timestamp(error.at));
+    }
+    project
 }
 
 fn proto_secret_meta(
@@ -2790,12 +2803,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::ListProjectsResponse {
-            projects: projects
-                .iter()
-                .map(|listed| {
-                    proto_project(&listed.project, listed.last_run_has_x86_64_linux_checks)
-                })
-                .collect(),
+            projects: projects.iter().map(proto_listed_project).collect(),
         }))
     }
 
@@ -4991,5 +4999,52 @@ mod tests {
         let pending =
             super::proto_run(&sample_run_record(database::queries::ci_runs::RunLifecycle::Pending));
         assert_eq!(pending.superseded_by_run_id, None);
+    }
+
+    #[test]
+    fn proto_project_populates_config_sync_error_fields() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let error_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_123).unwrap();
+        let project = database::queries::ci_projects::Project {
+            id: database::types::ProjectId::try_from(7).unwrap(),
+            slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+            github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+            github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
+            github_repo_id: Some(database::types::PositiveBigint::try_from(1001).unwrap()),
+            installation_id: Some(database::types::PositiveBigint::try_from(42).unwrap()),
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            visibility: database::types::ProjectVisibility::Public,
+            mode: database::types::ProjectMode::Gate,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            config_override_toml: None,
+            cache_name: None,
+            cache_push_branches: database::types::ci::CachePushBranches::default(),
+            enabled: true,
+            managed_in_git: true,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let mut listed = database::queries::ci_projects::ListedProject {
+            project,
+            last_run_has_x86_64_linux_checks: Some(true),
+            config_sync_error: Some(database::queries::ci_projects::ConfigSyncError {
+                message: "parse error at line 14: unknown field".to_owned(),
+                at: error_at,
+            }),
+        };
+        let mapped = super::proto_listed_project(&listed);
+        assert_eq!(
+            mapped.config_sync_error.as_deref(),
+            Some("parse error at line 14: unknown field"),
+        );
+        assert_eq!(mapped.config_sync_error_at, Some(crate::grpc::timestamp(error_at)));
+
+        listed.config_sync_error = None;
+        let mapped_clean = super::proto_listed_project(&listed);
+        assert_eq!(mapped_clean, super::proto_project(&listed.project, Some(true)));
+        assert_eq!(mapped_clean.config_sync_error, None);
+        assert_eq!(mapped_clean.config_sync_error_at, None);
     }
 }

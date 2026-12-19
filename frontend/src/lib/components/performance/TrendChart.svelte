@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button } from "$lib/components/ui";
+  import { Button, StatusBadge } from "$lib/components/ui";
   import {
     INSIGHT_STATES,
     annotationEncoding,
@@ -423,8 +423,9 @@
       {/each}
 
       {#if dates.length > 0}
-        <button
+        <Button
           type="button"
+          variant="plain"
           onclick={() => {
             view = view.kind === "chart" ? { kind: "table" } : { kind: "chart", detailId: null };
           }}
@@ -437,7 +438,7 @@
           }`}
         >
           Table
-        </button>
+        </Button>
       {/if}
 
       {#if onTrack}
@@ -568,15 +569,15 @@
                   ? "end"
                   : "center"}
             >
-              <button
+              <Button
                 id={`${uid}-annotation-${anchor.insightId}`}
                 type="button"
+                variant="plain"
                 data-annotation={anchor.insightId}
                 aria-expanded={isOpen}
                 aria-controls={isOpen ? popoverId : undefined}
                 onclick={() => toggleAnnotation(item)}
-                style:border-color={encoding.stroke}
-                style:color={encoding.stroke}
+                style={`border-color:${encoding.stroke};color:${encoding.stroke}`}
                 class={`flex max-w-full min-h-6 min-w-6 items-center gap-1 rounded border
                         bg-surface-elevated px-2 py-0.5 font-mono text-[11px] font-medium
                         leading-none whitespace-nowrap ${
@@ -586,7 +587,7 @@
                 <span class="truncate">{encoding.prefix} {anchor.label}</span>
                 <span class="sr-only">({encoding.label})</span>
                 {#if extra > 0}<span>+{extra}</span>{/if}
-              </button>
+              </Button>
             </div>
           {/each}
         </div>
@@ -604,13 +605,12 @@
               {#each openAnnotation.annotations as ann (ann.insightId)}
                 <div class="space-y-1">
                   <div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                    <span
-                      class={`rounded border px-1.5 py-0.5 font-medium ${insightStateTone(
-                        ann.state,
-                      )}`}
-                    >
-                      {insightStateLabel(ann.state)}
-                    </span>
+                    <StatusBadge
+                      tone={insightStateTone(ann.state)}
+                      label={insightStateLabel(ann.state)}
+                      size="sm"
+                      live={false}
+                    />
                     <span class="font-semibold text-fg-primary">{ann.label}</span>
                     <span class="text-fg-muted">{ann.date}</span>
                   </div>
@@ -634,8 +634,9 @@
                 </div>
               {/each}
             </div>
-            <button
+            <Button
               type="button"
+              variant="plain"
               onclick={closeDetails}
               aria-label="Close insight details"
               class="min-h-6 min-w-6 shrink-0 rounded-control border border-border-default
@@ -643,7 +644,7 @@
                      hover:text-fg-primary"
             >
               ×
-            </button>
+            </Button>
           </div>
         </div>
       {/if}

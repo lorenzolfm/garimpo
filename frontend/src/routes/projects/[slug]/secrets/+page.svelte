@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { tick } from "svelte";
   import {
     AlertBanner,
     Button,
@@ -26,7 +27,13 @@
 
   type Panel =
     | { mode: "closed" }
-    | { mode: "create"; name: string; branchPattern: string; problem?: string }
+    | {
+        mode: "create";
+        source?: "header" | "empty";
+        name: string;
+        branchPattern: string;
+        problem?: string;
+      }
     | { mode: "rotate"; secretId: string; name: string; branchPattern: string; problem?: string }
     | { mode: "delete"; secretId: string };
 
@@ -57,12 +64,20 @@
   );
   const atLimit = $derived(secretCount !== null && secretCount >= data.secretLimit);
 
-  function openCreateForm() {
+  let addSecretButton = $state<HTMLButtonElement | undefined>(undefined);
+  let addFirstSecretButton = $state<HTMLButtonElement | undefined>(undefined);
+  let secretNameInput = $state<HTMLInputElement | undefined>(undefined);
+  let secretValueInput = $state<HTMLTextAreaElement | undefined>(undefined);
+  let keepSecretButton = $state<HTMLButtonElement | undefined>(undefined);
+
+  async function openCreateForm(source: "header" | "empty") {
     valueBytes = 0;
-    panel = { mode: "create", name: "", branchPattern: defaultBranchPattern };
+    panel = { mode: "create", source, name: "", branchPattern: defaultBranchPattern };
+    await tick();
+    secretNameInput?.focus();
   }
 
-  function openRotateForm(secret: ProjectSecretMetaView) {
+  async function openRotateForm(secret: ProjectSecretMetaView) {
     valueBytes = 0;
     panel = {
       mode: "rotate",
@@ -70,17 +85,37 @@
       name: secret.name,
       branchPattern: secret.branchPattern,
     };
+    await tick();
+    secretValueInput?.focus();
   }
 
-  function closeForm() {
+  async function closeForm() {
+    const previous = panel;
     panel = { mode: "closed" };
+    await tick();
+    if (previous.mode === "create" && previous.source === "empty" && addFirstSecretButton) {
+      addFirstSecretButton.focus();
+      return;
+    }
+    if (previous.mode === "rotate" || previous.mode === "delete") {
+      const prefix = previous.mode === "rotate" ? "rotate-secret" : "delete-secret-trigger";
+      const trigger = document.getElementById(`${prefix}-${previous.secretId}`);
+      if (trigger) {
+        trigger.focus();
+        return;
+      }
+    }
+    addSecretButton?.focus();
   }
 
-  function toggleDelete(secretId: string) {
-    panel =
-      panel.mode === "delete" && panel.secretId === secretId
-        ? { mode: "closed" }
-        : { mode: "delete", secretId };
+  async function toggleDelete(secretId: string) {
+    if (panel.mode === "delete" && panel.secretId === secretId) {
+      await closeForm();
+      return;
+    }
+    panel = { mode: "delete", secretId };
+    await tick();
+    keepSecretButton?.focus();
   }
 
   const columns: DataTableColumns = [
@@ -113,11 +148,12 @@
     <div class="flex flex-wrap items-center gap-2">
       {#if panel.mode === "closed" || panel.mode === "delete"}
         <Button
+          bind:element={addSecretButton}
           type="button"
           variant="primary"
           size="sm"
           disabled={pending !== null || secretCount === null || atLimit}
-          onclick={openCreateForm}
+          onclick={() => openCreateForm("header")}
         >
           Add secret
         </Button>
@@ -203,12 +239,16 @@
           action="?/save"
           class="space-y-4"
           use:enhance={({ formElement }) => {
+            const source = panel.mode === "create" ? panel.source : undefined;
             pending = "save";
             formElement.reset();
             valueBytes = 0;
             return async ({ update }) => {
               try {
                 await update({ reset: false });
+                if (source && panel.mode === "create") {
+                  panel = { ...panel, source };
+                }
               } finally {
                 pending = null;
               }
@@ -248,6 +288,7 @@
             <div class="grid gap-4 sm:grid-cols-2">
               <FormField for="secret-name" label="Name">
                 <TextInput
+                  bind:element={secretNameInput}
                   id="secret-name"
                   name="name"
                   disabled={pending !== null}
@@ -286,6 +327,7 @@
 
           <FormField for="secret-value" label="Secret value">
             <TextareaInput
+              bind:element={secretValueInput}
               id="secret-value"
               name="value"
               rows={4}
@@ -354,7 +396,13 @@
       </p>
       {#if panel.mode === "closed"}
         <div>
-          <Button type="button" variant="primary" size="sm" onclick={openCreateForm}>
+          <Button
+            bind:element={addFirstSecretButton}
+            type="button"
+            variant="primary"
+            size="sm"
+            onclick={() => openCreateForm("empty")}
+          >
             Add first secret
           </Button>
         </div>
@@ -378,23 +426,26 @@
           <td class="px-4 py-3 text-right">
             <div class="inline-flex flex-wrap items-center justify-end gap-2">
               <Button
+                id={`rotate-secret-${secret.id}`}
                 type="button"
                 variant="secondary"
                 size="sm"
+                aria-label={`Rotate secret ${secret.name} for ${secret.branchPattern}`}
                 disabled={pending !== null}
                 onclick={() => openRotateForm(secret)}
               >
                 Rotate
               </Button>
               <Button
+                id={`delete-secret-trigger-${secret.id}`}
                 type="button"
                 variant={isConfirmingDelete ? "secondary" : "danger"}
                 size="sm"
                 aria-expanded={isConfirmingDelete}
                 aria-controls={deletePanelId}
                 aria-label={isConfirmingDelete
-                  ? `Cancel deleting secret ${secret.name}`
-                  : `Delete secret ${secret.name}`}
+                  ? `Cancel deleting secret ${secret.name} for ${secret.branchPattern}`
+                  : `Delete secret ${secret.name} for ${secret.branchPattern}`}
                 disabled={pending !== null}
                 onclick={() => toggleDelete(secret.id)}
               >
@@ -434,7 +485,8 @@
                     variant="secondary"
                     size="sm"
                     disabled={pending !== null}
-                    onclick={() => toggleDelete(secret.id)}
+                    bind:element={keepSecretButton}
+                    onclick={closeForm}
                   >
                     Keep secret
                   </Button>

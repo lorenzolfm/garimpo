@@ -38,7 +38,23 @@ pub struct Project {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListedProject {
     pub project: Project,
+    pub config_sync_error: Option<ConfigSyncError>,
     pub last_run_has_x86_64_linux_checks: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigSyncError {
+    pub message: String,
+    pub at: time::OffsetDateTime,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+struct ListedProjectRow {
+    #[diesel(embed)]
+    project: ProjectRow,
+    config_sync_error: Option<String>,
+    config_sync_error_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(
@@ -773,15 +789,15 @@ pub async fn list_projects(
     connection: &mut crate::ReadConnection<'_>,
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<ListedProject>, crate::Error> {
-    let rows: Vec<ProjectRow> = crate::schema::projects::table
-        .select(ProjectRow::as_select())
+    let rows: Vec<ListedProjectRow> = crate::schema::projects::table
+        .select(ListedProjectRow::as_select())
         .order(crate::schema::projects::id.asc())
         .load_up_to(connection, limit)
         .await?;
     if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let project_ids: Vec<crate::types::ProjectId> = rows.iter().map(|row| row.id).collect();
+    let project_ids: Vec<crate::types::ProjectId> = rows.iter().map(|row| row.project.id).collect();
     let checks_limit = u16::try_from(project_ids.len())
         .unwrap_or_else(|_| unreachable!("bounded by list_projects limit"));
     let latest_checks: Vec<LatestFlakeChecksRow> = crate::schema::runs::table
@@ -810,8 +826,21 @@ pub async fn list_projects(
     }
     rows.into_iter()
         .map(|row| {
-            let last_run_has_x86_64_linux_checks = checks_by_project.get(&row.id).copied();
-            Ok(ListedProject { project: Project::from_row(row)?, last_run_has_x86_64_linux_checks })
+            let last_run_has_x86_64_linux_checks = checks_by_project.get(&row.project.id).copied();
+            let config_sync_error = match (row.config_sync_error, row.config_sync_error_at) {
+                (Some(message), Some(at)) => Some(ConfigSyncError { message, at }),
+                (None, None) => None,
+                _ => {
+                    return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                        "unpaired project config sync error".into(),
+                    )));
+                },
+            };
+            Ok(ListedProject {
+                project: Project::from_row(row.project)?,
+                last_run_has_x86_64_linux_checks,
+                config_sync_error,
+            })
         })
         .collect()
 }

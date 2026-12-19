@@ -2,6 +2,7 @@
   import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
+  import { AlertBanner, Button, SelectField } from "$lib/components/ui";
   import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
   import type { PageData } from "./$types";
 
@@ -116,38 +117,31 @@
       {#if projectControls !== null}
         <label class="flex items-center gap-2 text-xs text-fg-secondary">
           <span class="font-mono uppercase tracking-wider text-fg-muted">project</span>
-          <select
+          <SelectField
             aria-label="Project"
-            class="rounded-control border border-border-default bg-surface px-3 py-1.5 font-mono
-                   text-xs text-fg-primary transition-[border-color] focus:border-accent"
+            size="sm"
+            class="w-auto font-mono"
             value={projectControls.selectedSlug}
             onchange={(event) => selectProject(event.currentTarget.value)}
           >
             {#each projectControls.projects as proj (proj.id)}
               <option value={proj.slug}>{proj.slug} ({proj.repository})</option>
             {/each}
-          </select>
+          </SelectField>
         </label>
 
-        <div
-          class="inline-flex rounded-control border border-border-default bg-surface p-0.5
-                 font-mono text-xs"
-          role="group"
-          aria-label="Time window"
-        >
+        <div class="inline-flex gap-1" role="group" aria-label="Time window">
           {#each windowOptions() as days (days)}
-            <button
+            <Button
               type="button"
+              variant={data.windowDays === days ? "primary" : "secondary"}
+              size="sm"
               onclick={() => selectWindow(days)}
               aria-pressed={data.windowDays === days}
-              class={`rounded px-2.5 py-1 transition-colors ${
-                data.windowDays === days
-                  ? "bg-accent text-canvas font-semibold"
-                  : "text-fg-secondary hover:text-fg-primary"
-              }`}
+              class="font-mono"
             >
               {days}d
-            </button>
+            </Button>
           {/each}
         </div>
         {#if selectedProject}
@@ -176,27 +170,10 @@
   </div>
 
   {#if projectControls?.unknownRequestedSlug}
-    <div
-      role="status"
-      class="flex items-center gap-2.5 rounded-control border border-accent/30 bg-accent/10 px-3.5
-             py-2 text-xs text-accent"
-    >
-      <svg
-        class="h-4 w-4 shrink-0"
-        viewBox="0 0 16 16"
-        fill="none"
-        stroke="currentColor"
-        stroke-width="1.6"
-        aria-hidden="true"
-      >
-        <circle cx="8" cy="8" r="6.5" />
-        <path d="M8 7v4M8 5h.01" stroke-linecap="round" />
-      </svg>
-      <span>
-        Project '{projectControls.unknownRequestedSlug}' not found. Showing
-        <span class="font-mono font-semibold">{projectControls.selectedSlug}</span> instead.
-      </span>
-    </div>
+    <AlertBanner tone="warning" role="status" class="text-xs">
+      Project '{projectControls.unknownRequestedSlug}' not found. Showing
+      <span class="font-mono font-semibold">{projectControls.selectedSlug}</span> instead.
+    </AlertBanner>
   {/if}
 
   {#if data.state.kind === "projects_error" || data.state.kind === "performance_error"}
@@ -204,26 +181,21 @@
       retryFailure !== null && retryFailure.data === data
         ? retryFailure.message
         : data.state.problem}
-    <div
-      role="alert"
-      class="flex flex-col gap-3 rounded-card border border-status-error-border
-             bg-status-error-bg px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between"
-    >
-      <p class="text-sm text-status-error-text">
-        Could not load performance data: {activeProblem}
-      </p>
-      <button
-        type="button"
-        onclick={retry}
-        aria-disabled={isPending}
-        class="shrink-0 self-start rounded-control border border-border-default bg-surface-elevated
-               px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
-               hover:border-border-strong hover:bg-surface aria-disabled:cursor-wait
-               aria-disabled:opacity-70 sm:self-auto"
-      >
-        {retrying ? "Retrying…" : "Retry"}
-      </button>
-    </div>
+    <AlertBanner tone="error">
+      Could not load performance data: {activeProblem}
+      {#snippet action()}
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          onclick={retry}
+          aria-disabled={isPending}
+          class="aria-disabled:cursor-wait aria-disabled:opacity-70"
+        >
+          {retrying ? "Retrying…" : "Retry"}
+        </Button>
+      {/snippet}
+    </AlertBanner>
   {:else if data.state.kind === "empty"}
     <p class="text-sm text-fg-secondary">
       No projects registered yet. Once a project has runs, CI performance trends will appear here.
