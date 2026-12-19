@@ -2,7 +2,7 @@
   import type { Snippet } from "svelte";
 
   interface Props {
-    as?: "article" | "section" | "div";
+    as?: "article" | "section" | "div" | "aside";
     id?: string;
     padding?: "none" | "sm" | "md" | "lg";
     ariaLabelledby?: string;

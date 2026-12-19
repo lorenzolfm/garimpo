@@ -6,13 +6,25 @@
     type StepUpPayload,
     type StepUpSummaryItem,
   } from "$lib/components/StepUpModal.svelte";
+  import {
+    AlertBanner,
+    Button,
+    DataTable,
+    SegmentedToggle,
+    SelectInput,
+    StatusBadge,
+    SurfaceCard,
+    TextInput,
+    type DataTableColumns,
+    type SegmentedToggleOption,
+  } from "$lib/components/ui";
   import { formatTimestamp, shortId } from "$lib/format";
+  import { permissionLabel } from "$lib/labels";
   import {
     LIST_PERMISSIONS_METHOD,
     PERMISSIONED_ADMIN_METHODS,
     isPermissionedAdminMethod,
     isValidAdminPublicId,
-    rpcServicePath,
     shortRpcName,
     validatePermissionExpiry,
     type PermissionExpiryPayload,
@@ -44,12 +56,25 @@
         method: PermissionedAdminMethod;
       };
 
-  const EXPIRY_PRESETS: Array<{ id: ExpiryPreset; label: string; title: string }> = [
-    { id: "never", label: "Never", title: "Never" },
-    { id: "24h", label: "24h", title: "24 hours" },
-    { id: "7d", label: "7d", title: "7 days" },
-    { id: "30d", label: "30d", title: "30 days" },
-    { id: "custom", label: "Custom", title: "Custom date" },
+  const permissionColumns: DataTableColumns = [
+    { label: "Permission" },
+    { label: "State" },
+    { label: "Granted" },
+    { label: "Origin / Expiry" },
+    { label: "Action", align: "right" },
+  ];
+
+  const EXPIRY_OPTIONS: readonly SegmentedToggleOption<ExpiryPreset>[] = [
+    { value: "never", label: "Never", title: "Never" },
+    { value: "24h", label: "24h", title: "24 hours" },
+    { value: "7d", label: "7d", title: "7 days" },
+    { value: "30d", label: "30d", title: "30 days" },
+    { value: "custom", label: "Custom", title: "Custom date" },
+  ];
+
+  const STEP_UP_OPTIONS: readonly SegmentedToggleOption<StepUpMethod>[] = [
+    { value: "passkey", label: "Passkey" },
+    { value: "password", label: "Password + 2FA" },
   ];
 
   const PRESET_MS: Record<Exclude<ExpiryPreset, "never" | "custom">, number> = {
@@ -152,13 +177,13 @@
     if (pendingAction.kind === "grant") {
       return [
         { label: "Target Admin", value: pendingAction.publicId, mono: true },
-        { label: "RPC Method", value: pendingAction.method, mono: true },
+        { label: "Permission", value: permissionLabel(pendingAction.method) },
         { label: "Expiry", value: pendingAction.expiryLabel },
       ];
     }
     return [
       { label: "Target Admin", value: pendingAction.publicId, mono: true },
-      { label: "RPC Method", value: pendingAction.method, mono: true },
+      { label: "Permission", value: permissionLabel(pendingAction.method) },
     ];
   });
 
@@ -275,6 +300,7 @@
     if (!action) {
       throw new StepUpActionError("No pending permission action to confirm.");
     }
+    const label = permissionLabel(action.method);
     if (action.kind === "grant") {
       const expiry = buildExpiryPayload(action.expiry);
       await postPermissionAction("/admin/permissions/grant", {
@@ -283,14 +309,14 @@
         expiry,
         stepUp,
       });
-      statusMessage = `Granted ${shortRpcName(action.method)} to ${shortId(action.publicId)}.`;
+      statusMessage = `Granted ${label} to ${shortId(action.publicId)}.`;
     } else {
       await postPermissionAction("/admin/permissions/revoke", {
         publicId: action.publicId,
         method: action.method,
         stepUp,
       });
-      statusMessage = `Revoked ${shortRpcName(action.method)} from ${shortId(action.publicId)}.`;
+      statusMessage = `Revoked ${label} from ${shortId(action.publicId)}.`;
     }
     try {
       await invalidateAll();
@@ -300,333 +326,266 @@
   }
 </script>
 
-<section class="space-y-6">
-  <form
-    method="GET"
-    action="/admin/permissions"
-    class="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-800
-           bg-zinc-900/50 px-4 py-3"
+{#snippet grantsHeader()}
+  <div
+    class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle px-5
+           py-3.5"
   >
-    <div class="flex min-w-0 flex-1 flex-wrap items-center gap-3">
-      <label
-        for="target-admin-id"
-        class="whitespace-nowrap font-mono text-xs uppercase tracking-wider text-zinc-400"
-      >
-        Target Admin Public ID
-      </label>
-      <input
-        id="target-admin-id"
-        name="admin"
-        type="text"
-        bind:value={lookupInput}
-        placeholder={data.selfPublicId}
-        class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-1.5 font-mono text-xs
-               text-zinc-100 placeholder:text-fg-muted focus:border-amber-400/60
-               sm:w-96"
-      />
-      <button
-        type="submit"
-        class="rounded-lg bg-amber-500 px-4 py-1.5 text-xs font-semibold text-zinc-950
-               transition-colors hover:bg-amber-400"
-      >
-        Inspect
-      </button>
-      <a
-        href="/admin/permissions"
-        class="ml-1 text-xs text-zinc-400 underline underline-offset-4 transition-colors
-               hover:text-zinc-200"
-      >
-        Reset to self
-      </a>
+    <div class="flex items-center gap-2.5">
+      <h2 class="text-base font-semibold tracking-tight text-fg-primary">Granted Permissions</h2>
+      {#if data.permissions.status === "ok"}
+        <span
+          class="rounded-full border border-border-subtle bg-surface-subtle px-2 py-0.5 font-mono
+                 text-[11px] uppercase tracking-wider text-fg-secondary"
+        >
+          {data.permissions.items.length}
+          {data.permissions.items.length === 1 ? "record" : "records"}
+        </span>
+      {/if}
     </div>
+    <span
+      class="font-mono text-[11px] uppercase tracking-wider text-fg-muted"
+      title={data.targetPublicId}
+    >
+      Target: {shortId(data.targetPublicId)}
+    </span>
+  </div>
+  {#if data.permissions.status === "ok" && data.permissions.truncated}
+    <div class="border-b border-border-subtle px-5 py-3">
+      <AlertBanner tone="warning" class="py-2 text-xs">
+        Showing the first {data.permissions.items.length} grants; more records exist.
+      </AlertBanner>
+    </div>
+  {/if}
+{/snippet}
 
-    {#if !targetValid}
-      <span
-        class="whitespace-nowrap rounded-lg border border-rose-500/40 bg-rose-950/50 px-2.5 py-1
-               font-mono text-[11px] text-rose-200"
-      >
-        Invalid public ID
-      </span>
-    {:else if data.isSelf}
-      <span
-        class="whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-800/70 px-2.5 py-1
-               font-mono text-[11px] text-zinc-300"
-      >
-        Viewing your own grants
-      </span>
-    {:else}
-      <span
-        class="whitespace-nowrap rounded-lg border border-amber-400/30 bg-amber-400/10 px-2.5 py-1
-               font-mono text-[11px] text-amber-300"
-      >
-        Viewing another admin
-      </span>
-    {/if}
-  </form>
+<section class="space-y-6">
+  <SurfaceCard as="div" padding="none" class="px-4 py-3">
+    <form
+      method="GET"
+      action="/admin/permissions"
+      class="flex flex-wrap items-center justify-between gap-3"
+    >
+      <div class="flex min-w-0 flex-1 flex-wrap items-center gap-3">
+        <label
+          for="target-admin-id"
+          class="whitespace-nowrap font-mono text-xs uppercase tracking-wider text-fg-secondary"
+        >
+          Target Admin Public ID
+        </label>
+        <TextInput
+          id="target-admin-id"
+          name="admin"
+          type="text"
+          size="sm"
+          mono
+          bind:value={lookupInput}
+          placeholder={data.selfPublicId}
+          class="sm:w-96"
+        />
+        <Button type="submit" variant="primary" size="sm">Inspect</Button>
+        <a
+          href="/admin/permissions"
+          class="ml-1 text-xs text-fg-secondary underline underline-offset-4 transition-colors
+                 hover:text-fg-primary"
+        >
+          Reset to self
+        </a>
+      </div>
+
+      {#if !targetValid}
+        <StatusBadge tone="error" label="Invalid public ID" size="sm" live={false} />
+      {:else if data.isSelf}
+        <StatusBadge tone="neutral" label="Viewing your own grants" size="sm" live={false} />
+      {:else}
+        <StatusBadge tone="warning" label="Viewing another admin" size="sm" live={false} />
+      {/if}
+    </form>
+  </SurfaceCard>
 
   {#if statusMessage}
-    <div
-      role="status"
-      class="rounded-lg border border-emerald-500/40 bg-emerald-950/40 px-4 py-3 text-sm
-             text-emerald-200"
-    >
-      {statusMessage}
-    </div>
+    <AlertBanner tone="ok">{statusMessage}</AlertBanner>
   {/if}
 
   <div class="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
-    <section class="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/40 lg:col-span-8">
-      <div class="flex items-center justify-between border-b border-zinc-800 px-5 py-3.5">
-        <h2 class="text-base font-semibold tracking-tight text-zinc-100">Granted Permissions</h2>
-        {#if data.permissions.status === "ok"}
-          <span class="font-mono text-[11px] uppercase tracking-wider text-zinc-400">
-            {data.permissions.items.length}
-            {data.permissions.items.length === 1 ? "record" : "records"}
-          </span>
-        {/if}
-      </div>
+    {#if data.permissions.status === "ok" && data.permissions.items.length > 0}
+      <DataTable
+        caption="Granted Permissions"
+        columns={permissionColumns}
+        header={grantsHeader}
+        class="lg:col-span-8"
+      >
+        {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
+          {@const grantedFormatted = formatTimestamp(perm.grantedAt)}
+          {@const [grantedDate, grantedTime] = grantedFormatted.includes(" ")
+            ? [
+                grantedFormatted.slice(0, grantedFormatted.indexOf(" ")),
+                grantedFormatted.slice(grantedFormatted.indexOf(" ") + 1),
+              ]
+            : [grantedFormatted, ""]}
+          <tr class="transition-colors hover:bg-surface-subtle">
+            <td class="px-4 py-3">
+              <div
+                class={perm.status.kind === "active"
+                  ? "text-xs font-medium text-fg-primary"
+                  : "text-xs text-fg-secondary"}
+              >
+                {permissionLabel(perm.method)}
+              </div>
+              <div class="font-mono text-[11px] text-fg-muted">
+                {shortRpcName(perm.method)}
+              </div>
+            </td>
+            <td class="whitespace-nowrap px-4 py-3">
+              {#if perm.status.kind === "active"}
+                <StatusBadge tone="ok" label="Active" size="sm" live={false} />
+              {:else if perm.status.kind === "revoked"}
+                <StatusBadge tone="error" label="Revoked" size="sm" live={false} />
+              {:else}
+                <StatusBadge tone="neutral" label="Expired" size="sm" live={false} />
+              {/if}
+            </td>
+            <td class="whitespace-nowrap px-4 py-3 font-mono text-xs text-fg-secondary">
+              <div>{grantedDate}</div>
+              {#if grantedTime}
+                <div class="text-[11px] text-fg-muted">{grantedTime}</div>
+              {/if}
+            </td>
+            <td class="px-4 py-3 text-xs text-fg-secondary">
+              {#if perm.status.kind === "revoked"}
+                <div title={perm.status.by}>
+                  Revoked by
+                  <span class="font-mono text-fg-primary">{shortId(perm.status.by)}</span>
+                </div>
+                {#if perm.status.at}
+                  <div class="font-mono text-[11px] text-fg-muted">
+                    {formatTimestamp(perm.status.at)}
+                  </div>
+                {/if}
+              {:else if perm.granter.kind === "at_creation"}
+                <div>Granted at creation</div>
+                <div class="text-[11px] text-fg-muted">no expiry</div>
+              {:else}
+                <div title={perm.granter.by}>
+                  By <span class="font-mono text-fg-primary">{shortId(perm.granter.by)}</span>
+                </div>
+                <div class="font-mono text-[11px] text-fg-muted">
+                  {#if perm.granter.expiresAt}
+                    {perm.status.kind === "expired" ? "expired" : "expires"}
+                    {formatTimestamp(perm.granter.expiresAt)}
+                  {:else}
+                    no expiry
+                  {/if}
+                </div>
+              {/if}
+            </td>
+            <td class="whitespace-nowrap px-4 py-3 text-right">
+              {#if perm.status.kind === "active" && isPermissionedAdminMethod(perm.method)}
+                {@const method = perm.method}
+                {@const revokeLabel =
+                  `Revoke ${permissionLabel(method)} for ` + shortId(data.targetPublicId)}
+                <Button
+                  variant="danger"
+                  size="sm"
+                  aria-label={revokeLabel}
+                  onclick={() => openRevokeModal(method)}
+                >
+                  Revoke
+                </Button>
+              {:else}
+                <span class="font-mono text-xs text-fg-muted">&mdash;</span>
+              {/if}
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
+    {:else}
+      <SurfaceCard as="section" padding="none" class="overflow-hidden lg:col-span-8">
+        {@render grantsHeader()}
+        <div class="p-5">
+          {#if data.permissions.status === "forbidden"}
+            <AlertBanner tone="warning" title="Permission required to list grants">
+              {data.permissions.message}
+              Requires
+              <span class="font-medium text-fg-primary">
+                {permissionLabel(data.permissions.requiredPermission)}
+              </span>
+              (<code class="font-mono text-xs text-fg-primary"
+                >{data.permissions.requiredPermission}</code
+              >).
+            </AlertBanner>
+          {:else if data.permissions.status === "not_found"}
+            <AlertBanner tone="warning" title="Admin not found">
+              {data.permissions.message}
+            </AlertBanner>
+          {:else if data.permissions.status === "error"}
+            <AlertBanner tone="error">{data.permissions.message}</AlertBanner>
+          {:else}
+            <p class="text-sm text-fg-secondary">
+              No permissions recorded for
+              <code class="font-mono text-xs text-fg-primary">{data.targetPublicId}</code>.
+            </p>
+          {/if}
+        </div>
+      </SurfaceCard>
+    {/if}
 
-      {#if data.permissions.status === "forbidden"}
-        <div class="p-5 text-sm text-zinc-300">
-          <p class="font-medium text-amber-300">Permission required to list grants</p>
-          <p class="mt-1 text-xs text-zinc-400">
-            {data.permissions.message}
-            (<code class="font-mono text-zinc-300">{data.permissions.requiredPermission}</code>)
-          </p>
-        </div>
-      {:else if data.permissions.status === "not_found"}
-        <div class="p-5 text-sm text-zinc-300">
-          <p class="font-medium text-amber-300">Admin not found</p>
-          <p class="mt-1 text-xs text-zinc-400">{data.permissions.message}</p>
-        </div>
-      {:else if data.permissions.status === "error"}
-        <div class="p-5 text-sm text-rose-300">
-          {data.permissions.message}
-        </div>
-      {:else if data.permissions.items.length === 0}
-        <div class="p-5 text-sm text-zinc-400">
-          No RPC permissions recorded for
-          <code class="font-mono text-xs text-zinc-300">{data.targetPublicId}</code>.
-        </div>
-      {:else}
-        {#if data.permissions.truncated}
-          <div
-            role="status"
-            class="border-b border-amber-500/30 bg-amber-950/40 px-5 py-2.5 text-xs text-amber-200"
-          >
-            Showing the first {data.permissions.items.length} grants; more records exist.
-          </div>
-        {/if}
-
-        <div class="overflow-x-auto">
-          <table class="w-full border-collapse text-left text-sm">
-            <thead
-              class="border-b border-zinc-800 bg-zinc-900/80 font-mono text-[11px] uppercase
-                     tracking-wider text-zinc-400"
-            >
-              <tr>
-                <th class="px-3.5 py-3">RPC Method</th>
-                <th class="px-2.5 py-3">State</th>
-                <th class="px-2.5 py-3">Granted</th>
-                <th class="px-2.5 py-3">Origin / Expiry</th>
-                <th class="px-3.5 py-3 text-right">Action</th>
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-zinc-800/80">
-              {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
-                {@const grantedFormatted = formatTimestamp(perm.grantedAt)}
-                {@const [grantedDate, grantedTime] = grantedFormatted.includes(" ")
-                  ? [
-                      grantedFormatted.slice(0, grantedFormatted.indexOf(" ")),
-                      grantedFormatted.slice(grantedFormatted.indexOf(" ") + 1),
-                    ]
-                  : [grantedFormatted, ""]}
-                <tr class="transition-colors hover:bg-zinc-900/60">
-                  <td class="px-3.5 py-3">
-                    <div
-                      class={perm.status.kind === "active"
-                        ? "font-mono text-xs font-medium text-zinc-100"
-                        : "font-mono text-xs text-zinc-400"}
-                    >
-                      {shortRpcName(perm.method)}
-                    </div>
-                    <div class="font-mono text-[11px] text-fg-muted">
-                      {rpcServicePath(perm.method)}
-                    </div>
-                  </td>
-                  <td class="whitespace-nowrap px-2.5 py-3">
-                    {#if perm.status.kind === "active"}
-                      <span
-                        class="inline-flex items-center rounded-md border border-emerald-500/30
-                               bg-emerald-500/10 px-2 py-0.5 font-mono text-[11px] text-emerald-300"
-                      >
-                        Active
-                      </span>
-                    {:else if perm.status.kind === "revoked"}
-                      <span
-                        class="inline-flex items-center rounded-md border border-rose-500/30
-                               bg-rose-500/10 px-2 py-0.5 font-mono text-[11px] text-rose-300"
-                      >
-                        Revoked
-                      </span>
-                    {:else}
-                      <span
-                        class="inline-flex items-center rounded-md border border-zinc-700
-                               bg-zinc-800 px-2 py-0.5 font-mono text-[11px] text-zinc-400"
-                      >
-                        Expired
-                      </span>
-                    {/if}
-                  </td>
-                  <td class="whitespace-nowrap px-2.5 py-3 font-mono text-xs text-zinc-400">
-                    <div>{grantedDate}</div>
-                    {#if grantedTime}
-                      <div class="text-[11px] text-fg-muted">{grantedTime}</div>
-                    {/if}
-                  </td>
-                  <td class="px-2.5 py-3 text-xs text-zinc-400">
-                    {#if perm.status.kind === "revoked"}
-                      <div title={perm.status.by}>
-                        Revoked by
-                        <span class="font-mono text-zinc-300">{shortId(perm.status.by)}</span>
-                      </div>
-                      {#if perm.status.at}
-                        <div class="font-mono text-[11px] text-fg-muted">
-                          {formatTimestamp(perm.status.at)}
-                        </div>
-                      {/if}
-                    {:else if perm.granter.kind === "at_creation"}
-                      <div>Granted at creation</div>
-                      <div class="text-[11px] text-fg-muted">no expiry</div>
-                    {:else}
-                      <div title={perm.granter.by}>
-                        By <span class="font-mono text-zinc-300">{shortId(perm.granter.by)}</span>
-                      </div>
-                      <div class="font-mono text-[11px] text-fg-muted">
-                        {#if perm.granter.expiresAt}
-                          {perm.status.kind === "expired" ? "expired" : "expires"}
-                          {formatTimestamp(perm.granter.expiresAt)}
-                        {:else}
-                          no expiry
-                        {/if}
-                      </div>
-                    {/if}
-                  </td>
-                  <td class="whitespace-nowrap px-3.5 py-3 text-right">
-                    {#if perm.status.kind === "active" && isPermissionedAdminMethod(perm.method)}
-                      {@const method = perm.method}
-                      <button
-                        type="button"
-                        onclick={() => openRevokeModal(method)}
-                        class="rounded-md border border-rose-500/40 bg-rose-500/10 px-2.5 py-1
-                               text-xs font-medium text-rose-300 transition-colors
-                               hover:bg-rose-500/20"
-                      >
-                        Revoke
-                      </button>
-                    {:else}
-                      <span class="font-mono text-xs text-fg-muted">&mdash;</span>
-                    {/if}
-                  </td>
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
-      {/if}
-    </section>
-
-    <aside
-      class="flex flex-col gap-4 rounded-xl border border-zinc-800 bg-zinc-900/40 p-5 lg:col-span-4"
-    >
-      <div class="border-b border-zinc-800 pb-3">
-        <h2 class="text-base font-semibold tracking-tight text-zinc-100">Grant Permission</h2>
-        <p class="mt-0.5 text-xs text-zinc-400" title={data.targetPublicId}>
-          Target:
-          <span class="font-mono text-zinc-200">{shortId(data.targetPublicId)}</span>
+    <SurfaceCard as="aside" padding="sm" class="flex flex-col gap-4 lg:col-span-4">
+      <div class="flex items-baseline justify-between gap-2 border-b border-border-subtle pb-3">
+        <h2 class="text-base font-semibold tracking-tight text-fg-primary">Grant Permission</h2>
+        <p
+          class="font-mono text-[11px] uppercase tracking-wider text-fg-muted"
+          title={data.targetPublicId}
+        >
+          Target: {shortId(data.targetPublicId)}
         </p>
       </div>
 
       {#if !targetValid}
-        <div
-          role="note"
-          class="rounded-lg border border-rose-500/40 bg-rose-950/30 px-3.5 py-2.5 text-xs
-                 text-rose-200"
-        >
+        <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">
           Enter a valid admin public ID (UUIDv7) above before granting permissions.
-        </div>
+        </AlertBanner>
       {:else if targetNotFound}
-        <div
-          role="note"
-          class="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3.5 py-2.5 text-xs
-                 text-amber-200"
-        >
+        <AlertBanner tone="warning" class="px-3.5 py-2.5 text-xs">
           No admin account matches this public ID. Inspect an active admin above to add a grant.
-        </div>
+        </AlertBanner>
       {:else if data.isSelf}
-        <div
-          role="note"
-          class="rounded-lg border border-amber-500/40 bg-amber-950/30 px-3.5 py-2.5 text-xs
-                 text-amber-200"
-        >
+        <AlertBanner tone="warning" class="px-3.5 py-2.5 text-xs">
           Admins cannot grant permissions to themselves. Inspect another active admin's public ID
           above to add a grant.
-        </div>
+        </AlertBanner>
       {/if}
 
-      <div class="flex flex-col gap-1.5">
-        <label
-          for="rpc-method"
-          class="font-mono text-[11px] uppercase tracking-wider text-zinc-400"
-        >
-          RPC Method
-        </label>
-        <select
-          id="rpc-method"
-          bind:value={selectedMethod}
-          class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono text-xs
-                 text-zinc-100 focus:border-amber-400/60"
-        >
-          {#each PERMISSIONED_ADMIN_METHODS as method (method)}
-            <option value={method}>{shortRpcName(method)} &mdash; AdminService</option>
-          {/each}
-        </select>
-      </div>
+      <SelectInput id="rpc-method" label="Permission" size="sm" bind:value={selectedMethod}>
+        {#each PERMISSIONED_ADMIN_METHODS as method (method)}
+          <option value={method}>{permissionLabel(method)}</option>
+        {/each}
+      </SelectInput>
 
       <div class="flex flex-col gap-1.5">
-        <span class="font-mono text-[11px] uppercase tracking-wider text-zinc-400">Expiry</span>
-        <div class="grid grid-cols-5 gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1">
-          {#each EXPIRY_PRESETS as preset (preset.id)}
-            <button
-              type="button"
-              title={preset.title}
-              aria-pressed={expiryPreset === preset.id}
-              onclick={() => {
-                expiryPreset = preset.id;
-                nowTick = Date.now();
-              }}
-              class={expiryPreset === preset.id
-                ? "rounded bg-amber-500 py-1.5 text-xs font-semibold text-zinc-950 " +
-                  "transition-colors"
-                : "rounded py-1.5 text-xs text-zinc-400 transition-colors hover:text-zinc-100"}
-            >
-              {preset.label}
-            </button>
-          {/each}
-        </div>
+        <SegmentedToggle
+          id="grant-expiry"
+          label="Expiry"
+          options={EXPIRY_OPTIONS}
+          bind:value={expiryPreset}
+          tone="accent"
+          onchange={() => {
+            nowTick = Date.now();
+          }}
+        />
 
         {#if expiryPreset === "custom"}
           <div class="mt-1">
             <label for="custom-expiry" class="sr-only">Custom expiry date and time</label>
-            <input
+            <TextInput
               id="custom-expiry"
               type="datetime-local"
+              size="sm"
+              mono
               bind:value={customExpiryLocal}
               oninput={() => {
                 nowTick = Date.now();
               }}
-              class="w-full rounded-lg border border-zinc-800 bg-zinc-950 px-3 py-2 font-mono
-                     text-xs text-zinc-100 focus:border-amber-400/60"
             />
           </div>
         {/if}
@@ -634,46 +593,22 @@
         <p
           class={expiryPreview.valid
             ? "font-mono text-[11px] text-fg-muted"
-            : "text-xs text-rose-300"}
+            : "text-xs text-status-error-text"}
         >
           {expiryPreview.helper}
         </p>
       </div>
 
-      <div class="border-t border-zinc-800 pt-3">
+      <div class="border-t border-border-subtle pt-3">
         <div class="flex flex-col gap-2">
-          <span class="font-mono text-[11px] uppercase tracking-wider text-zinc-400">
-            Step-Up Verification
-          </span>
-          <div class="grid grid-cols-2 gap-1 rounded-lg border border-zinc-800 bg-zinc-950 p-1">
-            <button
-              type="button"
-              aria-pressed={preferredStepUp === "passkey"}
-              onclick={() => {
-                preferredStepUp = "passkey";
-              }}
-              class={preferredStepUp === "passkey"
-                ? "rounded border border-zinc-700 bg-zinc-800 py-1.5 text-xs font-medium " +
-                  "text-zinc-100 transition-colors"
-                : "rounded py-1.5 text-xs text-zinc-400 transition-colors hover:text-zinc-100"}
-            >
-              Passkey
-            </button>
-            <button
-              type="button"
-              aria-pressed={preferredStepUp === "password"}
-              onclick={() => {
-                preferredStepUp = "password";
-              }}
-              class={preferredStepUp === "password"
-                ? "rounded border border-zinc-700 bg-zinc-800 py-1.5 text-xs font-medium " +
-                  "text-zinc-100 transition-colors"
-                : "rounded py-1.5 text-xs text-zinc-400 transition-colors hover:text-zinc-100"}
-            >
-              Password + 2FA
-            </button>
-          </div>
-          <p class="text-xs text-zinc-400">
+          <SegmentedToggle
+            id="grant-step-up"
+            label="Step-Up Verification"
+            options={STEP_UP_OPTIONS}
+            bind:value={preferredStepUp}
+            tone="neutral"
+          />
+          <p class="text-xs text-fg-secondary">
             {#if preferredStepUp === "passkey"}
               Confirm with your registered security key or passkey.
             {:else}
@@ -683,19 +618,19 @@
         </div>
       </div>
 
-      <button
+      <Button
         type="button"
+        variant="primary"
+        fullWidth
         disabled={!canOpenGrantModal}
         onclick={openGrantModal}
-        class="mt-1 w-full rounded-lg bg-amber-500 px-4 py-2.5 text-sm font-semibold text-zinc-950
-               transition-colors hover:bg-amber-400 disabled:cursor-not-allowed
-               disabled:opacity-40"
+        class="mt-1"
       >
         {preferredStepUp === "passkey"
           ? "Verify with Passkey & Grant"
           : "Verify with Password + 2FA & Grant"}
-      </button>
-    </aside>
+      </Button>
+    </SurfaceCard>
   </div>
 </section>
 
@@ -706,7 +641,7 @@
     : "Confirm Permission Grant"}
   description={pendingAction?.kind === "revoke"
     ? "Verify your identity to revoke this active permission immediately."
-    : "Verify your identity to grant this RPC permission."}
+    : "Verify your identity to grant this permission."}
   summaryItems={modalSummary}
   confirmLabel={pendingAction?.kind === "revoke" ? "Revoke permission" : "Grant permission"}
   confirmTone={pendingAction?.kind === "revoke" ? "danger" : "primary"}

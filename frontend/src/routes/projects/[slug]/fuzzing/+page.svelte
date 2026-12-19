@@ -1,10 +1,22 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
-  import { AlertBanner, DataTable, StatusBadge } from "$lib/components/ui";
+  import { tick } from "svelte";
+  import {
+    AlertBanner,
+    Button,
+    DataTable,
+    HiddenInput,
+    SelectInput,
+    StatusBadge,
+  } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
   import {
+    acknowledgeConfirmPrompt,
+    collectCrashKinds,
+    collectCrashTargets,
     crashKindTone,
     deltaToneClass,
+    filterCrashGroups,
     formatBytes,
     formatCompactCount,
     formatCorpusSummary,
@@ -19,13 +31,22 @@
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
   let acknowledgingId = $state<string | null>(null);
+  let confirmingArtifactId = $state<string | null>(null);
+  let selectedTarget = $state("");
+  let selectedKind = $state("");
 
   const slug = $derived(data.project.slug);
   const targets = $derived(data.fuzzing.targets);
   const unacked = $derived(data.fuzzing.unacknowledgedCrashes);
   const acked = $derived(data.fuzzing.acknowledgedCrashes);
   const showingAcked = $derived(data.crashesTab === "acknowledged");
-  const visibleCrashes = $derived(showingAcked ? acked : unacked);
+  const tabCrashes = $derived(showingAcked ? acked : unacked);
+  const allCrashes = $derived([...unacked, ...acked]);
+  const targetOptions = $derived(collectCrashTargets(allCrashes, targets));
+  const kindOptions = $derived(collectCrashKinds(allCrashes));
+  const hasActiveFilters = $derived(selectedTarget !== "" || selectedKind !== "");
+  const visibleCrashes = $derived(filterCrashGroups(tabCrashes, selectedTarget, selectedKind));
+  const bookFuzzSlotHref = $derived(`/schedule?project=${encodeURIComponent(slug)}&kind=fuzz`);
 
   const targetColumns: DataTableColumns = [
     { label: "Target" },
@@ -36,7 +57,51 @@
     { label: "Corpus", align: "right" },
     { label: "Finished", align: "right" },
   ];
+
+  $effect(() => {
+    void showingAcked;
+    void selectedTarget;
+    void selectedKind;
+    confirmingArtifactId = null;
+  });
+
+  function ackTriggerId(artifactPublicId: string): string {
+    return `acknowledge-${artifactPublicId}`;
+  }
+
+  function ackCancelId(artifactPublicId: string): string {
+    return `cancel-acknowledge-${artifactPublicId}`;
+  }
+
+  async function openConfirm(artifactPublicId: string) {
+    confirmingArtifactId = artifactPublicId;
+    await tick();
+    document.getElementById(ackCancelId(artifactPublicId))?.focus();
+  }
+
+  async function cancelConfirm(artifactPublicId: string) {
+    confirmingArtifactId = null;
+    await tick();
+    document.getElementById(ackTriggerId(artifactPublicId))?.focus();
+  }
+
+  function resetFilters() {
+    selectedTarget = "";
+    selectedKind = "";
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.key !== "Escape") {
+      return;
+    }
+    if (confirmingArtifactId !== null && acknowledgingId === null) {
+      event.preventDefault();
+      void cancelConfirm(confirmingArtifactId);
+    }
+  }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="space-y-8">
   {#if form?.problem}
@@ -54,21 +119,30 @@
   {/if}
 
   <section aria-labelledby="fuzz-targets-heading" class="space-y-3">
-    <div class="flex flex-wrap items-baseline justify-between gap-2">
+    <div class="flex flex-wrap items-center justify-between gap-3">
       <h2 id="fuzz-targets-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
         Fuzz targets
       </h2>
-      <span class="font-mono text-xs text-fg-muted">
-        {targets.length}
-        {targets.length === 1 ? "target" : "targets"}
-      </span>
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="font-mono text-xs text-fg-muted">
+          {targets.length}
+          {targets.length === 1 ? "target" : "targets"}
+        </span>
+        <Button href={bookFuzzSlotHref} variant="primary" size="sm" class="min-h-9 gap-1.5">
+          <span aria-hidden="true">+</span>
+          <span>Book fuzz slot</span>
+        </Button>
+      </div>
     </div>
 
     {#if targets.length === 0}
       <p
-        class="rounded-lg border border-zinc-800 bg-zinc-900/40 px-4 py-4 text-sm text-fg-secondary"
+        class="rounded-card border border-border-subtle bg-surface px-4 py-4 text-sm
+               text-fg-secondary"
       >
-        No fuzz targets are configured for <code class="font-mono text-zinc-200">{slug}</code> yet.
+        No fuzz targets are configured for
+        <code class="font-mono text-fg-primary">{slug}</code>
+        yet.
       </p>
     {:else}
       <DataTable caption={`Fuzz targets for ${slug}`} columns={targetColumns}>
@@ -88,14 +162,15 @@
                 "files",
               )
             : null}
-          <tr class="hover:bg-zinc-900/60">
+          <tr class="hover:bg-surface-elevated/60">
             <td class="px-4 py-3 align-top">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="font-mono text-sm font-semibold text-zinc-100">{target.name}</span>
+                <span class="font-mono text-sm font-semibold text-fg-primary">{target.name}</span>
                 {#if !target.enabled}
                   <span
-                    class="rounded border border-zinc-700 bg-zinc-900 px-1.5 py-0.5 font-mono
-                           text-[11px] text-fg-muted"
+                    class="rounded-control border border-status-neutral-border
+                           bg-status-neutral-bg px-1.5 py-0.5 font-mono text-[11px]
+                           text-status-neutral-text"
                   >
                     disabled
                   </span>
@@ -118,7 +193,7 @@
                   />
                   <a
                     href={`/runs/${last.runId}#job-${last.jobId}`}
-                    class="font-mono text-xs font-medium text-amber-300 hover:text-amber-200
+                    class="font-mono text-xs font-medium text-accent hover:text-accent-hover
                            hover:underline"
                   >
                     Run #{last.runId}
@@ -143,8 +218,8 @@
               {#if last}
                 <span
                   class={last.metrics.crashesFound > 0
-                    ? "font-semibold text-rose-300"
-                    : "text-emerald-300"}
+                    ? "font-semibold text-status-error-text"
+                    : "text-status-ok-text"}
                 >
                   {formatCount(last.metrics.crashesFound)}
                 </span>
@@ -153,7 +228,7 @@
               {/if}
             </td>
 
-            <td class="px-4 py-3 text-right align-top font-mono text-xs text-zinc-200">
+            <td class="px-4 py-3 text-right align-top font-mono text-xs text-fg-primary">
               {#if last}
                 <div>{formatCompactCount(last.metrics.executions)}</div>
                 {#if last.metrics.execsPerSec !== null}
@@ -166,7 +241,7 @@
               {/if}
             </td>
 
-            <td class="px-4 py-3 text-right align-top font-mono text-xs text-zinc-200">
+            <td class="px-4 py-3 text-right align-top font-mono text-xs text-fg-primary">
               {#if last}
                 <div>
                   {formatCount(last.metrics.coverageEdges)}
@@ -182,7 +257,7 @@
               {/if}
             </td>
 
-            <td class="px-4 py-3 text-right align-top font-mono text-xs text-zinc-200">
+            <td class="px-4 py-3 text-right align-top font-mono text-xs text-fg-primary">
               {#if last}
                 <div>
                   {formatCorpusSummary(last.metrics.corpusFiles, last.metrics.corpusTotalBytes)}
@@ -211,7 +286,7 @@
   </section>
 
   <section aria-labelledby="crashes-heading" class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-3">
+    <div class="flex flex-wrap items-end justify-between gap-3">
       <div>
         <h2 id="crashes-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
           Crashes
@@ -221,69 +296,126 @@
         </p>
       </div>
 
-      <nav
-        aria-label="Crash acknowledgement filter"
-        class="inline-flex rounded-control border border-zinc-800 bg-zinc-900/70 p-0.5 text-xs"
-      >
-        <a
-          href={`/projects/${slug}/fuzzing?crashes=unacknowledged`}
-          aria-current={!showingAcked ? "page" : undefined}
-          class="inline-flex min-h-8 items-center gap-1.5 rounded px-3 font-medium
-                 text-fg-secondary transition-colors hover:text-fg-primary
-                 aria-[current=page]:bg-zinc-800 aria-[current=page]:text-fg-primary"
+      <div class="flex flex-wrap items-center gap-2">
+        <SelectInput
+          name="target"
+          aria-label="Filter by target"
+          size="sm"
+          class="min-h-9 font-mono"
+          bind:value={selectedTarget}
         >
-          <span>Unacknowledged</span>
-          <span
-            class={`rounded-full px-1.5 py-px font-mono text-[11px] ${
-              unacked.length > 0 ? "bg-rose-500/20 text-rose-200" : "bg-zinc-800 text-fg-muted"
-            }`}
+          <option value="">Target: All targets</option>
+          {#each targetOptions as targetName (targetName)}
+            <option value={targetName}>Target: {targetName}</option>
+          {/each}
+        </SelectInput>
+
+        <SelectInput
+          name="kind"
+          aria-label="Filter by kind"
+          size="sm"
+          class="min-h-9 font-mono"
+          bind:value={selectedKind}
+        >
+          <option value="">Kind: All kinds</option>
+          {#each kindOptions as kind (kind)}
+            <option value={kind}>Kind: {kind}</option>
+          {/each}
+        </SelectInput>
+
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          class="min-h-9"
+          disabled={!hasActiveFilters}
+          onclick={resetFilters}
+        >
+          Reset
+        </Button>
+
+        <nav
+          aria-label="Crash acknowledgement filter"
+          class="inline-flex rounded-control border border-border-default bg-canvas p-0.5 text-xs"
+        >
+          <a
+            href={`/projects/${slug}/fuzzing?crashes=unacknowledged`}
+            aria-current={!showingAcked ? "page" : undefined}
+            class="inline-flex min-h-8 items-center gap-1.5 rounded-control px-3 font-medium
+                   text-fg-secondary transition-colors hover:text-fg-primary
+                   aria-[current=page]:bg-surface-elevated aria-[current=page]:text-fg-primary"
           >
-            {unacked.length}
-          </span>
-        </a>
-        <a
-          href={`/projects/${slug}/fuzzing?crashes=acknowledged`}
-          aria-current={showingAcked ? "page" : undefined}
-          class="inline-flex min-h-8 items-center gap-1.5 rounded px-3 font-medium
-                 text-fg-secondary transition-colors hover:text-fg-primary
-                 aria-[current=page]:bg-zinc-800 aria-[current=page]:text-fg-primary"
-        >
-          <span>Acknowledged</span>
-          <span class="rounded-full bg-zinc-800 px-1.5 py-px font-mono text-[11px] text-fg-muted">
-            {acked.length}
-          </span>
-        </a>
-      </nav>
+            <span>Unacknowledged</span>
+            <span
+              class={`rounded-full px-1.5 py-px font-mono text-[11px] ${
+                unacked.length > 0
+                  ? "bg-status-error-bg text-status-error-text"
+                  : "bg-surface-elevated text-fg-muted"
+              }`}
+            >
+              {unacked.length}
+            </span>
+          </a>
+          <a
+            href={`/projects/${slug}/fuzzing?crashes=acknowledged`}
+            aria-current={showingAcked ? "page" : undefined}
+            class="inline-flex min-h-8 items-center gap-1.5 rounded-control px-3 font-medium
+                   text-fg-secondary transition-colors hover:text-fg-primary
+                   aria-[current=page]:bg-surface-elevated aria-[current=page]:text-fg-primary"
+          >
+            <span>Acknowledged</span>
+            <span
+              class="rounded-full bg-surface-elevated px-1.5 py-px font-mono text-[11px]
+                     text-fg-muted"
+            >
+              {acked.length}
+            </span>
+          </a>
+        </nav>
+      </div>
     </div>
 
-    {#if visibleCrashes.length === 0}
+    {#if tabCrashes.length === 0}
       <div
-        class="rounded-lg border border-zinc-800 bg-zinc-900/40 px-5 py-6 text-sm text-fg-secondary"
+        class="rounded-card border border-border-subtle bg-surface px-5 py-6 text-sm
+               text-fg-secondary"
       >
         {#if showingAcked}
           No acknowledged crashes yet.
         {:else}
-          No unacknowledged crashes for <code class="font-mono text-zinc-200">{slug}</code>.
+          No unacknowledged crashes for <code class="font-mono text-fg-primary">{slug}</code>.
           {#if acked.length > 0}
             <a
               href={`/projects/${slug}/fuzzing?crashes=acknowledged`}
-              class="ml-1 font-mono text-amber-300 underline underline-offset-2
-                     hover:text-amber-200"
+              class="ml-1 font-mono text-accent underline underline-offset-2
+                     hover:text-accent-hover"
             >
               View {acked.length} acknowledged
             </a>
           {/if}
         {/if}
       </div>
+    {:else if visibleCrashes.length === 0}
+      <div
+        class="flex flex-wrap items-center justify-between gap-3 rounded-card border
+               border-border-subtle bg-surface px-5 py-6 text-sm text-fg-secondary"
+      >
+        <p>No crashes match the active filters.</p>
+        <Button type="button" variant="secondary" size="sm" class="min-h-9" onclick={resetFilters}>
+          Reset filters
+        </Button>
+      </div>
     {:else}
-      <ul class="divide-y divide-zinc-800 rounded-lg border border-zinc-800 bg-zinc-900/40">
+      <ul class="divide-y divide-border-subtle rounded-card border border-border-subtle bg-surface">
         {#each visibleCrashes as crash (crash.signature)}
-          <li class="flex flex-wrap items-start justify-between gap-4 px-5 py-4">
+          {@const isConfirming =
+            !showingAcked && confirmingArtifactId === crash.latestArtifactPublicId}
+          <li class="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
             <div class="min-w-0 flex-1 space-y-1.5">
               <div class="flex flex-wrap items-center gap-2">
                 <span
                   class={[
-                    "rounded border px-2 py-0.5 font-mono text-xs",
+                    "rounded-control border px-2 py-0.5 font-mono text-xs",
                     crashKindTone(crash.kind),
                   ]}
                 >
@@ -291,8 +423,8 @@
                 </span>
                 <a
                   href={`/projects/${slug}/crashes/${crash.latestArtifactPublicId}`}
-                  class="font-mono text-sm font-semibold text-zinc-100 underline-offset-2
-                         hover:text-amber-300 hover:underline"
+                  class="font-mono text-sm font-semibold text-fg-primary underline-offset-2
+                         hover:text-accent hover:underline"
                 >
                   {crash.targetName}
                 </a>
@@ -301,8 +433,9 @@
                 </span>
                 {#if crash.occurrenceCount > 1}
                   <span
-                    class="rounded border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 font-mono
-                           text-[11px] text-amber-200"
+                    class="rounded-control border border-status-warning-border
+                           bg-status-warning-bg px-2 py-0.5 font-mono text-[11px]
+                           text-status-warning-text"
                   >
                     Seen {crash.occurrenceCount}×
                   </span>
@@ -310,7 +443,7 @@
               </div>
 
               {#if crash.errorSummary}
-                <p class="font-mono text-xs text-zinc-200 break-words">{crash.errorSummary}</p>
+                <p class="font-mono text-xs text-fg-primary break-words">{crash.errorSummary}</p>
               {/if}
 
               <div
@@ -345,7 +478,7 @@
                 {/if}
                 {#if crash.acknowledgedAt}
                   <span aria-hidden="true">·</span>
-                  <span class="text-emerald-300">
+                  <span class="text-status-ok-text">
                     acknowledged {formatTime(crash.acknowledgedAt)}
                   </span>
                 {/if}
@@ -353,15 +486,18 @@
             </div>
 
             <div class="flex shrink-0 flex-wrap items-center gap-2">
-              <a
+              <Button
                 href={`/projects/${slug}/crashes/${crash.latestArtifactPublicId}`}
-                class="inline-flex min-h-9 items-center rounded border border-amber-400/50
-                       bg-amber-400/10 px-3 text-xs font-medium text-amber-200 transition-colors
-                       hover:bg-amber-400/20"
+                variant="secondary"
+                size="sm"
+                class="min-h-9"
               >
                 Inspect &amp; reproduce
-              </a>
-              {#if !showingAcked}
+              </Button>
+              {#if isConfirming}
+                <span class="text-xs text-fg-secondary">
+                  {acknowledgeConfirmPrompt(crash.occurrenceCount)}
+                </span>
                 <form
                   method="POST"
                   action="?/acknowledge"
@@ -372,29 +508,48 @@
                         await update();
                       } finally {
                         acknowledgingId = null;
+                        confirmingArtifactId = null;
                       }
                     };
                   }}
                 >
-                  <input
-                    type="hidden"
-                    name="artifactPublicId"
-                    value={crash.latestArtifactPublicId}
-                  />
-                  <button
+                  <HiddenInput name="artifactPublicId" value={crash.latestArtifactPublicId} />
+                  <Button
                     type="submit"
+                    variant="primary"
+                    size="sm"
+                    class="min-h-9"
                     disabled={acknowledgingId !== null}
-                    aria-label={`Acknowledge ${crash.targetName} ${crash.kind} crash`}
-                    class="inline-flex min-h-9 items-center rounded border border-zinc-700
-                           bg-zinc-900 px-3 text-xs font-medium text-zinc-200 transition-colors
-                           hover:border-zinc-500 hover:bg-zinc-800 disabled:cursor-not-allowed
-                           disabled:opacity-50"
                   >
                     {acknowledgingId === crash.latestArtifactPublicId
                       ? "Acknowledging…"
-                      : "Acknowledge"}
-                  </button>
+                      : "Confirm acknowledge"}
+                  </Button>
                 </form>
+                <Button
+                  id={ackCancelId(crash.latestArtifactPublicId)}
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  class="min-h-9"
+                  disabled={acknowledgingId !== null}
+                  onclick={() => cancelConfirm(crash.latestArtifactPublicId)}
+                >
+                  Cancel
+                </Button>
+              {:else if !showingAcked}
+                <Button
+                  id={ackTriggerId(crash.latestArtifactPublicId)}
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  class="min-h-9"
+                  disabled={acknowledgingId !== null}
+                  aria-label={`Acknowledge ${crash.targetName} ${crash.kind} crash`}
+                  onclick={() => openConfirm(crash.latestArtifactPublicId)}
+                >
+                  Acknowledge
+                </Button>
               {/if}
             </div>
           </li>

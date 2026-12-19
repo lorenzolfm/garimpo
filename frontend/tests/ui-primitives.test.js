@@ -97,6 +97,9 @@ describe("native control semantics", () => {
     });
     const textarea = render(TextareaInput, { props: { label: "Secret value", mono: true } });
     const hidden = render(HiddenInput, { props: { name: "projectId", value: "42" } });
+    const datetime = render(TextInput, {
+      props: { label: "Custom expiry", type: "datetime-local", value: "2026-12-20T12:00" },
+    });
     assert.match(input.body, /<label for="([^"]+)"[^>]*>.*Name.*<\/label>.*<input\b[^>]*id="\1"/s);
     assert.match(select.body, /<label for="([^"]+)"[^>]*>State<\/label>.*<select\b[^>]*id="\1"/s);
     assert.match(
@@ -104,5 +107,58 @@ describe("native control semantics", () => {
       /<label for="([^"]+)"[^>]*>.*Secret value.*<\/label>.*<textarea\b[^>]*id="\1"/s,
     );
     assert.match(hidden.body, /<input\b[^>]*type="hidden"[^>]*name="projectId"[^>]*value="42"/);
+    assert.match(
+      datetime.body,
+      new RegExp(
+        '<label for="([^"]+)"[^>]*>.*Custom expiry.*</label>' +
+          '.*<input\\b[^>]*id="\\1"[^>]*type="datetime-local"',
+        "s",
+      ),
+    );
+  });
+
+  it("renders SegmentedToggle with role=group, aria-labelledby, and aria-pressed", async () => {
+    const { default: SegmentedToggle } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/SegmentedToggle.svelte",
+    );
+    const { body } = render(SegmentedToggle, {
+      props: {
+        id: "expiry-group",
+        label: "Expiry",
+        tone: "accent",
+        value: "7d",
+        options: [
+          { value: "never", label: "Never" },
+          { value: "7d", label: "7d" },
+          { value: "custom", label: "Custom" },
+        ],
+      },
+    });
+    assert.match(body, /<span[^>]*id="expiry-group-label"[^>]*>\s*Expiry\s*<\/span>/);
+    assert.match(body, /<div[^>]*role="group"[^>]*aria-labelledby="expiry-group-label"/);
+    assert.match(body, /<button[^>]*aria-pressed="false"[^>]*>\s*Never\s*<\/button>/);
+    assert.match(body, /<button[^>]*aria-pressed="true"[^>]*>\s*7d\s*<\/button>/);
+    assert.match(body, /<button[^>]*aria-pressed="false"[^>]*>\s*Custom\s*<\/button>/);
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            label: " ",
+            value: "a",
+            options: [
+              { value: "a", label: "A" },
+              { value: "b", label: "B" },
+            ],
+          },
+        }).body,
+      /label must be non-empty/,
+    );
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: { label: "Only one", value: "a", options: [{ value: "a", label: "A" }] },
+        }).body,
+      /at least two options/,
+    );
   });
 });

@@ -1,14 +1,26 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
-  import { invalidate } from "$app/navigation";
-  import { AlertBanner, PageHeader, SurfaceCard } from "$lib/components/ui";
+  import { deserialize } from "$app/forms";
+  import { goto, invalidate } from "$app/navigation";
+  import StepUpModal, {
+    StepUpActionError,
+    type StepUpPayload,
+  } from "$lib/components/StepUpModal.svelte";
+  import {
+    AlertBanner,
+    Button,
+    CopyButton,
+    PageHeader,
+    StatusBadge,
+    SurfaceCard,
+  } from "$lib/components/ui";
   import { formatTimestamp } from "$lib/format";
-  import { getStepUpAssertion, isWebAuthnSupported } from "$lib/webauthn";
-  import { onMount } from "svelte";
-  import type { PageProps, SubmitFunction } from "./$types";
+  import { readFilingOutcome, severityBadge, stateBadge } from "$lib/sentinel";
+  import type { PageProps } from "./$types";
 
   let { data, form }: PageProps = $props();
   const finding = $derived(data.finding);
+  const severityChip = $derived(severityBadge(finding.severity));
+  const stateChip = $derived(stateBadge(finding.state));
   const pendingId = $derived(data.filing?.status === "enqueued" ? data.filing.id : null);
   const POLL_INTERVAL_MS = 3000;
   const POLL_ATTEMPTS_MAX = 40;
@@ -16,40 +28,49 @@
     (data.filing?.status === "succeeded" && data.filing.issue) || finding.issue,
   );
   let pollingPaused = $state(false);
-  let busy = $state(false);
-  let passkeySupported = $state(false);
-  let passkeyError = $state("");
+  let fileIssueOpen = $state(false);
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
 
-  const input = "w-full rounded-control border border-border-strong bg-canvas px-3 py-2 text-sm";
-
-  const verifyAndFile: SubmitFunction = async ({ formData, submitter, cancel }) => {
-    if (busy) return cancel();
-    busy = true;
-    passkeyError = "";
-    if (submitter?.getAttribute("name") === "passkey") {
-      try {
-        formData.set("assertion", JSON.stringify(await getStepUpAssertion()));
-        formData.delete("password");
-        formData.delete("secondFactorCode");
-      } catch (caught) {
-        passkeyError = caught instanceof Error ? caught.message : "Passkey verification failed.";
-        busy = false;
-        return cancel();
+  async function handleConfirmStepUp(stepUp: StepUpPayload) {
+    const body = new FormData();
+    if (stepUp.kind === "passkey") {
+      body.set("assertion", JSON.stringify(stepUp.assertion));
+    } else {
+      body.set("password", stepUp.password);
+      body.set("secondFactorKind", stepUp.secondFactorKind);
+      if (stepUp.secondFactorKind !== "none") {
+        body.set("secondFactorCode", stepUp.secondFactorCode);
       }
     }
-    return async ({ update }) => {
-      try {
-        await update();
-      } finally {
-        busy = false;
-      }
-    };
-  };
 
-  onMount(() => {
-    passkeySupported = isWebAuthnSupported();
-  });
+    let responseText: string;
+    try {
+      const response = await fetch(`/sentinel/${finding.fingerprint}`, {
+        method: "POST",
+        headers: {
+          accept: "application/json",
+          "x-sveltekit-action": "true",
+        },
+        body,
+      });
+      responseText = await response.text();
+    } catch {
+      throw new StepUpActionError("Could not reach the server. Please try again.");
+    }
+
+    let result: unknown;
+    try {
+      result = deserialize(responseText);
+    } catch {
+      throw new StepUpActionError("Unexpected server response. Please try again.");
+    }
+
+    const outcome = readFilingOutcome(result);
+    if (outcome.kind === "failed") {
+      throw new StepUpActionError(outcome.problem);
+    }
+    await goto(outcome.location, { refreshAll: true });
+  }
 
   $effect(() => {
     pollingPaused = false;
@@ -80,10 +101,16 @@
 <div class="space-y-6">
   <a href="/sentinel" class={link}>← Sentinel inbox</a>
   <PageHeader title={finding.title}>
-    {finding.subject} · {finding.probe} · {finding.severity} · {finding.state}
+    {finding.subject} · {finding.probe}
+    {#snippet status()}
+      <div class="flex flex-wrap items-center gap-2">
+        <StatusBadge tone={severityChip.tone} label={severityChip.label} size="sm" live={false} />
+        <StatusBadge tone={stateChip.tone} label={stateChip.label} size="sm" live={false} />
+      </div>
+    {/snippet}
   </PageHeader>
-  {#if form?.problem || passkeyError}
-    <AlertBanner>{passkeyError || form?.problem}</AlertBanner>
+  {#if form?.problem}
+    <AlertBanner>{form.problem}</AlertBanner>
   {/if}
 
   {#if pendingId !== null}
@@ -101,7 +128,18 @@
   {/if}
 
   <SurfaceCard as="section" ariaLabelledby="evidence" class="space-y-3">
-    <h2 id="evidence" class="text-lg font-semibold">Evidence</h2>
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <h2 id="evidence" class="text-lg font-semibold">Evidence</h2>
+      <CopyButton
+        value={finding.evidence}
+        label="Copy evidence"
+        statusMessage="Evidence copied to clipboard"
+        errorMessage="Could not copy evidence to clipboard"
+        class="inline-flex min-h-9 items-center rounded-control border border-border-default
+               bg-surface-subtle px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
+               hover:border-border-strong hover:bg-surface-elevated"
+      />
+    </div>
     <p class="text-sm text-fg-secondary">Last seen {formatTimestamp(finding.lastSeen)}</p>
     <pre class="rounded-control bg-canvas p-4 text-sm whitespace-pre-wrap wrap-anywhere">
       {finding.evidence}</pre>
@@ -119,48 +157,26 @@
       <p class="text-sm text-fg-secondary">
         Verify your admin account to file this finding on GitHub.
       </p>
-      <form method="POST" class="max-w-md space-y-4" use:enhance={verifyAndFile}>
-        <label class="grid gap-1 text-sm">
-          Current password
-          <input
-            name="password"
-            type="password"
-            autocomplete="current-password"
-            required
-            class={input}
-          />
-        </label>
-        <div class="flex flex-wrap gap-3">
-          <label class="grid gap-1 text-sm">
-            Second factor
-            <select name="secondFactorKind" class={input}>
-              <option value="none">None</option>
-              <option value="totp">Authenticator code (TOTP)</option>
-              <option value="recovery">Recovery code</option>
-            </select>
-          </label>
-          <label class="grid gap-1 text-sm">
-            Code (if enabled)
-            <input name="secondFactorCode" autocomplete="one-time-code" class={input} />
-          </label>
-        </div>
-        <div class="flex flex-wrap gap-3">
-          <button
-            disabled={busy}
-            class="rounded-control bg-accent px-4 py-2 text-sm font-semibold text-canvas
-                   hover:bg-accent-hover disabled:opacity-60">▶ File issue</button
-          >
-          {#if passkeySupported}
-            <button
-              name="passkey"
-              formnovalidate
-              disabled={busy}
-              class="rounded-control border border-border-strong px-4 py-2 text-sm"
-              >File with passkey</button
-            >
-          {/if}
-        </div>
-      </form>
+      <Button variant="primary" onclick={() => (fileIssueOpen = true)}>
+        <span aria-hidden="true" class="mr-1.5">▶</span>
+        File issue
+      </Button>
     </SurfaceCard>
   {/if}
 </div>
+
+<StepUpModal
+  open={fileIssueOpen}
+  title="File GitHub issue"
+  description="Verify your identity to authorize filing this issue on GitHub."
+  summaryItems={[
+    { label: "Subject", value: finding.subject, mono: true },
+    { label: "Finding", value: finding.title },
+  ]}
+  confirmLabel="File issue"
+  confirmTone="primary"
+  onConfirm={handleConfirmStepUp}
+  onClose={() => {
+    fileIssueOpen = false;
+  }}
+/>

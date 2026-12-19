@@ -398,6 +398,63 @@ async fn pump_available_logs<R: runner::Runner>(
     Ok(())
 }
 
+struct LogReadFailureSummary {
+    count: std::num::NonZeroUsize,
+    last_error: BatchError,
+}
+
+struct LogReadFailures {
+    handle: runner::JobHandle,
+    summary: Option<LogReadFailureSummary>,
+}
+
+impl LogReadFailures {
+    fn new(handle: runner::JobHandle) -> Self {
+        Self { handle, summary: None }
+    }
+
+    fn record(&mut self, error: BatchError) {
+        let summary = match &mut self.summary {
+            Some(existing) => {
+                existing.count = existing.count.saturating_add(1);
+                existing.last_error = error;
+                existing
+            },
+            None => self.summary.insert(LogReadFailureSummary {
+                count: std::num::NonZeroUsize::MIN,
+                last_error: error,
+            }),
+        };
+        tracing::debug!(
+            error = %summary.last_error,
+            handle = %self.handle,
+            failures = summary.count.get(),
+            "batch log read failed",
+        );
+    }
+
+    fn emit(mut self) {
+        self.flush();
+    }
+
+    fn flush(&mut self) {
+        if let Some(summary) = self.summary.take() {
+            tracing::warn!(
+                error = %summary.last_error,
+                handle = %self.handle,
+                failures = summary.count.get(),
+                "batch log read failed",
+            );
+        }
+    }
+}
+
+impl Drop for LogReadFailures {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 pub async fn execute_leased_batch_job<R: runner::Runner>(
     backend: &R,
     spec: &runner::RunSpec,
@@ -418,6 +475,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     }
 
     let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
+    let mut log_failures = LogReadFailures::new(handle.clone());
     let budget = poll_budget(spec.deadline_seconds);
     let poll_deadline = tokio::time::Instant::now() + budget;
     let mut current_interval = schedule.initial;
@@ -430,7 +488,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         if let Err(error) =
             pump_available_logs(backend, &handle, &mut log_offset, &mut log_bytes, logs, 8).await
         {
-            tracing::warn!(%error, handle = %handle, "incremental batch log read failed");
+            log_failures.record(error);
         }
         let state = backend.poll(&handle).await.map_err(BatchError::Runner)?;
         if state.is_terminal() {
@@ -488,8 +546,9 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         pump_available_logs(backend, &handle, &mut log_offset, &mut log_bytes, logs, drain_chunks)
             .await
     {
-        tracing::warn!(%error, handle = %handle, "final batch log drain failed");
+        log_failures.record(error);
     }
+    log_failures.emit();
 
     let logs_text = String::from_utf8_lossy(&log_bytes).into_owned();
     if abandoned || spec.kind == runner::RunKind::Mutation {
@@ -1464,5 +1523,350 @@ mod tests {
         assert_eq!(collected.len(), crate::batch::CRASH_ARTIFACTS_PER_JOB_MAX);
         assert_eq!(collected[0].filename, "crash-0000");
         assert_eq!(collected[crate::batch::CRASH_ARTIFACTS_PER_JOB_MAX - 1].filename, "crash-0059");
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedLines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl tracing_subscriber::fmt::MakeWriter<'_> for CapturedLines {
+        type Writer = Self;
+
+        fn make_writer(&self) -> Self {
+            self.clone()
+        }
+    }
+
+    impl CapturedLines {
+        fn json_lines(&self) -> Vec<serde_json::Value> {
+            let text = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+            text.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+        }
+    }
+
+    enum ScriptedPoll {
+        State(runner::JobState),
+        Err,
+    }
+
+    enum ScriptedLogRead {
+        Ok(Vec<u8>, bool),
+        Err406,
+        Err503,
+    }
+
+    struct ScriptedBatchRunner {
+        polls: std::sync::Mutex<std::collections::VecDeque<ScriptedPoll>>,
+        log_reads: std::sync::Mutex<std::collections::VecDeque<ScriptedLogRead>>,
+    }
+
+    impl ScriptedBatchRunner {
+        fn new(polls: Vec<ScriptedPoll>, log_reads: Vec<ScriptedLogRead>) -> Self {
+            Self {
+                polls: std::sync::Mutex::new(std::collections::VecDeque::from(polls)),
+                log_reads: std::sync::Mutex::new(std::collections::VecDeque::from(log_reads)),
+            }
+        }
+    }
+
+    impl runner::Runner for ScriptedBatchRunner {
+        fn submit<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            spec: &'life1 runner::RunSpec,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<runner::JobHandle, runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let handle = runner::JobHandle::for_run(spec.run_id);
+            Box::pin(async move { Ok(handle) })
+        }
+
+        fn poll<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _handle: &'life1 runner::JobHandle,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<runner::JobState, runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                match self.polls.lock().unwrap().pop_front() {
+                    Some(ScriptedPoll::State(state)) => Ok(state),
+                    Some(ScriptedPoll::Err) => Err(runner::RunnerError::KubernetesApi {
+                        status: 503,
+                        reason: "ServiceUnavailable".to_owned(),
+                        message: "apiserver unavailable".to_owned(),
+                    }),
+                    None => Ok(runner::JobState::Succeeded),
+                }
+            })
+        }
+
+        fn cancel<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _handle: &'life1 runner::JobHandle,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<(), runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move { Ok(()) })
+        }
+
+        fn read_logs<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _handle: &'life1 runner::JobHandle,
+            offset: u64,
+            _max_bytes: usize,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<runner::LogChunk, runner::RunnerError>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                match self.log_reads.lock().unwrap().pop_front() {
+                    Some(ScriptedLogRead::Ok(bytes, complete)) => {
+                        let next_offset =
+                            offset.saturating_add(u64::try_from(bytes.len()).unwrap_or(u64::MAX));
+                        Ok(runner::LogChunk { bytes, next_offset, complete })
+                    },
+                    Some(ScriptedLogRead::Err406) => Err(runner::RunnerError::KubernetesApi {
+                        status: 406,
+                        reason: "NotAcceptable".to_owned(),
+                        message: "only application/json accepted".to_owned(),
+                    }),
+                    Some(ScriptedLogRead::Err503) => Err(runner::RunnerError::KubernetesApi {
+                        status: 503,
+                        reason: "ServiceUnavailable".to_owned(),
+                        message: "apiserver unavailable".to_owned(),
+                    }),
+                    None => Ok(runner::LogChunk {
+                        bytes: Vec::new(),
+                        next_offset: offset,
+                        complete: true,
+                    }),
+                }
+            })
+        }
+    }
+
+    fn test_stopper() -> crate::process::Stopper {
+        crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(600),
+            tokio::spawn(std::future::pending()),
+        )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn execute_leased_batch_job_emits_one_warn_with_count_for_repeated_log_failures() {
+        use tracing::instrument::WithSubscriber as _;
+
+        let dir = crate::nix::TempDirGuard::create("garimpo-worker-log-warn-dedup").unwrap();
+        let schedule = crate::batch::PollSchedule::fixed(std::time::Duration::from_millis(10));
+
+        let spec = sample_spec(30);
+        let expected_handle = runner::JobHandle::for_run(spec.run_id);
+        let runner = ScriptedBatchRunner::new(
+            vec![
+                ScriptedPoll::State(runner::JobState::Running),
+                ScriptedPoll::State(runner::JobState::Running),
+                ScriptedPoll::State(runner::JobState::Running),
+                ScriptedPoll::State(runner::JobState::Succeeded),
+            ],
+            vec![
+                ScriptedLogRead::Err503,
+                ScriptedLogRead::Err406,
+                ScriptedLogRead::Err406,
+                ScriptedLogRead::Err406,
+                ScriptedLogRead::Err406,
+            ],
+        );
+        let (logs, _rx) = crate::upload::channel();
+        let mut stopper = test_stopper();
+        let lines = CapturedLines::default();
+        let subscriber = crate::logging::subscriber(
+            crate::logging::LogFormat::Json,
+            tracing_subscriber::EnvFilter::new("garimpo_worker::batch=debug"),
+            lines.clone(),
+        );
+        let report = crate::batch::execute_leased_batch_job(
+            &runner,
+            &spec,
+            dir.path(),
+            schedule,
+            &logs,
+            &mut stopper,
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+        assert_eq!(report.state, runner::JobState::Succeeded);
+        let events = lines.json_lines();
+        let debug_events: Vec<&serde_json::Value> =
+            events.iter().filter(|event| event["level"] == "DEBUG").collect();
+        let warn_events: Vec<&serde_json::Value> =
+            events.iter().filter(|event| event["level"] == "WARN").collect();
+        assert_eq!(debug_events.len(), 5, "{events:?}");
+        assert_eq!(debug_events[0]["failures"], 1);
+        assert!(
+            debug_events[0]["error"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("503 (ServiceUnavailable)")),
+            "{:?}",
+            debug_events[0],
+        );
+        assert_eq!(debug_events[4]["failures"], 5);
+        assert_eq!(warn_events.len(), 1, "{events:?}");
+        assert_eq!(warn_events[0]["level"], "WARN");
+        assert_eq!(warn_events[0]["target"], "garimpo_worker::batch");
+        assert_eq!(warn_events[0]["message"], "batch log read failed");
+        assert_eq!(warn_events[0]["handle"], expected_handle.as_str());
+        assert_eq!(warn_events[0]["failures"], 5);
+        assert!(
+            warn_events[0]["error"].as_str().is_some_and(|msg| msg.contains("406 (NotAcceptable)")),
+            "{:?}",
+            warn_events[0],
+        );
+
+        let final_only_spec = sample_spec(30);
+        let final_only_runner = ScriptedBatchRunner::new(
+            vec![ScriptedPoll::State(runner::JobState::Succeeded)],
+            vec![ScriptedLogRead::Ok(Vec::new(), false), ScriptedLogRead::Err406],
+        );
+        let (logs, _rx) = crate::upload::channel();
+        let mut stopper = test_stopper();
+        let lines = CapturedLines::default();
+        let subscriber = crate::logging::subscriber(
+            crate::logging::LogFormat::Json,
+            tracing_subscriber::EnvFilter::new("warn"),
+            lines.clone(),
+        );
+        crate::batch::execute_leased_batch_job(
+            &final_only_runner,
+            &final_only_spec,
+            dir.path(),
+            schedule,
+            &logs,
+            &mut stopper,
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+        let events = lines.json_lines();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["failures"], 1);
+
+        let early_err_spec = sample_spec(30);
+        let early_err_runner = ScriptedBatchRunner::new(
+            vec![ScriptedPoll::State(runner::JobState::Running), ScriptedPoll::Err],
+            vec![ScriptedLogRead::Err406, ScriptedLogRead::Err406],
+        );
+        let (logs, _rx) = crate::upload::channel();
+        let mut stopper = test_stopper();
+        let lines = CapturedLines::default();
+        let subscriber = crate::logging::subscriber(
+            crate::logging::LogFormat::Json,
+            tracing_subscriber::EnvFilter::new("warn"),
+            lines.clone(),
+        );
+        let err = crate::batch::execute_leased_batch_job(
+            &early_err_runner,
+            &early_err_spec,
+            dir.path(),
+            schedule,
+            &logs,
+            &mut stopper,
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap_err();
+        assert!(matches!(err, crate::batch::BatchError::Runner(_)), "{err:?}");
+        let events = lines.json_lines();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0]["failures"], 2);
+
+        let ok_spec = sample_spec(30);
+        let fuzz_log = concat!(
+            "#2\tINITED cov: 12 ft: 24 corp: 2/16b lim: 4 exec/s: 0 rss: 32Mb\n",
+            "#4096\tDONE   cov: 128 ft: 256 corp: 6/48b lim: 4096 exec/s: 2048 rss: 40Mb\n",
+        );
+        let ok_runner = ScriptedBatchRunner::new(
+            vec![ScriptedPoll::State(runner::JobState::Succeeded)],
+            vec![ScriptedLogRead::Ok(fuzz_log.as_bytes().to_vec(), true)],
+        );
+        let (logs, mut rx) = crate::upload::channel();
+        let drain_rx = tokio::spawn(async move {
+            let mut received = Vec::new();
+            while let Some((_stream, chunk)) = rx.recv().await {
+                received.extend_from_slice(&chunk);
+            }
+            received
+        });
+        let mut stopper = test_stopper();
+        let lines = CapturedLines::default();
+        let subscriber = crate::logging::subscriber(
+            crate::logging::LogFormat::Json,
+            tracing_subscriber::EnvFilter::new("warn"),
+            lines.clone(),
+        );
+        let ok_report = crate::batch::execute_leased_batch_job(
+            &ok_runner,
+            &ok_spec,
+            dir.path(),
+            schedule,
+            &logs,
+            &mut stopper,
+        )
+        .with_subscriber(subscriber)
+        .await
+        .unwrap();
+        drop(logs);
+        let streamed = drain_rx.await.unwrap();
+        assert_eq!(streamed, fuzz_log.as_bytes());
+        assert_eq!(ok_report.logs, fuzz_log);
+        let stats = ok_report.libfuzzer_report.unwrap().stats.unwrap();
+        assert_eq!(stats.corpus_count, 6);
+        assert_eq!(stats.execs_per_sec, 2048);
+        assert_eq!(lines.json_lines(), Vec::<serde_json::Value>::new());
     }
 }

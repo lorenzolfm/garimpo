@@ -1756,6 +1756,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
     let listed = control
         .list_insights(bearer_request(
             crate::proto::ListInsightsRequest {
+                focus_id: None,
                 project_id: Some(project.id),
                 limit: Some(50),
                 signal_kind: None,
@@ -1805,6 +1806,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
     let listed_after = control
         .list_insights(bearer_request(
             crate::proto::ListInsightsRequest {
+                focus_id: None,
                 project_id: Some(project.id),
                 limit: Some(50),
                 signal_kind: None,
@@ -1929,6 +1931,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
     let listed_default = control
         .list_insights(bearer_request(
             crate::proto::ListInsightsRequest {
+                focus_id: None,
                 project_id: Some(project.id),
                 limit: Some(50),
                 signal_kind: None,
@@ -1944,6 +1947,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
     let listed_with_dismissed = control
         .list_insights(bearer_request(
             crate::proto::ListInsightsRequest {
+                focus_id: Some(created.id),
                 project_id: Some(project.id),
                 limit: Some(50),
                 signal_kind: Some(i32::from(crate::proto::InsightSignalKind::Ci)),
@@ -1959,6 +1963,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
     let bad_signal = control
         .list_insights(bearer_request(
             crate::proto::ListInsightsRequest {
+                focus_id: None,
                 project_id: Some(project.id),
                 limit: Some(50),
                 signal_kind: Some(i32::from(crate::proto::InsightSignalKind::Unspecified)),

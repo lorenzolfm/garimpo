@@ -20,6 +20,10 @@ let revokeRoute;
 let render;
 /** @type {import("svelte").Component<any>} */
 let permissionsPage;
+/** @type {import("svelte").Component<any>} */
+let stepUpModal;
+/** @type {typeof import("../src/lib/focus-trap")} */
+let focusTrap;
 
 const SELF_ID = "0195a100-0000-7000-8000-000000000001";
 const OTHER_ID = "0195c4e2-7b1a-7d3e-9f20-4c8b1a92e601";
@@ -60,6 +64,8 @@ before(async () => {
   );
   permissionsPage = (await vite.ssrLoadModule("/src/routes/admin/permissions/+page.svelte"))
     .default;
+  stepUpModal = (await vite.ssrLoadModule("/src/lib/components/StepUpModal.svelte")).default;
+  focusTrap = /** @type {typeof focusTrap} */ (await vite.ssrLoadModule("/src/lib/focus-trap.ts"));
 });
 
 after(async () => {
@@ -539,8 +545,26 @@ describe("/admin/permissions page SSR", () => {
       },
     });
     assert.match(body, /Viewing another admin/);
+    assert.match(body, /View background crons/);
+    assert.match(body, /Grant admin permissions/);
     assert.match(body, /ListCrons/);
     assert.match(body, />Revoke</);
+    assert.match(body, /aria-label="Revoke View background crons for 0195c4e2…92e601"/);
+    assert.match(
+      body,
+      /<caption[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*Granted Permissions\s*<\/caption>/,
+    );
+    assert.match(body, /<th[^>]*scope="col"[^>]*>\s*Permission\s*<\/th>/);
+    assert.match(body, /<th[^>]*scope="col"[^>]*>\s*Action\s*<\/th>/);
+    assert.match(body, /role="group"[^>]*aria-labelledby="grant-expiry-label"/);
+    assert.match(body, /role="group"[^>]*aria-labelledby="grant-step-up-label"/);
+    assert.match(
+      body,
+      new RegExp(
+        '<option[^>]*value="/garimpo\\.admin\\.v1\\.AdminService/SetCronEnabled"[^>]*>' +
+          "Toggle background crons</option>",
+      ),
+    );
     assert.match(body, /Revoked by/);
     assert.doesNotMatch(body, /Admins cannot grant permissions to themselves/);
   });
@@ -626,5 +650,140 @@ describe("/admin/permissions page SSR", () => {
     assert.match(notFound.body, /Admin not found/);
     assert.match(notFound.body, /No admin account matches this public ID/);
     assert.match(notFound.body, /<button[^>]*\sdisabled(?:="")?[\s>]/);
+  });
+});
+
+describe("StepUpModal SSR and focus trap", () => {
+  it("renders semantic overlay, dialog ARIA attributes, and labeled toggle group", () => {
+    const { body } = render(stepUpModal, {
+      props: {
+        open: true,
+        title: "Confirm Permission Revocation",
+        description: "Verify your identity to revoke this active permission immediately.",
+        summaryItems: [
+          { label: "Target Admin", value: OTHER_ID, mono: true },
+          { label: "Permission", value: "Toggle background crons" },
+        ],
+        confirmLabel: "Revoke permission",
+        confirmTone: "danger",
+        hasPasskeys: true,
+        initialMethod: "password",
+        onConfirm: async () => {},
+        onClose: () => {},
+      },
+    });
+    assert.match(body, /bg-surface-overlay/);
+    assert.doesNotMatch(body, /bg-black\/75/);
+    assert.match(body, /role="dialog"/);
+    assert.match(body, /aria-modal="true"/);
+    assert.match(body, /Toggle background crons/);
+    assert.match(body, /role="group"[^>]*aria-labelledby="[^"]+-step-up-method-label"/);
+    assert.match(body, /Step-Up Verification/);
+    assert.match(body, /Current Password/);
+    assert.match(body, /Second Factor \(if enabled\)/);
+  });
+
+  it("wraps Tab and Shift+Tab between first and last enabled focusable elements", () => {
+    /**
+     * @param {string} name
+     * @param {{ disabled?: boolean; hidden?: boolean; ariaHidden?: string }} [opts]
+     */
+    function makeEl(name, opts = {}) {
+      return {
+        name,
+        disabled: opts.disabled ?? false,
+        hidden: opts.hidden ?? false,
+        focused: 0,
+        closest: () => null,
+        /** @param {string} attr */
+        getAttribute: (attr) => (attr === "aria-hidden" ? (opts.ariaHidden ?? null) : null),
+        focus() {
+          this.focused += 1;
+        },
+      };
+    }
+
+    const first = makeEl("close");
+    const middle = makeEl("password");
+    const disabledEl = makeEl("disabled", { disabled: true });
+    const hiddenEl = makeEl("hidden", { hidden: true });
+    const ariaHiddenEl = makeEl("aria-hidden", { ariaHidden: "true" });
+    const last = makeEl("submit");
+    const outside = makeEl("outside");
+    const allInside = new Set([first, middle, disabledEl, hiddenEl, ariaHiddenEl, last]);
+
+    const container = /** @type {any} */ ({
+      focused: 0,
+      querySelectorAll: () => [first, middle, disabledEl, hiddenEl, ariaHiddenEl, last],
+      /** @param {any} el */
+      contains: (el) => el === container || allInside.has(el),
+      focus() {
+        this.focused += 1;
+      },
+    });
+
+    assert.deepEqual(
+      focusTrap.getFocusableElements(container).map((el) => /** @type {any} */ (el).name),
+      ["close", "password", "submit"],
+    );
+
+    let prevented = false;
+    /** @param {boolean} shiftKey */
+    const makeTab = (shiftKey) => ({
+      key: "Tab",
+      shiftKey,
+      preventDefault() {
+        prevented = true;
+      },
+    });
+
+    prevented = false;
+    assert.equal(
+      focusTrap.trapDialogTabKey(makeTab(false), container, /** @type {any} */ (last)),
+      true,
+    );
+    assert.equal(prevented, true);
+    assert.equal(first.focused, 1);
+
+    prevented = false;
+    assert.equal(
+      focusTrap.trapDialogTabKey(makeTab(true), container, /** @type {any} */ (first)),
+      true,
+    );
+    assert.equal(prevented, true);
+    assert.equal(last.focused, 1);
+
+    prevented = false;
+    assert.equal(focusTrap.trapDialogTabKey(makeTab(true), container, container), true);
+    assert.equal(prevented, true);
+    assert.equal(last.focused, 2);
+
+    prevented = false;
+    assert.equal(
+      focusTrap.trapDialogTabKey(makeTab(false), container, /** @type {any} */ (outside)),
+      true,
+    );
+    assert.equal(prevented, true);
+    assert.equal(first.focused, 2);
+
+    prevented = false;
+    assert.equal(
+      focusTrap.trapDialogTabKey(makeTab(false), container, /** @type {any} */ (middle)),
+      false,
+    );
+    assert.equal(prevented, false);
+
+    const emptyContainer = /** @type {any} */ ({
+      focused: 0,
+      querySelectorAll: () => [disabledEl],
+      contains: () => true,
+      focus() {
+        this.focused += 1;
+      },
+    });
+    prevented = false;
+    assert.equal(focusTrap.trapDialogTabKey(makeTab(false), emptyContainer, emptyContainer), true);
+    assert.equal(prevented, true);
+    assert.equal(emptyContainer.focused, 1);
   });
 });

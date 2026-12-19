@@ -1,3 +1,4 @@
+import { parseJobLineHash } from "$lib/log-line-links";
 import { parseLineFragment, type LogLineFragment } from "$lib/run-log";
 import type { JobView } from "$lib/runs";
 
@@ -9,7 +10,7 @@ export interface SelectedJob {
 }
 
 export type PopStateJobResolution =
-  | ({ readonly kind: "line" } & LogLineFragment)
+  | ({ readonly kind: "line"; readonly endLine?: number } & LogLineFragment)
   | { readonly kind: "keep" }
   | { readonly kind: "none" }
   | { readonly kind: "select"; readonly jobId: string };
@@ -61,6 +62,14 @@ export function parseJobQueryParam(search: string): string | null {
 export function parseJobHash(hash: string): string | null {
   if (!hash.startsWith(JOB_HASH_PREFIX)) {
     return null;
+  }
+  const lineHash = parseJobLineHash(hash);
+  if (lineHash !== null) {
+    try {
+      return normalizeJobId(decodeURIComponent(lineHash.jobId));
+    } catch {
+      return null;
+    }
   }
   const raw = hash.slice(JOB_HASH_PREFIX.length);
   try {
@@ -169,6 +178,17 @@ export function resolvePopStateJobId(
   const target = parseLineFragment(hash);
   if (target !== null && jobs.some((job) => job.id === target.jobId)) {
     return { kind: "line", ...target };
+  }
+  const rangeTarget = parseJobLineHash(hash);
+  if (rangeTarget !== null && jobs.some((job) => job.id === rangeTarget.jobId)) {
+    return rangeTarget.endLine === rangeTarget.startLine
+      ? { kind: "line", jobId: rangeTarget.jobId, line: rangeTarget.startLine }
+      : {
+          kind: "line",
+          jobId: rangeTarget.jobId,
+          line: rangeTarget.startLine,
+          endLine: rangeTarget.endLine,
+        };
   }
   if (hashOnly) {
     const jobId = resolveHashChangeJobId(jobs, hash);

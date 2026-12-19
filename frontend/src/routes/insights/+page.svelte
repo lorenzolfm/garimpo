@@ -322,7 +322,7 @@
           class="text-xs font-medium text-fg-secondary underline underline-offset-2
                  hover:text-fg-primary"
         >
-          {data.showDismissed ? "Hide dismissed" : "Show dismissed"}
+          {data.showDismissed ? "Hide dismissed and expired" : "Show dismissed and expired"}
         </a>
       </div>
     </div>
