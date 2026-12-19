@@ -35,6 +35,10 @@ let mutationJobs = 1;
 /** @type {bigint[]} */
 let reportRequests = [];
 let acknowledged = false;
+/** @type {string | undefined} */
+let mockConfigSyncError = undefined;
+/** @type {{ seconds: bigint; nanos: number } | undefined} */
+let mockConfigSyncErrorAt = undefined;
 /** @type {{ artifactPublicId: string; acknowledgeMatchingSignature: boolean }[]} */
 let acknowledgeCalls = [];
 
@@ -105,6 +109,8 @@ function sampleProject() {
     updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
     managedInGit: true,
     mode: 1,
+    configSyncError: mockConfigSyncError,
+    configSyncErrorAt: mockConfigSyncErrorAt,
   };
 }
 
@@ -949,5 +955,28 @@ describe("fuzzing results UI", () => {
     });
     assert.equal(unauth.status, 303);
     assert.match(unauth.headers.get("location") ?? "", /^\/login/);
+  });
+
+  it("renders garimpo.toml sync error banner across project tabs when present", async () => {
+    const cleanResponse = await visit(`/projects/${slug}`);
+    const cleanHtml = await cleanResponse.text();
+    assert.equal(cleanResponse.status, 200);
+    assert.doesNotMatch(cleanHtml, /garimpo\.toml sync failed/);
+
+    mockConfigSyncError = "unknown field `bogus_key`, expected one of `name`, `image`";
+    mockConfigSyncErrorAt = { seconds: 1_700_086_400n, nanos: 0 };
+    try {
+      for (const path of [`/projects/${slug}`, `/projects/${slug}/fuzzing`]) {
+        const res = await visit(path);
+        const html = await res.text();
+        assert.equal(res.status, 200);
+        assert.match(html, /garimpo\.toml sync failed/);
+        assert.match(html, /unknown field `bogus_key`/);
+        assert.match(html, /Last failed 2023-11-15 22:13:20 UTC/);
+      }
+    } finally {
+      mockConfigSyncError = undefined;
+      mockConfigSyncErrorAt = undefined;
+    }
   });
 });

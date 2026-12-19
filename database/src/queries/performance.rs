@@ -6,6 +6,9 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
+pair_not_equal!(crate::schema::job_attempt_outcomes::table, crate::schema::jobs::table);
+pair_not_equal!(crate::schema::job_attempt_outcomes::table, crate::schema::runs::table);
+
 const WINDOW_RUNS_MAX: u16 = 5_000;
 const WINDOW_JOBS_MAX: u16 = 20_000;
 const WINDOW_WORKERS_MAX: u16 = 256;
@@ -38,11 +41,24 @@ pub struct PerformanceRun {
     pub finished_at: Option<time::OffsetDateTime>,
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::job_attempt_outcomes, check_for_backend(diesel::pg::Pg))]
+pub struct AttemptOutcome {
+    pub state: crate::types::JobState,
+    pub summary_markdown: Option<crate::types::SummaryMarkdown>,
+    pub finished_at: time::OffsetDateTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerformanceJob {
     pub id: crate::types::JobId,
     pub run_id: crate::types::RunId,
     pub head_sha: crate::types::Commit,
+    pub trigger_event: crate::types::RunTriggerEvent,
+    pub base_sha: Option<crate::types::Commit>,
+    pub earlier_attempts: Vec<AttemptOutcome>,
     pub name: crate::types::JobName,
     pub depends_on: crate::types::ci::JobDependencies,
     pub state: crate::types::JobState,
@@ -107,6 +123,12 @@ struct PerformanceJobRow {
     #[diesel(select_expression = crate::schema::runs::head_sha)]
     #[diesel(select_expression_type = crate::schema::runs::head_sha)]
     head_sha: crate::types::Commit,
+    #[diesel(select_expression = crate::schema::runs::trigger_event)]
+    #[diesel(select_expression_type = crate::schema::runs::trigger_event)]
+    trigger_event: crate::types::RunTriggerEvent,
+    #[diesel(select_expression = crate::schema::runs::base_sha)]
+    #[diesel(select_expression_type = crate::schema::runs::base_sha)]
+    base_sha: Option<crate::types::Commit>,
     name: crate::types::JobName,
     depends_on: crate::types::ci::JobDependencies,
     state: crate::types::JobState,
@@ -116,6 +138,14 @@ struct PerformanceJobRow {
     created_at: time::OffsetDateTime,
     started_at: Option<time::OffsetDateTime>,
     finished_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_attempt_outcomes, check_for_backend(diesel::pg::Pg))]
+struct AttemptOutcomeRow {
+    job_id: crate::types::JobId,
+    #[diesel(embed)]
+    outcome: AttemptOutcome,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -189,12 +219,36 @@ pub async fn list_project_jobs_in_window(
         .select(PerformanceJobRow::as_select())
         .load_up_to(connection, WINDOW_JOBS_MAX_NZ)
         .await?;
+    let attempts: Vec<AttemptOutcomeRow> = crate::schema::job_attempt_outcomes::table
+        .inner_join(crate::schema::jobs::table.inner_join(crate::schema::runs::table))
+        .filter(
+            crate::schema::runs::project_id
+                .eq(project_id)
+                .and(crate::schema::runs::created_at.ge(from))
+                .and(crate::schema::runs::created_at.le(to)),
+        )
+        .order((
+            crate::schema::job_attempt_outcomes::finished_at.desc(),
+            crate::schema::job_attempt_outcomes::job_id.desc(),
+            crate::schema::job_attempt_outcomes::attempt.desc(),
+        ))
+        .select(AttemptOutcomeRow::as_select())
+        .load_up_to(connection, WINDOW_JOBS_MAX_NZ)
+        .await?;
+    let mut earlier_attempts: std::collections::BTreeMap<crate::types::JobId, Vec<AttemptOutcome>> =
+        std::collections::BTreeMap::new();
+    for attempt in attempts.into_iter().rev() {
+        earlier_attempts.entry(attempt.job_id).or_default().push(attempt.outcome);
+    }
     Ok(rows
         .into_iter()
         .map(|row| PerformanceJob {
             id: row.id,
             run_id: row.run_id,
             head_sha: row.head_sha,
+            trigger_event: row.trigger_event,
+            base_sha: row.base_sha,
+            earlier_attempts: earlier_attempts.remove(&row.id).unwrap_or_default(),
             name: row.name,
             depends_on: row.depends_on,
             state: row.state,
@@ -390,10 +444,37 @@ pub struct SeedCompletedRun {
 }
 
 #[cfg(feature = "testing")]
+#[derive(Debug, Clone)]
+pub enum SeedTrigger {
+    Push { base_sha: Option<crate::types::Commit> },
+    PullRequest { base_sha: crate::types::Commit },
+}
+
+#[cfg(feature = "testing")]
 pub async fn seed_completed_run(
     connection: &mut crate::WriteConnection<'_>,
     input: &SeedCompletedRun,
 ) -> Result<(crate::types::RunId, crate::types::JobId), crate::Error> {
+    seed_triggered_run(connection, input, &SeedTrigger::Push { base_sha: None }).await
+}
+
+#[cfg(feature = "testing")]
+pub async fn seed_triggered_run(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &SeedCompletedRun,
+    trigger: &SeedTrigger,
+) -> Result<(crate::types::RunId, crate::types::JobId), crate::Error> {
+    let (trigger_event, base_sha, pr_number, ref_name) = match trigger {
+        SeedTrigger::Push { base_sha } => {
+            (crate::types::RunTriggerEvent::Push, base_sha.as_ref(), None, "refs/heads/main")
+        },
+        SeedTrigger::PullRequest { base_sha } => (
+            crate::types::RunTriggerEvent::PullRequest,
+            Some(base_sha),
+            Some(crate::types::PositiveInteger::try_from(1).unwrap_or_else(|_| unreachable!())),
+            "refs/pull/1/head",
+        ),
+    };
     assert!(input.started_at >= input.created_at);
     assert!(input.finished_at >= input.started_at);
     let now = connection.now();
@@ -407,8 +488,7 @@ pub async fn seed_completed_run(
     } else {
         crate::types::RunState::Failed
     };
-    let ref_name =
-        crate::types::GitRefName::try_from("refs/heads/main").unwrap_or_else(|_| unreachable!());
+    let ref_name = crate::types::GitRefName::try_from(ref_name).unwrap_or_else(|_| unreachable!());
     let actor =
         crate::types::GithubActor::try_from("lorenzolfm").unwrap_or_else(|_| unreachable!());
     let run_public_id = crate::types::Uuidv7::new(now);
@@ -416,11 +496,11 @@ pub async fn seed_completed_run(
         .values((
             crate::schema::runs::public_id.eq(run_public_id),
             crate::schema::runs::project_id.eq(input.project_id),
-            crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::Push),
+            crate::schema::runs::trigger_event.eq(trigger_event),
             crate::schema::runs::ref_name.eq(&ref_name),
             crate::schema::runs::head_sha.eq(&input.head_sha),
-            crate::schema::runs::base_sha.eq(None::<crate::types::Commit>),
-            crate::schema::runs::pr_number.eq(None::<crate::types::PositiveInteger>),
+            crate::schema::runs::base_sha.eq(base_sha),
+            crate::schema::runs::pr_number.eq(pr_number),
             crate::schema::runs::actor.eq(&actor),
             crate::schema::runs::state.eq(run_state),
             crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),

@@ -147,6 +147,8 @@ message DomainProject {
   google.protobuf.Timestamp updated_at = 18;
   bool managed_in_git = 19;
   ProjectMode mode = 20;
+  optional string config_sync_error = 21;
+  optional google.protobuf.Timestamp config_sync_error_at = 22;
 }
 
 message Target {

@@ -6,12 +6,16 @@
   import {
     AlertBanner,
     Button,
+    DataTable,
     FormField,
+    HiddenInput,
     SectionHeading,
     SelectField,
     StatusBadge,
     SurfaceCard,
     TextInput,
+    TextareaInput,
+    type DataTableColumns,
   } from "$lib/components/ui";
   import {
     COMPARATOR_OPTIONS,
@@ -35,7 +39,7 @@
     type ProjectProbeView,
   } from "$lib/observability";
   import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import type { PageData, PageProps } from "./$types";
 
   interface ScopeFormValues {
@@ -286,7 +290,36 @@
     }
   }
 
-  function startEditProbe(probe: ProjectProbeView) {
+  let confirmDeleteProbeId = $state<string | null>(null);
+  let pendingAction = $state<"toggle" | "delete" | null>(null);
+
+  const probeColumns: DataTableColumns = $derived(
+    canManage
+      ? [
+          { label: "Probe" },
+          { label: "Signal" },
+          { label: "Query" },
+          { label: "Threshold / Window" },
+          { label: "Severity" },
+          { label: "Status" },
+          { label: "Actions", align: "right" },
+        ]
+      : [
+          { label: "Probe" },
+          { label: "Signal" },
+          { label: "Query" },
+          { label: "Threshold / Window" },
+          { label: "Severity" },
+          { label: "Status" },
+        ],
+  );
+
+  function toggleDeleteProbe(probePublicId: string) {
+    confirmDeleteProbeId = confirmDeleteProbeId === probePublicId ? null : probePublicId;
+  }
+
+  async function startEditProbe(probe: ProjectProbeView) {
+    confirmDeleteProbeId = null;
     editingProbeId = probe.publicId;
     probeName = probe.name;
     probeKind = probe.kind;
@@ -297,6 +330,20 @@
     probeWindowSeconds = String(probe.windowSeconds);
     probeSeverity = probe.severity;
     probeEnabled = probe.enabled;
+    await tick();
+    if (typeof document === "undefined" || typeof window === "undefined") {
+      return;
+    }
+    const prefersReducedMotion =
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    document.getElementById("probe-editor")?.scrollIntoView({
+      behavior: prefersReducedMotion ? "auto" : "smooth",
+      block: "start",
+    });
+    const nameInput = document.getElementById("probe-name");
+    if (nameInput instanceof HTMLInputElement) {
+      nameInput.focus({ preventScroll: true });
+    }
   }
 
   function resetProbeForm() {
@@ -532,110 +579,180 @@
           yet. Add a Mimir metric probe, Loki log probe, or Tempo trace probe below.
         </p>
       {:else}
-        <div class="overflow-x-auto">
-          <table class="w-full border-collapse text-left text-xs">
-            <thead>
-              <tr
-                class="border-b border-border-default text-[11px] uppercase tracking-wider
-                         text-fg-secondary"
-              >
-                <th scope="col" class="px-3 py-2 font-semibold">Probe</th>
-                <th scope="col" class="px-3 py-2 font-semibold">Signal</th>
-                <th scope="col" class="px-3 py-2 font-semibold">Query</th>
-                <th scope="col" class="px-3 py-2 font-semibold">Threshold / Window</th>
-                <th scope="col" class="px-3 py-2 font-semibold">Severity</th>
-                <th scope="col" class="px-3 py-2 font-semibold">Status</th>
-                {#if canManage}
-                  <th scope="col" class="px-3 py-2 text-right font-semibold">Actions</th>
-                {/if}
-              </tr>
-            </thead>
-            <tbody class="divide-y divide-border-default">
-              {#each probes as probe (probe.publicId)}
-                <tr class="align-top hover:bg-surface-subtle/50">
-                  <td class="px-3 py-2.5 font-mono font-semibold text-fg-primary">
-                    {probe.name}
-                  </td>
-                  <td class="px-3 py-2.5 whitespace-nowrap">
-                    <span class="font-mono text-fg-primary">{probe.kind}</span>
-                    <span class="text-fg-muted"> / </span>
-                    <span class="font-mono text-fg-secondary">{probe.datasourceUid}</span>
-                  </td>
-                  <td class="max-w-md px-3 py-2.5">
-                    <code class="block break-all font-mono text-[11px] text-fg-secondary">
-                      {probe.query}
-                    </code>
-                  </td>
-                  <td class="px-3 py-2.5 whitespace-nowrap font-mono text-fg-primary">
-                    <div>{formatProbeThreshold(probe.threshold)}</div>
-                    <div class="text-[11px] text-fg-secondary">
-                      {formatWindowSeconds(probe.windowSeconds)}
+        <DataTable
+          caption={`Configured observability probes for ${data.project.slug}`}
+          columns={probeColumns}
+          density="compact"
+        >
+          {#each probes as probe (probe.publicId)}
+            {@const isConfirmingDelete = confirmDeleteProbeId === probe.publicId}
+            {@const deletePanelId = `delete-probe-${probe.publicId}`}
+            <tr class="align-top text-xs hover:bg-surface-subtle/50">
+              <td class="px-4 py-3 font-mono font-semibold text-fg-primary">
+                {probe.name}
+              </td>
+              <td class="px-4 py-3 whitespace-nowrap">
+                <span class="font-mono text-fg-primary">{probe.kind}</span>
+                <span class="text-fg-muted"> / </span>
+                <span class="font-mono text-fg-secondary">{probe.datasourceUid}</span>
+              </td>
+              <td class="max-w-md px-4 py-3">
+                <code class="block break-all font-mono text-[11px] text-fg-secondary">
+                  {probe.query}
+                </code>
+              </td>
+              <td class="px-4 py-3 whitespace-nowrap font-mono text-fg-primary">
+                <div>{formatProbeThreshold(probe.threshold)}</div>
+                <div class="text-[11px] text-fg-secondary">
+                  {formatWindowSeconds(probe.windowSeconds)}
+                </div>
+              </td>
+              <td class="px-4 py-3 whitespace-nowrap">
+                <StatusBadge
+                  tone={severityTone(probe.severity)}
+                  label={probe.severity}
+                  live={false}
+                  size="sm"
+                />
+              </td>
+              <td class="px-4 py-3 whitespace-nowrap">
+                <StatusBadge
+                  tone={probe.enabled ? "ok" : "neutral"}
+                  label={probe.enabled ? "Active" : "Paused"}
+                  live={false}
+                  size="sm"
+                />
+              </td>
+              {#if canManage}
+                <td class="px-4 py-3 text-right whitespace-nowrap">
+                  <div class="inline-flex items-center gap-1.5">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      aria-label={`Edit probe ${probe.name}`}
+                      disabled={pendingAction !== null}
+                      onclick={() => void startEditProbe(probe)}
+                    >
+                      Edit
+                    </Button>
+                    <form
+                      method="POST"
+                      action="?/toggleProbe"
+                      class="inline"
+                      use:enhance={() => {
+                        pendingAction = "toggle";
+                        const toggledId = probe.publicId;
+                        const nextEnabled = !probe.enabled;
+                        return async ({ result, update }) => {
+                          try {
+                            await update({ reset: false, navigate: false });
+                            if (result.type === "success" && editingProbeId === toggledId) {
+                              probeEnabled = nextEnabled;
+                            }
+                          } finally {
+                            pendingAction = null;
+                          }
+                        };
+                      }}
+                    >
+                      <HiddenInput name="probePublicId" value={probe.publicId} />
+                      <HiddenInput name="enabled" value={probe.enabled ? "false" : "true"} />
+                      <Button
+                        type="submit"
+                        variant="secondary"
+                        size="sm"
+                        aria-label={probe.enabled
+                          ? `Pause probe ${probe.name}`
+                          : `Enable probe ${probe.name}`}
+                        disabled={pendingAction !== null}
+                      >
+                        {probe.enabled ? "Pause" : "Enable"}
+                      </Button>
+                    </form>
+                    <Button
+                      type="button"
+                      variant={isConfirmingDelete ? "secondary" : "danger"}
+                      size="sm"
+                      aria-expanded={isConfirmingDelete}
+                      aria-controls={deletePanelId}
+                      aria-label={isConfirmingDelete
+                        ? `Cancel deleting probe ${probe.name}`
+                        : `Delete probe ${probe.name}`}
+                      disabled={pendingAction !== null}
+                      onclick={() => toggleDeleteProbe(probe.publicId)}
+                    >
+                      {isConfirmingDelete ? "Cancel" : "Delete"}
+                    </Button>
+                  </div>
+                </td>
+              {/if}
+            </tr>
+            {#if canManage && isConfirmingDelete}
+              <tr id={deletePanelId} class="bg-status-error-bg/40">
+                <td colspan={probeColumns.length} class="px-4 py-3">
+                  <form
+                    method="POST"
+                    action="?/deleteProbe"
+                    class="flex flex-wrap items-center justify-between gap-3"
+                    use:enhance={() => {
+                      pendingAction = "delete";
+                      const deletingId = probe.publicId;
+                      return async ({ result, update }) => {
+                        try {
+                          await update({ reset: false, navigate: false });
+                          if (result.type === "success" && editingProbeId === deletingId) {
+                            resetProbeForm();
+                          }
+                        } finally {
+                          if (confirmDeleteProbeId === deletingId) {
+                            confirmDeleteProbeId = null;
+                          }
+                          pendingAction = null;
+                        }
+                      };
+                    }}
+                  >
+                    <HiddenInput name="probePublicId" value={probe.publicId} />
+                    <p class="text-xs text-fg-primary">
+                      Permanently delete
+                      <code class="font-mono font-semibold">{probe.name}</code>? Sentinel sweeps
+                      will stop evaluating this probe.
+                    </p>
+                    <div class="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        disabled={pendingAction !== null}
+                        onclick={() => toggleDeleteProbe(probe.publicId)}
+                      >
+                        Keep probe
+                      </Button>
+                      <Button
+                        type="submit"
+                        variant="danger"
+                        size="sm"
+                        disabled={pendingAction !== null}
+                      >
+                        {pendingAction === "delete" ? "Deleting..." : "Confirm delete"}
+                      </Button>
                     </div>
-                  </td>
-                  <td class="px-3 py-2.5 whitespace-nowrap">
-                    <StatusBadge
-                      tone={severityTone(probe.severity)}
-                      label={probe.severity}
-                      live={false}
-                      size="sm"
-                    />
-                  </td>
-                  <td class="px-3 py-2.5 whitespace-nowrap">
-                    <StatusBadge
-                      tone={probe.enabled ? "ok" : "neutral"}
-                      label={probe.enabled ? "Active" : "Paused"}
-                      live={false}
-                      size="sm"
-                    />
-                  </td>
-                  {#if canManage}
-                    <td class="px-3 py-2.5 text-right whitespace-nowrap">
-                      <div class="inline-flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          onclick={() => startEditProbe(probe)}
-                        >
-                          Edit
-                        </Button>
-                        <form
-                          method="POST"
-                          action="?/toggleProbe"
-                          use:enhance={submitInPlace}
-                          class="inline"
-                        >
-                          <input type="hidden" name="probePublicId" value={probe.publicId} />
-                          <input
-                            type="hidden"
-                            name="enabled"
-                            value={probe.enabled ? "false" : "true"}
-                          />
-                          <Button type="submit" variant="secondary" size="sm">
-                            {probe.enabled ? "Pause" : "Enable"}
-                          </Button>
-                        </form>
-                        <form
-                          method="POST"
-                          action="?/deleteProbe"
-                          use:enhance={submitInPlace}
-                          class="inline"
-                        >
-                          <input type="hidden" name="probePublicId" value={probe.publicId} />
-                          <Button type="submit" variant="destructive" size="sm">Delete</Button>
-                        </form>
-                      </div>
-                    </td>
-                  {/if}
-                </tr>
-              {/each}
-            </tbody>
-          </table>
-        </div>
+                  </form>
+                </td>
+              </tr>
+            {/if}
+          {/each}
+        </DataTable>
       {/if}
     </SurfaceCard>
 
-    <SurfaceCard as="section" class="space-y-5" ariaLabelledby="probe-editor-heading">
+    <SurfaceCard
+      as="section"
+      id="probe-editor"
+      class="space-y-5"
+      ariaLabelledby="probe-editor-heading"
+    >
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="space-y-1">
           <SectionHeading
@@ -644,7 +761,7 @@
             title={editingProbeId ? "Edit Probe" : "Add Probe"}
           />
           <p class="text-xs text-fg-secondary">
-            Validate and preview your probe definition before persisting to Postgres.
+            Validate and preview your probe definition before saving.
           </p>
         </div>
         {#if editingProbeId}
@@ -661,7 +778,7 @@
       {/if}
 
       <form method="POST" action="?/saveProbe" use:enhance={submitInPlace} class="space-y-4">
-        <input type="hidden" name="probePublicId" value={editingProbeId} />
+        <HiddenInput name="probePublicId" value={editingProbeId} />
 
         <div class="grid grid-cols-1 gap-4 md:grid-cols-3">
           <FormField for="probe-name" label="Probe Name">
@@ -705,10 +822,11 @@
         </div>
 
         <FormField for="probe-query" label="Query (PromQL / LogQL / TraceQL)">
-          <textarea
+          <TextareaInput
             id="probe-query"
             name="query"
-            rows="4"
+            rows={4}
+            mono
             required
             disabled={!canManage}
             bind:value={probeQuery}
@@ -719,10 +837,7 @@
                   "status = error }"
                 : `sum(rate(http_requests_total{namespace="${scopeNamespace || "default"}", ` +
                   'status=~"5.."}[5m]))'}
-            class="w-full rounded-control border border-border-default bg-canvas px-3.5 py-2.5
-                     font-mono text-xs text-fg-primary placeholder:text-fg-muted transition-colors
-                     focus:border-accent/60 disabled:cursor-not-allowed disabled:opacity-60"
-          ></textarea>
+          />
         </FormField>
 
         <div class="grid grid-cols-1 gap-4 md:grid-cols-4">
@@ -798,7 +913,7 @@
           </div>
           <p class="font-mono text-fg-primary">{probeValidation.summary}</p>
           {#if !probeValidation.valid}
-            <ul class="list-disc space-y-1 pl-5 text-amber-200">
+            <ul class="list-disc space-y-1 pl-5 text-status-warning-text">
               {#each probeValidation.errors as issue (issue)}
                 <li>{issue}</li>
               {/each}

@@ -168,6 +168,7 @@ function projectScheduleOption(item: ProjectWithTargets): ProjectScheduleOption 
     slug: item.project.slug,
     enabled: item.project.enabled,
     config,
+    configSyncError: item.project.configSyncError ?? null,
   };
 }
 
