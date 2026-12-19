@@ -94,6 +94,8 @@ See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` re
 
 Connect to `/mcp` on `MCP_SOCKET` with a bearer token. Mint a separate token for each agent.
 Use `--scope read` for inspection or `--scope write` to include the four actions below.
+Use `--scope analyst --project <slug> --ttl 4h` for an agent that studies one project: it reads
+that project's CI and its metrics, logs, and traces. See [docs/mcp.md](docs/mcp.md).
 
 ```sh
 garimpo admin mcp-token create --name ci-repair --scope write --ttl 7d

@@ -614,6 +614,7 @@ pub async fn get_project_observability(
     project: crate::mcp::ProjectFilter,
 ) -> Result<crate::observability::GetProjectObservabilityOutcome, database::Error> {
     let lookup = match project {
+        crate::mcp::ProjectFilter::Id(id) => crate::observability::ProjectLookup::Id(id),
         crate::mcp::ProjectFilter::Slug(slug) => crate::observability::ProjectLookup::Slug(slug),
         crate::mcp::ProjectFilter::PublicId(id) => {
             crate::observability::ProjectLookup::PublicId(id)

@@ -1,7 +1,7 @@
 use sha2::Digest as _;
 use tower::ServiceExt as _;
 
-async fn pool_of(
+pub(super) async fn pool_of(
     test_database: &database::testing::TestDatabase,
 ) -> (database::Pool, database_runtime::Closer, tokio_postgres::Client) {
     let options = database_runtime::PoolOptions::new(
@@ -18,22 +18,23 @@ async fn pool_of(
 }
 
 async fn mint_read_token(pool: &database::Pool, name: &str, ttl: &str) -> String {
-    mint_token(pool, name, ttl, database::types::mcp::McpTokenScope::Read).await
+    let ttl = ttl.parse().unwrap();
+    mint_token(pool, name, database::types::mcp::McpTokenGrant::Read { ttl }).await
 }
 
 pub(super) async fn mint_writer(pool: &database::Pool, name: &str) -> String {
-    mint_token(pool, name, "1d", database::types::mcp::McpTokenScope::Write).await
+    let ttl = "1d".parse().unwrap();
+    mint_token(pool, name, database::types::mcp::McpTokenGrant::Write { ttl }).await
 }
 
-async fn mint_token(
+pub(super) async fn mint_token(
     pool: &database::Pool,
     name: &str,
-    ttl: &str,
-    scope: database::types::mcp::McpTokenScope,
+    grant: database::types::mcp::McpTokenGrant<database::types::ProjectSlug>,
 ) -> String {
     let prepared = database::within(
         database::Budget::of(1),
-        features::mcp_tokens::prepare(pool, name.parse().unwrap(), scope, ttl.parse().unwrap()),
+        features::mcp_tokens::prepare(pool, name.parse().unwrap(), grant),
     )
     .await
     .unwrap();
@@ -52,7 +53,7 @@ async fn mint_token(
     token
 }
 
-async fn post_mcp(
+pub(super) async fn post_mcp(
     router: &axum::Router,
     token: Option<&str>,
     body: &serde_json::Value,
@@ -986,7 +987,7 @@ async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradict
     closer.close();
 }
 
-async fn upsert_test_project(
+pub(super) async fn upsert_test_project(
     pool: &database::Pool,
     slug: &str,
     repo_id: i64,

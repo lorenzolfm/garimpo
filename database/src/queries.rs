@@ -36,6 +36,7 @@ pub mod projects;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;
+pub mod signal_queries;
 
 pub(crate) mod sql_functions {
     diesel::define_sql_function! {

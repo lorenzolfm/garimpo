@@ -51,6 +51,7 @@ const _: () = assert!(JOB_LOG_BYTES_DEFAULT.get() <= JOB_LOG_BYTES_MAX);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectFilter {
+    Id(database::types::ProjectId),
     Slug(database::types::ProjectSlug),
     PublicId(database::types::Uuidv7),
 }
@@ -442,6 +443,7 @@ async fn resolve_project_filter(
     filter: &ProjectFilter,
 ) -> Result<Option<database::queries::projects::ProjectRow>, database::Error> {
     match filter {
+        ProjectFilter::Id(id) => database::queries::projects::get_by_id(connection, *id).await,
         ProjectFilter::Slug(slug) => {
             database::queries::projects::get_by_slug(connection, slug).await
         },
@@ -451,12 +453,47 @@ async fn resolve_project_filter(
     }
 }
 
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WithinReachOutcome {
+    Within(Option<ProjectFilter>),
+    ProjectNotFound,
+}
+
+pub async fn within_reach(
+    pool: &database::Pool,
+    reach: database::types::mcp::McpTokenReach,
+    asked: Option<ProjectFilter>,
+) -> Result<WithinReachOutcome, database::Error> {
+    let own = match reach {
+        database::types::mcp::McpTokenReach::EveryProject => {
+            return Ok(WithinReachOutcome::Within(asked));
+        },
+        database::types::mcp::McpTokenReach::OneProject(own) => own,
+    };
+    let pinned = WithinReachOutcome::Within(Some(ProjectFilter::Id(own)));
+    let Some(asked) = asked else {
+        return Ok(pinned);
+    };
+    let found =
+        pool.read(async move |connection| resolve_project_filter(connection, &asked).await).await?;
+    Ok(if found.is_some_and(|found| found.id == own) {
+        pinned
+    } else {
+        WithinReachOutcome::ProjectNotFound
+    })
+}
+
 pub async fn list_projects(
     pool: &database::Pool,
+    reach: database::types::mcp::McpTokenReach,
     include_disabled: bool,
     after: Option<database::types::ProjectId>,
     limit: database::queries::mcp_read::PageLimit,
 ) -> Result<crate::projects::ListProjectsPage, database::Error> {
+    if let database::types::mcp::McpTokenReach::OneProject(own) = reach {
+        return crate::projects::only(pool, own, after).await;
+    }
     crate::projects::list(pool, include_disabled, after.map(|id| *id), limit.get()).await
 }
 
@@ -525,6 +562,7 @@ pub async fn list_runs(
 
 pub async fn get_run(
     pool: &database::Pool,
+    reach: database::types::mcp::McpTokenReach,
     lookup: RunLookup,
 ) -> Result<GetRunOutcome, database::Error> {
     pool.read(async move |connection| {
@@ -536,7 +574,7 @@ pub async fn get_run(
                 database::queries::mcp_read::get_run_by_id(connection, run_id).await?
             },
         };
-        let Some(run) = run else {
+        let Some(run) = run.filter(|run| reach.holds(run.project_id)) else {
             return Ok(GetRunOutcome::NotFound);
         };
         let project =
@@ -580,6 +618,7 @@ pub async fn get_run(
 
 pub async fn job_log(
     pool: &database::Pool,
+    reach: database::types::mcp::McpTokenReach,
     lookup: JobLookup,
     request: JobLogRequest,
 ) -> Result<JobLogOutcome, database::Error> {
@@ -593,7 +632,7 @@ pub async fn job_log(
                 database::queries::mcp_read::get_job_identity_by_id(connection, job_id).await?
             },
         };
-        let Some(identity) = identity else {
+        let Some(identity) = identity.filter(|identity| reach.holds(identity.project_id)) else {
             return Ok(JobLogOutcome::NotFound);
         };
         let total_bytes =

@@ -1,5 +1,6 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectLookup {
+    Id(database::types::ProjectId),
     Slug(database::types::ProjectSlug),
     PublicId(database::types::Uuidv7),
 }
@@ -248,6 +249,7 @@ async fn resolve_project(
     lookup: &ProjectLookup,
 ) -> Result<Option<database::queries::projects::ProjectRow>, database::Error> {
     match lookup {
+        ProjectLookup::Id(id) => database::queries::projects::get_by_id(connection, *id).await,
         ProjectLookup::Slug(slug) => {
             database::queries::projects::get_by_slug(connection, slug).await
         },
@@ -296,6 +298,25 @@ async fn with_feed(
     Ok(Box::new(database::queries::observability::ProjectProbeWithFeed { probe, feed }))
 }
 
+pub(crate) async fn only_feed(
+    connection: &mut database::ReadConnection<'_>,
+    wanted: database::types::data_sources::DataSourceFeedType,
+) -> Result<Result<database::queries::data_sources::FeedRef, UnusableFeed>, database::Error> {
+    let mut matching: Vec<_> = database::queries::data_sources::list_feeds(connection)
+        .await?
+        .into_iter()
+        .filter(|found| {
+            found.feed.feed_type == wanted
+                && found.feed.missing_since.is_none()
+                && found.source.enabled
+        })
+        .collect();
+    let Some(only) = matching.pop() else {
+        return Ok(Err(UnusableFeed::NoneConnected(wanted)));
+    };
+    Ok(if matching.is_empty() { Ok(only) } else { Err(UnusableFeed::Several(wanted)) })
+}
+
 async fn choose_feed(
     connection: &mut database::ReadConnection<'_>,
     existing: Option<&database::queries::observability::ProjectProbeRow>,
@@ -316,23 +337,10 @@ async fn choose_feed(
             {
                 return feed_of(connection, existing.feed_id).await.map(Ok);
             }
-            let wanted = default_feed_type(draft.kind);
-            let mut matching: Vec<_> = database::queries::data_sources::list_feeds(connection)
-                .await?
-                .into_iter()
-                .filter(|found| {
-                    found.feed.feed_type == wanted
-                        && found.feed.missing_since.is_none()
-                        && found.source.enabled
-                })
-                .collect();
-            let Some(only) = matching.pop() else {
-                return Ok(Err(UnusableFeed::NoneConnected(wanted)));
-            };
-            if !matching.is_empty() {
-                return Ok(Err(UnusableFeed::Several(wanted)));
+            match only_feed(connection, default_feed_type(draft.kind)).await? {
+                Ok(only) => only,
+                Err(unusable) => return Ok(Err(unusable)),
             }
-            only
         },
     };
     let is_current = existing.is_some_and(|row| row.feed_id == found.feed.id);

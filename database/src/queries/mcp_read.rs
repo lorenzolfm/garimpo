@@ -90,6 +90,8 @@ pub struct WorkerNameRow {
 pub struct JobIdentityRow {
     pub id: crate::types::JobId,
     pub public_id: crate::types::Uuidv7,
+    #[diesel(select_expression = crate::schema::runs::project_id)]
+    pub project_id: crate::types::ProjectId,
 }
 
 #[derive(
@@ -302,6 +304,7 @@ pub async fn get_job_identity_by_public_id(
     public_id: crate::types::Uuidv7,
 ) -> Result<Option<JobIdentityRow>, crate::Error> {
     crate::schema::jobs::table
+        .inner_join(crate::schema::runs::table)
         .filter(crate::schema::jobs::public_id.eq(public_id))
         .select(JobIdentityRow::as_select())
         .load_at_most_one(connection)
@@ -314,6 +317,7 @@ pub async fn get_job_identity_by_id(
 ) -> Result<Option<JobIdentityRow>, crate::Error> {
     crate::schema::jobs::table
         .find(job_id)
+        .inner_join(crate::schema::runs::table)
         .select(JobIdentityRow::as_select())
         .load_at_most_one(connection)
         .await
