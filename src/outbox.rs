@@ -1377,24 +1377,28 @@ mod tests {
         assert_eq!(same.to_string(), "two handlers have the address first");
     }
 
-    static SIX_AT_ONCE: [crate::outbox::Handler; 1] =
-        [crate::outbox::Handler::outside::<Wide<6>>()];
+    static MAX_AT_ONCE: [crate::outbox::Handler; 1] =
+        [crate::outbox::Handler::outside::<Wide<{ crate::outbox::SLOTS_MAX }>>()];
     static ONE_IN_DATABASE: [crate::outbox::Handler; 1] =
         [crate::outbox::Handler::in_database::<Third>()];
     static SERIAL_IN_DATABASE: [crate::outbox::Handler; 1] =
         [crate::outbox::Handler::in_database::<Alone>()];
 
     #[test]
-    fn slots_are_one_to_six_and_in_database_runs_one_at_most() {
-        for count in [1, 2, 6] {
+    fn slots_are_one_to_max_and_in_database_runs_one_at_most() {
+        let max = crate::outbox::SLOTS_MAX;
+        for count in [1, 2, max] {
             assert_eq!(crate::outbox::Slots::new(count).map(|s| s.get().get()), Ok(count));
         }
-        for count in [0, 7, u16::MAX] {
+        for count in [0, max + 1, u16::MAX] {
             let error = crate::outbox::Slots::new(count).unwrap_err();
             assert_eq!(error, crate::outbox::SlotsError(count));
-            assert_eq!(error.to_string(), format!("{count} slots, where a handler runs 1 to 6"));
+            assert_eq!(
+                error.to_string(),
+                format!("{count} slots, where a handler runs 1 to {max}")
+            );
         }
-        for handlers in [&SIX_AT_ONCE, &ONE_IN_DATABASE, &SERIAL_IN_DATABASE] {
+        for handlers in [&MAX_AT_ONCE, &ONE_IN_DATABASE, &SERIAL_IN_DATABASE] {
             assert!(crate::outbox::Outbox::new(handlers).is_ok());
         }
     }
@@ -1405,17 +1409,22 @@ mod tests {
         crate::outbox::Handler::in_database::<Third>(),
         crate::outbox::Handler::in_database::<Alone>(),
     ];
-    static SEVEN_IN_ALL: [crate::outbox::Handler; 2] = [
-        crate::outbox::Handler::outside::<Wide<6>>(),
+    static OVER_MAX_IN_ALL: [crate::outbox::Handler; 2] = [
+        crate::outbox::Handler::outside::<Wide<{ crate::outbox::SLOTS_MAX }>>(),
         crate::outbox::Handler::in_database::<Alone>(),
     ];
 
     #[test]
-    fn a_pod_runs_six_at_once_at_most_of_all_its_addresses() {
+    fn a_pod_runs_max_at_once_at_most_of_all_its_addresses() {
+        let max = crate::outbox::SLOTS_MAX;
+        let over = max + 1;
         assert!(crate::outbox::Outbox::new(&FIVE_IN_ALL).is_ok());
-        let error = crate::outbox::Outbox::new(&SEVEN_IN_ALL).err().unwrap();
-        assert_eq!(error, crate::outbox::HandlersError::Slots(7));
-        assert_eq!(error.to_string(), "the handlers run 7 at once, where a pod runs 6 at most");
+        let error = crate::outbox::Outbox::new(&OVER_MAX_IN_ALL).err().unwrap();
+        assert_eq!(error, crate::outbox::HandlersError::Slots(over));
+        assert_eq!(
+            error.to_string(),
+            format!("the handlers run {over} at once, where a pod runs {max} at most"),
+        );
     }
 
     fn room(
