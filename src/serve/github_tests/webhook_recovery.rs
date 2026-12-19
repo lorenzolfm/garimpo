@@ -17,6 +17,7 @@ pub(super) struct MockHook {
     newest_first: std::sync::Mutex<Vec<MockDelivery>>,
     page_max: std::sync::atomic::AtomicUsize,
     fail_payloads: std::sync::atomic::AtomicBool,
+    fail_next_pages: std::sync::atomic::AtomicBool,
 }
 
 impl MockHook {
@@ -50,6 +51,9 @@ impl MockHook {
         };
         let from: usize =
             parameter("cursor").map_or(0, |raw| raw.strip_prefix("v1_").unwrap().parse().unwrap());
+        if from > 0 && self.fail_next_pages.load(std::sync::atomic::Ordering::SeqCst) {
+            return http::StatusCode::BAD_GATEWAY.into_response();
+        }
         let page: Vec<_> = deliveries.iter().skip(from).take(per_page).map(listed).collect();
         let next = from + page.len();
         let mut response = axum::Json(page).into_response();
@@ -533,4 +537,116 @@ async fn a_missed_delivery_with_no_usable_payload_is_recorded_and_not_asked_for_
     }
     assert_eq!(recovery.sweep().await.missed, 0);
     assert_eq!(recovery.runs().await.len(), 0);
+}
+
+#[tokio::test]
+async fn a_listing_that_fails_midway_still_recovers_what_it_found_and_later_the_rest() {
+    let mut recovery = Recovery::start().await;
+    let (newer, older) = ("1".repeat(40), "2".repeat(40));
+    let (newer_pull, older_pull) = (own_pull_request(17, &newer), own_pull_request(18, &older));
+    recovery.github_lists("newer", "pull_request", &newer_pull, seconds(5), 502);
+    let two_days = time::Duration::days(2);
+    recovery.github_lists("older", "pull_request", &older_pull, two_days, 502);
+    let hook = &recovery.harness.mock_state.hook;
+    hook.page_max.store(1, std::sync::atomic::Ordering::SeqCst);
+    hook.fail_next_pages.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    let cut_short = recovery.sweep().await;
+    assert_eq!((cut_short.scanned, cut_short.recovered), (1, 1));
+    assert_eq!(recovery.heads().await, std::slice::from_ref(&newer));
+
+    let hook = &recovery.harness.mock_state.hook;
+    hook.fail_next_pages.store(false, std::sync::atomic::Ordering::SeqCst);
+    let resumed = recovery.sweep().await;
+    assert_eq!((resumed.scanned, resumed.missed, resumed.recovered), (2, 1, 1));
+    assert_eq!(recovery.heads().await, [newer, older]);
+}
+
+#[tokio::test]
+async fn a_delivery_that_keeps_failing_does_not_make_each_sweep_scan_all_three_days() {
+    let mut recovery = Recovery::start().await;
+    let head = "1".repeat(40);
+    recovery.github_lists("held", "push", &push(None, &head), time::Duration::hours(3), 502);
+    let answered = push(None, &"2".repeat(40));
+    for hours in [1, 24, 48] {
+        let ago = time::Duration::hours(hours);
+        recovery.github_lists(&format!("{hours}-hours"), "push", &answered, ago, 202);
+    }
+    let hook = &recovery.harness.mock_state.hook;
+    hook.fail_payloads.store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = recovery.sweep().await;
+    assert_eq!((first.scanned, first.failed), (4, 1));
+    let second = recovery.sweep().await;
+    assert_eq!((second.scanned, second.failed), (2, 1));
+
+    let hook = &recovery.harness.mock_state.hook;
+    hook.fail_payloads.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(recovery.sweep().await.recovered, 1);
+    assert_eq!(recovery.heads().await, [head]);
+}
+
+struct RecordedMeanwhile {
+    client: tokio_postgres::Client,
+    delivered_at: time::OffsetDateTime,
+}
+
+impl features::webhook_recovery::HookDeliveries for RecordedMeanwhile {
+    fn list_hook_deliveries<'a>(
+        &'a self,
+        _cursor: Option<&'a str>,
+    ) -> features::webhook_recovery::HookAnswer<'a, features::webhook_recovery::HookDeliveryPage>
+    {
+        let guid =
+            database::queries::github_webhook_deliveries::WebhookDeliveryId::parse("meanwhile")
+                .unwrap();
+        let event =
+            database::queries::github_webhook_deliveries::WebhookEventName::parse("push").unwrap();
+        let delivery = features::webhook_recovery::HookDelivery {
+            id: 1,
+            guid,
+            event,
+            action: None,
+            delivered_at: self.delivered_at,
+            status_code: None,
+        };
+        Box::pin(async move {
+            Ok(features::webhook_recovery::HookDeliveryPage {
+                deliveries: vec![delivery],
+                next_cursor: None,
+            })
+        })
+    }
+
+    fn fetch_hook_payload(&self, _id: u64) -> features::webhook_recovery::HookAnswer<'_, Vec<u8>> {
+        Box::pin(async move {
+            self.client
+                .batch_execute(
+                    "INSERT INTO github_webhook_deliveries (delivery_id, event_name, received_at)
+                     VALUES ('meanwhile', 'push', now())",
+                )
+                .await
+                .unwrap();
+            let gone = "no payload".to_owned();
+            Err(features::webhook_recovery::HookDeliveryError::Unusable(gone))
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_delivery_recorded_while_its_payload_is_fetched_is_not_reported_lost() {
+    let mut recovery = Recovery::start().await;
+    let (client, connection) =
+        tokio_postgres::connect(recovery.harness.test_database.url(), tokio_postgres::NoTls)
+            .await
+            .unwrap();
+    tokio::spawn(connection);
+    let delivered_at = recovery.harness.public_db.now().get() - seconds(5);
+    recovery.sweeper = features::webhook_recovery::Sweeper::new(
+        recovery.harness.public_db.pool(),
+        std::sync::Arc::new(RecordedMeanwhile { client, delivered_at }),
+        std::sync::Arc::new(features::github::TrustedSenders::default_owner()),
+    );
+    let swept = recovery.sweep().await;
+    assert_eq!((swept.missed, swept.unrecoverable, swept.failed), (1, 0, 0));
+    assert_eq!(recovery.sweep().await.missed, 0);
 }

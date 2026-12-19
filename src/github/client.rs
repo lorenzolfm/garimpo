@@ -2352,7 +2352,7 @@ fn parse_hook_delivery(
         event,
         action: raw.action,
         delivered_at,
-        status_code: raw.status_code.unwrap_or(0),
+        status_code: raw.status_code.filter(|code| *code != 0),
     })
 }
 

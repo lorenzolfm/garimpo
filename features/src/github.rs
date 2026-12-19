@@ -1995,7 +1995,7 @@ pub(crate) async fn record_unrecoverable_delivery(
     pool: &database::Pool,
     missed: &MissedDelivery,
     reason: &str,
-) -> Result<(), database::Error> {
+) -> Result<database::queries::github_webhook_deliveries::RecordDeliveryOutcome, database::Error> {
     let shared = std::sync::Arc::new((missed.clone(), reason.to_owned()));
     let recorded = pool
         .write(async move |connection| {
@@ -2031,7 +2031,7 @@ pub(crate) async fn record_unrecoverable_delivery(
     if recorded == database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Recorded {
         crate::metrics::record_webhook_delivery(crate::metrics::WebhookResult::BadRequest, None);
     }
-    Ok(())
+    Ok(recorded)
 }
 
 fn webhook_metric_result(outcome: &IngestWebhookOutcome) -> crate::metrics::WebhookResult {

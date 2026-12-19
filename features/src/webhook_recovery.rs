@@ -22,13 +22,13 @@ pub struct HookDelivery {
     pub event: database::queries::github_webhook_deliveries::WebhookEventName,
     pub action: Option<String>,
     pub delivered_at: time::OffsetDateTime,
-    pub status_code: i64,
+    pub status_code: Option<i64>,
 }
 
 impl HookDelivery {
     #[must_use]
     pub fn may_be_missed(&self) -> bool {
-        let answered = (200..500).contains(&self.status_code);
+        let answered = self.status_code.is_some_and(|code| (200..500).contains(&code));
         !answered
             && project_config::github_event_may_start_ci(
                 self.event.as_str(),
@@ -105,28 +105,34 @@ pub struct SweepSummary {
     pub left: u32,
 }
 
-impl SweepSummary {
-    const fn is_complete(self) -> bool {
-        self.failed == 0 && self.left == 0
-    }
-}
-
 struct Missed {
     hook_delivery_id: u64,
-    status_code: i64,
+    status_code: Option<i64>,
     delivery: crate::github::MissedDelivery,
+}
+
+enum ScanEnd {
+    Finished,
+    Interrupted,
 }
 
 struct Scan {
     scanned: u32,
     missed: Vec<Missed>,
+    end: ScanEnd,
+}
+
+struct Swept {
+    summary: SweepSummary,
+    end: ScanEnd,
+    oldest_unsettled_at: Option<time::OffsetDateTime>,
 }
 
 pub struct Sweeper {
     pool: database::Pool,
     github: std::sync::Arc<dyn HookDeliveries>,
     trusted_senders: std::sync::Arc<crate::github::TrustedSenders>,
-    complete_until: Option<time::OffsetDateTime>,
+    settled_until: Option<time::OffsetDateTime>,
 }
 
 impl Sweeper {
@@ -136,18 +142,22 @@ impl Sweeper {
         github: std::sync::Arc<dyn HookDeliveries>,
         trusted_senders: std::sync::Arc<crate::github::TrustedSenders>,
     ) -> Self {
-        Self { pool, github, trusted_senders, complete_until: None }
+        Self { pool, github, trusted_senders, settled_until: None }
     }
 
     pub async fn sweep(&mut self) -> Result<SweepSummary, SweepError> {
         let started_at = self.pool.now().get();
         let oldest = started_at - GITHUB_KEEPS_DELIVERIES_FOR;
-        let since = self.complete_until.map_or(oldest, |until| oldest.max(until - SWEEP_OVERLAP));
-        let summary = sweep(&self.pool, &*self.github, &self.trusted_senders, since).await?;
-        if summary.is_complete() {
-            self.complete_until = Some(started_at);
+        let since = self.settled_until.map_or(oldest, |until| oldest.max(until - SWEEP_OVERLAP));
+        let swept = sweep(&self.pool, &*self.github, &self.trusted_senders, since).await?;
+        match swept.end {
+            ScanEnd::Finished => {
+                let unsettled = swept.oldest_unsettled_at;
+                self.settled_until = Some(unsettled.map_or(started_at, |at| at.min(started_at)));
+            },
+            ScanEnd::Interrupted => {},
         }
-        Ok(summary)
+        Ok(swept.summary)
     }
 }
 
@@ -156,20 +166,28 @@ async fn sweep(
     github: &dyn HookDeliveries,
     trusted_senders: &crate::github::TrustedSenders,
     since: time::OffsetDateTime,
-) -> Result<SweepSummary, SweepError> {
-    let Scan { scanned, missed } = scan(github, since).await?;
+) -> Result<Swept, SweepError> {
+    let Scan { scanned, missed, end } = scan(github, since).await?;
     let mut missed = without_recorded(pool, missed).await?;
     missed.sort_by_key(|missed| std::cmp::Reverse(missed.delivery.delivered_at));
-    let mut summary = SweepSummary { scanned, missed: count(missed.len()), ..Default::default() };
-    summary.left = summary.missed;
-    for missed in missed.iter().take(usize::from(RECOVERIES_PER_SWEEP_MAX)) {
-        summary.left -= 1;
+    let (taken, left) = missed.split_at(missed.len().min(usize::from(RECOVERIES_PER_SWEEP_MAX)));
+    let mut summary = SweepSummary {
+        scanned,
+        missed: count(missed.len()),
+        left: count(left.len()),
+        ..Default::default()
+    };
+    let mut oldest_unsettled_at = left.last().map(|missed| missed.delivery.delivered_at);
+    for missed in taken {
         match Box::pin(recover(pool, github, trusted_senders, missed)).await {
             Ok(Recovery::Recovered) => summary.recovered += 1,
             Ok(Recovery::Unrecoverable) => summary.unrecoverable += 1,
             Ok(Recovery::AlreadyRecorded) => {},
             Err(error) => {
                 summary.failed += 1;
+                let failed_at = missed.delivery.delivered_at;
+                oldest_unsettled_at =
+                    Some(oldest_unsettled_at.map_or(failed_at, |oldest| oldest.min(failed_at)));
                 tracing::warn!(
                     delivery_id = missed.delivery.delivery_id.as_str(),
                     event = missed.delivery.event_name.as_str(),
@@ -179,7 +197,7 @@ async fn sweep(
             },
         }
     }
-    Ok(summary)
+    Ok(Swept { summary, end, oldest_unsettled_at })
 }
 
 fn count(length: usize) -> u32 {
@@ -193,9 +211,21 @@ async fn scan(
     let mut scanned: u32 = 0;
     let mut missed = std::collections::BTreeMap::new();
     let mut cursor: Option<String> = None;
-    for _ in 0..DELIVERY_PAGES_MAX {
-        let page =
-            github.list_hook_deliveries(cursor.as_deref()).await.map_err(SweepError::Listing)?;
+    for page_index in 0..DELIVERY_PAGES_MAX {
+        let page = match github.list_hook_deliveries(cursor.as_deref()).await {
+            Ok(page) => page,
+            Err(error) if page_index == 0 => return Err(SweepError::Listing(error)),
+            Err(error) => {
+                tracing::warn!(
+                    scanned,
+                    %since,
+                    %error,
+                    "GitHub stopped listing webhook deliveries, and the next sweep checks the rest"
+                );
+                let missed = missed.into_values().collect();
+                return Ok(Scan { scanned, missed, end: ScanEnd::Interrupted });
+            },
+        };
         assert!(page.deliveries.len() <= usize::from(DELIVERIES_PER_PAGE));
         let reached_since = page.deliveries.iter().any(|delivery| delivery.delivered_at < since);
         for delivery in page.deliveries {
@@ -209,7 +239,8 @@ async fn scan(
         }
         cursor = page.next_cursor;
         if reached_since || cursor.is_none() {
-            return Ok(Scan { scanned, missed: missed.into_values().collect() });
+            let missed = missed.into_values().collect();
+            return Ok(Scan { scanned, missed, end: ScanEnd::Finished });
         }
     }
     tracing::error!(
@@ -217,7 +248,7 @@ async fn scan(
         %since,
         "GitHub has more webhook deliveries than one sweep scans, so older ones stay unchecked"
     );
-    Ok(Scan { scanned, missed: missed.into_values().collect() })
+    Ok(Scan { scanned, missed: missed.into_values().collect(), end: ScanEnd::Finished })
 }
 
 fn keep_earliest(
@@ -290,15 +321,23 @@ async fn recover(
         Ok(payload) => payload,
         Err(reason) => {
             let reason = format!("missed, and its payload cannot be recovered: {reason}");
-            crate::github::record_unrecoverable_delivery(pool, delivery, &reason).await?;
-            tracing::error!(
-                delivery_id = delivery.delivery_id.as_str(),
-                event = delivery.event_name.as_str(),
-                delivered_at = %delivery.delivered_at,
-                reason,
-                "a missed GitHub webhook is lost"
-            );
-            return Ok(Recovery::Unrecoverable);
+            let recorded =
+                crate::github::record_unrecoverable_delivery(pool, delivery, &reason).await?;
+            return Ok(match recorded {
+                database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Duplicate => {
+                    Recovery::AlreadyRecorded
+                },
+                database::queries::github_webhook_deliveries::RecordDeliveryOutcome::Recorded => {
+                    tracing::error!(
+                        delivery_id = delivery.delivery_id.as_str(),
+                        event = delivery.event_name.as_str(),
+                        delivered_at = %delivery.delivered_at,
+                        reason,
+                        "a missed GitHub webhook is lost"
+                    );
+                    Recovery::Unrecoverable
+                },
+            });
         },
     };
     let outcome =

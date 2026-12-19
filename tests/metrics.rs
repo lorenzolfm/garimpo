@@ -70,7 +70,7 @@ impl features::webhook_recovery::HookDeliveries for OneMissed {
             .unwrap(),
             action: Some("opened".to_owned()),
             delivered_at: self.delivered_at,
-            status_code: 503,
+            status_code: Some(503),
         };
         Box::pin(async move {
             Ok(features::webhook_recovery::HookDeliveryPage {
