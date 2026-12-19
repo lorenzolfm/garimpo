@@ -107,6 +107,7 @@ enum ArtifactKind {
   ARTIFACT_KIND_CRASH = 1;
   ARTIFACT_KIND_CORPUS_SUMMARY = 2;
   ARTIFACT_KIND_MUTATION_REPORT = 3;
+  ARTIFACT_KIND_STEP_ARTIFACT = 4;
 }
 
 enum InsightMetric {
@@ -275,6 +276,7 @@ message Run {
   google.protobuf.Timestamp updated_at = 15;
   optional bool root_flake_has_x86_64_linux_checks = 16;
   RunPriority priority = 17;
+  optional string public_id = 18;
 }
 
 message Job {

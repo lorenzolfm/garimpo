@@ -3623,8 +3623,206 @@ async fn execute_nix_build(
     (ending, stats)
 }
 
+async fn download_upstream_step_artifact(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    artifact_public_id: &str,
+) -> Result<(crate::proto::UpstreamJobArtifact, Vec<u8>), String> {
+    let mut request = tonic::Request::new(crate::proto::DownloadUpstreamJobArtifactRequest {
+        job_id,
+        lease_id,
+        artifact_uuid: artifact_public_id.to_owned(),
+    });
+    request.set_timeout(ARTIFACT_UPLOAD_TIMEOUT);
+    let mut stream = client
+        .clone()
+        .download_upstream_job_artifact(request)
+        .await
+        .map_err(|status| format!("download artifact {artifact_public_id}: {status}"))?
+        .into_inner();
+    let mut meta: Option<crate::proto::UpstreamJobArtifact> = None;
+    let mut payload = Vec::new();
+    while let Some(frame) = stream
+        .message()
+        .await
+        .map_err(|status| format!("reading artifact {artifact_public_id}: {status}"))?
+    {
+        match frame.payload {
+            Some(crate::proto::download_upstream_job_artifact_response::Payload::Artifact(
+                artifact,
+            )) => {
+                if meta.is_some() {
+                    return Err(format!("duplicate metadata frame for {artifact_public_id}"));
+                }
+                let max = u64::try_from(crate::step_artifacts::ARTIFACT_PAYLOAD_BYTES_MAX)
+                    .unwrap_or(u64::MAX);
+                if artifact.size_bytes > max {
+                    return Err(format!(
+                        "upstream artifact {} exceeds {max}-byte limit",
+                        artifact.relative_path
+                    ));
+                }
+                meta = Some(artifact);
+            },
+            Some(crate::proto::download_upstream_job_artifact_response::Payload::Chunk(chunk)) => {
+                if meta.is_none() {
+                    return Err(format!("chunk received before metadata for {artifact_public_id}"));
+                }
+                if payload.len().saturating_add(chunk.len())
+                    > crate::step_artifacts::ARTIFACT_PAYLOAD_BYTES_MAX
+                {
+                    return Err(format!(
+                        "upstream artifact {artifact_public_id} exceeded size limit while streaming"
+                    ));
+                }
+                payload.extend_from_slice(&chunk);
+            },
+            None => {
+                return Err(format!("empty payload frame for {artifact_public_id}"));
+            },
+        }
+    }
+    let Some(artifact) = meta else {
+        return Err(format!("missing metadata frame for {artifact_public_id}"));
+    };
+    let expected_len = usize::try_from(artifact.size_bytes).unwrap_or(usize::MAX);
+    if payload.len() != expected_len {
+        return Err(format!(
+            "upstream artifact {} truncated: got {} bytes, expected {expected_len}",
+            artifact.relative_path,
+            payload.len()
+        ));
+    }
+    let actual_digest: [u8; 32] = sha2::Sha256::digest(&payload).into();
+    if actual_digest.as_slice() != artifact.sha256.as_slice() {
+        return Err(format!("upstream artifact {} failed SHA-256 check", artifact.relative_path));
+    }
+    Ok((artifact, payload))
+}
+
+async fn download_step_artifacts(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    workspace: &std::path::Path,
+    downloads: &[crate::config::ArtifactDownloadSpec],
+    logs: &crate::upload::Sender,
+) -> Result<(), String> {
+    for download in downloads {
+        let mut request = tonic::Request::new(crate::proto::ListUpstreamJobArtifactsRequest {
+            job_id,
+            lease_id,
+            upstream_job_name: download.from.as_str().to_owned(),
+        });
+        request.set_timeout(ARTIFACT_UPLOAD_TIMEOUT);
+        let listed = client
+            .clone()
+            .list_upstream_job_artifacts(request)
+            .await
+            .map_err(|status| {
+                format!("Could not list artifacts from step `{}`: {status}.", download.from)
+            })?
+            .into_inner()
+            .artifacts;
+        let matching: Vec<&crate::proto::UpstreamJobArtifact> = match download.name.as_ref() {
+            Some(expected) => listed
+                .iter()
+                .filter(|art| {
+                    crate::step_artifacts::artifact_matches_download_name(
+                        &art.relative_path,
+                        &art.metadata_json,
+                        expected.as_str(),
+                    )
+                })
+                .collect(),
+            None => listed.iter().collect(),
+        };
+        if matching.is_empty() {
+            return Err(match download.name.as_ref() {
+                Some(name) => format!(
+                    "Required upstream artifact `{name}` from step `{}` was not found.",
+                    download.from
+                ),
+                None => format!(
+                    "Required upstream artifacts from step `{}` were not found.",
+                    download.from
+                ),
+            });
+        }
+        let target_subdir = download.path.as_ref().map(crate::config::ArtifactTargetPath::as_str);
+        for item in matching {
+            let (meta, payload) =
+                download_upstream_step_artifact(client, job_id, lease_id, &item.public_id).await?;
+            let extracted = crate::step_artifacts::extract_downloaded_artifact(
+                workspace,
+                target_subdir,
+                &meta.relative_path,
+                &meta.metadata_json,
+                &payload,
+            )
+            .map_err(|error| {
+                format!("Failed to extract artifact `{}`: {error}.", meta.relative_path)
+            })?;
+            logs.system(&format!(
+                "downloaded artifact `{}` from step `{}` ({} bytes, {extracted} file(s))",
+                meta.relative_path,
+                download.from,
+                payload.len()
+            ))
+            .await;
+        }
+    }
+    Ok(())
+}
+
+async fn upload_step_artifacts(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    workspace: &std::path::Path,
+    step_name: &str,
+    rules: &[&crate::config::ArtifactUploadSpec],
+    logs: &crate::upload::Sender,
+) -> Result<(), String> {
+    let prepared = crate::step_artifacts::collect_step_artifacts(workspace, step_name, rules)
+        .map_err(|error| format!("Step artifact collection failed: {error}."))?;
+    if prepared.is_empty() {
+        logs.system(&format!("no files matched artifact rules for step `{step_name}`")).await;
+        return Ok(());
+    }
+    for artifact in prepared {
+        let size_bytes = u64::try_from(artifact.payload.len())
+            .unwrap_or_else(|_| unreachable!("bounded payload fits in u64"));
+        let metadata = crate::proto::UploadJobArtifactMetadata {
+            job_id,
+            lease_id,
+            kind: Some(crate::proto::ArtifactKindInput {
+                kind: Some(crate::proto::artifact_kind_input::Kind::StepArtifact(())),
+            }),
+            relative_path: artifact.relative_path.clone(),
+            size_bytes,
+            sha256: artifact.sha256.to_vec(),
+            metadata_json: artifact.metadata_json,
+            has_payload: true,
+        };
+        drop(
+            upload_job_artifact(client, metadata, Some(&artifact.payload)).await.map_err(
+                |status| format!("step artifact `{}`: {status}", artifact.relative_path),
+            )?,
+        );
+        logs.system(&format!(
+            "uploaded step artifact `{}` ({size_bytes} bytes)",
+            artifact.relative_path
+        ))
+        .await;
+    }
+    Ok(())
+}
+
 async fn execute_step(
     context: &crate::agent::Context,
+    lease_id: i64,
     runtime_env: &crate::secrets::WorkerRuntimeEnv,
     clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
@@ -3683,7 +3881,7 @@ async fn execute_step(
             None => FlakeObservation::Unknown,
         }
     };
-    let (argv, step_env, command_label, effective_timeout) = match target {
+    let (argv, step_env, command_label, effective_timeout, step_artifact_cfg) = match target {
         StepJobTarget::CiTomlStep(step_name) => {
             let step_name = step_name.as_str();
             let host_system = context.host.nix_system();
@@ -3794,7 +3992,17 @@ async fn execute_step(
             let mut argv = Vec::with_capacity(1 + invocation.args.len());
             argv.push(invocation.program);
             argv.extend(invocation.args);
-            (argv, env, format!("step {step_name}"), step_timeout)
+            let artifact_cfg =
+                if step_cfg.artifacts.is_empty() && step_cfg.download_artifacts.is_empty() {
+                    None
+                } else {
+                    Some((
+                        step_name.to_owned(),
+                        step_cfg.artifacts.clone(),
+                        step_cfg.download_artifacts.clone(),
+                    ))
+                };
+            (argv, env, format!("step {step_name}"), step_timeout, artifact_cfg)
         },
         StepJobTarget::Command(argv) => {
             let mut env = base_env;
@@ -3802,7 +4010,7 @@ async fn execute_step(
                 env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
             }
             let label = argv.join(" ");
-            (argv, env, label, context.options.job_timeout)
+            (argv, env, label, context.options.job_timeout, None)
         },
         StepJobTarget::DefaultCommand => {
             let argv = context.options.command.clone();
@@ -3811,9 +4019,19 @@ async fn execute_step(
                 env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
             }
             let label = argv.join(" ");
-            (argv, env, label, context.options.job_timeout)
+            (argv, env, label, context.options.job_timeout, None)
         },
     };
+
+    if let Some((_, _, ref downloads)) = step_artifact_cfg
+        && !downloads.is_empty()
+        && let Err(reason) =
+            download_step_artifacts(&context.client, job.id, lease_id, &source, downloads, logs)
+                .await
+    {
+        logs.system(&reason).await;
+        return (failed(None, reason), stats);
+    }
 
     logs.system(&format!("running `{command_label}`")).await;
     let started = tokio::time::Instant::now();
@@ -3831,7 +4049,7 @@ async fn execute_step(
         stats.build_duration = Some(build_elapsed);
     }
     let elapsed = elapsed_text(build_elapsed);
-    let ending = match end {
+    let mut ending = match end {
         crate::process::StepEnd::Exited { status, .. } if status.success() => {
             exited(status, &command_label, &elapsed)
         },
@@ -3853,6 +4071,47 @@ async fn execute_step(
         },
         crate::process::StepEnd::Stopped(cause) => stopped(cause, effective_timeout),
     };
+    if let Some((ref step_name, ref upload_rules, _)) = step_artifact_cfg
+        && !upload_rules.is_empty()
+    {
+        let step_succeeded = matches!(
+            ending,
+            Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
+        );
+        let step_failed = matches!(
+            ending,
+            Ending::Complete(
+                crate::proto::complete_job_request::Outcome::Failed(_)
+                    | crate::proto::complete_job_request::Outcome::TimedOut(_)
+                    | crate::proto::complete_job_request::Outcome::Crashed(_)
+            )
+        );
+        let matching_rules: Vec<&crate::config::ArtifactUploadSpec> = upload_rules
+            .iter()
+            .filter(|rule| match rule.when {
+                crate::config::StepWhenStatus::OnSuccess => step_succeeded,
+                crate::config::StepWhenStatus::OnFailure => step_failed,
+                crate::config::StepWhenStatus::Always => step_succeeded || step_failed,
+            })
+            .collect();
+        if !matching_rules.is_empty()
+            && let Err(reason) = upload_step_artifacts(
+                &context.client,
+                job.id,
+                lease_id,
+                &source,
+                step_name,
+                &matching_rules,
+                logs,
+            )
+            .await
+        {
+            logs.system(&reason).await;
+            if step_succeeded {
+                ending = failed(None, reason);
+            }
+        }
+    }
     if matches!(
         ending,
         Ending::Complete(
@@ -4105,6 +4364,7 @@ async fn execute(
         Ok(crate::proto::JobKind::Step) => {
             execute_step(
                 context,
+                assignment.lease_id,
                 &runtime_env,
                 clone_token,
                 job,
@@ -5893,6 +6153,7 @@ mod tests {
                 finished_at: None,
                 updated_at: None,
                 root_flake_has_x86_64_linux_checks,
+                public_id: None,
             }),
             lease_id,
             lease_expires_at: None,
@@ -6308,6 +6569,7 @@ mod tests {
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         let job = crate::proto::Job {
             id: 20,
@@ -6658,6 +6920,7 @@ mod tests {
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         let job = crate::proto::Job {
             id: 30,
@@ -6847,6 +7110,7 @@ command = \"true\"
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         assert!(crate::job::run_context_from_proto(&bad_run).is_err());
 
@@ -7351,6 +7615,7 @@ command = \"true\"
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         let job = crate::proto::Job {
             id: 1,

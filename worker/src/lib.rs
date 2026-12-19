@@ -7,6 +7,7 @@ pub mod nix;
 pub mod pipeline;
 pub mod secrets;
 pub mod step;
+pub mod step_artifacts;
 
 #[expect(
     clippy::pedantic,

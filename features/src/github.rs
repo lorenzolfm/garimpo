@@ -2666,6 +2666,7 @@ mod tests {
                 };
                 let run = database::queries::ci_runs::RunRecord {
                     id: database::types::RunId::try_from(42).unwrap(),
+                    public_id: "01950000-0000-7000-8000-000000000042".parse().unwrap(),
                     project_id: project.id,
                     trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
                     ref_name: database::types::GitRefName::try_from("refs/heads/main".to_owned())
@@ -2870,6 +2871,7 @@ mod tests {
         };
         let run = database::queries::ci_runs::RunRecord {
             id: database::types::RunId::try_from(7).unwrap(),
+            public_id: "01950000-0000-7000-8000-000000000007".parse().unwrap(),
             project_id: project.id,
             trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
