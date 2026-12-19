@@ -660,11 +660,17 @@ pub enum ArtifactKind {
     CorpusSummary,
     MutationReport,
     JunitReport,
+    StepArtifact,
 }
 
 impl ArtifactKind {
-    const ALL: &[Self] =
-        &[Self::Crash, Self::CorpusSummary, Self::MutationReport, Self::JunitReport];
+    const ALL: &[Self] = &[
+        Self::Crash,
+        Self::CorpusSummary,
+        Self::MutationReport,
+        Self::JunitReport,
+        Self::StepArtifact,
+    ];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -673,6 +679,7 @@ impl ArtifactKind {
             Self::CorpusSummary => "corpus_summary",
             Self::MutationReport => "mutation_report",
             Self::JunitReport => "junit_report",
+            Self::StepArtifact => "step_artifact",
         }
     }
 }

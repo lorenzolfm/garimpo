@@ -19,10 +19,12 @@ import type {
 } from "$lib/performance";
 import {
   RUNS_SHOW_MAX,
+  stepArtifactDisplayPath,
   type JobView,
   type LogChunkView,
   type LogStreamName,
   type RunView,
+  type StepArtifactView,
 } from "$lib/runs";
 import {
   PROJECT_SECRET_PLAINTEXT_BYTES_MAX,
@@ -80,6 +82,7 @@ import {
   invariant,
   isServiceError,
   projects,
+  runs,
   unary,
 } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
@@ -126,6 +129,7 @@ function runPriority(priority: RunPriority): RunView["priority"] {
 export function runView(run: Run): RunView {
   return {
     id: run.id.toString(),
+    publicId: run.publicId ?? null,
     projectId: run.projectId.toString(),
     trigger: enumName(RunTriggerEvent, run.triggerEvent),
     refName: run.refName,
@@ -146,6 +150,7 @@ export function runView(run: Run): RunView {
 export function jobView(job: Job): JobView {
   return {
     id: job.id.toString(),
+    publicId: job.publicId ?? null,
     name: job.name,
     kind: enumName(JobKind, job.kind),
     state: enumName(JobState, job.state),
@@ -1250,6 +1255,73 @@ export async function deleteProjectSecret(
     },
     { metadata: authMetadata(token) },
   );
+}
+
+type ParsedStepArtifactMetadata = {
+  artifactName: string | null;
+  stepName: string | null;
+};
+
+function parseStepArtifactMetadata(metadataJson: string): ParsedStepArtifactMetadata {
+  try {
+    const parsed: unknown = JSON.parse(metadataJson);
+    if (parsed !== null && typeof parsed === "object") {
+      const record = parsed as Record<string, unknown>;
+      const artifactName =
+        typeof record.artifact_name === "string" && record.artifact_name.trim().length > 0
+          ? record.artifact_name.trim()
+          : null;
+      const stepName =
+        typeof record.step_name === "string" && record.step_name.trim().length > 0
+          ? record.step_name.trim()
+          : null;
+      return { artifactName, stepName };
+    }
+  } catch {
+    return { artifactName: null, stepName: null };
+  }
+  return { artifactName: null, stepName: null };
+}
+
+function artifactSizeToNumber(sizeBytes: bigint): number {
+  if (sizeBytes < 0n || sizeBytes > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new InvalidResponseError(`artifact size_bytes out of range: ${sizeBytes.toString()}`);
+  }
+  return Number(sizeBytes);
+}
+
+export async function listRunStepArtifacts(
+  runPublicId: string,
+  jobs: readonly JobView[],
+): Promise<StepArtifactView[]> {
+  const client = runs();
+  const response = await unary(client, client.listArtifacts, {
+    runPublicId,
+    kind: { kind: { oneofKind: "stepArtifact", stepArtifact: {} } },
+    unacknowledgedOnly: false,
+  });
+  const jobsByPublicId = new Map<string, JobView>();
+  for (const job of jobs) {
+    if (job.publicId) {
+      jobsByPublicId.set(job.publicId, job);
+    }
+  }
+  return response.artifacts.map((artifact) => {
+    const job = jobsByPublicId.get(artifact.jobPublicId) ?? null;
+    const meta = parseStepArtifactMetadata(artifact.metadataJson);
+    const jobName = job?.name ?? meta.stepName ?? artifact.jobPublicId;
+    return {
+      publicId: artifact.publicId,
+      jobId: job?.id ?? null,
+      jobPublicId: artifact.jobPublicId,
+      jobName,
+      relativePath: artifact.relativePath,
+      displayPath: stepArtifactDisplayPath(artifact.relativePath, jobName),
+      artifactName: meta.artifactName,
+      sizeBytes: artifactSizeToNumber(artifact.sizeBytes),
+      createdAt: iso(artifact.createdAt),
+    };
+  });
 }
 
 function webhookDeliveryStatusName(status: WebhookDeliveryStatus): WebhookDeliveryStatusName {

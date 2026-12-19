@@ -573,6 +573,142 @@ pub async fn record_job_artifact_for_lease(
     Ok(RecordJobArtifactOutcome::Created(Box::new(created)))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListUpstreamStepArtifactsOutcome {
+    Listed { job_name: crate::types::JobName, artifacts: Vec<JobArtifactRow> },
+    StaleLease,
+    NotInDependsOn,
+    UpstreamJobNotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetUpstreamStepArtifactPayloadOutcome {
+    Found {
+        job_name: crate::types::JobName,
+        artifact: Box<JobArtifactRow>,
+        payload: Option<Vec<u8>>,
+    },
+    StaleLease,
+    NotFound,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct LeaseJobContextRow {
+    run_id: crate::types::RunId,
+    depends_on: Vec<Option<String>>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct UpstreamJobRow {
+    id: crate::types::JobId,
+    run_id: crate::types::RunId,
+    name: crate::types::JobName,
+}
+
+pub async fn list_upstream_step_artifacts_for_lease(
+    connection: &mut crate::ReadConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    lease_id: crate::types::LeaseId,
+    job_id: crate::types::JobId,
+    upstream_job_name: &crate::types::JobName,
+) -> Result<ListUpstreamStepArtifactsOutcome, crate::Error> {
+    let now = connection.now();
+    let active_states = [
+        crate::types::JobState::Leased,
+        crate::types::JobState::Running,
+        crate::types::JobState::Stopping,
+    ];
+    let current: Option<LeaseJobContextRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+        .filter(crate::schema::jobs::lease_id.eq(lease_id))
+        .filter(crate::schema::jobs::state.eq_any(active_states))
+        .filter(crate::schema::jobs::lease_expires_at.gt(now))
+        .select(LeaseJobContextRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(current) = current else {
+        return Ok(ListUpstreamStepArtifactsOutcome::StaleLease);
+    };
+    if !current.depends_on.iter().flatten().any(|dep| dep.as_str() == upstream_job_name.as_str()) {
+        return Ok(ListUpstreamStepArtifactsOutcome::NotInDependsOn);
+    }
+    let upstream: Option<UpstreamJobRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq(current.run_id))
+        .filter(crate::schema::jobs::name.eq(upstream_job_name))
+        .select(UpstreamJobRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(upstream) = upstream else {
+        return Ok(ListUpstreamStepArtifactsOutcome::UpstreamJobNotFound);
+    };
+    let artifacts = crate::schema::job_artifacts::table
+        .filter(crate::schema::job_artifacts::job_id.eq(upstream.id))
+        .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::StepArtifact))
+        .order(crate::schema::job_artifacts::id.asc())
+        .select(JobArtifactRow::as_select())
+        .load_up_to(connection, ARTIFACTS_PER_QUERY_MAX_NZ)
+        .await?;
+    Ok(ListUpstreamStepArtifactsOutcome::Listed { job_name: upstream.name, artifacts })
+}
+
+pub async fn get_upstream_step_artifact_payload_for_lease(
+    connection: &mut crate::ReadConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    lease_id: crate::types::LeaseId,
+    job_id: crate::types::JobId,
+    artifact_public_id: crate::types::Uuidv7,
+) -> Result<GetUpstreamStepArtifactPayloadOutcome, crate::Error> {
+    let now = connection.now();
+    let active_states = [
+        crate::types::JobState::Leased,
+        crate::types::JobState::Running,
+        crate::types::JobState::Stopping,
+    ];
+    let current: Option<LeaseJobContextRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+        .filter(crate::schema::jobs::lease_id.eq(lease_id))
+        .filter(crate::schema::jobs::state.eq_any(active_states))
+        .filter(crate::schema::jobs::lease_expires_at.gt(now))
+        .select(LeaseJobContextRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(current) = current else {
+        return Ok(GetUpstreamStepArtifactPayloadOutcome::StaleLease);
+    };
+    let artifact: Option<JobArtifactRow> = crate::schema::job_artifacts::table
+        .filter(crate::schema::job_artifacts::public_id.eq(artifact_public_id))
+        .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::StepArtifact))
+        .select(JobArtifactRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(artifact) = artifact else {
+        return Ok(GetUpstreamStepArtifactPayloadOutcome::NotFound);
+    };
+    let upstream: Option<UpstreamJobRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(artifact.job_id))
+        .select(UpstreamJobRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(upstream) = upstream else {
+        return Ok(GetUpstreamStepArtifactPayloadOutcome::NotFound);
+    };
+    if upstream.run_id != current.run_id
+        || !current.depends_on.iter().flatten().any(|dep| dep.as_str() == upstream.name.as_str())
+    {
+        return Ok(GetUpstreamStepArtifactPayloadOutcome::NotFound);
+    }
+    let payload = artifact_payload(connection, &artifact).await?;
+    Ok(GetUpstreamStepArtifactPayloadOutcome::Found {
+        job_name: upstream.name,
+        artifact: Box::new(artifact),
+        payload,
+    })
+}
+
 pub async fn get_artifact_with_payload(
     connection: &mut crate::ReadConnection<'_>,
     public_id: crate::types::Uuidv7,
@@ -888,6 +1024,7 @@ pub async fn list_retention_artifacts(
             crate::schema::job_artifacts::kind
                 .eq(crate::types::ArtifactKind::MutationReport)
                 .or(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::JunitReport))
+                .or(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::StepArtifact))
                 .or(crate::schema::job_artifacts::kind
                     .eq(crate::types::ArtifactKind::Crash)
                     .and(crate::schema::job_artifacts::acknowledged_at.is_not_null())),

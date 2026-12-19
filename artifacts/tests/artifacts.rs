@@ -1640,3 +1640,41 @@ Test unit written to /work/crashes/crash-bbb22222
     assert!(clean_report.completed);
     assert_eq!(clean_report.stack_frames, Vec::<String>::new());
 }
+
+#[test]
+fn step_artifacts_expire_by_age_and_evict_under_storage_budget() {
+    let now = timestamp(2026, time::Month::December, 18, 12).unwrap();
+    let expired = artifacts::retention::ArtifactRecord {
+        path: artifacts::layout::RelativePath::parse("step-artifacts/build/old.txt").unwrap(),
+        kind: artifacts::retention::ArtifactKind::StepArtifact,
+        created_at: now - time::Duration::days(31),
+        size_bytes: 500,
+    };
+    let fresh_old = artifacts::retention::ArtifactRecord {
+        path: artifacts::layout::RelativePath::parse("step-artifacts/build/mid.txt").unwrap(),
+        kind: artifacts::retention::ArtifactKind::StepArtifact,
+        created_at: now - time::Duration::days(5),
+        size_bytes: 600,
+    };
+    let fresh_new = artifacts::retention::ArtifactRecord {
+        path: artifacts::layout::RelativePath::parse("step-artifacts/build/new.txt").unwrap(),
+        kind: artifacts::retention::ArtifactKind::StepArtifact,
+        created_at: now - time::Duration::days(1),
+        size_bytes: 400,
+    };
+
+    let policy = artifacts::retention::RetentionPolicy {
+        max_total_bytes: Some(500),
+        ..artifacts::retention::RetentionPolicy::default()
+    };
+    let plan = artifacts::retention::plan_pruning(
+        &[expired.clone(), fresh_old.clone(), fresh_new.clone()],
+        now,
+        policy,
+    );
+    assert_eq!(plan.paths(), vec![&fresh_old.path, &expired.path]);
+    assert_eq!(plan.prune[0].reason, artifacts::retention::PruneReason::StorageBudgetExceeded);
+    assert_eq!(plan.prune[1].reason, artifacts::retention::PruneReason::Expired);
+    assert_eq!(plan.kept_bytes, 400);
+    assert_eq!(plan.reclaimed_bytes, 1_100);
+}

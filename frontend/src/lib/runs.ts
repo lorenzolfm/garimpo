@@ -3,6 +3,7 @@ import { formatDuration as formatDurationSeconds, formatTimestamp } from "$lib/f
 
 export type RunView = {
   id: string;
+  publicId?: string | null;
   projectId: string;
   trigger: string;
   priority: "high" | "normal" | "low" | null;
@@ -19,6 +20,7 @@ export type RunView = {
 
 export type JobView = {
   id: string;
+  publicId?: string | null;
   name: string;
   kind: string;
   state: string;
@@ -318,4 +320,52 @@ export function formatDuration(startIso: string | null, endIso: string | null, n
   }
   const totalSeconds = Math.max(0, Math.floor((endMs - startMs) / 1000));
   return formatDurationSeconds(totalSeconds);
+}
+
+export type StepArtifactView = {
+  publicId: string;
+  jobId: string | null;
+  jobPublicId: string;
+  jobName: string;
+  relativePath: string;
+  displayPath: string;
+  artifactName: string | null;
+  sizeBytes: number;
+  createdAt: string | null;
+};
+
+export type StepArtifactJobGroup = {
+  jobId: string | null;
+  jobPublicId: string;
+  jobName: string;
+  artifacts: StepArtifactView[];
+};
+
+export function stepArtifactDisplayPath(relativePath: string, jobName: string): string {
+  const prefix = `step-artifacts/${jobName}/`;
+  if (relativePath.startsWith(prefix) && relativePath.length > prefix.length) {
+    return relativePath.slice(prefix.length);
+  }
+  return relativePath;
+}
+
+export function groupStepArtifactsByJob(
+  artifacts: readonly StepArtifactView[],
+): StepArtifactJobGroup[] {
+  const groups = new Map<string, StepArtifactJobGroup>();
+  for (const artifact of artifacts) {
+    const key = artifact.jobPublicId || artifact.jobName;
+    const existing = groups.get(key);
+    if (existing !== undefined) {
+      existing.artifacts.push(artifact);
+    } else {
+      groups.set(key, {
+        jobId: artifact.jobId,
+        jobPublicId: artifact.jobPublicId,
+        jobName: artifact.jobName,
+        artifacts: [artifact],
+      });
+    }
+  }
+  return Array.from(groups.values());
 }
