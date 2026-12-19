@@ -280,6 +280,10 @@ async fn finish_revoke(
                     })
                     .collect();
             crate::github::enqueue_run_check_run_reports(connection, &run_reports).await?;
+            let terminated_run_ids: Vec<database::types::RunId> =
+                terminated_runs.iter().map(|terminated_run| terminated_run.run_id).collect();
+            crate::notifications::enqueue_runs_notifications(connection, &terminated_run_ids)
+                .await?;
             let events =
                 crate::metrics::resolve_terminated_events(connection, &terminated_jobs).await?;
             Ok((database::queries::ci_workers::RevokeWorkerOutcome::Revoked(*worker), events))

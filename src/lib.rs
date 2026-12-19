@@ -4,6 +4,7 @@ pub mod crons;
 pub mod github;
 pub mod messages;
 pub mod metrics;
+pub mod notifications;
 pub mod outbox;
 pub mod reaper;
 pub mod sentinel;

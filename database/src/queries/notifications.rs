@@ -1,0 +1,743 @@
+use crate::Run as _;
+use diesel::BoolExpressionMethods as _;
+use diesel::ExpressionMethods as _;
+use diesel::QueryDsl as _;
+use diesel::SelectableHelper as _;
+
+pub const CHANNELS_PER_PROJECT_MAX: u16 = 20;
+const FAILED_JOBS_PER_RUN_MAX: u16 = 256;
+
+const _: () = assert!(CHANNELS_PER_PROJECT_MAX >= 1);
+const _: () = assert!(FAILED_JOBS_PER_RUN_MAX >= 1);
+
+#[expect(clippy::struct_excessive_bools, reason = "maps directly to SQL boolean columns")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationChannelMeta {
+    pub id: crate::types::NotificationChannelId,
+    pub project_id: crate::types::ProjectId,
+    pub name: crate::types::notifications::NotificationChannelName,
+    pub kind: crate::types::notifications::NotificationChannelKind,
+    pub target_preview: crate::types::notifications::TargetPreview,
+    pub telegram_chat_id: Option<crate::types::notifications::TelegramChatId>,
+    pub has_signing_secret: bool,
+    pub enabled: bool,
+    pub notify_on_failure: bool,
+    pub notify_on_recovery: bool,
+    pub notify_on_fuzz_crash: bool,
+    pub branch_pattern: Option<crate::types::ci::BranchPattern>,
+    pub trigger_events: Vec<crate::types::RunTriggerEvent>,
+    pub last_delivery_at: Option<time::OffsetDateTime>,
+    pub last_delivery_status: Option<crate::types::notifications::NotificationDeliveryStatus>,
+    pub last_delivery_http_status: Option<i16>,
+    pub last_delivery_error: Option<String>,
+    pub created_at: time::OffsetDateTime,
+    pub updated_at: time::OffsetDateTime,
+}
+
+#[expect(clippy::struct_excessive_bools, reason = "maps directly to SQL boolean columns")]
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(
+    table_name = crate::schema::project_notification_channels,
+    check_for_backend(diesel::pg::Pg)
+)]
+struct NotificationChannelMetaRow {
+    id: crate::types::NotificationChannelId,
+    project_id: crate::types::ProjectId,
+    name: crate::types::notifications::NotificationChannelName,
+    kind: crate::types::notifications::NotificationChannelKind,
+    target_preview: crate::types::notifications::TargetPreview,
+    telegram_chat_id: Option<crate::types::notifications::TelegramChatId>,
+    has_signing_secret: bool,
+    enabled: bool,
+    notify_on_failure: bool,
+    notify_on_recovery: bool,
+    notify_on_fuzz_crash: bool,
+    branch_pattern: Option<crate::types::ci::BranchPattern>,
+    trigger_events: Vec<Option<crate::types::RunTriggerEvent>>,
+    last_delivery_at: Option<time::OffsetDateTime>,
+    last_delivery_status: Option<crate::types::notifications::NotificationDeliveryStatus>,
+    last_delivery_http_status: Option<i16>,
+    last_delivery_error: Option<String>,
+    created_at: time::OffsetDateTime,
+    updated_at: time::OffsetDateTime,
+}
+
+impl From<NotificationChannelMetaRow> for NotificationChannelMeta {
+    fn from(row: NotificationChannelMetaRow) -> Self {
+        let trigger_events: Vec<crate::types::RunTriggerEvent> =
+            row.trigger_events.into_iter().flatten().collect();
+        Self {
+            id: row.id,
+            project_id: row.project_id,
+            name: row.name,
+            kind: row.kind,
+            target_preview: row.target_preview,
+            telegram_chat_id: row.telegram_chat_id,
+            has_signing_secret: row.has_signing_secret,
+            enabled: row.enabled,
+            notify_on_failure: row.notify_on_failure,
+            notify_on_recovery: row.notify_on_recovery,
+            notify_on_fuzz_crash: row.notify_on_fuzz_crash,
+            branch_pattern: row.branch_pattern,
+            trigger_events,
+            last_delivery_at: row.last_delivery_at,
+            last_delivery_status: row.last_delivery_status,
+            last_delivery_http_status: row.last_delivery_http_status,
+            last_delivery_error: row.last_delivery_error,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredNotificationChannel {
+    pub meta: NotificationChannelMeta,
+    pub target_ciphertext: crate::types::SealedBytea<seal::Sensitive>,
+    pub secret_ciphertext: Option<crate::types::SealedBytea<seal::Sensitive>>,
+}
+
+#[expect(clippy::struct_excessive_bools, reason = "maps directly to SQL boolean columns")]
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(
+    table_name = crate::schema::project_notification_channels,
+    check_for_backend(diesel::pg::Pg)
+)]
+struct StoredNotificationChannelRow {
+    id: crate::types::NotificationChannelId,
+    project_id: crate::types::ProjectId,
+    name: crate::types::notifications::NotificationChannelName,
+    kind: crate::types::notifications::NotificationChannelKind,
+    target_ciphertext: crate::types::SealedBytea<seal::Sensitive>,
+    target_preview: crate::types::notifications::TargetPreview,
+    telegram_chat_id: Option<crate::types::notifications::TelegramChatId>,
+    secret_ciphertext: Option<crate::types::SealedBytea<seal::Sensitive>>,
+    has_signing_secret: bool,
+    enabled: bool,
+    notify_on_failure: bool,
+    notify_on_recovery: bool,
+    notify_on_fuzz_crash: bool,
+    branch_pattern: Option<crate::types::ci::BranchPattern>,
+    trigger_events: Vec<Option<crate::types::RunTriggerEvent>>,
+    last_delivery_at: Option<time::OffsetDateTime>,
+    last_delivery_status: Option<crate::types::notifications::NotificationDeliveryStatus>,
+    last_delivery_http_status: Option<i16>,
+    last_delivery_error: Option<String>,
+    created_at: time::OffsetDateTime,
+    updated_at: time::OffsetDateTime,
+}
+
+impl From<StoredNotificationChannelRow> for StoredNotificationChannel {
+    fn from(row: StoredNotificationChannelRow) -> Self {
+        let trigger_events: Vec<crate::types::RunTriggerEvent> =
+            row.trigger_events.into_iter().flatten().collect();
+        Self {
+            meta: NotificationChannelMeta {
+                id: row.id,
+                project_id: row.project_id,
+                name: row.name,
+                kind: row.kind,
+                target_preview: row.target_preview,
+                telegram_chat_id: row.telegram_chat_id,
+                has_signing_secret: row.has_signing_secret,
+                enabled: row.enabled,
+                notify_on_failure: row.notify_on_failure,
+                notify_on_recovery: row.notify_on_recovery,
+                notify_on_fuzz_crash: row.notify_on_fuzz_crash,
+                branch_pattern: row.branch_pattern,
+                trigger_events,
+                last_delivery_at: row.last_delivery_at,
+                last_delivery_status: row.last_delivery_status,
+                last_delivery_http_status: row.last_delivery_http_status,
+                last_delivery_error: row.last_delivery_error,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            },
+            target_ciphertext: row.target_ciphertext,
+            secret_ciphertext: row.secret_ciphertext,
+        }
+    }
+}
+
+#[expect(clippy::struct_excessive_bools, reason = "maps directly to SQL boolean columns")]
+#[derive(Debug, Clone)]
+pub struct CreateNotificationChannelInput {
+    pub project_id: crate::types::ProjectId,
+    pub name: crate::types::notifications::NotificationChannelName,
+    pub kind: crate::types::notifications::NotificationChannelKind,
+    pub target_ciphertext: crate::types::SealedBytea<seal::Sensitive>,
+    pub target_preview: crate::types::notifications::TargetPreview,
+    pub telegram_chat_id: Option<crate::types::notifications::TelegramChatId>,
+    pub secret_ciphertext: Option<crate::types::SealedBytea<seal::Sensitive>>,
+    pub enabled: bool,
+    pub notify_on_failure: bool,
+    pub notify_on_recovery: bool,
+    pub notify_on_fuzz_crash: bool,
+    pub branch_pattern: Option<crate::types::ci::BranchPattern>,
+    pub trigger_events: Vec<crate::types::RunTriggerEvent>,
+}
+
+#[derive(Debug, Clone)]
+pub enum SigningSecretUpdate {
+    Keep,
+    Clear,
+    Replace(crate::types::SealedBytea<seal::Sensitive>),
+}
+
+#[derive(Debug, Clone)]
+pub struct TargetRotation {
+    pub target_ciphertext: crate::types::SealedBytea<seal::Sensitive>,
+    pub target_preview: crate::types::notifications::TargetPreview,
+}
+
+#[expect(clippy::struct_excessive_bools, reason = "maps directly to SQL boolean columns")]
+#[derive(Debug, Clone)]
+pub struct UpdateNotificationChannelInput {
+    pub project_id: crate::types::ProjectId,
+    pub channel_id: crate::types::NotificationChannelId,
+    pub name: crate::types::notifications::NotificationChannelName,
+    pub target_rotation: Option<TargetRotation>,
+    pub telegram_chat_id: Option<crate::types::notifications::TelegramChatId>,
+    pub target_preview_override: Option<crate::types::notifications::TargetPreview>,
+    pub signing_secret: SigningSecretUpdate,
+    pub enabled: bool,
+    pub notify_on_failure: bool,
+    pub notify_on_recovery: bool,
+    pub notify_on_fuzz_crash: bool,
+    pub branch_pattern: Option<crate::types::ci::BranchPattern>,
+    pub trigger_events: Vec<crate::types::RunTriggerEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ListNotificationChannelsOutcome {
+    Listed(Vec<NotificationChannelMeta>),
+    ProjectNotFound,
+}
+
+#[expect(clippy::large_enum_variant, reason = "Created is the common path")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum CreateNotificationChannelOutcome {
+    Created(NotificationChannelMeta),
+    AlreadyExists,
+    ProjectNotFound,
+    LimitReached,
+}
+
+#[expect(clippy::large_enum_variant, reason = "Updated is the common path")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum UpdateNotificationChannelOutcome {
+    Updated(NotificationChannelMeta),
+    AlreadyExists,
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum DeleteNotificationChannelOutcome {
+    Deleted,
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+#[must_use]
+pub enum GetStoredNotificationChannelOutcome {
+    Found(Box<StoredNotificationChannel>),
+    NotFound,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum RecordNotificationDeliveryOutcome {
+    Recorded,
+    NotFound,
+}
+
+fn dedup_trigger_events(
+    events: &[crate::types::RunTriggerEvent],
+) -> Vec<Option<crate::types::RunTriggerEvent>> {
+    let mut unique = Vec::with_capacity(events.len());
+    for &event in events {
+        if !unique.contains(&event) {
+            unique.push(event);
+        }
+    }
+    unique.into_iter().map(Some).collect()
+}
+
+pub async fn list_project_notification_channels(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<ListNotificationChannelsOutcome, crate::Error> {
+    assert!(*project_id > 0);
+    let exists: Option<crate::types::ProjectId> = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(project_id))
+        .select(crate::schema::projects::id)
+        .load_at_most_one(connection)
+        .await?;
+    if exists.is_none() {
+        return Ok(ListNotificationChannelsOutcome::ProjectNotFound);
+    }
+    let rows: Vec<NotificationChannelMetaRow> = crate::schema::project_notification_channels::table
+        .filter(crate::schema::project_notification_channels::project_id.eq(project_id))
+        .select(NotificationChannelMetaRow::as_select())
+        .order((
+            crate::schema::project_notification_channels::name.asc(),
+            crate::schema::project_notification_channels::id.asc(),
+        ))
+        .load_at_most(connection, CHANNELS_PER_PROJECT_MAX)
+        .await?;
+    assert!(rows.len() <= usize::from(CHANNELS_PER_PROJECT_MAX));
+    Ok(ListNotificationChannelsOutcome::Listed(
+        rows.into_iter().map(NotificationChannelMeta::from).collect(),
+    ))
+}
+
+pub async fn list_enabled_notification_channels_for_project(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Vec<NotificationChannelMeta>, crate::Error> {
+    assert!(*project_id > 0);
+    let rows: Vec<NotificationChannelMetaRow> = crate::schema::project_notification_channels::table
+        .filter(crate::schema::project_notification_channels::project_id.eq(project_id))
+        .filter(crate::schema::project_notification_channels::enabled.eq(true))
+        .select(NotificationChannelMetaRow::as_select())
+        .order(crate::schema::project_notification_channels::id.asc())
+        .load_at_most(connection, CHANNELS_PER_PROJECT_MAX)
+        .await?;
+    assert!(rows.len() <= usize::from(CHANNELS_PER_PROJECT_MAX));
+    Ok(rows.into_iter().map(NotificationChannelMeta::from).collect())
+}
+
+pub async fn get_stored_notification_channel(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    channel_id: crate::types::NotificationChannelId,
+) -> Result<GetStoredNotificationChannelOutcome, crate::Error> {
+    assert!(*project_id > 0);
+    assert!(*channel_id > 0);
+    let row: Option<StoredNotificationChannelRow> =
+        crate::schema::project_notification_channels::table
+            .filter(crate::schema::project_notification_channels::project_id.eq(project_id))
+            .filter(crate::schema::project_notification_channels::id.eq(channel_id))
+            .select(StoredNotificationChannelRow::as_select())
+            .load_at_most_one(connection)
+            .await?;
+    match row {
+        Some(row) => Ok(GetStoredNotificationChannelOutcome::Found(Box::new(row.into()))),
+        None => Ok(GetStoredNotificationChannelOutcome::NotFound),
+    }
+}
+
+pub async fn get_stored_notification_channel_by_id(
+    connection: &mut crate::ReadConnection<'_>,
+    channel_id: crate::types::NotificationChannelId,
+) -> Result<GetStoredNotificationChannelOutcome, crate::Error> {
+    assert!(*channel_id > 0);
+    let row: Option<StoredNotificationChannelRow> =
+        crate::schema::project_notification_channels::table
+            .filter(crate::schema::project_notification_channels::id.eq(channel_id))
+            .select(StoredNotificationChannelRow::as_select())
+            .load_at_most_one(connection)
+            .await?;
+    match row {
+        Some(row) => Ok(GetStoredNotificationChannelOutcome::Found(Box::new(row.into()))),
+        None => Ok(GetStoredNotificationChannelOutcome::NotFound),
+    }
+}
+
+pub async fn create_project_notification_channel(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &CreateNotificationChannelInput,
+) -> Result<CreateNotificationChannelOutcome, crate::Error> {
+    assert!(*input.project_id > 0);
+    assert!(input.notify_on_failure || input.notify_on_recovery || input.notify_on_fuzz_crash);
+    let now = connection.now();
+    let exists: Option<crate::types::ProjectId> = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(input.project_id))
+        .select(crate::schema::projects::id)
+        .load_at_most_one(connection)
+        .await?;
+    if exists.is_none() {
+        return Ok(CreateNotificationChannelOutcome::ProjectNotFound);
+    }
+    let existing_name: Option<crate::types::NotificationChannelId> =
+        crate::schema::project_notification_channels::table
+            .filter(crate::schema::project_notification_channels::project_id.eq(input.project_id))
+            .filter(crate::schema::project_notification_channels::name.eq(&input.name))
+            .select(crate::schema::project_notification_channels::id)
+            .load_at_most_one(connection)
+            .await?;
+    if existing_name.is_some() {
+        return Ok(CreateNotificationChannelOutcome::AlreadyExists);
+    }
+    let count: i64 = crate::schema::project_notification_channels::table
+        .filter(crate::schema::project_notification_channels::project_id.eq(input.project_id))
+        .count()
+        .load_one(connection)
+        .await?;
+    if count >= i64::from(CHANNELS_PER_PROJECT_MAX) {
+        return Ok(CreateNotificationChannelOutcome::LimitReached);
+    }
+    let trigger_events = dedup_trigger_events(&input.trigger_events);
+    let has_signing_secret = input.secret_ciphertext.is_some();
+    let created: Option<NotificationChannelMetaRow> =
+        diesel::insert_into(crate::schema::project_notification_channels::table)
+            .values((
+                crate::schema::project_notification_channels::project_id.eq(input.project_id),
+                crate::schema::project_notification_channels::name.eq(&input.name),
+                crate::schema::project_notification_channels::kind.eq(input.kind),
+                crate::schema::project_notification_channels::target_ciphertext
+                    .eq(&input.target_ciphertext),
+                crate::schema::project_notification_channels::target_preview
+                    .eq(&input.target_preview),
+                crate::schema::project_notification_channels::telegram_chat_id
+                    .eq(&input.telegram_chat_id),
+                crate::schema::project_notification_channels::secret_ciphertext
+                    .eq(&input.secret_ciphertext),
+                crate::schema::project_notification_channels::has_signing_secret
+                    .eq(has_signing_secret),
+                crate::schema::project_notification_channels::enabled.eq(input.enabled),
+                crate::schema::project_notification_channels::notify_on_failure
+                    .eq(input.notify_on_failure),
+                crate::schema::project_notification_channels::notify_on_recovery
+                    .eq(input.notify_on_recovery),
+                crate::schema::project_notification_channels::notify_on_fuzz_crash
+                    .eq(input.notify_on_fuzz_crash),
+                crate::schema::project_notification_channels::branch_pattern
+                    .eq(&input.branch_pattern),
+                crate::schema::project_notification_channels::trigger_events.eq(&trigger_events),
+                crate::schema::project_notification_channels::created_at.eq(now),
+                crate::schema::project_notification_channels::updated_at.eq(now),
+            ))
+            .on_conflict((
+                crate::schema::project_notification_channels::project_id,
+                crate::schema::project_notification_channels::name,
+            ))
+            .do_nothing()
+            .returning(NotificationChannelMetaRow::as_select())
+            .get_at_most_one(connection)
+            .await?;
+    match created {
+        Some(row) => Ok(CreateNotificationChannelOutcome::Created(row.into())),
+        None => Ok(CreateNotificationChannelOutcome::AlreadyExists),
+    }
+}
+
+pub async fn update_project_notification_channel(
+    connection: &mut crate::WriteConnection<'_>,
+    input: &UpdateNotificationChannelInput,
+) -> Result<UpdateNotificationChannelOutcome, crate::Error> {
+    assert!(*input.project_id > 0);
+    assert!(*input.channel_id > 0);
+    assert!(input.notify_on_failure || input.notify_on_recovery || input.notify_on_fuzz_crash);
+    let existing: Option<StoredNotificationChannelRow> =
+        crate::schema::project_notification_channels::table
+            .filter(crate::schema::project_notification_channels::project_id.eq(input.project_id))
+            .filter(crate::schema::project_notification_channels::id.eq(input.channel_id))
+            .select(StoredNotificationChannelRow::as_select())
+            .load_at_most_one(connection)
+            .await?;
+    let Some(existing) = existing else {
+        return Ok(UpdateNotificationChannelOutcome::NotFound);
+    };
+    if existing.name != input.name {
+        let conflict: Option<crate::types::NotificationChannelId> =
+            crate::schema::project_notification_channels::table
+                .filter(
+                    crate::schema::project_notification_channels::project_id.eq(input.project_id),
+                )
+                .filter(crate::schema::project_notification_channels::name.eq(&input.name))
+                .filter(crate::schema::project_notification_channels::id.ne(input.channel_id))
+                .select(crate::schema::project_notification_channels::id)
+                .load_at_most_one(connection)
+                .await?;
+        if conflict.is_some() {
+            return Ok(UpdateNotificationChannelOutcome::AlreadyExists);
+        }
+    }
+    let now = connection.now();
+    let (target_ciphertext, target_preview) = match &input.target_rotation {
+        Some(rotated) => (rotated.target_ciphertext.clone(), rotated.target_preview.clone()),
+        None => (
+            existing.target_ciphertext,
+            input.target_preview_override.clone().unwrap_or(existing.target_preview),
+        ),
+    };
+    let telegram_chat_id = match existing.kind {
+        crate::types::notifications::NotificationChannelKind::Telegram => {
+            input.telegram_chat_id.clone().or(existing.telegram_chat_id)
+        },
+        crate::types::notifications::NotificationChannelKind::Webhook => None,
+    };
+    let secret_ciphertext = match existing.kind {
+        crate::types::notifications::NotificationChannelKind::Telegram => None,
+        crate::types::notifications::NotificationChannelKind::Webhook => {
+            match &input.signing_secret {
+                SigningSecretUpdate::Keep => existing.secret_ciphertext,
+                SigningSecretUpdate::Clear => None,
+                SigningSecretUpdate::Replace(sealed) => Some(sealed.clone()),
+            }
+        },
+    };
+    let has_signing_secret = secret_ciphertext.is_some();
+    let trigger_events = dedup_trigger_events(&input.trigger_events);
+    let updated: Option<NotificationChannelMetaRow> = diesel::update(
+        crate::schema::project_notification_channels::table
+            .filter(crate::schema::project_notification_channels::project_id.eq(input.project_id))
+            .filter(crate::schema::project_notification_channels::id.eq(input.channel_id)),
+    )
+    .set((
+        crate::schema::project_notification_channels::name.eq(&input.name),
+        crate::schema::project_notification_channels::target_ciphertext.eq(&target_ciphertext),
+        crate::schema::project_notification_channels::target_preview.eq(&target_preview),
+        crate::schema::project_notification_channels::telegram_chat_id.eq(&telegram_chat_id),
+        crate::schema::project_notification_channels::secret_ciphertext.eq(&secret_ciphertext),
+        crate::schema::project_notification_channels::has_signing_secret.eq(has_signing_secret),
+        crate::schema::project_notification_channels::enabled.eq(input.enabled),
+        crate::schema::project_notification_channels::notify_on_failure.eq(input.notify_on_failure),
+        crate::schema::project_notification_channels::notify_on_recovery
+            .eq(input.notify_on_recovery),
+        crate::schema::project_notification_channels::notify_on_fuzz_crash
+            .eq(input.notify_on_fuzz_crash),
+        crate::schema::project_notification_channels::branch_pattern.eq(&input.branch_pattern),
+        crate::schema::project_notification_channels::trigger_events.eq(&trigger_events),
+        crate::schema::project_notification_channels::updated_at.eq(now),
+    ))
+    .returning(NotificationChannelMetaRow::as_select())
+    .get_at_most_one(connection)
+    .await?;
+    match updated {
+        Some(row) => Ok(UpdateNotificationChannelOutcome::Updated(row.into())),
+        None => Ok(UpdateNotificationChannelOutcome::NotFound),
+    }
+}
+
+pub async fn delete_project_notification_channel(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    channel_id: crate::types::NotificationChannelId,
+) -> Result<DeleteNotificationChannelOutcome, crate::Error> {
+    assert!(*project_id > 0);
+    assert!(*channel_id > 0);
+    let deleted = diesel::delete(
+        crate::schema::project_notification_channels::table
+            .filter(crate::schema::project_notification_channels::project_id.eq(project_id))
+            .filter(crate::schema::project_notification_channels::id.eq(channel_id)),
+    )
+    .execute_at_most_one(connection)
+    .await?;
+    if deleted {
+        Ok(DeleteNotificationChannelOutcome::Deleted)
+    } else {
+        Ok(DeleteNotificationChannelOutcome::NotFound)
+    }
+}
+
+fn sanitize_delivery_error(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() && ch != '\t' && ch != '\n' { ' ' } else { ch })
+        .collect();
+    crate::queries::cut(cleaned.trim(), crate::types::notifications::DELIVERY_ERROR_LEN_MAX)
+}
+
+pub async fn record_notification_delivery(
+    connection: &mut crate::WriteConnection<'_>,
+    channel_id: crate::types::NotificationChannelId,
+    status: crate::types::notifications::NotificationDeliveryStatus,
+    http_status: Option<i16>,
+    error_message: Option<&str>,
+) -> Result<RecordNotificationDeliveryOutcome, crate::Error> {
+    assert!(*channel_id > 0);
+    if let Some(code) = http_status {
+        assert!((100..=599).contains(&code), "invalid HTTP status code {code}");
+    }
+    let now = connection.now();
+    let error_text = error_message.map(sanitize_delivery_error);
+    let updated = diesel::update(
+        crate::schema::project_notification_channels::table
+            .filter(crate::schema::project_notification_channels::id.eq(channel_id)),
+    )
+    .set((
+        crate::schema::project_notification_channels::last_delivery_at.eq(Some(now)),
+        crate::schema::project_notification_channels::last_delivery_status.eq(Some(status)),
+        crate::schema::project_notification_channels::last_delivery_http_status.eq(http_status),
+        crate::schema::project_notification_channels::last_delivery_error.eq(error_text),
+    ))
+    .execute_at_most_one(connection)
+    .await?;
+    if updated {
+        Ok(RecordNotificationDeliveryOutcome::Recorded)
+    } else {
+        Ok(RecordNotificationDeliveryOutcome::NotFound)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunNotificationContext {
+    pub run_id: crate::types::RunId,
+    pub project_id: crate::types::ProjectId,
+    pub project_slug: crate::types::ProjectSlug,
+    pub github_owner: crate::types::GithubLogin,
+    pub github_repo: crate::types::GithubRepoName,
+    pub ref_name: crate::types::GitRefName,
+    pub head_sha: crate::types::Commit,
+    pub trigger_event: crate::types::RunTriggerEvent,
+    pub actor: crate::types::GithubActor,
+    pub state: crate::types::RunState,
+    pub failed_jobs: Vec<String>,
+    pub crashed_jobs: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum RunNotificationContextOutcome {
+    Found(Box<RunNotificationContext>),
+    NotFound,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+struct RunContextRow {
+    id: crate::types::RunId,
+    project_id: crate::types::ProjectId,
+    ref_name: crate::types::GitRefName,
+    head_sha: crate::types::Commit,
+    trigger_event: crate::types::RunTriggerEvent,
+    actor: crate::types::GithubActor,
+    state: crate::types::RunState,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+struct ProjectContextRow {
+    slug: crate::types::ProjectSlug,
+    github_owner: crate::types::GithubLogin,
+    github_repo: crate::types::GithubRepoName,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct JobNameStateRow {
+    name: crate::types::JobName,
+    state: crate::types::JobState,
+}
+
+pub async fn load_run_notification_context(
+    connection: &mut crate::ReadConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<RunNotificationContextOutcome, crate::Error> {
+    assert!(*run_id > 0);
+    let run: Option<RunContextRow> = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(run_id))
+        .select(RunContextRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(run) = run else {
+        return Ok(RunNotificationContextOutcome::NotFound);
+    };
+    let project: ProjectContextRow = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(run.project_id))
+        .select(ProjectContextRow::as_select())
+        .load_one(connection)
+        .await?;
+    let jobs: Vec<JobNameStateRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq(run_id))
+        .filter(
+            crate::schema::jobs::state
+                .eq(crate::types::JobState::Failed)
+                .or(crate::schema::jobs::state.eq(crate::types::JobState::TimedOut))
+                .or(crate::schema::jobs::state.eq(crate::types::JobState::WorkerLost))
+                .or(crate::schema::jobs::state.eq(crate::types::JobState::Crashed)),
+        )
+        .select(JobNameStateRow::as_select())
+        .order(crate::schema::jobs::name.asc())
+        .load_at_most(connection, FAILED_JOBS_PER_RUN_MAX)
+        .await?;
+    let mut failed_jobs = Vec::new();
+    let mut crashed_jobs = Vec::new();
+    for job in jobs {
+        if job.state == crate::types::JobState::Crashed {
+            crashed_jobs.push(job.name.as_str().to_owned());
+        } else {
+            failed_jobs.push(job.name.as_str().to_owned());
+        }
+    }
+    Ok(RunNotificationContextOutcome::Found(Box::new(RunNotificationContext {
+        run_id: run.id,
+        project_id: run.project_id,
+        project_slug: project.slug,
+        github_owner: project.github_owner,
+        github_repo: project.github_repo,
+        ref_name: run.ref_name,
+        head_sha: run.head_sha,
+        trigger_event: run.trigger_event,
+        actor: run.actor,
+        state: run.state,
+        failed_jobs,
+        crashed_jobs,
+    })))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunNotificationEval {
+    pub run_id: crate::types::RunId,
+    pub project_id: crate::types::ProjectId,
+    pub ref_name: crate::types::GitRefName,
+    pub trigger_event: crate::types::RunTriggerEvent,
+    pub state: crate::types::RunState,
+    pub has_fuzz_crash: bool,
+    pub previous_terminal_state: Option<crate::types::RunState>,
+}
+
+pub async fn load_run_notification_eval(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<Option<RunNotificationEval>, crate::Error> {
+    assert!(*run_id > 0);
+    let run: Option<RunContextRow> = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(run_id))
+        .select(RunContextRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(run) = run else {
+        return Ok(None);
+    };
+    let crashed_job: Option<crate::types::JobId> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq(run_id))
+        .filter(crate::schema::jobs::state.eq(crate::types::JobState::Crashed))
+        .select(crate::schema::jobs::id)
+        .limit(1)
+        .load_at_most_one(connection)
+        .await?;
+    let previous_terminal_state = if run.state == crate::types::RunState::Succeeded {
+        crate::schema::runs::table
+            .filter(crate::schema::runs::project_id.eq(run.project_id))
+            .filter(crate::schema::runs::ref_name.eq(&run.ref_name))
+            .filter(crate::schema::runs::id.lt(run.id))
+            .filter(crate::schema::runs::state.eq_any([
+                crate::types::RunState::Succeeded,
+                crate::types::RunState::Failed,
+                crate::types::RunState::Cancelled,
+            ]))
+            .select(crate::schema::runs::state)
+            .order(crate::schema::runs::id.desc())
+            .limit(1)
+            .load_at_most_one(connection)
+            .await?
+    } else {
+        None
+    };
+    Ok(Some(RunNotificationEval {
+        run_id: run.id,
+        project_id: run.project_id,
+        ref_name: run.ref_name,
+        trigger_event: run.trigger_event,
+        state: run.state,
+        has_fuzz_crash: crashed_job.is_some(),
+        previous_terminal_state,
+    }))
+}

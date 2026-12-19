@@ -149,6 +149,9 @@ async fn serve(
         migrate_wait,
         telemetry,
     } = settings;
+    let notification_details_base_url =
+        github_app.as_ref().map(|app| app.details_base_url.to_string());
+    let notification_ca_cert_file = github_app.as_ref().and_then(|app| app.ca_cert_file.clone());
     let github_client = match github_app {
         Some(app) => Some(std::sync::Arc::new(
             garimpo::github::Client::new(
@@ -161,6 +164,16 @@ async fn serve(
             .map_err(|error| format!("github: {error}"))?,
         )),
         None => None,
+    };
+    let notification_client = match garimpo::notifications::Client::from_system_roots(
+        notification_ca_cert_file.as_deref(),
+        notification_details_base_url,
+    ) {
+        Ok(client) => Some(std::sync::Arc::new(client)),
+        Err(error) => {
+            tracing::warn!(%error, "notification delivery client disabled");
+            None
+        },
     };
     let sentinel_runtime = match sentinel {
         Some(sentinel_settings) => Some(std::sync::Arc::new(
@@ -251,6 +264,14 @@ async fn serve(
         .as_ref()
         .zip(cache_store.clone())
         .map(|(settings, store)| (store, settings.retention));
+    let notification_sender: Option<
+        std::sync::Arc<dyn features::notifications::NotificationSender>,
+    > = notification_client.as_ref().map(|client| {
+        let cloned = std::sync::Arc::clone(client);
+        let sender: std::sync::Arc<dyn features::notifications::NotificationSender> = cloned;
+        sender
+    });
+    let outbox_cipher = std::sync::Arc::clone(&cipher);
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -267,6 +288,7 @@ async fn serve(
             .map(|secret| std::sync::Arc::new(secret.into_exposed())),
         sentinel_config,
         sentinel_sweeper,
+        notification_sender,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -475,7 +497,9 @@ async fn serve(
         });
         let outbox_context = garimpo::outbox::Context {
             database: databases.outbox.clone(),
+            cipher: Some(outbox_cipher),
             github: github_client.clone(),
+            notifications: notification_client,
             sentinel: sentinel_runtime,
         };
         let outbox_sessions = databases.sessions.clone();

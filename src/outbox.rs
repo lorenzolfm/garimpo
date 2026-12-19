@@ -10,6 +10,8 @@ pub struct Context {
     pub database: database_runtime::Database,
     pub github: Option<std::sync::Arc<crate::github::Client>>,
     pub sentinel: Option<std::sync::Arc<crate::sentinel::service::SentinelRuntime>>,
+    pub cipher: Option<std::sync::Arc<seal::Cipher>>,
+    pub notifications: Option<std::sync::Arc<crate::notifications::Client>>,
 }
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;

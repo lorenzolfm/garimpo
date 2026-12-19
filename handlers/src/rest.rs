@@ -401,6 +401,7 @@ mod tests {
             grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
+            notification_sender: None,
         };
         let router = crate::rest::router(state, draining);
         let readyz =

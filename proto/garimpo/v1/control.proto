@@ -18,6 +18,11 @@ service ControlService {
   rpc SaveProjectSecret(SaveProjectSecretRequest) returns (SaveProjectSecretResponse);
   rpc ListProjectSecrets(ListProjectSecretsRequest) returns (ListProjectSecretsResponse);
   rpc DeleteProjectSecret(DeleteProjectSecretRequest) returns (DeleteProjectSecretResponse);
+  rpc ListNotifyChannels(ListNotifyChannelsRequest) returns (ListNotifyChannelsResponse);
+  rpc CreateNotifyChannel(CreateNotifyChannelRequest) returns (CreateNotifyChannelResponse);
+  rpc UpdateNotifyChannel(UpdateNotifyChannelRequest) returns (UpdateNotifyChannelResponse);
+  rpc DeleteNotifyChannel(DeleteNotifyChannelRequest) returns (DeleteNotifyChannelResponse);
+  rpc TestNotifyChannel(TestNotifyChannelRequest) returns (TestNotifyChannelResponse);
   rpc ListRuns(ListRunsRequest) returns (ListRunsResponse);
   rpc GetRun(GetRunRequest) returns (GetRunResponse);
   rpc TriggerRun(TriggerRunRequest) returns (TriggerRunResponse);
@@ -420,4 +425,79 @@ message DismissInsightRequest {
 
 message DismissInsightResponse {
   Insight insight = 1;
+}
+
+message ListNotifyChannelsRequest {
+  int64 project_id = 1;
+}
+
+message ListNotifyChannelsResponse {
+  repeated ProjectNotificationChannelMeta channels = 1;
+}
+
+message TelegramChannelTargetInput {
+  string bot_token = 1;
+  string chat_id = 2;
+}
+
+message WebhookChannelTargetInput {
+  string url = 1;
+  optional bytes signing_secret = 2;
+}
+
+message CreateNotifyChannelRequest {
+  int64 project_id = 1;
+  string name = 2;
+  oneof target {
+    TelegramChannelTargetInput telegram = 3;
+    WebhookChannelTargetInput webhook = 4;
+  }
+  bool enabled = 5;
+  bool notify_on_failure = 6;
+  bool notify_on_recovery = 7;
+  bool notify_on_fuzz_crash = 8;
+  optional string branch_pattern = 9;
+  repeated RunTriggerEvent trigger_events = 10;
+}
+
+message CreateNotifyChannelResponse {
+  ProjectNotificationChannelMeta channel = 1;
+}
+
+message UpdateNotifyChannelRequest {
+  int64 project_id = 1;
+  int64 channel_id = 2;
+  string name = 3;
+  optional string rotate_target = 4;
+  optional string telegram_chat_id = 5;
+  optional bytes replace_signing_secret = 6;
+  bool clear_signing_secret = 7;
+  bool enabled = 8;
+  bool notify_on_failure = 9;
+  bool notify_on_recovery = 10;
+  bool notify_on_fuzz_crash = 11;
+  optional string branch_pattern = 12;
+  repeated RunTriggerEvent trigger_events = 13;
+}
+
+message UpdateNotifyChannelResponse {
+  ProjectNotificationChannelMeta channel = 1;
+}
+
+message DeleteNotifyChannelRequest {
+  int64 project_id = 1;
+  int64 channel_id = 2;
+}
+
+message DeleteNotifyChannelResponse {}
+
+message TestNotifyChannelRequest {
+  int64 project_id = 1;
+  int64 channel_id = 2;
+}
+
+message TestNotifyChannelResponse {
+  bool delivered = 1;
+  optional uint32 http_status = 2;
+  optional string error = 3;
 }
