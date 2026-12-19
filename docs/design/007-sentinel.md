@@ -120,6 +120,20 @@ windows leave results unread, or a successful job lacks a usable report, Sentine
 probe failure. It still processes observed findings and skips quieting absent findings for
 that project probe until a complete sweep.
 
+### Project Probes on Connected Data Sources
+
+A project's probes live in Postgres and run against a [connected data source](../observability.md#data-sources),
+not against `GRAFANA_URL`. They need no `SENTINEL_CONFIG`: the server sweeps them on its usual
+schedule. Without `SENTINEL_CONFIG` there is no GitHub to file on, so their findings are stored
+and shown as held. With it, they share the plan, severity floor and opening budget of the others.
+
+The server alone can open the sealed token, so the `garimpo sentinel sweep` CLI skips project
+probes and prints how many it skipped. Issues for their findings carry no Grafana Explore link,
+because `[sentinel].grafana_url` may name a different Grafana.
+
+If a source can't be read, the sweep logs each failed probe, still runs the other sources, and
+does not quiet the findings that the failed probes would have seen.
+
 ## 3. Detect: Findings and Fingerprints
 
 A **finding** is one problem in one subject:
@@ -263,7 +277,7 @@ the full homelab and routes each service to its repository (`garimpo`, `elo`, `s
   A resolution advances only its finding's last-seen time and starts the
   `quiet_after_hours` wait from the last observation or resolution, whichever is later. A later
   sweep can deliver the Quiet comment when that wait expires. The server reserves a serial outbox
-  slot for webhook triage and checks for 73 usable Postgres connections across two pods and a
+  slot for webhook triage and checks for 75 usable Postgres connections across two pods and a
   command.
 - **Test signals (#212, implemented).** [Project test probes](#project-test-probes) bring fuzz
   crashes, surviving mutants and repeated failures into the same planner, ledger and budgets.

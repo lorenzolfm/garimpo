@@ -15,6 +15,7 @@ pub mod ci_watch;
 pub mod ci_workers;
 pub mod cron;
 pub mod crons;
+pub mod data_sources;
 pub mod forwarded;
 pub mod fuzz;
 pub mod github;

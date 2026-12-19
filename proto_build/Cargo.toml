@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 prost = { workspace = true }
+prost-build = { workspace = true }
 prost-types = { workspace = true }
 tonic-prost-build = { workspace = true }
 

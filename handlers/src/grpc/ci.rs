@@ -2383,6 +2383,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const SWEEP_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const HANDOFF_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const DISMISS_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_WEBHOOK_DELIVERIES_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const GET_WEBHOOK_DELIVERY_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const REPLAY_WEBHOOK_DELIVERY_TRANSACTIONS: database::Budget = database::Budget::of(3);
 
     type WatchRunStream = ChannelStream<crate::proto::WatchRunResponse>;
     type StreamJobLogsStream = ChannelStream<crate::proto::StreamJobLogsResponse>;
@@ -3659,6 +3662,221 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 Err(tonic::Status::failed_precondition("insight is not open"))
             },
         }
+    }
+
+    async fn list_webhook_deliveries(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListWebhookDeliveriesRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListWebhookDeliveriesResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let scope = match request.scope {
+            crate::grpc::whole::public::list_webhook_deliveries_request::Scope::ProjectId(raw) => {
+                let project_id = database::types::ProjectId::try_from(raw)
+                    .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+                database::queries::github_webhook_deliveries::WebhookDeliveryScope::Project(
+                    project_id,
+                )
+            },
+            crate::grpc::whole::public::list_webhook_deliveries_request::Scope::Unmatched(()) => {
+                database::queries::github_webhook_deliveries::WebhookDeliveryScope::Unmatched
+            },
+        };
+        let status = request
+            .status
+            .map(|raw| match raw {
+                crate::proto::WebhookDeliveryStatus::Accepted => {
+                    Ok(database::types::WebhookDeliveryStatus::Accepted)
+                },
+                crate::proto::WebhookDeliveryStatus::Deduplicated => {
+                    Ok(database::types::WebhookDeliveryStatus::Deduplicated)
+                },
+                crate::proto::WebhookDeliveryStatus::Duplicate => {
+                    Ok(database::types::WebhookDeliveryStatus::Duplicate)
+                },
+                crate::proto::WebhookDeliveryStatus::Ignored => {
+                    Ok(database::types::WebhookDeliveryStatus::Ignored)
+                },
+                crate::proto::WebhookDeliveryStatus::Rejected => {
+                    Ok(database::types::WebhookDeliveryStatus::Rejected)
+                },
+                crate::proto::WebhookDeliveryStatus::BadRequest => {
+                    Ok(database::types::WebhookDeliveryStatus::BadRequest)
+                },
+                crate::proto::WebhookDeliveryStatus::InvalidSignature => {
+                    Ok(database::types::WebhookDeliveryStatus::InvalidSignature)
+                },
+                crate::proto::WebhookDeliveryStatus::Unspecified => {
+                    Err(tonic::Status::invalid_argument("status must be specified"))
+                },
+            })
+            .transpose()?;
+        let event_name = request
+            .event_name
+            .map(|raw| {
+                let trimmed = raw.trim();
+                database::queries::github_webhook_deliveries::WebhookEventName::parse(trimmed)
+                    .map_err(|error| {
+                        tonic::Status::invalid_argument(format!("event_name: {error}"))
+                    })
+            })
+            .transpose()?;
+        let before_delivery_id = request
+            .before_delivery_id
+            .map(|raw| {
+                database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(raw).map_err(
+                    |error| tonic::Status::invalid_argument(format!("before_delivery_id: {error}")),
+                )
+            })
+            .transpose()?;
+        let limit = request
+            .limit
+            .unwrap_or(database::queries::github_webhook_deliveries::DELIVERY_LIST_LIMIT_DEFAULT);
+        let filter = database::queries::github_webhook_deliveries::WebhookDeliveryFilter {
+            scope,
+            status,
+            event_name,
+            limit,
+            before_delivery_id,
+        };
+        let page = features::github::list_webhook_deliveries(&self.state.database, &filter)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let database::queries::github_webhook_deliveries::ListDeliveriesOutcome::Listed(page) =
+            page
+        else {
+            return Err(tonic::Status::invalid_argument(
+                "before_delivery_id: no such webhook delivery",
+            ));
+        };
+        Ok(tonic::Response::new(crate::proto::ListWebhookDeliveriesResponse {
+            deliveries: page.deliveries.iter().map(proto_webhook_delivery).collect(),
+            next_before_delivery_id: page.next_before_delivery_id.map(|id| id.as_str().to_owned()),
+        }))
+    }
+
+    async fn get_webhook_delivery(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetWebhookDeliveryRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetWebhookDeliveryResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let delivery_id = database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+            request.delivery_id,
+        )
+        .map_err(|error| tonic::Status::invalid_argument(format!("delivery_id: {error}")))?;
+        match features::github::get_webhook_delivery(&self.state.database, &delivery_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::github::GetWebhookDeliveryOutcome::Found(detail) => {
+                let payload_json =
+                    detail.payload.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                Ok(tonic::Response::new(crate::proto::GetWebhookDeliveryResponse {
+                    delivery: Some(proto_webhook_delivery(&detail.summary)),
+                    payload_json,
+                }))
+            },
+            features::github::GetWebhookDeliveryOutcome::NotFound => {
+                Err(tonic::Status::not_found("webhook delivery not found"))
+            },
+        }
+    }
+
+    async fn replay_webhook_delivery(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ReplayWebhookDeliveryRequest>,
+    ) -> Result<tonic::Response<crate::proto::ReplayWebhookDeliveryResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let delivery_id = database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+            request.delivery_id,
+        )
+        .map_err(|error| tonic::Status::invalid_argument(format!("delivery_id: {error}")))?;
+        match features::github::replay_webhook_delivery(
+            &self.state.database,
+            &self.state.webhook_trusted_senders,
+            &delivery_id,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::github::ReplayWebhookDeliveryOutcome::Replayed(summary) => {
+                Ok(tonic::Response::new(crate::proto::ReplayWebhookDeliveryResponse {
+                    delivery: Some(proto_webhook_delivery(&summary)),
+                }))
+            },
+            features::github::ReplayWebhookDeliveryOutcome::NotFound => {
+                Err(tonic::Status::not_found("webhook delivery not found"))
+            },
+            features::github::ReplayWebhookDeliveryOutcome::PayloadExpired => Err(
+                tonic::Status::failed_precondition("webhook payload has expired and been pruned"),
+            ),
+            features::github::ReplayWebhookDeliveryOutcome::PayloadUnavailable => {
+                Err(tonic::Status::failed_precondition(
+                    "webhook delivery has no stored payload to replay",
+                ))
+            },
+        }
+    }
+}
+
+fn proto_webhook_delivery_status(
+    status: Option<database::types::WebhookDeliveryStatus>,
+) -> crate::proto::WebhookDeliveryStatus {
+    match status {
+        None => crate::proto::WebhookDeliveryStatus::Unspecified,
+        Some(database::types::WebhookDeliveryStatus::Accepted) => {
+            crate::proto::WebhookDeliveryStatus::Accepted
+        },
+        Some(database::types::WebhookDeliveryStatus::Deduplicated) => {
+            crate::proto::WebhookDeliveryStatus::Deduplicated
+        },
+        Some(database::types::WebhookDeliveryStatus::Duplicate) => {
+            crate::proto::WebhookDeliveryStatus::Duplicate
+        },
+        Some(database::types::WebhookDeliveryStatus::Ignored) => {
+            crate::proto::WebhookDeliveryStatus::Ignored
+        },
+        Some(database::types::WebhookDeliveryStatus::Rejected) => {
+            crate::proto::WebhookDeliveryStatus::Rejected
+        },
+        Some(database::types::WebhookDeliveryStatus::BadRequest) => {
+            crate::proto::WebhookDeliveryStatus::BadRequest
+        },
+        Some(database::types::WebhookDeliveryStatus::InvalidSignature) => {
+            crate::proto::WebhookDeliveryStatus::InvalidSignature
+        },
+    }
+}
+
+fn proto_webhook_delivery(
+    summary: &database::queries::github_webhook_deliveries::WebhookDeliverySummary,
+) -> crate::proto::WebhookDelivery {
+    crate::proto::WebhookDelivery {
+        delivery_id: summary.delivery_id.as_str().to_owned(),
+        event_name: summary.event_name.as_str().to_owned(),
+        received_at: Some(crate::grpc::timestamp(summary.received_at)),
+        status: proto_webhook_delivery_status(summary.status).into(),
+        reason: summary.reason.clone(),
+        http_status: summary.http_status.map(i32::from),
+        project_id: summary.project_id.map(|id| *id),
+        github_repo_id: summary.github_repo_id.map(|id| *id),
+        action: summary.action.clone(),
+        ref_name: summary.ref_name.clone(),
+        head_sha: summary.head_sha.clone(),
+        actor: summary.actor.clone(),
+        run_id: summary.run_id.map(|id| *id),
+        deduplicated_run_id: summary.deduplicated_run_id.map(|id| *id),
+        job_id: summary.job_id.map(|id| *id),
+        replayed_from_delivery_id: summary
+            .replayed_from_delivery_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        payload_available: summary.payload_available,
+        payload_expired: summary.payload_expired,
+        payload_bytes: summary.payload_bytes,
+        payload_expires_at: summary.payload_expires_at.map(crate::grpc::timestamp),
     }
 }
 

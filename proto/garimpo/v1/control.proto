@@ -33,6 +33,9 @@ service ControlService {
   rpc SweepInsights(SweepInsightsRequest) returns (SweepInsightsResponse);
   rpc HandoffInsight(HandoffInsightRequest) returns (HandoffInsightResponse);
   rpc DismissInsight(DismissInsightRequest) returns (DismissInsightResponse);
+  rpc ListWebhookDeliveries(ListWebhookDeliveriesRequest) returns (ListWebhookDeliveriesResponse);
+  rpc GetWebhookDelivery(GetWebhookDeliveryRequest) returns (GetWebhookDeliveryResponse);
+  rpc ReplayWebhookDelivery(ReplayWebhookDeliveryRequest) returns (ReplayWebhookDeliveryResponse);
 }
 
 message CreatePairingTokenRequest {
@@ -461,4 +464,37 @@ message DismissInsightRequest {
 
 message DismissInsightResponse {
   Insight insight = 1;
+}
+
+message ListWebhookDeliveriesRequest {
+  oneof scope {
+    int64 project_id = 1;
+    google.protobuf.Empty unmatched = 2;
+  }
+  optional WebhookDeliveryStatus status = 3;
+  optional string event_name = 4;
+  optional uint32 limit = 5;
+  optional string before_delivery_id = 6;
+}
+
+message ListWebhookDeliveriesResponse {
+  repeated WebhookDelivery deliveries = 1;
+  optional string next_before_delivery_id = 2;
+}
+
+message GetWebhookDeliveryRequest {
+  string delivery_id = 1;
+}
+
+message GetWebhookDeliveryResponse {
+  WebhookDelivery delivery = 1;
+  optional string payload_json = 2;
+}
+
+message ReplayWebhookDeliveryRequest {
+  string delivery_id = 1;
+}
+
+message ReplayWebhookDeliveryResponse {
+  WebhookDelivery delivery = 1;
 }

@@ -1,3 +1,5 @@
+import { FEED_TYPE_LABELS, type DataSourceView, type FeedTypeName } from "$lib/data-sources";
+
 export const KUBERNETES_NAMESPACE_MAX_BYTES = 63;
 export const OBSERVABILITY_SERVICE_NAME_MAX_BYTES = 128;
 export const OBSERVABILITY_SERVICE_NAMES_MAX = 32;
@@ -10,16 +12,10 @@ export const OBSERVABILITY_WINDOW_SECONDS_DEFAULT = 3_600;
 export const PROJECT_PROBES_MAX = 64;
 
 export type ProjectProbeKindName = "metrics" | "logs" | "traces";
-export type ObservabilityDatasourceUidName = "mimir" | "loki" | "tempo";
 export type ProbeThresholdComparatorName = "gt" | "gte" | "lt" | "lte";
 export type ProjectProbeSeverityName = "info" | "warning" | "high" | "critical";
 
 export const PROBE_KIND_OPTIONS: readonly ProjectProbeKindName[] = ["metrics", "logs", "traces"];
-export const DATASOURCE_UID_OPTIONS: readonly ObservabilityDatasourceUidName[] = [
-  "mimir",
-  "loki",
-  "tempo",
-];
 export const COMPARATOR_OPTIONS: readonly {
   value: ProbeThresholdComparatorName;
   symbol: string;
@@ -55,12 +51,21 @@ export interface ProjectObservabilityView {
   updatedAt: string | null;
 }
 
+export interface ProbeFeedView {
+  publicId: string;
+  uid: string;
+  name: string;
+  type: FeedTypeName;
+  dataSourceName: string;
+  usable: boolean;
+}
+
 export interface ProjectProbeView {
   publicId: string;
   projectPublicId: string;
   name: string;
   kind: ProjectProbeKindName;
-  datasourceUid: ObservabilityDatasourceUidName;
+  feed: ProbeFeedView;
   query: string;
   threshold: ProbeThresholdView | null;
   windowSeconds: number;
@@ -80,7 +85,7 @@ export interface ProjectObservabilityPageData {
 export interface ProbeDraftInput {
   name: string;
   kind: string;
-  datasourceUid: string;
+  feed: ProbeFeedView | null;
   query: string;
   thresholdComparator: string;
   thresholdValue: string;
@@ -199,30 +204,66 @@ export function parseServiceNamesInput(raw: string): {
   return { names, error: null };
 }
 
-export function allowedDatasourcesForKind(
-  kind: ProjectProbeKindName,
-): readonly ObservabilityDatasourceUidName[] {
+export function feedTypesForKind(kind: ProjectProbeKindName): readonly FeedTypeName[] {
   switch (kind) {
     case "metrics":
-      return ["mimir"];
+      return ["prometheus"];
     case "logs":
       return ["loki"];
     case "traces":
-      return ["tempo", "mimir"];
+      return ["tempo", "prometheus"];
   }
 }
 
-export function defaultDatasourceForKind(
-  kind: ProjectProbeKindName,
-): ObservabilityDatasourceUidName {
-  return allowedDatasourcesForKind(kind)[0];
+export function feedsOfSources(sources: readonly DataSourceView[]): ProbeFeedView[] {
+  return sources.flatMap((source) =>
+    source.feeds.map((feed) => ({
+      publicId: feed.publicId,
+      uid: feed.uid,
+      name: feed.name,
+      type: feed.type,
+      dataSourceName: source.name,
+      usable: source.enabled && feed.missingSince === null,
+    })),
+  );
 }
 
-export function isAllowedDatasource(
+export function feedsForKind(
   kind: ProjectProbeKindName,
-  datasourceUid: ObservabilityDatasourceUidName,
-): boolean {
-  return allowedDatasourcesForKind(kind).includes(datasourceUid);
+  feeds: readonly ProbeFeedView[],
+  current: ProbeFeedView | null = null,
+): ProbeFeedView[] {
+  const types = feedTypesForKind(kind);
+  const offered = feeds.filter((feed) => feed.usable || feed.publicId === current?.publicId);
+  if (current && !offered.some((feed) => feed.publicId === current.publicId)) {
+    offered.push(current);
+  }
+  return offered
+    .filter((feed) => types.includes(feed.type))
+    .sort((left, right) => types.indexOf(left.type) - types.indexOf(right.type));
+}
+
+export function feedLabel(feed: ProbeFeedView): string {
+  return (
+    `${feed.dataSourceName} / ${feed.name} (${FEED_TYPE_LABELS[feed.type]})` +
+    (feed.usable ? "" : " · not in use")
+  );
+}
+
+export type SetupStep = "data-source" | "mapping" | "probe";
+
+export function missingSetupStep(state: {
+  dataSources: number | null;
+  mapped: boolean;
+  probes: number;
+}): SetupStep | null {
+  if (state.dataSources === 0) {
+    return "data-source";
+  }
+  if (!state.mapped) {
+    return "mapping";
+  }
+  return state.probes === 0 ? "probe" : null;
 }
 
 export function buildEffectiveLokiSelector(
@@ -307,17 +348,13 @@ export function validateProbeDraft(draft: ProbeDraftInput): ProbeValidationResul
   if (!kind) {
     errors.push("Probe kind must be metrics, logs, or traces.");
   }
-  const datasourceUid = DATASOURCE_UID_OPTIONS.includes(
-    draft.datasourceUid as ObservabilityDatasourceUidName,
-  )
-    ? (draft.datasourceUid as ObservabilityDatasourceUidName)
-    : null;
-  if (!datasourceUid) {
-    errors.push("Datasource must be mimir, loki, or tempo.");
-  }
-  if (kind && datasourceUid && !isAllowedDatasource(kind, datasourceUid)) {
-    const allowed = allowedDatasourcesForKind(kind).join(" or ");
-    errors.push(`${kind} probes require datasource ${allowed}.`);
+  if (!draft.feed) {
+    errors.push("Choose a feed of a connected data source.");
+  } else if (kind && !feedTypesForKind(kind).includes(draft.feed.type)) {
+    const allowed = feedTypesForKind(kind)
+      .map((type) => FEED_TYPE_LABELS[type])
+      .join(" or ");
+    errors.push(`${kind} probes require a ${allowed} feed.`);
   }
   const query = draft.query.trim();
   if (!isValidProbeQuery(query)) {
@@ -373,7 +410,7 @@ export function validateProbeDraft(draft: ProbeDraftInput): ProbeValidationResul
       : `${rawWindow || "?"}s`;
   const statusWord = draft.enabled ? "enabled" : "paused";
   const summary =
-    `${name || "unnamed-probe"} · ${kind ?? "?"} via ${datasourceUid ?? "?"} · ` +
+    `${name || "unnamed-probe"} · ${kind ?? "?"} via ${draft.feed?.name ?? "?"} · ` +
     `trigger ${thresholdSummary} over ${windowLabel} · ${severity ?? "?"} (${statusWord})`;
 
   return {

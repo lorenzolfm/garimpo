@@ -11,6 +11,7 @@ pub const GARIMPO_V1_FILES: &[&str] = &[
     "garimpo/v1/runs.proto",
     "garimpo/v1/schedules.proto",
     "garimpo/v1/sentinel.proto",
+    "garimpo/v1/data_sources.proto",
     "garimpo/v1/observability.proto",
 ];
 
@@ -23,6 +24,8 @@ pub const GARIMPO_V1_SKIP_DEBUG: &[&str] = &[
     ".garimpo.v1.ResolvedSecret",
     ".garimpo.v1.LeasedJobAssignment",
     ".garimpo.v1.LeaseJobResponse",
+    ".garimpo.v1.ConnectRequest",
+    ".garimpo.v1.DataSourcesServiceUpdateRequest",
 ];
 
 pub const ADMIN_PACKAGE: &str = "garimpo.admin.v1";
@@ -148,15 +151,50 @@ impl Package {
             "proto compilation must emit client, server, or a file descriptor set",
         );
         let files = resolve_files(proto_root, self.files());
-        let mut builder = tonic_prost_build::configure()
-            .build_client(options.build_client)
-            .build_server(options.build_server)
-            .skip_debug(self.skip_debug());
+        let mut config = prost_build::Config::new();
+        config.type_attribute(".", "#[allow(clippy::all)]");
+        config.skip_debug(self.skip_debug());
         if let Some(path) = options.file_descriptor_set_path {
             assert!(!path.as_os_str().is_empty(), "file_descriptor_set_path must not be empty");
-            builder = builder.file_descriptor_set_path(path);
+            config.file_descriptor_set_path(path);
         }
-        builder.compile_protos(&files, &[std::path::PathBuf::from(proto_root)])
+        if options.build_client || options.build_server {
+            config.service_generator(Box::new(Services::new(options)));
+        }
+        config.compile_protos(&files, &[std::path::PathBuf::from(proto_root)])
+    }
+}
+
+const TRANSPORT_CONSTRUCTOR: &str = "connect";
+
+struct Services {
+    connecting: Box<dyn prost_build::ServiceGenerator>,
+    plain: Box<dyn prost_build::ServiceGenerator>,
+}
+
+impl Services {
+    fn new(options: CompileOptions<'_>) -> Self {
+        let generator = |transport| {
+            tonic_prost_build::configure()
+                .build_client(options.build_client)
+                .build_server(options.build_server)
+                .build_transport(transport)
+                .service_generator()
+        };
+        Self { connecting: generator(true), plain: generator(false) }
+    }
+}
+
+impl prost_build::ServiceGenerator for Services {
+    fn generate(&mut self, service: prost_build::Service, buffer: &mut String) {
+        let taken = service.methods.iter().any(|method| method.name == TRANSPORT_CONSTRUCTOR);
+        let generator = if taken { &mut self.plain } else { &mut self.connecting };
+        generator.generate(service, buffer);
+    }
+
+    fn finalize(&mut self, buffer: &mut String) {
+        self.connecting.finalize(buffer);
+        self.plain.finalize(buffer);
     }
 }
 
@@ -481,6 +519,8 @@ mod tests {
             ".garimpo.v1.ResolvedSecret",
             ".garimpo.v1.LeasedJobAssignment",
             ".garimpo.v1.LeaseJobResponse",
+            ".garimpo.v1.ConnectRequest",
+            ".garimpo.v1.DataSourcesServiceUpdateRequest",
         ];
         assert_eq!(crate::Package::GarimpoV1.skip_debug(), &expected);
         assert_eq!(crate::Package::AdminV1.skip_debug(), &["."]);

@@ -13,6 +13,7 @@ export const ROUTE_PAGE_TITLES: Readonly<Record<PageRouteId, string>> = {
   "/projects/[slug]/fuzzing": "Fuzzing",
   "/projects/[slug]/observability": "Observability",
   "/projects/[slug]/secrets": "Secrets",
+  "/projects/[slug]/webhooks": "Webhooks",
   "/machines": "Machines",
   "/runs": "Runs",
   "/runs/[id]": "Run Details",
@@ -21,6 +22,7 @@ export const ROUTE_PAGE_TITLES: Readonly<Record<PageRouteId, string>> = {
   "/schedule": "Schedule",
   "/sentinel": "Sentinel",
   "/sentinel/[fingerprint]": "Sentinel Finding",
+  "/data-sources": "Data sources",
   "/login": "Sign in",
   "/logout": "Sign Out",
   "/admin": "Admin",
@@ -28,6 +30,7 @@ export const ROUTE_PAGE_TITLES: Readonly<Record<PageRouteId, string>> = {
   "/admin/totp": "TOTP 2FA",
   "/admin/passkeys": "Passkeys",
   "/admin/permissions": "Admin Permissions",
+  "/admin/webhooks": "Unmatched Webhooks",
 };
 
 export function formatPageTitle(pageTitle: string | undefined): string {

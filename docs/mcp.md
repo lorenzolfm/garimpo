@@ -202,13 +202,13 @@ List tracked Stitch-Loop CI performance insights with lifecycle status, baseline
 
 ### `get_project_observability`
 
-Fetch a project's runtime LGTM observability topology (`namespace`, `service_names`, optional `loki_selector` override, derived `effective_loki_selector`, optional `tempo_service`) and its configured probes.
+Fetch a project's runtime LGTM observability topology (`namespace`, `service_names`, optional `loki_selector` override, derived `effective_loki_selector`, optional `tempo_service`), its configured probes, and the feeds of every connected [data source](observability.md#data-sources) that a probe can use.
 
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
 | `project` | string | yes | Project slug or `public_id` (UUIDv7). |
 
-**Returns:** `{ project_public_id, project_slug, observability: { namespace, service_names, loki_selector, effective_loki_selector, tempo_service, enabled, created_at, updated_at } | null, probes: [{ public_id, name, kind, datasource_uid, query, threshold: { comparator, value } | null, window_seconds, severity, enabled, created_at, updated_at }] }`.
+**Returns:** `{ project_public_id, project_slug, observability: { namespace, service_names, loki_selector, effective_loki_selector, tempo_service, enabled, created_at, updated_at } | null, probes: [{ public_id, name, kind, feed_public_id, feed_type, datasource_uid, data_source, query, threshold: { comparator, value } | null, window_seconds, severity, enabled, created_at, updated_at }], feeds: [{ public_id, name, type, datasource_uid, data_source, enabled, missing_since }] }`.
 
 ## Write Tools (`write` scope only)
 
@@ -340,7 +340,7 @@ Create or update a per-project metrics, logs, or traces probe in Postgres with `
 | `probe_id` | string | no | — | Existing probe `public_id` (UUIDv7) to update (including rename). |
 | `name` | string | yes | — | Probe name unique per project (`^[a-z][a-z0-9-]{0,63}$`). |
 | `kind` | string | yes | — | `"metrics"`, `"logs"`, or `"traces"`. |
-| `datasource_uid` | string | no | matches `kind` | `"mimir"` (metrics/traces), `"loki"` (logs), or `"tempo"` (traces). |
+| `feed_public_id` | string | no | current feed, or the only fitting one | Feed `public_id` (UUIDv7) from `get_project_observability`: a `prometheus` feed for metrics, `loki` for logs, `tempo` or `prometheus` for traces. Refused when no fitting feed is connected, or when several are and none is named. |
 | `query` | string | yes | — | Non-empty PromQL, LogQL, or TraceQL query (1..=4096 bytes). |
 | `threshold` | object \| null | no | `null` | Optional `{ comparator: ">" \| ">=" \| "<" \| "<=", value: number }` for metrics/traces (forbidden on logs). |
 | `window_seconds` | integer | no | `3600` | Evaluation window in seconds (`60..=86400`). |

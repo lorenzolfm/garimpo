@@ -210,6 +210,7 @@ impl Cipher {
         &self,
         id: crate::key::KeyId,
         nonce: &aes_gcm::aead::Nonce<aes_gcm::Aes256Gcm>,
+        associated: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, SealError> {
         let length = plaintext.len() + OVERHEAD_BYTES;
@@ -218,7 +219,7 @@ impl Cipher {
         bytes.extend_from_slice(nonce);
         bytes.extend_from_slice(plaintext);
         let sealed = &mut bytes[crate::key::ID_BYTES + NONCE_BYTES..];
-        let tag = self.aead(id).encrypt_inout_detached(nonce, &[], sealed.into());
+        let tag = self.aead(id).encrypt_inout_detached(nonce, associated, sealed.into());
         bytes.extend_from_slice(&tag.map_err(|_| SealError::TooLong)?);
         assert_eq!(bytes.len(), length);
         Ok(bytes)
@@ -227,6 +228,7 @@ impl Cipher {
     fn open_of(
         &self,
         expected: crate::key::KeyId,
+        associated: &[u8],
         ciphertext: &[u8],
     ) -> Result<Vec<u8>, OpenError> {
         let too_short = OpenError::TooShort(ciphertext.len());
@@ -247,7 +249,7 @@ impl Cipher {
         );
         let opened = self.aead(id).decrypt_inout_detached(
             &nonce,
-            &[],
+            associated,
             plaintext.as_mut_slice().into(),
             &tag,
         );
@@ -259,11 +261,22 @@ impl Cipher {
     }
 }
 
-impl Seal for Cipher {
-    fn seal_bytes<C: crate::key::Class>(
+pub struct Bound<'a> {
+    cipher: &'a Cipher,
+    associated: &'a [u8],
+}
+
+impl Cipher {
+    #[must_use]
+    pub const fn bound_to<'a>(&'a self, associated: &'a [u8]) -> Bound<'a> {
+        assert!(!associated.is_empty(), "a bound ciphertext names what it is bound to");
+        Bound { cipher: self, associated }
+    }
+
+    fn seal_associated<C: crate::key::Class>(
         &self,
+        associated: &[u8],
         plaintext: &[u8],
-        _: crate::inside::Inside,
     ) -> Result<Ciphertext<C>, SealError> {
         const {
             assert!(C::ID.listed_in(&crate::key::KeyId::ALL), "a class missing from KeyId::ALL");
@@ -273,9 +286,19 @@ impl Seal for Cipher {
         }
         let nonce = aes_gcm::aead::Nonce::<aes_gcm::Aes256Gcm>::try_generate()
             .map_err(SealError::NoRandomness)?;
-        let sealed = self.seal_with_nonce(C::ID, &nonce, plaintext)?;
+        let sealed = self.seal_with_nonce(C::ID, &nonce, associated, plaintext)?;
         assert_eq!(sealed[..crate::key::ID_BYTES], C::ID.to_bytes());
         Ok(Ciphertext(sealed, std::marker::PhantomData))
+    }
+}
+
+impl Seal for Cipher {
+    fn seal_bytes<C: crate::key::Class>(
+        &self,
+        plaintext: &[u8],
+        _: crate::inside::Inside,
+    ) -> Result<Ciphertext<C>, SealError> {
+        self.seal_associated(&[], plaintext)
     }
 }
 
@@ -285,7 +308,27 @@ impl Open for Cipher {
         ciphertext: &[u8],
         _: crate::inside::Inside,
     ) -> Result<Vec<u8>, OpenError> {
-        self.open_of(C::ID, ciphertext)
+        self.open_of(C::ID, &[], ciphertext)
+    }
+}
+
+impl Seal for Bound<'_> {
+    fn seal_bytes<C: crate::key::Class>(
+        &self,
+        plaintext: &[u8],
+        _: crate::inside::Inside,
+    ) -> Result<Ciphertext<C>, SealError> {
+        self.cipher.seal_associated(self.associated, plaintext)
+    }
+}
+
+impl Open for Bound<'_> {
+    fn open_bytes<C: crate::key::Class>(
+        &self,
+        ciphertext: &[u8],
+        _: crate::inside::Inside,
+    ) -> Result<Vec<u8>, OpenError> {
+        self.cipher.open_of(C::ID, self.associated, ciphertext)
     }
 }
 
@@ -306,7 +349,8 @@ mod tests {
     fn a_known_value_seals_to_known_bytes_and_opens_from_them() {
         let cipher = crate::testing::cipher();
 
-        let sealed = cipher.seal_with_nonce(crate::KeyId::Sensitive, &nonce(7), b"CPF!").unwrap();
+        let sealed =
+            cipher.seal_with_nonce(crate::KeyId::Sensitive, &nonce(7), &[], b"CPF!").unwrap();
 
         assert_eq!(sealed, KNOWN);
         assert_eq!(cipher.open::<crate::Sensitive, Vec<u8>, _>(&KNOWN[..]).unwrap(), b"CPF!");
@@ -316,12 +360,12 @@ mod tests {
     fn a_ciphertext_that_opens_to_nothing_is_refused() {
         let cipher = crate::testing::cipher();
         for id in crate::KeyId::ALL {
-            let sealed = cipher.seal_with_nonce(id, &nonce(1), &[]).unwrap();
+            let sealed = cipher.seal_with_nonce(id, &nonce(1), &[], &[]).unwrap();
             assert_eq!(sealed.len(), crate::OVERHEAD_BYTES);
 
-            assert_eq!(cipher.open_of(id, &sealed), Err(crate::OpenError::Empty), "{id:?}");
+            assert_eq!(cipher.open_of(id, &[], &sealed), Err(crate::OpenError::Empty), "{id:?}");
             let short = &sealed[..crate::OVERHEAD_BYTES - 1];
-            let refused = cipher.open_of(id, short);
+            let refused = cipher.open_of(id, &[], short);
             assert_eq!(refused, Err(crate::OpenError::TooShort(crate::OVERHEAD_BYTES - 1)));
         }
     }
@@ -330,7 +374,8 @@ mod tests {
     #[should_panic(expected = "a Ciphertext<C> of another id than C's")]
     fn a_ciphertext_of_another_id_than_its_class_panics_as_it_opens() {
         let cipher = crate::testing::cipher();
-        let sensitive = cipher.seal_with_nonce(crate::KeyId::Sensitive, &nonce(1), b"a").unwrap();
+        let sensitive =
+            cipher.seal_with_nonce(crate::KeyId::Sensitive, &nonce(1), &[], b"a").unwrap();
         let mislabelled = crate::Ciphertext::<crate::Regular>(sensitive, std::marker::PhantomData);
 
         let _ = cipher.open::<crate::Regular, Vec<u8>, _>(&mislabelled);

@@ -353,7 +353,11 @@ const SET_CRON_ENABLED: &str = "/garimpo.admin.v1.AdminService/SetCronEnabled";
 
 const ENROLMENTS: &str = "expire-totp-enrolments";
 
-async fn token_after_password_change(client: &mut AdminClient, email: &str, made: &str) -> String {
+pub(crate) async fn token_after_password_change(
+    client: &mut AdminClient,
+    email: &str,
+    made: &str,
+) -> String {
     let token = sign_in(client, email, shown(made, "password")).await.unwrap().session_token;
     let change = crate::admin_proto::ChangePasswordRequest {
         current_password: shown(made, "password").to_owned(),

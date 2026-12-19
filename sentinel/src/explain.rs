@@ -250,6 +250,7 @@ impl EvidencePacket {
         now: time::OffsetDateTime,
         mcp: &McpContext,
     ) -> Self {
+        let grafana_url = grafana_url.filter(|_| !finding.evidence().is_from_project_probe());
         let from = now - time::Duration::HOUR * 6;
         let mut grafana_links = Vec::new();
         let evidence = match finding.evidence() {

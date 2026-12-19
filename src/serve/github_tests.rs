@@ -580,6 +580,7 @@ impl WalkingHarness {
         let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned_lister;
         let cloned_opener = std::sync::Arc::clone(&github_client);
         let opener: std::sync::Arc<dyn features::insights::IssueOpener> = cloned_opener;
+        let trusted_senders = std::sync::Arc::new(trusted_senders);
         let app_state = handlers::state::AppState {
             database: public_db.pool(),
             cipher,
@@ -589,17 +590,23 @@ impl WalkingHarness {
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
             issue_opener: Some(opener),
+            data_source_connector: std::sync::Arc::new(
+                garimpo::data_sources::GrafanaConnector::new(
+                    garimpo::github::client::SharedTls::default(),
+                ),
+            ),
             cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
+            webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
         let webhook_state = handlers::rest::webhook::WebhookState {
             database: public_db.pool(),
             secret: std::sync::Arc::new(WEBHOOK_SECRET.parse().unwrap()),
-            trusted_senders: std::sync::Arc::new(trusted_senders),
+            trusted_senders,
         };
 
         let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
