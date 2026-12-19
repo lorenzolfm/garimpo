@@ -713,7 +713,7 @@ pub async fn execute_write(
     let body =
         std::sync::Arc::new(cipher.seal(body.as_bytes()).map_err(crate::admin_logs::Error::Seal)?);
 
-    let allowed = token.scope.allows(database::types::mcp::McpTokenScope::Write);
+    let allowed = token.scope.writes();
     let prepared = if !allowed {
         Err(WriteOutcome::Denied)
     } else if oversized {

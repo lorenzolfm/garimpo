@@ -253,6 +253,7 @@ pub enum TransportError {
     Timeout { after: std::time::Duration },
     NotPrivate,
     InvalidResponse(String),
+    TooLarge { bytes_max: usize },
 }
 
 impl std::fmt::Display for TransportError {
@@ -265,6 +266,9 @@ impl std::fmt::Display for TransportError {
                 "plain http is only for a private or in-cluster host, and this one is public",
             ),
             Self::InvalidResponse(message) => write!(formatter, "invalid HTTP response: {message}"),
+            Self::TooLarge { bytes_max } => {
+                write!(formatter, "invalid HTTP response: response body exceeded {bytes_max} bytes")
+            },
         }
     }
 }
@@ -580,10 +584,9 @@ impl HttpTransport {
             }
             if let Some(chunk) = frame.data_ref() {
                 if body.len().saturating_add(chunk.len()) > self.response_body_max_bytes {
-                    return Err(TransportError::InvalidResponse(format!(
-                        "response body exceeded {} bytes",
-                        self.response_body_max_bytes
-                    )));
+                    return Err(TransportError::TooLarge {
+                        bytes_max: self.response_body_max_bytes,
+                    });
                 }
                 body.extend_from_slice(chunk);
             }
@@ -671,6 +674,9 @@ impl From<TransportError> for GithubError {
             TransportError::Transport(message) => Self::Transport(message),
             TransportError::Timeout { .. } => Self::Timeout,
             TransportError::InvalidResponse(message) => Self::InvalidResponse(message),
+            TransportError::TooLarge { bytes_max } => {
+                Self::InvalidResponse(format!("response body exceeded {bytes_max} bytes"))
+            },
             TransportError::NotPrivate => Self::Transport(error.to_string()),
         }
     }

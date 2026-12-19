@@ -14,7 +14,23 @@ pub(crate) enum ToolKind {
     ListMutationRuns,
     ListInsights,
     GetProjectObservability,
+    Signal(crate::mcp::signals::SignalTool),
     Write(features::mcp::WriteTool),
+}
+
+impl ToolKind {
+    pub(crate) const fn refusal(
+        self,
+        scope: database::types::mcp::McpTokenScope,
+    ) -> Option<&'static str> {
+        let analyst = matches!(scope, database::types::mcp::McpTokenScope::Analyst);
+        match self {
+            Self::Write(_) if !scope.writes() => Some("active write scope required"),
+            Self::Signal(_) if !analyst => Some("analyst scope required"),
+            Self::ListWorkers if analyst => Some("an analyst token reads only its own project"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -26,6 +42,10 @@ pub(crate) struct ToolSpec {
 
 const fn write_tool(tool: features::mcp::WriteTool, summary: &'static str) -> ToolSpec {
     ToolSpec { kind: ToolKind::Write(tool), name: tool.name(), summary }
+}
+
+const fn signal_tool(tool: crate::mcp::signals::SignalTool, name: &'static str) -> ToolSpec {
+    ToolSpec { kind: ToolKind::Signal(tool), name, summary: crate::mcp::signals::summary(tool) }
 }
 
 pub(crate) const TOOLS: &[ToolSpec] = &[
@@ -102,6 +122,10 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
                   service names, effective Loki selector, Tempo service) and configured \
                   LGTM probes by project slug or public_id (read-only).",
     },
+    signal_tool(crate::mcp::signals::SignalTool::ListSignals, "list_signals"),
+    signal_tool(crate::mcp::signals::SignalTool::QueryMetrics, "query_metrics"),
+    signal_tool(crate::mcp::signals::SignalTool::QueryLogs, "query_logs"),
+    signal_tool(crate::mcp::signals::SignalTool::QueryTraces, "query_traces"),
     write_tool(
         features::mcp::WriteTool::TriggerRun,
         "Start CI for a trusted GitHub push using a project slug or UUIDv7 and branch or full SHA.",
@@ -168,6 +192,7 @@ fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
 
 pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     match kind {
+        ToolKind::Signal(tool) => crate::mcp::signals::tool_input_schema(tool),
         ToolKind::Write(tool) => match tool {
             features::mcp::WriteTool::TriggerRun => simple_write_schema(&["project", "ref"]),
             features::mcp::WriteTool::RerunJob => simple_write_schema(&["job_id"]),
@@ -657,10 +682,7 @@ pub(crate) fn tools_list_json(scope: database::types::mcp::McpTokenScope) -> ser
     let tools: Vec<serde_json::Value> = TOOLS
         .iter()
         .copied()
-        .filter(|spec| {
-            !matches!(spec.kind, ToolKind::Write(_))
-                || scope.allows(database::types::mcp::McpTokenScope::Write)
-        })
+        .filter(|spec| spec.kind.refusal(scope).is_none())
         .map(|spec| {
             let write = matches!(spec.kind, ToolKind::Write(_));
             serde_json::json!({
@@ -1354,7 +1376,7 @@ pub(crate) enum ToolCallError {
     Database(database::Error),
 }
 
-fn format_timestamp(at: time::OffsetDateTime) -> String {
+pub(crate) fn format_timestamp(at: time::OffsetDateTime) -> String {
     at.format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_else(|error| unreachable!("OffsetDateTime formats as RFC 3339: {error}"))
 }
@@ -1553,7 +1575,10 @@ fn parse_survivors_per_run(
     })
 }
 
-fn parse_rfc3339_timestamp(field: &'static str, raw: &str) -> Result<time::OffsetDateTime, String> {
+pub(crate) fn parse_rfc3339_timestamp(
+    field: &'static str,
+    raw: &str,
+) -> Result<time::OffsetDateTime, String> {
     time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
         .map_err(|error| format!("{field} must be a valid RFC 3339 timestamp: {error}"))
 }
@@ -1589,6 +1614,23 @@ fn parse_project_filter(raw: &str) -> Result<features::mcp::ProjectFilter, ToolC
             ToolCallError::InvalidArguments(format!("project must be a slug or UUIDv7: {error}"))
         },
     )
+}
+
+async fn project_within_reach(
+    pool: &database::Pool,
+    token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
+    asked: Option<&str>,
+) -> Result<Option<features::mcp::ProjectFilter>, ToolCallError> {
+    let asked = asked.map(parse_project_filter).transpose()?;
+    match features::mcp::within_reach(pool, token.reach(), asked)
+        .await
+        .map_err(ToolCallError::Database)?
+    {
+        features::mcp::WithinReachOutcome::Within(project) => Ok(project),
+        features::mcp::WithinReachOutcome::ProjectNotFound => {
+            Err(ToolCallError::NotFound("project not found".to_owned()))
+        },
+    }
 }
 
 fn parse_branch_ref(raw: &str) -> Result<database::types::GitRefName, ToolCallError> {
@@ -1728,6 +1770,9 @@ pub(crate) async fn execute(
     if let ToolKind::Write(tool) = kind {
         return execute_write(state, token, tool, raw_arguments).await;
     }
+    if kind.refusal(token.scope).is_some() {
+        return Err(ToolCallError::Forbidden);
+    }
     let arguments = match raw_arguments {
         serde_json::Value::Null => serde_json::json!({}),
         other @ serde_json::Value::Object(_) => other,
@@ -1739,6 +1784,7 @@ pub(crate) async fn execute(
     };
     match kind {
         ToolKind::Write(_) => unreachable!("write tools dispatched before reads"),
+        ToolKind::Signal(tool) => crate::mcp::signals::execute(state, token, tool, arguments).await,
         ToolKind::ListProjects => {
             let args: ListProjectsArgs = serde_json::from_value(arguments).map_err(|error| {
                 ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
@@ -1752,9 +1798,15 @@ pub(crate) async fn execute(
                 })
                 .transpose()?;
             let limit = parse_page_limit(args.limit)?;
-            let page = features::mcp::list_projects(pool, args.include_disabled, after, limit)
-                .await
-                .map_err(ToolCallError::Database)?;
+            let page = features::mcp::list_projects(
+                pool,
+                token.reach(),
+                args.include_disabled,
+                after,
+                limit,
+            )
+            .await
+            .map_err(ToolCallError::Database)?;
             let output = ListProjectsOutput {
                 projects: page
                     .projects
@@ -1792,7 +1844,7 @@ pub(crate) async fn execute(
             let args: ListRunsArgs = serde_json::from_value(arguments).map_err(|error| {
                 ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
             })?;
-            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
+            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
             let ref_name = args.branch.as_deref().map(parse_branch_ref).transpose()?;
             let state = args
                 .state
@@ -1839,7 +1891,10 @@ pub(crate) async fn execute(
                 ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
             })?;
             let lookup = parse_run_lookup(&args.run_id)?;
-            match features::mcp::get_run(pool, lookup).await.map_err(ToolCallError::Database)? {
+            match features::mcp::get_run(pool, token.reach(), lookup)
+                .await
+                .map_err(ToolCallError::Database)?
+            {
                 features::mcp::GetRunOutcome::NotFound => {
                     Err(ToolCallError::NotFound("run not found".to_owned()))
                 },
@@ -1923,7 +1978,7 @@ pub(crate) async fn execute(
             })?;
             let lookup = parse_job_lookup(&args.job_id)?;
             let request = parse_job_log_request(&args)?;
-            match features::mcp::job_log(pool, lookup, request)
+            match features::mcp::job_log(pool, token.reach(), lookup, request)
                 .await
                 .map_err(ToolCallError::Database)?
             {
@@ -2014,7 +2069,7 @@ pub(crate) async fn execute(
             let args: ListCrashesArgs = serde_json::from_value(arguments).map_err(|error| {
                 ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
             })?;
-            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
+            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
             let before_id = args
                 .before_id
                 .map(|raw| {
@@ -2046,7 +2101,7 @@ pub(crate) async fn execute(
             let args: ListSchedulesArgs = serde_json::from_value(arguments).map_err(|error| {
                 ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
             })?;
-            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
+            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
             let capacity_unit = args
                 .capacity_unit
                 .as_deref()
@@ -2120,7 +2175,7 @@ pub(crate) async fn execute(
                 serde_json::from_value(arguments).map_err(|error| {
                     ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
                 })?;
-            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
+            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
             let before_job_id = args
                 .before_job_id
                 .map(|raw| {
@@ -2205,7 +2260,7 @@ pub(crate) async fn execute(
                 serde_json::from_value(arguments).map_err(|error| {
                     ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
                 })?;
-            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
+            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
             let before_job_id = args
                 .before_job_id
                 .map(|raw| {
@@ -2282,7 +2337,7 @@ pub(crate) async fn execute(
             let args: ListInsightsArgs = serde_json::from_value(arguments).map_err(|error| {
                 ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
             })?;
-            let project = args.project.as_deref().map(parse_project_filter).transpose()?;
+            let project = project_within_reach(pool, token, args.project.as_deref()).await?;
             let state = args
                 .state
                 .as_deref()
@@ -2300,9 +2355,16 @@ pub(crate) async fn execute(
                 })
                 .transpose()?;
             let limit = parse_page_limit(args.limit)?;
-            match features::mcp::list_insights(pool, project, state, before_id, limit)
-                .await
-                .map_err(ToolCallError::Database)?
+            match features::mcp::list_insights(
+                pool,
+                token.reach(),
+                project,
+                state,
+                before_id,
+                limit,
+            )
+            .await
+            .map_err(ToolCallError::Database)?
             {
                 features::mcp::ListInsightsOutcome::ProjectNotFound => {
                     Err(ToolCallError::NotFound("project not found".to_owned()))
@@ -2374,7 +2436,10 @@ pub(crate) async fn execute(
                 serde_json::from_value(arguments).map_err(|error| {
                     ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
                 })?;
-            let project = parse_project_filter(&args.project)?;
+            let Some(project) = project_within_reach(pool, token, Some(&args.project)).await?
+            else {
+                unreachable!("a named project stays named within reach");
+            };
             match features::mcp::get_project_observability(pool, project)
                 .await
                 .map_err(ToolCallError::Database)?

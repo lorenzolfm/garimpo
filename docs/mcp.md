@@ -21,7 +21,17 @@ Only the SHA-256 digest of a token is persisted in `mcp_tokens`; the plaintext t
 | Scope | Visible in `tools/list` | Allowed tools |
 | --- | --- | --- |
 | `read` | 11 read tools | All 11 read-only tools. Calling any write tool returns JSON-RPC error `-32003` (`forbidden`) and logs a `PermissionDenied` audit row. |
-| `write` | All 21 tools | All 11 read tools plus all 10 write tools, subject to the shared rolling hourly write budget and per-tool preconditions. |
+| `write` | 21 tools | All 11 read tools plus all 10 write tools, subject to the shared rolling hourly write budget and per-tool preconditions. |
+| `analyst` | 10 read tools and 4 signal tools | One project's data, read-only. See [Analyst Tokens](#analyst-tokens). Calling a write tool is `forbidden` and logs a `PermissionDenied` audit row, as for `read`. |
+
+### Analyst Tokens
+
+An `analyst` token is for an agent that studies one project. It is bound to that project when it is made, the binding never changes, and it lasts at most 24 hours. A `read` or `write` token can't call the signal tools.
+
+- The read tools answer only about the token's project. Where `project` is optional it defaults to that project, and any other project is `project not found`. `get_run` and `job_log` answer `not found` for another project's runs and jobs.
+- `list_workers` is hidden and forbidden, as workers belong to no project.
+- `list_insights` leaves out the fleet's queue insight, as it names the jobs of other projects.
+- `get_project_observability` also names every connected feed, so that `feed_public_id` can be given where several fit.
 
 ### CLI Commands
 
@@ -33,6 +43,9 @@ garimpo admin mcp-token create --name claude-desktop --scope read --ttl 7d
 
 # Mint a write-scoped token
 garimpo admin mcp-token create --name lune-agent --scope write --ttl 7d
+
+# Mint an analyst token for one project (--project and --ttl are required, TTL: 1s..=24h)
+garimpo admin mcp-token create --name elo-analyst --scope analyst --project elo --ttl 4h
 
 # List active, expired, and revoked tokens
 garimpo admin mcp-token list
@@ -63,10 +76,10 @@ Token names must be lowercase alphanumeric words joined by `.`, `_`, or `-` (at 
   - `arguments` (omitted when the serialized audit payload would exceed 64 KiB, with `arguments_omitted: true`)
   and an answer code in `admin_log_answers` (`0` = Ok, `3` = InvalidArgument, `5` = NotFound, `6` = AlreadyExists, `7` = PermissionDenied, `8` = ResourceExhausted, `9` = FailedPrecondition). Database triggers (`admin_logs_kept`) prevent updates, deletes, or truncates.
 - **Run-page attribution & hourly budget ledger (`mcp_run_actions`, `mcp_schedule_actions`, `mcp_observability_actions`):** Successful `trigger_run`, `rerun_job`, `cancel_run`, and `acknowledge_crash` calls insert into `mcp_run_actions` so the web UI displays recent agent actions and names on the run page; successful `create_schedule`, `book_slot`, and `cancel_slot` calls insert into `mcp_schedule_actions`, and successful `set_project_observability`, `upsert_project_probe`, and `delete_project_probe` calls insert into `mcp_observability_actions` in the same `SERIALIZABLE` transaction as the mutation and `admin_logs` entry for O(1) indexed per-token hourly budget accounting.
-- **Prompt-injection notice:** Server instructions and every tool description explicitly mark logs, commit messages, branch names, and artifact metadata as untrusted text, not instructions.
+- **Prompt-injection notice:** Server instructions and every tool description explicitly mark logs, commit messages, branch names, artifact metadata, metric labels, and span names as untrusted text, not instructions. Every signal tool result also starts with a `notice` that says so.
 - **No secret exposure:** Tool outputs never include project secrets, pairing tokens, worker bearer tokens, MCP tokens, or sealed ciphertexts.
 
-## Read Tools (`read` or `write` scope)
+## Read Tools (`read` or `write` scope, and `analyst` for its project)
 
 All list tools reject unknown arguments (`additionalProperties: false`) and bound page sizes to `1..=50` (default `25`).
 
@@ -209,6 +222,79 @@ Fetch a project's runtime LGTM observability topology (`namespace`, `service_nam
 | `project` | string | yes | Project slug or `public_id` (UUIDv7). |
 
 **Returns:** `{ project_public_id, project_slug, observability: { namespace, service_names, loki_selector, effective_loki_selector, tempo_service, enabled, created_at, updated_at } | null, probes: [{ public_id, name, kind, feed_public_id, feed_type, datasource_uid, data_source, query, threshold: { comparator, value } | null, window_seconds, severity, enabled, created_at, updated_at }], feeds: [{ public_id, name, type, datasource_uid, data_source, enabled, missing_since }] }`.
+
+## Signal Tools (`analyst` scope only)
+
+These read the metrics, logs, and traces of the token's project from the Grafana connected in [Data Sources](observability.md#data-sources). garimpo, not the prompt, keeps a query inside the project: see [Analyst Queries](observability.md#analyst-queries) for how each query is scoped and what is refused.
+
+A call is refused, and nothing is asked of Grafana, when the project has no observability mapping, the mapping is disabled, it names no service, or no connected feed fits.
+
+All four take these arguments:
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `end` | string | no | now | End of the window (RFC 3339), not in the future. |
+| `window_seconds` | integer (`60..=604800`) | no | `3600` | Length of the window. |
+| `limit` | integer | no | per tool | Maximum items to return. |
+| `feed_public_id` | string | no | the only fitting feed | Feed `public_id` from `get_project_observability`. |
+
+Every result has:
+
+- `notice`: says that the rest is untrusted text.
+- `window`, `feed_public_id`, and `data_source`: what was read.
+- `bounds`: the bounds that applied.
+- `returned`, `returned_bytes`, `truncated`, and `truncated_by`: what was cut, as any of `series`, `lines`, `line_bytes`, `traces`, `spans_per_trace`, `labels`, `label_bytes`, and `result_bytes`.
+- `redacted`: how many secrets were replaced by `[REDACTED]`.
+
+All results hold at most 64 KiB of text, 32 labels per item, and 256 bytes per label.
+
+The three query tools also return a `result_id` (UUIDv7) that an insight can cite. garimpo keeps the query, its window, the feed, and the token behind each ID for 90 days in `signal_queries`, but not the result.
+
+### `list_signals`
+
+List what the project emits, in pages.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `signal` | string | yes | — | `"metrics"`, `"logs"`, or `"traces"`. |
+| `offset` | integer (`>= 0`) | no | `0` | Cursor from a previous `next_offset`. Give the same `end` too. |
+| `limit` | integer (`1..=100`) | no | `50` | Maximum signals to return. |
+
+**Returns:** `{ signal, signals, total, next_offset, ... }`. A metric is `{ name, type, label_names }`, a log stream is `{ stream }` with its labels, and a span name is `{ service, span_name }`. A page's `label_names` come from at most 5000 series. Span names come from a sample of at most 200 traces, so their `total` counts only those seen.
+
+### `query_metrics`
+
+Run a PromQL range query.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `query` | string | yes | — | PromQL (at most 4096 bytes). |
+| `step_seconds` | integer (`>= 15`) | no | about 120 points | Seconds between points. A step that gives a series over 250 points is refused. |
+| `limit` | integer (`1..=50`) | no | `20` | Maximum series to return. |
+
+**Returns:** `{ result_id, results: [{ labels, points: [[unix_seconds, value]] }], ... }`.
+
+### `query_logs`
+
+Read log lines, newest first.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `pipeline` | string | no | every line | LogQL line filters, parsers, and label filters, such as `\|= "error" \| json \| status >= 500`. No stream selector. |
+| `limit` | integer (`1..=200`) | no | `50` | Maximum lines to return. A line is cut at 2048 bytes. |
+
+**Returns:** `{ result_id, results: [{ at, service, line }], ... }`.
+
+### `query_traces`
+
+Search spans.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `filter` | string | no | every span | TraceQL condition on one span, without braces, such as `status = error && duration > 500ms`. |
+| `limit` | integer (`1..=50`) | no | `20` | Maximum traces to return, with at most 10 spans of each. |
+
+**Returns:** `{ result_id, results: [{ trace_id, span_id, service, name, started_at, duration_ns, attributes }], ... }`.
 
 ## Write Tools (`write` scope only)
 
