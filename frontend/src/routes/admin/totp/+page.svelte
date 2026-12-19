@@ -91,87 +91,113 @@
     </SurfaceCard>
   {/if}
 
-  <SurfaceCard as="section" padding="md" class="space-y-5">
-    <div class="flex flex-wrap items-start justify-between gap-3">
-      <div class="space-y-1">
-        <SectionHeading title="Enroll Authenticator App" level="h2" />
-        <p class="text-xs text-fg-secondary">
-          Generate a TOTP secret and confirm with your password and first 6-digit code.
-        </p>
+  {#if form?.removed}
+    <AlertBanner tone="ok">TOTP has been removed from your account.</AlertBanner>
+  {/if}
+
+  {#if !totpEnabled}
+    <SurfaceCard as="section" padding="md" class="space-y-5">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="space-y-1">
+          <SectionHeading title="Enroll Authenticator App" level="h2" />
+          <p class="text-xs text-fg-secondary">
+            Generate a TOTP secret and confirm with your password and first 6-digit code.
+          </p>
+        </div>
+        <StatusBadge tone="neutral" label="TOTP not enabled" size="sm" live={false} />
       </div>
-      <StatusBadge
-        tone={totpEnabled ? "ok" : "neutral"}
-        label={totpEnabled ? "TOTP enabled" : "TOTP not enabled"}
-        size="sm"
-        live={false}
-      />
-    </div>
 
-    {#if form?.enrolError}
-      <AlertBanner tone={form.alreadyEnabled ? "warning" : "error"} role="alert">
-        {form.enrolError}
-      </AlertBanner>
-    {/if}
+      {#if form?.enrolError}
+        <AlertBanner tone="error" role="alert">{form.enrolError}</AlertBanner>
+      {/if}
 
-    <form
-      method="POST"
-      action="?/enrol"
-      use:enhance={() => {
-        enrolling = true;
-        return async ({ update }) => {
-          enrolling = false;
-          await update();
-        };
-      }}
-    >
-      <Button type="submit" variant="primary" disabled={enrolling}>
-        {enrolling
-          ? "Starting enrollment..."
-          : activeEnrollment
-            ? "Generate a new secret"
-            : "Start TOTP enrollment"}
-      </Button>
-    </form>
+      {#if form?.removeError}
+        <AlertBanner tone="error">{form.removeError}</AlertBanner>
+      {/if}
 
-    {#if activeEnrollment}
-      <div class="space-y-4 border-t border-border-subtle pt-5">
-        <div class="space-y-3">
-          {#if qr}
-            <div class="space-y-2">
-              <span class="block text-xs font-medium tracking-wider uppercase text-fg-secondary">
-                Scan QR Code
-              </span>
-              <div class="inline-block max-w-full rounded-lg bg-white p-3">
-                <svg
-                  role="img"
-                  aria-label="Authenticator app QR code"
-                  viewBox={`0 0 ${qr.size} ${qr.size}`}
-                  width={Math.max(176, qr.size * 3)}
-                  class="h-auto max-w-full"
-                  shape-rendering="crispEdges"
-                >
-                  <rect width={qr.size} height={qr.size} fill="#ffffff" />
-                  <path d={qr.path} fill="#000000" />
-                </svg>
+      <form
+        method="POST"
+        action="?/enrol"
+        use:enhance={() => {
+          enrolling = true;
+          return async ({ update }) => {
+            enrolling = false;
+            await update({ refreshAll: true });
+          };
+        }}
+      >
+        <Button type="submit" variant="primary" disabled={enrolling}>
+          {enrolling
+            ? "Starting enrollment..."
+            : activeEnrollment
+              ? "Generate a new secret"
+              : "Start TOTP enrollment"}
+        </Button>
+      </form>
+
+      {#if activeEnrollment}
+        <div class="space-y-4 border-t border-border-subtle pt-5">
+          <div class="space-y-3">
+            {#if qr}
+              <div class="space-y-2">
+                <span class="block text-xs font-medium tracking-wider uppercase text-fg-secondary">
+                  Scan QR Code
+                </span>
+                <div class="inline-block max-w-full rounded-lg bg-white p-3">
+                  <svg
+                    role="img"
+                    aria-label="Authenticator app QR code"
+                    viewBox={`0 0 ${qr.size} ${qr.size}`}
+                    width={Math.max(176, qr.size * 3)}
+                    class="h-auto max-w-full"
+                    shape-rendering="crispEdges"
+                  >
+                    <rect width={qr.size} height={qr.size} fill="#ffffff" />
+                    <path d={qr.path} fill="#000000" />
+                  </svg>
+                </div>
               </div>
-            </div>
-          {:else}
-            <AlertBanner tone="warning" role="alert">
-              Could not generate a QR code. Use the setup details below.
-            </AlertBanner>
-          {/if}
+            {:else}
+              <AlertBanner tone="warning" role="alert">
+                Could not generate a QR code. Use the setup details below.
+              </AlertBanner>
+            {/if}
 
-          {#if activeEnrollment.secret}
+            {#if activeEnrollment.secret}
+              <div class="space-y-1">
+                <div class="flex items-center justify-between gap-2">
+                  <span class="text-xs font-medium tracking-wider uppercase text-fg-secondary">
+                    Secret Key (Base32)
+                  </span>
+                  <CopyButton
+                    value={activeEnrollment.secret}
+                    label="Copy secret"
+                    statusMessage="Secret key copied"
+                    errorMessage="Could not copy secret key"
+                    class="inline-flex min-h-9 items-center rounded-control px-2 font-mono text-xs
+                           font-medium text-accent transition-colors hover:bg-surface-elevated
+                           hover:text-accent-hover"
+                  />
+                </div>
+                <div
+                  class="break-all rounded-control border border-border-subtle bg-canvas px-3 py-2
+                         font-mono text-sm tracking-widest text-accent"
+                >
+                  {activeEnrollment.secret}
+                </div>
+              </div>
+            {/if}
+
             <div class="space-y-1">
               <div class="flex items-center justify-between gap-2">
                 <span class="text-xs font-medium tracking-wider uppercase text-fg-secondary">
-                  Secret Key (Base32)
+                  otpauth URI
                 </span>
                 <CopyButton
-                  value={activeEnrollment.secret}
-                  label="Copy secret"
-                  statusMessage="Secret key copied"
-                  errorMessage="Could not copy secret key"
+                  value={activeEnrollment.otpauthUri}
+                  label="Copy URI"
+                  statusMessage="otpauth URI copied"
+                  errorMessage="Could not copy otpauth URI"
                   class="inline-flex min-h-9 items-center rounded-control px-2 font-mono text-xs
                          font-medium text-accent transition-colors hover:bg-surface-elevated
                          hover:text-accent-hover"
@@ -179,153 +205,139 @@
               </div>
               <div
                 class="break-all rounded-control border border-border-subtle bg-canvas px-3 py-2
-                       font-mono text-sm tracking-widest text-accent"
+                       font-mono text-xs text-fg-secondary"
               >
-                {activeEnrollment.secret}
+                {activeEnrollment.otpauthUri}
               </div>
             </div>
+          </div>
+
+          {#if form?.confirmError}
+            <AlertBanner tone="error">{form.confirmError}</AlertBanner>
           {/if}
 
-          <div class="space-y-1">
-            <div class="flex items-center justify-between gap-2">
-              <span class="text-xs font-medium tracking-wider uppercase text-fg-secondary">
-                otpauth URI
-              </span>
-              <CopyButton
-                value={activeEnrollment.otpauthUri}
-                label="Copy URI"
-                statusMessage="otpauth URI copied"
-                errorMessage="Could not copy otpauth URI"
-                class="inline-flex min-h-9 items-center rounded-control px-2 font-mono text-xs
-                       font-medium text-accent transition-colors hover:bg-surface-elevated
-                       hover:text-accent-hover"
+          <form
+            method="POST"
+            action="?/confirm"
+            use:enhance={() => {
+              confirming = true;
+              return async ({ update }) => {
+                confirming = false;
+                await update({ refreshAll: true });
+              };
+            }}
+            class="space-y-4 border-t border-border-subtle pt-4"
+          >
+            <FormField for="confirmPassword" label="Current Password">
+              <TextInput
+                id="confirmPassword"
+                name="password"
+                type="password"
+                required
+                autocomplete="current-password"
               />
-            </div>
-            <div
-              class="break-all rounded-control border border-border-subtle bg-canvas px-3 py-2
-                     font-mono text-xs text-fg-secondary"
-            >
-              {activeEnrollment.otpauthUri}
-            </div>
-          </div>
+            </FormField>
+
+            <FormField for="totpCode" label="6-Digit Authenticator Code">
+              <TextInput
+                id="totpCode"
+                name="totpCode"
+                type="text"
+                required
+                mono
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                placeholder="123456"
+              />
+            </FormField>
+
+            <Button type="submit" variant="primary" disabled={confirming}>
+              {confirming ? "Confirming..." : "Confirm & Enable TOTP"}
+            </Button>
+          </form>
         </div>
+      {/if}
+    </SurfaceCard>
+  {:else}
+    <SurfaceCard as="section" padding="md" class="space-y-4">
+      <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="space-y-1">
+          <SectionHeading title="Remove TOTP" level="h2" />
+          <p class="text-xs text-fg-secondary">
+            Disable two-factor authentication using your password and a valid TOTP or recovery code.
+          </p>
+        </div>
+        <StatusBadge tone="ok" label="TOTP enabled" size="sm" live={false} />
+      </div>
 
-        {#if form?.confirmError}
-          <AlertBanner tone="error">{form.confirmError}</AlertBanner>
-        {/if}
+      {#if form?.enrolError}
+        <AlertBanner tone={form.alreadyEnabled ? "warning" : "error"} role="alert">
+          {form.enrolError}
+        </AlertBanner>
+      {/if}
 
-        <form
-          method="POST"
-          action="?/confirm"
-          use:enhance={() => {
-            confirming = true;
-            return async ({ update }) => {
-              confirming = false;
-              await update();
-            };
-          }}
-          class="space-y-4 border-t border-border-subtle pt-4"
-        >
-          <FormField for="confirmPassword" label="Current Password">
-            <TextInput
-              id="confirmPassword"
-              name="password"
-              type="password"
-              required
-              autocomplete="current-password"
-            />
+      {#if form?.confirmError}
+        <AlertBanner tone="error">{form.confirmError}</AlertBanner>
+      {/if}
+
+      {#if form?.removeError}
+        <AlertBanner tone="error">{form.removeError}</AlertBanner>
+      {/if}
+
+      <form
+        method="POST"
+        action="?/remove"
+        use:enhance={() => {
+          removing = true;
+          return async ({ update }) => {
+            removing = false;
+            await update({ refreshAll: true });
+          };
+        }}
+        class="space-y-4"
+      >
+        <FormField for="removePassword" label="Current Password">
+          <TextInput
+            id="removePassword"
+            name="password"
+            type="password"
+            required
+            autocomplete="current-password"
+          />
+        </FormField>
+
+        <div class="grid gap-4 sm:grid-cols-2">
+          <FormField for="removeSecondFactorKind" label="Verification Method">
+            <Select
+              id="removeSecondFactorKind"
+              name="secondFactorKind"
+              bind:value={removeSecondFactorKind}
+            >
+              <option value="totp">Authenticator code (TOTP)</option>
+              <option value="recovery">One-time recovery code</option>
+            </Select>
           </FormField>
 
-          <FormField for="totpCode" label="6-Digit Authenticator Code">
+          <FormField
+            for="removeSecondFactorCode"
+            label={removeSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
+          >
             <TextInput
-              id="totpCode"
-              name="totpCode"
+              id="removeSecondFactorCode"
+              name="secondFactorCode"
               type="text"
               required
               mono
-              inputmode="numeric"
-              autocomplete="one-time-code"
-              placeholder="123456"
+              autocomplete={removeSecondFactorKind === "totp" ? "one-time-code" : "off"}
+              placeholder={removeSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
             />
           </FormField>
+        </div>
 
-          <Button type="submit" variant="primary" disabled={confirming}>
-            {confirming ? "Confirming..." : "Confirm & Enable TOTP"}
-          </Button>
-        </form>
-      </div>
-    {/if}
-  </SurfaceCard>
-
-  <SurfaceCard as="section" padding="md" class="space-y-4">
-    <div class="space-y-1">
-      <SectionHeading title="Remove TOTP" level="h2" />
-      <p class="text-xs text-fg-secondary">
-        Disable two-factor authentication using your password and a valid TOTP or recovery code.
-      </p>
-    </div>
-
-    {#if form?.removeError}
-      <AlertBanner tone="error">{form.removeError}</AlertBanner>
-    {/if}
-
-    {#if form?.removed}
-      <AlertBanner tone="ok">TOTP has been removed from your account.</AlertBanner>
-    {/if}
-
-    <form
-      method="POST"
-      action="?/remove"
-      use:enhance={() => {
-        removing = true;
-        return async ({ update }) => {
-          removing = false;
-          await update();
-        };
-      }}
-      class="space-y-4"
-    >
-      <FormField for="removePassword" label="Current Password">
-        <TextInput
-          id="removePassword"
-          name="password"
-          type="password"
-          required
-          autocomplete="current-password"
-        />
-      </FormField>
-
-      <div class="grid gap-4 sm:grid-cols-2">
-        <FormField for="removeSecondFactorKind" label="Verification Method">
-          <Select
-            id="removeSecondFactorKind"
-            name="secondFactorKind"
-            bind:value={removeSecondFactorKind}
-          >
-            <option value="totp">Authenticator code (TOTP)</option>
-            <option value="recovery">One-time recovery code</option>
-          </Select>
-        </FormField>
-
-        <FormField
-          for="removeSecondFactorCode"
-          label={removeSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-        >
-          <TextInput
-            id="removeSecondFactorCode"
-            name="secondFactorCode"
-            type="text"
-            required
-            mono
-            autocomplete={removeSecondFactorKind === "totp" ? "one-time-code" : "off"}
-            placeholder={removeSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-          />
-        </FormField>
-      </div>
-
-      <Button type="submit" variant="danger" disabled={removing}>
-        {removing ? "Removing TOTP..." : "Remove TOTP"}
-      </Button>
-    </form>
-  </SurfaceCard>
+        <Button type="submit" variant="danger" disabled={removing}>
+          {removing ? "Removing TOTP..." : "Remove TOTP"}
+        </Button>
+      </form>
+    </SurfaceCard>
+  {/if}
 </div>

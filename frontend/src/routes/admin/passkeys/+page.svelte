@@ -5,6 +5,7 @@
     AlertBanner,
     Button,
     FormField,
+    HiddenInput,
     SectionHeading,
     Select,
     SurfaceCard,
@@ -19,16 +20,25 @@
     type PasskeyAssertOptions,
     type PasskeyCreateOptions,
   } from "$lib/webauthn";
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
+  const totpEnabled = $derived(data.totpEnabled);
+  const hasPasskeys = $derived(data.passkeys.ok && data.passkeys.items.length > 0);
+
   let webauthnSupported = $state(false);
   let passkeyName = $state("");
-  let stepUpKind = $state<"password" | "passkey">("password");
+  let stepUpChoice = $state<"password" | "passkey">("password");
+  const stepUpKind = $derived.by((): "password" | "passkey" => {
+    if (!hasPasskeys) {
+      return "password";
+    }
+    return totpEnabled ? stepUpChoice : "passkey";
+  });
   let addPassword = $state("");
-  let addSecondFactorKind = $state<"none" | "totp" | "recovery">("none");
+  let addSecondFactorKind = $state<"totp" | "recovery">("totp");
   let addSecondFactorCode = $state("");
   let adding = $state(false);
   let addError = $state<string | null>(null);
@@ -49,24 +59,42 @@
     const serverCredentialId = form?.removeCredentialId;
     return serverCredentialId ? serverCredentialId : null;
   });
-  let removeSecondFactorKind = $state<"none" | "totp" | "recovery">("none");
+  let removeSecondFactorKind = $derived<"totp" | "recovery">(
+    form?.removeSecondFactorKind === "recovery" ? "recovery" : "totp",
+  );
   let removing = $state(false);
-
-  $effect(() => {
-    if (!data.passkeys.ok || data.passkeys.items.length === 0) {
-      stepUpKind = "password";
-    }
-  });
-
-  $effect(() => {
-    if (form?.removeSecondFactorKind) {
-      removeSecondFactorKind = form.removeSecondFactorKind;
-    }
-  });
 
   onMount(() => {
     webauthnSupported = isWebAuthnSupported();
   });
+
+  async function openRemovePanel(credentialId: string) {
+    removeOverride = { forForm: form, state: "open", credentialId };
+    await tick();
+    document.getElementById(`rm-pwd-${credentialId}`)?.focus();
+  }
+
+  async function closeRemovePanel(credentialId: string) {
+    removeOverride = { forForm: form, state: "closed" };
+    await tick();
+    document.getElementById(`rm-trigger-${credentialId}`)?.focus();
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (
+      activeRemoveId === null ||
+      event.key !== "Escape" ||
+      event.isComposing ||
+      event.defaultPrevented
+    ) {
+      return;
+    }
+    const row = document.getElementById(`rm-row-${activeRemoveId}`);
+    if (row?.contains(document.activeElement)) {
+      event.preventDefault();
+      void closeRemovePanel(activeRemoveId);
+    }
+  }
 
   async function handleAddPasskey(event: SubmitEvent) {
     event.preventDefault();
@@ -82,12 +110,9 @@
       addError = "Enter your current password to confirm adding a passkey.";
       return;
     }
-    if (
-      stepUpKind === "password" &&
-      addSecondFactorKind !== "none" &&
-      !addSecondFactorCode.trim()
-    ) {
-      addError = "Enter your second factor code, or select None.";
+    if (stepUpKind === "password" && totpEnabled && !addSecondFactorCode.trim()) {
+      addError =
+        addSecondFactorKind === "totp" ? "Enter your 6-digit TOTP code." : "Enter a recovery code.";
       return;
     }
 
@@ -120,8 +145,8 @@
         stepUp = {
           kind: "password",
           password: addPassword,
-          secondFactorKind: addSecondFactorKind,
-          secondFactorCode: addSecondFactorCode.trim(),
+          secondFactorKind: totpEnabled ? addSecondFactorKind : "none",
+          secondFactorCode: totpEnabled ? addSecondFactorCode.trim() : "",
         };
       }
 
@@ -139,14 +164,16 @@
       addPassword = "";
       addSecondFactorCode = "";
       addSuccess = `Passkey "${trimmedName}" registered.`;
-      await invalidateAll();
     } catch (caught) {
       addError = caught instanceof Error ? caught.message : String(caught);
     } finally {
       adding = false;
+      await invalidateAll();
     }
   }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="mx-auto max-w-2xl space-y-6">
   <section class="space-y-4">
@@ -172,7 +199,7 @@
           {#each data.passkeys.items as passkey (passkey.credentialId)}
             {@const isRemoveOpen = activeRemoveId === passkey.credentialId}
             {@const removeFormId = `rm-form-${passkey.credentialId}`}
-            <li class="space-y-3 p-5">
+            <li id={`rm-row-${passkey.credentialId}`} class="space-y-3 p-5">
               <div class="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p class="text-sm font-medium text-fg-primary">{passkey.name}</p>
@@ -182,6 +209,7 @@
                   </p>
                 </div>
                 <Button
+                  id={`rm-trigger-${passkey.credentialId}`}
                   type="button"
                   variant={isRemoveOpen ? "secondary" : "danger"}
                   size="sm"
@@ -191,9 +219,11 @@
                     ? `Cancel removing passkey ${passkey.name}`
                     : `Remove passkey ${passkey.name}`}
                   onclick={() => {
-                    removeOverride = isRemoveOpen
-                      ? { forForm: form, state: "closed" }
-                      : { forForm: form, state: "open", credentialId: passkey.credentialId };
+                    if (isRemoveOpen) {
+                      void closeRemovePanel(passkey.credentialId);
+                    } else {
+                      void openRemovePanel(passkey.credentialId);
+                    }
                   }}
                 >
                   {isRemoveOpen ? "Cancel" : "Remove"}
@@ -209,8 +239,7 @@
                     removing = true;
                     return async ({ update }) => {
                       removing = false;
-                      removeOverride = null;
-                      await update();
+                      await update({ refreshAll: true });
                     };
                   }}
                   class="space-y-3 rounded-control border border-border-subtle bg-surface-header/70
@@ -233,25 +262,24 @@
                     />
                   </FormField>
 
-                  <div class="grid gap-3 sm:grid-cols-2">
-                    <FormField
-                      for={`rm-sf-kind-${passkey.credentialId}`}
-                      label="Second Factor"
-                      density="sm"
-                    >
-                      <Select
-                        id={`rm-sf-kind-${passkey.credentialId}`}
-                        name="secondFactorKind"
-                        size="sm"
-                        bind:value={removeSecondFactorKind}
+                  {#if totpEnabled}
+                    <div class="grid gap-3 sm:grid-cols-2">
+                      <FormField
+                        for={`rm-sf-kind-${passkey.credentialId}`}
+                        label="Second Factor"
+                        density="sm"
                       >
-                        <option value="none">None</option>
-                        <option value="totp">Authenticator code (TOTP)</option>
-                        <option value="recovery">One-time recovery code</option>
-                      </Select>
-                    </FormField>
+                        <Select
+                          id={`rm-sf-kind-${passkey.credentialId}`}
+                          name="secondFactorKind"
+                          size="sm"
+                          bind:value={removeSecondFactorKind}
+                        >
+                          <option value="totp">Authenticator code (TOTP)</option>
+                          <option value="recovery">One-time recovery code</option>
+                        </Select>
+                      </FormField>
 
-                    {#if removeSecondFactorKind !== "none"}
                       <FormField
                         for={`rm-sf-code-${passkey.credentialId}`}
                         label={removeSecondFactorKind === "totp" ? "TOTP code" : "Recovery code"}
@@ -264,10 +292,17 @@
                           required
                           size="sm"
                           mono
+                          autocomplete={removeSecondFactorKind === "totp" ? "one-time-code" : "off"}
+                          inputmode={removeSecondFactorKind === "totp" ? "numeric" : "text"}
+                          placeholder={removeSecondFactorKind === "totp"
+                            ? "123456"
+                            : "XXXX-XXXX-XXXX-XXXX"}
                         />
                       </FormField>
-                    {/if}
-                  </div>
+                    </div>
+                  {:else}
+                    <HiddenInput name="secondFactorKind" value="none" />
+                  {/if}
 
                   <Button type="submit" variant="danger" size="sm" disabled={removing}>
                     {removing ? "Removing..." : "Confirm removal"}
@@ -285,7 +320,13 @@
     <div class="space-y-1">
       <SectionHeading title="Add Passkey" level="h2" />
       <p class="text-xs text-fg-secondary">
-        Requires fresh verification with your password (and TOTP if enabled) or an existing passkey.
+        {#if !hasPasskeys}
+          Requires fresh verification with your password{totpEnabled ? " and TOTP" : ""}.
+        {:else if totpEnabled}
+          Requires fresh verification with your password and TOTP or an existing passkey.
+        {:else}
+          Requires fresh verification with an existing passkey.
+        {/if}
       </p>
     </div>
 
@@ -314,10 +355,10 @@
           />
         </FormField>
 
-        {#if data.passkeys.ok && data.passkeys.items.length > 0}
+        {#if hasPasskeys && totpEnabled}
           <FormField for="stepUpKind" label="Confirm With">
-            <Select id="stepUpKind" bind:value={stepUpKind}>
-              <option value="password">Password (and TOTP if enabled)</option>
+            <Select id="stepUpKind" bind:value={stepUpChoice}>
+              <option value="password">Password and TOTP</option>
               <option value="passkey">Existing passkey</option>
             </Select>
           </FormField>
@@ -334,16 +375,15 @@
             />
           </FormField>
 
-          <div class="grid gap-4 sm:grid-cols-2">
-            <FormField for="addSecondFactorKind" label="Second Factor">
-              <Select id="addSecondFactorKind" bind:value={addSecondFactorKind}>
-                <option value="none">None</option>
-                <option value="totp">Authenticator code (TOTP)</option>
-                <option value="recovery">One-time recovery code</option>
-              </Select>
-            </FormField>
+          {#if totpEnabled}
+            <div class="grid gap-4 sm:grid-cols-2">
+              <FormField for="addSecondFactorKind" label="Second Factor">
+                <Select id="addSecondFactorKind" bind:value={addSecondFactorKind}>
+                  <option value="totp">Authenticator code (TOTP)</option>
+                  <option value="recovery">One-time recovery code</option>
+                </Select>
+              </FormField>
 
-            {#if addSecondFactorKind !== "none"}
               <FormField
                 for="addSecondFactorCode"
                 label={addSecondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
@@ -353,12 +393,14 @@
                   type="text"
                   required
                   mono
+                  autocomplete={addSecondFactorKind === "totp" ? "one-time-code" : "off"}
+                  inputmode={addSecondFactorKind === "totp" ? "numeric" : "text"}
                   bind:value={addSecondFactorCode}
                   placeholder={addSecondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
                 />
               </FormField>
-            {/if}
-          </div>
+            </div>
+          {/if}
         {/if}
 
         <Button type="submit" variant="primary" disabled={adding}>

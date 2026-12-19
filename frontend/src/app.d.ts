@@ -18,6 +18,7 @@ declare global {
       | {
           status: "authenticated";
           publicId: string;
+          totpEnabled: boolean;
         }
       | {
           status: "must_change_password";
