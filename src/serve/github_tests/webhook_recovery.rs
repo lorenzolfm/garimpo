@@ -1,0 +1,536 @@
+use axum::response::IntoResponse as _;
+
+const BASE_SHA: &str = "9999999999999999999999999999999999999999";
+
+#[derive(Clone)]
+pub(super) struct MockDelivery {
+    id: u64,
+    guid: String,
+    event: &'static str,
+    delivered_at: time::OffsetDateTime,
+    status_code: serde_json::Value,
+    payload: serde_json::Value,
+}
+
+#[derive(Default)]
+pub(super) struct MockHook {
+    newest_first: std::sync::Mutex<Vec<MockDelivery>>,
+    page_max: std::sync::atomic::AtomicUsize,
+    fail_payloads: std::sync::atomic::AtomicBool,
+}
+
+impl MockHook {
+    fn deliveries(&self) -> std::sync::MutexGuard<'_, Vec<MockDelivery>> {
+        self.newest_first.lock().unwrap()
+    }
+
+    pub(super) fn respond(&self, rest: &str, query: &str) -> axum::response::Response {
+        let deliveries = self.deliveries().clone();
+        if let Some(raw_id) = rest.strip_prefix('/') {
+            if self.fail_payloads.load(std::sync::atomic::Ordering::SeqCst) {
+                return http::StatusCode::BAD_GATEWAY.into_response();
+            }
+            let id: u64 = raw_id.parse().unwrap();
+            let found = deliveries.iter().find(|delivery| delivery.id == id).unwrap();
+            let mut detail = listed(found);
+            detail["request"] = serde_json::json!({
+                "headers": { "X-GitHub-Delivery": found.guid },
+                "payload": found.payload,
+            });
+            detail["response"] = serde_json::json!({ "headers": {}, "payload": null });
+            return axum::Json(detail).into_response();
+        }
+        let parameter = |name: &str| {
+            query.split('&').find_map(|pair| pair.strip_prefix(name)?.strip_prefix('='))
+        };
+        let per_page: usize = parameter("per_page").unwrap().parse().unwrap();
+        let per_page = match self.page_max.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => per_page,
+            page_max => per_page.min(page_max),
+        };
+        let from: usize =
+            parameter("cursor").map_or(0, |raw| raw.strip_prefix("v1_").unwrap().parse().unwrap());
+        let page: Vec<_> = deliveries.iter().skip(from).take(per_page).map(listed).collect();
+        let next = from + page.len();
+        let mut response = axum::Json(page).into_response();
+        if next < deliveries.len() {
+            let link = format!(
+                "<https://api.github.com/app/hook/deliveries?per_page={per_page}&cursor=v1_{next}>\
+                 ; rel=\"next\""
+            );
+            response.headers_mut().insert(http::header::LINK, link.parse().unwrap());
+        }
+        response
+    }
+}
+
+fn listed(delivery: &MockDelivery) -> serde_json::Value {
+    let at = delivery.delivered_at.replace_nanosecond(0).unwrap();
+    serde_json::json!({
+        "id": delivery.id,
+        "guid": delivery.guid,
+        "delivered_at": at.format(&time::format_description::well_known::Rfc3339).unwrap(),
+        "redelivery": false,
+        "duration": 0.27,
+        "status": "OK or not, garimpo reads the code",
+        "status_code": delivery.status_code,
+        "event": delivery.event,
+        "action": delivery.payload.get("action"),
+        "installation_id": crate::serve::github_tests::INSTALLATION_ID,
+        "repository_id": crate::serve::github_tests::REPO_ID,
+        "throttled_at": null,
+    })
+}
+
+struct Recovery {
+    harness: crate::serve::github_tests::WalkingHarness,
+    control: crate::serve::github_tests::ControlClient,
+    project: i64,
+    sweeper: features::webhook_recovery::Sweeper,
+    client: tokio_postgres::Client,
+    next_id: u64,
+}
+
+impl Recovery {
+    async fn start() -> Self {
+        let harness = crate::serve::github_tests::WalkingHarness::start(false).await;
+        let mut control =
+            crate::serve::github_tests::ControlClient::connect(harness.grpc_url.clone())
+                .await
+                .unwrap();
+        let project = harness.register_garimpo_project(&mut control).await;
+        let github = std::sync::Arc::clone(&harness.github_client);
+        let sweeper = features::webhook_recovery::Sweeper::new(
+            harness.public_db.pool(),
+            github,
+            std::sync::Arc::new(features::github::TrustedSenders::default_owner()),
+        );
+        let (client, connection) =
+            tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls)
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        Self { harness, control, project, sweeper, client, next_id: 1 }
+    }
+
+    fn github_lists(
+        &mut self,
+        guid: &str,
+        event: &'static str,
+        payload: &serde_json::Value,
+        ago: time::Duration,
+        status_code: impl Into<serde_json::Value>,
+    ) {
+        let delivered_at = self.harness.public_db.now().get() - ago;
+        let delivery = MockDelivery {
+            id: self.next_id,
+            guid: guid.to_owned(),
+            event,
+            delivered_at,
+            status_code: status_code.into(),
+            payload: payload.clone(),
+        };
+        self.next_id += 1;
+        let mut deliveries = self.harness.mock_state.hook.deliveries();
+        deliveries.push(delivery);
+        deliveries.sort_by_key(|delivery| std::cmp::Reverse(delivery.delivered_at));
+    }
+
+    async fn sweep(&mut self) -> features::webhook_recovery::SweepSummary {
+        let budget = database::Budget::of(features::webhook_recovery::SWEEP_TRANSACTIONS_MAX);
+        database::within(budget, self.sweeper.sweep()).await.unwrap()
+    }
+
+    async fn runs(&mut self) -> Vec<crate::proto::Run> {
+        let mut runs = self
+            .control
+            .list_runs(crate::proto::ListRunsRequest {
+                project_id: Some(self.project),
+                limit: Some(50),
+                before_id: None,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .runs;
+        runs.sort_by_key(|run| run.id);
+        runs
+    }
+
+    async fn heads(&mut self) -> Vec<String> {
+        self.runs().await.into_iter().map(|run| run.head_sha).collect()
+    }
+
+    async fn recorded(&self, guid: &str) -> (String, String) {
+        let row = self
+            .client
+            .query_one(
+                "SELECT status::text, coalesce(reason, '')
+                 FROM github_webhook_deliveries WHERE delivery_id = $1",
+                &[&guid],
+            )
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    }
+
+    async fn post(&self, guid: &str, event: &str, payload: &serde_json::Value) -> http::StatusCode {
+        let body = serde_json::to_vec(payload).unwrap();
+        let signature = crate::serve::github_tests::sign_webhook(
+            crate::serve::github_tests::WEBHOOK_SECRET,
+            &body,
+        );
+        let headers = [
+            ("x-github-delivery", guid),
+            ("x-github-event", event),
+            ("x-hub-signature-256", signature.as_str()),
+        ];
+        let (status, _) = crate::serve::github_tests::send_http(
+            self.harness.webhook_addr,
+            http::Method::POST,
+            "/webhooks/github",
+            &headers,
+            body,
+        )
+        .await;
+        status
+    }
+
+    fn requests_of(requests: &[crate::serve::github_tests::RecordedRequest], path: &str) -> usize {
+        requests.iter().filter(|request| request.path.starts_with(path)).count()
+    }
+}
+
+fn push(before: Option<&str>, after: &str) -> serde_json::Value {
+    let repo = crate::serve::github_tests::REPO_ID;
+    let body = crate::serve::github_tests::push_payload(repo, "lorenzolfm", "main", after);
+    let mut payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    if let Some(before) = before {
+        payload["before"] = before.into();
+    }
+    payload
+}
+
+fn pull_request(author: &str, head_repo: i64, number: u64, head: &str) -> serde_json::Value {
+    let head_repo = serde_json::json!({ "id": head_repo, "owner": { "login": "lorenzolfm" } });
+    let body = crate::serve::github_tests::pr_payload(
+        crate::serve::github_tests::REPO_ID,
+        &head_repo,
+        "lorenzolfm",
+        author,
+        number,
+        head,
+        BASE_SHA,
+    );
+    serde_json::from_slice(&body).unwrap()
+}
+
+fn own_pull_request(number: u64, head: &str) -> serde_json::Value {
+    pull_request("lorenzolfm", crate::serve::github_tests::REPO_ID, number, head)
+}
+
+fn synchronize(number: u64, before: &str, head: &str) -> serde_json::Value {
+    let mut payload = own_pull_request(number, head);
+    payload["action"] = "synchronize".into();
+    payload["before"] = before.into();
+    payload
+}
+
+fn seconds(count: i64) -> time::Duration {
+    time::Duration::seconds(count)
+}
+
+#[tokio::test]
+async fn a_pull_request_and_a_push_sent_while_garimpo_is_down_get_their_runs_once_it_is_back() {
+    let mut recovery = Recovery::start().await;
+    let (on_main, on_branch) = ("1".repeat(40), "2".repeat(40));
+    recovery.github_lists("push-down", "push", &push(None, &on_main), seconds(40), 502);
+    recovery.github_lists(
+        "pr-down",
+        "pull_request",
+        &own_pull_request(7, &on_branch),
+        seconds(30),
+        0,
+    );
+
+    let mut tasks = stop::Tasks::new();
+    let source = garimpo::webhook_recovery::Source {
+        github: std::sync::Arc::clone(&recovery.harness.github_client),
+        trusted_senders: std::sync::Arc::new(features::github::TrustedSenders::default_owner()),
+    };
+    let database = recovery.harness.public_db.clone();
+    tasks.spawn("webhook recovery", |stop| async move {
+        garimpo::webhook_recovery::run(database, source, stop).await;
+        Ok(())
+    });
+    let both = tokio::time::timeout(crate::serve::github_tests::WAIT_MAX, async {
+        while recovery.runs().await.len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    });
+    both.await.unwrap();
+    let deadline = tokio::time::Instant::now() + crate::serve::github_tests::WAIT_MAX;
+    tasks.stop().wait(deadline).await.unwrap();
+
+    let runs = recovery.runs().await;
+    let mut found: Vec<_> =
+        runs.iter().map(|run| (run.head_sha.as_str(), run.ref_name.as_str())).collect();
+    found.sort_unstable();
+    let expected =
+        [(on_main.as_str(), "refs/heads/main"), (on_branch.as_str(), "refs/pull/7/head")];
+    assert_eq!(found, expected);
+    for guid in ["push-down", "pr-down"] {
+        assert_eq!(recovery.recorded(guid).await.0, "accepted");
+    }
+
+    let again = recovery.sweep().await;
+    assert_eq!((again.scanned, again.missed), (2, 0));
+    assert_eq!(recovery.runs().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_delivery_answered_503_after_serialization_conflicts_gets_one_run() {
+    let mut recovery = Recovery::start().await;
+    recovery
+        .client
+        .batch_execute(
+            "CREATE FUNCTION conflict() RETURNS trigger LANGUAGE plpgsql AS $body$
+             BEGIN
+               RAISE EXCEPTION 'conflicted on purpose' USING ERRCODE = '40001';
+             END $body$;
+             CREATE TRIGGER conflict BEFORE INSERT ON github_webhook_deliveries
+               FOR EACH ROW EXECUTE FUNCTION conflict();",
+        )
+        .await
+        .unwrap();
+    let head = "3".repeat(40);
+    let payload = push(None, &head);
+    let status = recovery.post("conflicted", "push", &payload).await;
+    assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+    recovery.github_lists("conflicted", "push", &payload, seconds(5), status.as_u16());
+
+    let blocked = recovery.sweep().await;
+    assert_eq!((blocked.missed, blocked.recovered, blocked.failed), (1, 0, 1));
+    assert_eq!(recovery.heads().await, [""; 0]);
+
+    let drop_conflict = "DROP TRIGGER conflict ON github_webhook_deliveries";
+    recovery.client.batch_execute(drop_conflict).await.unwrap();
+    let swept = recovery.sweep().await;
+    assert_eq!((swept.missed, swept.recovered, swept.failed), (1, 1, 0));
+    assert_eq!(recovery.heads().await, std::slice::from_ref(&head));
+    assert_eq!(recovery.sweep().await.missed, 0);
+    assert_eq!(recovery.heads().await, [head]);
+}
+
+#[tokio::test]
+async fn a_delivery_whose_commit_hit_a_lock_timeout_gets_one_run_saved_or_not() {
+    let mut recovery = Recovery::start().await;
+    recovery
+        .client
+        .batch_execute(
+            "CREATE FUNCTION time_out() RETURNS trigger LANGUAGE plpgsql AS $body$
+             BEGIN
+               RAISE EXCEPTION 'canceling statement due to lock timeout' USING ERRCODE = '55P03';
+             END $body$;
+             CREATE CONSTRAINT TRIGGER time_out AFTER INSERT ON github_webhook_deliveries
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION time_out();",
+        )
+        .await
+        .unwrap();
+    let (unsaved, saved) = ("4".repeat(40), "5".repeat(40));
+    let payload = own_pull_request(8, &unsaved);
+    let status = recovery.post("unsaved", "pull_request", &payload).await;
+    assert_eq!(status, http::StatusCode::INTERNAL_SERVER_ERROR);
+    recovery.github_lists("unsaved", "pull_request", &payload, seconds(5), status.as_u16());
+    let drop_time_out = "DROP TRIGGER time_out ON github_webhook_deliveries";
+    recovery.client.batch_execute(drop_time_out).await.unwrap();
+
+    let payload = own_pull_request(9, &saved);
+    let committed = recovery.post("saved", "pull_request", &payload).await;
+    assert_eq!(committed, http::StatusCode::ACCEPTED);
+    recovery.github_lists("saved", "pull_request", &payload, seconds(4), 500);
+    assert_eq!(recovery.heads().await, std::slice::from_ref(&saved));
+
+    let swept = recovery.sweep().await;
+    assert_eq!((swept.missed, swept.recovered), (1, 1));
+    assert_eq!(recovery.heads().await, [saved, unsaved]);
+    assert_eq!(recovery.sweep().await.missed, 0);
+    assert_eq!(recovery.runs().await.len(), 2);
+}
+
+#[tokio::test]
+async fn a_missed_delivery_for_a_commit_with_a_run_gets_no_second_one() {
+    let mut recovery = Recovery::start().await;
+    let head = "6".repeat(40);
+    let pull_request = own_pull_request(10, &head);
+    let status = recovery.post("handled", "pull_request", &pull_request).await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    recovery.github_lists("missed", "push", &push(None, &head), seconds(5), 502);
+    let mut ready = pull_request;
+    ready["action"] = "ready_for_review".into();
+    recovery.github_lists("missed-too", "pull_request", &ready, seconds(4), ());
+
+    let swept = recovery.sweep().await;
+    assert_eq!((swept.missed, swept.recovered), (2, 2));
+    assert_eq!(recovery.heads().await, [head]);
+    for guid in ["missed", "missed-too"] {
+        assert_eq!(recovery.recorded(guid).await.0, "deduplicated");
+    }
+}
+
+#[tokio::test]
+async fn a_missed_pull_request_from_an_untrusted_author_or_a_fork_gets_no_run() {
+    let mut recovery = Recovery::start().await;
+    let repo = crate::serve::github_tests::REPO_ID;
+    let untrusted = pull_request("mallory", repo, 11, &"7".repeat(40));
+    let fork = pull_request("lorenzolfm", repo + 1, 12, &"8".repeat(40));
+    let mut sent_by_another = push(None, &"a".repeat(40));
+    sent_by_another["sender"]["login"] = "mallory".into();
+    recovery.github_lists("untrusted", "pull_request", &untrusted, seconds(5), 502);
+    recovery.github_lists("fork", "pull_request", &fork, seconds(4), 502);
+    recovery.github_lists("sender", "push", &sent_by_another, seconds(3), 502);
+
+    assert_eq!(recovery.sweep().await.recovered, 3);
+    assert_eq!(recovery.runs().await.len(), 0);
+    for guid in ["untrusted", "fork", "sender"] {
+        assert_eq!(recovery.recorded(guid).await.0, "rejected");
+    }
+    assert_eq!(recovery.sweep().await.missed, 0);
+}
+
+#[tokio::test]
+async fn a_missed_push_older_than_the_refs_tip_leaves_the_newer_run_alone() {
+    let mut recovery = Recovery::start().await;
+    let heads = ["1", "2", "3", "4"].map(|digit| digit.repeat(40));
+    let newest = push(Some(&heads[1]), &heads[2]);
+    assert_eq!(recovery.post("live", "push", &newest).await, http::StatusCode::ACCEPTED);
+    let older = push(Some(&heads[3]), &heads[0]);
+    recovery.github_lists("older", "push", &older, seconds(60), 503);
+    assert_eq!(recovery.sweep().await.recovered, 1);
+    assert_eq!(recovery.recorded("older").await.0, "ignored");
+    assert_eq!(recovery.heads().await, std::slice::from_ref(&heads[2]));
+
+    let first = synchronize(13, &heads[0], &heads[1]);
+    let last = synchronize(13, &heads[1], &heads[3]);
+    recovery.github_lists("first", "pull_request", &first, seconds(50), 502);
+    recovery.github_lists("last", "pull_request", &last, seconds(40), 502);
+    assert_eq!(recovery.sweep().await.recovered, 2);
+    assert_eq!(recovery.recorded("last").await.0, "accepted");
+    assert_eq!(recovery.recorded("first").await.0, "ignored");
+    let runs = recovery.runs().await;
+    let found: Vec<_> = runs.iter().map(|run| run.head_sha.as_str()).collect();
+    assert_eq!(found, [&heads[2], &heads[3]]);
+    for run in runs {
+        crate::serve::github_tests::assert_run_queued(&mut recovery.control, run.id).await;
+    }
+}
+
+#[tokio::test]
+async fn a_delivery_recovered_by_a_later_sweep_is_not_older_than_one_recovered_before_it() {
+    let mut recovery = Recovery::start().await;
+    let heads = ["1", "2", "3"].map(|digit| digit.repeat(40));
+    let early = synchronize(16, &heads[0], &heads[1]);
+    recovery.github_lists("early", "pull_request", &early, seconds(600), 502);
+    assert_eq!(recovery.sweep().await.recovered, 1);
+    let late = synchronize(16, &heads[0], &heads[2]);
+    recovery.github_lists("late", "pull_request", &late, seconds(300), 502);
+    assert_eq!(recovery.sweep().await.recovered, 1);
+    assert_eq!(recovery.recorded("late").await.0, "accepted");
+    assert_eq!(recovery.heads().await, [heads[1].clone(), heads[2].clone()]);
+}
+
+#[tokio::test]
+async fn a_missed_push_that_follows_a_delivery_recorded_late_still_gets_its_run() {
+    let mut recovery = Recovery::start().await;
+    let (opened, pushed) = ("b".repeat(40), "c".repeat(40));
+    let status = recovery.post("opened", "pull_request", &own_pull_request(14, &opened)).await;
+    assert_eq!(status, http::StatusCode::ACCEPTED);
+    let missed = synchronize(14, &opened, &pushed);
+    recovery.github_lists("pushed", "pull_request", &missed, seconds(2), 503);
+
+    assert_eq!(recovery.sweep().await.recovered, 1);
+    assert_eq!(recovery.recorded("pushed").await.0, "accepted");
+    let runs = recovery.runs().await;
+    assert_eq!(runs.len(), 2);
+    crate::serve::github_tests::assert_run_superseded(&mut recovery.control, runs[0].id).await;
+    crate::serve::github_tests::assert_run_queued(&mut recovery.control, runs[1].id).await;
+}
+
+#[tokio::test]
+async fn a_sweep_recovers_a_bounded_number_and_the_next_one_continues() {
+    let mut recovery = Recovery::start().await;
+    recovery.harness.mock_state.hook.page_max.store(25, std::sync::atomic::Ordering::SeqCst);
+    let per_sweep = u32::from(features::webhook_recovery::RECOVERIES_PER_SWEEP_MAX);
+    let total = per_sweep + 5;
+    for index in 0..total {
+        let mut payload = push(None, &"d".repeat(40));
+        payload["ref"] = format!("refs/heads/topic-{index}").into();
+        let guid = format!("bulk-{index}");
+        recovery.github_lists(&guid, "push", &payload, seconds(i64::from(index) + 10), 502);
+    }
+    let answered = push(None, &"e".repeat(40));
+    recovery.github_lists("answered", "push", &answered, seconds(5), 202);
+    recovery.github_lists("refused", "push", &answered, seconds(5), 403);
+    let mut labeled = own_pull_request(15, &"f".repeat(40));
+    labeled["action"] = "labeled".into();
+    recovery.github_lists("labeled", "pull_request", &labeled, seconds(5), 502);
+
+    let first = recovery.sweep().await;
+    let found = (first.scanned, first.missed, first.recovered, first.left);
+    assert_eq!(found, (total + 3, total, per_sweep, 5));
+    let second = recovery.sweep().await;
+    assert_eq!((second.missed, second.recovered, second.left), (5, 5, 0));
+    assert_eq!(recovery.sweep().await.missed, 0);
+    assert_eq!(recovery.runs().await.len(), 0);
+}
+
+#[tokio::test]
+async fn a_complete_sweep_is_not_repeated_past_its_overlap() {
+    let mut recovery = Recovery::start().await;
+    recovery.harness.mock_state.hook.page_max.store(1, std::sync::atomic::Ordering::SeqCst);
+    let ignored = push(None, &"d".repeat(40));
+    recovery.github_lists("recent", "push", &ignored, seconds(5), 202);
+    for hours in [2, 24, 71, 73] {
+        let ago = time::Duration::hours(hours);
+        recovery.github_lists(&format!("{hours}-hours"), "push", &ignored, ago, 202);
+    }
+    assert_eq!(recovery.sweep().await.scanned, 4);
+    assert_eq!(recovery.sweep().await.scanned, 1);
+    let requests = recovery.harness.mock_state.recorded().await;
+    assert_eq!(Recovery::requests_of(&requests, "/app/hook/deliveries"), 5 + 2);
+
+    let hook = &recovery.harness.mock_state.hook;
+    hook.fail_payloads.store(true, std::sync::atomic::Ordering::SeqCst);
+    let head = "e".repeat(40);
+    recovery.github_lists("held", "push", &push(None, &head), seconds(5), 502);
+    let failed = recovery.sweep().await;
+    assert_eq!((failed.missed, failed.failed), (1, 1));
+    let hook = &recovery.harness.mock_state.hook;
+    hook.fail_payloads.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(recovery.sweep().await.recovered, 1);
+    assert_eq!(recovery.heads().await, [head]);
+}
+
+#[tokio::test]
+async fn a_missed_delivery_with_no_usable_payload_is_recorded_and_not_asked_for_again() {
+    let mut recovery = Recovery::start().await;
+    let too_big = features::github::WEBHOOK_PAYLOAD_BYTES_MAX;
+    recovery.github_lists("empty", "push", &serde_json::Value::Null, seconds(5), 502);
+    let mut padded = push(None, &"d".repeat(40));
+    padded["padding"] = "x".repeat(too_big).into();
+    recovery.github_lists("big", "push", &padded, seconds(4), 502);
+    let mut malformed = push(None, &"d".repeat(40));
+    malformed["after"] = "not-a-commit".into();
+    recovery.github_lists("malformed", "push", &malformed, seconds(3), 502);
+
+    let swept = recovery.sweep().await;
+    assert_eq!((swept.missed, swept.unrecoverable, swept.recovered), (3, 2, 1));
+    for (guid, reason) in [("empty", "no payload"), ("big", "bytes"), ("malformed", "commit")] {
+        let (status, recorded) = recovery.recorded(guid).await;
+        assert_eq!(status, "bad_request", "{guid}");
+        assert!(recorded.contains(reason), "{guid}: {recorded}");
+    }
+    assert_eq!(recovery.sweep().await.missed, 0);
+    assert_eq!(recovery.runs().await.len(), 0);
+}

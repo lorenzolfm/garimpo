@@ -72,6 +72,7 @@ pub use crate::webhook::WebhookEvent;
 pub use crate::webhook::WebhookParseError;
 pub use crate::webhook::evaluate_trigger;
 pub use crate::webhook::evaluate_webhook_trust;
+pub use crate::webhook::github_event_may_start_ci;
 pub use crate::webhook::glob_matches;
 pub use crate::webhook::normalize_repo_url;
 pub use crate::webhook::parse_github_webhook;

@@ -10,6 +10,7 @@ pub mod outbox;
 pub mod reaper;
 pub mod sentinel;
 pub mod watch;
+pub mod webhook_recovery;
 
 #[cfg(doctest)]
 mod doctests;

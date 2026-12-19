@@ -39,6 +39,7 @@ pub mod schedules;
 pub mod sentinel;
 pub mod signals;
 pub mod watch;
+pub mod webhook_recovery;
 
 #[cfg(doctest)]
 mod doctests;

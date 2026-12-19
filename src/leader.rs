@@ -3,6 +3,7 @@ const RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 pub(crate) async fn lead(
     outbox_database: database_runtime::Database,
     reaper_database: database_runtime::Database,
+    webhook_recovery: Option<garimpo::webhook_recovery::Source>,
     sessions: database_runtime::Sessions,
     outbox_addresses: Vec<garimpo::outbox::Address>,
     draining: stop::Draining,
@@ -39,6 +40,13 @@ pub(crate) async fn lead(
         garimpo::metrics::gauges(outbox_database, outbox_addresses, stop).await;
         Ok(())
     });
+    if let Some(source) = webhook_recovery {
+        let recovery_database = reaper_database.clone();
+        tasks.spawn("webhook recovery", |stop| async move {
+            garimpo::webhook_recovery::run(recovery_database, source, stop).await;
+            Ok(())
+        });
+    }
     tasks.spawn("ci lease reaper", |stop| async move {
         garimpo::reaper::run(reaper_database, stop).await;
         Ok(())

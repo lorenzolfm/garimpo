@@ -1,6 +1,8 @@
 use base64::Engine as _;
 use http_body_util::BodyExt as _;
 
+mod webhook_recovery;
+
 type ControlClient =
     crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
 type ProjectsClient =
@@ -136,6 +138,7 @@ struct MockGithubState {
     fail_first_in_progress: std::sync::atomic::AtomicBool,
     reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
+    hook: webhook_recovery::MockHook,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
 }
 
@@ -164,6 +167,7 @@ impl MockGithubState {
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
+            hook: webhook_recovery::MockHook::default(),
             verifier,
         })
     }
@@ -255,6 +259,12 @@ async fn mock_github_handler(
             return axum::Json(serde_json::json!({ "sha":sha })).into_response();
         }
         return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    if method == axum::http::Method::GET
+        && let Some(rest) = path.strip_prefix("/app/hook/deliveries")
+    {
+        state.verify_jwt(&auth);
+        return state.hook.respond(rest, uri.query().unwrap_or(""));
     }
     if method == axum::http::Method::GET && path == "/app/installations" {
         state.verify_jwt(&auth);

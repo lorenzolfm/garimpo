@@ -1749,3 +1749,34 @@ fn rejects_malformed_check_rerun_payloads_and_enforces_sender_trust() {
         project_config::TrustCheck::MissingSender,
     );
 }
+
+#[test]
+fn only_events_the_parser_acts_on_may_start_ci() {
+    let events = ["push", "pull_request", "check_run", "check_suite", "ping", "issues"];
+    let actions = [
+        "opened",
+        "synchronize",
+        "reopened",
+        "ready_for_review",
+        "closed",
+        "labeled",
+        "rerequested",
+        "completed",
+    ];
+    for event in events {
+        for action in actions {
+            let payload = serde_json::json!({ "action": action }).to_string();
+            let parsed = project_config::parse_github_webhook(event, payload.as_bytes());
+            let ignored = matches!(parsed, Ok(project_config::ParsedWebhookEvent::Ignored(_)));
+            assert_eq!(
+                project_config::github_event_may_start_ci(event, Some(action)),
+                !ignored,
+                "{event} {action}: {parsed:?}"
+            );
+        }
+    }
+    assert!(project_config::github_event_may_start_ci("push", None));
+    for event in ["pull_request", "check_run", "check_suite"] {
+        assert!(!project_config::github_event_may_start_ci(event, None), "{event}");
+    }
+}
