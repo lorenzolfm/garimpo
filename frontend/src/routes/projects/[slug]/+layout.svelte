@@ -1,5 +1,7 @@
 <script lang="ts">
   import { page } from "$app/state";
+  import { AlertBanner } from "$lib/components/ui";
+  import { formatTimestamp } from "$lib/format";
   import type { LayoutProps } from "./$types";
 
   let { data, children }: LayoutProps = $props();
@@ -165,6 +167,19 @@
       </a>
     </nav>
   </div>
+
+  {#if data.project.configSyncError}
+    <AlertBanner tone="error" title="garimpo.toml sync failed">
+      <p class="font-mono text-xs break-words whitespace-pre-wrap">
+        {data.project.configSyncError}
+      </p>
+      {#if data.project.configSyncErrorAt}
+        <p class="mt-1 text-xs text-fg-secondary">
+          Last failed {formatTimestamp(data.project.configSyncErrorAt)}
+        </p>
+      {/if}
+    </AlertBanner>
+  {/if}
 
   {@render children()}
 </div>

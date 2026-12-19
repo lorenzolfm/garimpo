@@ -2691,6 +2691,59 @@ fn is_ci_toml_step(kind: crate::types::JobKind, spec_json: &crate::types::ci::Jo
         && spec_json.as_value().get("ci_toml_step").and_then(serde_json::Value::as_str).is_some()
 }
 
+fn says_whether_the_check_passed(state: crate::types::JobState) -> bool {
+    match state {
+        crate::types::JobState::Succeeded
+        | crate::types::JobState::Failed
+        | crate::types::JobState::Crashed
+        | crate::types::JobState::Incomplete => true,
+        crate::types::JobState::Queued
+        | crate::types::JobState::Leased
+        | crate::types::JobState::Running
+        | crate::types::JobState::Stopping
+        | crate::types::JobState::Cancelled
+        | crate::types::JobState::TimedOut
+        | crate::types::JobState::WorkerLost
+        | crate::types::JobState::Preempted => false,
+    }
+}
+
+struct FinishedAttempt<'a> {
+    job_id: crate::types::JobId,
+    attempt: crate::types::NonNegativeSmallint,
+    state: crate::types::JobState,
+    summary_markdown: Option<&'a crate::types::SummaryMarkdown>,
+    finished_at: time::OffsetDateTime,
+}
+
+async fn keep_attempt_outcomes(
+    connection: &mut crate::WriteConnection<'_>,
+    attempts: &[FinishedAttempt<'_>],
+) -> Result<(), crate::Error> {
+    assert!(attempts.len() <= usize::from(RUN_JOBS_MAX));
+    if attempts.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<_> = attempts
+        .iter()
+        .map(|finished| {
+            assert!(*finished.attempt > 0);
+            assert!(says_whether_the_check_passed(finished.state));
+            (
+                crate::schema::job_attempt_outcomes::job_id.eq(finished.job_id),
+                crate::schema::job_attempt_outcomes::attempt.eq(finished.attempt),
+                crate::schema::job_attempt_outcomes::state.eq(finished.state),
+                crate::schema::job_attempt_outcomes::summary_markdown.eq(finished.summary_markdown),
+                crate::schema::job_attempt_outcomes::finished_at.eq(finished.finished_at),
+            )
+        })
+        .collect();
+    diesel::insert_into(crate::schema::job_attempt_outcomes::table)
+        .values(rows)
+        .execute_exact(connection, attempts.len())
+        .await
+}
+
 async fn try_requeue_job(
     connection: &mut crate::WriteConnection<'_>,
     run_row: &RunRow,
@@ -2742,6 +2795,16 @@ async fn try_requeue_job(
     assert!(*job.attempt < job.max_attempts.get());
     assert!(infrastructure || is_ci_toml_step(job.kind, &job.spec_json));
     assert_eq!(job.lifecycle.state(), crate::types::JobState::Queued);
+    if let JobCompletion::Failed { summary_markdown, .. } = completion {
+        let finished = FinishedAttempt {
+            job_id,
+            attempt: job.attempt,
+            state: crate::types::JobState::Failed,
+            summary_markdown: summary_markdown.as_ref(),
+            finished_at: now.get(),
+        };
+        keep_attempt_outcomes(connection, &[finished]).await?;
+    }
     let run = bump_run_version_locked(connection, run_row).await?;
     Ok(Some(CompleteJobOutcome::Requeued { job: Box::new(job), run: Box::new(run) }))
 }
@@ -3758,6 +3821,23 @@ impl<'a> RerunPlan<'a> {
         let run_id = self.locked.run.id;
         let now = connection.now();
         let empty_summary = serde_json::json!({});
+        let finished: Vec<FinishedAttempt<'_>> = self
+            .locked
+            .rows
+            .iter()
+            .filter(|row| self.targets.contains(row.name.as_str()))
+            .filter(|row| says_whether_the_check_passed(row.state))
+            .map(|row| FinishedAttempt {
+                job_id: row.id,
+                attempt: row.attempt,
+                state: row.state,
+                summary_markdown: row.summary_markdown.as_ref(),
+                finished_at: row
+                    .finished_at
+                    .unwrap_or_else(|| unreachable!("jobs_state gives a finished job a time")),
+            })
+            .collect();
+        keep_attempt_outcomes(connection, &finished).await?;
         let mut jobs = std::collections::BTreeMap::new();
         for ((state, next_max), batch) in self.batches {
             let count = u16::try_from(batch.len()).unwrap_or_else(|_| unreachable!("bounded run"));

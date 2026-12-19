@@ -6508,6 +6508,116 @@ async fn step_retries_allow_failure_and_when_status_reconcile_correctly()
 }
 
 #[tokio::test]
+async fn requeued_jobs_keep_the_outcome_of_each_finished_attempt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "attempts", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(
+        database::queries::ci_runs::LEASE_TTL_DEFAULT,
+    )?;
+    let steps = vec![ci_step("flaky", vec![], 3, serde_json::json!({}))?];
+    let run = create_run_with_jobs(pool, project.id, 1, steps).await?.run;
+    let attempts = || async {
+        let jobs = pool
+            .read(async |connection| {
+                let now = connection.now().get();
+                database::queries::performance::list_project_jobs_in_window(
+                    connection,
+                    project.id,
+                    start_time(),
+                    now,
+                )
+                .await
+            })
+            .await?;
+        assert_eq!(jobs.len(), 1);
+        Ok::<_, database::Error>(
+            jobs[0]
+                .earlier_attempts
+                .iter()
+                .map(|attempt| {
+                    let summary = attempt.summary_markdown.as_deref().map(str::to_owned);
+                    (attempt.state, summary)
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let rerun_all = || {
+        pool.write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                run.id,
+                database::queries::ci_runs::RerunRunMode::All,
+            )
+            .await
+        })
+    };
+    let failed = |summary: &str| {
+        Ok::<_, Box<dyn std::error::Error>>(database::queries::ci_runs::JobCompletion::Failed {
+            exit_code: std::num::NonZeroI32::new(1),
+            summary_markdown: Some(database::types::SummaryMarkdown::try_from(summary)?),
+        })
+    };
+    let pause = std::time::Duration::from_secs(5);
+    let first = (database::types::JobState::Failed, Some("first".to_owned()));
+    let third = (database::types::JobState::Failed, Some("third".to_owned()));
+    let retried = [first.clone(), third.clone()];
+    let passed = (database::types::JobState::Succeeded, None);
+
+    let lease = lease_ready_job(pool, worker.id, ttl).await?;
+    setup.advance(pause);
+    assert!(matches!(
+        finish_step(pool, worker.id, &lease, failed("first")?).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+    ));
+    assert_eq!(attempts().await?, std::slice::from_ref(&first));
+
+    let lease = lease_ready_job(pool, worker.id, ttl).await?;
+    setup.advance(pause);
+    let timed_out = database::queries::ci_runs::JobCompletion::TimedOut { summary_markdown: None };
+    assert!(matches!(
+        finish_step(pool, worker.id, &lease, timed_out).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+    ));
+    assert_eq!(attempts().await?, std::slice::from_ref(&first));
+
+    let lease = lease_ready_job(pool, worker.id, ttl).await?;
+    setup.advance(pause);
+    assert!(matches!(
+        finish_step(pool, worker.id, &lease, failed("third")?).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+    assert_eq!(attempts().await?, std::slice::from_ref(&first));
+
+    setup.advance(pause);
+    assert!(matches!(rerun_all().await?, database::queries::ci_runs::RerunRunOutcome::Requeued(_)));
+    assert_eq!(attempts().await?, retried);
+    let cancelled = pool
+        .write(async |connection| {
+            database::queries::ci_runs::cancel_run(
+                connection,
+                run.id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(cancelled, database::queries::ci_runs::CancelRunOutcome::Cancelled { .. }));
+    assert!(matches!(rerun_all().await?, database::queries::ci_runs::RerunRunOutcome::Requeued(_)));
+    assert_eq!(attempts().await?, retried);
+
+    let lease = lease_ready_job(pool, worker.id, ttl).await?;
+    setup.advance(pause);
+    succeed_leased_job(pool, worker.id, lease.job.id, lease.lease_id, ttl).await?;
+    assert_eq!(attempts().await?, retried);
+    assert!(matches!(rerun_all().await?, database::queries::ci_runs::RerunRunOutcome::Requeued(_)));
+    assert_eq!(attempts().await?, [first, third, passed]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn allowed_failures_unblock_dependents_and_skip_hooks_only_after_exhaustion()
 -> Result<(), Box<dyn std::error::Error>> {
     let setup = Setup::new().await;
