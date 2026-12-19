@@ -9621,6 +9621,7 @@ command = "echo publish"
             cache_push_name: None,
             cache_substituter: None,
             cache_push_branches: Vec::new(),
+            log_positions: true,
         };
 
         let job_scratch = context.jobs_dir.join("matrix-release");
