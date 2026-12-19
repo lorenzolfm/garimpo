@@ -498,7 +498,10 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         &pool,
         &database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
-            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::default(),
+            },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -855,7 +858,10 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         &pool,
         &database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
-            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::default(),
+            },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),

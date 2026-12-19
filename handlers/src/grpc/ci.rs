@@ -56,7 +56,7 @@ impl ControlGrpc {
         let Some(fetcher) = &self.state.repo_file_fetcher else {
             return Ok(project_config::DispatchInputSpecs::default());
         };
-        let fetched = fetcher
+        let outcome = fetcher
             .fetch_repo_file(
                 &project.github_owner,
                 &project.github_repo,
@@ -69,7 +69,7 @@ impl ControlGrpc {
             .map_err(|error| {
                 tonic::Status::unavailable(format!("failed to fetch ci.toml: {error}"))
             })?;
-        match fetched {
+        match outcome {
             features::github::RepoFileOutcome::Found(content) => {
                 project_config::parse_ci_toml_dispatch_inputs(&content).map_err(|error| {
                     tonic::Status::invalid_argument(format!("invalid ci.toml inputs: {error}"))
@@ -962,13 +962,9 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         updated_at: Some(crate::grpc::timestamp(run.updated_at)),
         root_flake_has_x86_64_linux_checks: run.root_flake_has_x86_64_linux_checks,
         public_id: Some(run.public_id.to_string()),
-        inputs: run
-            .trigger
-            .inputs()
-            .map(|inputs| {
-                inputs.as_map().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
-            })
-            .unwrap_or_default(),
+        inputs: run.trigger.inputs().map_or_default(|inputs| {
+            inputs.as_map().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
+        }),
     }
 }
 

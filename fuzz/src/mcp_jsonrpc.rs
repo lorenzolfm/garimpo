@@ -168,7 +168,11 @@ fn parse_write_tool(
                 assert!(branch.as_str().starts_with("refs/heads/"));
                 features::mcp::RequestedRef::Branch(branch)
             };
-            Some(features::mcp::WriteRequest::Trigger(project, requested))
+            Some(features::mcp::WriteRequest::Trigger(
+                project,
+                requested,
+                std::collections::BTreeMap::new(),
+            ))
         },
         "rerun_job" if object.len() == 1 => {
             Some(features::mcp::WriteRequest::Rerun(parse_job_lookup(field("job_id")?)?))
