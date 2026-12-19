@@ -9563,6 +9563,8 @@ command = "echo publish"
             last_run_has_x86_64_linux_checks: None,
             cache_name: None,
             default_branch: "main".to_owned(),
+            config_sync_error: None,
+            config_sync_error_at: None,
         };
         let run = crate::proto::Run {
             id: 10,
