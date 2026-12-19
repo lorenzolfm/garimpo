@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
   import { untrack } from "svelte";
   import {
     AlertBanner,
@@ -69,12 +69,12 @@
     shardCount?: string;
   }
 
-  export interface BookingSuccessInfo {
+  export type BookingSuccessInfo = {
     slotPublicId: string | null;
     slotStartsAt: string | null;
-    slotCapacityUnit: string | null;
+    booking: Pick<SlotView, "capacityUnit" | "projectSlug" | "kind">;
     summary: string | null;
-  }
+  };
 
   interface Props {
     mode: BookingFormMode;
@@ -384,6 +384,22 @@
   }
 
   const controlClass = "min-h-10 border-border-strong bg-surface-elevated";
+  const submitBooking: SubmitFunction<BookingSuccessInfo> = () => {
+    submitting = true;
+    return async ({ result, update }) => {
+      try {
+        await update({ reset: false });
+        if (result.type === "success") {
+          if (!result.data?.booking) {
+            throw new Error("Successful booking action omitted the saved booking");
+          }
+          onSuccess(result.data);
+        }
+      } finally {
+        submitting = false;
+      }
+    };
+  };
 </script>
 
 <SurfaceCard as="section" ariaLabelledby="booking-form-heading" class="space-y-5">
@@ -421,37 +437,7 @@
       page first.
     </AlertBanner>
   {:else}
-    <form
-      method="POST"
-      action={formAction}
-      class="space-y-5"
-      use:enhance={() => {
-        submitting = true;
-        return async ({ result, update }) => {
-          try {
-            await update({ reset: false });
-            if (result.type === "success") {
-              const data = result.data as
-                | {
-                    slotPublicId?: string | null;
-                    slotStartsAt?: string | null;
-                    slotCapacityUnit?: string | null;
-                    summary?: string | null;
-                  }
-                | undefined;
-              onSuccess({
-                slotPublicId: data?.slotPublicId ?? null,
-                slotStartsAt: data?.slotStartsAt ?? null,
-                slotCapacityUnit: data?.slotCapacityUnit ?? null,
-                summary: data?.summary ?? null,
-              });
-            }
-          } finally {
-            submitting = false;
-          }
-        };
-      }}
-    >
+    <form method="POST" action={formAction} class="space-y-5" use:enhance={submitBooking}>
       {#if mode.kind === "edit-schedule"}
         <HiddenInput name="schedulePublicId" value={mode.schedule.publicId} />
         <HiddenInput name="enabled" value={scheduleEnabled ? "true" : "false"} />

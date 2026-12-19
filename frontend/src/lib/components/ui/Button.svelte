@@ -9,12 +9,13 @@
     variant?: ButtonVariant;
     size?: "sm" | "md";
     fullWidth?: boolean;
-    label?: string;
     class?: ClassValue;
-    children?: Snippet;
   }
 
+  type Content = { children: Snippet } | { children?: never; "aria-label": string };
+
   type Props = CommonProps &
+    Content &
     (
       | (Omit<HTMLButtonAttributes, keyof CommonProps> & {
           href?: never;
@@ -31,7 +32,6 @@
     variant = "primary",
     size = "md",
     fullWidth = false,
-    label,
     element = $bindable(),
     class: className = "",
     children,
@@ -85,10 +85,6 @@
   <a bind:this={element} {...rest} class={baseClasses}>
     {@render children?.()}
   </a>
-{:else if label !== undefined}
-  <button bind:this={element} type={rest.type ?? "button"} {...rest} class={baseClasses}
-    >{label}</button
-  >
 {:else}
   <button bind:this={element} type={rest.type ?? "button"} {...rest} class={baseClasses}>
     {@render children?.()}

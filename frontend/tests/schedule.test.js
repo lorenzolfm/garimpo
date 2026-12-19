@@ -1149,21 +1149,29 @@ describe("schedule pure logic", () => {
       },
     ];
 
+    assert.deepEqual(
+      scheduleLib.filtersForBooking({ machine: "m1", project: "elo", kind: "mutation" }, slots[1]),
+      { machine: "m1", project: "elo", kind: null },
+    );
+    assert.deepEqual(
+      scheduleLib.filtersForBooking({ machine: "m2", project: "elo", kind: "mutation" }, slots[2]),
+      { machine: null, project: null, kind: "mutation" },
+    );
     assert.equal(scheduleLib.hasActiveScheduleFilters({}), false);
     assert.equal(
       scheduleLib.hasActiveScheduleFilters({ machine: "m1", project: null, kind: null }),
       true,
     );
-    assert.equal(scheduleLib.filterSlots(slots, {}).length, 4);
+    assert.equal(scheduleLib.filterScheduleItems(slots, {}).length, 4);
     assert.deepEqual(
       scheduleLib
-        .filterSlots(slots, { machine: "m1", project: "ELO", kind: "mutation" })
+        .filterScheduleItems(slots, { machine: "m1", project: "ELO", kind: "mutation" })
         .map((slot) => slot.publicId),
       ["slot-1"],
     );
     assert.deepEqual(
       scheduleLib
-        .filterSchedules(schedules, { machine: "m1", project: "elo", kind: "mutation" })
+        .filterScheduleItems(schedules, { machine: "m1", project: "elo", kind: "mutation" })
         .map((schedule) => schedule.publicId),
       ["sched-1"],
     );
@@ -1698,7 +1706,10 @@ describe("schedule SSR and accessibility", () => {
     assert.match(body, /tabindex="0"[^>]*data-date="2026-12-14"[^>]*data-hour="0"/);
     assert.match(body, /tabindex="-1"[^>]*data-date="2026-12-14"[^>]*data-hour="1"/);
     assert.match(body, /aria-label="Book slot on Monday, Dec 14 at 00:00"/);
-    assert.match(body, /aria-label="Book slot on Monday, Dec 14"[^>]*>\s*\+ Book/);
+    assert.match(
+      body,
+      /aria-label="Book slot on Monday, Dec 14"[^>]*>\s*(?:<!--[^>]*-->\s*)*\+ Book/,
+    );
     assert.match(body, /aria-label="Selected machine status"/);
     assert.match(body, /homelab-1 · online · x86-64 · fuzz/);
   });
@@ -1891,9 +1902,11 @@ describe("schedule SSR and accessibility", () => {
     assert.match(filtered.body, /1 of 2/);
     assert.match(filtered.body, /href="\/projects\/elo"/);
     assert.match(filtered.body, /href="\/machines"/);
-    assert.match(
-      filtered.body,
-      /href="\/schedule\?week=2026-12-21&amp;machine=m1&amp;project=elo&amp;kind=mutation"/,
+    assert.ok(
+      filtered.body.includes(
+        'href="/schedule?week=2026-12-21&amp;machine=m1' +
+          '&amp;project=elo&amp;kind=mutation&amp;book=0"',
+      ),
     );
     assert.doesNotMatch(filtered.body, /href="\/projects\/garimpo"/);
 
@@ -2247,7 +2260,7 @@ describe("schedule end-to-end HTTP flow", () => {
       kind: "booking",
     });
     assert.match(bookingNeverSynced, /has never been synced/);
-    assert.match(bookingNeverSynced, /trigger a config sync from the project page/);
+    assert.match(bookingNeverSynced, /Push garimpo.toml to its default branch to sync targets/);
     assert.doesNotMatch(bookingNeverSynced, /SyncProjectConfig/);
 
     const syncedWithError = scheduleLib.missingTargetsNotice(failedSynced, "fuzz", {
@@ -2264,13 +2277,24 @@ describe("schedule end-to-end HTTP flow", () => {
     const html = await res.text();
     assert.equal(res.status, 200);
     assert.match(html, /Filtered: homelab-1 · elo · Mutation/);
-    assert.match(
-      html,
-      /href="\/schedule\?week=2026-12-07&amp;machine=homelab-1&amp;project=elo&amp;kind=mutation"/,
-    );
-    assert.match(
-      html,
-      /href="\/schedule\?week=2026-12-21&amp;machine=homelab-1&amp;project=elo&amp;kind=mutation"/,
-    );
+    for (const week of ["2026-12-07", "2026-12-21"]) {
+      const href = html.match(new RegExp(`href="(/schedule\\?week=${week}[^"]*)"`))?.[1];
+      assert.ok(href);
+      const link = new URL(href.replaceAll("&amp;", "&"), origin);
+      assert.equal(link.searchParams.get("machine"), "homelab-1");
+      assert.equal(link.searchParams.get("project"), "elo");
+      assert.equal(link.searchParams.get("kind"), "mutation");
+      const page = await fetch(link, { headers: { cookie: COOKIE } });
+      assert.equal(page.status, 200);
+      assert.doesNotMatch(await page.text(), /<dialog[^>]*aria-labelledby="booking-form-heading"/);
+    }
+  });
+
+  it("rejects project filters outside the project slug grammar", async () => {
+    const res = await fetch(`${origin}/schedule?project=bad.slug&book=0`, {
+      headers: { cookie: COOKIE },
+    });
+    assert.equal(res.status, 200);
+    assert.doesNotMatch(await res.text(), /Clear filters/);
   });
 });

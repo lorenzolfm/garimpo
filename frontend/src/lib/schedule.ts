@@ -64,7 +64,6 @@ const DATE_KEY_YEAR_MAX = 9998;
 const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CAPACITY_UNIT_PATTERN = /^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$/;
-const PROJECT_SLUG_PATTERN = /^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$/i;
 const IANA_TIME_ZONE_PATTERN = /^[A-Za-z0-9_+.-]+(\/[A-Za-z0-9_+.-]+)*$/;
 const IANA_TIME_ZONE_DOT_SEGMENT_PATTERN = /(^|\/)\.\.?(\/|$)/;
 const IANA_TIME_ZONE_BYTES_MAX = 64;
@@ -282,10 +281,6 @@ export function isValidCapacityUnit(value: string): boolean {
   return CAPACITY_UNIT_PATTERN.test(value.trim());
 }
 
-export function isValidProjectSlug(value: string): boolean {
-  return PROJECT_SLUG_PATTERN.test(value.trim());
-}
-
 export interface ScheduleFilters {
   machine?: string | null;
   project?: string | null;
@@ -296,49 +291,28 @@ export function hasActiveScheduleFilters(filters: ScheduleFilters): boolean {
   return Boolean(filters.machine || filters.project || filters.kind);
 }
 
-export function filterSlots(slots: readonly SlotView[], filters: ScheduleFilters): SlotView[] {
-  const machine = filters.machine ?? null;
-  const projectLower = filters.project ? filters.project.toLowerCase() : null;
-  const kind = filters.kind ?? null;
-  if (machine === null && projectLower === null && kind === null) {
-    return [...slots];
-  }
-  return slots.filter((slot) => {
-    if (machine !== null && slot.capacityUnit !== machine) {
-      return false;
-    }
-    if (projectLower !== null && slot.projectSlug.toLowerCase() !== projectLower) {
-      return false;
-    }
-    if (kind !== null && slot.kind !== kind) {
-      return false;
-    }
-    return true;
-  });
+type ScheduleItem = Pick<SlotView, "capacityUnit" | "projectSlug" | "kind">;
+
+export function filtersForBooking(filters: ScheduleFilters, item: ScheduleItem) {
+  return {
+    machine: filters.machine === item.capacityUnit ? item.capacityUnit : null,
+    project:
+      filters.project?.toLowerCase() === item.projectSlug.toLowerCase() ? item.projectSlug : null,
+    kind: filters.kind === item.kind ? item.kind : null,
+  };
 }
 
-export function filterSchedules(
-  schedules: readonly ScheduleView[],
+export function filterScheduleItems<T extends ScheduleItem>(
+  items: readonly T[],
   filters: ScheduleFilters,
-): ScheduleView[] {
-  const machine = filters.machine ?? null;
-  const projectLower = filters.project ? filters.project.toLowerCase() : null;
-  const kind = filters.kind ?? null;
-  if (machine === null && projectLower === null && kind === null) {
-    return [...schedules];
-  }
-  return schedules.filter((schedule) => {
-    if (machine !== null && schedule.capacityUnit !== machine) {
-      return false;
-    }
-    if (projectLower !== null && schedule.projectSlug.toLowerCase() !== projectLower) {
-      return false;
-    }
-    if (kind !== null && schedule.kind !== kind) {
-      return false;
-    }
-    return true;
-  });
+): T[] {
+  const project = filters.project?.toLowerCase();
+  return items.filter(
+    (item) =>
+      (!filters.machine || item.capacityUnit === filters.machine) &&
+      (!project || item.projectSlug.toLowerCase() === project) &&
+      (!filters.kind || item.kind === filters.kind),
+  );
 }
 
 export function buildProjectChoices(
@@ -506,28 +480,6 @@ export const SLOT_STATE_VISUALS: Record<SlotDisplayState, SlotStateVisual> = {
   },
 };
 
-export function jobStateBadgeClass(state: string): string {
-  switch (state) {
-    case "succeeded":
-      return "border-status-ok-border bg-status-ok-bg text-status-ok-text";
-    case "crashed":
-    case "failed":
-    case "timed_out":
-    case "worker_lost":
-      return "border-status-error-border bg-status-error-bg text-status-error-text";
-    case "running":
-    case "leased":
-      return "border-status-info-border bg-status-info-bg text-status-info-text";
-    case "stopping":
-    case "preempted":
-    case "incomplete":
-      return "border-status-warning-border bg-status-warning-bg text-status-warning-text";
-    case "cancelled":
-    default:
-      return "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text";
-  }
-}
-
 export function jobStateTone(state: string): StatusTone {
   switch (state) {
     case "succeeded":
@@ -650,7 +602,7 @@ export function missingTargetsNotice(
       }
       return (
         `${project.slug}'s garimpo.toml has never been synced. ` +
-        `Push garimpo.toml to its default branch or trigger a config sync from the project page ` +
+        `Push garimpo.toml to its default branch to sync targets ` +
         `before starting this ${noun}.`
       );
     }
@@ -1658,9 +1610,9 @@ export function parseScheduleQueryPrefill(
   let projectPublicId: string | null = null;
   if (rawProject.length > 0) {
     const lower = rawProject.toLowerCase();
-    const matched = isValidUuid(rawProject)
-      ? projects.find((project) => project.publicId.toLowerCase() === lower)
-      : projects.find((project) => project.slug.toLowerCase() === lower);
+    const matched =
+      projects.find((project) => project.slug.toLowerCase() === lower) ??
+      projects.find((project) => project.publicId.toLowerCase() === lower);
     if (matched) {
       projectPublicId = matched.publicId;
     }

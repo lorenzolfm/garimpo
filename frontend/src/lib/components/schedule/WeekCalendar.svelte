@@ -316,11 +316,12 @@
             variant="secondary"
             size="sm"
             aria-label={`Book slot on ${header.fullLabel}`}
-            label="+ Book"
             onclick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
               onSelectOpenSlot(dateKey, DEFAULT_MOBILE_BOOK_MINUTE, event.currentTarget)}
             class="min-h-9 bg-surface-elevated px-2.5 hover:border-accent/60 hover:text-accent"
-          />
+          >
+            + Book
+          </Button>
         </div>
 
         {#if daySegments.length === 0}

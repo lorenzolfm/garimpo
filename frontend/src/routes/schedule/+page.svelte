@@ -31,8 +31,8 @@
     buildGridBookingPrefill,
     buildMachineChoices,
     buildProjectChoices,
-    filterSchedules,
-    filterSlots,
+    filterScheduleItems,
+    filtersForBooking,
     findWorkerByName,
     formatCountdown,
     formatDateTimeInZone,
@@ -52,6 +52,7 @@
     startOfWeekDateKey,
     workerMetadataBadges,
     type BatchKindName,
+    type ScheduleFilters,
     type GridBookingPrefill,
     type ScheduleView,
     type SlotDisplayState,
@@ -164,8 +165,6 @@
     { value: "mutation", label: "Mutation" },
   ] as const;
 
-  let suppressNextQueryPrefill = false;
-
   let bookingDrawer = $state<BookingDrawerState | null>(untrack(initialBookingDrawer));
   let lastAppliedQueryPrefillKey = untrack(() =>
     data.selectedSlotId === null ? queryPrefillKey(data.queryPrefill) : null,
@@ -189,10 +188,6 @@
       return;
     }
     lastAppliedQueryPrefillKey = key;
-    if (suppressNextQueryPrefill) {
-      suppressNextQueryPrefill = false;
-      return;
-    }
     if (key !== null && data.queryPrefill.openBooking) {
       dismissedFeedback = true;
       bookingNotice = null;
@@ -414,19 +409,18 @@
     activeFilters.machine ? workerMetadataBadges(selectedFilterWorker) : [],
   );
 
-  const filteredSlots = $derived(filterSlots(data.slots, activeFilters));
-  const filteredSchedules = $derived(filterSchedules(data.schedules, activeFilters));
+  const filteredSlots = $derived(filterScheduleItems(data.slots, activeFilters));
+  const filteredSchedules = $derived(filterScheduleItems(data.schedules, activeFilters));
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
   const todayWeekStart = $derived(startOfWeekDateKey(localDateKey(now, browserTimeZone)));
 
-  function buildScheduleUrl(next: {
-    week?: string;
-    slot?: string | null;
-    machine?: string | null;
-    project?: string | null;
-    kind?: BatchKindName | null;
-  }): string {
+  function buildScheduleUrl(
+    next: ScheduleFilters & {
+      week?: string;
+      slot?: string | null;
+    },
+  ): string {
     const params = new URLSearchParams();
     const week = next.week ?? data.weekStart;
     const slot = "slot" in next ? next.slot : data.selectedSlotId;
@@ -448,16 +442,14 @@
     if (kind) {
       params.set("kind", kind);
     }
+    if (project || kind) {
+      params.set("book", "0");
+    }
     const query = params.toString();
     return query.length > 0 ? `/schedule?${query}` : "/schedule";
   }
 
-  function applyFilterNavigation(next: {
-    machine?: string | null;
-    project?: string | null;
-    kind?: BatchKindName | null;
-  }) {
-    suppressNextQueryPrefill = true;
+  function applyFilterNavigation(next: ScheduleFilters) {
     void goto(buildScheduleUrl(next), { reset: false });
   }
 
@@ -679,24 +671,22 @@
     bookingDrawer = null;
     dismissedFeedback = false;
     bookingNotice = info.summary;
-    const nextMachine =
-      data.machineFilter && info.slotCapacityUnit && info.slotCapacityUnit !== data.machineFilter
-        ? null
-        : data.machineFilter;
+    const nextFilters = filtersForBooking(activeFilters, info.booking);
+    const filtersChanged =
+      nextFilters.machine !== activeFilters.machine ||
+      nextFilters.project !== activeFilters.project ||
+      nextFilters.kind !== activeFilters.kind;
     if (info.slotPublicId) {
       const targetWeek = info.slotStartsAt
         ? startOfWeekDateKey(localDateKey(new Date(info.slotStartsAt), browserTimeZone))
         : data.weekStart;
-      await goto(
-        buildScheduleUrl({ week: targetWeek, slot: info.slotPublicId, machine: nextMachine }),
-        {
-          reset: false,
-        },
-      );
-    } else if (nextMachine !== data.machineFilter || hadQueryPrefill) {
+      await goto(buildScheduleUrl({ week: targetWeek, slot: info.slotPublicId, ...nextFilters }), {
+        reset: false,
+      });
+    } else if (filtersChanged || hadQueryPrefill) {
       const target = takeLastTrigger();
-      await goto(buildScheduleUrl({ machine: nextMachine }), {
-        replaceState: hadQueryPrefill && nextMachine === data.machineFilter,
+      await goto(buildScheduleUrl(nextFilters), {
+        replaceState: hadQueryPrefill && !filtersChanged,
         reset: false,
       });
       await restoreTriggerFocus(target);
