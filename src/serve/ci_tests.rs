@@ -82,6 +82,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             active_jobs: 0,
             blocked_ci_slots: 0,
             blocked_ci_slots_by: None,
+            rooted_run_ids: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -106,6 +107,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 active_jobs: 0,
                 blocked_ci_slots: 0,
                 blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
             },
             &bearer,
         ))
@@ -466,6 +468,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 active_jobs: 0,
                 blocked_ci_slots: 0,
                 blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
             },
             &bearer,
         ))
@@ -2274,6 +2277,24 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .assignment
         .unwrap();
     let eval_job = leased.job.unwrap();
+    let worker = paired.worker.unwrap();
+    let mut root_client = worker_client.clone();
+    let mut released = async || {
+        let request = crate::proto::HeartbeatRequest {
+            hardware: worker.hardware,
+            capabilities: worker.capabilities,
+            accepting_work: true,
+            rooted_run_ids: vec![run_id],
+            ..Default::default()
+        };
+        root_client
+            .heartbeat(bearer_request(request, &bearer))
+            .await
+            .unwrap()
+            .into_inner()
+            .release_rooted_run_ids
+    };
+    assert_eq!(released().await, Vec::<i64>::new());
     drop(
         worker_client
             .complete_job(bearer_request(
@@ -2291,6 +2312,8 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
             .await
             .unwrap(),
     );
+
+    assert_eq!(released().await, [run_id]);
 
     let (pg_client, pg_conn) =
         tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
@@ -2479,6 +2502,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 active_jobs: 1,
                 blocked_ci_slots,
                 blocked_ci_slots_by: blocked_ci_slots_by.map(str::to_owned),
+                rooted_run_ids: Vec::new(),
             },
             &bearer,
         )
