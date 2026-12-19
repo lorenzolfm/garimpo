@@ -671,6 +671,25 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(disconnected.body, /opacity-75/);
   });
 
+  it("counts all config failures while limiting previews", () => {
+    const count = briefing.BRIEFING_FAILURES_MAX + 1;
+    const projects = Array.from({ length: count }, (_, index) => ({
+      id: String(index + 1),
+      slug: `project-${index}`,
+      enabled: true,
+      defaultBranch: "main",
+      configSyncError: "invalid config",
+      configSyncErrorAt: NOW_ISO,
+    }));
+    const data = briefing.deriveMorningBriefing(
+      makeSources({ projects: { status: "ok", data: projects } }),
+      NOW_ISO,
+    );
+    assert.equal(data.defaultBranchFailures.status, "ok");
+    assert.equal(data.defaultBranchFailures.data.configSyncErrorCount, count);
+    assert.equal(data.defaultBranchFailures.data.configSyncErrors.length, count - 1);
+  });
+
   it("flags projects with config sync errors instead of showing all-green", () => {
     const data = briefing.deriveMorningBriefing(
       makeSources({

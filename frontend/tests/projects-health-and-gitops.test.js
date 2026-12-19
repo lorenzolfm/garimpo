@@ -227,6 +227,9 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
       formatConfigSyncErrorPreview("line 1\n  line 2\t\tline 3"),
       "line 1 line 2 line 3",
     );
+    assert.equal(formatConfigSyncErrorPreview("a😀bc", 3), "a😀…");
+    assert.equal(formatConfigSyncErrorPreview("ab", 1), "…");
+    assert.throws(() => formatConfigSyncErrorPreview("ab", 0), RangeError);
     const truncated = formatConfigSyncErrorPreview("a".repeat(200), 20);
     assert.equal(truncated, `${"a".repeat(19)}…`);
   });

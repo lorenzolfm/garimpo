@@ -27,7 +27,13 @@
 
   type Panel =
     | { mode: "closed" }
-    | { mode: "create"; name: string; branchPattern: string; problem?: string }
+    | {
+        mode: "create";
+        source?: "header" | "empty";
+        name: string;
+        branchPattern: string;
+        problem?: string;
+      }
     | { mode: "rotate"; secretId: string; name: string; branchPattern: string; problem?: string }
     | { mode: "delete"; secretId: string };
 
@@ -58,60 +64,20 @@
   );
   const atLimit = $derived(secretCount !== null && secretCount >= data.secretLimit);
 
-  type ReturnFocus =
-    | { kind: "create"; source: "header" | "empty" }
-    | { kind: "rotate"; secretId: string }
-    | { kind: "delete"; secretId: string };
-
-  let returnFocus: ReturnFocus | null = null;
   let addSecretButton = $state<HTMLButtonElement | undefined>(undefined);
   let addFirstSecretButton = $state<HTMLButtonElement | undefined>(undefined);
   let secretNameInput = $state<HTMLInputElement | undefined>(undefined);
   let secretValueInput = $state<HTMLTextAreaElement | undefined>(undefined);
-  let confirmDeleteButton = $state<HTMLButtonElement | undefined>(undefined);
+  let keepSecretButton = $state<HTMLButtonElement | undefined>(undefined);
 
-  function focusById(id: string): void {
-    if (typeof document === "undefined") {
-      return;
-    }
-    const target = document.getElementById(id);
-    if (target instanceof HTMLElement) {
-      target.focus();
-    }
-  }
-
-  async function restoreFocus(target: ReturnFocus | null): Promise<void> {
-    if (target === null) {
-      return;
-    }
-    await tick();
-    switch (target.kind) {
-      case "create":
-        if (target.source === "empty" && addFirstSecretButton?.isConnected) {
-          addFirstSecretButton.focus();
-        } else if (addSecretButton?.isConnected) {
-          addSecretButton.focus();
-        }
-        break;
-      case "rotate":
-        focusById(`rotate-secret-${target.secretId}`);
-        break;
-      case "delete":
-        focusById(`delete-secret-trigger-${target.secretId}`);
-        break;
-    }
-  }
-
-  async function openCreateForm(source: "header" | "empty" = "header") {
-    returnFocus = { kind: "create", source };
+  async function openCreateForm(source: "header" | "empty") {
     valueBytes = 0;
-    panel = { mode: "create", name: "", branchPattern: defaultBranchPattern };
+    panel = { mode: "create", source, name: "", branchPattern: defaultBranchPattern };
     await tick();
     secretNameInput?.focus();
   }
 
   async function openRotateForm(secret: ProjectSecretMetaView) {
-    returnFocus = { kind: "rotate", secretId: secret.id };
     valueBytes = 0;
     panel = {
       mode: "rotate",
@@ -124,24 +90,32 @@
   }
 
   async function closeForm() {
-    const target = returnFocus;
-    returnFocus = null;
+    const previous = panel;
     panel = { mode: "closed" };
-    await restoreFocus(target);
+    await tick();
+    if (previous.mode === "create" && previous.source === "empty" && addFirstSecretButton) {
+      addFirstSecretButton.focus();
+      return;
+    }
+    if (previous.mode === "rotate" || previous.mode === "delete") {
+      const prefix = previous.mode === "rotate" ? "rotate-secret" : "delete-secret-trigger";
+      const trigger = document.getElementById(`${prefix}-${previous.secretId}`);
+      if (trigger) {
+        trigger.focus();
+        return;
+      }
+    }
+    addSecretButton?.focus();
   }
 
   async function toggleDelete(secretId: string) {
     if (panel.mode === "delete" && panel.secretId === secretId) {
-      const target: ReturnFocus = { kind: "delete", secretId };
-      returnFocus = null;
-      panel = { mode: "closed" };
-      await restoreFocus(target);
+      await closeForm();
       return;
     }
-    returnFocus = { kind: "delete", secretId };
     panel = { mode: "delete", secretId };
     await tick();
-    confirmDeleteButton?.focus();
+    keepSecretButton?.focus();
   }
 
   const columns: DataTableColumns = [
@@ -265,12 +239,16 @@
           action="?/save"
           class="space-y-4"
           use:enhance={({ formElement }) => {
+            const source = panel.mode === "create" ? panel.source : undefined;
             pending = "save";
             formElement.reset();
             valueBytes = 0;
             return async ({ update }) => {
               try {
                 await update({ reset: false });
+                if (source && panel.mode === "create") {
+                  panel = { ...panel, source };
+                }
               } finally {
                 pending = null;
               }
@@ -452,7 +430,7 @@
                 type="button"
                 variant="secondary"
                 size="sm"
-                aria-label={`Rotate secret ${secret.name}`}
+                aria-label={`Rotate secret ${secret.name} for ${secret.branchPattern}`}
                 disabled={pending !== null}
                 onclick={() => openRotateForm(secret)}
               >
@@ -466,8 +444,8 @@
                 aria-expanded={isConfirmingDelete}
                 aria-controls={deletePanelId}
                 aria-label={isConfirmingDelete
-                  ? `Cancel deleting secret ${secret.name}`
-                  : `Delete secret ${secret.name}`}
+                  ? `Cancel deleting secret ${secret.name} for ${secret.branchPattern}`
+                  : `Delete secret ${secret.name} for ${secret.branchPattern}`}
                 disabled={pending !== null}
                 onclick={() => toggleDelete(secret.id)}
               >
@@ -507,17 +485,12 @@
                     variant="secondary"
                     size="sm"
                     disabled={pending !== null}
-                    onclick={() => toggleDelete(secret.id)}
+                    bind:element={keepSecretButton}
+                    onclick={closeForm}
                   >
                     Keep secret
                   </Button>
-                  <Button
-                    bind:element={confirmDeleteButton}
-                    type="submit"
-                    variant="danger"
-                    size="sm"
-                    disabled={pending !== null}
-                  >
+                  <Button type="submit" variant="danger" size="sm" disabled={pending !== null}>
                     {pending === "delete" ? "Deleting..." : "Confirm delete"}
                   </Button>
                 </div>

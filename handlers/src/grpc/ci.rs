@@ -660,9 +660,20 @@ fn proto_project(
         mode: mode.into(),
         cache_name: project.cache_name.as_ref().map(|name| name.as_str().to_owned()),
         default_branch: (*project.default_branch).to_owned(),
-        config_sync_error: project.config_sync_error.clone(),
-        config_sync_error_at: project.config_sync_error_at.map(crate::grpc::timestamp),
+        config_sync_error: None,
+        config_sync_error_at: None,
     }
+}
+
+fn proto_listed_project(
+    listed: &database::queries::ci_projects::ListedProject,
+) -> crate::proto::Project {
+    let mut project = proto_project(&listed.project, listed.last_run_has_x86_64_linux_checks);
+    if let Some(error) = &listed.config_sync_error {
+        project.config_sync_error = Some(error.message.clone());
+        project.config_sync_error_at = Some(crate::grpc::timestamp(error.at));
+    }
+    project
 }
 
 fn proto_secret_meta(
@@ -2522,12 +2533,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::ListProjectsResponse {
-            projects: projects
-                .iter()
-                .map(|listed| {
-                    proto_project(&listed.project, listed.last_run_has_x86_64_linux_checks)
-                })
-                .collect(),
+            projects: projects.iter().map(proto_listed_project).collect(),
         }))
     }
 
@@ -4679,8 +4685,6 @@ mod tests {
             trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
             default_labels: database::types::ci::Labels::empty(),
             config_override_toml: None,
-            config_sync_error: Some("parse error at line 14: unknown field".to_owned()),
-            config_sync_error_at: Some(error_at),
             cache_name: None,
             cache_push_branches: database::types::ci::CachePushBranches::default(),
             enabled: true,
@@ -4689,17 +4693,24 @@ mod tests {
             updated_at: now,
         };
 
-        let mapped = super::proto_project(&project, Some(true));
+        let mut listed = database::queries::ci_projects::ListedProject {
+            project,
+            last_run_has_x86_64_linux_checks: Some(true),
+            config_sync_error: Some(database::queries::ci_projects::ConfigSyncError {
+                message: "parse error at line 14: unknown field".to_owned(),
+                at: error_at,
+            }),
+        };
+        let mapped = super::proto_listed_project(&listed);
         assert_eq!(
             mapped.config_sync_error.as_deref(),
             Some("parse error at line 14: unknown field"),
         );
         assert_eq!(mapped.config_sync_error_at, Some(crate::grpc::timestamp(error_at)));
 
-        let mut clean = project;
-        clean.config_sync_error = None;
-        clean.config_sync_error_at = None;
-        let mapped_clean = super::proto_project(&clean, Some(true));
+        listed.config_sync_error = None;
+        let mapped_clean = super::proto_listed_project(&listed);
+        assert_eq!(mapped_clean, super::proto_project(&listed.project, Some(true)));
         assert_eq!(mapped_clean.config_sync_error, None);
         assert_eq!(mapped_clean.config_sync_error_at, None);
     }

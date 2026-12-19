@@ -3330,8 +3330,6 @@ mod tests {
                     cache_push_branches: database::types::ci::CachePushBranches::default(),
                     enabled: true,
                     managed_in_git: true,
-                    config_sync_error: None,
-                    config_sync_error_at: None,
                     created_at: now,
                     updated_at: now,
                 };
@@ -3536,8 +3534,6 @@ mod tests {
             config_override_toml: None,
             enabled: true,
             managed_in_git: false,
-            config_sync_error: None,
-            config_sync_error_at: None,
             created_at: now,
             updated_at: now,
         };

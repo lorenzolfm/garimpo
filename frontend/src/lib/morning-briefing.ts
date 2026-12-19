@@ -7,7 +7,7 @@ import {
   type StitchStage,
 } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
-import { formatConfigSyncErrorPreview } from "$lib/projects";
+import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
 import type { RunView } from "$lib/runs";
 import type { BatchKindName, SlotStatusName, SlotView } from "$lib/schedule";
 
@@ -533,15 +533,18 @@ function deriveDefaultBranchFailures(
     });
   }
 
+  let configSyncErrorCount = 0;
   const configSyncErrors: ConfigSyncErrorItem[] = [];
   for (const project of projectsSource.data) {
-    if (!project.enabled) {
+    if (!project.enabled || !hasConfigSyncError(project.configSyncError)) {
+      continue;
+    }
+    configSyncErrorCount++;
+    if (configSyncErrors.length === BRIEFING_FAILURES_MAX) {
       continue;
     }
     const preview = formatConfigSyncErrorPreview(project.configSyncError);
-    if (preview === null) {
-      continue;
-    }
+    assertInvariant(preview !== null, "config sync error must have a preview");
     configSyncErrors.push({
       projectId: project.id,
       projectSlug: project.slug,
@@ -552,15 +555,14 @@ function deriveDefaultBranchFailures(
   }
 
   const items = failures.slice(0, BRIEFING_FAILURES_MAX);
-  const displayedConfigSyncErrors = configSyncErrors.slice(0, BRIEFING_FAILURES_MAX);
   assertInvariant(
     items.length <= BRIEFING_FAILURES_MAX,
     "failure items exceeded BRIEFING_FAILURES_MAX",
   );
   assertInvariant(items.length <= failures.length, "failure items cannot exceed failureCount");
   assertInvariant(
-    displayedConfigSyncErrors.length <= BRIEFING_FAILURES_MAX,
-    "config sync error items exceeded BRIEFING_FAILURES_MAX",
+    configSyncErrors.length === Math.min(configSyncErrorCount, BRIEFING_FAILURES_MAX),
+    "config sync error preview count mismatch",
   );
 
   return {
@@ -569,8 +571,8 @@ function deriveDefaultBranchFailures(
       totalProjects: projectsSource.data.length,
       failureCount: failures.length,
       items,
-      configSyncErrorCount: configSyncErrors.length,
-      configSyncErrors: displayedConfigSyncErrors,
+      configSyncErrorCount,
+      configSyncErrors,
     },
   };
 }

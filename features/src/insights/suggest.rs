@@ -3414,8 +3414,6 @@ mod tests {
             cache_push_branches: database::types::ci::CachePushBranches::default(),
             enabled: true,
             managed_in_git: false,
-            config_sync_error: None,
-            config_sync_error_at: None,
             created_at: now,
             updated_at: now,
         };

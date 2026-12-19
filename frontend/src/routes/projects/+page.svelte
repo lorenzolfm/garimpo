@@ -95,6 +95,7 @@
   let invisibleDeclared = $derived(
     data.projects.filter((project) => project.enabled && !project.appVisible),
   );
+  const SYNC_ERROR_LINKS_MAX = 5;
   let syncFailedProjects = $derived(
     data.projects.filter(
       (project) => project.enabled && hasConfigSyncError(project.configSyncError),
@@ -295,30 +296,18 @@
       }`}
     >
       <p class="text-xs">
-        Config sync failed for
-        {#each syncFailedProjects as project, index (project.id)}
-          {#if index > 0},
-          {/if}<code class="font-mono text-fg-primary">{project.slug}</code>
-        {/each}. Fuzzing, mutation, and observability settings may be stale until fixed.
-        {#if syncFailedProjects.length === 1}
+        Fuzzing, mutation, and observability settings may be stale until fixed.
+        {#each syncFailedProjects.slice(0, SYNC_ERROR_LINKS_MAX) as project (project.id)}
           <a
-            href={`/projects/${syncFailedProjects[0].slug}`}
+            href={`/projects/${project.slug}`}
             class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
                    hover:text-accent"
           >
-            Inspect {syncFailedProjects[0].slug}
+            Inspect {project.slug}
           </a>
-        {:else}
-          {#each syncFailedProjects as project, index (project.id)}
-            {#if index > 0}·{/if}
-            <a
-              href={`/projects/${project.slug}`}
-              class="ml-1 font-medium text-fg-primary underline underline-offset-2 transition-colors
-                     hover:text-accent"
-            >
-              Inspect {project.slug}
-            </a>
-          {/each}
+        {/each}
+        {#if syncFailedProjects.length > SYNC_ERROR_LINKS_MAX}
+          and {syncFailedProjects.length - SYNC_ERROR_LINKS_MAX} more below.
         {/if}
       </p>
     </AlertBanner>

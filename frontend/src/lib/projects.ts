@@ -116,14 +116,22 @@ export function formatConfigSyncErrorPreview(
   configSyncError: string | null | undefined,
   maxChars = CONFIG_SYNC_ERROR_PREVIEW_MAX_CHARS,
 ): string | null {
-  if (!hasConfigSyncError(configSyncError)) {
+  if (!Number.isSafeInteger(maxChars) || maxChars < 1) {
+    throw new RangeError("maxChars must be a positive integer");
+  }
+  const singleLine = configSyncError?.replace(/\s+/g, " ").trim();
+  if (!singleLine) {
     return null;
   }
-  const singleLine = (configSyncError as string).replace(/\s+/g, " ").trim();
-  if (singleLine.length <= maxChars) {
+  const characters = Array.from(singleLine);
+  if (characters.length <= maxChars) {
     return singleLine;
   }
-  return `${singleLine.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`;
+  const prefix = characters
+    .slice(0, maxChars - 1)
+    .join("")
+    .trimEnd();
+  return `${prefix}…`;
 }
 
 export function projectStatus(project: ProjectStatusInput): ProjectStatus {

@@ -6003,6 +6003,13 @@ github_repo_id = 7003
         elo_targets.iter().filter(|t| t.enabled).map(|t| &*t.name).collect();
     assert_eq!(elo_names, std::collections::BTreeSet::from(["block", "frame"]));
 
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let listed = control
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(10) })
+        .await
+        .unwrap()
+        .into_inner()
+        .projects;
     for slug in ["lune", "broken"] {
         let found = database::within(
             database::Budget::of(1),
@@ -6014,6 +6021,12 @@ github_repo_id = 7003
             panic!("expected {slug} project");
         };
         assert!(targets.is_empty(), "{slug} should have no targets, got {targets:?}");
+        let summary = listed.iter().find(|item| item.slug == slug).unwrap();
+        assert_eq!(summary.config_sync_error, project.config_sync_error);
+        assert_eq!(
+            summary.config_sync_error_at.as_ref().map(|at| at.seconds),
+            project.config_sync_error_at.map(|at| at.unix_timestamp()),
+        );
         if slug == "broken" {
             assert!(
                 project.config_sync_error.is_some(),
