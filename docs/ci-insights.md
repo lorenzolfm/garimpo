@@ -7,28 +7,67 @@ the period that confirms a card. The sweep multiplies the estimated minutes in t
 seven and divides by its length in days. Estimates can overlap, so adding the cards together
 can overstate savings.
 
+The queue, slow-check, shared-derivation and cache cards all count how much later runs finished,
+so their order compares the same thing. See [Time that a check costs](#time-that-a-check-costs).
+
 The evidence names the dates that its numbers cover. The metric beside it is the value that
 the card was raised on, with its own dates, and follow-up compares against it.
 
-- **Queue wait** counts distinct runs and sums first-attempt job waits after dependencies
-  finish. A fleet p95 of at least one minute triggers the check. The card lists projects
-  with waits of at least one minute, configured and blocked online slots, and up to three jobs with
-  the longest overlap during the longest wait. Overlap alone cannot prove saturation.
-- **Slow checks** use the median time above a five-minute budget times completed jobs.
-  The card compares the first and last daily p95 with samples. It names the longest
-  timed Cargo step found in sampled logs or identifies missing timing data.
+- **Queue wait** covers the whole fleet. A p95 of at least one minute over first-attempt job
+  waits, after dependencies finish, triggers the check. For each finished run, the sweep replays
+  its jobs without their waits and counts how much earlier the run would have finished. Jobs that
+  wait at the same time count once, and a wait that another job hides counts as zero. The card
+  lists projects with waits of at least one minute, configured and blocked online slots, and up
+  to three jobs with the longest overlap during the longest wait. Overlap alone cannot prove
+  saturation.
+- **Slow checks** have a median above five minutes over the runs that did work. The estimate is
+  the time that the check alone held runs open. The card shows how often the check finished last,
+  its uncached median and its cached share. It compares the first and last daily p95 with
+  samples, and names the longest timed Cargo step found in sampled logs or identifies missing
+  timing data.
+- **Shared derivations** replace the cards of slow checks that spend most of their time on one
+  derivation that another job in the run also needs. See
+  [Shared derivations](#shared-derivations).
 - **Flaky checks** need at least five evaluated commits and a failure-then-pass rate of
-  at least 5%. The estimate charges one median check duration per flaky commit. The failure
-  and the pass must share the check, head commit, event and base commit, because a run with
-  another event or base can do different work. Earlier attempts of a run count too, from the
-  release that began keeping their outcomes.
+  at least 5%. The estimate charges one median uncached duration per flaky commit, the time of one
+  rerun. The failure and the pass must share the check, head commit, event and base commit,
+  because a run with another event or base can do different work. Earlier attempts of a run
+  count too, from the release that began keeping their outcomes.
 - **Cargo cache misses** require five distinct runs whose commands together rebuilt at least
   five external crates after restoring artifacts. See [Cargo cache misses](#cargo-cache-misses).
   Follow-up compares whole-job p95 with the original whole-job p95.
 
-The sweep reads up to eight recent successful runs for each of up to 16 checks per
-project, scanning up to 64 log chunks and 512 KiB from the successful attempt.
-Missing or truncated logs can hide expensive steps or cache misses.
+The sweep reads up to eight recent successful jobs for each of up to 16 checks per project,
+scanning up to 64 log chunks and 512 KiB from the successful attempt. It starts with the checks
+that took the most time, and skips cached jobs and jobs of unfinished or cancelled runs. Missing
+or truncated logs can hide expensive steps, shared derivations or cache misses.
+
+## Time that a check costs
+
+A check delays a run only while it is the last one running. Its cost in a run is its finish time
+minus the finish time of the next check, and never more than its own duration. It is zero when
+another check finished at the same time or later. Only runs that passed or failed count.
+
+A job counts as cached when its Nix output existed at evaluation, or when a successful Nix build
+ended within one second because another job had already built the output. The typical duration
+leaves cached jobs out. The follow-up metric is still the p95 over all jobs of the check.
+
+## Shared derivations
+
+Nix lists the derivations that a job needs before it builds them. When two jobs of a run need the
+same one, the first builds it and the others wait without any output. The sweep times each build
+from the line that starts it to its last line of output, and looks for a derivation that fills
+more than half of a job.
+
+When that holds in most of the sampled logs of a check, and another job listed the same
+derivation, the card names the derivation and the jobs that need it. The jobs that spend most of
+their time on it count as one check, so a lead of a few seconds between them does not hide the
+cost. Each run counts at most the build time of the derivation, projected from the sampled runs
+to all uncached runs.
+
+Otherwise the card stays with the check. Its evidence names the derivation that takes most of its
+time, or says that the sampled logs cannot show one. That happens when the job that built the
+derivation was not sampled, when another run built it, or when the build printed nothing.
 
 ## Cargo cache misses
 
@@ -49,10 +88,11 @@ of the rebuilds from the first of these that applies:
    that it built. Crates take different times to build, so this can be too high or too low.
 3. **Upper bound**: the whole time, when the command built no workspace crates to split it with.
 
-The estimate sums the costs of a run, counts zero for scans without misses, and projects the
-result over the successful runs of the check. Measured and estimated costs decide the rank. When
-they stay under ten minutes per week and the upper bounds raise the total above it, the card says
-"At most" and ranks below every CI card with a measured or estimated cost.
+The estimate sums the costs of a run, up to the time that the check held the run open. It counts
+zero for scans without misses, and projects the result over the uncached successful runs of the
+check. Measured and estimated costs decide the rank. When they stay under ten minutes per week and
+the upper bounds raise the total above it, the card says "At most" and ranks below every CI card
+with a measured or estimated cost.
 
 The recommended option depends on how the commands that rebuilt differ from the commands of the
 same derivation that rebuilt nothing:
@@ -88,8 +128,9 @@ Each applicable sweep checks every unfiled CI suggestion again:
 - It expires when at least five recent samples no longer confirm it.
 - It stays open with a note when the last 7 days have fewer than five samples. Its evidence
   keeps the numbers and dates from the last sweep that confirmed it. No new card is raised
-  from so few samples. A Cargo cache card also stays open when the sweep reached its limit of
-  16 checks before reading the logs of that check.
+  from so few samples. A Cargo cache or shared derivation card also stays open when the sweep did
+  not read the logs of its check.
+- A slow-check card expires when a shared derivation card covers its check.
 - It expires when the project's latest complete runs no longer include the check, and no new
   card is raised for that check.
 

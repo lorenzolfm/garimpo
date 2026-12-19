@@ -1542,7 +1542,7 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
         }
         add(root, "nix-flake-check", 0, 900);
         add(root, "tests", 0, 600);
-        add(root, "minor", 0, 320);
+        add(root, "minor", 0, 290);
         add(root, "tiny", 0, 25);
         if i < 3 {
             add(root, "rare", 0, 3600);
@@ -1610,7 +1610,7 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     assert_eq!(unverified.len(), 1);
     assert_eq!(unverified[0].target.scope().to_string(), "check:rare");
     assert!(unverified[0].recheck_note.as_deref().unwrap().contains("3 of the 5 needed"));
-    assert_eq!(cards.iter().map(|c| c.rank_score.get()).collect::<Vec<_>>(), [50., 50., 25.]);
+    assert_eq!(cards.iter().map(|c| c.rank_score.get()).collect::<Vec<_>>(), [75., 50., 50.]);
     let fleet = cards.iter().find(|c| c.title.as_str() == "Fleet CI queue wait").unwrap();
     for name in ["garimpo", "app-2", "app-3", "app-4", "app-5"] {
         assert!(fleet.evidence.affected_projects().iter().any(|(_, slug)| slug.as_str() == name));
@@ -1966,6 +1966,138 @@ async fn ci_sweep_confirms_from_recent_runs_and_drops_removed_checks() {
         assert_eq!(card.recheck_note.is_some(), unfiled);
     }
     assert!(opener.opened.lock().unwrap()[0].1.contains("- No recent runs."));
+    close.close();
+}
+
+async fn seed_run_with_jobs(
+    client: &tokio_postgres::Client,
+    project_id: database::types::ProjectId,
+    at: time::OffsetDateTime,
+    jobs: &[(&str, &str, i32, i32)],
+) -> i64 {
+    let at = f64::from(u32::try_from(at.unix_timestamp()).unwrap());
+    let names: Vec<_> = jobs.iter().map(|(name, ..)| *name).collect();
+    let cache: Vec<_> = jobs.iter().map(|(_, cache, ..)| *cache).collect();
+    let starts: Vec<_> = jobs.iter().map(|(_, _, start, _)| *start).collect();
+    let finishes: Vec<_> = jobs.iter().map(|(.., finish)| *finish).collect();
+    client
+        .query_one(
+            "WITH run AS (INSERT INTO runs (public_id, project_id, trigger_event, ref_name, \
+             head_sha, actor, state, version, priority, created_at, started_at, finished_at, \
+             updated_at) \
+             SELECT uuidv7(), $1, 'push', 'refs/heads/main', repeat('e', 40), 'lorenzolfm', \
+             'succeeded', 1, 'normal', to_timestamp($2), to_timestamp($2), \
+             to_timestamp($2 + max(finish)), to_timestamp($2 + max(finish)) \
+             FROM unnest($6::int[]) AS finish RETURNING id), \
+             added AS (INSERT INTO jobs (public_id, run_id, name, kind, depends_on, \
+             required_arch, required_labels, spec_json, state, attempt, max_attempts, worker_id, \
+             lease_id, summary_json, exit_code, created_at, started_at, finished_at, updated_at) \
+             SELECT uuidv7(), run.id, name, 'nix_build', ARRAY[]::text[], 'x86_64', \
+             ARRAY[]::text[], jsonb_build_object('cache_status', cache, 'rebuild', false), \
+             'succeeded', 1, 3, (SELECT min(id) FROM workers), 1, '{}', 0, to_timestamp($2), \
+             to_timestamp($2 + start), to_timestamp($2 + finish), to_timestamp($2 + finish) \
+             FROM run, unnest($3::text[], $4::text[], $5::int[], $6::int[]) \
+             AS job (name, cache, start, finish)) \
+             SELECT id FROM run",
+            &[&*project_id, &at, &names, &cache, &starts, &finishes],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test]
+async fn sweep_ranks_queues_checks_and_shared_builds_by_how_much_later_runs_finish() {
+    const APP: &str = "/nix/store/r7j1fasksn9h27h1gjzhma8q4sxnmkhv-app-tested-0.1.0.drv";
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), clock);
+    let pool = db.pool();
+    let (project_id, _) = seed_project_and_worker(&pool).await;
+    let checks_project = seed_project(&pool, "checks", 42_002).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+
+    let waiting: Vec<_> = (0..14).map(|index| format!("check-{index}")).collect();
+    let waiting: Vec<_> =
+        waiting.iter().map(|name| (name.as_str(), "not_built", 600, 610)).collect();
+    for day in 1..=5 {
+        let at = now - time::Duration::days(day);
+        seed_run_with_jobs(&client, project_id, at, &waiting).await;
+        let built = [
+            ("image", "not_built", 0, 703),
+            ("package", "not_built", 0, 700),
+            ("clippy", "not_built", 0, 400),
+        ];
+        let run = seed_run_with_jobs(&client, checks_project, at, &built).await;
+        let cached =
+            [("image", "local", 0, 2), ("package", "cached", 0, 30), ("clippy", "local", 0, 1)];
+        let later = at + time::Duration::hours(1);
+        seed_run_with_jobs(&client, checks_project, later, &cached).await;
+        let plan = format!("this derivation will be built:\n  {APP}\n");
+        let logs = [
+            ("image", 1, plan.clone()),
+            ("image", 2, format!("building '{APP}'...\napp-tested> Running tests\n")),
+            ("image", 602, "app-tested> Finished\n".to_owned()),
+            ("package", 1, plan),
+        ];
+        for (name, seconds, text) in logs {
+            client
+                .execute(
+                    "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, \
+                     created_at) SELECT id, (SELECT count(*) FROM job_log_chunks \
+                     WHERE job_id = jobs.id), 'stderr', $1::bytea, \
+                     (SELECT coalesce(sum(octet_length(data)), 0)::bigint \
+                     FROM job_log_chunks WHERE job_id = jobs.id), \
+                     started_at + make_interval(secs => $2) FROM jobs \
+                     WHERE run_id = $3 AND name = $4::text",
+                    &[&text.as_bytes(), &f64::from(seconds), &run, &name],
+                )
+                .await
+                .unwrap();
+        }
+    }
+    database::within(
+        database::Budget::of(1),
+        features::insights::suggest::sweep_all_projects(
+            &pool,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+    .unwrap();
+    let cards = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(
+            &pool,
+            None,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    let ranks: Vec<_> = cards
+        .iter()
+        .map(|card| (card.fingerprint.as_ref().unwrap().as_str(), card.rank_score.get()))
+        .collect();
+    assert_eq!(
+        ranks,
+        [
+            ("metrics:queue-wait:fleet", 50.0),
+            ("metrics:shared-derivation:app-tested-0.1.0", 5.0 * 303.0 / 60.0),
+        ]
+    );
+    let shared = &cards[1];
+    assert_eq!(shared.title.as_str(), "Building app-tested-0.1.0 holds up image and package");
+    let details = shared.evidence.details();
+    assert!(
+        details.iter().any(|line| {
+            line.contains("11.7m over 5 uncached runs. 5 of 10 runs (50%) were cached")
+        }),
+        "{details:?}"
+    );
     close.close();
 }
 

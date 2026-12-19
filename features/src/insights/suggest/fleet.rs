@@ -1,6 +1,7 @@
 #[derive(Default)]
 pub(super) struct FleetQueue {
     waits: Vec<f64>,
+    delays: Vec<f64>,
     runs: std::collections::BTreeSet<database::types::RunId>,
     affected: std::collections::BTreeMap<database::types::ProjectSlug, database::types::ProjectId>,
     longest: Option<(f64, time::OffsetDateTime, database::types::RunId)>,
@@ -13,6 +14,7 @@ impl FleetQueue {
         jobs: &[database::queries::performance::PerformanceJob],
         since: time::OffsetDateTime,
     ) {
+        self.delays.extend(crate::insights::suggest::holds::queue_delays(jobs, since));
         for (_, job, seconds) in crate::performance::compute_queue_wait_samples(jobs) {
             if job.created_at < since {
                 continue;
@@ -80,8 +82,8 @@ impl FleetQueue {
             return None;
         }
         let runs = self.run_count();
-        let rank_score =
-            crate::insights::suggest::weekly_rank(runs, self.waits.iter().sum(), days)?;
+        let total_delay = self.delays.iter().sum();
+        let rank_score = crate::insights::suggest::weekly_rank(runs, total_delay, days)?;
         let owner = *self.affected.values().min()?;
         let projects = self.affected.iter().map(|(slug, id)| (*id, slug.clone())).collect();
         let slots: i32 = online.iter().map(|worker| i32::from(worker.max_concurrency.get())).sum();
@@ -108,6 +110,16 @@ impl FleetQueue {
                 worker.max_concurrency.get()
             ));
         }
+        details.push(format!(
+            "Waiting made {} of {} finished runs end later, by {} in total and a median of {}.",
+            self.delays.iter().filter(|seconds| **seconds > 0.0).count(),
+            self.delays.len(),
+            crate::insights::suggest::format_duration_brief(total_delay),
+            crate::insights::suggest::format_duration_brief(crate::performance::percentile(
+                &self.delays,
+                0.5
+            )?)
+        ));
         details.push(format!("{} jobs sampled after dependencies completed.", self.waits.len()));
         let suggestion = crate::insights::suggest::SuggestedInsight {
             signal_kind: database::types::insights::InsightSignalKind::Ci,
