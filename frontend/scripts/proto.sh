@@ -16,4 +16,5 @@ exec protoc \
   ../proto/garimpo/v1/sentinel.proto \
   ../proto/garimpo/v1/data_sources.proto \
   ../proto/garimpo/v1/observability.proto \
+  ../proto/garimpo/v1/analyses.proto \
   ../proto/garimpo/admin/v1/admin.proto

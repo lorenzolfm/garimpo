@@ -1,0 +1,335 @@
+const RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const COMPLETE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(6);
+const HARNESS_STOP_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+const REPORT_ATTEMPTS_MAX: u32 = 5;
+const RENEWALS_MISSED_MAX: u32 = 3;
+
+const _: () = assert!(crate::process::TERMINATE_GRACE.as_nanos() < HARNESS_STOP_MAX.as_nanos());
+
+pub type Client = crate::proto::analyst_service_client::AnalystServiceClient<
+    tonic::service::interceptor::InterceptedService<
+        tonic::transport::Channel,
+        crate::credential::Bearer,
+    >,
+>;
+
+#[must_use]
+pub fn client(channel: tonic::transport::Channel, bearer: crate::credential::Bearer) -> Client {
+    crate::proto::analyst_service_client::AnalystServiceClient::with_interceptor(channel, bearer)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub mcp_url: String,
+    pub poll_every: std::time::Duration,
+    pub retry_after: std::time::Duration,
+}
+
+impl Settings {
+    #[must_use]
+    pub const fn new(mcp_url: String) -> Self {
+        Self {
+            mcp_url,
+            poll_every: std::time::Duration::from_secs(10),
+            retry_after: std::time::Duration::from_secs(5),
+        }
+    }
+}
+
+fn request<T>(message: T, timeout: std::time::Duration) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.set_timeout(timeout);
+    request
+}
+
+fn refused(status: tonic::Status) -> Result<tonic::Status, crate::Error> {
+    if status.code() == tonic::Code::Unauthenticated {
+        return Err(crate::Error::Refused(status));
+    }
+    Ok(status)
+}
+
+struct Harnesses<'a> {
+    all: &'a [Box<dyn crate::harness::Harness>],
+    paused_until: Vec<Option<tokio::time::Instant>>,
+}
+
+impl<'a> Harnesses<'a> {
+    fn new(all: &'a [Box<dyn crate::harness::Harness>]) -> Self {
+        assert!(!all.is_empty(), "a runner needs a harness");
+        Self { all, paused_until: vec![None; all.len()] }
+    }
+
+    fn free(&self) -> Option<(usize, &'a dyn crate::harness::Harness)> {
+        let now = tokio::time::Instant::now();
+        self.all
+            .iter()
+            .zip(&self.paused_until)
+            .enumerate()
+            .find(|(_, (_, until))| until.is_none_or(|until| until <= now))
+            .map(|(index, (harness, _))| (index, harness.as_ref()))
+    }
+
+    fn next_free_at(&self) -> Option<tokio::time::Instant> {
+        self.paused_until.iter().flatten().min().copied()
+    }
+
+    fn pause(&mut self, index: usize, lasts: std::time::Duration) {
+        self.paused_until[index] = Some(tokio::time::Instant::now() + lasts);
+    }
+}
+
+#[derive(Debug)]
+enum Attempt {
+    Finished(crate::harness::Outcome),
+    Stopped,
+    Lost,
+    TimedOut,
+}
+
+async fn lease_lost(
+    client: &Client,
+    claim: &crate::proto::AnalysisClaim,
+    every: std::time::Duration,
+) {
+    let mut missed = 0;
+    loop {
+        tokio::time::sleep(every).await;
+        let renew = crate::proto::AnalystServiceRenewRequest { claim: Some(claim.clone()) };
+        match client.clone().renew(request(renew, RPC_TIMEOUT)).await {
+            Ok(renewed) if renewed.get_ref().held => missed = 0,
+            Ok(_) => return,
+            Err(status) => {
+                missed += 1;
+                tracing::warn!(%status, missed, "failed to renew the lease");
+                if missed == RENEWALS_MISSED_MAX {
+                    return;
+                }
+            },
+        }
+    }
+}
+
+async fn attempt(
+    client: &Client,
+    harness: &dyn crate::harness::Harness,
+    ask: &crate::harness::Ask<'_>,
+    claim: &crate::proto::AnalysisClaim,
+    renew_every: std::time::Duration,
+    deadline: tokio::time::Instant,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Attempt {
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut running = harness.run(ask, cancel.clone());
+    let ended = tokio::select! {
+        biased;
+        () = stop.cancelled() => Attempt::Stopped,
+        () = tokio::time::sleep_until(deadline) => Attempt::TimedOut,
+        outcome = &mut running => return Attempt::Finished(outcome),
+        () = lease_lost(client, claim, renew_every) => Attempt::Lost,
+    };
+    cancel.cancel();
+    if tokio::time::timeout(HARNESS_STOP_MAX, running).await.is_err() {
+        tracing::warn!(harness = harness.name(), "a harness ignored the request to stop");
+    }
+    ended
+}
+
+async fn report<T>(
+    what: &'static str,
+    settings: &Settings,
+    call: impl AsyncFn() -> Result<tonic::Response<T>, tonic::Status>,
+) -> Result<Result<T, tonic::Status>, crate::Error> {
+    let mut tried = 0;
+    loop {
+        tried += 1;
+        let status = match call().await {
+            Ok(answered) => return Ok(Ok(answered.into_inner())),
+            Err(status) => refused(status)?,
+        };
+        tracing::warn!(%status, what, tried, "garimpo didn't take the report");
+        if status.code() != tonic::Code::Unavailable || tried == REPORT_ATTEMPTS_MAX {
+            return Ok(Err(status));
+        }
+        tokio::time::sleep(settings.retry_after).await;
+    }
+}
+
+struct Leased<'a> {
+    client: &'a Client,
+    settings: &'a Settings,
+    claim: crate::proto::AnalysisClaim,
+}
+
+impl Leased<'_> {
+    async fn release(&self) -> Result<(), crate::Error> {
+        let released = report("release", self.settings, async || {
+            let claim = Some(self.claim.clone());
+            let release = crate::proto::AnalystServiceReleaseRequest { claim };
+            self.client.clone().release(request(release, RPC_TIMEOUT)).await
+        });
+        if let Ok(released) = released.await? {
+            tracing::info!(held = released.held, "returned the analysis to the queue");
+        }
+        Ok(())
+    }
+
+    async fn fail(
+        &self,
+        failure: crate::proto::AnalysisFailure,
+        usage: Option<crate::proto::HarnessUsage>,
+    ) -> Result<(), crate::Error> {
+        let failed = report("fail", self.settings, async || {
+            let fail = crate::proto::AnalystServiceFailRequest {
+                claim: Some(self.claim.clone()),
+                failure: failure.into(),
+                usage: usage.clone(),
+            };
+            self.client.clone().fail(request(fail, RPC_TIMEOUT)).await
+        });
+        if let Ok(failed) = failed.await? {
+            let state = failed.state().as_str_name();
+            tracing::info!(failure = failure.as_str_name(), state, "the analysis failed");
+        }
+        Ok(())
+    }
+
+    async fn complete(
+        &self,
+        result_json: String,
+        usage: crate::proto::HarnessUsage,
+    ) -> Result<(), crate::Error> {
+        let completed = report("complete", self.settings, async || {
+            let complete = crate::proto::AnalystServiceCompleteRequest {
+                claim: Some(self.claim.clone()),
+                usage: Some(usage.clone()),
+                result_json: result_json.clone(),
+            };
+            self.client.clone().complete(request(complete, COMPLETE_TIMEOUT)).await
+        });
+        match completed.await? {
+            Ok(completed) => {
+                let state = completed.state().as_str_name();
+                tracing::info!(held = completed.held, state, "handed in the analysis");
+                Ok(())
+            },
+            Err(status) if status.code() == tonic::Code::InvalidArgument => {
+                self.fail(crate::proto::AnalysisFailure::InvalidResult, None).await
+            },
+            Err(_) => Ok(()),
+        }
+    }
+}
+
+fn reported(harness: &str, usage: crate::harness::Usage) -> crate::proto::HarnessUsage {
+    crate::proto::HarnessUsage {
+        harness: harness.to_owned(),
+        model: usage.model,
+        input_tokens: usage.input_tokens,
+        output_tokens: usage.output_tokens,
+    }
+}
+
+async fn analyze(
+    client: &Client,
+    harnesses: &mut Harnesses<'_>,
+    settings: &Settings,
+    assignment: crate::proto::AnalysisAssignment,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<(), crate::Error> {
+    let seconds = |count: u32| std::time::Duration::from_secs(count.max(1).into());
+    let deadline = tokio::time::Instant::now() + seconds(assignment.run_seconds_max);
+    let renew_every = seconds(assignment.renew_every_seconds);
+    let mcp_token = zeroize::Zeroizing::new(assignment.mcp_token);
+    let Some(claim) = assignment.claim else {
+        tracing::error!("garimpo leased an analysis without a claim");
+        tokio::time::sleep(settings.retry_after).await;
+        return Ok(());
+    };
+    let leased = Leased { client, settings, claim };
+    let ask = crate::harness::Ask {
+        prompt: &assignment.prompt,
+        result_schema_json: &assignment.result_schema_json,
+        mcp_url: &settings.mcp_url,
+        mcp_token: &mcp_token,
+        turns_max: assignment.turns_max,
+    };
+    while let Some((index, harness)) = harnesses.free() {
+        let name = harness.name();
+        tracing::info!(harness = name, project = assignment.project_slug, "started an analysis");
+        let claim = &leased.claim;
+        let attempted = attempt(client, harness, &ask, claim, renew_every, deadline, stop).await;
+        let outcome = match attempted {
+            Attempt::Finished(outcome) => outcome,
+            Attempt::Stopped => return leased.release().await,
+            Attempt::TimedOut => {
+                return leased.fail(crate::proto::AnalysisFailure::Timeout, None).await;
+            },
+            Attempt::Lost => {
+                tracing::warn!("lost the lease, so the analysis is dropped");
+                return Ok(());
+            },
+        };
+        match outcome {
+            crate::harness::Outcome::Answered { result_json, usage, pause } => {
+                if let Some(lasts) = pause {
+                    let seconds = lasts.as_secs();
+                    tracing::warn!(harness = name, seconds, "paused: it is using paid extra usage");
+                    harnesses.pause(index, lasts);
+                }
+                return leased.complete(result_json, reported(name, usage)).await;
+            },
+            crate::harness::Outcome::InvalidAnswer { usage } => {
+                let usage = Some(reported(name, usage));
+                return leased.fail(crate::proto::AnalysisFailure::InvalidResult, usage).await;
+            },
+            crate::harness::Outcome::Failed { usage } => {
+                let usage = usage.map(|usage| reported(name, usage));
+                return leased.fail(crate::proto::AnalysisFailure::HarnessError, usage).await;
+            },
+            crate::harness::Outcome::Paused { why, lasts } => {
+                tracing::warn!(harness = name, %why, seconds = lasts.as_secs(), "paused a harness");
+                harnesses.pause(index, lasts);
+            },
+        }
+    }
+    leased.release().await
+}
+
+pub async fn work(
+    client: &Client,
+    harnesses: &[Box<dyn crate::harness::Harness>],
+    settings: &Settings,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<(), crate::Error> {
+    let mut harnesses = Harnesses::new(harnesses);
+    tracing::info!("garimpo-analyst is waiting for analyses");
+    while !stop.is_cancelled() {
+        let wake_at = if harnesses.free().is_some() {
+            let lease = request(crate::proto::AnalystServiceLeaseRequest {}, RPC_TIMEOUT);
+            let wait = match client.clone().lease(lease).await {
+                Ok(leased) => match leased.into_inner().assignment {
+                    Some(assignment) => {
+                        analyze(client, &mut harnesses, settings, assignment, stop).await?;
+                        continue;
+                    },
+                    None => settings.poll_every,
+                },
+                Err(status) => {
+                    let status = refused(status)?;
+                    tracing::warn!(%status, "failed to ask for an analysis");
+                    settings.retry_after
+                },
+            };
+            tokio::time::Instant::now() + wait
+        } else {
+            harnesses.next_free_at().unwrap_or_else(|| unreachable!("every harness is paused"))
+        };
+        tokio::select! {
+            biased;
+            () = stop.cancelled() => {},
+            () = tokio::time::sleep_until(wake_at) => {},
+        }
+    }
+    Ok(())
+}

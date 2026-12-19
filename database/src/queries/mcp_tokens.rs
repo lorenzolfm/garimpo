@@ -127,6 +127,54 @@ pub async fn create(
     grant: crate::types::mcp::McpTokenGrant<crate::types::ProjectId>,
     digest: &crate::types::mcp::McpTokenDigest,
 ) -> Result<CreateMcpTokenOutcome, crate::Error> {
+    insert(connection, name, grant, digest, None).await
+}
+
+pub async fn create_for_analysis(
+    connection: &mut crate::WriteConnection<'_>,
+    analysis: &crate::queries::analyses::Analysis,
+    ttl: crate::types::mcp::AnalystTokenTtl,
+    digest: &crate::types::mcp::McpTokenDigest,
+) -> Result<McpTokenRow, crate::Error> {
+    let name = format!("analysis-{}-{}", *analysis.public_id, *analysis.attempts);
+    let name = crate::types::mcp::McpTokenName::parse(name)
+        .unwrap_or_else(|error| unreachable!("a uuid and a number are words: {error}"));
+    let grant = crate::types::mcp::McpTokenGrant::Analyst { project: analysis.project_id, ttl };
+    match insert(connection, &name, grant, digest, Some(analysis.id)).await? {
+        CreateMcpTokenOutcome::Created(row) => Ok(row),
+        CreateMcpTokenOutcome::NameTaken => {
+            unreachable!("the token of an earlier attempt was revoked when the attempt ended")
+        },
+    }
+}
+
+pub async fn revoke_for_analysis(
+    connection: &mut crate::WriteConnection<'_>,
+    analysis_id: crate::types::AnalysisId,
+) -> Result<Option<crate::types::McpTokenId>, crate::Error> {
+    let now = connection.now();
+    diesel::update(
+        crate::schema::mcp_tokens::table
+            .filter(crate::schema::mcp_tokens::analysis_id.eq(Some(analysis_id)))
+            .filter(crate::schema::mcp_tokens::revoked_at.is_null()),
+    )
+    .set((
+        crate::schema::mcp_tokens::revoked_at.eq(Some(now.get())),
+        crate::schema::mcp_tokens::token_sha256
+            .eq(Option::<crate::types::mcp::McpTokenDigest>::None),
+    ))
+    .returning(crate::schema::mcp_tokens::id)
+    .get_at_most_one(connection)
+    .await
+}
+
+async fn insert(
+    connection: &mut crate::WriteConnection<'_>,
+    name: &crate::types::mcp::McpTokenName,
+    grant: crate::types::mcp::McpTokenGrant<crate::types::ProjectId>,
+    digest: &crate::types::mcp::McpTokenDigest,
+    analysis_id: Option<crate::types::AnalysisId>,
+) -> Result<CreateMcpTokenOutcome, crate::Error> {
     let existing: Option<crate::types::McpTokenId> = crate::schema::mcp_tokens::table
         .filter(crate::schema::mcp_tokens::name.eq(name))
         .filter(crate::schema::mcp_tokens::revoked_at.is_null())
@@ -150,6 +198,7 @@ pub async fn create(
             crate::schema::mcp_tokens::name.eq(name),
             crate::schema::mcp_tokens::scope.eq(grant.scope()),
             crate::schema::mcp_tokens::project_id.eq(project_id),
+            crate::schema::mcp_tokens::analysis_id.eq(analysis_id),
             crate::schema::mcp_tokens::token_sha256.eq(Some(digest)),
             crate::schema::mcp_tokens::created_at.eq(now),
             crate::schema::mcp_tokens::expires_at.eq(expires_at),
@@ -189,6 +238,7 @@ pub async fn list(
         .unwrap_or_else(|| unreachable!("min of two positive u16 values is positive"));
     let rows: Vec<TokenWithProject> = crate::schema::mcp_tokens::table
         .left_join(crate::schema::projects::table)
+        .filter(crate::schema::mcp_tokens::analysis_id.is_null())
         .select(TokenWithProject::as_select())
         .order(crate::schema::mcp_tokens::id.desc())
         .load_up_to(connection, capped)

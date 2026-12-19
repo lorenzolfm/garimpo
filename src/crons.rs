@@ -174,7 +174,26 @@ pub const PRUNE_WEBHOOK_PAYLOADS: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 7] {
+pub const ENQUEUE_ANALYSES: crate::cron::Cron = crate::cron::Cron::new(
+    "enqueue-analyses",
+    std::time::Duration::from_mins(5),
+    std::time::Duration::from_secs(30),
+    database::Budget::of(1),
+    |context, _stop| {
+        Box::pin(async move {
+            let enqueued = features::analyses::enqueue_due(&context.database.pool()).await?;
+            tracing::info!(
+                findings = enqueued.findings,
+                reviews = enqueued.reviews,
+                over_budget = enqueued.over_budget,
+                "queued the analyses that were due"
+            );
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 8] {
     [
         enrolments,
         EXPIRE_CHALLENGES,
@@ -183,6 +202,7 @@ const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 7] {
         REFLECT_INSIGHTS,
         SENTINEL_SWEEP,
         PRUNE_WEBHOOK_PAYLOADS,
+        ENQUEUE_ANALYSES,
     ]
 }
 

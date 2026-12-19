@@ -45,7 +45,7 @@ cpu_millicores = 2000
 memory_mib = 4096
 "#;
 
-fn with_bearer<T>(message: T, token: &str) -> tonic::Request<T> {
+pub(super) fn with_bearer<T>(message: T, token: &str) -> tonic::Request<T> {
     let mut request = tonic::Request::new(message);
     let header = format!("{}{token}", handlers::grpc::admin::BEARER).parse().unwrap();
     request.metadata_mut().insert("authorization", header);

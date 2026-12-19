@@ -1,0 +1,682 @@
+const VERIFY_READS_MAX: u16 = database::queries::analyses::INSIGHTS_PER_ANALYSIS_MAX
+    * database::queries::analyses::EVIDENCE_PER_INSIGHT_MAX;
+
+const _: () = assert!(database::queries::analyses::PROPOSALS_PER_ANALYSIS_MAX <= VERIFY_READS_MAX);
+
+pub(crate) struct Analyst {
+    pub(crate) state: crate::state::AppState,
+}
+
+pub(crate) struct ProjectAnalysis {
+    pub(crate) state: crate::state::AppState,
+}
+
+const fn proto_kind(kind: database::types::analyses::AnalysisKind) -> crate::proto::AnalysisKind {
+    match kind {
+        database::types::analyses::AnalysisKind::Observe => crate::proto::AnalysisKind::Observe,
+        database::types::analyses::AnalysisKind::Investigate => {
+            crate::proto::AnalysisKind::Investigate
+        },
+    }
+}
+
+const fn proto_trigger(
+    trigger: database::types::analyses::AnalysisTrigger,
+) -> crate::proto::AnalysisTrigger {
+    match trigger {
+        database::types::analyses::AnalysisTrigger::Manual => crate::proto::AnalysisTrigger::Manual,
+        database::types::analyses::AnalysisTrigger::Finding => {
+            crate::proto::AnalysisTrigger::Finding
+        },
+        database::types::analyses::AnalysisTrigger::Daily => crate::proto::AnalysisTrigger::Daily,
+    }
+}
+
+const fn proto_state(
+    state: database::types::analyses::AnalysisState,
+) -> crate::proto::AnalysisState {
+    match state {
+        database::types::analyses::AnalysisState::Queued => crate::proto::AnalysisState::Queued,
+        database::types::analyses::AnalysisState::Leased => crate::proto::AnalysisState::Leased,
+        database::types::analyses::AnalysisState::Verifying => {
+            crate::proto::AnalysisState::Verifying
+        },
+        database::types::analyses::AnalysisState::Completed => {
+            crate::proto::AnalysisState::Completed
+        },
+        database::types::analyses::AnalysisState::Failed => crate::proto::AnalysisState::Failed,
+        database::types::analyses::AnalysisState::Cancelled => {
+            crate::proto::AnalysisState::Cancelled
+        },
+    }
+}
+
+const fn proto_failure(
+    failure: database::types::analyses::AnalysisFailure,
+) -> crate::proto::AnalysisFailure {
+    match failure {
+        database::types::analyses::AnalysisFailure::InvalidResult => {
+            crate::proto::AnalysisFailure::InvalidResult
+        },
+        database::types::analyses::AnalysisFailure::HarnessError => {
+            crate::proto::AnalysisFailure::HarnessError
+        },
+        database::types::analyses::AnalysisFailure::Timeout => {
+            crate::proto::AnalysisFailure::Timeout
+        },
+        database::types::analyses::AnalysisFailure::LeaseExpired => {
+            crate::proto::AnalysisFailure::LeaseExpired
+        },
+        database::types::analyses::AnalysisFailure::VerificationUnavailable => {
+            crate::proto::AnalysisFailure::VerificationUnavailable
+        },
+    }
+}
+
+const fn proto_rejection(
+    reason: database::types::analyses::AnalysisRejection,
+) -> crate::proto::AnalysisRejectionReason {
+    match reason {
+        database::types::analyses::AnalysisRejection::Invalid => {
+            crate::proto::AnalysisRejectionReason::Invalid
+        },
+        database::types::analyses::AnalysisRejection::CitesNothing => {
+            crate::proto::AnalysisRejectionReason::CitesNothing
+        },
+        database::types::analyses::AnalysisRejection::UnknownResult => {
+            crate::proto::AnalysisRejectionReason::UnknownResult
+        },
+        database::types::analyses::AnalysisRejection::ValueNotReproduced => {
+            crate::proto::AnalysisRejectionReason::ValueNotReproduced
+        },
+        database::types::analyses::AnalysisRejection::Duplicate => {
+            crate::proto::AnalysisRejectionReason::Duplicate
+        },
+        database::types::analyses::AnalysisRejection::OutOfScope => {
+            crate::proto::AnalysisRejectionReason::OutOfScope
+        },
+        database::types::analyses::AnalysisRejection::NoData => {
+            crate::proto::AnalysisRejectionReason::NoData
+        },
+        database::types::analyses::AnalysisRejection::AlwaysFiring => {
+            crate::proto::AnalysisRejectionReason::AlwaysFiring
+        },
+        database::types::analyses::AnalysisRejection::TooMany => {
+            crate::proto::AnalysisRejectionReason::TooMany
+        },
+    }
+}
+
+const fn proto_spent(
+    spent: Option<features::analyses::Spent>,
+) -> crate::proto::AnalysisSpentBudget {
+    match spent {
+        None | Some(features::analyses::Spent::Finding) => {
+            crate::proto::AnalysisSpentBudget::Unspecified
+        },
+        Some(features::analyses::Spent::Day) => crate::proto::AnalysisSpentBudget::Day,
+        Some(features::analyses::Spent::Project) => crate::proto::AnalysisSpentBudget::Project,
+    }
+}
+
+fn unsigned(value: i32) -> u32 {
+    u32::try_from(value).unwrap_or_else(|_| unreachable!("{value} isn't negative"))
+}
+
+fn tokens(value: database::types::NonNegativeBigint) -> u64 {
+    u64::try_from(*value).unwrap_or_else(|_| unreachable!("{} isn't negative", *value))
+}
+
+fn proto_proposal(proposal: &database::queries::analyses::Proposal) -> crate::proto::ProposedProbe {
+    let threshold = proposal.threshold_comparator.zip(proposal.threshold_value);
+    crate::proto::ProposedProbe {
+        public_id: proposal.public_id.to_string(),
+        name: proposal.name.as_str().to_owned(),
+        kind: crate::grpc::observability::proto_probe_kind(proposal.kind),
+        query: proposal.query.as_str().to_owned(),
+        threshold: threshold.map(|(comparator, value)| crate::proto::ProbeThreshold {
+            comparator: crate::grpc::observability::proto_comparator(comparator),
+            value,
+        }),
+        window_seconds: unsigned(proposal.window_seconds.get()),
+        severity: crate::grpc::observability::proto_severity(proposal.severity),
+        rationale: proposal.rationale.as_str().to_owned(),
+        points_evaluated: unsigned(*proposal.points_evaluated),
+        points_fired: unsigned(*proposal.points_fired),
+        created_at: Some(crate::grpc::timestamp(proposal.created_at)),
+    }
+}
+
+fn proto_insight(
+    insight: &database::queries::analyses::Insight,
+    evidence: &[database::queries::analyses::Evidence],
+) -> crate::proto::AnalystInsight {
+    crate::proto::AnalystInsight {
+        public_id: insight.public_id.to_string(),
+        severity: crate::grpc::observability::proto_severity(insight.severity),
+        title: insight.title.as_str().to_owned(),
+        summary: insight.summary.as_str().to_owned(),
+        action: insight.action.as_str().to_owned(),
+        evidence: evidence
+            .iter()
+            .map(|cited| crate::proto::AnalystEvidence {
+                result_id: cited.result_id.to_string(),
+                kind: crate::grpc::observability::proto_probe_kind(cited.kind),
+                query: cited.query.as_str().to_owned(),
+                window_start: Some(crate::grpc::timestamp(cited.window_start)),
+                window_end: Some(crate::grpc::timestamp(cited.window_end)),
+                measure: cited.measure.label().to_owned(),
+                series: cited.series.as_ref().map(|series| series.as_str().to_owned()),
+                cited_value: cited.cited_value,
+                observed_value: cited.observed_value,
+            })
+            .collect(),
+        created_at: Some(crate::grpc::timestamp(insight.created_at)),
+    }
+}
+
+fn proto_analysis(
+    analysis: &database::queries::analyses::Analysis,
+    results: &database::queries::analyses::Results,
+) -> crate::proto::Analysis {
+    let id = analysis.id;
+    crate::proto::Analysis {
+        public_id: analysis.public_id.to_string(),
+        kind: proto_kind(analysis.kind).into(),
+        trigger: proto_trigger(analysis.trigger).into(),
+        state: proto_state(analysis.state).into(),
+        finding_fingerprint: analysis
+            .finding_fingerprint
+            .as_ref()
+            .map(|fingerprint| fingerprint.as_str().to_owned()),
+        attempts: unsigned((*analysis.attempts).into()),
+        attempts_max: unsigned(database::types::analyses::ATTEMPTS_MAX.into()),
+        harness: analysis.harness.as_ref().map(|harness| harness.as_str().to_owned()),
+        model: analysis.model.as_ref().map(|model| model.as_str().to_owned()),
+        input_tokens: tokens(analysis.input_tokens),
+        output_tokens: tokens(analysis.output_tokens),
+        last_failure: analysis
+            .last_failure
+            .map_or(crate::proto::AnalysisFailure::Unspecified, proto_failure)
+            .into(),
+        summary: analysis.summary.as_ref().map(|summary| summary.as_str().to_owned()),
+        requested_at: Some(crate::grpc::timestamp(analysis.requested_at)),
+        finished_at: analysis.finished_at.map(crate::grpc::timestamp),
+        proposed_probes: results
+            .proposals
+            .iter()
+            .filter(|proposal| proposal.analysis_id == id)
+            .map(proto_proposal)
+            .collect(),
+        insights: results
+            .insights
+            .iter()
+            .filter(|(insight, _)| insight.analysis_id == id)
+            .map(|(insight, evidence)| proto_insight(insight, evidence))
+            .collect(),
+        rejections: results
+            .rejections
+            .iter()
+            .filter(|rejection| rejection.analysis_id == id)
+            .map(|rejection| crate::proto::AnalysisRejection {
+                item: match rejection.item {
+                    database::types::analyses::AnalysisItem::Probe => {
+                        crate::proto::AnalysisItem::Probe
+                    },
+                    database::types::analyses::AnalysisItem::Insight => {
+                        crate::proto::AnalysisItem::Insight
+                    },
+                }
+                .into(),
+                title: rejection.title.as_str().to_owned(),
+                reason: proto_rejection(rejection.reason).into(),
+            })
+            .collect(),
+    }
+}
+
+fn invalid(field: &'static str, error: impl std::fmt::Display) -> tonic::Status {
+    tonic::Status::invalid_argument(format!("{field}: {error}"))
+}
+
+fn parse_count(
+    field: &'static str,
+    raw: u64,
+) -> Result<database::types::NonNegativeBigint, tonic::Status> {
+    i64::try_from(raw)
+        .ok()
+        .and_then(|raw| database::types::NonNegativeBigint::try_from(raw).ok())
+        .ok_or_else(|| invalid(field, "is too large"))
+}
+
+fn parse_usage(
+    raw: crate::grpc::whole::public::HarnessUsage,
+) -> Result<database::queries::analyses::Usage, tonic::Status> {
+    Ok(database::queries::analyses::Usage {
+        harness: raw.harness.try_into().map_err(|error| invalid("usage.harness", error))?,
+        model: raw
+            .model
+            .map(TryInto::try_into)
+            .transpose()
+            .map_err(|error: database::types::DomainTextError| invalid("usage.model", error))?,
+        input_tokens: parse_count("usage.input_tokens", raw.input_tokens)?,
+        output_tokens: parse_count("usage.output_tokens", raw.output_tokens)?,
+    })
+}
+
+fn token_status(error: &features::analyses::Error) -> tonic::Status {
+    match error {
+        features::analyses::Error::Database(error) => crate::grpc::database_status(error),
+        features::analyses::Error::Random(error) => {
+            tracing::error!(%error, "token randomness error");
+            tonic::Status::internal("internal error")
+        },
+    }
+}
+
+impl Analyst {
+    async fn authenticate(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+    ) -> Result<database::types::AnalystId, tonic::Status> {
+        let token = crate::grpc::ci::extract_bearer_token(metadata)?;
+        let authenticated = features::analyses::authenticate(&self.state.database, token)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match authenticated {
+            features::analyses::AuthenticateOutcome::Authenticated(analyst) => Ok(analyst.id),
+            features::analyses::AuthenticateOutcome::InvalidToken => {
+                Err(tonic::Status::unauthenticated("invalid or revoked analyst bearer token"))
+            },
+        }
+    }
+
+    async fn claim(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        raw: &crate::grpc::whole::public::AnalysisClaim,
+    ) -> Result<features::analyses::Claim, tonic::Status> {
+        let analyst_id = self.authenticate(metadata).await?;
+        let attempt = i16::try_from(raw.attempt)
+            .ok()
+            .and_then(|attempt| database::types::NonNegativeSmallint::try_from(attempt).ok())
+            .ok_or_else(|| invalid("claim.attempt", "is too large"))?;
+        Ok(features::analyses::Claim {
+            analyst_id,
+            analysis: crate::grpc::domain::parse_uuid("claim.analysis_id", &raw.analysis_id)?,
+            attempt,
+        })
+    }
+}
+
+#[tonic::async_trait]
+impl crate::grpc::whole::public::AnalystService for Analyst {
+    const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const RENEW_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const COMPLETE_TRANSACTIONS: database::Budget = database::Budget::of(4 + VERIFY_READS_MAX);
+    const FAIL_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const RELEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
+
+    async fn pair(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::AnalystServicePairRequest>,
+    ) -> Result<tonic::Response<crate::proto::AnalystServicePairResponse>, tonic::Status> {
+        let pairing_token = zeroize::Zeroizing::new(request.into_inner().pairing_token);
+        let paired = features::analyses::pair(&self.state.database, &pairing_token)
+            .await
+            .map_err(|error| token_status(&error))?;
+        match paired {
+            features::analyses::PairOutcome::Paired { analyst, bearer_token } => {
+                tracing::info!(analyst = analyst.name.as_str(), "paired an analyst");
+                Ok(tonic::Response::new(crate::proto::AnalystServicePairResponse {
+                    name: analyst.name.into_string(),
+                    bearer_token: bearer_token.as_str().to_owned(),
+                }))
+            },
+            features::analyses::PairOutcome::InvalidToken => {
+                Err(tonic::Status::unauthenticated("invalid, used or expired pairing token"))
+            },
+        }
+    }
+
+    async fn lease(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::AnalystServiceLeaseRequest>,
+    ) -> Result<tonic::Response<crate::proto::AnalystServiceLeaseResponse>, tonic::Status> {
+        let analyst_id = self.authenticate(request.metadata()).await?;
+        let leased =
+            features::analyses::lease(&self.state.database, analyst_id).await.map_err(|error| {
+                match error {
+                    features::mcp_tokens::Error::Database(error) => {
+                        crate::grpc::database_status(&error)
+                    },
+                    features::mcp_tokens::Error::Random(error) => {
+                        tracing::error!(%error, "token randomness error");
+                        tonic::Status::internal("internal error")
+                    },
+                }
+            })?;
+        let assignment = match leased {
+            features::analyses::LeaseOutcome::QueueEmpty => None,
+            features::analyses::LeaseOutcome::Leased(assignment) => {
+                let analysis = &assignment.analysis;
+                tracing::info!(
+                    analysis = %*analysis.public_id,
+                    project = assignment.project_slug.as_str(),
+                    kind = analysis.kind.label(),
+                    attempt = *analysis.attempts,
+                    "leased an analysis"
+                );
+                Some(crate::proto::AnalysisAssignment {
+                    claim: Some(crate::proto::AnalysisClaim {
+                        analysis_id: analysis.public_id.to_string(),
+                        attempt: unsigned((*analysis.attempts).into()),
+                    }),
+                    kind: proto_kind(analysis.kind).into(),
+                    project_slug: assignment.project_slug.as_str().to_owned(),
+                    prompt: assignment.prompt,
+                    result_schema_json: assignment.schema.to_string(),
+                    mcp_token: assignment.mcp_token.as_str().to_owned(),
+                    turns_max: features::analyses::TURNS_MAX,
+                    renew_every_seconds: seconds(features::analyses::RENEW_EVERY),
+                    run_seconds_max: seconds(features::analyses::RUN_MAX - REPORT_MARGIN),
+                })
+            },
+        };
+        Ok(tonic::Response::new(crate::proto::AnalystServiceLeaseResponse { assignment }))
+    }
+
+    async fn renew(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::AnalystServiceRenewRequest>,
+    ) -> Result<tonic::Response<crate::proto::AnalystServiceRenewResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let claim = self.claim(&metadata, &req.claim).await?;
+        let renewed = features::analyses::renew(&self.state.database, claim)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::AnalystServiceRenewResponse {
+            held: renewed == features::analyses::RenewOutcome::Renewed,
+        }))
+    }
+
+    async fn complete(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::AnalystServiceCompleteRequest>,
+    ) -> Result<tonic::Response<crate::proto::AnalystServiceCompleteResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let claim = self.claim(&metadata, &req.claim).await?;
+        let usage = parse_usage(req.usage)?;
+        let Some(reader) = self.state.signal_reader.as_deref() else {
+            return Err(tonic::Status::unavailable("this server reads no signals"));
+        };
+        let garimpo = features::signals::Garimpo {
+            pool: &self.state.database,
+            cipher: &self.state.cipher,
+            reader,
+        };
+        let outcome = features::analyses::complete(garimpo, claim, usage, req.result_json)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let (held, state) = ended(outcome);
+        Ok(tonic::Response::new(crate::proto::AnalystServiceCompleteResponse { held, state }))
+    }
+
+    async fn fail(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::AnalystServiceFailRequest>,
+    ) -> Result<tonic::Response<crate::proto::AnalystServiceFailResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let claim = self.claim(&metadata, &req.claim).await?;
+        let failure = match req.failure {
+            crate::proto::AnalysisFailure::InvalidResult => {
+                database::types::analyses::AnalysisFailure::InvalidResult
+            },
+            crate::proto::AnalysisFailure::HarnessError => {
+                database::types::analyses::AnalysisFailure::HarnessError
+            },
+            crate::proto::AnalysisFailure::Timeout => {
+                database::types::analyses::AnalysisFailure::Timeout
+            },
+            crate::proto::AnalysisFailure::Unspecified
+            | crate::proto::AnalysisFailure::LeaseExpired
+            | crate::proto::AnalysisFailure::VerificationUnavailable => {
+                return Err(invalid("failure", "isn't one that an analyst reports"));
+            },
+        };
+        let usage = req.usage.map(parse_usage).transpose()?;
+        let why = database::queries::analyses::Return::Failed(failure);
+        let outcome = features::analyses::give_back(&self.state.database, claim, why, usage)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let (held, state) = ended(outcome);
+        Ok(tonic::Response::new(crate::proto::AnalystServiceFailResponse { held, state }))
+    }
+
+    async fn release(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::AnalystServiceReleaseRequest>,
+    ) -> Result<tonic::Response<crate::proto::AnalystServiceReleaseResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let claim = self.claim(&metadata, &req.claim).await?;
+        let why = database::queries::analyses::Return::Unused;
+        let outcome = features::analyses::give_back(&self.state.database, claim, why, None)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let (held, _) = ended(outcome);
+        Ok(tonic::Response::new(crate::proto::AnalystServiceReleaseResponse { held }))
+    }
+}
+
+const REPORT_MARGIN: time::Duration = time::Duration::seconds(30);
+
+const _: () = assert!(features::analyses::RUN_MAX.whole_seconds() > REPORT_MARGIN.whole_seconds());
+
+fn seconds(duration: time::Duration) -> u32 {
+    u32::try_from(duration.whole_seconds())
+        .unwrap_or_else(|_| unreachable!("a run lasts minutes: {duration}"))
+}
+
+fn ended(outcome: features::analyses::EndOutcome) -> (bool, i32) {
+    match outcome {
+        features::analyses::EndOutcome::Ended(state) => (true, proto_state(state).into()),
+        features::analyses::EndOutcome::NotHeld => {
+            (false, crate::proto::AnalysisState::Unspecified.into())
+        },
+    }
+}
+
+fn project_not_found() -> tonic::Status {
+    tonic::Status::not_found("project not found")
+}
+
+fn no_mapping() -> tonic::Status {
+    tonic::Status::failed_precondition(
+        "map the project to its services first: an analyst only reads a mapped project",
+    )
+}
+
+fn parse_project(raw: &str) -> Result<features::observability::ProjectLookup, tonic::Status> {
+    let public_id = crate::grpc::domain::parse_uuid("project_public_id", raw)?;
+    Ok(features::observability::ProjectLookup::PublicId(public_id))
+}
+
+fn parse_ask(
+    kind: crate::proto::AnalysisKind,
+    finding: Option<String>,
+) -> Result<database::queries::analyses::Ask, tonic::Status> {
+    match (kind, finding) {
+        (crate::proto::AnalysisKind::Observe, None) => {
+            Ok(database::queries::analyses::Ask::Observe)
+        },
+        (crate::proto::AnalysisKind::Investigate, None) => {
+            Ok(database::queries::analyses::Ask::Review)
+        },
+        (crate::proto::AnalysisKind::Investigate, Some(raw)) => raw
+            .parse()
+            .map(database::queries::analyses::Ask::Explain)
+            .map_err(|error| invalid("finding_fingerprint", error)),
+        (crate::proto::AnalysisKind::Observe, Some(_)) => {
+            Err(invalid("finding_fingerprint", "only an investigation explains a finding"))
+        },
+        (crate::proto::AnalysisKind::Unspecified, _) => Err(invalid("kind", "must be given")),
+    }
+}
+
+impl ProjectAnalysis {
+    async fn write<R, F, Fut>(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        rpc_name: &'static str,
+        audit_body: &serde_json::Value,
+        action: F,
+    ) -> Result<tonic::Response<R>, tonic::Status>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<R, tonic::Status>>,
+    {
+        let method = crate::grpc::audited::method(
+            database::queries::admin_logs::PROJECT_ANALYSIS_SERVICE,
+            rpc_name,
+        );
+        crate::grpc::audited::write(&self.state, metadata, method, audit_body, action).await
+    }
+}
+
+#[tonic::async_trait]
+impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
+    const LIST_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const SET_ANALYSIS_ENABLED_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const REQUEST_ANALYSIS_TRANSACTIONS: database::Budget = database::Budget::of(3);
+
+    async fn list(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ProjectAnalysisServiceListRequest>,
+    ) -> Result<tonic::Response<crate::proto::ProjectAnalysisServiceListResponse>, tonic::Status>
+    {
+        let token = crate::grpc::audited::bearer_token(request.metadata())
+            .ok_or_else(|| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
+        crate::grpc::admin::full_session(&self.state.database, &token).await?;
+        let req = request.into_inner();
+        let lookup = parse_project(&req.project_public_id)?;
+        let limit =
+            crate::grpc::domain::parse_limit(req.limit, database::queries::analyses::LISTED_MAX)?;
+        let outcome = features::analyses::overview(&self.state.database, lookup, limit)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let features::analyses::OverviewOutcome::Found(overview) = outcome else {
+            return Err(project_not_found());
+        };
+        let budgets = overview.budgets;
+        Ok(tonic::Response::new(crate::proto::ProjectAnalysisServiceListResponse {
+            enabled: overview.enabled_at.is_some(),
+            budgets: Some(crate::proto::AnalysisBudgets {
+                used_today: budgets.used_today,
+                per_day_max: features::analyses::PER_DAY_MAX,
+                used_today_by_project: budgets.used_today_by_project,
+                per_project_per_day_max: features::analyses::PER_PROJECT_PER_DAY_MAX,
+                resets_at: Some(crate::grpc::timestamp(budgets.resets_at)),
+                spent: proto_spent(budgets.spent()).into(),
+            }),
+            analyses: overview
+                .analyses
+                .iter()
+                .map(|analysis| proto_analysis(analysis, &overview.results))
+                .collect(),
+        }))
+    }
+
+    async fn set_analysis_enabled(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::SetAnalysisEnabledRequest>,
+    ) -> Result<tonic::Response<crate::proto::SetAnalysisEnabledResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "project_public_id": req.project_public_id,
+            "enabled": req.enabled,
+        });
+        self.write(&metadata, "SetAnalysisEnabled", &audit_body, || async {
+            let lookup = parse_project(&req.project_public_id)?;
+            let outcome =
+                features::analyses::set_enabled(&self.state.database, lookup, req.enabled)
+                    .await
+                    .map_err(|error| crate::grpc::database_status(&error))?;
+            match outcome {
+                features::analyses::SetEnabledOutcome::Enabled => {
+                    Ok(crate::proto::SetAnalysisEnabledResponse { enabled: true, cancelled: 0 })
+                },
+                features::analyses::SetEnabledOutcome::Disabled { cancelled } => {
+                    Ok(crate::proto::SetAnalysisEnabledResponse {
+                        enabled: false,
+                        cancelled: u32::try_from(cancelled).unwrap_or(u32::MAX),
+                    })
+                },
+                features::analyses::SetEnabledOutcome::ProjectNotFound => Err(project_not_found()),
+                features::analyses::SetEnabledOutcome::NoMapping => Err(no_mapping()),
+            }
+        })
+        .await
+    }
+
+    async fn request_analysis(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::RequestAnalysisRequest>,
+    ) -> Result<tonic::Response<crate::proto::RequestAnalysisResponse>, tonic::Status> {
+        let (metadata, _, req) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "project_public_id": req.project_public_id,
+            "kind": req.kind.as_str_name(),
+            "finding_fingerprint": req.finding_fingerprint,
+        });
+        self.write(&metadata, "RequestAnalysis", &audit_body, || async {
+            let lookup = parse_project(&req.project_public_id)?;
+            let ask = parse_ask(req.kind, req.finding_fingerprint)?;
+            let outcome = features::analyses::request(&self.state.database, lookup, ask)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+            let answer = |analysis: &database::queries::analyses::Analysis, already_open| {
+                Ok(crate::proto::RequestAnalysisResponse {
+                    analysis_public_id: analysis.public_id.to_string(),
+                    already_open,
+                })
+            };
+            match outcome {
+                features::analyses::RequestOutcome::Queued(analysis) => answer(&analysis, false),
+                features::analyses::RequestOutcome::AlreadyOpen(analysis) => {
+                    answer(&analysis, true)
+                },
+                features::analyses::RequestOutcome::ProjectNotFound => Err(project_not_found()),
+                features::analyses::RequestOutcome::FindingNotFound => {
+                    Err(tonic::Status::not_found("the project has no such finding"))
+                },
+                features::analyses::RequestOutcome::NotEnabled => {
+                    Err(tonic::Status::failed_precondition("analysis is off for this project"))
+                },
+                features::analyses::RequestOutcome::NoMapping => Err(no_mapping()),
+                features::analyses::RequestOutcome::BudgetSpent(spent) => {
+                    Err(tonic::Status::resource_exhausted(budget_message(spent)))
+                },
+            }
+        })
+        .await
+    }
+}
+
+fn budget_message(spent: features::analyses::Spent) -> String {
+    match spent {
+        features::analyses::Spent::Day => format!(
+            "all projects together used today's {} analyses: more at 00:00 UTC",
+            features::analyses::PER_DAY_MAX
+        ),
+        features::analyses::Spent::Project => format!(
+            "this project used its {} analyses of today: more at 00:00 UTC",
+            features::analyses::PER_PROJECT_PER_DAY_MAX
+        ),
+        features::analyses::Spent::Finding => format!(
+            "this finding was analyzed {} times in the last {} days",
+            features::analyses::PER_FINDING_MAX,
+            features::analyses::FINDING_BUDGET_DAYS
+        ),
+    }
+}

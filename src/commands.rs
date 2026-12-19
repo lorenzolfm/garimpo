@@ -14,6 +14,9 @@ commands:
                           or --scope analyst --project <slug> --ttl <=24h, for one project
   admin mcp-token list    list MCP tokens
   admin mcp-token revoke  revoke an MCP token (--name <agent>)
+  admin analyst create    make a pairing token for an analyst runner (--name <machine>)
+  admin analyst list      list analyst runners
+  admin analyst revoke    revoke an analyst runner (--name <machine>)
   admin pairing-token create --machine <name> [--ttl <duration>] [--label <label>...]
                           create a one-time worker pairing token (prints token on stdout)
   admin worker list       list paired workers
@@ -106,6 +109,13 @@ pub(crate) enum CacheCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AnalystCommand {
+    Create { name: database::types::analyses::AnalystName },
+    List,
+    Revoke { name: database::types::analyses::AnalystName },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum McpTokenCommand {
     Create {
         name: database::types::mcp::McpTokenName,
@@ -140,6 +150,7 @@ pub(crate) enum AdminCommand {
     Deactivate,
     RemovePasskeys,
     McpToken(McpTokenCommand),
+    Analyst(AnalystCommand),
     PairingToken(PairingTokenCommand),
     Worker(WorkerCommand),
     Insight(InsightCommand),
@@ -157,6 +168,9 @@ pub(crate) enum UsageError {
     MissingMcpTokenSubcommand,
     UnknownMcpTokenSubcommand,
     InvalidMcpTokenArguments(&'static str),
+    MissingAnalystSubcommand,
+    UnknownAnalystSubcommand,
+    InvalidAnalystArguments(&'static str),
     MissingPairingTokenSubcommand,
     UnknownPairingTokenSubcommand,
     InvalidPairingTokenArgs(&'static str),
@@ -196,7 +210,11 @@ impl std::fmt::Display for UsageError {
             Self::UnknownMcpTokenSubcommand => {
                 write!(f, "unknown mcp-token subcommand\n\n{USAGE}")
             },
-            Self::InvalidMcpTokenArguments(reason) => write!(f, "{reason}\n\n{USAGE}"),
+            Self::InvalidMcpTokenArguments(reason) | Self::InvalidAnalystArguments(reason) => {
+                write!(f, "{reason}\n\n{USAGE}")
+            },
+            Self::MissingAnalystSubcommand => write!(f, "missing analyst subcommand\n\n{USAGE}"),
+            Self::UnknownAnalystSubcommand => write!(f, "unknown analyst subcommand\n\n{USAGE}"),
             Self::MissingPairingTokenSubcommand => {
                 write!(f, "missing pairing-token subcommand\n\n{USAGE}")
             },
@@ -411,6 +429,38 @@ fn parse_mcp_token_revoke(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
         "missing required --name for 'admin mcp-token revoke'",
     ))?;
     Ok(McpTokenCommand::Revoke { name })
+}
+
+fn parse_analyst_name(args: &[&str]) -> Result<database::types::analyses::AnalystName, UsageError> {
+    let raw = match args {
+        ["--name", raw] => raw,
+        [flag] => flag.strip_prefix("--name=").ok_or(UsageError::InvalidAnalystArguments(
+            "expected --name <machine> for 'admin analyst'",
+        ))?,
+        _ => {
+            return Err(UsageError::InvalidAnalystArguments(
+                "expected --name <machine> for 'admin analyst'",
+            ));
+        },
+    };
+    raw.parse().map_err(|_| {
+        UsageError::InvalidAnalystArguments(
+            "invalid --name: expected lowercase letters, digits and single hyphens",
+        )
+    })
+}
+
+fn parse_analyst(args: &[&str]) -> Result<AnalystCommand, UsageError> {
+    match args {
+        [] => Err(UsageError::MissingAnalystSubcommand),
+        ["create", rest @ ..] => Ok(AnalystCommand::Create { name: parse_analyst_name(rest)? }),
+        ["list"] => Ok(AnalystCommand::List),
+        ["list", _, ..] => {
+            Err(UsageError::InvalidAnalystArguments("unexpected argument for 'admin analyst list'"))
+        },
+        ["revoke", rest @ ..] => Ok(AnalystCommand::Revoke { name: parse_analyst_name(rest)? }),
+        [_, ..] => Err(UsageError::UnknownAnalystSubcommand),
+    }
 }
 
 fn parse_mcp_token(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
@@ -908,6 +958,9 @@ impl Command {
             ["admin"] => Err(UsageError::MissingAdminSubcommand),
             ["admin", "mcp-token", rest @ ..] => {
                 Ok(Self::Admin(AdminCommand::McpToken(parse_mcp_token(rest)?)))
+            },
+            ["admin", "analyst", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::Analyst(parse_analyst(rest)?)))
             },
             ["admin", "pairing-token"] => Err(UsageError::MissingPairingTokenSubcommand),
             ["admin", "pairing-token", "create", rest @ ..] => {
@@ -1822,6 +1875,106 @@ const PASSWORD_LABEL: &str = "password: ";
 const MCP_TOKEN_LABEL: &str = "token: ";
 const MCP_TOKEN_NAME_TAKEN: &str = "admin mcp-token create: an active token has that name already";
 
+pub(crate) async fn admin_analyst(
+    settings: crate::environment::Settings,
+    command: AnalystCommand,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let result = run_analyst(&database, &sessions, command, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    result
+}
+
+fn rfc3339(at: time::OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"))
+}
+
+async fn run_analyst(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    command: AnalystCommand,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    let pool = database.pool();
+    match command {
+        AnalystCommand::Create { name } => {
+            let enrolling = features::analyses::enrol(&pool, name);
+            let outcome = database::within(database::Budget::of(1), enrolling)
+                .await
+                .map_err(|error| format!("admin analyst create: {error}"))?;
+            let features::analyses::EnrolOutcome::Enrolled { analyst, pairing_token } = outcome
+            else {
+                return Err("admin analyst create: an analyst with that name is enrolled; revoke \
+                            it first"
+                    .to_owned());
+            };
+            out.write_all(b"pairing token: ")
+                .and_then(|()| out.write_all(pairing_token.as_bytes()))
+                .and_then(|()| writeln!(out, "\nname: {}", analyst.name.as_str()))
+                .and_then(|()| out.flush())
+                .map_err(|error| {
+                    format!(
+                        "admin analyst create: the pairing token wasn't shown, so revoke '{}' \
+                         and create it again: {error}",
+                        analyst.name.as_str()
+                    )
+                })
+        },
+        AnalystCommand::List => {
+            let analysts =
+                database::within(database::Budget::of(1), features::analyses::list_analysts(&pool))
+                    .await
+                    .map_err(|error| format!("admin analyst list: {error}"))?;
+            for analyst in analysts {
+                let state = match (analyst.revoked_at, analyst.paired_at) {
+                    (Some(at), _) => format!("revoked ({})", rfc3339(at)),
+                    (None, Some(_)) => "paired".to_owned(),
+                    (None, None) => {
+                        format!("unpaired (until {})", rfc3339(analyst.pairing_expires_at))
+                    },
+                };
+                let seen = analyst.last_seen_at.map_or_else(|| "never".to_owned(), rfc3339);
+                writeln!(out, "{} state={state} last_seen={seen}", analyst.name.as_str())
+                    .map_err(|error| format!("admin analyst list: {error}"))?;
+            }
+            out.flush().map_err(|error| format!("admin analyst list: {error}"))
+        },
+        AnalystCommand::Revoke { name } => {
+            let shown = name.as_str().to_owned();
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::analyses::revoke_analyst(&pool, name),
+            )
+            .await
+            .map_err(|error| format!("admin analyst revoke: {error}"))?;
+            match outcome {
+                database::queries::analysts::RevokeAnalystOutcome::Revoked(_) => {
+                    writeln!(out, "revoked analyst '{shown}'")
+                        .and_then(|()| out.flush())
+                        .map_err(|error| format!("admin analyst revoke: {error}"))
+                },
+                database::queries::analysts::RevokeAnalystOutcome::NotFound => {
+                    Err(format!("admin analyst revoke: no analyst is named '{shown}'"))
+                },
+            }
+        },
+    }
+}
+
 pub(crate) async fn admin_mcp_token(
     settings: crate::environment::Settings,
     command: McpTokenCommand,
@@ -2456,6 +2609,67 @@ mod tests {
         .unwrap();
         let revoked = String::from_utf8(revoke_out.0.concat()).unwrap();
         assert!(revoked.contains("revoked mcp token 'claude-desktop'"), "{revoked}");
+    }
+
+    #[test]
+    fn admin_analyst_takes_a_name_to_create_and_revoke() {
+        let analyst = |rest: &[&'static str]| parse(&[&["admin", "analyst"], rest].concat());
+        let expected = |command| {
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Analyst(command)))
+        };
+        assert_eq!(
+            analyst(&["create", "--name", "elo-1"]),
+            expected(crate::commands::AnalystCommand::Create { name: "elo-1".parse().unwrap() })
+        );
+        assert_eq!(analyst(&["list"]), expected(crate::commands::AnalystCommand::List));
+        assert_eq!(
+            analyst(&["revoke", "--name=elo-1"]),
+            expected(crate::commands::AnalystCommand::Revoke { name: "elo-1".parse().unwrap() })
+        );
+        for refused in [
+            &[][..],
+            &["nope"],
+            &["create"],
+            &["create", "--name"],
+            &["create", "--name", "Bad Name"],
+            &["list", "extra"],
+            &["revoke", "--name", "a", "b"],
+        ] {
+            assert!(analyst(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_analyst_shows_a_pairing_token_once_and_keeps_only_its_digest() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let name: database::types::analyses::AnalystName = "desk".parse().unwrap();
+        let create = || crate::commands::AnalystCommand::Create { name: name.clone() };
+        let mut out = Writes(Vec::new());
+        crate::commands::run_analyst(&database, &sessions, create(), &mut out).await.unwrap();
+        let shown = String::from_utf8(out.0.concat()).unwrap();
+        let token = shown.strip_prefix("pairing token: ").unwrap().lines().next().unwrap();
+        assert!(token.starts_with("gapr_"), "{shown}");
+        let row: String =
+            client.query_one("SELECT analysts::text FROM analysts", &[]).await.unwrap().get(0);
+        assert!(!row.contains(token), "{row}");
+
+        let mut again = Writes(Vec::new());
+        let second = crate::commands::run_analyst(&database, &sessions, create(), &mut again).await;
+        assert!(second.unwrap_err().contains("revoke it first"));
+        assert_eq!(again.0.concat(), b"");
+
+        let mut out = Writes(Vec::new());
+        let list = crate::commands::AnalystCommand::List;
+        crate::commands::run_analyst(&database, &sessions, list.clone(), &mut out).await.unwrap();
+        let revoke = || crate::commands::AnalystCommand::Revoke { name: name.clone() };
+        crate::commands::run_analyst(&database, &sessions, revoke(), &mut out).await.unwrap();
+        let gone = crate::commands::run_analyst(&database, &sessions, revoke(), &mut out).await;
+        assert!(gone.unwrap_err().contains("no analyst is named 'desk'"));
+        crate::commands::run_analyst(&database, &sessions, list, &mut out).await.unwrap();
+        let shown = String::from_utf8(out.0.concat()).unwrap();
+        assert!(shown.contains("desk state=unpaired (until "), "{shown}");
+        assert!(shown.contains("revoked analyst 'desk'\n"), "{shown}");
+        assert!(shown.contains("desk state=revoked ("), "{shown}");
     }
 
     #[tokio::test]

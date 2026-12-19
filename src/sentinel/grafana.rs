@@ -302,6 +302,27 @@ impl Grafana {
         Ok(sentinel::sources::parse_stream_lines(&response.body)?)
     }
 
+    pub async fn log_counts(
+        &self,
+        uid: &sentinel::config::DatasourceUid,
+        scoped: &sentinel::scope::ScopedLogql,
+        range: Range,
+        counted: std::time::Duration,
+        step: std::num::NonZeroU32,
+    ) -> Result<Vec<sentinel::sources::Series>, Error> {
+        let (start, end) = range.rfc3339()?;
+        let counts = format!("sum(count_over_time({} [{}s]))", scoped.as_str(), counted.as_secs());
+        let query = crate::sentinel::http::query(&[
+            ("query", &counts),
+            ("start", &start),
+            ("end", &end),
+            ("step", &step.to_string()),
+        ]);
+        let path = proxy(uid, &format!("/loki/api/v1/query_range?{query}"));
+        let response = self.client.get(&path).await?;
+        Ok(sentinel::sources::parse_matrix(&response.body)?)
+    }
+
     pub async fn spans(
         &self,
         uid: &sentinel::config::DatasourceUid,

@@ -69,6 +69,7 @@ diesel = { workspace = true }
 doctest_macros = { workspace = true }
 flate2 = { workspace = true }
 garimpo = { path = ".", features = ["testing"] }
+garimpo-analyst = { path = "analyst" }
 garimpo-worker = { path = "worker" }
 hmac = { workspace = true }
 opentelemetry = { workspace = true, features = ["trace"] }
@@ -97,6 +98,7 @@ workspace = true
 
 [workspace]
 members = [
+  "analyst",
   "artifacts",
   "blind_index",
   "database",

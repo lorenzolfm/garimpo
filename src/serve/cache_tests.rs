@@ -450,6 +450,7 @@ impl CacheGrpcHarness {
                     garimpo::github::client::SharedTls::default(),
                 ),
             ),
+            signal_reader: None,
             cache_url: enable_store.then(|| "http://cache.test".to_owned()),
             nar_writer,
             cache_upload_limiter: std::sync::Arc::new(limiter),

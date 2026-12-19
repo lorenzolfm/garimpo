@@ -50,6 +50,50 @@ pub mod sql_types {
     pub struct AdminTotpEnrolmentEnd;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analysis_failure"))]
+    pub struct AnalysisFailure;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analysis_harness"))]
+    pub struct AnalysisHarness;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analysis_item"))]
+    pub struct AnalysisItem;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analysis_kind"))]
+    pub struct AnalysisKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analysis_model"))]
+    pub struct AnalysisModel;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analysis_rejection"))]
+    pub struct AnalysisRejection;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analysis_state"))]
+    pub struct AnalysisState;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analysis_trigger"))]
+    pub struct AnalysisTrigger;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analyst_name"))]
+    pub struct AnalystName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analyst_prose"))]
+    pub struct AnalystProse;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analyst_series"))]
+    pub struct AnalystSeries;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "argon2id_hash"))]
     pub struct Argon2idHash;
 
@@ -144,6 +188,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "ed25519_public_key"))]
     pub struct Ed25519PublicKey;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "evidence_measure"))]
+    pub struct EvidenceMeasure;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "git_commit"))]
@@ -723,6 +771,125 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::AnalysisKind;
+    use super::sql_types::AnalysisTrigger;
+    use super::sql_types::SentinelFingerprint;
+    use super::sql_types::AnalysisState;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::AnalysisHarness;
+    use super::sql_types::AnalysisModel;
+    use super::sql_types::NonNegativeBigint;
+    use super::sql_types::AnalysisFailure;
+    use super::sql_types::AnalystProse;
+
+    analyses (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        kind -> AnalysisKind,
+        trigger -> AnalysisTrigger,
+        finding_fingerprint -> Nullable<SentinelFingerprint>,
+        state -> AnalysisState,
+        attempts -> NonNegativeSmallint,
+        analyst_id -> Nullable<Int8>,
+        lease_expires_at -> Nullable<Timestamptz>,
+        deadline_at -> Nullable<Timestamptz>,
+        harness -> Nullable<AnalysisHarness>,
+        model -> Nullable<AnalysisModel>,
+        input_tokens -> NonNegativeBigint,
+        output_tokens -> NonNegativeBigint,
+        last_failure -> Nullable<AnalysisFailure>,
+        summary -> Nullable<AnalystProse>,
+        requested_at -> Timestamptz,
+        finished_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::AnalysisItem;
+    use super::sql_types::InsightTitle;
+    use super::sql_types::AnalysisRejection;
+
+    analysis_rejections (analysis_id, position) {
+        analysis_id -> Int8,
+        position -> NonNegativeSmallint,
+        item -> AnalysisItem,
+        title -> InsightTitle,
+        reason -> AnalysisRejection,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::ProjectProbeKind;
+    use super::sql_types::SignalQueryText;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::EvidenceMeasure;
+    use super::sql_types::AnalystSeries;
+
+    analyst_insight_evidence (insight_id, position) {
+        insight_id -> Int8,
+        position -> NonNegativeSmallint,
+        result_id -> Uuidv7,
+        kind -> ProjectProbeKind,
+        query -> SignalQueryText,
+        window_start -> Timestamptz,
+        window_end -> Timestamptz,
+        step_seconds -> Nullable<PositiveInteger>,
+        measure -> EvidenceMeasure,
+        series -> Nullable<AnalystSeries>,
+        cited_value -> Float8,
+        observed_value -> Float8,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::ProjectProbeSeverity;
+    use super::sql_types::InsightTitle;
+    use super::sql_types::AnalystProse;
+    use super::sql_types::Sha256;
+
+    analyst_insights (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        analysis_id -> Int8,
+        project_id -> Int8,
+        severity -> ProjectProbeSeverity,
+        title -> InsightTitle,
+        summary -> AnalystProse,
+        action -> AnalystProse,
+        fingerprint_sha256 -> Sha256,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::AnalystName;
+    use super::sql_types::Sha256;
+
+    analysts (id) {
+        id -> Int8,
+        name -> AnalystName,
+        pairing_sha256 -> Nullable<Sha256>,
+        pairing_expires_at -> Timestamptz,
+        token_sha256 -> Nullable<Sha256>,
+        created_at -> Timestamptz,
+        paired_at -> Nullable<Timestamptz>,
+        last_seen_at -> Nullable<Timestamptz>,
+        revoked_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::CronKey;
     use super::sql_types::PositiveInteger;
     use super::sql_types::CronOutcome;
@@ -1116,6 +1283,7 @@ diesel::table! {
         expires_at -> Timestamptz,
         revoked_at -> Nullable<Timestamptz>,
         project_id -> Nullable<Int8>,
+        analysis_id -> Nullable<Int8>,
     }
 }
 
@@ -1277,6 +1445,48 @@ diesel::table! {
         consumed_at -> Nullable<Timestamptz>,
         consumed -> Nullable<Tautology>,
         machine_name -> Nullable<CiWorkerName>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::SentinelProbeName;
+    use super::sql_types::ProjectProbeKind;
+    use super::sql_types::DataSourceFeedType;
+    use super::sql_types::ObservabilityProbeQuery;
+    use super::sql_types::ProbeThresholdComparator;
+    use super::sql_types::ObservabilityWindowSeconds;
+    use super::sql_types::ProjectProbeSeverity;
+    use super::sql_types::AnalystProse;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::NonNegativeInteger;
+
+    probe_proposals (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        analysis_id -> Int8,
+        project_id -> Int8,
+        name -> SentinelProbeName,
+        kind -> ProjectProbeKind,
+        feed_id -> Int8,
+        feed_type -> DataSourceFeedType,
+        query -> ObservabilityProbeQuery,
+        threshold_value -> Nullable<Float8>,
+        threshold_comparator -> Nullable<ProbeThresholdComparator>,
+        window_seconds -> ObservabilityWindowSeconds,
+        severity -> ProjectProbeSeverity,
+        rationale -> AnalystProse,
+        points_evaluated -> PositiveInteger,
+        points_fired -> NonNegativeInteger,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    project_analysis_opt_ins (project_id) {
+        project_id -> Int8,
+        enabled_at -> Timestamptz,
     }
 }
 
@@ -1667,6 +1877,11 @@ diesel::joinable!(admin_user_recovery_codes -> admin_user_totps (admin_user_totp
 diesel::joinable!(admin_user_totp_enrolments -> admin_users (admin_user_id));
 diesel::joinable!(admin_user_totps -> admin_user_totp_enrolments (enrolment_id));
 diesel::joinable!(admin_user_totps -> admin_users (admin_user_id));
+diesel::joinable!(analyses -> analysts (analyst_id));
+diesel::joinable!(analyses -> projects (project_id));
+diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
+diesel::joinable!(analysis_rejections -> analyses (analysis_id));
+diesel::joinable!(analyst_insight_evidence -> analyst_insights (insight_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(data_source_feeds -> data_sources (data_source_id));
@@ -1700,6 +1915,7 @@ diesel::joinable!(nix_cache_pins -> jobs (job_id));
 diesel::joinable!(nix_cache_uploads -> jobs (job_id));
 diesel::joinable!(nix_cache_uploads -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_uploads -> nix_caches (cache_id));
+diesel::joinable!(project_analysis_opt_ins -> project_observability (project_id));
 diesel::joinable!(project_observability -> projects (project_id));
 diesel::joinable!(project_probes -> projects (project_id));
 diesel::joinable!(project_secrets -> projects (project_id));

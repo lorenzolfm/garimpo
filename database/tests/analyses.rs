@@ -1,0 +1,167 @@
+#[cfg(test)]
+mod tests {
+    const PROJECTS_AND_ANALYST: &str = "
+      INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
+          installation_id, default_branch, visibility, trusted_authors_only, trusted_authors,
+          allow_forks, default_labels, enabled, created_at, updated_at)
+      SELECT uuidv7(), name, 'acme', name, at, 1, 'main', 'private', false, '{}', false, '{}',
+          true, now(), now()
+        FROM unnest(ARRAY['elo', 'hello']) WITH ORDINALITY AS named (name, at);
+      INSERT INTO analysts (name, token_sha256, pairing_expires_at, created_at, paired_at,
+          last_seen_at)
+      VALUES ('desk', decode(repeat('ab', 32), 'hex'), now() + INTERVAL '15 minutes', now(),
+          now(), now());";
+
+    async fn setup() -> (database::testing::TestDatabase, tokio_postgres::Client) {
+        let test_database = database::testing::test_database().await;
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client.batch_execute(PROJECTS_AND_ANALYST).await.unwrap();
+        (test_database, client)
+    }
+
+    async fn refusal(client: &tokio_postgres::Client, sql: &str) -> Option<String> {
+        match client.batch_execute(sql).await {
+            Ok(()) => None,
+            Err(error) => {
+                Some(error.as_db_error().and_then(|error| error.constraint()).unwrap().to_owned())
+            },
+        }
+    }
+
+    fn ask(project: &str, kind: &str, trigger: &str) -> String {
+        format!(
+            "INSERT INTO analyses (public_id, project_id, kind, trigger, state, attempts,
+                 input_tokens, output_tokens, requested_at)
+             SELECT uuidv7(), id, '{kind}', '{trigger}', 'queued', 0, 0, 0, now()
+               FROM projects WHERE slug = '{project}'"
+        )
+    }
+
+    fn set(columns: &str) -> String {
+        format!("UPDATE analyses SET {columns}")
+    }
+
+    const LEASE: &str = "state = 'leased', attempts = attempts + 1,
+        analyst_id = (SELECT id FROM analysts), lease_expires_at = now() + INTERVAL '1 minute',
+        deadline_at = now() + INTERVAL '20 minutes'";
+
+    #[tokio::test]
+    async fn an_analysis_moves_only_through_its_states() {
+        let (_test_database, client) = setup().await;
+        let (machine, moves) = ("analyses_state_machine", "analyses_transitions");
+        let returned = "state = 'queued', analyst_id = NULL, lease_expires_at = NULL,
+            deadline_at = NULL";
+        let ended = "lease_expires_at = NULL, deadline_at = NULL, finished_at = now()";
+        for (sql, expected) in [
+            (ask("elo", "observe", "daily"), Some("analyses_kind_by_trigger")),
+            (ask("elo", "investigate", "finding"), Some("analyses_kind_by_trigger")),
+            (ask("elo", "investigate", "daily"), None),
+            (ask("elo", "investigate", "manual"), Some("analyses_one_open")),
+            (set("kind = 'observe'"), Some(moves)),
+            (set(&format!("state = 'completed', harness = 'claude', {ended}")), Some(moves)),
+            (set("state = 'leased'"), Some(machine)),
+            (set(LEASE), None),
+            (set(returned), None),
+            (set(LEASE), None),
+            (set("input_tokens = 5"), None),
+            (set("input_tokens = 4"), Some(moves)),
+            (set("summary = 'early'"), Some(machine)),
+            (set("state = 'verifying'"), None),
+            (set("input_tokens = 6"), Some(moves)),
+            (set(&format!("state = 'failed', {ended}")), Some(machine)),
+            (set(&format!("state = 'completed', {ended}")), Some(machine)),
+            (set(&format!("state = 'completed', harness = 'claude', {ended}")), None),
+            (set("output_tokens = 9"), Some(moves)),
+            (ask("elo", "investigate", "manual"), None),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_analyst_holds_one_lease_and_an_analysis_one_active_token() {
+        let (_test_database, client) = setup().await;
+        for project in ["elo", "hello"] {
+            client.batch_execute(&ask(project, "observe", "manual")).await.unwrap();
+        }
+        let held = refusal(&client, &set(LEASE)).await;
+        assert_eq!(held.as_deref(), Some("analyses_one_held_by_analyst"));
+
+        let token = |name: &str, analysis_of: &str, project: &str| {
+            format!(
+                "INSERT INTO mcp_tokens (public_id, name, scope, token_sha256, created_at,
+                     expires_at, project_id, analysis_id)
+                 SELECT uuidv7(), '{name}', 'analyst', decode(md5('{name}') || md5('b'), 'hex'),
+                     now(), now() + INTERVAL '21 minutes', p.id, a.id
+                   FROM projects p, analyses a JOIN projects of ON of.id = a.project_id
+                  WHERE p.slug = '{project}' AND of.slug = '{analysis_of}'"
+            )
+        };
+        let revoked = "UPDATE mcp_tokens SET revoked_at = now(), token_sha256 = NULL";
+        let another = "UPDATE mcp_tokens SET analysis_id = NULL WHERE name = 'a'";
+        for (sql, expected) in [
+            (token("x", "elo", "hello"), Some("mcp_tokens_analysis_fkey")),
+            (token("a", "elo", "elo"), None),
+            (token("b", "elo", "elo"), Some("mcp_tokens_one_active_per_analysis")),
+            (another.to_owned(), Some("mcp_tokens_analysis_immutable")),
+            (revoked.to_owned(), None),
+            (token("b", "elo", "elo"), None),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_runner_has_a_pairing_token_or_a_credential_and_never_both() {
+        let (_test_database, client) = setup().await;
+        let credentials = Some("analysts_credentials_by_state");
+        for (sql, expected) in [
+            ("UPDATE analysts SET pairing_sha256 = decode(repeat('cd', 32), 'hex')", credentials),
+            ("UPDATE analysts SET revoked_at = now()", credentials),
+            ("UPDATE analysts SET revoked_at = now(), token_sha256 = NULL", None),
+        ] {
+            assert_eq!(refusal(&client, sql).await.as_deref(), expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proposal_that_fires_most_of_the_time_is_not_stored() {
+        let (_test_database, client) = setup().await;
+        client
+            .batch_execute(
+                "INSERT INTO data_sources (public_id, name, kind, base_url, token, token_access,
+                     enabled, last_checked_at, last_check_outcome, created_at, updated_at)
+                 VALUES (uuidv7(), 'grafana', 'grafana', 'https://grafana.example.com',
+                     decode('0001' || repeat('00', 40), 'hex'), 'viewer', true, now(), 'healthy',
+                     now(), now());
+                 INSERT INTO data_source_feeds (public_id, data_source_id, uid, name, feed_type,
+                     created_at, updated_at)
+                 SELECT uuidv7(), id, 'mimir', 'Mimir', 'prometheus', now(), now()
+                   FROM data_sources",
+            )
+            .await
+            .unwrap();
+        client.batch_execute(&ask("elo", "observe", "manual")).await.unwrap();
+        let propose = |name: &str, kind: &str, fired: u32| {
+            format!(
+                "INSERT INTO probe_proposals (public_id, analysis_id, project_id, name, kind,
+                     feed_id, feed_type, query, threshold_value, threshold_comparator,
+                     window_seconds, severity, rationale, points_evaluated, points_fired,
+                     created_at)
+                 SELECT uuidv7(), a.id, a.project_id, '{name}', '{kind}', f.id, f.feed_type, 'up',
+                     1, 'gt', 600, 'warning', 'Users notice.', 10, {fired}, now()
+                   FROM analyses a, data_source_feeds f"
+            )
+        };
+        for (sql, expected) in [
+            (propose("a", "metrics", 6), Some("probe_proposals_mostly_quiet")),
+            (propose("a", "traces", 5), Some("probe_proposals_kind_feed_type_valid")),
+            (propose("a", "metrics", 5), None),
+            (propose("a", "metrics", 0), Some("probe_proposals_project_name_unique")),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+    }
+}

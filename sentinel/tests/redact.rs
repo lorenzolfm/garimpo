@@ -92,3 +92,47 @@ proptest::proptest! {
         proptest::prop_assert!(once.count > 0 || once.text == text);
     }
 }
+
+const SECRET: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+
+#[test]
+fn a_masked_window_keeps_its_length_and_every_other_byte() {
+    let log = format!("one\ntoken {SECRET} end\n\u{e9}\n");
+    let masked = sentinel::redact::mask_between(b"", log.as_bytes(), b"");
+    assert_eq!(masked.count, 1);
+    assert_eq!(masked.bytes.len(), log.len());
+    let text = String::from_utf8(masked.bytes).unwrap();
+    assert!(text.starts_with("one\ntoken [REDACTED]***"), "{text}");
+    assert!(text.ends_with(" end\n\u{e9}\n"), "{text}");
+
+    let clean = sentinel::redact::mask_between(b"a", b"plain \xff text", b"b");
+    assert_eq!(clean, sentinel::redact::Masked { bytes: b"plain \xff text".to_vec(), count: 0 });
+}
+
+#[test]
+fn a_secret_cut_by_the_window_stays_hidden_wherever_the_cut_is() {
+    let log = format!("password={SECRET}\nnext line\n");
+    let bytes = log.as_bytes();
+    for cut in 0..=bytes.len() {
+        let (head, tail) = bytes.split_at(cut);
+        let shown_head = sentinel::redact::mask_between(b"", head, tail).bytes;
+        let shown_tail = sentinel::redact::mask_between(head, tail, b"").bytes;
+        let shown = String::from_utf8([shown_head, shown_tail].concat()).unwrap();
+        assert_eq!(shown.len(), log.len());
+        assert!(shown.starts_with("password="), "{cut}: {shown}");
+        assert!(shown.ends_with("\nnext line\n"), "{cut}: {shown}");
+        for piece in ["0123", "6789", "abcd", "ABCD", "2345"] {
+            assert!(!shown.contains(piece), "{cut}: {shown}");
+        }
+    }
+}
+
+#[test]
+fn the_body_of_a_private_key_is_hidden_on_its_own() {
+    let line = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+    let log = format!("{line}\n{line}\nok\n");
+    let shown = sentinel::redact::mask_between(b"", log.as_bytes(), b"").bytes;
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(!shown.contains("MIIE"), "{shown}");
+    assert!(shown.ends_with("*\nok\n"), "{shown}");
+}

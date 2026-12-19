@@ -14,6 +14,8 @@ pub mod admin_user_passwords;
 pub mod admin_user_permissions;
 pub mod admin_user_totps;
 pub mod admin_users;
+pub mod analyses;
+pub mod analysts;
 pub mod ci_projects;
 pub mod ci_runs;
 pub mod ci_workers;

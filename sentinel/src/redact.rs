@@ -380,6 +380,72 @@ pub fn redact(text: &str) -> Redaction {
     Redaction { text: out, count }
 }
 
+fn one_byte_per_invalid(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(std::iter::repeat_n('?', chunk.invalid().len()));
+    }
+    assert_eq!(text.len(), bytes.len());
+    text
+}
+
+fn secret_spans(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut spans = Vec::new();
+    let mut line_start = 0;
+    for line in text.split_inclusive('\n') {
+        if is_key_line(line) {
+            spans.push(line_start..line_start + line.trim_end().len());
+        }
+        line_start += line.len();
+    }
+    let mut at = 0;
+    while at < text.len() {
+        if !text.is_char_boundary(at) {
+            at += 1;
+            continue;
+        }
+        match secret_at(text, at) {
+            Some((start, end)) => {
+                assert!(start < end);
+                spans.push(start..end);
+                at = end;
+            },
+            None => at += 1,
+        }
+    }
+    spans
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Masked {
+    pub bytes: Vec<u8>,
+    pub count: usize,
+}
+
+#[must_use]
+pub fn mask_between(before: &[u8], bytes: &[u8], after: &[u8]) -> Masked {
+    let whole = one_byte_per_invalid(&[before, bytes, after].concat());
+    let shown = before.len()..before.len() + bytes.len();
+    let mut masked = bytes.to_vec();
+    let mut count = 0;
+    for span in secret_spans(&whole) {
+        let start = span.start.max(shown.start);
+        let end = span.end.min(shown.end);
+        if start >= end {
+            continue;
+        }
+        let hidden = &mut masked[start - shown.start..end - shown.start];
+        hidden.fill(b'*');
+        if let Some(label) = hidden.get_mut(..REDACTED.len()) {
+            label.copy_from_slice(REDACTED.as_bytes());
+        }
+        count += 1;
+    }
+    assert_eq!(masked.len(), bytes.len());
+    Masked { bytes: masked, count }
+}
+
 #[must_use]
 pub fn redact_named(name: &str, value: &str) -> Redaction {
     if !value.is_empty() && is_sensitive_name(name) {

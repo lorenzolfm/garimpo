@@ -2,7 +2,7 @@ pub(crate) struct Observability {
     pub(crate) state: crate::state::AppState,
 }
 
-fn proto_probe_kind(kind: database::types::observability::ProjectProbeKind) -> i32 {
+pub(super) fn proto_probe_kind(kind: database::types::observability::ProjectProbeKind) -> i32 {
     match kind {
         database::types::observability::ProjectProbeKind::Metrics => {
             crate::proto::ProjectProbeKind::Metrics.into()
@@ -16,7 +16,9 @@ fn proto_probe_kind(kind: database::types::observability::ProjectProbeKind) -> i
     }
 }
 
-fn proto_comparator(comparator: database::types::observability::ProbeThresholdComparator) -> i32 {
+pub(super) fn proto_comparator(
+    comparator: database::types::observability::ProbeThresholdComparator,
+) -> i32 {
     match comparator {
         database::types::observability::ProbeThresholdComparator::Gt => {
             crate::proto::ProbeThresholdComparator::Gt.into()
@@ -33,7 +35,9 @@ fn proto_comparator(comparator: database::types::observability::ProbeThresholdCo
     }
 }
 
-fn proto_severity(severity: database::types::observability::ProjectProbeSeverity) -> i32 {
+pub(super) fn proto_severity(
+    severity: database::types::observability::ProjectProbeSeverity,
+) -> i32 {
     match severity {
         database::types::observability::ProjectProbeSeverity::Info => {
             crate::proto::ProjectProbeSeverity::Info.into()

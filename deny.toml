@@ -84,6 +84,7 @@ deny = [
   { crate = "proto_build", wrappers = [
     "features",
     "garimpo",
+    "garimpo-analyst",
     "garimpo-worker",
     "handlers",
   ], reason = "only crates that compile protobufs depend on proto_build" },
@@ -97,6 +98,7 @@ deny = [
   ], reason = "only handlers and garimpo name HTTP transport types" },
   { crate = "tonic", wrappers = [
     "garimpo",
+    "garimpo-analyst",
     "garimpo-worker",
     "handlers",
     "telemetry",

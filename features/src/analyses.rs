@@ -1,0 +1,654 @@
+pub mod answer;
+pub mod ask;
+pub mod verify;
+
+use base64::Engine as _;
+
+pub const LEASE: time::Duration = time::Duration::seconds(60);
+pub const RENEW_EVERY: time::Duration = time::Duration::seconds(20);
+pub const RUN_MAX: time::Duration = time::Duration::minutes(20);
+pub const VERIFY_MAX: std::time::Duration = std::time::Duration::from_mins(5);
+pub const VERIFY_LEASE: time::Duration = time::Duration::minutes(7);
+pub const TURNS_MAX: u32 = 40;
+pub const PER_DAY_MAX: u32 = 20;
+pub const PER_PROJECT_PER_DAY_MAX: u32 = 5;
+pub const PER_FINDING_MAX: u32 = 2;
+pub const FINDING_BUDGET_DAYS: i64 = 7;
+pub const FINDING_IS_NEW_FOR: time::Duration = time::Duration::hours(24);
+
+const TOKEN_OUTLIVES_RUN_BY: time::Duration = time::Duration::minutes(1);
+const EXPIRED_AT_ONCE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(32).unwrap();
+const BEARER_PREFIX: &str = "gana_";
+const PAIRING_PREFIX: &str = "gapr_";
+const TOKEN_BYTES_MAX: usize = 256;
+
+const _: () = assert!(RENEW_EVERY.whole_seconds() * 2 < LEASE.whole_seconds());
+const _: () = assert!(LEASE.whole_seconds() < RUN_MAX.whole_seconds());
+const _: () = assert!(VERIFY_MAX.as_secs() < VERIFY_LEASE.whole_seconds().unsigned_abs());
+const _: () = assert!(PER_PROJECT_PER_DAY_MAX <= PER_DAY_MAX);
+
+#[derive(Debug)]
+pub enum Error {
+    Database(database::Error),
+    Random(getrandom::Error),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Database(error) => std::fmt::Display::fmt(error, formatter),
+            Self::Random(error) => write!(formatter, "failed to generate random token: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<database::Error> for Error {
+    fn from(error: database::Error) -> Self {
+        Self::Database(error)
+    }
+}
+
+fn generate_token(
+    prefix: &str,
+) -> Result<(zeroize::Zeroizing<String>, database::types::ci::CiTokenDigest), Error> {
+    let mut raw = zeroize::Zeroizing::new([0_u8; database::types::ci::CI_TOKEN_BYTES]);
+    getrandom::fill(&mut *raw).map_err(Error::Random)?;
+    let encoded =
+        zeroize::Zeroizing::new(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(*raw));
+    let token = zeroize::Zeroizing::new(format!("{prefix}{}", encoded.as_str()));
+    let digest = database::types::ci::CiTokenDigest::from_token_bytes(token.as_bytes());
+    Ok((token, digest))
+}
+
+#[must_use]
+pub enum EnrolOutcome {
+    Enrolled {
+        analyst: database::queries::analysts::Analyst,
+        pairing_token: zeroize::Zeroizing<String>,
+    },
+    NameTaken,
+}
+
+pub async fn enrol(
+    pool: &database::Pool,
+    name: database::types::analyses::AnalystName,
+) -> Result<EnrolOutcome, Error> {
+    let (pairing_token, digest) = generate_token(PAIRING_PREFIX)?;
+    let created = pool
+        .write(async move |connection| {
+            database::queries::analysts::create(connection, &name, &digest).await
+        })
+        .await?;
+    Ok(match created {
+        database::queries::analysts::CreateAnalystOutcome::Created(analyst) => {
+            EnrolOutcome::Enrolled { analyst, pairing_token }
+        },
+        database::queries::analysts::CreateAnalystOutcome::NameTaken => EnrolOutcome::NameTaken,
+    })
+}
+
+pub async fn list_analysts(
+    pool: &database::Pool,
+) -> Result<Vec<database::queries::analysts::Analyst>, database::Error> {
+    pool.read(async move |connection| database::queries::analysts::list(connection).await).await
+}
+
+pub async fn revoke_analyst(
+    pool: &database::Pool,
+    name: database::types::analyses::AnalystName,
+) -> Result<database::queries::analysts::RevokeAnalystOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::analysts::revoke_by_name(connection, &name).await
+    })
+    .await
+}
+
+#[must_use]
+pub enum PairOutcome {
+    Paired {
+        analyst: database::queries::analysts::Analyst,
+        bearer_token: zeroize::Zeroizing<String>,
+    },
+    InvalidToken,
+}
+
+pub async fn pair(pool: &database::Pool, pairing_token: &str) -> Result<PairOutcome, Error> {
+    if !pairing_token.starts_with(PAIRING_PREFIX) || pairing_token.len() > TOKEN_BYTES_MAX {
+        return Ok(PairOutcome::InvalidToken);
+    }
+    let pairing = database::types::ci::CiTokenDigest::from_token_bytes(pairing_token.as_bytes());
+    let (bearer_token, digest) = generate_token(BEARER_PREFIX)?;
+    let paired = pool
+        .write(async move |connection| {
+            database::queries::analysts::pair(connection, &pairing, &digest).await
+        })
+        .await?;
+    Ok(match paired {
+        database::queries::analysts::PairAnalystOutcome::Paired(analyst) => {
+            PairOutcome::Paired { analyst, bearer_token }
+        },
+        database::queries::analysts::PairAnalystOutcome::InvalidToken => PairOutcome::InvalidToken,
+    })
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthenticateOutcome {
+    Authenticated(database::queries::analysts::Analyst),
+    InvalidToken,
+}
+
+pub async fn authenticate(
+    pool: &database::Pool,
+    bearer_token: &str,
+) -> Result<AuthenticateOutcome, database::Error> {
+    if !bearer_token.starts_with(BEARER_PREFIX) || bearer_token.len() > TOKEN_BYTES_MAX {
+        return Ok(AuthenticateOutcome::InvalidToken);
+    }
+    let digest = database::types::ci::CiTokenDigest::from_token_bytes(bearer_token.as_bytes());
+    let found = pool
+        .read(async move |connection| {
+            database::queries::analysts::authenticate(connection, &digest).await
+        })
+        .await?;
+    Ok(found.map_or(AuthenticateOutcome::InvalidToken, AuthenticateOutcome::Authenticated))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Spent {
+    Day,
+    Project,
+    Finding,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budgets {
+    pub used_today: u32,
+    pub used_today_by_project: u32,
+    pub resets_at: time::OffsetDateTime,
+}
+
+impl Budgets {
+    #[must_use]
+    pub const fn spent(&self) -> Option<Spent> {
+        if self.used_today_by_project >= PER_PROJECT_PER_DAY_MAX {
+            Some(Spent::Project)
+        } else if self.used_today >= PER_DAY_MAX {
+            Some(Spent::Day)
+        } else {
+            None
+        }
+    }
+}
+
+fn day_start(now: time::OffsetDateTime) -> time::OffsetDateTime {
+    now.to_offset(time::UtcOffset::UTC).replace_time(time::Time::MIDNIGHT)
+}
+
+async fn budgets(
+    connection: &mut database::ReadConnection<'_>,
+    project_id: database::types::ProjectId,
+) -> Result<Budgets, database::Error> {
+    let today = day_start(connection.now().get());
+    Ok(Budgets {
+        used_today: database::queries::analyses::count_requested_since(connection, today).await?,
+        used_today_by_project: database::queries::analyses::count_requested_for_project_since(
+            connection, project_id, today,
+        )
+        .await?,
+        resets_at: today + time::Duration::DAY,
+    })
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestOutcome {
+    Queued(Box<database::queries::analyses::Analysis>),
+    AlreadyOpen(Box<database::queries::analyses::Analysis>),
+    ProjectNotFound,
+    FindingNotFound,
+    NotEnabled,
+    NoMapping,
+    BudgetSpent(Spent),
+}
+
+async fn enqueue_within_budget(
+    connection: &mut database::WriteConnection<'_>,
+    new: &database::queries::analyses::NewAnalysis,
+) -> Result<RequestOutcome, database::Error> {
+    if let Some(spent) = budgets(connection, new.project_id).await?.spent() {
+        return Ok(RequestOutcome::BudgetSpent(spent));
+    }
+    if let Some(fingerprint) = new.ask.finding() {
+        let since = connection.now().get() - time::Duration::days(FINDING_BUDGET_DAYS);
+        let used = database::queries::analyses::count_requested_for_finding_since(
+            connection,
+            fingerprint,
+            since,
+        )
+        .await?;
+        if used >= PER_FINDING_MAX {
+            return Ok(RequestOutcome::BudgetSpent(Spent::Finding));
+        }
+    }
+    Ok(match database::queries::analyses::enqueue(connection, new).await? {
+        database::queries::analyses::EnqueueOutcome::Enqueued(analysis) => {
+            RequestOutcome::Queued(analysis)
+        },
+        database::queries::analyses::EnqueueOutcome::AlreadyOpen(analysis) => {
+            RequestOutcome::AlreadyOpen(analysis)
+        },
+    })
+}
+
+pub async fn request(
+    pool: &database::Pool,
+    lookup: crate::observability::ProjectLookup,
+    ask: database::queries::analyses::Ask,
+) -> Result<RequestOutcome, database::Error> {
+    pool.write(async move |connection| {
+        let found = crate::observability::resolve_project(connection, &lookup).await?;
+        let Some(project) = found else {
+            return Ok(RequestOutcome::ProjectNotFound);
+        };
+        if database::queries::analyses::opted_in_at(connection, project.id).await?.is_none() {
+            return Ok(RequestOutcome::NotEnabled);
+        }
+        let mapping =
+            database::queries::observability::get_project_observability(connection, project.id)
+                .await?;
+        if !mapping.is_some_and(|mapping| mapping.enabled) {
+            return Ok(RequestOutcome::NoMapping);
+        }
+        if let Some(fingerprint) = ask.finding() {
+            let finding = database::queries::sentinel::get_finding(connection, fingerprint).await?;
+            let is_own = finding.is_some_and(|finding| {
+                database::queries::analyses::is_evidence_of(&finding.evidence_json, &project.slug)
+            });
+            if !is_own {
+                return Ok(RequestOutcome::FindingNotFound);
+            }
+        }
+        let new = database::queries::analyses::NewAnalysis {
+            project_id: project.id,
+            ask: ask.clone(),
+            trigger: database::types::analyses::AnalysisTrigger::Manual,
+        };
+        enqueue_within_budget(connection, &new).await
+    })
+    .await
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Enqueued {
+    pub findings: u32,
+    pub reviews: u32,
+    pub over_budget: u32,
+}
+
+pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Error> {
+    pool.write(async move |connection| {
+        let mut enqueued = Enqueued::default();
+        let projects = database::queries::analyses::list_opted_in(connection).await?;
+        if projects.is_empty() {
+            return Ok(enqueued);
+        }
+        let now = connection.now().get();
+        let findings = database::queries::analyses::list_findings_never_analyzed(
+            connection,
+            now - FINDING_IS_NEW_FOR,
+        )
+        .await?;
+        for finding in &findings {
+            let owner = projects
+                .iter()
+                .find(|project| finding.is_of(&project.slug))
+                .filter(|project| finding.first_seen >= project.enabled_at);
+            let Some(project) = owner else {
+                continue;
+            };
+            let new = database::queries::analyses::NewAnalysis {
+                project_id: project.project_id,
+                ask: database::queries::analyses::Ask::Explain(finding.fingerprint.clone()),
+                trigger: database::types::analyses::AnalysisTrigger::Finding,
+            };
+            match enqueue_within_budget(connection, &new).await? {
+                RequestOutcome::Queued(_) => enqueued.findings += 1,
+                RequestOutcome::BudgetSpent(_) => enqueued.over_budget += 1,
+                _ => {},
+            }
+        }
+        for project in &projects {
+            let today = day_start(now);
+            let id = project.project_id;
+            if database::queries::analyses::count_daily_since(connection, id, today).await? > 0 {
+                continue;
+            }
+            let new = database::queries::analyses::NewAnalysis {
+                project_id: id,
+                ask: database::queries::analyses::Ask::Review,
+                trigger: database::types::analyses::AnalysisTrigger::Daily,
+            };
+            match enqueue_within_budget(connection, &new).await? {
+                RequestOutcome::Queued(_) => enqueued.reviews += 1,
+                RequestOutcome::BudgetSpent(_) => enqueued.over_budget += 1,
+                _ => {},
+            }
+        }
+        Ok(enqueued)
+    })
+    .await
+}
+
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetEnabledOutcome {
+    Enabled,
+    Disabled { cancelled: usize },
+    ProjectNotFound,
+    NoMapping,
+}
+
+pub async fn set_enabled(
+    pool: &database::Pool,
+    lookup: crate::observability::ProjectLookup,
+    enabled: bool,
+) -> Result<SetEnabledOutcome, database::Error> {
+    pool.write(async move |connection| {
+        let found = crate::observability::resolve_project(connection, &lookup).await?;
+        let Some(project) = found else {
+            return Ok(SetEnabledOutcome::ProjectNotFound);
+        };
+        if !enabled {
+            let cancelled = database::queries::analyses::opt_out(connection, project.id).await?;
+            return Ok(SetEnabledOutcome::Disabled { cancelled });
+        }
+        let mapping =
+            database::queries::observability::get_project_observability(connection, project.id)
+                .await?;
+        if mapping.is_none() {
+            return Ok(SetEnabledOutcome::NoMapping);
+        }
+        database::queries::analyses::opt_in(connection, project.id).await?;
+        Ok(SetEnabledOutcome::Enabled)
+    })
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Overview {
+    pub enabled_at: Option<time::OffsetDateTime>,
+    pub budgets: Budgets,
+    pub analyses: Vec<database::queries::analyses::Analysis>,
+    pub results: database::queries::analyses::Results,
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq)]
+pub enum OverviewOutcome {
+    Found(Box<Overview>),
+    ProjectNotFound,
+}
+
+pub async fn overview(
+    pool: &database::Pool,
+    lookup: crate::observability::ProjectLookup,
+    limit: std::num::NonZeroU16,
+) -> Result<OverviewOutcome, database::Error> {
+    pool.read(async move |connection| {
+        let found = crate::observability::resolve_project(connection, &lookup).await?;
+        let Some(project) = found else {
+            return Ok(OverviewOutcome::ProjectNotFound);
+        };
+        let analyses =
+            database::queries::analyses::list_for_project(connection, project.id, limit).await?;
+        let ids: Vec<database::types::AnalysisId> =
+            analyses.iter().map(|analysis| analysis.id).collect();
+        Ok(OverviewOutcome::Found(Box::new(Overview {
+            enabled_at: database::queries::analyses::opted_in_at(connection, project.id).await?,
+            budgets: budgets(connection, project.id).await?,
+            results: database::queries::analyses::results_of(connection, &ids).await?,
+            analyses,
+        })))
+    })
+    .await
+}
+
+pub struct Assignment {
+    pub analysis: database::queries::analyses::Analysis,
+    pub project_slug: database::types::ProjectSlug,
+    pub prompt: String,
+    pub schema: serde_json::Value,
+    pub mcp_token: zeroize::Zeroizing<String>,
+}
+
+impl std::fmt::Debug for Assignment {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("Assignment")
+            .field("analysis", &self.analysis)
+            .field("project_slug", &self.project_slug)
+            .finish_non_exhaustive()
+    }
+}
+
+fn token_ttl() -> database::types::mcp::AnalystTokenTtl {
+    (RUN_MAX + TOKEN_OUTLIVES_RUN_BY)
+        .try_into()
+        .ok()
+        .and_then(|ttl| database::types::mcp::McpTokenTtl::try_new(ttl).ok())
+        .and_then(|ttl| database::types::mcp::AnalystTokenTtl::try_from(ttl).ok())
+        .unwrap_or_else(|| unreachable!("an analysis runs for minutes, not a day"))
+}
+
+#[must_use]
+#[derive(Debug)]
+pub enum LeaseOutcome {
+    Leased(Box<Assignment>),
+    QueueEmpty,
+}
+
+pub async fn lease(
+    pool: &database::Pool,
+    analyst_id: database::types::AnalystId,
+) -> Result<LeaseOutcome, crate::mcp_tokens::Error> {
+    let (token, digest) = crate::mcp_tokens::generate_token()?;
+    let leased = pool
+        .write(async move |connection| {
+            if !database::queries::analysts::seen(connection, analyst_id).await? {
+                return Ok(None);
+            }
+            if let Some(left) = database::queries::analyses::held_by(connection, analyst_id).await?
+            {
+                let expired = database::types::analyses::AnalysisFailure::LeaseExpired;
+                let why = database::queries::analyses::Return::Failed(expired);
+                database::queries::analyses::give_back(connection, &left, why).await?;
+            }
+            let Some(queued) = database::queries::analyses::next_queued(connection).await? else {
+                return Ok(None);
+            };
+            let now = connection.now().get();
+            let analysis = database::queries::analyses::lease(
+                connection,
+                &queued,
+                analyst_id,
+                now + LEASE,
+                now + RUN_MAX,
+            )
+            .await?;
+            let ttl = token_ttl();
+            database::queries::mcp_tokens::create_for_analysis(connection, &analysis, ttl, &digest)
+                .await?;
+            let background = ask::background(connection, &analysis).await?;
+            Ok(Some((analysis, background)))
+        })
+        .await?;
+    let Some((analysis, background)) = leased else {
+        return Ok(LeaseOutcome::QueueEmpty);
+    };
+    Ok(LeaseOutcome::Leased(Box::new(Assignment {
+        prompt: ask::prompt(&background),
+        schema: answer::schema(analysis.kind),
+        project_slug: background.project_slug,
+        mcp_token: token,
+        analysis,
+    })))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Claim {
+    pub analyst_id: database::types::AnalystId,
+    pub analysis: database::types::Uuidv7,
+    pub attempt: database::types::NonNegativeSmallint,
+}
+
+async fn claimed(
+    connection: &mut database::WriteConnection<'_>,
+    claim: Claim,
+) -> Result<Option<database::queries::analyses::Analysis>, database::Error> {
+    let Claim { analyst_id, analysis, attempt } = claim;
+    database::queries::analyses::leased(connection, analyst_id, analysis, attempt).await
+}
+
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RenewOutcome {
+    Renewed,
+    NotHeld,
+}
+
+pub async fn renew(pool: &database::Pool, claim: Claim) -> Result<RenewOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::analysts::seen(connection, claim.analyst_id).await?;
+        let Some(held) = claimed(connection, claim).await? else {
+            return Ok(RenewOutcome::NotHeld);
+        };
+        let deadline = held
+            .deadline_at
+            .unwrap_or_else(|| unreachable!("analyses_state_machine gives a lease a deadline"));
+        let now = connection.now().get();
+        if now >= deadline {
+            let timeout = database::types::analyses::AnalysisFailure::Timeout;
+            let why = database::queries::analyses::Return::Failed(timeout);
+            database::queries::analyses::give_back(connection, &held, why).await?;
+            return Ok(RenewOutcome::NotHeld);
+        }
+        let until = (now + LEASE).min(deadline);
+        database::queries::analyses::renew(connection, &held, until).await?;
+        Ok(RenewOutcome::Renewed)
+    })
+    .await
+}
+
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndOutcome {
+    Ended(database::types::analyses::AnalysisState),
+    NotHeld,
+}
+
+pub async fn give_back(
+    pool: &database::Pool,
+    claim: Claim,
+    why: database::queries::analyses::Return,
+    usage: Option<database::queries::analyses::Usage>,
+) -> Result<EndOutcome, database::Error> {
+    pool.write(async move |connection| {
+        let Some(held) = claimed(connection, claim).await? else {
+            return Ok(EndOutcome::NotHeld);
+        };
+        if let Some(usage) = &usage {
+            database::queries::analyses::record_usage(connection, &held, usage).await?;
+        }
+        let state = database::queries::analyses::give_back(connection, &held, why).await?;
+        Ok(EndOutcome::Ended(state))
+    })
+    .await
+}
+
+pub async fn expire(pool: &database::Pool) -> Result<usize, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::analyses::expire(connection, EXPIRED_AT_ONCE_MAX).await
+    })
+    .await
+}
+
+enum Begun {
+    Ended(EndOutcome),
+    Verifying {
+        analysis: Box<database::queries::analyses::Analysis>,
+        token_id: database::types::McpTokenId,
+        answer: answer::Answer,
+    },
+}
+
+async fn begin(
+    pool: &database::Pool,
+    claim: Claim,
+    usage: database::queries::analyses::Usage,
+    result_json: String,
+) -> Result<Begun, database::Error> {
+    pool.write(async move |connection| {
+        let Some(held) = claimed(connection, claim).await? else {
+            return Ok(Begun::Ended(EndOutcome::NotHeld));
+        };
+        database::queries::analyses::record_usage(connection, &held, &usage).await?;
+        let answer = match answer::parse(held.kind, &result_json) {
+            Ok(answer) => answer,
+            Err(error) => {
+                tracing::info!(analysis = %*held.public_id, %error, "an analysis isn't valid");
+                let invalid = database::types::analyses::AnalysisFailure::InvalidResult;
+                let why = database::queries::analyses::Return::Failed(invalid);
+                let state = database::queries::analyses::give_back(connection, &held, why).await?;
+                return Ok(Begun::Ended(EndOutcome::Ended(state)));
+            },
+        };
+        let revoked =
+            database::queries::mcp_tokens::revoke_for_analysis(connection, held.id).await?;
+        let token_id =
+            revoked.unwrap_or_else(|| unreachable!("a leased analysis has a token until it ends"));
+        let until = connection.now().get() + VERIFY_LEASE;
+        database::queries::analyses::begin_verifying(connection, &held, until).await?;
+        Ok(Begun::Verifying { analysis: Box::new(held), token_id, answer })
+    })
+    .await
+}
+
+pub async fn complete(
+    garimpo: crate::signals::Garimpo<'_>,
+    claim: Claim,
+    usage: database::queries::analyses::Usage,
+    result_json: String,
+) -> Result<EndOutcome, database::Error> {
+    let (analysis, token_id, answer) = match begin(garimpo.pool, claim, usage, result_json).await? {
+        Begun::Ended(outcome) => return Ok(outcome),
+        Begun::Verifying { analysis, token_id, answer } => (analysis, token_id, answer),
+    };
+    let verifying = verify::verify(garimpo, &analysis, token_id, &answer);
+    let verified = match tokio::time::timeout(VERIFY_MAX, verifying).await {
+        Ok(verified) => verified?,
+        Err(_) => Err(verify::Unavailable),
+    };
+    garimpo
+        .pool
+        .write(async move |connection| {
+            let found =
+                database::queries::analyses::verifying(connection, analysis.id, claim.attempt)
+                    .await?;
+            let Some(held) = found else {
+                return Ok(EndOutcome::NotHeld);
+            };
+            let state = if let Ok(verified) = &verified {
+                verify::store(connection, &held, verified).await?;
+                database::types::analyses::AnalysisState::Completed
+            } else {
+                let failure = database::types::analyses::AnalysisFailure::VerificationUnavailable;
+                let why = database::queries::analyses::Return::Failed(failure);
+                database::queries::analyses::give_back(connection, &held, why).await?
+            };
+            Ok(EndOutcome::Ended(state))
+        })
+        .await
+}
