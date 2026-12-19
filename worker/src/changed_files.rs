@@ -70,6 +70,7 @@ pub(crate) async fn list(
             "--no-ext-diff",
             "--no-textconv",
             "--no-renames",
+            "--ignore-submodules=none",
             "--name-only",
             "-z",
             &comparison.range(head_sha),
@@ -176,6 +177,24 @@ mod tests {
         assert_eq!(list(&dir, merge_base, &head).await.unwrap(), ["docs/guide.md"]);
         let tip = crate::changed_files::Comparison::PreviousTip(&target);
         assert_eq!(list(&dir, tip, &head).await.unwrap(), ["docs/guide.md", "ios/App.swift"]);
+    }
+
+    #[tokio::test]
+    async fn counts_a_submodule_that_the_repository_hides_from_diffs() {
+        let (_guard, dir, _base) = repo();
+        let modules = "[submodule \"core\"]\n\tpath = vendor/core\n\turl = core\n\tignore = all\n";
+        std::fs::write(dir.join(".gitmodules"), modules).unwrap();
+        git(&dir, &["add", "."]);
+        let [base, head] = ["1", "2"].map(|digit| {
+            let entry = format!("160000,{},vendor/core", digit.repeat(40));
+            git(&dir, &["update-index", "--add", "--cacheinfo", &entry]);
+            git(&dir, &["commit", "--quiet", "-m", "pin the submodule"]);
+            git(&dir, &["rev-parse", "HEAD"])
+        });
+        let tip = crate::changed_files::Comparison::PreviousTip(&base);
+        let files = list(&dir, tip, &head).await.unwrap();
+        assert_eq!(files, ["vendor/core"]);
+        assert!(filter(&["vendor/core/**"]).matches_any(&files));
     }
 
     #[tokio::test]

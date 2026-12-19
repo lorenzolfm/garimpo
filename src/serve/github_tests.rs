@@ -5078,6 +5078,22 @@ when.status = "always"
         assert_eq!(ios.state(), crate::proto::JobState::Skipped);
         assert_eq!(ios.summary_markdown.as_deref(), Some("No changed file matches when.paths."));
         assert_eq!(run.state(), crate::proto::RunState::Succeeded);
+        let (pool, closer, _client) =
+            crate::serve::mcp_tests::pool_of(&harness.test_database).await;
+        let grant = database::types::mcp::McpTokenGrant::Read { ttl: "1d".parse().unwrap() };
+        let token = crate::serve::mcp_tests::mint_token(&pool, "paths", grant).await;
+        let router = handlers::mcp::router(handlers::mcp::McpState::new(
+            pool,
+            std::sync::Arc::new(seal::testing::cipher()),
+        ));
+        let arguments = serde_json::json!({ "run_id": run_id.to_string() });
+        let response =
+            crate::serve::mcp_tests::call_tool(&router, &token, "get_run", arguments).await;
+        let shown = crate::serve::mcp_tests::tool_json(&response);
+        let shown = shown["jobs"].as_array().unwrap().iter().find(|job| job["name"] == "ios");
+        assert_eq!(shown.unwrap()["state"], "skipped");
+        assert_eq!(shown.unwrap()["summary_markdown"], "No changed file matches when.paths.");
+        closer.close();
         for (name, conclusion) in [("garimpo / ios", "neutral"), ("garimpo / all", "success")] {
             tokio::time::timeout(WAIT_MAX, async {
                 loop {

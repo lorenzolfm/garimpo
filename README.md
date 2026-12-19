@@ -107,7 +107,8 @@ This creates `test/x86_64-linux/dev`, `test/x86_64-linux/release`, `test/aarch64
 `test/x86_64-linux/bench`. Names list the values in alphabetical order of their keys. To choose the
 names yourself, put placeholders in `name`. Placeholders also work in `needs`, `when.branch`,
 `when.paths`, `arch`, `labels`, `env` values, commands, the container `image`, `junit_reports`,
-`artifacts` and `download_artifacts`. In `download_artifacts`, `from` must name one step, not a whole matrix.
+`artifacts` and `download_artifacts`. In `download_artifacts`, `from` must name one step, not a
+whole matrix.
 
 An `include` entry adds its extra keys to every combination that matches its dimension values. If
 none match, it adds a new combination. Use `needs = ["test"]` to wait for the whole matrix or
@@ -131,8 +132,9 @@ when.paths = ["ios/**", "core/**/*.rs", "!**/*.md"]
 ```
 
 The step runs if at least one changed file matches. Patterns are relative to the repository root and
-use the same wildcards as `junit_reports`, so write `ios/**` for everything in a directory. An entry
-that starts with `!` leaves files out, wherever it is in the list, and at least one entry must not
+use the same wildcards as `junit_reports`, so write `ios/**` for everything in a directory and
+`**/*.rs` for every Rust file. Garimpo rejects braces and patterns such as `**.rs`. An entry that
+starts with `!` leaves files out, wherever it is in the list, and at least one entry must not
 start with `!`. Deleted files count, and a renamed file counts under its old and its new path.
 
 A pull request is compared with the merge base of its head and target branch, so changes made only

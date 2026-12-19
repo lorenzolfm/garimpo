@@ -389,7 +389,7 @@ impl SkipReason {
         }
     }
 
-    fn of(kind: crate::types::JobKind, spec_json: &crate::types::ci::JobSpecJson) -> Self {
+    pub(super) fn of(kind: crate::types::JobKind, spec_json: &serde_json::Value) -> Self {
         if is_path_skip(kind, spec_json) { Self::Paths } else { Self::Condition }
     }
 }
@@ -466,7 +466,7 @@ impl JobRecord {
     #[must_use]
     pub fn is_allowed_failure(&self) -> bool {
         self.lifecycle.state().is_step_failure()
-            && is_ci_toml_step(self.kind, &self.spec_json)
+            && is_ci_toml_step(self.kind, self.spec_json.as_value())
             && self.spec_json.as_value().get("allow_failure")
                 == Some(&serde_json::Value::Bool(true))
     }
@@ -748,7 +748,10 @@ impl JobRecord {
                     if leased_by.is_some() || summary_markdown.is_some() {
                         return Err(corrupt(format!("skipped job {} has worker output", *id)));
                     }
-                    JobLifecycle::Skipped { reason: SkipReason::of(kind, &spec_json), finished_at }
+                    JobLifecycle::Skipped {
+                        reason: SkipReason::of(kind, spec_json.as_value()),
+                        finished_at,
+                    }
                 } else {
                     JobLifecycle::Cancelled { leased_by, started_at, finished_at, summary_markdown }
                 }
@@ -2777,14 +2780,14 @@ pub enum CompleteJobOutcome {
 const DEFAULT_INFRA_FAILURE_SUMMARY: &str =
     "Infrastructure failure: worker could not complete job.";
 
-fn is_ci_toml_step(kind: crate::types::JobKind, spec_json: &crate::types::ci::JobSpecJson) -> bool {
+fn is_ci_toml_step(kind: crate::types::JobKind, spec_json: &serde_json::Value) -> bool {
     kind == crate::types::JobKind::Step
-        && spec_json.as_value().get("ci_toml_step").and_then(serde_json::Value::as_str).is_some()
+        && spec_json.get("ci_toml_step").and_then(serde_json::Value::as_str).is_some()
 }
 
-fn is_path_skip(kind: crate::types::JobKind, spec_json: &crate::types::ci::JobSpecJson) -> bool {
+fn is_path_skip(kind: crate::types::JobKind, spec_json: &serde_json::Value) -> bool {
     is_ci_toml_step(kind, spec_json)
-        && spec_json.as_value().get(SKIP_REASON_KEY).and_then(serde_json::Value::as_str)
+        && spec_json.get(SKIP_REASON_KEY).and_then(serde_json::Value::as_str)
             == Some(SKIP_REASON_PATHS)
 }
 
@@ -2890,7 +2893,7 @@ async fn try_requeue_job(
     assert_eq!(run_row.state, crate::types::RunState::Running);
     assert!(*job.attempt > 0);
     assert!(*job.attempt < job.max_attempts.get());
-    assert!(infrastructure || is_ci_toml_step(job.kind, &job.spec_json));
+    assert!(infrastructure || is_ci_toml_step(job.kind, job.spec_json.as_value()));
     assert_eq!(job.lifecycle.state(), crate::types::JobState::Queued);
     if let JobCompletion::Failed { summary_markdown, .. } = completion {
         let finished = FinishedAttempt {
@@ -3878,14 +3881,14 @@ impl<'a> RerunPlan<'a> {
 
     fn visit(&mut self, row: &'a JobRow) -> Result<DependencyDecision, crate::Error> {
         assert_eq!(row.run_id, self.locked.run.id);
-        let policy = if is_ci_toml_step(row.kind, &row.spec_json) {
+        let policy = if is_ci_toml_step(row.kind, row.spec_json.as_value()) {
             StepPolicy::parse(&row.spec_json).map_err(|error| {
                 crate::Error::Query(diesel::result::Error::DeserializationError(error.into()))
             })?
         } else {
             StepPolicy::default()
         };
-        let decision = if is_path_skip(row.kind, &row.spec_json) {
+        let decision = if is_path_skip(row.kind, row.spec_json.as_value()) {
             DependencyDecision::Skip
         } else {
             policy.when.decide(&row.depends_on, &self.states)
@@ -4082,7 +4085,7 @@ pub async fn rerun_run(
             return Ok(RerunRunOutcome::RunActive);
         }
         let decision = plan.visit(row)?;
-        if (mode == RerunRunMode::All && !is_path_skip(row.kind, &row.spec_json))
+        if (mode == RerunRunMode::All && !is_path_skip(row.kind, row.spec_json.as_value()))
             || decision == DependencyDecision::Wait
             || (row.state.ended_without_success() && decision == DependencyDecision::Run)
         {
@@ -4134,7 +4137,9 @@ pub async fn rerun_job(
     let Some(target) = locked.rows.iter().find(|row| row.id == job_id) else {
         return Ok(RerunJobOutcome::NotFound);
     };
-    if !target.state.ended_without_success() || is_path_skip(target.kind, &target.spec_json) {
+    if !target.state.ended_without_success()
+        || is_path_skip(target.kind, target.spec_json.as_value())
+    {
         return Ok(RerunJobOutcome::NotRerunnable);
     }
     let Some(ordered) = ordered_jobs(&locked.rows) else {
@@ -4240,7 +4245,7 @@ impl TryFrom<crate::types::ci::JobSpecJson> for StepPolicy {
 
 impl NewJobSpec {
     fn is_path_skip(&self) -> bool {
-        is_path_skip(self.kind, &self.spec_json)
+        is_path_skip(self.kind, self.spec_json.as_value())
     }
 
     #[must_use]

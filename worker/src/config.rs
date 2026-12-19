@@ -559,6 +559,12 @@ impl PathFilter {
             if pattern.ends_with('/') {
                 return Err(invalid_pattern("must match files, so end a directory with '/**'"));
             }
+            if pattern.contains(['{', '}']) {
+                return Err(invalid_pattern("must not contain braces, so list each alternative"));
+            }
+            if pattern.split('/').any(|segment| segment.contains("**") && segment != "**") {
+                return Err(invalid_pattern("must use '**' only as a whole path segment"));
+            }
             crate::step_artifacts::check_relative_path(pattern).map_err(invalid_pattern)?;
             patterns.push(pattern.to_owned());
         }
@@ -3567,7 +3573,19 @@ channel = ["stable", "beta"]
             parse(&format!("[{too_many}]")),
             Err(crate::config::ConfigError::InvalidWhenPaths { .. })
         ));
-        for path in ["", "!", "/ios/**", "../ios/**", "ios//x", "./ios", "ios/", "! docs/**"] {
+        for path in [
+            "",
+            "!",
+            "/ios/**",
+            "../ios/**",
+            "ios//x",
+            "./ios",
+            "ios/",
+            "! docs/**",
+            "**.rs",
+            "!ios**",
+            "ios/*.{swift,h}",
+        ] {
             assert!(
                 matches!(
                     parse(&format!("[\"ios/**\", \"{path}\"]")),
