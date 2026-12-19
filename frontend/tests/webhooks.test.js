@@ -36,6 +36,24 @@ describe("webhook delivery helpers", () => {
     assert.equal(webhooks.parseWebhookEventFilter("x".repeat(65)), null);
   });
 
+  it("keeps the active filters in page links and bounds the cursor", () => {
+    assert.equal(webhooks.parseWebhookCursor(" replay-1 "), "replay-1");
+    assert.equal(webhooks.parseWebhookCursor(""), null);
+    assert.equal(webhooks.parseWebhookCursor("x".repeat(129)), null);
+    assert.equal(
+      webhooks.webhookPageHref("/admin/webhooks", {
+        status: "rejected",
+        event: "push",
+        before: "a&b",
+      }),
+      "/admin/webhooks?status=rejected&event=push&before=a%26b",
+    );
+    assert.equal(
+      webhooks.webhookPageHref("/admin/webhooks", { status: null, event: null, before: null }),
+      "/admin/webhooks",
+    );
+  });
+
   it("maps every webhook delivery status to a badge label and tone", () => {
     assert.deepEqual(webhooks.webhookStatusMeta("accepted"), { label: "accepted", tone: "ok" });
     assert.deepEqual(webhooks.webhookStatusMeta("deduplicated"), {

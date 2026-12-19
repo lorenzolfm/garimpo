@@ -65,23 +65,25 @@ enum WebhookStatusBody {
 async fn refuse_webhook(
     database: &database::Pool,
     event_header: Option<String>,
-    status: axum::http::StatusCode,
-    result: features::metrics::WebhookResult,
-    delivery_status: database::types::WebhookDeliveryStatus,
+    rejection: features::github::UnverifiedRejection,
     message: &'static str,
 ) -> crate::rest::Refusal {
-    let http_status = i16::try_from(status.as_u16()).unwrap_or(500);
-    if let Err(error) = features::github::record_webhook_header_rejection(
+    let (status, result) = match rejection {
+        features::github::UnverifiedRejection::InvalidSignature => (
+            axum::http::StatusCode::UNAUTHORIZED,
+            features::metrics::WebhookResult::InvalidSignature,
+        ),
+        features::github::UnverifiedRejection::BadRequest => {
+            (axum::http::StatusCode::BAD_REQUEST, features::metrics::WebhookResult::BadRequest)
+        },
+    };
+    features::github::record_unverified_webhook_rejection(
         database,
         event_header.as_deref(),
-        delivery_status,
-        http_status,
+        rejection,
         message,
     )
-    .await
-    {
-        tracing::warn!(%error, "failed to record webhook header rejection");
-    }
+    .await;
     features::metrics::record_webhook_delivery(result, None);
     crate::rest::Refusal::new(status, message)
 }
@@ -120,9 +122,7 @@ async fn handle_github_webhook_in_span(
             return Err(refuse_webhook(
                 &state.database,
                 raw_event_hint,
-                axum::http::StatusCode::UNAUTHORIZED,
-                features::metrics::WebhookResult::InvalidSignature,
-                database::types::WebhookDeliveryStatus::InvalidSignature,
+                features::github::UnverifiedRejection::InvalidSignature,
                 "invalid webhook signature",
             )
             .await);
@@ -138,9 +138,7 @@ async fn handle_github_webhook_in_span(
             return Err(refuse_webhook(
                 &state.database,
                 raw_event_hint,
-                axum::http::StatusCode::BAD_REQUEST,
-                features::metrics::WebhookResult::BadRequest,
-                database::types::WebhookDeliveryStatus::BadRequest,
+                features::github::UnverifiedRejection::BadRequest,
                 "duplicate X-GitHub-Delivery header",
             )
             .await);
@@ -149,9 +147,7 @@ async fn handle_github_webhook_in_span(
             return Err(refuse_webhook(
                 &state.database,
                 raw_event_hint,
-                axum::http::StatusCode::BAD_REQUEST,
-                features::metrics::WebhookResult::BadRequest,
-                database::types::WebhookDeliveryStatus::BadRequest,
+                features::github::UnverifiedRejection::BadRequest,
                 "X-GitHub-Delivery: must be valid ASCII",
             )
             .await);
@@ -167,9 +163,7 @@ async fn handle_github_webhook_in_span(
             return Err(refuse_webhook(
                 &state.database,
                 None,
-                axum::http::StatusCode::BAD_REQUEST,
-                features::metrics::WebhookResult::BadRequest,
-                database::types::WebhookDeliveryStatus::BadRequest,
+                features::github::UnverifiedRejection::BadRequest,
                 "duplicate X-GitHub-Event header",
             )
             .await);
@@ -178,9 +172,7 @@ async fn handle_github_webhook_in_span(
             return Err(refuse_webhook(
                 &state.database,
                 None,
-                axum::http::StatusCode::BAD_REQUEST,
-                features::metrics::WebhookResult::BadRequest,
-                database::types::WebhookDeliveryStatus::BadRequest,
+                features::github::UnverifiedRejection::BadRequest,
                 "X-GitHub-Event: must be valid ASCII",
             )
             .await);

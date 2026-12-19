@@ -21,6 +21,7 @@
     deliveriesState={data.deliveriesState}
     selectedStatus={data.selectedStatus}
     selectedEvent={data.selectedEvent}
+    beforeDeliveryId={data.beforeDeliveryId}
     {form}
   />
 </section>

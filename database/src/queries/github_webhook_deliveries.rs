@@ -8,6 +8,8 @@ pub const DELIVERY_ID_BYTES_MAX: usize = 128;
 pub const EVENT_NAME_BYTES_MAX: usize = 64;
 pub const WEBHOOK_PAYLOAD_RETENTION_DAYS: i64 = 7;
 pub const WEBHOOK_PAYLOAD_CAP_PER_SCOPE: i64 = 500;
+pub const UNVERIFIED_DELIVERY_RETENTION_DAYS: i64 = 7;
+pub const UNVERIFIED_PRUNE_BATCH_MAX: u16 = 5_000;
 pub const DELIVERY_LIST_LIMIT_DEFAULT: u32 = 50;
 pub const DELIVERY_LIST_LIMIT_MAX: u32 = 200;
 
@@ -15,6 +17,8 @@ const _: () = assert!(DELIVERY_ID_BYTES_MAX > 0);
 const _: () = assert!(EVENT_NAME_BYTES_MAX > 0);
 const _: () = assert!(WEBHOOK_PAYLOAD_RETENTION_DAYS > 0);
 const _: () = assert!(WEBHOOK_PAYLOAD_CAP_PER_SCOPE > 0);
+const _: () = assert!(UNVERIFIED_DELIVERY_RETENTION_DAYS > 0);
+const _: () = assert!(UNVERIFIED_PRUNE_BATCH_MAX > 0);
 const _: () = assert!(DELIVERY_LIST_LIMIT_DEFAULT > 0);
 const _: () = assert!(DELIVERY_LIST_LIMIT_DEFAULT <= DELIVERY_LIST_LIMIT_MAX);
 
@@ -48,6 +52,25 @@ impl std::fmt::Display for HeaderTokenError {
 
 impl std::error::Error for HeaderTokenError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntheticDeliveryKind {
+    InvalidSignature,
+    BadRequest,
+    Duplicate,
+    Replay,
+}
+
+impl SyntheticDeliveryKind {
+    const fn id_prefix(self) -> &'static str {
+        match self {
+            Self::InvalidSignature => "invalid-sig",
+            Self::BadRequest => "bad-req",
+            Self::Duplicate => "dup",
+            Self::Replay => "replay",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookDeliveryId(crate::types::NonEmptyText);
 
@@ -58,8 +81,8 @@ impl WebhookDeliveryId {
     }
 
     #[must_use]
-    pub fn synthetic(prefix: &str, at: crate::TransactionAt) -> Self {
-        let raw = format!("{prefix}-{}", *crate::types::Uuidv7::new(at));
+    pub fn synthetic(kind: SyntheticDeliveryKind, at: crate::TransactionAt) -> Self {
+        let raw = format!("{}-{}", kind.id_prefix(), *crate::types::Uuidv7::new(at));
         Self::parse(raw)
             .unwrap_or_else(|_| unreachable!("synthetic delivery id is valid printable ASCII"))
     }
@@ -179,6 +202,13 @@ pub struct WebhookDeliveryPage {
     pub next_before_delivery_id: Option<WebhookDeliveryId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ListDeliveriesOutcome {
+    Listed(WebhookDeliveryPage),
+    CursorNotFound,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrunePayloadsSummary {
     pub pruned_count: u64,
@@ -278,6 +308,15 @@ struct DeliveryDetailRow {
 )]
 struct PayloadBytesRow {
     payload_bytes: Option<i32>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(
+    table_name = crate::schema::github_webhook_deliveries,
+    check_for_backend(diesel::pg::Pg)
+)]
+struct DeliveryHeadRow {
+    head_sha: Option<String>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -390,28 +429,16 @@ pub async fn update_delivery_outcome(
     Ok(WebhookDeliverySummary::from(row))
 }
 
-pub enum DeliveryIdSource<'a> {
-    Explicit(&'a WebhookDeliveryId),
-    Synthetic(&'a str),
-}
-
-pub async fn record_standalone_delivery(
+pub async fn record_synthetic_delivery(
     connection: &mut crate::WriteConnection<'_>,
-    delivery_id: DeliveryIdSource<'_>,
+    kind: SyntheticDeliveryKind,
     event_name: &WebhookEventName,
     record: &WebhookDeliveryOutcomeRecord<'_>,
-) -> Result<RecordDeliveryOutcome, crate::Error> {
-    let owned_id;
-    let delivery_id = match delivery_id {
-        DeliveryIdSource::Explicit(id) => id,
-        DeliveryIdSource::Synthetic(prefix) => {
-            owned_id = WebhookDeliveryId::synthetic(prefix, connection.now());
-            &owned_id
-        },
-    };
+) -> Result<(), crate::Error> {
     let now = connection.now();
+    let delivery_id = WebhookDeliveryId::synthetic(kind, now);
     let (payload, payload_bytes, payload_expires_at) = payload_fields(now.get(), record.payload);
-    let inserted: Option<DeliveryIdRow> =
+    let inserted: DeliveryIdRow =
         diesel::insert_into(crate::schema::github_webhook_deliveries::table)
             .values((
                 crate::schema::github_webhook_deliveries::delivery_id.eq(&delivery_id.0),
@@ -439,27 +466,11 @@ pub async fn record_standalone_delivery(
                 crate::schema::github_webhook_deliveries::payload_bytes.eq(payload_bytes),
                 crate::schema::github_webhook_deliveries::payload_expires_at.eq(payload_expires_at),
             ))
-            .on_conflict(crate::schema::github_webhook_deliveries::delivery_id)
-            .do_nothing()
             .returning(DeliveryIdRow::as_select())
-            .get_at_most_one(connection)
+            .get_one(connection)
             .await?;
-    Ok(match inserted {
-        Some(_) => RecordDeliveryOutcome::Recorded,
-        None => RecordDeliveryOutcome::Duplicate,
-    })
-}
-
-pub async fn record_deduplication(
-    connection: &mut crate::WriteConnection<'_>,
-    delivery_id: &WebhookDeliveryId,
-    run_id: crate::types::RunId,
-) -> Result<(), crate::Error> {
-    diesel::update(crate::schema::github_webhook_deliveries::table.find(&delivery_id.0))
-        .filter(crate::schema::github_webhook_deliveries::deduplicated_run_id.is_null())
-        .set(crate::schema::github_webhook_deliveries::deduplicated_run_id.eq(Some(run_id)))
-        .execute_exact(connection, 1)
-        .await
+    assert_eq!(inserted.delivery_id, delivery_id.0);
+    Ok(())
 }
 
 pub async fn get_delivery(
@@ -477,21 +488,63 @@ pub async fn get_delivery(
     }))
 }
 
+pub async fn get_delivery_summary(
+    connection: &mut crate::ReadConnection<'_>,
+    delivery_id: &WebhookDeliveryId,
+) -> Result<Option<WebhookDeliverySummary>, crate::Error> {
+    let row: Option<DeliverySummaryRow> = crate::schema::github_webhook_deliveries::table
+        .find(&delivery_id.0)
+        .select(DeliverySummaryRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    Ok(row.map(WebhookDeliverySummary::from))
+}
+
+pub async fn latest_head_after(
+    connection: &mut crate::ReadConnection<'_>,
+    github_repo_id: crate::types::PositiveBigint,
+    ref_name: &str,
+    after: time::OffsetDateTime,
+) -> Result<Option<String>, crate::Error> {
+    let latest: Vec<DeliveryHeadRow> = crate::schema::github_webhook_deliveries::table
+        .select(DeliveryHeadRow::as_select())
+        .filter(crate::schema::github_webhook_deliveries::received_at.gt(after))
+        .filter(crate::schema::github_webhook_deliveries::github_repo_id.eq(Some(github_repo_id)))
+        .filter(crate::schema::github_webhook_deliveries::ref_name.eq(Some(ref_name)))
+        .filter(crate::schema::github_webhook_deliveries::head_sha.is_not_null())
+        .filter(crate::schema::github_webhook_deliveries::replayed_from_delivery_id.is_null())
+        .filter(
+            crate::schema::github_webhook_deliveries::status
+                .ne(Some(crate::types::WebhookDeliveryStatus::Duplicate)),
+        )
+        .order((
+            crate::schema::github_webhook_deliveries::received_at.desc(),
+            crate::schema::github_webhook_deliveries::delivery_id.desc(),
+        ))
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    Ok(latest.into_iter().next().and_then(|row| row.head_sha))
+}
+
 pub async fn list_deliveries(
     connection: &mut crate::ReadConnection<'_>,
     filter: &WebhookDeliveryFilter,
-) -> Result<WebhookDeliveryPage, crate::Error> {
+) -> Result<ListDeliveriesOutcome, crate::Error> {
     let clamped_limit = filter.limit.clamp(1, DELIVERY_LIST_LIMIT_MAX);
     let page_size = u16::try_from(clamped_limit).unwrap_or(u16::MAX);
     let fetch_limit = i64::from(clamped_limit) + 1;
 
     let cursor: Option<DeliveryCursorRow> = match &filter.before_delivery_id {
         Some(before_id) => {
-            crate::schema::github_webhook_deliveries::table
+            let found = crate::schema::github_webhook_deliveries::table
                 .find(&before_id.0)
                 .select(DeliveryCursorRow::as_select())
                 .load_at_most_one(connection)
-                .await?
+                .await?;
+            if found.is_none() {
+                return Ok(ListDeliveriesOutcome::CursorNotFound);
+            }
+            found
         },
         None => None,
     };
@@ -552,7 +605,7 @@ pub async fn list_deliveries(
         None
     };
 
-    Ok(WebhookDeliveryPage { deliveries, next_before_delivery_id })
+    Ok(ListDeliveriesOutcome::Listed(WebhookDeliveryPage { deliveries, next_before_delivery_id }))
 }
 
 async fn prune_delivery_ids(
@@ -653,4 +706,36 @@ pub async fn prune_expired_payloads(
     }
 
     Ok(total)
+}
+
+pub async fn delete_stale_unverified_deliveries(
+    connection: &mut crate::WriteConnection<'_>,
+) -> Result<usize, crate::Error> {
+    let cutoff = connection.now().get() - time::Duration::days(UNVERIFIED_DELIVERY_RETENTION_DAYS);
+    let stale: Vec<DeliveryIdRow> = crate::schema::github_webhook_deliveries::table
+        .select(DeliveryIdRow::as_select())
+        .filter(crate::schema::github_webhook_deliveries::project_id.is_null())
+        .filter(crate::schema::github_webhook_deliveries::received_at.le(cutoff))
+        .filter(crate::schema::github_webhook_deliveries::payload_bytes.is_null())
+        .filter(crate::schema::github_webhook_deliveries::status.eq_any([
+            crate::types::WebhookDeliveryStatus::InvalidSignature,
+            crate::types::WebhookDeliveryStatus::BadRequest,
+        ]))
+        .order((
+            crate::schema::github_webhook_deliveries::received_at.asc(),
+            crate::schema::github_webhook_deliveries::delivery_id.asc(),
+        ))
+        .limit(i64::from(UNVERIFIED_PRUNE_BATCH_MAX))
+        .load_at_most(connection, UNVERIFIED_PRUNE_BATCH_MAX)
+        .await?;
+    if stale.is_empty() {
+        return Ok(0);
+    }
+    let keys: Vec<_> = stale.into_iter().map(|row| row.delivery_id).collect();
+    diesel::delete(
+        crate::schema::github_webhook_deliveries::table
+            .filter(crate::schema::github_webhook_deliveries::delivery_id.eq_any(&keys)),
+    )
+    .execute_at_most(connection, keys.len())
+    .await
 }

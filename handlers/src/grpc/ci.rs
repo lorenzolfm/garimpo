@@ -3733,6 +3733,13 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let page = features::github::list_webhook_deliveries(&self.state.database, &filter)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
+        let database::queries::github_webhook_deliveries::ListDeliveriesOutcome::Listed(page) =
+            page
+        else {
+            return Err(tonic::Status::invalid_argument(
+                "before_delivery_id: no such webhook delivery",
+            ));
+        };
         Ok(tonic::Response::new(crate::proto::ListWebhookDeliveriesResponse {
             deliveries: page.deliveries.iter().map(proto_webhook_delivery).collect(),
             next_before_delivery_id: page.next_before_delivery_id.map(|id| id.as_str().to_owned()),

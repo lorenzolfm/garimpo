@@ -25,7 +25,28 @@ ALTER TABLE github_webhook_deliveries
   ADD COLUMN payload BYTEA,
   ADD COLUMN payload_bytes INTEGER,
   ADD COLUMN payload_expires_at TIMESTAMPTZ,
-  ADD COLUMN payload_pruned_at TIMESTAMPTZ;
+  ADD COLUMN payload_pruned_at TIMESTAMPTZ,
+  ADD CONSTRAINT github_webhook_deliveries_outcome CHECK (
+    (status IS NULL) = (http_status IS NULL) AND http_status BETWEEN 100 AND 599
+  ),
+  ADD CONSTRAINT github_webhook_deliveries_outcome_runs CHECK (
+    (run_id IS NULL AND job_id IS NULL OR status IS NOT DISTINCT FROM 'accepted')
+    AND (deduplicated_run_id IS NULL OR status IS NULL OR status = 'deduplicated')
+  ),
+  ADD CONSTRAINT github_webhook_deliveries_unverified_payload CHECK (
+    status IS DISTINCT FROM 'invalid_signature' OR payload_bytes IS NULL
+  ),
+  ADD CONSTRAINT github_webhook_deliveries_payload_state CHECK (
+    CASE
+      WHEN payload_bytes IS NULL THEN
+        payload IS NULL AND payload_expires_at IS NULL AND payload_pruned_at IS NULL
+      WHEN payload IS NULL THEN
+        payload_expires_at IS NOT NULL AND payload_pruned_at IS NOT NULL
+      ELSE
+        payload_expires_at IS NOT NULL AND payload_pruned_at IS NULL
+        AND octet_length(payload) = payload_bytes
+    END
+  );
 
 CREATE INDEX github_webhook_deliveries_by_project_received
   ON github_webhook_deliveries (project_id, received_at DESC, delivery_id DESC)

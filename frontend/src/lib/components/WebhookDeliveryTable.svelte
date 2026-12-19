@@ -16,6 +16,7 @@
     formatWebhookPayload,
     replayDisabledReason,
     shortSha,
+    webhookPageHref,
     webhookStatusMeta,
     type WebhookDeliveriesLoadState,
     type WebhookDeliveryDetailView,
@@ -37,16 +38,28 @@
     deliveriesState: WebhookDeliveriesLoadState;
     selectedStatus: WebhookDeliveryStatusName | null;
     selectedEvent: string | null;
+    beforeDeliveryId: string | null;
     form: WebhookActionForm | null;
   }
 
-  let { mode, basePath, deliveriesState, selectedStatus, selectedEvent, form }: Props = $props();
+  let {
+    mode,
+    basePath,
+    deliveriesState,
+    selectedStatus,
+    selectedEvent,
+    beforeDeliveryId,
+    form,
+  }: Props = $props();
 
   let statusFilter = $derived(selectedStatus ?? "");
   let eventFilter = $derived(selectedEvent ?? "");
   let inspectedDelivery = $derived(form?.intent === "inspect" ? (form.inspected ?? null) : null);
   let inspectedPrettyJson = $derived(
     inspectedDelivery ? formatWebhookPayload(inspectedDelivery.payloadJson) : null,
+  );
+  let olderCursor = $derived(
+    deliveriesState.kind === "loaded" ? deliveriesState.nextBeforeDeliveryId : null,
   );
   let pendingDeliveryId = $state<string | null>(null);
   let pendingAction = $state<"inspect" | "replay" | null>(null);
@@ -67,6 +80,10 @@
 
   function linkedRunId(delivery: WebhookDeliveryView): string | null {
     return delivery.runId ?? delivery.deduplicatedRunId;
+  }
+
+  function pageHref(before: string | null): string {
+    return webhookPageHref(basePath, { status: selectedStatus, event: selectedEvent, before });
   }
 
   function hasActiveFilters(): boolean {
@@ -325,5 +342,20 @@
         </SurfaceCard>
       {/each}
     </div>
+  {/if}
+
+  {#if beforeDeliveryId || olderCursor}
+    <nav aria-label="Webhook delivery pages" class="flex items-center justify-between gap-2">
+      <div>
+        {#if beforeDeliveryId}
+          <Button href={pageHref(null)} variant="secondary" size="sm">Newest</Button>
+        {/if}
+      </div>
+      <div>
+        {#if olderCursor}
+          <Button href={pageHref(olderCursor)} variant="secondary" size="sm">Older</Button>
+        {/if}
+      </div>
+    </nav>
   {/if}
 </div>

@@ -88,6 +88,32 @@ export function parseWebhookEventFilter(raw: string | null): string | null {
   return trimmed;
 }
 
+export function parseWebhookCursor(raw: string | null): string | null {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed || trimmed.length > 128) {
+    return null;
+  }
+  return trimmed;
+}
+
+export function webhookPageHref(
+  basePath: string,
+  filters: { status: string | null; event: string | null; before: string | null },
+): string {
+  const params = new URLSearchParams();
+  if (filters.status) {
+    params.set("status", filters.status);
+  }
+  if (filters.event) {
+    params.set("event", filters.event);
+  }
+  if (filters.before) {
+    params.set("before", filters.before);
+  }
+  const query = params.toString();
+  return query ? `${basePath}?${query}` : basePath;
+}
+
 export function webhookStatusMeta(status: WebhookDeliveryStatusName): {
   label: string;
   tone: StatusTone;
@@ -141,7 +167,7 @@ export function replayDisabledReason(delivery: WebhookDeliveryView): string | nu
     return "Unverified payloads are never stored and cannot be replayed.";
   }
   if (delivery.payloadExpired) {
-    return "Stored payload expired after the 7-day retention window.";
+    return "Stored payload expired: the newest 500 are kept, for up to 7 days.";
   }
   if (!delivery.payloadAvailable) {
     return "Payload is not available for replay.";

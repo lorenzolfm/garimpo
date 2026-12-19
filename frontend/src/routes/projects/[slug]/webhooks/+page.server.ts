@@ -8,6 +8,7 @@ import {
   replayWebhookDelivery,
 } from "$lib/server/ci";
 import {
+  parseWebhookCursor,
   parseWebhookEventFilter,
   parseWebhookStatusFilter,
   type WebhookDeliveriesLoadState,
@@ -22,6 +23,7 @@ export const load: PageServerLoad = async ({ parent, locals, params, url }) => {
   const projectId = parseId(project.id);
   const selectedStatus = parseWebhookStatusFilter(url.searchParams.get("status"));
   const selectedEvent = parseWebhookEventFilter(url.searchParams.get("event"));
+  const beforeDeliveryId = parseWebhookCursor(url.searchParams.get("before"));
 
   let deliveriesState: WebhookDeliveriesLoadState;
   if (projectId === null || project.slug !== params.slug) {
@@ -32,6 +34,7 @@ export const load: PageServerLoad = async ({ parent, locals, params, url }) => {
         status: selectedStatus,
         eventName: selectedEvent,
         limit: 50,
+        beforeDeliveryId,
       });
       deliveriesState = {
         kind: "loaded",
@@ -51,6 +54,7 @@ export const load: PageServerLoad = async ({ parent, locals, params, url }) => {
     deliveriesState,
     selectedStatus,
     selectedEvent,
+    beforeDeliveryId,
   };
 };
 
