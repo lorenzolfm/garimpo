@@ -1424,15 +1424,19 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     let clock = std::sync::Arc::new(std::sync::Mutex::new(now - time::Duration::days(10)));
     let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
     let pool = db.pool();
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    for i in 0..64 {
+        seed_project(&pool, &format!("disabled-{i}"), 43_000 + i).await;
+    }
+    client.execute("UPDATE projects SET enabled = false", &[]).await.unwrap();
     let (root, worker_id) = seed_project_and_worker(&pool).await;
     let mut projects = vec![root];
     for i in 2..=5 {
         projects.push(seed_project(&pool, &format!("app-{i}"), 42_000 + i).await);
     }
     *clock.lock().unwrap() = now;
-    let (client, conn) =
-        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(conn);
     let mut legacy = Vec::new();
     for &project in &projects {
         legacy.push((project, "metrics:queue-wait:project".to_owned()));
@@ -1459,7 +1463,7 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
              baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
              threshold_ratio, reflect_window_days, reflect_min_runs, state, created_at, \
              updated_at) \
-             VALUES (uuidv7(), $1, 'ci', $2::text, \
+             VALUES (uuidv7(), $1, 'metrics', $2::text, \
              CASE WHEN $2::text = 'metrics:queue-wait:project' THEN 'queue_wait_p95' \
              ELSE 'job_duration_p95' END::insight_metric, 'project', 'Legacy', 'Original', \
              '{}', '[]', 0.5, 90, 400, '2026-12-01', '2026-12-10', 3, 0.1, 7, 50, 'open', \
@@ -1576,7 +1580,35 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     .unwrap();
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].id, fleet.id);
+    let affected = projects[2];
+    let (mcp, _) = database::within(
+        database::Budget::of(1),
+        pool.read(async move |connection| {
+            database::queries::mcp_read::list_insights_filtered(
+                connection,
+                Some(affected),
+                Some(database::types::insights::InsightState::Open),
+                None,
+                database::queries::mcp_read::PageLimit::DEFAULT,
+            )
+            .await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp.len(), 1);
+    assert_eq!(mcp[0].id, fleet.id);
     assert!(fleet.action.as_str().contains("garimpo/nix-flake-check"));
+    let (_, body, _) = features::insights::render_handoff_issue(
+        fleet,
+        &database::types::ProjectSlug::try_from("garimpo").unwrap(),
+        None,
+        None,
+    );
+    assert!(body.contains("on `fleet`"));
+    for private_detail in ["app-2", "homelab-2", "nix-flake-check"] {
+        assert!(!body.contains(private_detail));
+    }
     assert!(cards.iter().any(|c| c.action.as_str().contains("workspace-tests")));
     assert!(cards.iter().any(|c| c.action.as_str().contains("timings are missing")));
     for card in &cards {
@@ -1592,6 +1624,29 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     assert_eq!(history.iter().filter(|c| c.expiry_reason.is_some()).count(), 17);
     assert_eq!(sweep(7).await.unwrap().updated, 3);
     *clock.lock().unwrap() = now + time::Duration::days(8);
+    let fleet_id = fleet.id;
+    let reserve = || {
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                database::queries::insights::reserve_handoff(connection, fleet_id).await
+            }),
+        )
+    };
+    let until = reserve().await.unwrap().unwrap();
+    assert!(reserve().await.unwrap().is_none());
+    sweep(7).await.unwrap();
+    let pending = list(false).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].id, fleet_id);
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            database::queries::insights::release_handoff(connection, fleet_id, until).await
+        }),
+    )
+    .await
+    .unwrap();
     sweep(7).await.unwrap();
     assert_eq!(list(false).await.unwrap(), Vec::new());
     let returned = sweep(14).await.unwrap();
@@ -1937,7 +1992,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
         all_insights.iter().map(|insight| insight.signal_kind).collect();
     assert!(kinds.contains(&database::types::insights::InsightSignalKind::Fuzz));
     assert!(kinds.contains(&database::types::insights::InsightSignalKind::Mutation));
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Ci));
+    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Metrics));
     assert!(kinds.contains(&database::types::insights::InsightSignalKind::Logs));
     assert!(kinds.contains(&database::types::insights::InsightSignalKind::Traces));
     for insight in &all_insights {
@@ -2007,7 +2062,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
         assert!(!recorded[0].1.contains("](/performance"));
         assert!(recorded[0].1.contains("`/performance?project=garimpo&check=nix-flake-check`"));
         assert!(recorded[0].2.contains(&"garimpo-insight".to_owned()));
-        assert!(recorded[0].2.contains(&"signal:ci".to_owned()));
+        assert!(recorded[0].2.contains(&"signal:metrics".to_owned()));
     }
 
     let closed_at = base_now + time::Duration::hours(2);

@@ -816,6 +816,7 @@ diesel::table! {
         confidence -> Float8,
         rank_score -> Float8,
         chosen_option -> Nullable<InsightTitle>,
+        handoff_until -> Nullable<Timestamptz>,
         expiry_reason -> Nullable<NonEmptyText>,
         previous_insight_id -> Nullable<Int8>,
     }

@@ -26,20 +26,12 @@ const MUTATION_REFLECT_WINDOW_DAYS: i16 = 1;
 const MUTATION_REFLECT_MIN_RUNS: i32 = 1;
 const SUGGESTIONS_PER_PROJECT_MAX: usize = 64;
 const SENTINEL_LABELS_SCAN_MAX: usize = 64;
-const PROJECTS_SWEEP_MAX: u16 = 64;
-pub(super) const PROJECTS_SWEEP_MAX_NZ: std::num::NonZeroU16 =
-    match std::num::NonZeroU16::new(PROJECTS_SWEEP_MAX) {
-        Some(value) => value,
-        None => unreachable!(),
-    };
-
 const _: () = assert!(SUGGEST_WINDOW_DAYS_DEFAULT >= 1);
 const _: () = assert!(CARGO_SCAN_CHECKS_MAX > 0);
 const _: () = assert!(CARGO_LOG_SCAN_BYTES_MAX > 0);
 const _: () = assert!(MUTATION_CLUSTER_TOP_MAX > 0);
 const _: () = assert!(SUGGESTIONS_PER_PROJECT_MAX > 0);
 const _: () = assert!(SENTINEL_LABELS_SCAN_MAX > 0);
-const _: () = assert!(PROJECTS_SWEEP_MAX > 0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuzzCrashSignal {
@@ -217,6 +209,18 @@ fn sanitize_fingerprint(prefix: &str, key: &str) -> database::types::insights::I
         if trimmed.is_empty() { "signal:unknown".to_owned() } else { trimmed.to_owned() };
     database::types::insights::InsightFingerprint::parse(candidate)
         .unwrap_or_else(|_| unreachable!("sanitized fingerprint matches InsightFingerprint bounds"))
+}
+
+fn check_fingerprint(prefix: &str, name: &str) -> database::types::insights::InsightFingerprint {
+    if let Ok(key) =
+        database::types::insights::InsightFingerprint::parse(format!("{prefix}:{name}"))
+    {
+        return key;
+    }
+    let digest: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(name.as_bytes()).into();
+    let hex = database::types::nix_cache::encode_hex_sha256(&digest.into());
+    database::types::insights::InsightFingerprint::parse(format!("{prefix}::{hex}"))
+        .unwrap_or_else(|_| unreachable!("check prefix and digest fit the fingerprint"))
 }
 
 fn make_title(raw: &str) -> database::types::insights::InsightTitle {
@@ -1004,7 +1008,7 @@ fn duration_trend(series: &crate::performance::CheckDurationSeries) -> String {
 }
 
 fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
-    let kind = database::types::insights::InsightSignalKind::Ci;
+    let kind = database::types::insights::InsightSignalKind::Metrics;
 
     for slowest in &inputs.check_duration_series {
         let Some(p50) = slowest.p50_seconds.filter(|v| v.is_finite()) else { continue };
@@ -1025,7 +1029,7 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
             String::as_str,
         );
         let trend = duration_trend(slowest);
-        let fp = sanitize_fingerprint("metrics:slowest-check", &slowest.check_name);
+        let fp = check_fingerprint("metrics:slowest-check", &slowest.check_name);
         let metric = database::types::insights::InsightMetric::JobDurationP95;
         let scope = check_or_project_scope(&slowest.check_name);
         let target = database::types::insights::InsightTarget::try_new(metric, scope)
@@ -1116,7 +1120,7 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         ) else {
             continue;
         };
-        let fp = sanitize_fingerprint("metrics:flaky-check", &flaky.check_name);
+        let fp = check_fingerprint("metrics:flaky-check", &flaky.check_name);
         let metric = database::types::insights::InsightMetric::FlakyRate;
         let scope = check_or_project_scope(&flaky.check_name);
         let target = database::types::insights::InsightTarget::try_new(metric, scope)
@@ -1202,19 +1206,31 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         let Some(miss) = hits.values().next_back() else { continue };
         let count = u32::try_from(hits.len()).unwrap_or(u32::MAX);
         let total = hits.values().map(|hit| hit.rebuild_seconds).sum::<f64>();
-        let runs = inputs.successful_runs.get(&miss.check_name).copied().unwrap_or(count);
+        let Some(&runs) = inputs.successful_runs.get(&miss.check_name) else { continue };
         let scanned = runs.min(CACHE_RUNS_PER_CHECK);
+        if scanned < count {
+            continue;
+        }
         let projected = total * f64::from(runs) / f64::from(scanned);
         let Some(rank_score) = weekly_rank(count, projected, inputs.window_days) else { continue };
         let rebuild_seconds = total / f64::from(count);
-        let fp = sanitize_fingerprint("metrics:cargo-cache-miss", &miss.check_name);
+        let fp = check_fingerprint("metrics:cargo-cache-miss", &miss.check_name);
         let metric = database::types::insights::InsightMetric::JobDurationP95;
         let scope = check_or_project_scope(&miss.check_name);
         let target = database::types::insights::InsightTarget::try_new(metric, scope)
             .unwrap_or_else(|_| unreachable!("JobDurationP95 accepts check/project"));
-        let baseline_value =
-            database::types::insights::MetricValue::try_new(metric, rebuild_seconds)
-                .unwrap_or_else(|_| unreachable!("non-negative finite duration is valid"));
+        let Some(series) = inputs
+            .check_duration_series
+            .iter()
+            .find(|series| series.check_name == miss.check_name && series.sample_count >= count)
+        else {
+            continue;
+        };
+        let Some(baseline_value) = series.p95_seconds.and_then(|seconds| {
+            database::types::insights::MetricValue::try_new(metric, seconds).ok()
+        }) else {
+            continue;
+        };
         let confidence = make_confidence(0.82);
         let query = format!("check=\"{}\" command=\"{}\"", miss.check_name, miss.command);
         let link = format!("/runs/{}", *miss.run_id);
@@ -1285,7 +1301,7 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
             confidence,
             rank_score,
             baseline_value,
-            baseline_sample_count: make_sample_count(count),
+            baseline_sample_count: make_sample_count(series.sample_count),
         });
     }
 }
@@ -1692,6 +1708,15 @@ fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIns
 
 #[must_use]
 pub fn synthesize_suggestions(inputs: &SuggestionInputs) -> Vec<SuggestedInsight> {
+    ranked_suggestions(inputs).0
+}
+
+fn ranked_suggestions(
+    inputs: &SuggestionInputs,
+) -> (
+    Vec<SuggestedInsight>,
+    std::collections::BTreeSet<database::types::insights::InsightFingerprint>,
+) {
     let mut raw = Vec::new();
     suggest_fuzzing(inputs, &mut raw);
     suggest_mutation(inputs, &mut raw);
@@ -1711,15 +1736,14 @@ pub fn synthesize_suggestions(inputs: &SuggestionInputs) -> Vec<SuggestedInsight
     let mut seen = std::collections::BTreeSet::new();
     let mut deduped = Vec::with_capacity(raw.len().min(SUGGESTIONS_PER_PROJECT_MAX));
     for suggestion in raw {
-        if deduped.len() >= SUGGESTIONS_PER_PROJECT_MAX {
-            break;
-        }
-        if seen.insert(suggestion.fingerprint.clone()) {
+        if seen.insert(suggestion.fingerprint.clone())
+            && deduped.len() < SUGGESTIONS_PER_PROJECT_MAX
+        {
             deduped.push(suggestion);
         }
     }
     assert!(deduped.len() <= SUGGESTIONS_PER_PROJECT_MAX);
-    deduped
+    (deduped, seen)
 }
 
 struct CargoBuildState {
@@ -2099,14 +2123,12 @@ fn finding_matches_project(
 }
 
 struct SharedSweepContext {
-    workers: Vec<database::queries::performance::PerformanceWorker>,
     sentinel_findings: Vec<database::queries::sentinel::SentinelFinding>,
 }
 
 async fn load_shared_sweep_context(
     connection: &mut database::ReadConnection<'_>,
 ) -> Result<SharedSweepContext, database::Error> {
-    let workers = database::queries::performance::list_workers_for_performance(connection).await?;
     let mut sentinel_findings = Vec::new();
     let finding_limit = std::num::NonZeroU16::new(database::queries::sentinel::LIST_LIMIT_DEFAULT)
         .unwrap_or_else(|| unreachable!("LIST_LIMIT_DEFAULT is positive"));
@@ -2126,7 +2148,7 @@ async fn load_shared_sweep_context(
         .await?;
         sentinel_findings.extend(page.findings);
     }
-    Ok(SharedSweepContext { workers, sentinel_findings })
+    Ok(SharedSweepContext { sentinel_findings })
 }
 
 async fn collect_project_inputs(
@@ -2157,7 +2179,7 @@ async fn collect_project_inputs(
         project.clone(),
         &runs,
         &jobs,
-        &shared.workers,
+        &[],
         &[],
         Vec::new(),
         window_start,
@@ -2492,8 +2514,7 @@ async fn sweep_project_on_connection(
     let end = connection.now().get();
     let inputs =
         collect_project_inputs(connection, project, shared, window_days, end, fleet).await?;
-    let suggestions = synthesize_suggestions(&inputs);
-    let confirmed = suggestions.iter().map(|s| s.fingerprint.clone()).collect();
+    let (suggestions, confirmed) = ranked_suggestions(&inputs);
     save_suggestions(connection, project.id, window_days, suggestions, summary).await?;
     database::queries::insights::expire_unconfirmed_ci(connection, Some(project.id), &confirmed)
         .await?;
@@ -2526,18 +2547,14 @@ pub async fn sweep_all_projects(
     window_days: crate::insights::BaselineDays,
 ) -> Result<SweepSummary, database::Error> {
     pool.write(async move |connection| {
-        let projects =
-            database::queries::ci_projects::list_projects(connection, PROJECTS_SWEEP_MAX_NZ)
-                .await?;
-        let enabled: Vec<_> =
-            projects.into_iter().filter(|listed| listed.project.enabled).collect();
+        let enabled = database::queries::ci_projects::list_insight_projects(connection).await?;
         let shared = load_shared_sweep_context(connection).await?;
         let mut total = SweepSummary::default();
         let mut fleet = fleet::FleetQueue::default();
-        for listed in enabled {
+        for project in enabled {
             sweep_project_on_connection(
                 connection,
-                &listed.project,
+                &project,
                 &shared,
                 window_days,
                 Some(&mut fleet),
@@ -2545,9 +2562,10 @@ pub async fn sweep_all_projects(
             )
             .await?;
         }
+        let workers = database::queries::performance::list_online_capacity(connection).await?;
         let cause = fleet.occupancy(connection).await?;
         let mut confirmed = std::collections::BTreeSet::new();
-        if let Some((owner, suggestion)) = fleet.suggestion(&shared.workers, window_days, &cause) {
+        if let Some((owner, suggestion)) = fleet.suggestion(&workers, window_days, &cause) {
             confirmed.insert(suggestion.fingerprint.clone());
             save_suggestions(connection, owner, window_days, vec![suggestion], &mut total).await?;
         }
@@ -2703,6 +2721,49 @@ mod tests {
     }
 
     #[test]
+    fn check_identity_preserves_case_and_the_full_job_name() {
+        let key = |name| super::check_fingerprint("metrics:slowest-check", name);
+        assert_eq!(key("build").as_str(), "metrics:slowest-check:build");
+        assert_ne!(key("Build"), key("build"));
+        let common = "a".repeat(127);
+        assert_ne!(key(&format!("{common}1")), key(&format!("{common}2")));
+    }
+
+    #[test]
+    fn qualifying_checks_stay_confirmed_beyond_the_write_limit() {
+        let inputs = super::SuggestionInputs {
+            project_slug: "garimpo".to_owned(),
+            window_days: crate::insights::BaselineDays::try_new(7).unwrap(),
+            slow_steps: std::collections::BTreeMap::new(),
+            successful_runs: std::collections::BTreeMap::new(),
+            check_duration_series: (0..=super::SUGGESTIONS_PER_PROJECT_MAX)
+                .map(|i| crate::performance::CheckDurationSeries {
+                    check_name: format!("check-{i}"),
+                    sample_count: 5,
+                    p50_seconds: Some(420.0),
+                    p95_seconds: Some(420.0),
+                    infra_failures: 0,
+                    code_failures: 0,
+                    evaluated_commits: 5,
+                    flaky_commits: 0,
+                    daily: Vec::new(),
+                })
+                .collect(),
+            flaky_checks: Vec::new(),
+            fuzz_crashes: Vec::new(),
+            fuzz_targets: Vec::new(),
+            mutation_clusters: Vec::new(),
+            cargo_cache_misses: Vec::new(),
+            sentinel_findings: Vec::new(),
+            trace_anomalies: Vec::new(),
+            outcome_history: std::collections::BTreeMap::new(),
+        };
+        let (saved, confirmed) = super::ranked_suggestions(&inputs);
+        assert_eq!(saved.len(), super::SUGGESTIONS_PER_PROJECT_MAX);
+        assert_eq!(confirmed.len(), saved.len() + 1);
+    }
+
+    #[test]
     fn cargo_log_scanner_detects_rebuilt_external_crates_and_ignores_deps_derivation() {
         let make_chunk = |stream, text: &str| database::queries::insights::JobLogChunkForScan {
             stream,
@@ -2768,18 +2829,31 @@ mod tests {
             project_slug: "garimpo".to_owned(),
             window_days: crate::insights::BaselineDays::DEFAULT,
             slow_steps: std::collections::BTreeMap::new(),
-            successful_runs: std::collections::BTreeMap::new(),
-            check_duration_series: vec![crate::performance::CheckDurationSeries {
-                check_name: "slow".to_owned(),
-                sample_count: 10,
-                p50_seconds: Some(f64::NAN),
-                p95_seconds: Some(f64::INFINITY),
-                infra_failures: 0,
-                code_failures: 0,
-                evaluated_commits: 0,
-                flaky_commits: 0,
-                daily: Vec::new(),
-            }],
+            successful_runs: std::collections::BTreeMap::from([("clippy".to_owned(), 10)]),
+            check_duration_series: vec![
+                crate::performance::CheckDurationSeries {
+                    check_name: "clippy".to_owned(),
+                    sample_count: 12,
+                    p50_seconds: Some(250.0),
+                    p95_seconds: Some(850.0),
+                    infra_failures: 0,
+                    code_failures: 2,
+                    evaluated_commits: 10,
+                    flaky_commits: 0,
+                    daily: Vec::new(),
+                },
+                crate::performance::CheckDurationSeries {
+                    check_name: "slow".to_owned(),
+                    sample_count: 10,
+                    p50_seconds: Some(f64::NAN),
+                    p95_seconds: Some(f64::INFINITY),
+                    infra_failures: 0,
+                    code_failures: 0,
+                    evaluated_commits: 0,
+                    flaky_commits: 0,
+                    daily: Vec::new(),
+                },
+            ],
             flaky_checks: vec![crate::performance::FlakyCheckSummary {
                 check_name: "bad-flake".to_owned(),
                 evaluated_commits: 10,
@@ -2835,6 +2909,8 @@ mod tests {
             .find(|item| item.fingerprint.as_str() == "metrics:cargo-cache-miss:clippy")
             .unwrap();
         assert_eq!(cache.evidence.sample_count(), 5);
+        assert_eq!(*cache.baseline_sample_count, 12);
+        assert!((cache.baseline_value.get() - 850.0).abs() < f64::EPSILON);
         for item in &suggestions {
             assert!(item.evidence.validate().is_ok());
             let json = item.evidence.to_json();

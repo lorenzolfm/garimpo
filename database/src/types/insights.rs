@@ -1,5 +1,6 @@
 use std::io::Write as _;
 
+pub const INSIGHT_PROJECTS_MAX: u16 = 256;
 pub const INSIGHT_TITLE_BYTES_MAX: usize = 200;
 pub const INSIGHT_ACTION_BYTES_MAX: usize = 1024;
 pub const INSIGHT_FINGERPRINT_BYTES_MAX: usize = 128;
@@ -791,7 +792,7 @@ impl InsightEvidence {
         {
             return Err(InsightValueError("invalid evidence link_label"));
         }
-        if self.affected_projects.len() > 64 {
+        if self.affected_projects.len() > usize::from(INSIGHT_PROJECTS_MAX) {
             return Err(InsightValueError("too many affected projects"));
         }
         if self.details.len() > INSIGHT_EVIDENCE_DETAILS_MAX {
@@ -844,7 +845,7 @@ impl InsightEvidence {
         if let Some(raw) = map.get("affected_projects") {
             let invalid = InsightValueError("invalid affected projects");
             let entries = raw.as_array().ok_or(invalid)?;
-            if entries.len() > 64 {
+            if entries.len() > usize::from(INSIGHT_PROJECTS_MAX) {
                 return Err(invalid);
             }
             for entry in entries {

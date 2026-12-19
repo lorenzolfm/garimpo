@@ -36,29 +36,17 @@ impl FleetQueue {
         let start = end - time::Duration::seconds_f64(seconds);
         let occupants =
             database::queries::performance::list_slot_occupants(connection, start, end).await?;
-        let mut overlaps: Vec<_> = occupants
-            .iter()
-            .filter_map(|slot| {
-                let finish = slot.slice.finished_at.unwrap_or(end).min(end);
-                let overlap = finish - slot.slice.started_at.max(start);
-                overlap.is_positive().then_some((overlap, slot))
-            })
-            .collect();
-        if overlaps.is_empty() {
+        if occupants.is_empty() {
             return Ok(format!(
                 "No worker job overlaps were recorded during the longest wait (run #{}).",
                 *run
             ));
         }
-        overlaps.sort_by(|(a, left), (b, right)| {
-            b.cmp(a)
-                .then_with(|| left.slice.started_at.cmp(&right.slice.started_at))
-                .then_with(|| left.run_id.cmp(&right.run_id))
-        });
-        let jobs = overlaps
+        let jobs = occupants
             .iter()
-            .take(3)
-            .map(|(duration, slot)| {
+            .map(|slot| {
+                let finish = slot.slice.finished_at.unwrap_or(end).min(end);
+                let duration = finish - slot.slice.started_at.max(start);
                 format!(
                     "{}/{} #{} ({})",
                     slot.project.as_str(),
@@ -74,7 +62,7 @@ impl FleetQueue {
 
     pub(super) fn suggestion(
         &self,
-        workers: &[database::queries::performance::PerformanceWorker],
+        online: &[database::queries::performance::OnlineCapacity],
         days: crate::insights::BaselineDays,
         cause: &str,
     ) -> Option<(database::types::ProjectId, crate::insights::suggest::SuggestedInsight)> {
@@ -87,16 +75,16 @@ impl FleetQueue {
             crate::insights::suggest::weekly_rank(runs, self.waits.iter().sum(), days)?;
         let owner = *self.affected.values().min()?;
         let projects = self.affected.iter().map(|(slug, id)| (*id, slug.clone())).collect();
-        let online: Vec<_> = workers
-            .iter()
-            .filter(|worker| worker.status == database::types::WorkerStatus::Online)
-            .collect();
         let slots: i32 = online.iter().map(|worker| i32::from(worker.max_concurrency.get())).sum();
-        let capacity = if workers.is_empty() {
-            "Worker capacity data is missing.".to_owned()
-        } else {
-            format!("Current capacity is {slots} slots across {} online workers.", online.len())
-        };
+        let blocked: i32 = online
+            .iter()
+            .filter_map(|worker| worker.blocked_ci_slots)
+            .map(|count| i32::from(*count))
+            .sum();
+        let capacity = format!(
+            "{} online workers have {slots} slots configured, with {blocked} blocked for CI.",
+            online.len()
+        );
         let summary = format!(
             "Jobs waited {} at p95 across {runs} runs in {} days.",
             crate::insights::suggest::format_duration_brief(p95),

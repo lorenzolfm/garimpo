@@ -305,12 +305,8 @@ async fn measurement_projects(
     fingerprint: Option<&database::types::insights::InsightFingerprint>,
 ) -> Result<Vec<database::types::ProjectId>, database::Error> {
     if fingerprint.is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE) {
-        let projects = database::queries::ci_projects::list_projects(
-            connection,
-            suggest::PROJECTS_SWEEP_MAX_NZ,
-        )
-        .await?;
-        Ok(projects.into_iter().filter(|p| p.project.enabled).map(|p| p.project.id).collect())
+        let projects = database::queries::ci_projects::list_insight_projects(connection).await?;
+        Ok(projects.into_iter().map(|p| p.id).collect())
     } else {
         Ok(vec![owner])
     }
@@ -564,6 +560,16 @@ pub fn render_handoff_issue(
     chosen_option: Option<&database::types::insights::InsightOption>,
     details_base_url: Option<&str>,
 ) -> (String, String, Vec<String>) {
+    let fleet = insight
+        .fingerprint
+        .as_ref()
+        .is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE);
+    let action = if fleet {
+        "Review job overlap and worker capacity in the internal fleet insight."
+    } else {
+        insight.action.as_str()
+    };
+    let scope = if fleet { "fleet".to_owned() } else { insight.target.scope().to_string() };
     let title = insight.title.as_str().to_owned();
     assert_ne!(title, "");
     let mut lines: Vec<String> = Vec::new();
@@ -572,7 +578,7 @@ pub fn render_handoff_issue(
     if let Some(summary) = insight.summary.as_ref() {
         lines.push(summary.as_str().to_owned());
     } else {
-        lines.push(insight.action.as_str().to_owned());
+        lines.push(action.to_owned());
     }
     lines.push(String::new());
     lines.push(format!("- Signal source: `{}`", insight.signal_kind.as_str()));
@@ -585,11 +591,11 @@ pub fn render_handoff_issue(
     lines.push("## Scope".to_owned());
     lines.push(String::new());
     lines.push(format!("- Project: `{}`", project_slug.as_str()));
-    lines.push(format!("- Action: {}", insight.action.as_str()));
+    lines.push(format!("- Action: {action}"));
     lines.push(format!(
         "- Target metric: `{}` on `{}` (baseline `{:.4}`, {} samples)",
         insight.target.metric(),
-        insight.target.scope(),
+        scope,
         insight.baseline_value.get(),
         *insight.baseline_sample_count,
     ));
@@ -613,11 +619,10 @@ pub fn render_handoff_issue(
     if insight.evidence.sample_count() > 0 {
         lines.push(format!("- Sample count: {}", insight.evidence.sample_count()));
     }
-    for (_, slug) in insight.evidence.affected_projects() {
-        lines.push(format!("- Affected project: `{}`", slug.as_str()));
-    }
-    for detail in insight.evidence.details() {
-        lines.push(format!("- {detail}"));
+    if !fleet {
+        for detail in insight.evidence.details() {
+            lines.push(format!("- {detail}"));
+        }
     }
 
     lines.push(String::new());
@@ -633,7 +638,7 @@ pub fn render_handoff_issue(
         lines.push(String::new());
         lines.push(format!("Tradeoffs: {}", option.tradeoffs()));
     } else {
-        lines.push(insight.action.as_str().to_owned());
+        lines.push(action.to_owned());
     }
 
     let alternatives: Vec<&database::types::insights::InsightOption> = insight
@@ -663,7 +668,7 @@ pub fn render_handoff_issue(
         "- [ ] After this issue closes, garimpo Reflect tracks `{}` on `{}` for at least {} day(s) \
          and {} completed run(s), expecting at least {:.0}% improvement from baseline `{:.4}`.",
         insight.target.metric(),
-        insight.target.scope(),
+        scope,
         insight.reflect_window_days.days(),
         insight.reflect_min_runs.runs(),
         insight.threshold_ratio.get() * 100.0,
@@ -687,31 +692,41 @@ pub async fn handoff_insight_to_github(
     let Some(opener) = issue_opener else {
         return Ok(HandoffInsightOutcome::GithubNotConfigured);
     };
-    let Some(loaded) = pool
-        .read(async move |connection| {
-            database::queries::insights::get_insight_with_project(connection, insight_id).await
-        })
-        .await?
-    else {
-        return Ok(HandoffInsightOutcome::NotFound);
-    };
-    if !matches!(
-        loaded.insight.lifecycle,
-        database::types::insights::InsightLifecycle::Open { github_issue_number: None }
-    ) {
-        return Ok(HandoffInsightOutcome::NotOpenOrAlreadyFiled);
-    }
-
-    let options = loaded.insight.options.as_slice();
-    let chosen = match option_index {
-        Some(idx) => {
-            let Some(opt) = options.get(idx) else {
-                return Ok(HandoffInsightOutcome::InvalidOptionIndex);
+    let reservation = pool
+        .write(async move |connection| {
+            let Some(loaded) =
+                database::queries::insights::get_insight_with_project(connection, insight_id)
+                    .await?
+            else {
+                return Ok(Err(HandoffInsightOutcome::NotFound));
             };
-            Some(opt)
-        },
-        None => options.iter().find(|opt| opt.recommended()).or_else(|| options.first()),
+            if !matches!(
+                loaded.insight.lifecycle,
+                database::types::insights::InsightLifecycle::Open { github_issue_number: None }
+            ) {
+                return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
+            }
+            let options = loaded.insight.options.as_slice();
+            if option_index.is_some_and(|idx| idx >= options.len()) {
+                return Ok(Err(HandoffInsightOutcome::InvalidOptionIndex));
+            }
+            let Some(until) =
+                database::queries::insights::reserve_handoff(connection, insight_id).await?
+            else {
+                return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
+            };
+            Ok(Ok((loaded, until)))
+        })
+        .await?;
+    let (loaded, until) = match reservation {
+        Ok(pair) => pair,
+        Err(outcome) => return Ok(outcome),
     };
+    let options = loaded.insight.options.as_slice();
+    let chosen = option_index
+        .and_then(|idx| options.get(idx))
+        .or_else(|| options.iter().find(|opt| opt.recommended()))
+        .or_else(|| options.first());
 
     let (title, body, labels) = render_handoff_issue(
         &loaded.insight,
@@ -732,7 +747,13 @@ pub async fn handoff_insight_to_github(
         .await
     {
         Ok(issue) => issue,
-        Err(error) => return Ok(HandoffInsightOutcome::GithubError(error.to_string())),
+        Err(error) => {
+            pool.write(async move |connection| {
+                database::queries::insights::release_handoff(connection, insight_id, until).await
+            })
+            .await?;
+            return Ok(HandoffInsightOutcome::GithubError(error.to_string()));
+        },
     };
 
     let chosen_title = chosen.map(database::types::insights::InsightOption::as_insight_title);
@@ -742,6 +763,7 @@ pub async fn handoff_insight_to_github(
             database::queries::insights::link_insight_issue(
                 connection,
                 insight_id,
+                until,
                 issue_number,
                 chosen_title.as_ref(),
             )

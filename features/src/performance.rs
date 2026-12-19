@@ -511,14 +511,14 @@ pub(crate) fn compute_queue_wait_samples(
         let Some(started_at) = job.started_at else {
             continue;
         };
-        let mut ready_at = job.created_at;
-        for dep in job.depends_on.as_slice() {
-            if let Some(&dep_finished) = finished_by_run_and_name.get(&(job.run_id, dep.as_str()))
-                && dep_finished > ready_at
-            {
-                ready_at = dep_finished;
-            }
-        }
+        let Some(ready_at) =
+            job.depends_on.as_slice().iter().try_fold(job.created_at, |ready, dep| {
+                let finished = finished_by_run_and_name.get(&(job.run_id, dep.as_str()))?;
+                Some(ready.max(*finished))
+            })
+        else {
+            continue;
+        };
         let wait_secs = non_negative_seconds(ready_at, started_at);
         out.push((job.created_at.date(), job, wait_secs));
     }
@@ -1178,6 +1178,26 @@ mod tests {
             started_at,
             finished_at,
         }
+    }
+
+    #[test]
+    fn queue_wait_excludes_jobs_missing_dependency_timings() {
+        let at = time::OffsetDateTime::UNIX_EPOCH;
+        let mut job = sample_job(
+            1,
+            1,
+            "1111111111111111111111111111111111111111",
+            "test",
+            database::types::JobState::Succeeded,
+            None,
+            at,
+            Some(at + time::Duration::minutes(10)),
+            Some(at + time::Duration::minutes(11)),
+        );
+        job.depends_on =
+            database::types::ci::JobDependencies::parse(vec!["build".to_owned()], &job.name)
+                .unwrap();
+        assert_eq!(super::compute_queue_wait_samples(&[job]), Vec::new());
     }
 
     #[test]
