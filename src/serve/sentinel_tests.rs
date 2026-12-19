@@ -357,6 +357,9 @@ impl SentinelHarness {
             grafana_webhook_secret: Some(std::sync::Arc::new("grafana-key".parse().unwrap())),
             sentinel_config: Some(config),
             sentinel_sweeper: Some(sweeper),
+            webhook_trusted_senders: std::sync::Arc::new(
+                features::github::TrustedSenders::default_owner(),
+            ),
         };
 
         let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
