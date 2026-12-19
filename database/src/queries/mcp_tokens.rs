@@ -275,6 +275,7 @@ pub async fn revoke_by_name(
     let updated: Option<McpTokenRow> = diesel::update(
         crate::schema::mcp_tokens::table
             .filter(crate::schema::mcp_tokens::name.eq(name))
+            .filter(crate::schema::mcp_tokens::analysis_id.is_null())
             .filter(crate::schema::mcp_tokens::revoked_at.is_null()),
     )
     .set((

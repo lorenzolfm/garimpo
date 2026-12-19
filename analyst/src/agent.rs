@@ -135,6 +135,18 @@ async fn attempt(
     ended
 }
 
+const fn may_succeed_later(code: tonic::Code) -> bool {
+    matches!(
+        code,
+        tonic::Code::Aborted
+            | tonic::Code::Cancelled
+            | tonic::Code::DeadlineExceeded
+            | tonic::Code::Internal
+            | tonic::Code::Unavailable
+            | tonic::Code::Unknown
+    )
+}
+
 async fn report<T>(
     what: &'static str,
     settings: &Settings,
@@ -148,7 +160,7 @@ async fn report<T>(
             Err(status) => refused(status)?,
         };
         tracing::warn!(%status, what, tried, "garimpo didn't take the report");
-        if status.code() != tonic::Code::Unavailable || tried == REPORT_ATTEMPTS_MAX {
+        if !may_succeed_later(status.code()) || tried == REPORT_ATTEMPTS_MAX {
             return Ok(Err(status));
         }
         tokio::time::sleep(settings.retry_after).await;

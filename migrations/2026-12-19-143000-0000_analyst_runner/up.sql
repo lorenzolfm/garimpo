@@ -145,8 +145,8 @@ CREATE TABLE analyses (
       ELSE analyst_id IS NOT NULL AND attempts > 0
     END
     AND (state <> 'failed' OR last_failure IS NOT NULL)
-    AND (state <> 'completed' OR harness IS NOT NULL)
-    AND (state = 'completed' OR summary IS NULL)
+    AND (state <> 'completed' OR harness IS NOT NULL AND last_failure IS NULL)
+    AND (state = 'completed') = (summary IS NOT NULL)
   ),
   CONSTRAINT analyses_times_valid CHECK (
     isfinite(requested_at)
@@ -154,6 +154,7 @@ CREATE TABLE analyses (
     AND (lease_expires_at IS NULL OR lease_expires_at > requested_at
       AND isfinite(lease_expires_at))
     AND (deadline_at IS NULL OR deadline_at > requested_at AND isfinite(deadline_at))
+    AND (lease_expires_at IS NULL OR lease_expires_at <= deadline_at)
   )
 );
 
@@ -197,6 +198,20 @@ BEGIN
     ELSE FALSE
   END) THEN
     RAISE EXCEPTION 'an analysis cannot go from % to %', OLD.state, NEW.state
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'analyses_transitions';
+  END IF;
+  IF NOT (CASE
+    WHEN OLD.state = 'queued' AND NEW.state = 'leased' THEN NEW.attempts = OLD.attempts + 1
+    WHEN OLD.state = 'leased' AND NEW.state = 'queued' THEN
+      NEW.attempts IN (OLD.attempts, OLD.attempts - 1)
+    ELSE NEW.attempts = OLD.attempts
+  END) THEN
+    RAISE EXCEPTION 'an analysis cannot go from attempt % to %', OLD.attempts, NEW.attempts
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'analyses_transitions';
+  END IF;
+  IF OLD.state = 'leased' AND NEW.state IN ('leased', 'verifying')
+    AND NEW.analyst_id IS DISTINCT FROM OLD.analyst_id THEN
+    RAISE EXCEPTION 'a lease never changes hands'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'analyses_transitions';
   END IF;
   IF NEW.input_tokens < OLD.input_tokens OR NEW.output_tokens < OLD.output_tokens THEN

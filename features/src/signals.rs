@@ -1076,6 +1076,7 @@ impl SignalKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Trial {
     pub kind: SignalKind,
+    pub feed: crate::observability::FeedChoice,
     pub query: database::types::mcp::SignalQueryText,
     pub threshold: Option<database::types::observability::ProbeThreshold>,
     pub window_seconds: database::types::observability::ObservabilityWindowSeconds,
@@ -1145,8 +1146,7 @@ pub async fn backtest(
 ) -> Result<Outcome<Tried>, database::Error> {
     let window = Window::ending(Some(now), Some(BACKTEST_SECONDS), now)
         .unwrap_or_else(|error| unreachable!("the last seven days: {error}"));
-    let feed = crate::observability::FeedChoice::Default;
-    let grounds = or_refuse!(Grounds::of(garimpo, project_id, trial.kind, feed).await?);
+    let grounds = or_refuse!(Grounds::of(garimpo, project_id, trial.kind, trial.feed).await?);
     let place = grounds.place(window);
     let (scoped_query, (points_evaluated, points_fired)) = match trial.kind {
         SignalKind::Metrics => {

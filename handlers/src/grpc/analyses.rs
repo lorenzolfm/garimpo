@@ -647,6 +647,9 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
                     answer(&analysis, true)
                 },
                 features::analyses::RequestOutcome::ProjectNotFound => Err(project_not_found()),
+                features::analyses::RequestOutcome::ProjectDisabled => {
+                    Err(tonic::Status::failed_precondition("project is disabled"))
+                },
                 features::analyses::RequestOutcome::FindingNotFound => {
                     Err(tonic::Status::not_found("the project has no such finding"))
                 },

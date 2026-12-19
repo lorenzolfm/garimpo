@@ -69,6 +69,8 @@ garimpo adds the stream selector. The probe fires when any line of the window ma
 threshold must be null.
 - kind \"traces\": query is the TraceQL filter alone, like status = error. threshold compares the \
 number of matching traces in the window, at most 199.
+- feed_public_id is null, unless several feeds of that type are connected: then it names the one \
+you queried.
 - name is lowercase words joined by hyphens. Prefer a few probes that matter to many that don't.
 ";
 

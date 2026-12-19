@@ -70,13 +70,13 @@ fn same_words(text: &str) -> String {
 fn refused<T>(refusal: &crate::signals::Refusal) -> Verdict<T> {
     tracing::info!(%refusal, "a query of an analysis was refused");
     match refusal {
-        crate::signals::Refusal::Query(_)
-        | crate::signals::Refusal::NoMappedService
-        | crate::signals::Refusal::Feed(_)
-        | crate::signals::Refusal::FeedOfAnotherType(_) => {
+        crate::signals::Refusal::Query(_) | crate::signals::Refusal::NoMappedService => {
             Verdict::Rejected(database::types::analyses::AnalysisRejection::OutOfScope)
         },
-        crate::signals::Refusal::Rejected(_) | crate::signals::Refusal::TooLarge => {
+        crate::signals::Refusal::Feed(_)
+        | crate::signals::Refusal::FeedOfAnotherType(_)
+        | crate::signals::Refusal::Rejected(_)
+        | crate::signals::Refusal::TooLarge => {
             Verdict::Rejected(database::types::analyses::AnalysisRejection::Invalid)
         },
         crate::signals::Refusal::NoMapping
@@ -109,6 +109,10 @@ fn draft(probe: &crate::analyses::answer::Probe) -> Option<Draft> {
             Some(parsed.ok()?)
         },
     };
+    let feed = match &probe.feed_public_id {
+        None => crate::observability::FeedChoice::Default,
+        Some(raw) => crate::observability::FeedChoice::PublicId(raw.parse().ok()?),
+    };
     let query = probe.query.trim();
     let fits = match kind {
         database::types::observability::ProjectProbeKind::Metrics => threshold.is_some(),
@@ -129,6 +133,7 @@ fn draft(probe: &crate::analyses::answer::Probe) -> Option<Draft> {
         name: probe.name.parse().ok()?,
         trial: crate::signals::Trial {
             kind: crate::signals::SignalKind::of(kind),
+            feed,
             query: query.to_owned().try_into().ok()?,
             threshold,
             window_seconds: window_seconds.ok()?,

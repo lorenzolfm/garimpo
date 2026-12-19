@@ -14,7 +14,9 @@ fn known_secret_shapes_are_redacted() {
     let wif = format!("K{}", repeated("aB3", 17));
     let jwt = format!("eyJ{}.eyJ{}.{}", repeated("aB3", 8), repeated("aB3", 8), repeated("aB3", 8));
     let macaroon = format!("0201036c6e64{}", repeated("ab", 40));
-    for secret in [&glsa, &github, &xprv, &wif, &jwt, &macaroon] {
+    let analyst = format!("gana_{}", repeated("aB3", 14));
+    let pairing = format!("gapr_{}", repeated("aB3", 14));
+    for secret in [&analyst, &pairing, &glsa, &github, &xprv, &wif, &jwt, &macaroon] {
         assert_eq!(redacted(&format!("using {secret} now")), "using [REDACTED] now");
         assert_eq!(redacted(&format!("{{\"k\":\"{secret}\"}}")), "{\"k\":\"[REDACTED]\"}");
     }

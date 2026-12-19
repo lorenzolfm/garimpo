@@ -28,7 +28,7 @@ The `enqueue-analyses` cron queues the last two. It runs every 5 minutes.
 
 Analysis is off for every project until you turn it on, on the project's Observability page. The
 project needs an enabled scope first. Turning it off cancels the open analyses and revokes their
-tokens.
+tokens. A disabled project is never analyzed.
 
 **What the agent reads goes to the harness's provider.** That includes job logs, log lines and span
 attributes. garimpo masks secrets of known shapes first. This catches accidents and isn't a boundary:

@@ -21,6 +21,7 @@ pub struct Observed {
 pub struct Probe {
     pub name: String,
     pub kind: String,
+    pub feed_public_id: Option<String>,
     pub query: String,
     pub threshold: Option<Threshold>,
     pub window_seconds: i32,
@@ -144,12 +145,15 @@ pub fn schema(kind: database::types::analyses::AnalysisKind) -> serde_json::Valu
                         "type": "object",
                         "additionalProperties": false,
                         "required": [
-                            "name", "kind", "query", "threshold", "window_seconds", "severity",
-                            "rationale"
+                            "name", "kind", "feed_public_id", "query", "threshold",
+                            "window_seconds", "severity", "rationale"
                         ],
                         "properties": {
                             "name": { "type": "string" },
                             "kind": { "type": "string", "enum": kinds },
+                            "feed_public_id": {
+                                "anyOf": [{ "type": "null" }, { "type": "string" }]
+                            },
                             "query": { "type": "string" },
                             "threshold": { "anyOf": [
                                 { "type": "null" },

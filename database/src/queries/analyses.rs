@@ -1,4 +1,5 @@
 use crate::Run as _;
+use diesel::PgAnyJsonExpressionMethods as _;
 use diesel::PgExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
@@ -30,7 +31,6 @@ pub const EVIDENCE_PER_INSIGHT_MAX: u16 = 8;
 pub const REJECTIONS_PER_ANALYSIS_MAX: u16 = PROPOSALS_PER_ANALYSIS_MAX + INSIGHTS_PER_ANALYSIS_MAX;
 pub const TITLES_COMPARED_MAX: u16 = 500;
 pub const OPTED_IN_MAX: u16 = 200;
-pub const NEW_FINDINGS_MAX: u16 = 100;
 
 const _: () = assert!(LISTED_MAX.checked_mul(REJECTIONS_PER_ANALYSIS_MAX).is_some());
 
@@ -215,6 +215,7 @@ pub async fn list_opted_in(
         .inner_join(crate::schema::projects::table)
         .inner_join(crate::schema::project_observability::table)
         .filter(crate::schema::project_observability::enabled.eq(true))
+        .filter(crate::schema::projects::enabled.eq(true))
         .order(crate::schema::projects::id.asc())
         .select(OptedIn::as_select())
         .load_up_to(connection, const { nonzero(OPTED_IN_MAX) })
@@ -286,15 +287,7 @@ pub async fn count_daily_since(
 #[diesel(table_name = crate::schema::sentinel_findings, check_for_backend(diesel::pg::Pg))]
 pub struct RecentFinding {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
-    pub evidence_json: serde_json::Value,
     pub first_seen: time::OffsetDateTime,
-}
-
-impl RecentFinding {
-    #[must_use]
-    pub fn is_of(&self, slug: &crate::types::ProjectSlug) -> bool {
-        is_evidence_of(&self.evidence_json, slug)
-    }
 }
 
 #[must_use]
@@ -304,12 +297,19 @@ pub fn is_evidence_of(evidence: &serde_json::Value, slug: &crate::types::Project
 
 pub async fn list_findings_never_analyzed(
     connection: &mut crate::ReadConnection<'_>,
+    slug: &crate::types::ProjectSlug,
     first_seen_after: time::OffsetDateTime,
+    limit: std::num::NonZeroU16,
 ) -> Result<Vec<RecentFinding>, crate::Error> {
     let analyzed = crate::schema::analyses::table
         .filter(crate::schema::analyses::finding_fingerprint.is_not_null())
         .select(crate::schema::analyses::finding_fingerprint.assume_not_null());
     crate::schema::sentinel_findings::table
+        .filter(
+            crate::schema::sentinel_findings::evidence_json
+                .retrieve_as_text("project_slug")
+                .eq(slug.as_str()),
+        )
         .filter(crate::schema::sentinel_findings::first_seen.ge(first_seen_after))
         .filter(crate::schema::sentinel_findings::state.eq_any([
             crate::types::sentinel::SentinelFindingState::Held,
@@ -321,7 +321,7 @@ pub async fn list_findings_never_analyzed(
             crate::schema::sentinel_findings::fingerprint.asc(),
         ))
         .select(RecentFinding::as_select())
-        .load_up_to(connection, const { nonzero(NEW_FINDINGS_MAX) })
+        .load_up_to(connection, limit)
         .await
 }
 
@@ -378,8 +378,10 @@ pub async fn next_queued(
     connection: &mut crate::WriteConnection<'_>,
 ) -> Result<Option<Analysis>, crate::Error> {
     let allowed = crate::schema::project_analysis_opt_ins::table
+        .inner_join(crate::schema::projects::table)
         .inner_join(crate::schema::project_observability::table)
         .filter(crate::schema::project_observability::enabled.eq(true))
+        .filter(crate::schema::projects::enabled.eq(true))
         .select(crate::schema::project_analysis_opt_ins::project_id);
     let found: Vec<Analysis> = crate::schema::analyses::table
         .filter(crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued))

@@ -61,8 +61,12 @@ mod tests {
             (ask("elo", "investigate", "manual"), Some("analyses_one_open")),
             (set("kind = 'observe'"), Some(moves)),
             (set(&format!("state = 'completed', harness = 'claude', {ended}")), Some(moves)),
-            (set("state = 'leased'"), Some(machine)),
+            (set("state = 'leased', attempts = attempts + 1"), Some(machine)),
+            (set(&LEASE.replace("attempts + 1", "attempts + 2")), Some(moves)),
+            (set(&LEASE.replace("1 minute", "21 minutes")), Some("analyses_times_valid")),
             (set(LEASE), None),
+            (set("attempts = attempts + 1"), Some(moves)),
+            (set("analyst_id = NULL"), Some(moves)),
             (set(returned), None),
             (set(LEASE), None),
             (set("input_tokens = 5"), None),
@@ -72,7 +76,13 @@ mod tests {
             (set("input_tokens = 6"), Some(moves)),
             (set(&format!("state = 'failed', {ended}")), Some(machine)),
             (set(&format!("state = 'completed', {ended}")), Some(machine)),
-            (set(&format!("state = 'completed', harness = 'claude', {ended}")), None),
+            (set(&format!("state = 'completed', harness = 'claude', {ended}")), Some(machine)),
+            (
+                set(&format!(
+                    "state = 'completed', harness = 'claude', summary = 'All is well.', {ended}"
+                )),
+                None,
+            ),
             (set("output_tokens = 9"), Some(moves)),
             (ask("elo", "investigate", "manual"), None),
         ] {

@@ -19,7 +19,7 @@ const fn shape(prefix: &'static str, rest_bytes_min: usize) -> Shape {
     Shape { prefix, rest_bytes_min }
 }
 
-const TOKENS: [Shape; 44] = [
+const TOKENS: [Shape; 46] = [
     shape("ghp_", 20),
     shape("gho_", 20),
     shape("ghu_", 20),
@@ -30,6 +30,8 @@ const TOKENS: [Shape; 44] = [
     shape("glsa_", 16),
     shape("glc_", 16),
     shape("gmcp_", 16),
+    shape("gana_", 16),
+    shape("gapr_", 16),
     shape("sk-", 16),
     shape("sk_live_", 12),
     shape("sk_test_", 12),

@@ -18,6 +18,7 @@ pub const FINDING_IS_NEW_FOR: time::Duration = time::Duration::hours(24);
 
 const TOKEN_OUTLIVES_RUN_BY: time::Duration = time::Duration::minutes(1);
 const EXPIRED_AT_ONCE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(32).unwrap();
+const NEW_FINDINGS_PER_PROJECT_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5).unwrap();
 const BEARER_PREFIX: &str = "gana_";
 const PAIRING_PREFIX: &str = "gapr_";
 const TOKEN_BYTES_MAX: usize = 256;
@@ -208,6 +209,7 @@ pub enum RequestOutcome {
     Queued(Box<database::queries::analyses::Analysis>),
     AlreadyOpen(Box<database::queries::analyses::Analysis>),
     ProjectNotFound,
+    ProjectDisabled,
     FindingNotFound,
     NotEnabled,
     NoMapping,
@@ -253,6 +255,9 @@ pub async fn request(
         let Some(project) = found else {
             return Ok(RequestOutcome::ProjectNotFound);
         };
+        if !project.enabled {
+            return Ok(RequestOutcome::ProjectDisabled);
+        }
         if database::queries::analyses::opted_in_at(connection, project.id).await?.is_none() {
             return Ok(RequestOutcome::NotEnabled);
         }
@@ -296,22 +301,22 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
             return Ok(enqueued);
         }
         let now = connection.now().get();
-        let findings = database::queries::analyses::list_findings_never_analyzed(
-            connection,
-            now - FINDING_IS_NEW_FOR,
-        )
-        .await?;
-        for finding in &findings {
-            let owner = projects
-                .iter()
-                .find(|project| finding.is_of(&project.slug))
-                .filter(|project| finding.first_seen >= project.enabled_at);
-            let Some(project) = owner else {
-                continue;
-            };
+        let mut due = Vec::new();
+        for project in &projects {
+            let findings = database::queries::analyses::list_findings_never_analyzed(
+                connection,
+                &project.slug,
+                project.enabled_at.max(now - FINDING_IS_NEW_FOR),
+                NEW_FINDINGS_PER_PROJECT_MAX,
+            )
+            .await?;
+            due.extend(findings.into_iter().map(|finding| (project.project_id, finding)));
+        }
+        due.sort_by_key(|(_, finding)| finding.first_seen);
+        for (project_id, finding) in due {
             let new = database::queries::analyses::NewAnalysis {
-                project_id: project.project_id,
-                ask: database::queries::analyses::Ask::Explain(finding.fingerprint.clone()),
+                project_id,
+                ask: database::queries::analyses::Ask::Explain(finding.fingerprint),
                 trigger: database::types::analyses::AnalysisTrigger::Finding,
             };
             match enqueue_within_budget(connection, &new).await? {
