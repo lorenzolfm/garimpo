@@ -156,6 +156,7 @@ impl RunLifecycle {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRecord {
     pub id: crate::types::RunId,
+    pub public_id: crate::types::Uuidv7,
     pub project_id: crate::types::ProjectId,
     pub trigger: RunTrigger,
     pub ref_name: crate::types::GitRefName,
@@ -174,6 +175,7 @@ pub struct RunRecord {
 #[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
 struct RunRow {
     id: crate::types::RunId,
+    public_id: crate::types::Uuidv7,
     project_id: crate::types::ProjectId,
     trigger_event: crate::types::RunTriggerEvent,
     ref_name: crate::types::GitRefName,
@@ -198,6 +200,7 @@ impl RunRecord {
     fn from_row(row: RunRow) -> Result<Self, crate::Error> {
         let RunRow {
             id,
+            public_id,
             project_id,
             trigger_event,
             ref_name,
@@ -268,6 +271,7 @@ impl RunRecord {
         };
         Ok(Self {
             id,
+            public_id,
             project_id,
             trigger,
             ref_name,

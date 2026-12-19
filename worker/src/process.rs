@@ -70,12 +70,25 @@ impl Stopper {
         if let Some(cause) = self.cause {
             return cause;
         }
-        let shutdown = &self.shutdown;
         let deadline = self.deadline;
+        let cause = tokio::select! {
+            cause = self.wait_past_deadline() => cause,
+            () = tokio::time::sleep_until(deadline) => StopCause::TimedOut,
+        };
+        self.cause = Some(cause);
+        cause
+    }
+
+    pub async fn wait_past_deadline(&mut self) -> StopCause {
+        if let Some(cause) = self.cause
+            && cause != StopCause::TimedOut
+        {
+            return cause;
+        }
+        let shutdown = &self.shutdown;
         let keeper = &mut self.keeper;
         let cause = tokio::select! {
             () = shutdown.cancelled() => StopCause::Shutdown,
-            () = tokio::time::sleep_until(deadline) => StopCause::TimedOut,
             joined = async {
                 match keeper.as_mut() {
                     Some(handle) => handle.await,
@@ -92,6 +105,7 @@ impl Stopper {
                 }
             },
         };
+        assert_ne!(cause, StopCause::TimedOut, "only the deadline times a job out");
         self.cause = Some(cause);
         cause
     }

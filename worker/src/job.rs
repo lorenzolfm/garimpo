@@ -4,6 +4,7 @@ use tracing::Instrument as _;
 
 const ARTIFACT_UPLOAD_CHUNK_BYTES: usize = 65_536;
 const ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const STEP_ARTIFACTS_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
 const JUNIT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 const FUZZ_SUMMARY_JSON_BYTES_MAX: usize = 65_536;
 const CRASH_METADATA_JSON_BYTES_MAX: usize = 32_768;
@@ -3716,6 +3717,292 @@ async fn execute_nix_build(
     (ending, stats)
 }
 
+struct StepArtifactRules {
+    step_name: String,
+    uploads: Vec<crate::config::ArtifactUploadSpec>,
+    downloads: Vec<crate::config::ArtifactDownloadSpec>,
+}
+
+async fn back_off_artifact_download(
+    status: tonic::Status,
+    attempt: u32,
+    elapsed: std::time::Duration,
+) -> Result<(), tonic::Status> {
+    if status.code() == tonic::Code::NotFound {
+        return Err(status);
+    }
+    match complete_retry_action(&status, false, attempt, elapsed) {
+        CompleteRetryAction::RetryAfterBackoff(delay) => {
+            tracing::warn!(attempt, %status, "downloading step artifacts failed; retrying");
+            tokio::time::sleep(delay).await;
+            Ok(())
+        },
+        CompleteRetryAction::RetryWithoutStats | CompleteRetryAction::Stop => Err(status),
+    }
+}
+
+async fn list_upstream_step_artifacts(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    from: &crate::config::StepName,
+) -> Result<Vec<crate::proto::UpstreamJobArtifact>, tonic::Status> {
+    let started = tokio::time::Instant::now();
+    for attempt in 1..=REPORT_ATTEMPTS {
+        let mut request = tonic::Request::new(crate::proto::ListUpstreamArtifactsRequest {
+            job_id,
+            lease_id,
+            upstream_job_name: from.as_str().to_owned(),
+        });
+        request.set_timeout(crate::agent::RPC_TIMEOUT);
+        match client.clone().list_upstream_artifacts(request).await {
+            Ok(response) => return Ok(response.into_inner().artifacts),
+            Err(status) => back_off_artifact_download(status, attempt, started.elapsed()).await?,
+        }
+    }
+    unreachable!("list_upstream_step_artifacts terminates within REPORT_ATTEMPTS")
+}
+
+async fn download_upstream_step_artifact(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    listed: &crate::proto::UpstreamJobArtifact,
+) -> Result<Vec<u8>, tonic::Status> {
+    let started = tokio::time::Instant::now();
+    for attempt in 1..=REPORT_ATTEMPTS {
+        match stream_upstream_step_artifact(client, job_id, lease_id, listed).await {
+            Ok(payload) => return Ok(payload),
+            Err(status) => back_off_artifact_download(status, attempt, started.elapsed()).await?,
+        }
+    }
+    unreachable!("download_upstream_step_artifact terminates within REPORT_ATTEMPTS")
+}
+
+async fn stream_upstream_step_artifact(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    listed: &crate::proto::UpstreamJobArtifact,
+) -> Result<Vec<u8>, tonic::Status> {
+    let expected_len = usize::try_from(listed.size_bytes).unwrap_or(usize::MAX);
+    if expected_len > crate::step_artifacts::ARTIFACT_PAYLOAD_BYTES_MAX {
+        return Err(tonic::Status::invalid_argument("the artifact exceeds the payload limit"));
+    }
+    let mut request = tonic::Request::new(crate::proto::GetUpstreamArtifactRequest {
+        job_id,
+        lease_id,
+        artifact_uuid: listed.public_id.clone(),
+    });
+    request.set_timeout(ARTIFACT_UPLOAD_TIMEOUT);
+    let mut stream = client.clone().get_upstream_artifact(request).await?.into_inner();
+    let first = stream.message().await?.and_then(|frame| frame.payload);
+    if !matches!(
+        first,
+        Some(crate::proto::get_upstream_artifact_response::Payload::Artifact(ref artifact))
+            if artifact == listed
+    ) {
+        return Err(tonic::Status::data_loss("the stream must start with the listed artifact"));
+    }
+    let mut payload = Vec::with_capacity(expected_len);
+    while let Some(frame) = stream.message().await? {
+        let Some(crate::proto::get_upstream_artifact_response::Payload::Chunk(chunk)) =
+            frame.payload
+        else {
+            return Err(tonic::Status::data_loss("expected an artifact chunk"));
+        };
+        if chunk.is_empty() || chunk.len() > expected_len - payload.len() {
+            return Err(tonic::Status::data_loss("the chunks do not fit the artifact size"));
+        }
+        payload.extend_from_slice(&chunk);
+    }
+    if payload.len() != expected_len {
+        return Err(tonic::Status::data_loss("the artifact was truncated"));
+    }
+    if sha2::Sha256::digest(&payload).as_slice() != listed.sha256.as_slice() {
+        return Err(tonic::Status::data_loss("the artifact failed its SHA-256 check"));
+    }
+    Ok(payload)
+}
+
+async fn download_step_artifacts(
+    client: &crate::agent::Client,
+    job_id: i64,
+    lease_id: i64,
+    workspace: &std::path::Path,
+    downloads: &[crate::config::ArtifactDownloadSpec],
+    logs: &crate::upload::Sender,
+) -> Result<(), String> {
+    for download in downloads {
+        let from = &download.from;
+        let listed = list_upstream_step_artifacts(client, job_id, lease_id, from)
+            .await
+            .map_err(|status| format!("Could not list artifacts from step `{from}`: {status}."))?;
+        let mut matching = Vec::with_capacity(listed.len());
+        for artifact in listed {
+            let metadata =
+                crate::step_artifacts::StepArtifactMetadata::parse(&artifact.metadata_json)
+                    .map_err(|error| format!("Artifact `{}`: {error}.", artifact.relative_path))?;
+            if download
+                .name
+                .as_ref()
+                .is_none_or(|expected| metadata.artifact_name.as_deref() == Some(expected.as_str()))
+            {
+                matching.push((artifact, metadata));
+            }
+        }
+        if matching.is_empty() {
+            return Err(match download.name.as_ref() {
+                Some(name) => {
+                    format!("Required upstream artifact `{name}` from step `{from}` was not found.")
+                },
+                None => format!("Required upstream artifacts from step `{from}` were not found."),
+            });
+        }
+        for (artifact, metadata) in matching {
+            let path = &artifact.relative_path;
+            let payload = download_upstream_step_artifact(client, job_id, lease_id, &artifact)
+                .await
+                .map_err(|status| format!("Could not download artifact `{path}`: {status}."))?;
+            let size_bytes = payload.len();
+            let root = workspace.to_path_buf();
+            let target = download.path.clone();
+            let extracted = tokio::task::spawn_blocking(move || {
+                crate::step_artifacts::extract_downloaded_artifact(
+                    &root,
+                    target.as_ref().map(crate::config::ArtifactTargetPath::as_str),
+                    &metadata.content,
+                    &payload,
+                )
+            })
+            .await
+            .map_err(|error| format!("Extracting artifact `{path}` failed: {error}."))?
+            .map_err(|error| format!("Could not extract artifact `{path}`: {error}."))?;
+            logs.system(&format!(
+                "downloaded artifact `{path}` from step `{from}` ({size_bytes} bytes, \
+                 {extracted} file(s))"
+            ))
+            .await;
+        }
+    }
+    Ok(())
+}
+
+async fn upload_step_artifacts(
+    client: &crate::agent::Client,
+    job: &crate::proto::Job,
+    lease_id: i64,
+    workspace: &std::path::Path,
+    step_name: &str,
+    rules: Vec<crate::config::ArtifactUploadSpec>,
+    logs: &crate::upload::Sender,
+) -> Result<(), String> {
+    let root = workspace.to_path_buf();
+    let planned = tokio::task::spawn_blocking(move || {
+        crate::step_artifacts::plan_step_artifacts(&root, &rules)
+    })
+    .await
+    .map_err(|error| format!("Step artifact collection failed: {error}."))?
+    .map_err(|error| format!("Step artifact collection failed: {error}."))?;
+    if planned.is_empty() {
+        logs.system(&format!("no files matched artifact rules for step `{step_name}`")).await;
+    }
+    for artifact in planned {
+        let relative_path = artifact.relative_path(job.attempt);
+        let root = workspace.to_path_buf();
+        let step = step_name.to_owned();
+        let prepared = tokio::task::spawn_blocking(move || {
+            crate::step_artifacts::prepare_step_artifact(&root, &step, artifact)
+        })
+        .await
+        .map_err(|error| format!("Preparing artifact `{relative_path}` failed: {error}."))?
+        .map_err(|error| format!("Could not prepare artifact `{relative_path}`: {error}."))?;
+        let size_bytes = u64::try_from(prepared.payload.len())
+            .unwrap_or_else(|_| unreachable!("bounded payload fits in u64"));
+        let metadata = crate::proto::UploadJobArtifactMetadata {
+            job_id: job.id,
+            lease_id,
+            kind: Some(crate::proto::ArtifactKindInput {
+                kind: Some(crate::proto::artifact_kind_input::Kind::StepArtifact(())),
+            }),
+            relative_path: relative_path.clone(),
+            size_bytes,
+            sha256: prepared.sha256.to_vec(),
+            metadata_json: serde_json::json!(prepared.metadata).to_string(),
+            has_payload: true,
+        };
+        drop(
+            upload_job_artifact(client, metadata, Some(&prepared.payload)).await.map_err(
+                |status| format!("Could not upload artifact `{relative_path}`: {status}."),
+            )?,
+        );
+        logs.system(&format!("uploaded step artifact `{relative_path}` ({size_bytes} bytes)"))
+            .await;
+    }
+    Ok(())
+}
+
+fn step_artifact_rules_for(
+    ending: &Ending,
+    uploads: &[crate::config::ArtifactUploadSpec],
+) -> Vec<crate::config::ArtifactUploadSpec> {
+    let succeeded = match ending {
+        Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_)) => true,
+        Ending::Complete(
+            crate::proto::complete_job_request::Outcome::Failed(_)
+            | crate::proto::complete_job_request::Outcome::TimedOut(_)
+            | crate::proto::complete_job_request::Outcome::Crashed(_),
+        ) => false,
+        _ => return Vec::new(),
+    };
+    uploads
+        .iter()
+        .filter(|rule| match rule.when {
+            crate::config::StepWhenStatus::OnSuccess => succeeded,
+            crate::config::StepWhenStatus::OnFailure => !succeeded,
+            crate::config::StepWhenStatus::Always => true,
+        })
+        .cloned()
+        .collect()
+}
+
+async fn finish_step_artifacts(
+    upload: impl Future<Output = Result<(), String>>,
+    ending: Ending,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+) -> Ending {
+    let uploaded = tokio::select! {
+        biased;
+        cause = stopper.wait_past_deadline() => Err(Ending::Abandon(cause)),
+        uploaded = tokio::time::timeout(STEP_ARTIFACTS_UPLOAD_TIMEOUT, upload) => match uploaded {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(reason)) => Err(failed(None, reason)),
+            Err(_) => Err(failed(
+                None,
+                format!(
+                    "Stopped uploading step artifacts after {}.",
+                    elapsed_text(STEP_ARTIFACTS_UPLOAD_TIMEOUT)
+                ),
+            )),
+        },
+    };
+    let Err(upload_ending) = uploaded else {
+        return ending;
+    };
+    if let Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(ref failure)) =
+        upload_ending
+        && let Some(reason) = failure.summary_markdown.as_deref()
+    {
+        logs.system(reason).await;
+    }
+    let step_succeeded = matches!(
+        ending,
+        Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
+    );
+    if step_succeeded { upload_ending } else { ending }
+}
+
 async fn execute_step(
     context: &crate::agent::Context,
     runtime_env: &crate::secrets::WorkerRuntimeEnv,
@@ -3777,137 +4064,188 @@ async fn execute_step(
             None => FlakeObservation::Unknown,
         }
     };
-    let (argv, step_env, command_label, effective_timeout, junit_reports) = match target {
-        StepJobTarget::CiTomlStep(step_name) => {
-            let step_name = step_name.as_str();
-            let host_system = context.host.nix_system();
-            let config = match load_ci_config(&source, project, host_system) {
-                Ok(
-                    crate::config::ConfigLoadOutcome::FromFile(config)
-                    | crate::config::ConfigLoadOutcome::ZeroConfigFlake(config),
-                ) => config,
-                Ok(crate::config::ConfigLoadOutcome::NoConfig) => {
+    let (argv, step_env, command_label, effective_timeout, artifact_rules, junit_reports) =
+        match target {
+            StepJobTarget::CiTomlStep(step_name) => {
+                let step_name = step_name.as_str();
+                let host_system = context.host.nix_system();
+                let config = match load_ci_config(&source, project, host_system) {
+                    Ok(
+                        crate::config::ConfigLoadOutcome::FromFile(config)
+                        | crate::config::ConfigLoadOutcome::ZeroConfigFlake(config),
+                    ) => config,
+                    Ok(crate::config::ConfigLoadOutcome::NoConfig) => {
+                        return (
+                            failed(
+                                None,
+                                format!("ci.toml not found while loading step `{step_name}`."),
+                            ),
+                            stats,
+                        );
+                    },
+                    Err(error) => {
+                        return (
+                            failed(
+                                None,
+                                format!("Could not load ci.toml for `{step_name}`: {error}."),
+                            ),
+                            stats,
+                        );
+                    },
+                };
+                let Some(step_cfg) =
+                    config.steps.iter().find(|item| item.name.as_str() == step_name)
+                else {
                     return (
-                        failed(
-                            None,
-                            format!("ci.toml not found while loading step `{step_name}`."),
-                        ),
+                        failed(None, format!("Step `{step_name}` not found in ci.toml.")),
                         stats,
                     );
-                },
-                Err(error) => {
-                    return (
-                        failed(None, format!("Could not load ci.toml for `{step_name}`: {error}.")),
-                        stats,
-                    );
-                },
-            };
-            let Some(step_cfg) = config.steps.iter().find(|item| item.name.as_str() == step_name)
-            else {
-                return (failed(None, format!("Step `{step_name}` not found in ci.toml.")), stats);
-            };
-            if let Some(required_arch) = step_cfg.arch
-                && !required_arch.matches(host_system)
-            {
-                return (
-                    failed(
-                        None,
-                        format!(
-                            "Step `{step_name}` requires `{}` but worker host is `{host_system}`.",
-                            required_arch.as_str()
-                        ),
-                    ),
-                    stats,
-                );
-            }
-            if !step_cfg.secrets.is_empty() {
-                return (
-                    failed(
-                        None,
-                        format!(
-                            "Step `{step_name}` requests secrets, which garimpo-worker does not \
-                             provide to steps."
-                        ),
-                    ),
-                    stats,
-                );
-            }
-            let is_container = matches!(step_cfg.sandbox, crate::config::SandboxMode::Container(_));
-            if is_container {
-                let rendered = source.display().to_string();
-                if rendered.contains(':') || rendered.contains('\0') {
+                };
+                if let Some(required_arch) = step_cfg.arch
+                    && !required_arch.matches(host_system)
+                {
                     return (
                         failed(
                             None,
                             format!(
-                                "Workspace path `{rendered}` cannot be mounted into container."
+                                "Step `{step_name}` requires `{}` but worker host is \
+                                 `{host_system}`.",
+                                required_arch.as_str()
                             ),
                         ),
                         stats,
                     );
                 }
-            }
-            let step_timeout = context.options.job_timeout.min(step_cfg.timeout.as_duration());
-            stopper.tighten_deadline(tokio::time::Instant::now() + step_timeout);
+                if !step_cfg.secrets.is_empty() {
+                    return (
+                        failed(
+                            None,
+                            format!(
+                                "Step `{step_name}` requests secrets, which garimpo-worker does \
+                                 not provide to steps."
+                            ),
+                        ),
+                        stats,
+                    );
+                }
+                let is_container =
+                    matches!(step_cfg.sandbox, crate::config::SandboxMode::Container(_));
+                if is_container {
+                    let rendered = source.display().to_string();
+                    if rendered.contains(':') || rendered.contains('\0') {
+                        return (
+                            failed(
+                                None,
+                                format!(
+                                    "Workspace path `{rendered}` cannot be mounted into container."
+                                ),
+                            ),
+                            stats,
+                        );
+                    }
+                }
+                let step_timeout = context.options.job_timeout.min(step_cfg.timeout.as_duration());
+                stopper.tighten_deadline(tokio::time::Instant::now() + step_timeout);
 
-            let mut forwarded_env_keys: Vec<String> =
-                step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
-            if base_sha.is_some() {
-                forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
-            }
-            let mut step_exec =
-                crate::step::StepExecutorConfig::new(host_system, runtime_env.clone());
-            step_exec.nix_binary.clone_from(&context.options.nix_binary);
-            let invocation = crate::step::build_step_invocation(
-                step_cfg,
+                let mut forwarded_env_keys: Vec<String> =
+                    step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
+                if base_sha.is_some() {
+                    forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
+                }
+                let mut step_exec =
+                    crate::step::StepExecutorConfig::new(host_system, runtime_env.clone());
+                step_exec.nix_binary.clone_from(&context.options.nix_binary);
+                let invocation = crate::step::build_step_invocation(
+                    step_cfg,
+                    &source,
+                    &step_exec,
+                    &forwarded_env_keys,
+                );
+                let include_nix_vars = !is_container;
+                let mut scrubbed = crate::secrets::ScrubbedEnv::build(
+                    &step_exec.runtime_env,
+                    &scratch.join("home"),
+                    &scratch.join("tmp"),
+                    &step_cfg.env,
+                    &[],
+                    include_nix_vars,
+                );
+                if matches!(step_cfg.sandbox, crate::config::SandboxMode::ReadOnly) {
+                    scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
+                }
+                if !is_container {
+                    let cache = context.options.state_dir.join(crate::agent::CACHE_DIR);
+                    scrubbed.set_worker_var("XDG_CACHE_HOME", cache.to_string_lossy().into_owned());
+                }
+                if let Some(base) = base_sha {
+                    scrubbed.set_worker_var(BASE_SHA_ENV_KEY, base.to_owned());
+                }
+                let env: Vec<(String, String)> = scrubbed
+                    .vars()
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect();
+                let mut argv = Vec::with_capacity(1 + invocation.args.len());
+                argv.push(invocation.program);
+                argv.extend(invocation.args);
+                let artifact_rules =
+                    if step_cfg.artifacts.is_empty() && step_cfg.download_artifacts.is_empty() {
+                        None
+                    } else {
+                        Some(StepArtifactRules {
+                            step_name: step_name.to_owned(),
+                            uploads: step_cfg.artifacts.clone(),
+                            downloads: step_cfg.download_artifacts.clone(),
+                        })
+                    };
+                (
+                    argv,
+                    env,
+                    format!("step {step_name}"),
+                    step_timeout,
+                    artifact_rules,
+                    step_cfg.junit_reports.clone(),
+                )
+            },
+            StepJobTarget::Command(argv) => {
+                let mut env = base_env;
+                if let Some(base) = base_sha {
+                    env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
+                }
+                let label = argv.join(" ");
+                (argv, env, label, context.options.job_timeout, None, Vec::new())
+            },
+            StepJobTarget::DefaultCommand => {
+                let argv = context.options.command.clone();
+                let mut env = base_env;
+                if let Some(base) = base_sha {
+                    env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
+                }
+                let label = argv.join(" ");
+                (argv, env, label, context.options.job_timeout, None, Vec::new())
+            },
+        };
+
+    if let Some(rules) = &artifact_rules
+        && !rules.downloads.is_empty()
+    {
+        let downloaded = tokio::select! {
+            biased;
+            cause = stopper.wait() => return (stopped(cause, effective_timeout), stats),
+            downloaded = download_step_artifacts(
+                &context.client,
+                job.id,
+                lease_id,
                 &source,
-                &step_exec,
-                &forwarded_env_keys,
-            );
-            let include_nix_vars = !is_container;
-            let mut scrubbed = crate::secrets::ScrubbedEnv::build(
-                &step_exec.runtime_env,
-                &scratch.join("home"),
-                &scratch.join("tmp"),
-                &step_cfg.env,
-                &[],
-                include_nix_vars,
-            );
-            if matches!(step_cfg.sandbox, crate::config::SandboxMode::ReadOnly) {
-                scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
-            }
-            if !is_container {
-                let cache = context.options.state_dir.join(crate::agent::CACHE_DIR);
-                scrubbed.set_worker_var("XDG_CACHE_HOME", cache.to_string_lossy().into_owned());
-            }
-            if let Some(base) = base_sha {
-                scrubbed.set_worker_var(BASE_SHA_ENV_KEY, base.to_owned());
-            }
-            let env: Vec<(String, String)> =
-                scrubbed.vars().iter().map(|(key, value)| (key.clone(), value.clone())).collect();
-            let mut argv = Vec::with_capacity(1 + invocation.args.len());
-            argv.push(invocation.program);
-            argv.extend(invocation.args);
-            (argv, env, format!("step {step_name}"), step_timeout, step_cfg.junit_reports.clone())
-        },
-        StepJobTarget::Command(argv) => {
-            let mut env = base_env;
-            if let Some(base) = base_sha {
-                env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
-            }
-            let label = argv.join(" ");
-            (argv, env, label, context.options.job_timeout, Vec::new())
-        },
-        StepJobTarget::DefaultCommand => {
-            let argv = context.options.command.clone();
-            let mut env = base_env;
-            if let Some(base) = base_sha {
-                env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
-            }
-            let label = argv.join(" ");
-            (argv, env, label, context.options.job_timeout, Vec::new())
-        },
-    };
+                &rules.downloads,
+                logs,
+            ) => downloaded,
+        };
+        if let Err(reason) = downloaded {
+            logs.system(&reason).await;
+            return (failed(None, reason), stats);
+        }
+    }
 
     logs.system(&format!("running `{command_label}`")).await;
     let started = tokio::time::Instant::now();
@@ -3933,7 +4271,7 @@ async fn execute_step(
         }
     }
     let elapsed = elapsed_text(build_elapsed);
-    let ending = match end {
+    let mut ending = match end {
         crate::process::StepEnd::Exited { status, stdout_tail, stderr_tail }
             if status.success() =>
         {
@@ -3963,6 +4301,21 @@ async fn execute_step(
         },
         crate::process::StepEnd::Stopped(cause) => stopped(cause, effective_timeout),
     };
+    if let Some(rules) = &artifact_rules {
+        let uploads = step_artifact_rules_for(&ending, &rules.uploads);
+        if !uploads.is_empty() {
+            let upload = upload_step_artifacts(
+                &context.client,
+                job,
+                lease_id,
+                &source,
+                &rules.step_name,
+                uploads,
+                logs,
+            );
+            ending = finish_step_artifacts(upload, ending, logs, stopper).await;
+        }
+    }
     if matches!(
         ending,
         Ending::Complete(
@@ -5071,6 +5424,94 @@ mod tests {
             summary(&killed),
             ("failed", None, "`sleep 9` was killed by signal 9 after 0.5s.".to_owned())
         );
+    }
+
+    #[test]
+    fn step_artifact_rules_follow_the_step_outcome() {
+        let rules: Vec<crate::config::ArtifactUploadSpec> = [
+            crate::config::StepWhenStatus::OnSuccess,
+            crate::config::StepWhenStatus::OnFailure,
+            crate::config::StepWhenStatus::Always,
+        ]
+        .into_iter()
+        .map(|when| crate::config::ArtifactUploadSpec { name: None, paths: Vec::new(), when })
+        .collect();
+        let selected = |ending: &crate::job::Ending| -> Vec<crate::config::StepWhenStatus> {
+            crate::job::step_artifact_rules_for(ending, &rules)
+                .into_iter()
+                .map(|rule| rule.when)
+                .collect()
+        };
+        let success =
+            crate::job::exited(std::os::unix::process::ExitStatusExt::from_raw(0), "true", "1s");
+        let timeout = std::time::Duration::from_mins(1);
+        assert_eq!(
+            selected(&success),
+            [crate::config::StepWhenStatus::OnSuccess, crate::config::StepWhenStatus::Always,]
+        );
+        for failure in [
+            crate::job::failed(Some(1), String::new()),
+            crate::job::stopped(crate::process::StopCause::TimedOut, timeout),
+        ] {
+            assert_eq!(
+                selected(&failure),
+                [crate::config::StepWhenStatus::OnFailure, crate::config::StepWhenStatus::Always,]
+            );
+        }
+        for ending in [
+            crate::job::infra_failed(String::new()),
+            crate::job::stopped(crate::process::StopCause::Cancelled, timeout),
+        ] {
+            assert_eq!(selected(&ending), Vec::new());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn artifact_uploads_outlive_the_step_deadline_but_not_a_cancelled_lease() {
+        let (logs, _receiver) = crate::upload::channel();
+        let success =
+            || crate::job::exited(std::os::unix::process::ExitStatusExt::from_raw(0), "true", "1s");
+        let timed_out = || {
+            crate::job::stopped(
+                crate::process::StopCause::TimedOut,
+                std::time::Duration::from_mins(1),
+            )
+        };
+        let expired = |keeper| {
+            crate::process::Stopper::new(
+                tokio_util::sync::CancellationToken::new(),
+                tokio::time::Instant::now(),
+                keeper,
+            )
+        };
+
+        let mut stopper = expired(tokio::spawn(std::future::pending()));
+        assert_eq!(stopper.wait().await, crate::process::StopCause::TimedOut);
+        let slow = async {
+            tokio::time::sleep(std::time::Duration::from_mins(1)).await;
+            Ok(())
+        };
+        let kept = crate::job::finish_step_artifacts(slow, timed_out(), &logs, &mut stopper).await;
+        assert_eq!(kept, timed_out());
+
+        let hung = std::future::pending();
+        let late = crate::job::finish_step_artifacts(hung, success(), &logs, &mut stopper).await;
+        assert!(matches!(
+            late,
+            crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(_))
+        ));
+
+        for (ending, expected) in [
+            (success(), crate::job::Ending::Abandon(crate::process::StopCause::Cancelled)),
+            (timed_out(), timed_out()),
+        ] {
+            let keeper = tokio::spawn(async { crate::process::StopCause::Cancelled });
+            let mut stopper = expired(keeper);
+            let hung = std::future::pending();
+            let cancelled =
+                crate::job::finish_step_artifacts(hung, ending, &logs, &mut stopper).await;
+            assert_eq!(cancelled, expected);
+        }
     }
 
     #[test]
@@ -6226,6 +6667,7 @@ mod tests {
                 finished_at: None,
                 updated_at: None,
                 root_flake_has_x86_64_linux_checks,
+                public_id: None,
             }),
             lease_id,
             lease_expires_at: None,
@@ -6643,6 +7085,7 @@ mod tests {
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         let job = crate::proto::Job {
             id: 20,
@@ -7000,6 +7443,7 @@ mod tests {
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         let job = crate::proto::Job {
             id: 30,
@@ -7194,6 +7638,7 @@ command = \"true\"
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         assert!(crate::job::run_context_from_proto(&bad_run).is_err());
 
@@ -7708,6 +8153,7 @@ command = \"true\"
             updated_at: None,
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
         };
         let job = crate::proto::Job {
             id: 1,
