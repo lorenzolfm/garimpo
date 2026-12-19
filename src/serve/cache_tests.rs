@@ -1583,6 +1583,13 @@ async fn cache_upload_metrics_only_count_successful_transfers() {
                 assert_eq!(metric.unit(), "s");
                 for point in histogram.data_points() {
                     assert_eq!(point.count(), 1);
+                    assert_eq!(
+                        point.bounds().collect::<Vec<_>>(),
+                        [
+                            0.0001, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+                            7.5, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+                        ]
+                    );
                     assert_eq!(point.attributes().count(), 1);
                     let phase = point.attributes().next().unwrap();
                     assert_eq!(phase.key.as_str(), "upload.phase");
@@ -1596,6 +1603,8 @@ async fn cache_upload_metrics_only_count_successful_transfers() {
                 let point = histogram.data_points().next().unwrap();
                 assert_eq!(point.count(), 1);
                 assert_eq!(point.attributes().count(), 0);
+                let bounds = std::iter::successors(Some(65_536.0), |value| Some(value * 2.0));
+                assert!(point.bounds().eq(bounds.take(17)));
                 throughput = Some(point.sum());
             },
             _ => {},

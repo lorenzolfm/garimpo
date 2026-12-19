@@ -72,6 +72,17 @@ For completeness, the server also exports these infrastructure instruments:
 
 The existing `rpc.server.call.duration` histogram keeps its labels and finite buckets through
 10 seconds and adds 15, 30, 60 and 120 seconds. The HTTP histogram is unchanged.
+
+The queries below use the local `dev lgtm` names. For the Grafana dashboard backed by
+the Prometheus exporter with unit suffixes enabled, use these series instead and add
+`job="garimpo/garimpo"` to each selector to isolate the server.
+
+| Measurement | Series with unit suffixes |
+| --- | --- |
+| RPC latency | `rpc_server_call_duration_seconds_bucket` |
+| Upload phases | `garimpo_nar_upload_duration_seconds_bucket` |
+| Effective throughput | `garimpo_nar_upload_throughput_bytes_per_second_bucket` |
+
 For p99 RPC latency in seconds, including setup, authorization and publication, use
 
 ```promql

@@ -698,6 +698,8 @@ pub fn record_nar_upload(
     backpressure: std::time::Duration,
     writer: &crate::nix_cache::NarTimings,
 ) {
+    assert!(bytes > 0);
+    assert!(bytes <= crate::nix_cache::CACHE_NAR_BYTES_MAX);
     let metrics = instruments();
     for (phase, duration) in [
         ("transfer", transfer),
