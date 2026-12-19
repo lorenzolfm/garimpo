@@ -345,6 +345,7 @@ pub async fn check(
     let token = open_token(cipher, &sealed).map_err(Error::Open)?;
     let inspected = connector.inspect(Target { base_url: &sealed.base_url, token: &token }).await;
     let failure = inspected.as_ref().err().cloned();
+    let checked_token = sealed.token;
     let saved = pool
         .write(async move |connection| {
             let Some(locked) =
@@ -352,6 +353,12 @@ pub async fn check(
             else {
                 return Ok(None);
             };
+            let current =
+                database::queries::data_sources::get_sealed_connection(connection, public_id)
+                    .await?;
+            if current.is_none_or(|current| current.token != checked_token) {
+                return Ok(Some((view_in_tx(connection, locked).await?, None)));
+            }
             let source = match &inspected {
                 Ok(found) => {
                     database::queries::data_sources::save_feeds(
@@ -378,11 +385,11 @@ pub async fn check(
                     .await?
                 },
             };
-            view_in_tx(connection, source).await.map(Some)
+            Ok(Some((view_in_tx(connection, source).await?, failure.clone())))
         })
         .await?;
     Ok(match saved {
-        Some(view) => CheckOutcome::Checked { view: Box::new(view), failure },
+        Some((view, failure)) => CheckOutcome::Checked { view: Box::new(view), failure },
         None => CheckOutcome::NotFound,
     })
 }
@@ -484,11 +491,15 @@ fn services_of(
     slug: &database::types::ProjectSlug,
     values: &[String],
 ) -> Vec<database::types::observability::ObservabilityServiceName> {
-    values
+    let mut services: Vec<database::types::observability::ObservabilityServiceName> = values
         .iter()
         .filter(|value| matches_slug(slug.as_str(), value))
         .filter_map(|value| value.parse().ok())
-        .collect()
+        .collect();
+    services.sort();
+    services.dedup();
+    services.truncate(database::types::observability::OBSERVABILITY_SERVICE_NAMES_MAX);
+    services
 }
 
 pub async fn suggest_mapping(
@@ -771,7 +782,11 @@ mod tests {
             .iter()
             .map(database::types::observability::ObservabilityServiceName::as_str)
             .collect();
-        assert_eq!(names, ["elo", "elo-signet", "elo_web", "elo.api"]);
+        assert_eq!(names, ["elo", "elo-signet", "elo.api", "elo_web"]);
+
+        let max = database::types::observability::OBSERVABILITY_SERVICE_NAMES_MAX;
+        let many: Vec<String> = (0..=max).map(|index| format!("elo-{index}")).collect();
+        assert_eq!(super::services_of(&slug, &many).len(), max);
     }
 
     #[tokio::test]
@@ -885,6 +900,61 @@ mod tests {
             database::types::data_sources::DataSourceCheckOutcome::TokenRefused
         );
         assert_eq!(after.feeds, view.feeds);
+    }
+
+    struct ReplacedMeanwhile {
+        pool: database::Pool,
+        public_id: database::types::Uuidv7,
+    }
+
+    impl super::Connector for ReplacedMeanwhile {
+        fn inspect<'a>(&'a self, _: super::Target<'a>) -> super::Answer<'a, super::Inspection> {
+            Box::pin(async move {
+                let connector = crate::data_sources::testing::FakeConnector::answering([Ok(
+                    crate::data_sources::testing::inspection(&[("tempo", "tempo")]),
+                )]);
+                let request = super::UpdateRequest {
+                    public_id: self.public_id,
+                    name: "homelab".parse().unwrap(),
+                    enabled: true,
+                    token: Some(super::Token::parse("glsa_another").unwrap()),
+                };
+                let cipher = seal::testing::cipher();
+                let updated =
+                    super::update(&self.pool, &cipher, &connector, request).await.unwrap();
+                assert!(matches!(updated, super::UpdateOutcome::Updated(_)), "{updated:?}");
+                Err(super::Failure::TokenRefused)
+            })
+        }
+
+        fn label_values<'a>(
+            &'a self,
+            _: super::Target<'a>,
+            _: super::LabelQuery<'a>,
+        ) -> super::Answer<'a, Vec<String>> {
+            unreachable!("a check reads no labels")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_of_a_token_that_was_replaced_meanwhile_records_nothing() {
+        let (_test_database, pool, _client) = setup().await;
+        let cipher = seal::testing::cipher();
+        let view =
+            crate::data_sources::testing::connected(&pool, "homelab", &[("loki", "loki")]).await;
+        let public_id = view.source.public_id;
+        let connector = ReplacedMeanwhile { pool: pool.clone(), public_id };
+        let checked = within(4, super::check(&pool, &cipher, &connector, public_id)).await.unwrap();
+        let super::CheckOutcome::Checked { view: after, failure } = checked else {
+            panic!("expected a check");
+        };
+        assert_eq!(failure, None);
+        assert_eq!(
+            after.source.last_check_outcome,
+            database::types::data_sources::DataSourceCheckOutcome::Healthy
+        );
+        let feeds: Vec<&str> = after.feeds.iter().map(|feed| feed.uid.as_str()).collect();
+        assert_eq!(feeds, ["tempo"]);
     }
 
     #[tokio::test]

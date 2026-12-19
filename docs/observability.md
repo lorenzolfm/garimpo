@@ -114,4 +114,6 @@ Rules garimpo keeps:
 - The URL must use `https`. Plain `http` is an explicit choice for a private or in-cluster host,
   and garimpo refuses it when the name resolves to a public address.
 - A data source that probes use can't be disconnected. The error names the probes.
+- garimpo keeps at most 64 feeds of one Grafana: first those that probes use, then those it
+  already knows.
 - A datasource that disappears from Grafana is marked missing at the next check. Its probes stay.

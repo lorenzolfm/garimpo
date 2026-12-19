@@ -74,9 +74,10 @@ export const actions = {
     }
     try {
       const { source, failure } = await checkDataSource(session.token, publicId);
+      // A failed check is saved too. Only a successful action reloads the page's data.
       return failure === null
         ? { message: `${source.name} is healthy.` }
-        : fail(502, { problem: `${source.name}: ${failure}.` });
+        : { problem: `${source.name}: ${failure}.` };
     } catch (caught) {
       const { status, message } = dataSourcesProblem(caught);
       return fail(status, { problem: message });

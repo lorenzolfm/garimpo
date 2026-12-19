@@ -87,6 +87,12 @@ pub struct FoundFeed {
     pub feed_type: crate::types::data_sources::DataSourceFeedType,
 }
 
+impl FoundFeed {
+    fn is(&self, row: &DataSourceFeedRow) -> bool {
+        self.uid == row.uid && self.feed_type == row.feed_type
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct InsertDataSource {
     pub public_id: crate::types::Uuidv7,
@@ -352,48 +358,62 @@ pub async fn list_feed_users(
         .await
 }
 
+fn within_limit<'a>(
+    known: &[DataSourceFeedRow],
+    used: &[crate::types::DataSourceFeedId],
+    found: &'a [FoundFeed],
+) -> Vec<&'a FoundFeed> {
+    let mut kept: Vec<&FoundFeed> = found.iter().collect();
+    kept.sort_by_key(|feed| match known.iter().find(|row| feed.is(row)) {
+        Some(row) if used.contains(&row.id) => 0_u8,
+        Some(_) => 1,
+        None => 2,
+    });
+    kept.truncate(usize::from(FEEDS_PER_DATA_SOURCE_MAX));
+    kept
+}
+
 pub async fn save_feeds(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::DataSourceId,
     found: &[FoundFeed],
 ) -> Result<Vec<DataSourceFeedRow>, crate::Error> {
-    assert!((1..=usize::from(FEEDS_PER_DATA_SOURCE_MAX)).contains(&found.len()));
+    assert_ne!(found, []);
     let now = connection.now();
     let known: Vec<DataSourceFeedRow> = feeds_of(connection, id).await?;
-    let gone: Vec<crate::types::DataSourceFeedId> = known
-        .iter()
-        .filter(|row| {
-            !found.iter().any(|feed| feed.uid == row.uid && feed.feed_type == row.feed_type)
-        })
-        .map(|row| row.id)
-        .collect();
+    let known_ids: Vec<crate::types::DataSourceFeedId> = known.iter().map(|row| row.id).collect();
     let used: Vec<crate::types::DataSourceFeedId> = crate::schema::project_probes::table
-        .filter(crate::schema::project_probes::feed_id.eq_any(&gone))
+        .filter(crate::schema::project_probes::feed_id.eq_any(&known_ids))
         .select(crate::schema::project_probes::feed_id)
         .distinct()
         .load_up_to(connection, const { nonzero(FEEDS_LISTED_MAX) })
         .await?;
+    let kept = within_limit(&known, &used, found);
+    let (missing, unused): (Vec<_>, Vec<_>) = known
+        .iter()
+        .filter(|row| !kept.iter().any(|feed| feed.is(row)))
+        .map(|row| row.id)
+        .partition(|gone| used.contains(gone));
     diesel::delete(
         crate::schema::data_source_feeds::table
-            .filter(crate::schema::data_source_feeds::id.eq_any(&gone))
-            .filter(crate::schema::data_source_feeds::id.ne_all(&used)),
+            .filter(crate::schema::data_source_feeds::id.eq_any(&unused)),
     )
-    .execute_at_most(connection, gone.len())
+    .execute_at_most(connection, unused.len())
     .await?;
     diesel::update(
         crate::schema::data_source_feeds::table
-            .filter(crate::schema::data_source_feeds::id.eq_any(&used))
+            .filter(crate::schema::data_source_feeds::id.eq_any(&missing))
             .filter(crate::schema::data_source_feeds::missing_since.is_null()),
     )
     .set((
         crate::schema::data_source_feeds::missing_since.eq(now.get()),
         crate::schema::data_source_feeds::updated_at.eq(now.get()),
     ))
-    .execute_at_most(connection, used.len())
+    .execute_at_most(connection, missing.len())
     .await?;
 
-    for feed in found {
-        if known.iter().any(|row| used.contains(&row.id) && row.uid == feed.uid) {
+    for feed in &kept {
+        if known.iter().any(|row| missing.contains(&row.id) && row.uid == feed.uid) {
             continue;
         }
         diesel::insert_into(crate::schema::data_source_feeds::table)
@@ -425,7 +445,7 @@ pub async fn save_feeds(
             .await?;
     }
     let saved = feeds_of(connection, id).await?;
-    assert!(saved.iter().filter(|row| row.missing_since.is_none()).count() <= found.len());
+    assert!(saved.iter().filter(|row| row.missing_since.is_none()).count() <= kept.len());
     Ok(saved)
 }
 
@@ -561,6 +581,43 @@ mod tests {
         assert_eq!(third.len(), 1);
         assert_eq!((third[0].id, third[0].name.as_str()), (used, "Loki 2"));
         assert_eq!(third[0].missing_since, None);
+    }
+
+    #[tokio::test]
+    async fn feeds_over_the_limit_never_push_out_the_saved_ones() {
+        let (_test_database, pool, client) = setup().await;
+        let loki = crate::types::data_sources::DataSourceFeedType::Loki;
+        let save = async |source: crate::types::DataSourceId, feeds: &[super::FoundFeed]| {
+            crate::within(
+                crate::Budget::of(1),
+                pool.write(async |connection| super::save_feeds(connection, source, feeds).await),
+            )
+            .await
+            .unwrap()
+        };
+        let source = crate::within(
+            crate::Budget::of(1),
+            pool.write(async |connection| insert(connection, "homelab").await),
+        )
+        .await
+        .unwrap()
+        .id;
+        let saved = [found("y-saved", "Saved", loki), found("z-used", "Used", loki)];
+        let first = save(source, &saved).await;
+        let used = first.iter().find(|feed| feed.uid.as_str() == "z-used").unwrap().id;
+        probe_on(&client, used).await;
+
+        let max = usize::from(super::FEEDS_PER_DATA_SOURCE_MAX);
+        let mut grown: Vec<super::FoundFeed> =
+            (0..max).map(|index| found(&format!("a-{index}"), "New", loki)).collect();
+        grown.extend(saved);
+        let second = save(source, &grown).await;
+
+        assert_eq!(second.len(), max);
+        assert!(second.iter().all(|feed| feed.missing_since.is_none()));
+        for feed in &first {
+            assert!(second.contains(feed), "{feed:?}");
+        }
     }
 
     #[tokio::test]

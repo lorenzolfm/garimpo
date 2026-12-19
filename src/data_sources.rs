@@ -55,6 +55,15 @@ impl GrafanaConnector {
         if feeds.is_empty() {
             return Err(features::data_sources::Failure::NoUsableFeed);
         }
+        let kept_max = usize::from(database::queries::data_sources::FEEDS_PER_DATA_SOURCE_MAX);
+        if feeds.len() > kept_max {
+            tracing::warn!(
+                base_url = target.base_url.as_str(),
+                found = feeds.len(),
+                kept_max,
+                "a Grafana has more feeds than garimpo keeps"
+            );
+        }
         let token_access = match grafana.token_reach().await {
             Ok(sentinel::sources::TokenReach::ReadsOnly) => {
                 database::types::data_sources::DataSourceTokenAccess::Viewer
@@ -158,7 +167,6 @@ fn usable_feeds(
             let name = found.name.parse().or_else(|_| found.uid.parse()).ok()?;
             Some(database::queries::data_sources::FoundFeed { uid, name, feed_type })
         })
-        .take(usize::from(database::queries::data_sources::FEEDS_PER_DATA_SOURCE_MAX))
         .collect()
 }
 
@@ -209,6 +217,10 @@ fn token_failure(error: &crate::sentinel::grafana::Error) -> features::data_sour
             }
         },
         crate::sentinel::grafana::Error::Http(error) => unreachable_because(error),
+        crate::sentinel::grafana::Error::Source(
+            error @ (sentinel::sources::SourceError::TooMany { .. }
+            | sentinel::sources::SourceError::TooLarge { .. }),
+        ) => unreachable_because(error),
         crate::sentinel::grafana::Error::Source(_) | crate::sentinel::grafana::Error::Time(_) => {
             features::data_sources::Failure::NotGrafana
         },
@@ -454,6 +466,20 @@ mod tests {
             panic!("expected an unreachable Grafana, got {failure:?}");
         };
         assert!(reason.contains("exceeded"), "{reason}");
+
+        let listed = serde_json::json!({"uid": "a", "type": "loki"});
+        let listed = vec![listed; sentinel::sources::DATASOURCES_MAX + 1];
+        let listed = serde_json::to_string(&listed).unwrap();
+        let grafana = FakeGrafana::answering(move |target| match target {
+            "/api/datasources" => (200, listed.clone()),
+            _ => healthy(target),
+        })
+        .await;
+        let failure = inspect(&grafana.url).await.unwrap_err();
+        let features::data_sources::Failure::Unreachable { reason } = failure else {
+            panic!("expected an unreachable Grafana, got {failure:?}");
+        };
+        assert!(reason.contains("datasources"), "{reason}");
     }
 
     #[tokio::test]

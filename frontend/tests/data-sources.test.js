@@ -219,10 +219,9 @@ describe("/data-sources", () => {
   it("shows what a check found", async () => {
     sources = [source()];
     checkFailure = "Grafana is unreachable";
-    assert.match(
-      (await submit("check", { publicId: sourceId })).body,
-      /homelab: Grafana is unreachable\./,
-    );
+    const checked = await submit("check", { publicId: sourceId });
+    assert.equal(checked.status, 200, "a failed action leaves the old outcome on the page");
+    assert.match(checked.body, /homelab: Grafana is unreachable\./);
   });
 
   it("replaces a token only when one is given", async () => {
