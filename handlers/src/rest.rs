@@ -423,6 +423,9 @@ mod tests {
             grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
+            webhook_trusted_senders: std::sync::Arc::new(
+                features::github::TrustedSenders::default_owner(),
+            ),
         };
         let router = crate::rest::router(state, draining);
         let readyz =

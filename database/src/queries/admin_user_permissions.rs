@@ -64,6 +64,9 @@ pub enum PermissionMethod {
     ControlSweepInsights,
     ControlHandoffInsight,
     ControlDismissInsight,
+    ControlListWebhookDeliveries,
+    ControlGetWebhookDelivery,
+    ControlReplayWebhookDelivery,
     ProjectsUpsertDomainProject,
     ProjectsSyncProjectConfig,
     ProjectsListDomainProjects,
@@ -85,7 +88,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 49] = [
+    pub const ALL: [Self; 52] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -117,6 +120,9 @@ impl PermissionMethod {
         Self::ControlSweepInsights,
         Self::ControlHandoffInsight,
         Self::ControlDismissInsight,
+        Self::ControlListWebhookDeliveries,
+        Self::ControlGetWebhookDelivery,
+        Self::ControlReplayWebhookDelivery,
         Self::ProjectsUpsertDomainProject,
         Self::ProjectsSyncProjectConfig,
         Self::ProjectsListDomainProjects,
@@ -171,6 +177,9 @@ impl PermissionMethod {
             Self::ControlSweepInsights => "ControlService/SweepInsights",
             Self::ControlHandoffInsight => "ControlService/HandoffInsight",
             Self::ControlDismissInsight => "ControlService/DismissInsight",
+            Self::ControlListWebhookDeliveries => "ControlService/ListWebhookDeliveries",
+            Self::ControlGetWebhookDelivery => "ControlService/GetWebhookDelivery",
+            Self::ControlReplayWebhookDelivery => "ControlService/ReplayWebhookDelivery",
             Self::ProjectsUpsertDomainProject => "ProjectsService/UpsertDomainProject",
             Self::ProjectsSyncProjectConfig => "ProjectsService/SyncProjectConfig",
             Self::ProjectsListDomainProjects => "ProjectsService/ListDomainProjects",
@@ -228,6 +237,13 @@ impl PermissionMethod {
             Self::ControlSweepInsights => "/garimpo.v1.ControlService/SweepInsights",
             Self::ControlHandoffInsight => "/garimpo.v1.ControlService/HandoffInsight",
             Self::ControlDismissInsight => "/garimpo.v1.ControlService/DismissInsight",
+            Self::ControlListWebhookDeliveries => {
+                "/garimpo.v1.ControlService/ListWebhookDeliveries"
+            },
+            Self::ControlGetWebhookDelivery => "/garimpo.v1.ControlService/GetWebhookDelivery",
+            Self::ControlReplayWebhookDelivery => {
+                "/garimpo.v1.ControlService/ReplayWebhookDelivery"
+            },
             Self::ProjectsUpsertDomainProject => "/garimpo.v1.ProjectsService/UpsertDomainProject",
             Self::ProjectsSyncProjectConfig => "/garimpo.v1.ProjectsService/SyncProjectConfig",
             Self::ProjectsListDomainProjects => "/garimpo.v1.ProjectsService/ListDomainProjects",

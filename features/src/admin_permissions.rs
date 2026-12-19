@@ -228,6 +228,18 @@ impl Permission {
     pub const CONTROL_DISMISS_INSIGHT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlDismissInsight);
 
+    pub const CONTROL_LIST_WEBHOOK_DELIVERIES: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlListWebhookDeliveries,
+    );
+
+    pub const CONTROL_GET_WEBHOOK_DELIVERY: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlGetWebhookDelivery,
+    );
+
+    pub const CONTROL_REPLAY_WEBHOOK_DELIVERY: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::ControlReplayWebhookDelivery,
+    );
+
     pub const PROJECTS_UPSERT_DOMAIN_PROJECT: Self = Self(
         database::queries::admin_user_permissions::PermissionMethod::ProjectsUpsertDomainProject,
     );
@@ -286,7 +298,7 @@ impl Permission {
     pub const RUNS_GET_MUTATION_REPORT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetMutationReport);
 
-    pub const CONTROL_PLANE: [Self; 44] = [
+    pub const CONTROL_PLANE: [Self; 47] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
@@ -313,6 +325,9 @@ impl Permission {
         Self::CONTROL_SWEEP_INSIGHTS,
         Self::CONTROL_HANDOFF_INSIGHT,
         Self::CONTROL_DISMISS_INSIGHT,
+        Self::CONTROL_LIST_WEBHOOK_DELIVERIES,
+        Self::CONTROL_GET_WEBHOOK_DELIVERY,
+        Self::CONTROL_REPLAY_WEBHOOK_DELIVERY,
         Self::PROJECTS_UPSERT_DOMAIN_PROJECT,
         Self::PROJECTS_SYNC_PROJECT_CONFIG,
         Self::PROJECTS_LIST_DOMAIN_PROJECTS,
