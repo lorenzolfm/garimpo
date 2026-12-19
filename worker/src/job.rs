@@ -3671,6 +3671,7 @@ async fn execute_nix_build(
 async fn execute_step(
     context: &crate::agent::Context,
     runtime_env: &crate::secrets::WorkerRuntimeEnv,
+    lease_id: i64,
     clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
     run: &crate::proto::Run,
@@ -3728,7 +3729,7 @@ async fn execute_step(
             None => FlakeObservation::Unknown,
         }
     };
-    let (argv, step_env, command_label, effective_timeout) = match target {
+    let (argv, step_env, command_label, effective_timeout, junit_reports) = match target {
         StepJobTarget::CiTomlStep(step_name) => {
             let step_name = step_name.as_str();
             let host_system = context.host.nix_system();
@@ -3839,7 +3840,7 @@ async fn execute_step(
             let mut argv = Vec::with_capacity(1 + invocation.args.len());
             argv.push(invocation.program);
             argv.extend(invocation.args);
-            (argv, env, format!("step {step_name}"), step_timeout)
+            (argv, env, format!("step {step_name}"), step_timeout, step_cfg.junit_reports.clone())
         },
         StepJobTarget::Command(argv) => {
             let mut env = base_env;
@@ -3847,7 +3848,7 @@ async fn execute_step(
                 env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
             }
             let label = argv.join(" ");
-            (argv, env, label, context.options.job_timeout)
+            (argv, env, label, context.options.job_timeout, Vec::new())
         },
         StepJobTarget::DefaultCommand => {
             let argv = context.options.command.clone();
@@ -3856,7 +3857,7 @@ async fn execute_step(
                 env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
             }
             let label = argv.join(" ");
-            (argv, env, label, context.options.job_timeout)
+            (argv, env, label, context.options.job_timeout, Vec::new())
         },
     };
 
@@ -3874,6 +3875,13 @@ async fn execute_step(
     let build_elapsed = started.elapsed();
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
+    }
+    if !junit_reports.is_empty()
+        && matches!(end, crate::process::StepEnd::Exited { .. })
+        && job.id > 0
+        && lease_id > 0
+    {
+        upload_step_junit_reports(context, job, lease_id, &source, &junit_reports, logs).await;
     }
     let elapsed = elapsed_text(build_elapsed);
     let ending = match end {
@@ -3941,6 +3949,45 @@ fn annotations_summary_json_from_tails(
     combined.push_str(&String::from_utf8_lossy(stderr_lines));
     let annotations = crate::annotations::extract_annotations(&combined, masker);
     crate::annotations::build_annotations_summary_json(&annotations)
+}
+
+async fn upload_step_junit_reports(
+    context: &crate::agent::Context,
+    job: &crate::proto::Job,
+    lease_id: i64,
+    workspace_root: &std::path::Path,
+    patterns: &[crate::config::JunitReportPattern],
+    logs: &crate::upload::Sender,
+) {
+    let collection = crate::junit::collect_junit_files(workspace_root, patterns);
+    for warning in &collection.warnings {
+        logs.system(&format!("junit: {warning}")).await;
+    }
+    for file in &collection.files {
+        let metadata_json = serde_json::json!({
+            "attempt": job.attempt,
+            "source_path": file.relative_path,
+        })
+        .to_string();
+        let upload = crate::proto::UploadJobArtifactMetadata {
+            job_id: job.id,
+            lease_id,
+            kind: Some(crate::proto::ArtifactKindInput {
+                kind: Some(crate::proto::artifact_kind_input::Kind::JunitReport(())),
+            }),
+            relative_path: format!("junit/attempt-{}/{}", job.attempt, file.relative_path),
+            size_bytes: u64::try_from(file.bytes.len()).unwrap_or(u64::MAX),
+            sha256: file.sha256.to_vec(),
+            metadata_json,
+            has_payload: true,
+        };
+        if let Err(error) =
+            upload_job_artifact(&context.client, upload, Some(file.bytes.as_slice())).await
+        {
+            logs.system(&format!("junit: failed to upload `{}`: {error}", file.relative_path))
+                .await;
+        }
+    }
 }
 
 async fn read_probe_output(stdout: tokio::process::ChildStdout) -> Option<bool> {
@@ -4183,6 +4230,7 @@ async fn execute(
             execute_step(
                 context,
                 &runtime_env,
+                assignment.lease_id,
                 clone_token,
                 job,
                 run,
