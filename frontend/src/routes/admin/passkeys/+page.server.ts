@@ -13,16 +13,18 @@ import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ locals }) => {
-  const { token } = requireAuthenticatedSession(locals);
+  const { token, totpEnabled } = requireAuthenticatedSession(locals);
 
   try {
     const passkeys = await listPasskeys(token);
     return {
+      totpEnabled,
       passkeys: { ok: true as const, items: passkeys },
     };
   } catch (caught) {
     const info = describeGrpcError(caught);
     return {
+      totpEnabled,
       passkeys: { ok: false as const, message: info.message },
     };
   }

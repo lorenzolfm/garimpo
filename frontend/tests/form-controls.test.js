@@ -98,7 +98,7 @@ describe("accessible form controls", () => {
   it("renders accessible native controls on /admin/password without outline-none", () => {
     const { body } = render(passwordPage, {
       props: {
-        data: { pageTitle: "Change Password", mustChangePassword: false },
+        data: { pageTitle: "Change Password", mustChangePassword: false, totpEnabled: true },
         form: null,
       },
     });
@@ -116,23 +116,36 @@ describe("accessible form controls", () => {
   });
 
   it("renders accessible native controls on /admin/totp without outline-none", () => {
-    const { body } = render(totpPage, {
+    const enroll = render(totpPage, {
       props: {
+        data: { totpEnabled: false },
         form: { enrollment: { secret: "TEST", otpauthUri: "otpauth://totp/test" } },
       },
     });
 
-    assert.doesNotMatch(body, /outline-none/);
-    assert.match(body, /<label for="confirmPassword"/);
-    assert.match(findControl(body, "input", "confirmPassword"), /name="password"/);
-    assert.match(body, /<label for="totpCode"/);
-    const code = findControl(body, "input", "totpCode");
+    assert.doesNotMatch(enroll.body, /outline-none/);
+    assert.match(enroll.body, /<label for="confirmPassword"/);
+    assert.match(findControl(enroll.body, "input", "confirmPassword"), /name="password"/);
+    assert.match(enroll.body, /<label for="totpCode"/);
+    const code = findControl(enroll.body, "input", "totpCode");
     assert.match(code, /inputmode="numeric"/);
     assert.match(code, /autocomplete="one-time-code"/);
-    assert.match(body, /<label for="removePassword"/);
-    assert.match(findControl(body, "input", "removePassword"), /name="password"/);
-    assert.match(findControl(body, "select", "removeSecondFactorKind"), /name="secondFactorKind"/);
-    const removeCode = findControl(body, "input", "removeSecondFactorCode");
+
+    const remove = render(totpPage, {
+      props: {
+        data: { totpEnabled: true },
+        form: null,
+      },
+    });
+
+    assert.doesNotMatch(remove.body, /outline-none/);
+    assert.match(remove.body, /<label for="removePassword"/);
+    assert.match(findControl(remove.body, "input", "removePassword"), /name="password"/);
+    assert.match(
+      findControl(remove.body, "select", "removeSecondFactorKind"),
+      /name="secondFactorKind"/,
+    );
+    const removeCode = findControl(remove.body, "input", "removeSecondFactorCode");
     assert.match(removeCode, /name="secondFactorCode"/);
     assert.match(removeCode, /font-mono/);
   });
@@ -142,6 +155,7 @@ describe("accessible form controls", () => {
       props: {
         data: {
           pageTitle: "Passkeys",
+          totpEnabled: true,
           passkeys: {
             ok: true,
             items: [

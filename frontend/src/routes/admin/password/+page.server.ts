@@ -12,8 +12,14 @@ import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ locals }) => {
   const session = requireAnySession(locals);
+  if (session.status === "must_change_password") {
+    return {
+      mustChangePassword: true,
+    };
+  }
   return {
-    mustChangePassword: session.status === "must_change_password",
+    mustChangePassword: false,
+    totpEnabled: session.totpEnabled,
   };
 };
 

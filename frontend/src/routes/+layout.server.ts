@@ -8,7 +8,11 @@ function adminView(session: App.AdminSession | null): App.AdminView | null {
   if (session.status === "must_change_password") {
     return { status: "must_change_password" };
   }
-  return { status: "authenticated", publicId: session.publicId };
+  return {
+    status: "authenticated",
+    publicId: session.publicId,
+    totpEnabled: session.totpEnabled,
+  };
 }
 
 export const load: LayoutServerLoad = async ({ locals }) => {

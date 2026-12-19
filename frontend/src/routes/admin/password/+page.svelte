@@ -12,14 +12,16 @@
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
 
-  let secondFactorKind = $state<"none" | "totp" | "recovery">("none");
+  const totpEnabled = $derived(
+    !data.mustChangePassword &&
+      Boolean(
+        data.totpEnabled ?? (data.admin?.status === "authenticated" && data.admin.totpEnabled),
+      ),
+  );
+  let secondFactorKind = $derived<"totp" | "recovery">(
+    form?.secondFactorKind === "recovery" ? "recovery" : "totp",
+  );
   let submitting = $state(false);
-
-  $effect(() => {
-    if (form?.secondFactorKind) {
-      secondFactorKind = form.secondFactorKind;
-    }
-  });
 </script>
 
 <div class="mx-auto max-w-xl space-y-6">
@@ -87,34 +89,31 @@
         />
       </FormField>
 
-      {#if !data.mustChangePassword}
+      {#if totpEnabled}
         <div class="space-y-2 border-t border-border-subtle pt-4">
-          <FormField for="secondFactorKind" label="Second Factor (required if TOTP is enabled)">
+          <FormField for="secondFactorKind" label="Second Factor">
             <Select id="secondFactorKind" name="secondFactorKind" bind:value={secondFactorKind}>
-              <option value="none">None</option>
               <option value="totp">Authenticator code (TOTP)</option>
               <option value="recovery">One-time recovery code</option>
             </Select>
           </FormField>
 
-          {#if secondFactorKind !== "none"}
-            <FormField
-              for="secondFactorCode"
-              label={secondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
-              class="pt-1"
-            >
-              <TextInput
-                id="secondFactorCode"
-                name="secondFactorCode"
-                type="text"
-                required
-                mono
-                autocomplete={secondFactorKind === "totp" ? "one-time-code" : "off"}
-                inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
-                placeholder={secondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
-              />
-            </FormField>
-          {/if}
+          <FormField
+            for="secondFactorCode"
+            label={secondFactorKind === "totp" ? "6-digit TOTP code" : "Recovery code"}
+            class="pt-1"
+          >
+            <TextInput
+              id="secondFactorCode"
+              name="secondFactorCode"
+              type="text"
+              required
+              mono
+              autocomplete={secondFactorKind === "totp" ? "one-time-code" : "off"}
+              inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
+              placeholder={secondFactorKind === "totp" ? "123456" : "XXXX-XXXX-XXXX-XXXX"}
+            />
+          </FormField>
         </div>
       {:else}
         <input type="hidden" name="secondFactorKind" value="none" />
