@@ -16,6 +16,7 @@
   } from "$lib/components/ui";
   import { formatTimestamp } from "$lib/format";
   import {
+    CHANNEL_NAME_MAX_LENGTH,
     TRIGGER_EVENT_OPTIONS,
     formatSubscribedEvents,
     type NotificationChannelKindView,
@@ -115,6 +116,14 @@
     { value: "telegram", label: "Telegram bot" },
     { value: "webhook", label: "Generic HTTP webhook" },
   ];
+
+  const panelKind = $derived(panel.mode === "create" ? panel.kind : "telegram");
+
+  function selectKind(kind: NotificationChannelKindView) {
+    if (panel.mode === "create") {
+      panel = { ...panel, kind };
+    }
+  }
 
   function openCreateForm() {
     panel = {
@@ -325,12 +334,17 @@
               value={panel.name}
               placeholder="release-alerts"
               required
-              maxlength={64}
+              maxlength={CHANNEL_NAME_MAX_LENGTH}
             />
           </FormField>
 
           {#if panel.mode === "create"}
-            <SelectInput id="notify-kind" name="kind" label="Channel type" bind:value={panel.kind}>
+            <SelectInput
+              id="notify-kind"
+              name="kind"
+              label="Channel type"
+              bind:value={() => panelKind, selectKind}
+            >
               {#each kindOptions as option (option.value)}
                 <option value={option.value}>{option.label}</option>
               {/each}

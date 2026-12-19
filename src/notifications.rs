@@ -16,8 +16,16 @@ const CA_BUNDLE_CANDIDATES: &[&str] = &[
 ];
 const USER_AGENT: &str = "garimpo";
 
+const TELEGRAM_TEXT_CHARS_MAX: usize = 4_096;
+const TELEGRAM_JOBS_CHARS_MAX: usize = 1_000;
+const TELEGRAM_FRAME_CHARS_MAX: usize = 2_000;
+
+const _: () = assert!(
+    DELIVERY_TIMEOUT.as_millis() * 2 <= database::queries::outbox::HANDLING_MAX.as_millis(),
+    "recording a delivery that timed out still fits in the outbox's handling time"
+);
 const _: () =
-    assert!(DELIVERY_TIMEOUT.as_millis() < database::queries::outbox::HANDLING_MAX.as_millis());
+    assert!(TELEGRAM_FRAME_CHARS_MAX + 2 * TELEGRAM_JOBS_CHARS_MAX <= TELEGRAM_TEXT_CHARS_MAX);
 const _: () = assert!(RESPONSE_BODY_MAX_BYTES > 0);
 const _: () = assert!(ERROR_SNIPPET_MAX_BYTES > 0);
 
@@ -74,48 +82,83 @@ impl Client {
         Self { tls, telegram_api_base, details_base_url, allow_insecure_http_for_tests: true }
     }
 
-    async fn resolve_and_validate_webhook(
-        &self,
-        url: &str,
-    ) -> Result<
-        (features::notifications::ParsedWebhookUrl, std::net::SocketAddr),
-        features::notifications::NotificationValidationError,
-    > {
-        let parsed = features::notifications::parse_webhook_url(url)?;
-        let addrs = tokio::time::timeout(
-            DELIVERY_TIMEOUT,
-            tokio::net::lookup_host((parsed.host.as_str(), parsed.port)),
-        )
-        .await
-        .map_err(|_| {
-            features::notifications::NotificationValidationError::InvalidUrl(
-                "DNS resolution timed out",
-            )
-        })?
-        .map_err(|_| {
-            features::notifications::NotificationValidationError::InvalidUrl(
-                "DNS resolution failed",
-            )
-        })?;
-        let mut first = None;
+    async fn webhook_destination(&self, url: &str) -> Result<Destination, DestinationError> {
+        #[cfg(test)]
+        if self.allow_insecure_http_for_tests
+            && let Some(rest) = url.strip_prefix("http://")
+        {
+            let (authority, path) = rest.split_once('/').unwrap();
+            return Ok(Destination {
+                addr: authority.parse().unwrap(),
+                tls_name: None,
+                host_header: authority.to_owned(),
+                path_and_query: format!("/{path}"),
+            });
+        }
+        let parsed =
+            features::notifications::parse_webhook_url(url).map_err(DestinationError::Invalid)?;
+        let tls_name =
+            rustls_pki_types::ServerName::try_from(parsed.host.clone()).map_err(|_| {
+                DestinationError::Invalid(
+                    features::notifications::NotificationValidationError::InvalidUrl(
+                        "invalid hostname",
+                    ),
+                )
+            })?;
+        if http::Uri::try_from(parsed.path_and_query.as_str()).is_err() {
+            return Err(DestinationError::Invalid(
+                features::notifications::NotificationValidationError::InvalidUrl(
+                    "invalid path or query",
+                ),
+            ));
+        }
+        let addrs = tokio::net::lookup_host((parsed.host.as_str(), parsed.port))
+            .await
+            .map_err(|_| DestinationError::Unresolved("DNS resolution failed"))?;
+        let mut selected = None;
         for addr in addrs {
             if features::notifications::is_forbidden_ip(addr.ip()) {
-                return Err(
+                return Err(DestinationError::Invalid(
                     features::notifications::NotificationValidationError::ForbiddenAddress(
                         "resolved IP address is in a blocked private, loopback, or metadata range",
                     ),
-                );
+                ));
             }
-            if first.is_none() {
-                first = Some(addr);
-            }
+            selected = selected.or(Some(addr));
         }
-        let Some(selected) = first else {
-            return Err(features::notifications::NotificationValidationError::InvalidUrl(
-                "hostname did not resolve to any IP address",
-            ));
+        let Some(addr) = selected else {
+            return Err(DestinationError::Unresolved("hostname did not resolve to any IP address"));
         };
-        Ok((parsed, selected))
+        Ok(Destination {
+            addr,
+            tls_name: Some(tls_name),
+            host_header: parsed.host_header,
+            path_and_query: parsed.path_and_query,
+        })
+    }
+
+    async fn telegram_destination(&self, bot_token: &str) -> Result<Destination, DestinationError> {
+        let connect_authority = self.telegram_api_base.connect_authority();
+        let addr = tokio::net::lookup_host(connect_authority.as_str())
+            .await
+            .map_err(|_| DestinationError::Unresolved("Telegram API DNS lookup failed"))?
+            .next()
+            .ok_or(DestinationError::Unresolved("Telegram API DNS returned no addresses"))?;
+        let tls_name = self.telegram_api_base.is_https().then(|| {
+            let host = connect_authority
+                .rsplit_once(':')
+                .map_or(connect_authority.as_str(), |(host, _)| host)
+                .trim_start_matches('[')
+                .trim_end_matches(']');
+            rustls_pki_types::ServerName::try_from(host.to_owned())
+                .unwrap_or_else(|error| unreachable!("an ApiBaseUrl has a TLS name: {error}"))
+        });
+        Ok(Destination {
+            addr,
+            tls_name,
+            host_header: self.telegram_api_base.host_header().to_owned(),
+            path_and_query: format!("/bot{bot_token}/sendMessage"),
+        })
     }
 
     async fn send_telegram(
@@ -123,96 +166,35 @@ impl Client {
         bot_token: &str,
         chat_id: &database::types::notifications::TelegramChatId,
         payload: &features::notifications::DeliveryPayload,
+        deadline: tokio::time::Instant,
     ) -> features::notifications::DeliveryResult {
-        let text = format_telegram_html(payload, self.details_base_url.as_deref());
-        let body = match serde_json::to_vec(&serde_json::json!({
+        let body = serde_json::json!({
             "chat_id": chat_id.as_str(),
-            "text": text,
+            "text": format_telegram_html(payload, self.details_base_url.as_deref()),
             "parse_mode": "HTML",
             "disable_web_page_preview": true,
-        })) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return features::notifications::DeliveryResult::PermanentFailure {
-                    http_status: None,
-                    message: format!("failed to encode Telegram payload: {error}"),
-                };
-            },
-        };
-        let path = format!("/bot{bot_token}/sendMessage");
-        let full_path = path;
-        let connect_authority = self.telegram_api_base.connect_authority();
-        let host_header = self.telegram_api_base.host_header().to_owned();
-        let is_https = self.telegram_api_base.is_https();
-        let resolved = match tokio::time::timeout(
-            DELIVERY_TIMEOUT,
-            tokio::net::lookup_host(connect_authority.as_str()),
-        )
-        .await
-        {
-            Ok(Ok(mut addrs)) => match addrs.next() {
-                Some(addr) => addr,
-                None => {
-                    return features::notifications::DeliveryResult::TransientFailure {
-                        http_status: None,
-                        message: "Telegram API DNS returned no addresses".to_owned(),
-                    };
-                },
-            },
-            Ok(Err(error)) => {
-                return features::notifications::DeliveryResult::TransientFailure {
-                    http_status: None,
-                    message: format!("Telegram API DNS lookup failed: {error}"),
-                };
-            },
-            Err(_) => {
-                return features::notifications::DeliveryResult::TransientFailure {
-                    http_status: None,
-                    message: "Telegram API DNS lookup timed out".to_owned(),
-                };
-            },
-        };
-        let server_host = connect_authority
-            .rsplit_once(':')
-            .map_or(connect_authority.as_str(), |(host, _)| host)
-            .trim_start_matches('[')
-            .trim_end_matches(']');
-        let response = post_json(
-            &self.tls,
-            resolved,
-            is_https,
-            server_host,
-            &host_header,
-            &full_path,
-            &[],
-            body,
-        )
-        .await;
-        match response {
-            Ok((status, response_bytes)) => {
-                if (200..300).contains(&status) {
-                    if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&response_bytes)
-                        && parsed.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
-                    {
-                        let description = parsed
-                            .get("description")
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or("Telegram API returned ok=false");
-                        return features::notifications::DeliveryResult::PermanentFailure {
-                            http_status: Some(status),
-                            message: format!("Telegram rejected message: {description}"),
-                        };
-                    }
-                    features::notifications::DeliveryResult::Succeeded { http_status: status }
-                } else {
-                    classify_http_failure(status, &response_bytes)
-                }
-            },
-            Err(message) => features::notifications::DeliveryResult::TransientFailure {
-                http_status: None,
-                message,
-            },
+        });
+        let destination = self.telegram_destination(bot_token);
+        let (http_status, response) =
+            match self.post_json(destination, &[], body.to_string().into_bytes(), deadline).await {
+                Ok(answered) => answered,
+                Err(failed) => return failed,
+            };
+        if !http_status.is_success() {
+            return classify_http_failure(http_status, &response);
         }
+        let parsed: serde_json::Value = serde_json::from_slice(&response).unwrap_or_default();
+        if parsed.get("ok").and_then(serde_json::Value::as_bool) == Some(false) {
+            let description = parsed
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Telegram API returned ok=false");
+            return features::notifications::DeliveryResult::PermanentFailure {
+                http_status: Some(http_status),
+                message: format!("Telegram rejected message: {description}"),
+            };
+        }
+        features::notifications::DeliveryResult::Succeeded { http_status }
     }
 
     async fn send_webhook(
@@ -220,95 +202,83 @@ impl Client {
         url: &str,
         signing_secret: Option<&[u8]>,
         payload: &features::notifications::DeliveryPayload,
+        deadline: tokio::time::Instant,
     ) -> features::notifications::DeliveryResult {
-        let body = match encode_webhook_json(payload, self.details_base_url.as_deref()) {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return features::notifications::DeliveryResult::PermanentFailure {
-                    http_status: None,
-                    message: format!("failed to encode webhook payload: {error}"),
-                };
-            },
-        };
-        let mut extra_headers =
-            vec![("x-garimpo-event".to_owned(), payload.event.as_str().to_owned())];
+        let body = encode_webhook_json(payload, self.details_base_url.as_deref());
+        let mut extra_headers = vec![("x-garimpo-event", payload.event.as_str().to_owned())];
         if let Some(secret) = signing_secret {
             let signature = sign_hmac_sha256_hex(secret, &body);
-            extra_headers
-                .push(("x-garimpo-signature-256".to_owned(), format!("sha256={signature}")));
+            extra_headers.push(("x-garimpo-signature-256", format!("sha256={signature}")));
         }
-
-        #[cfg(test)]
-        if self.allow_insecure_http_for_tests
-            && let Some(rest) = url.strip_prefix("http://")
-        {
-            let (authority, path) = match rest.find(['/', '?']) {
-                Some(idx) => {
-                    let (auth, tail) = rest.split_at(idx);
-                    (auth, if tail.starts_with('/') { tail.to_owned() } else { format!("/{tail}") })
-                },
-                None => (rest, "/".to_owned()),
-            };
-            let addr: std::net::SocketAddr = match authority.parse() {
-                Ok(addr) => addr,
-                Err(error) => {
-                    return features::notifications::DeliveryResult::PermanentFailure {
-                        http_status: None,
-                        message: format!("invalid test webhook authority: {error}"),
-                    };
-                },
-            };
-            return match post_json(
-                &self.tls,
-                addr,
-                false,
-                authority,
-                authority,
-                &path,
-                &extra_headers,
-                body,
-            )
-            .await
-            {
-                Ok((status, _bytes)) if (200..300).contains(&status) => {
-                    features::notifications::DeliveryResult::Succeeded { http_status: status }
-                },
-                Ok((status, bytes)) => classify_http_failure(status, &bytes),
-                Err(message) => features::notifications::DeliveryResult::TransientFailure {
-                    http_status: None,
-                    message,
-                },
-            };
-        }
-
-        let (parsed, addr) = match self.resolve_and_validate_webhook(url).await {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                return features::notifications::DeliveryResult::PermanentFailure {
-                    http_status: None,
-                    message: error.to_string(),
-                };
+        let destination = self.webhook_destination(url);
+        match self.post_json(destination, &extra_headers, body, deadline).await {
+            Ok((http_status, _)) if http_status.is_success() => {
+                features::notifications::DeliveryResult::Succeeded { http_status }
             },
+            Ok((http_status, response)) => classify_http_failure(http_status, &response),
+            Err(failed) => failed,
+        }
+    }
+
+    async fn post_json(
+        &self,
+        destination: impl Future<Output = Result<Destination, DestinationError>>,
+        extra_headers: &[(&'static str, String)],
+        body: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> Result<
+        (database::types::notifications::DeliveryHttpStatus, Vec<u8>),
+        features::notifications::DeliveryResult,
+    > {
+        let transient = |message| features::notifications::DeliveryResult::TransientFailure {
+            http_status: None,
+            message,
         };
-        match post_json(
-            &self.tls,
-            addr,
-            true,
-            &parsed.host,
-            &parsed.host_header,
-            &parsed.path_and_query,
-            &extra_headers,
-            body,
-        )
+        let answered = tokio::time::timeout_at(deadline, async {
+            let destination = destination.await.map_err(DestinationError::into_result)?;
+            send_request(&self.tls, destination, extra_headers, body).await.map_err(transient)
+        })
         .await
-        {
-            Ok((status, _bytes)) if (200..300).contains(&status) => {
-                features::notifications::DeliveryResult::Succeeded { http_status: status }
-            },
-            Ok((status, bytes)) => classify_http_failure(status, &bytes),
-            Err(message) => features::notifications::DeliveryResult::TransientFailure {
+        .map_err(|_| {
+            transient(format!("delivery timed out after {}s", DELIVERY_TIMEOUT.as_secs()))
+        })??;
+        let http_status = database::types::notifications::DeliveryHttpStatus::try_from(
+            answered.status().as_u16(),
+        )
+        .unwrap_or_else(|error| unreachable!("an http::StatusCode is 100..=999: {error}"));
+        let mut collected = Vec::new();
+        let read = read_body(answered.into_body(), &mut collected);
+        if tokio::time::timeout_at(deadline, read).await.is_err() {
+            tracing::debug!(%http_status, "notification response body outlasted the delivery");
+        }
+        assert!(collected.len() <= RESPONSE_BODY_MAX_BYTES);
+        Ok((http_status, collected))
+    }
+}
+
+struct Destination {
+    addr: std::net::SocketAddr,
+    tls_name: Option<rustls_pki_types::ServerName<'static>>,
+    host_header: String,
+    path_and_query: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DestinationError {
+    Invalid(features::notifications::NotificationValidationError),
+    Unresolved(&'static str),
+}
+
+impl DestinationError {
+    fn into_result(self) -> features::notifications::DeliveryResult {
+        match self {
+            Self::Invalid(error) => features::notifications::DeliveryResult::PermanentFailure {
                 http_status: None,
-                message,
+                message: error.to_string(),
+            },
+            Self::Unresolved(reason) => features::notifications::DeliveryResult::TransientFailure {
+                http_status: None,
+                message: reason.to_owned(),
             },
         }
     }
@@ -318,17 +288,21 @@ impl features::notifications::NotificationSender for Client {
     fn validate_webhook_target<'a>(
         &'a self,
         url: &'a str,
-    ) -> std::pin::Pin<
-        Box<
-            dyn Future<Output = Result<(), features::notifications::NotificationValidationError>>
-                + Send
-                + 'a,
-        >,
+    ) -> features::notifications::BoxFuture<
+        'a,
+        Result<(), features::notifications::NotificationValidationError>,
     > {
         Box::pin(async move {
-            let resolved = self.resolve_and_validate_webhook(url).await?;
-            drop(resolved);
-            Ok(())
+            let resolved =
+                tokio::time::timeout(DELIVERY_TIMEOUT, self.webhook_destination(url)).await;
+            match resolved.unwrap_or(Err(DestinationError::Unresolved("DNS resolution timed out")))
+            {
+                Ok(_) => Ok(()),
+                Err(DestinationError::Invalid(error)) => Err(error),
+                Err(DestinationError::Unresolved(reason)) => {
+                    Err(features::notifications::NotificationValidationError::InvalidUrl(reason))
+                },
+            }
         })
     }
 
@@ -338,17 +312,24 @@ impl features::notifications::NotificationSender for Client {
         payload: &'a features::notifications::DeliveryPayload,
     ) -> features::notifications::BoxFuture<'a, features::notifications::DeliveryResult> {
         Box::pin(async move {
+            let deadline = tokio::time::Instant::now() + DELIVERY_TIMEOUT;
             match target {
                 features::notifications::DeliveryTarget::Telegram { bot_token, chat_id } => {
-                    self.send_telegram(bot_token, chat_id, payload).await
+                    self.send_telegram(bot_token, chat_id, payload, deadline).await
                 },
                 features::notifications::DeliveryTarget::Webhook { url, signing_secret } => {
-                    self.send_webhook(url, signing_secret.as_deref().map(Vec::as_slice), payload)
-                        .await
+                    let signing_secret = signing_secret.as_deref().map(Vec::as_slice);
+                    self.send_webhook(url, signing_secret, payload, deadline).await
                 },
             }
         })
     }
+}
+
+#[derive(Clone)]
+pub struct Delivery {
+    pub client: std::sync::Arc<Client>,
+    pub cipher: std::sync::Arc<seal::Cipher>,
 }
 
 impl crate::outbox::Outside for features::notifications::DeliverNotification {
@@ -360,7 +341,7 @@ impl crate::outbox::Outside for features::notifications::DeliverNotification {
         message: Self,
     ) -> Result<(), crate::outbox::Error> {
         tracing::Span::current().record("run_id", message.run_id);
-        let (Some(cipher), Some(client)) = (context.cipher, context.notifications) else {
+        let Some(Delivery { client, cipher }) = context.notifications else {
             tracing::warn!(
                 outbox_id = *id,
                 channel_id = message.channel_id,
@@ -390,7 +371,7 @@ impl crate::outbox::Outside for features::notifications::DeliverNotification {
                 else {
                     return Ok(None);
                 };
-                if !channel.meta.enabled {
+                if !channel.enabled {
                     return Ok(None);
                 }
                 let run_ctx = database::queries::notifications::load_run_notification_context(
@@ -410,17 +391,16 @@ impl crate::outbox::Outside for features::notifications::DeliverNotification {
         let Some((channel, run_ctx)) = loaded else {
             return Ok(());
         };
-        let target = features::notifications::decrypt_delivery_target(&cipher, &channel)?;
+        let target = features::notifications::decrypt_delivery_target(&cipher, &channel.target)?;
         let payload = features::notifications::DeliveryPayload {
             event: message.event,
-            is_test: false,
             project_slug: run_ctx.project_slug.as_str().to_owned(),
             repository: format!(
                 "{}/{}",
                 run_ctx.github_owner.as_str(),
                 run_ctx.github_repo.as_str()
             ),
-            run_id: Some(*run_ctx.run_id),
+            run_id: Some(run_ctx.run_id),
             ref_name: run_ctx.ref_name.as_str().to_owned(),
             head_sha: run_ctx.head_sha.as_str().to_owned(),
             trigger_event: run_ctx.trigger_event.as_str().to_owned(),
@@ -430,34 +410,18 @@ impl crate::outbox::Outside for features::notifications::DeliverNotification {
         };
         let result =
             features::notifications::NotificationSender::deliver(&*client, &target, &payload).await;
-        let (status, http_status, error_message, retry_error) = match result {
-            features::notifications::DeliveryResult::Succeeded { http_status } => (
-                database::types::notifications::NotificationDeliveryStatus::Succeeded,
-                i16::try_from(http_status).ok(),
-                None,
-                None,
-            ),
-            features::notifications::DeliveryResult::PermanentFailure { http_status, message } => (
-                database::types::notifications::NotificationDeliveryStatus::Failed,
-                http_status.and_then(|code| i16::try_from(code).ok()),
-                Some(message),
-                None,
-            ),
-            features::notifications::DeliveryResult::TransientFailure { http_status, message } => (
-                database::types::notifications::NotificationDeliveryStatus::Failed,
-                http_status.and_then(|code| i16::try_from(code).ok()),
-                Some(message.clone()),
-                Some(message),
-            ),
+        let retry_error = match &result {
+            features::notifications::DeliveryResult::TransientFailure { message, .. } => {
+                Some(message.clone())
+            },
+            features::notifications::DeliveryResult::Succeeded { .. }
+            | features::notifications::DeliveryResult::PermanentFailure { .. } => None,
         };
+        let outcome = result.into_outcome();
         let recorded = pool
             .write(async move |connection| {
                 database::queries::notifications::record_notification_delivery(
-                    connection,
-                    channel_id,
-                    status,
-                    http_status,
-                    error_message.as_deref(),
+                    connection, channel_id, &outcome,
                 )
                 .await
             })
@@ -478,14 +442,18 @@ impl crate::outbox::Outside for features::notifications::DeliverNotification {
     }
 }
 
-fn classify_http_failure(status: u16, body: &[u8]) -> features::notifications::DeliveryResult {
+fn classify_http_failure(
+    status: database::types::notifications::DeliveryHttpStatus,
+    body: &[u8],
+) -> features::notifications::DeliveryResult {
+    assert!(!status.is_success());
     let snippet = sanitize_snippet(body);
     let message = if snippet.is_empty() {
         format!("HTTP {status}")
     } else {
         format!("HTTP {status}: {snippet}")
     };
-    if status == 429 || status >= 500 {
+    if status.is_transient() {
         features::notifications::DeliveryResult::TransientFailure {
             http_status: Some(status),
             message,
@@ -544,10 +512,36 @@ fn escape_html(raw: &str) -> String {
     out
 }
 
-fn run_url_for(details_base_url: Option<&str>, run_id: Option<i64>) -> Option<String> {
+fn run_url_for(
+    details_base_url: Option<&str>,
+    run_id: Option<database::types::RunId>,
+) -> Option<String> {
     let base = details_base_url?.trim_end_matches('/');
-    let id = run_id?;
+    let id = *run_id?;
     Some(format!("{base}/runs/{id}"))
+}
+
+fn telegram_job_list(label: &str, names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    let mut listed = String::new();
+    let mut listed_chars: usize = 0;
+    let mut listed_count: usize = 0;
+    for name in names {
+        let separator = if listed_count == 0 { "" } else { ", " };
+        let added = separator.len() + name.chars().count();
+        if listed_chars + added > TELEGRAM_JOBS_CHARS_MAX {
+            break;
+        }
+        listed.push_str(separator);
+        listed.push_str(name);
+        listed_chars += added;
+        listed_count += 1;
+    }
+    let unlisted = names.len() - listed_count;
+    let more = if unlisted == 0 { String::new() } else { format!(" and {unlisted} more") };
+    Some(format!("{label}: <code>{}</code>{more}", escape_html(&listed)))
 }
 
 #[must_use]
@@ -555,7 +549,7 @@ pub fn format_telegram_html(
     payload: &features::notifications::DeliveryPayload,
     details_base_url: Option<&str>,
 ) -> String {
-    let title = if payload.is_test {
+    let title = if payload.is_test() {
         format!("Garimpo Test Alert · {}", payload.project_slug)
     } else {
         match payload.event {
@@ -584,35 +578,28 @@ pub fn format_telegram_html(
             escape_html(&payload.actor),
         ),
     ];
-    if !payload.crashed_jobs.is_empty() {
-        let joined = payload.crashed_jobs.join(", ");
-        lines.push(format!("Crashed jobs: <code>{}</code>", escape_html(&joined)));
-    }
-    if !payload.failed_jobs.is_empty() {
-        let joined = payload.failed_jobs.join(", ");
-        lines.push(format!("Failed jobs: <code>{}</code>", escape_html(&joined)));
-    }
-    if let Some(url) = run_url_for(details_base_url, payload.run_id) {
-        lines.push(format!(
-            "<a href=\"{}\">View run #{}</a>",
-            escape_html(&url),
-            payload.run_id.unwrap_or(0)
-        ));
+    lines.extend(telegram_job_list("Crashed jobs", &payload.crashed_jobs));
+    lines.extend(telegram_job_list("Failed jobs", &payload.failed_jobs));
+    if let Some(run_id) = payload.run_id
+        && let Some(url) = run_url_for(details_base_url, payload.run_id)
+    {
+        lines.push(format!("<a href=\"{}\">View run #{}</a>", escape_html(&url), *run_id));
     }
     lines.join("\n")
 }
 
+#[must_use]
 pub fn encode_webhook_json(
     payload: &features::notifications::DeliveryPayload,
     details_base_url: Option<&str>,
-) -> Result<Vec<u8>, serde_json::Error> {
+) -> Vec<u8> {
     let run_url = run_url_for(details_base_url, payload.run_id);
-    serde_json::to_vec(&serde_json::json!({
+    serde_json::json!({
         "event": payload.event.as_str(),
-        "test": payload.is_test,
+        "test": payload.is_test(),
         "project_slug": payload.project_slug,
         "repository": payload.repository,
-        "run_id": payload.run_id,
+        "run_id": payload.run_id.map(|run_id| *run_id),
         "run_url": run_url,
         "ref_name": payload.ref_name,
         "head_sha": payload.head_sha,
@@ -620,91 +607,72 @@ pub fn encode_webhook_json(
         "actor": payload.actor,
         "failed_jobs": payload.failed_jobs,
         "crashed_jobs": payload.crashed_jobs,
-    }))
+    })
+    .to_string()
+    .into_bytes()
 }
 
-async fn post_json(
+async fn send_request(
     tls: &std::sync::Arc<rustls::ClientConfig>,
-    addr: std::net::SocketAddr,
-    use_tls: bool,
-    server_host: &str,
-    host_header: &str,
-    path_and_query: &str,
-    extra_headers: &[(String, String)],
+    destination: Destination,
+    extra_headers: &[(&'static str, String)],
     body: Vec<u8>,
-) -> Result<(u16, Vec<u8>), String> {
-    tokio::time::timeout(DELIVERY_TIMEOUT, async move {
-        let tcp = tokio::net::TcpStream::connect(addr)
-            .await
-            .map_err(|error| format!("connection failed: {error}"))?;
-        let mut builder = http::Request::builder()
-            .method(http::Method::POST)
-            .uri(path_and_query)
-            .header(http::header::HOST, host_header)
-            .header(http::header::USER_AGENT, USER_AGENT)
-            .header(http::header::CONTENT_TYPE, "application/json");
-        for (name, value) in extra_headers {
-            builder = builder.header(name.as_str(), value.as_str());
-        }
-        let request = builder
-            .body(http_body_util::Full::new(bytes::Bytes::from(body)))
-            .map_err(|error| format!("failed to build HTTP request: {error}"))?;
+) -> Result<http::Response<hyper::body::Incoming>, String> {
+    let mut builder = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(destination.path_and_query)
+        .header(http::header::HOST, destination.host_header)
+        .header(http::header::USER_AGENT, USER_AGENT)
+        .header(http::header::CONTENT_TYPE, "application/json");
+    for (name, value) in extra_headers {
+        builder = builder.header(*name, value);
+    }
+    let request = builder
+        .body(http_body_util::Full::new(bytes::Bytes::from(body)))
+        .map_err(|error| format!("failed to build HTTP request: {error}"))?;
+    let tcp = tokio::net::TcpStream::connect(destination.addr)
+        .await
+        .map_err(|error| format!("connection failed: {error}"))?;
+    let Some(tls_name) = destination.tls_name else {
+        return exchange(hyper_util::rt::TokioIo::new(tcp), request).await;
+    };
+    let tls_stream = tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls))
+        .connect(tls_name, tcp)
+        .await
+        .map_err(|error| format!("TLS handshake failed: {error}"))?;
+    exchange(hyper_util::rt::TokioIo::new(tls_stream), request).await
+}
 
-        let response = if use_tls {
-            let server_name = rustls_pki_types::ServerName::try_from(server_host.to_owned())
-                .map_err(|_| "invalid TLS server name".to_owned())?;
-            let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::clone(tls));
-            let tls_stream = connector
-                .connect(server_name, tcp)
-                .await
-                .map_err(|error| format!("TLS handshake failed: {error}"))?;
-            let io = hyper_util::rt::TokioIo::new(tls_stream);
-            let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|error| format!("HTTP handshake failed: {error}"))?;
-            tokio::spawn(async move {
-                if let Err(error) = connection.await {
-                    tracing::debug!(%error, "notification TLS connection ended");
-                }
-            });
-            sender
-                .send_request(request)
-                .await
-                .map_err(|error| format!("HTTP request failed: {error}"))?
-        } else {
-            let io = hyper_util::rt::TokioIo::new(tcp);
-            let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
-                .await
-                .map_err(|error| format!("HTTP handshake failed: {error}"))?;
-            tokio::spawn(async move {
-                if let Err(error) = connection.await {
-                    tracing::debug!(%error, "notification HTTP connection ended");
-                }
-            });
-            sender
-                .send_request(request)
-                .await
-                .map_err(|error| format!("HTTP request failed: {error}"))?
-        };
-        let status = response.status().as_u16();
-        let mut body_stream = response.into_body();
-        let mut collected = Vec::new();
-        while let Some(frame_result) = body_stream.frame().await {
-            let frame =
-                frame_result.map_err(|error| format!("reading response failed: {error}"))?;
-            if let Some(chunk) = frame.data_ref() {
-                let remaining = RESPONSE_BODY_MAX_BYTES.saturating_sub(collected.len());
-                if remaining == 0 {
-                    break;
-                }
-                let take = remaining.min(chunk.len());
-                collected.extend_from_slice(&chunk[..take]);
-            }
+async fn exchange(
+    io: impl hyper::rt::Read + hyper::rt::Write + Send + Unpin + 'static,
+    request: http::Request<http_body_util::Full<bytes::Bytes>>,
+) -> Result<http::Response<hyper::body::Incoming>, String> {
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|error| format!("HTTP handshake failed: {error}"))?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.await {
+            tracing::debug!(%error, "notification connection ended");
         }
-        Ok((status, collected))
-    })
-    .await
-    .map_err(|_| format!("delivery timed out after {}s", DELIVERY_TIMEOUT.as_secs()))?
+    });
+    sender.send_request(request).await.map_err(|error| format!("HTTP request failed: {error}"))
+}
+
+async fn read_body(mut body: hyper::body::Incoming, collected: &mut Vec<u8>) {
+    while collected.len() < RESPONSE_BODY_MAX_BYTES {
+        let frame = match body.frame().await {
+            Some(Ok(frame)) => frame,
+            Some(Err(error)) => {
+                tracing::debug!(%error, "notification response body ended early");
+                return;
+            },
+            None => return,
+        };
+        if let Some(chunk) = frame.data_ref() {
+            let remaining = RESPONSE_BODY_MAX_BYTES - collected.len();
+            collected.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+        }
+    }
 }
 
 fn load_tls_config(ca_cert_file: Option<&std::path::Path>) -> Result<rustls::ClientConfig, String> {
@@ -734,12 +702,12 @@ fn load_tls_config(ca_cert_file: Option<&std::path::Path>) -> Result<rustls::Cli
     }
     #[expect(deprecated, reason = "ring builds with stdenv.cc in Nix without cmake")]
     let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-    rustls::ClientConfig::builder_with_provider(provider)
+    let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|error| format!("TLS protocol setup: {error}"))?
         .with_root_certificates(roots)
-        .with_no_client_auth()
-        .pipe(Ok)
+        .with_no_client_auth();
+    Ok(config)
 }
 
 fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
@@ -752,14 +720,6 @@ fn read_ca_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
         .map_err(|error| format!("cannot read CA bundle {}: {error}", path.display()))
 }
 
-trait Pipe: Sized {
-    fn pipe<T>(self, transform: impl FnOnce(Self) -> T) -> T {
-        transform(self)
-    }
-}
-
-impl<T> Pipe for T {}
-
 #[cfg(test)]
 mod tests {
     use tokio::io::AsyncReadExt as _;
@@ -768,10 +728,9 @@ mod tests {
     fn sample_payload() -> features::notifications::DeliveryPayload {
         features::notifications::DeliveryPayload {
             event: features::notifications::NotificationEvent::RunFailed,
-            is_test: false,
             project_slug: "garimpo".to_owned(),
             repository: "lorenzolfm/garimpo".to_owned(),
-            run_id: Some(42),
+            run_id: Some(database::types::RunId::try_from(42_i64).unwrap()),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "abcdef0123456789abcdef0123456789abcdef01".to_owned(),
             trigger_event: "push".to_owned(),
@@ -779,6 +738,21 @@ mod tests {
             failed_jobs: vec!["clippy".to_owned(), "webCheck".to_owned()],
             crashed_jobs: Vec::new(),
         }
+    }
+
+    fn status(code: u16) -> database::types::notifications::DeliveryHttpStatus {
+        database::types::notifications::DeliveryHttpStatus::try_from(code).unwrap()
+    }
+
+    async fn deliver_webhook_to(addr: &str) -> features::notifications::DeliveryResult {
+        let base: crate::github::ApiBaseUrl = "http://127.0.0.1:9".parse().unwrap();
+        let client = crate::notifications::Client::for_tests(base, None);
+        let target = features::notifications::DeliveryTarget::Webhook {
+            url: zeroize::Zeroizing::new(addr.to_owned()),
+            signing_secret: None,
+        };
+        features::notifications::NotificationSender::deliver(&client, &target, &sample_payload())
+            .await
     }
 
     async fn spawn_mock_server(
@@ -828,7 +802,10 @@ mod tests {
             &sample_payload(),
         )
         .await;
-        assert_eq!(result, features::notifications::DeliveryResult::Succeeded { http_status: 200 });
+        assert_eq!(
+            result,
+            features::notifications::DeliveryResult::Succeeded { http_status: status(200) }
+        );
         let raw_request = rx.await.unwrap();
         assert!(
             raw_request.starts_with(
@@ -848,7 +825,7 @@ mod tests {
         let client = crate::notifications::Client::for_tests(base, None);
         let secret = b"super-secret-signing-key";
         let payload = sample_payload();
-        let expected_body = crate::notifications::encode_webhook_json(&payload, None).unwrap();
+        let expected_body = crate::notifications::encode_webhook_json(&payload, None);
         let expected_sig = crate::notifications::sign_hmac_sha256_hex(secret, &expected_body);
         let target = features::notifications::DeliveryTarget::Webhook {
             url: zeroize::Zeroizing::new(format!("http://{addr}/alerts")),
@@ -856,13 +833,13 @@ mod tests {
         };
         let result =
             features::notifications::NotificationSender::deliver(&client, &target, &payload).await;
-        assert!(matches!(
+        assert_eq!(
             result,
             features::notifications::DeliveryResult::TransientFailure {
-                http_status: Some(503),
-                ..
+                http_status: Some(status(503)),
+                message: "HTTP 503: upstream busy".to_owned(),
             }
-        ));
+        );
         let raw_request = rx.await.unwrap();
         assert!(
             raw_request
@@ -874,5 +851,79 @@ mod tests {
             raw_request.to_ascii_lowercase().contains("x-garimpo-event: run_failed"),
             "{raw_request}"
         );
+    }
+    #[tokio::test]
+    async fn an_unresolved_host_is_retried_and_a_forbidden_or_invalid_one_is_not() {
+        assert_eq!(
+            deliver_webhook_to("https://garimpo.invalid/hook").await,
+            features::notifications::DeliveryResult::TransientFailure {
+                http_status: None,
+                message: "DNS resolution failed".to_owned(),
+            }
+        );
+        for refused in ["https://10.0.0.1/hook", "https://2130706433/hook", "https://a.b/<x>"] {
+            let result = deliver_webhook_to(refused).await;
+            assert!(
+                matches!(
+                    result,
+                    features::notifications::DeliveryResult::PermanentFailure {
+                        http_status: None,
+                        ..
+                    }
+                ),
+                "{refused}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accepted_delivery_succeeds_though_its_body_stalls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 8192];
+            let read = socket.read(&mut buf).await.unwrap();
+            assert!(read > 0);
+            socket
+                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 10\r\n\r\npart")
+                .await
+                .unwrap();
+            let closed = socket.read(&mut buf).await.unwrap();
+            assert_eq!(closed, 0);
+        });
+        assert_eq!(
+            deliver_webhook_to(&format!("http://{addr}/hook")).await,
+            features::notifications::DeliveryResult::Succeeded { http_status: status(202) }
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_status_past_599_is_a_failure_and_not_a_panic() {
+        let (addr, _request) = spawn_mock_server("799 Odd", "").await;
+        assert_eq!(
+            deliver_webhook_to(&format!("http://{addr}/hook")).await,
+            features::notifications::DeliveryResult::TransientFailure {
+                http_status: Some(status(799)),
+                message: "HTTP 799".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_telegram_message_fits_its_limit_whatever_fails() {
+        let names: Vec<String> = (0..512).map(|index| format!("{index:0>128}")).collect();
+        let payload = features::notifications::DeliveryPayload {
+            ref_name: format!("refs/heads/{}", "r".repeat(244)),
+            failed_jobs: names.clone(),
+            crashed_jobs: names,
+            ..sample_payload()
+        };
+        let text =
+            crate::notifications::format_telegram_html(&payload, Some("https://ci.example.com"));
+        assert!(text.chars().count() <= crate::notifications::TELEGRAM_TEXT_CHARS_MAX);
+        assert_eq!(text.matches(" and 505 more").count(), 2, "{text}");
+        assert!(text.ends_with("View run #42</a>"), "{text}");
     }
 }

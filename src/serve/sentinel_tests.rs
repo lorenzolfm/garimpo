@@ -372,7 +372,6 @@ impl SentinelHarness {
             .polling_every(std::time::Duration::from_millis(50));
         let outbox_context = garimpo::outbox::Context {
             database: outbox_db,
-            cipher: Some(std::sync::Arc::new(seal::testing::cipher())),
             github: None,
             notifications: None,
             sentinel: Some(runtime),

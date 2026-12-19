@@ -95,19 +95,13 @@ pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_forbidden_ipv4(mapped);
             }
-            let segments = v6.segments();
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segments[0] & 0xfe00) == 0xfc00
-                || (segments[0] & 0xffc0) == 0xfe80
-                || (segments[0] & 0xffc0) == 0xfec0
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-                || (segments[0] == 0x0064 && segments[1] == 0xff9b)
-                || (segments[0] == 0x0100
-                    && segments[1] == 0
-                    && segments[2] == 0
-                    && segments[3] == 0)
+            let [first, second, ..] = v6.segments();
+            let global_unicast = (first & 0xe000) == 0x2000;
+            let protocol_assignment = first == 0x2001 && second < 0x0200;
+            let documentation =
+                (first == 0x2001 && second == 0x0db8) || (first == 0x3fff && second < 0x1000);
+            let embeds_ipv4 = first == 0x2002;
+            !global_unicast || protocol_assignment || documentation || embeds_ipv4
         },
     }
 }
@@ -248,7 +242,7 @@ fn parse_nonzero_port(raw: &str) -> Result<u16, NotificationValidationError> {
     Ok(port)
 }
 
-pub fn validate_telegram_bot_token(raw: &str) -> Result<String, NotificationValidationError> {
+pub fn validate_telegram_bot_token(raw: &str) -> Result<&str, NotificationValidationError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(NotificationValidationError::EmptyTarget);
@@ -269,7 +263,7 @@ pub fn validate_telegram_bot_token(raw: &str) -> Result<String, NotificationVali
     if !valid_id || !valid_secret {
         return Err(NotificationValidationError::InvalidTelegramBotToken);
     }
-    Ok(trimmed.to_owned())
+    Ok(trimmed)
 }
 
 pub fn telegram_target_preview(
@@ -322,10 +316,9 @@ impl std::fmt::Debug for DeliveryTarget {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryPayload {
     pub event: NotificationEvent,
-    pub is_test: bool,
     pub project_slug: String,
     pub repository: String,
-    pub run_id: Option<i64>,
+    pub run_id: Option<database::types::RunId>,
     pub ref_name: String,
     pub head_sha: String,
     pub trigger_event: String,
@@ -334,12 +327,45 @@ pub struct DeliveryPayload {
     pub crashed_jobs: Vec<String>,
 }
 
+impl DeliveryPayload {
+    #[must_use]
+    pub const fn is_test(&self) -> bool {
+        self.run_id.is_none()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum DeliveryResult {
-    Succeeded { http_status: u16 },
-    PermanentFailure { http_status: Option<u16>, message: String },
-    TransientFailure { http_status: Option<u16>, message: String },
+    Succeeded {
+        http_status: database::types::notifications::DeliveryHttpStatus,
+    },
+    PermanentFailure {
+        http_status: Option<database::types::notifications::DeliveryHttpStatus>,
+        message: String,
+    },
+    TransientFailure {
+        http_status: Option<database::types::notifications::DeliveryHttpStatus>,
+        message: String,
+    },
+}
+
+impl DeliveryResult {
+    #[must_use]
+    pub fn into_outcome(self) -> database::queries::notifications::DeliveryOutcome {
+        match self {
+            Self::Succeeded { http_status } => {
+                database::queries::notifications::DeliveryOutcome::Succeeded { http_status }
+            },
+            Self::PermanentFailure { http_status, message }
+            | Self::TransientFailure { http_status, message } => {
+                database::queries::notifications::DeliveryOutcome::Failed {
+                    http_status,
+                    error: message,
+                }
+            },
+        }
+    }
 }
 
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -452,6 +478,48 @@ pub async fn list_project_notification_channels(
     .await
 }
 
+fn seal_bytes(
+    cipher: &seal::Cipher,
+    plaintext: &[u8],
+) -> Result<database::types::SealedBytea<seal::Sensitive>, NotificationError> {
+    assert_ne!(plaintext, b"");
+    let sealed: seal::Ciphertext<seal::Sensitive> =
+        cipher.seal(plaintext).map_err(NotificationError::Seal)?;
+    Ok(database::types::SealedBytea::from(&sealed))
+}
+
+fn seal_bot_token(
+    cipher: &seal::Cipher,
+    raw: &str,
+) -> Result<database::types::SealedBytea<seal::Sensitive>, NotificationError> {
+    let bot_token = validate_telegram_bot_token(raw).map_err(NotificationError::Validation)?;
+    seal_bytes(cipher, bot_token.as_bytes())
+}
+
+fn seal_signing_secret(
+    cipher: &seal::Cipher,
+    raw: &[u8],
+) -> Result<database::types::SealedBytea<seal::Sensitive>, NotificationError> {
+    validate_signing_secret(raw).map_err(NotificationError::Validation)?;
+    seal_bytes(cipher, raw)
+}
+
+async fn seal_webhook_url(
+    cipher: &seal::Cipher,
+    sender: Option<&dyn NotificationSender>,
+    raw: &str,
+) -> Result<database::queries::notifications::WebhookUrlUpdate, NotificationError> {
+    let url = raw.trim();
+    let parsed = parse_webhook_url(url).map_err(NotificationError::Validation)?;
+    if let Some(sender) = sender {
+        sender.validate_webhook_target(url).await.map_err(NotificationError::Validation)?;
+    }
+    Ok(database::queries::notifications::WebhookUrlUpdate {
+        url: seal_bytes(cipher, url.as_bytes())?,
+        target_preview: parsed.preview,
+    })
+}
+
 pub async fn create_project_notification_channel(
     pool: &database::Pool,
     cipher: &seal::Cipher,
@@ -461,57 +529,33 @@ pub async fn create_project_notification_channel(
     if !request.notify_on_failure && !request.notify_on_recovery && !request.notify_on_fuzz_crash {
         return Err(NotificationError::Validation(NotificationValidationError::NoEventsSelected));
     }
-    let (kind, target_bytes, target_preview, telegram_chat_id, secret_ciphertext) =
-        match request.target {
-            CreateChannelTarget::Telegram { bot_token, chat_id } => {
-                let normalized = validate_telegram_bot_token(&bot_token)
-                    .map_err(NotificationError::Validation)?;
-                let preview =
-                    telegram_target_preview(&chat_id).map_err(NotificationError::Validation)?;
-                (
-                    database::types::notifications::NotificationChannelKind::Telegram,
-                    zeroize::Zeroizing::new(normalized.into_bytes()),
-                    preview,
-                    Some(chat_id),
-                    None,
-                )
-            },
-            CreateChannelTarget::Webhook { url, signing_secret } => {
-                let parsed = parse_webhook_url(&url).map_err(NotificationError::Validation)?;
-                if let Some(sender) = sender {
-                    sender
-                        .validate_webhook_target(url.trim())
-                        .await
-                        .map_err(NotificationError::Validation)?;
-                }
-                let sealed_secret = match signing_secret {
-                    Some(secret) => {
-                        validate_signing_secret(&secret).map_err(NotificationError::Validation)?;
-                        let sealed: seal::Ciphertext<seal::Sensitive> =
-                            cipher.seal(&*secret).map_err(NotificationError::Seal)?;
-                        Some(database::types::SealedBytea::from(&sealed))
-                    },
-                    None => None,
-                };
-                (
-                    database::types::notifications::NotificationChannelKind::Webhook,
-                    zeroize::Zeroizing::new(url.trim().as_bytes().to_vec()),
-                    parsed.preview,
-                    None,
-                    sealed_secret,
-                )
-            },
-        };
-    let sealed_target: seal::Ciphertext<seal::Sensitive> =
-        cipher.seal(&*target_bytes).map_err(NotificationError::Seal)?;
+    let (target, target_preview) = match request.target {
+        CreateChannelTarget::Telegram { bot_token, chat_id } => {
+            let target_preview =
+                telegram_target_preview(&chat_id).map_err(NotificationError::Validation)?;
+            let bot_token = seal_bot_token(cipher, &bot_token)?;
+            let target = database::queries::notifications::StoredChannelTarget::Telegram {
+                bot_token,
+                chat_id,
+            };
+            (target, target_preview)
+        },
+        CreateChannelTarget::Webhook { url, signing_secret } => {
+            let signing_secret =
+                signing_secret.map(|secret| seal_signing_secret(cipher, &secret)).transpose()?;
+            let sealed = seal_webhook_url(cipher, sender, &url).await?;
+            let target = database::queries::notifications::StoredChannelTarget::Webhook {
+                url: sealed.url,
+                signing_secret,
+            };
+            (target, sealed.target_preview)
+        },
+    };
     let input = database::queries::notifications::CreateNotificationChannelInput {
         project_id: request.project_id,
         name: request.name,
-        kind,
-        target_ciphertext: database::types::SealedBytea::from(&sealed_target),
+        target,
         target_preview,
-        telegram_chat_id,
-        secret_ciphertext,
         enabled: request.enabled,
         notify_on_failure: request.notify_on_failure,
         notify_on_recovery: request.notify_on_recovery,
@@ -554,101 +598,65 @@ pub async fn update_project_notification_channel(
     else {
         return Ok(database::queries::notifications::UpdateNotificationChannelOutcome::NotFound);
     };
-    let (target_rotation, telegram_chat_id, target_preview_override, signing_secret) =
-        match existing.meta.kind {
-            database::types::notifications::NotificationChannelKind::Telegram => {
-                if !matches!(request.signing_secret, SigningSecretChange::Keep) {
-                    return Err(NotificationError::Validation(
-                        NotificationValidationError::InvalidKindFields(
-                            "Telegram channels do not support webhook signing secrets",
-                        ),
-                    ));
-                }
-                let effective_chat_id = request
-                    .telegram_chat_id
-                    .clone()
-                    .or(existing.meta.telegram_chat_id.clone())
-                    .ok_or(NotificationError::Validation(
-                        NotificationValidationError::InvalidKindFields(
-                            "Telegram channel requires a chat ID",
-                        ),
-                    ))?;
-                let preview = telegram_target_preview(&effective_chat_id)
-                    .map_err(NotificationError::Validation)?;
-                let rotation = match request.rotate_target {
-                    Some(token) => {
-                        let normalized = validate_telegram_bot_token(&token)
-                            .map_err(NotificationError::Validation)?;
-                        let sealed: seal::Ciphertext<seal::Sensitive> =
-                            cipher.seal(normalized.as_bytes()).map_err(NotificationError::Seal)?;
-                        Some(database::queries::notifications::TargetRotation {
-                            target_ciphertext: database::types::SealedBytea::from(&sealed),
-                            target_preview: preview.clone(),
-                        })
-                    },
-                    None => None,
-                };
-                (
-                    rotation,
-                    Some(effective_chat_id),
-                    Some(preview),
-                    database::queries::notifications::SigningSecretUpdate::Keep,
-                )
-            },
-            database::types::notifications::NotificationChannelKind::Webhook => {
-                if request.telegram_chat_id.is_some() {
-                    return Err(NotificationError::Validation(
-                        NotificationValidationError::InvalidKindFields(
-                            "Webhook channels do not accept a Telegram chat ID",
-                        ),
-                    ));
-                }
-                let rotation = match request.rotate_target {
-                    Some(url) => {
-                        let parsed =
-                            parse_webhook_url(&url).map_err(NotificationError::Validation)?;
-                        if let Some(sender) = sender {
-                            sender
-                                .validate_webhook_target(url.trim())
-                                .await
-                                .map_err(NotificationError::Validation)?;
-                        }
-                        let sealed: seal::Ciphertext<seal::Sensitive> =
-                            cipher.seal(url.trim().as_bytes()).map_err(NotificationError::Seal)?;
-                        Some(database::queries::notifications::TargetRotation {
-                            target_ciphertext: database::types::SealedBytea::from(&sealed),
-                            target_preview: parsed.preview,
-                        })
-                    },
-                    None => None,
-                };
-                let secret_update = match request.signing_secret {
-                    SigningSecretChange::Keep => {
-                        database::queries::notifications::SigningSecretUpdate::Keep
-                    },
-                    SigningSecretChange::Clear => {
-                        database::queries::notifications::SigningSecretUpdate::Clear
-                    },
-                    SigningSecretChange::Replace(secret) => {
-                        validate_signing_secret(&secret).map_err(NotificationError::Validation)?;
-                        let sealed: seal::Ciphertext<seal::Sensitive> =
-                            cipher.seal(&*secret).map_err(NotificationError::Seal)?;
-                        database::queries::notifications::SigningSecretUpdate::Replace(
-                            database::types::SealedBytea::from(&sealed),
-                        )
-                    },
-                };
-                (rotation, None, None, secret_update)
-            },
-        };
+    let target = match existing.target {
+        database::queries::notifications::StoredChannelTarget::Telegram { .. } => {
+            if !matches!(request.signing_secret, SigningSecretChange::Keep) {
+                return Err(NotificationError::Validation(
+                    NotificationValidationError::InvalidKindFields(
+                        "Telegram channels do not support webhook signing secrets",
+                    ),
+                ));
+            }
+            let chat = match request.telegram_chat_id {
+                Some(chat_id) => {
+                    let target_preview =
+                        telegram_target_preview(&chat_id).map_err(NotificationError::Validation)?;
+                    Some(database::queries::notifications::TelegramChatUpdate {
+                        chat_id,
+                        target_preview,
+                    })
+                },
+                None => None,
+            };
+            let bot_token = request
+                .rotate_target
+                .map(|bot_token| seal_bot_token(cipher, &bot_token))
+                .transpose()?;
+            database::queries::notifications::ChannelTargetUpdate::Telegram { bot_token, chat }
+        },
+        database::queries::notifications::StoredChannelTarget::Webhook { .. } => {
+            if request.telegram_chat_id.is_some() {
+                return Err(NotificationError::Validation(
+                    NotificationValidationError::InvalidKindFields(
+                        "Webhook channels do not accept a Telegram chat ID",
+                    ),
+                ));
+            }
+            let signing_secret = match request.signing_secret {
+                SigningSecretChange::Keep => {
+                    database::queries::notifications::SigningSecretUpdate::Keep
+                },
+                SigningSecretChange::Clear => {
+                    database::queries::notifications::SigningSecretUpdate::Clear
+                },
+                SigningSecretChange::Replace(secret) => {
+                    database::queries::notifications::SigningSecretUpdate::Replace(
+                        seal_signing_secret(cipher, &secret)?,
+                    )
+                },
+            };
+            let url = match request.rotate_target {
+                Some(url) => Some(seal_webhook_url(cipher, sender, &url).await?),
+                None => None,
+            };
+            database::queries::notifications::ChannelTargetUpdate::Webhook { url, signing_secret }
+        },
+    };
     let input = database::queries::notifications::UpdateNotificationChannelInput {
         project_id: request.project_id,
         channel_id: request.channel_id,
         name: request.name,
-        target_rotation,
-        telegram_chat_id,
-        target_preview_override,
-        signing_secret,
+        target,
         enabled: request.enabled,
         notify_on_failure: request.notify_on_failure,
         notify_on_recovery: request.notify_on_recovery,
@@ -683,39 +691,42 @@ pub async fn delete_project_notification_channel(
     .await
 }
 
+fn open_text(
+    cipher: &seal::Cipher,
+    sealed: &database::types::SealedBytea<seal::Sensitive>,
+) -> Result<zeroize::Zeroizing<String>, NotificationError> {
+    let opened: Vec<u8> = cipher.open(sealed).map_err(NotificationError::Open)?;
+    match String::from_utf8(opened) {
+        Ok(text) => Ok(zeroize::Zeroizing::new(text)),
+        Err(error) => {
+            drop(zeroize::Zeroizing::new(error.into_bytes()));
+            Err(NotificationError::Validation(NotificationValidationError::InvalidUrl(
+                "target is not valid UTF-8",
+            )))
+        },
+    }
+}
+
 pub fn decrypt_delivery_target(
     cipher: &seal::Cipher,
-    stored: &database::queries::notifications::StoredNotificationChannel,
+    stored: &database::queries::notifications::StoredChannelTarget,
 ) -> Result<DeliveryTarget, NotificationError> {
-    let target_raw: Vec<u8> =
-        cipher.open(&stored.target_ciphertext).map_err(NotificationError::Open)?;
-    let target_bytes = zeroize::Zeroizing::new(target_raw);
-    let target_text =
-        zeroize::Zeroizing::new(String::from_utf8(target_bytes.to_vec()).map_err(|_| {
-            NotificationError::Validation(NotificationValidationError::InvalidUrl(
-                "target is not valid UTF-8",
-            ))
-        })?);
-    match stored.meta.kind {
-        database::types::notifications::NotificationChannelKind::Telegram => {
-            let Some(chat_id) = stored.meta.telegram_chat_id.clone() else {
-                return Err(NotificationError::Validation(
-                    NotificationValidationError::InvalidKindFields(
-                        "Telegram channel missing chat ID",
-                    ),
-                ));
-            };
-            Ok(DeliveryTarget::Telegram { bot_token: target_text, chat_id })
+    match stored {
+        database::queries::notifications::StoredChannelTarget::Telegram { bot_token, chat_id } => {
+            Ok(DeliveryTarget::Telegram {
+                bot_token: open_text(cipher, bot_token)?,
+                chat_id: chat_id.clone(),
+            })
         },
-        database::types::notifications::NotificationChannelKind::Webhook => {
-            let signing_secret = match &stored.secret_ciphertext {
+        database::queries::notifications::StoredChannelTarget::Webhook { url, signing_secret } => {
+            let signing_secret = match signing_secret {
                 Some(sealed) => {
-                    let bytes = cipher.open(sealed).map_err(NotificationError::Open)?;
-                    Some(zeroize::Zeroizing::new(bytes))
+                    let opened: Vec<u8> = cipher.open(sealed).map_err(NotificationError::Open)?;
+                    Some(zeroize::Zeroizing::new(opened))
                 },
                 None => None,
             };
-            Ok(DeliveryTarget::Webhook { url: target_text, signing_secret })
+            Ok(DeliveryTarget::Webhook { url: open_text(cipher, url)?, signing_secret })
         },
     }
 }
@@ -723,8 +734,7 @@ pub fn decrypt_delivery_target(
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum TestNotificationChannelOutcome {
-    Delivered { http_status: u16 },
-    Failed { http_status: Option<u16>, message: String },
+    Tested(database::queries::notifications::DeliveryOutcome),
     NotFound,
 }
 
@@ -761,10 +771,9 @@ pub async fn test_project_notification_channel(
     let Some((channel, project)) = loaded else {
         return Ok(TestNotificationChannelOutcome::NotFound);
     };
-    let target = decrypt_delivery_target(cipher, &channel)?;
+    let target = decrypt_delivery_target(cipher, &channel.target)?;
     let payload = DeliveryPayload {
         event: NotificationEvent::RunFailed,
-        is_test: true,
         project_slug: project.slug.as_str().to_owned(),
         repository: format!("{}/{}", project.github_owner.as_str(), project.github_repo.as_str()),
         run_id: None,
@@ -775,30 +784,12 @@ pub async fn test_project_notification_channel(
         failed_jobs: vec!["test-check".to_owned()],
         crashed_jobs: Vec::new(),
     };
-    let delivery = sender.deliver(&target, &payload).await;
-    let (status, http_status, error_message, outcome) = match delivery {
-        DeliveryResult::Succeeded { http_status } => (
-            database::types::notifications::NotificationDeliveryStatus::Succeeded,
-            i16::try_from(http_status).ok(),
-            None,
-            TestNotificationChannelOutcome::Delivered { http_status },
-        ),
-        DeliveryResult::PermanentFailure { http_status, message }
-        | DeliveryResult::TransientFailure { http_status, message } => (
-            database::types::notifications::NotificationDeliveryStatus::Failed,
-            http_status.and_then(|code| i16::try_from(code).ok()),
-            Some(message.clone()),
-            TestNotificationChannelOutcome::Failed { http_status, message },
-        ),
-    };
+    let outcome = sender.deliver(&target, &payload).await.into_outcome();
+    let delivered = outcome.clone();
     let recorded = pool
         .write(async move |connection| {
             database::queries::notifications::record_notification_delivery(
-                connection,
-                channel_id,
-                status,
-                http_status,
-                error_message.as_deref(),
+                connection, channel_id, &delivered,
             )
             .await
         })
@@ -812,7 +803,7 @@ pub async fn test_project_notification_channel(
             );
         },
     }
-    Ok(outcome)
+    Ok(TestNotificationChannelOutcome::Tested(outcome))
 }
 
 #[must_use]
@@ -837,7 +828,7 @@ pub fn event_for_channel(
     channel: &database::queries::notifications::NotificationChannelMeta,
     state: database::types::RunState,
     has_fuzz_crash: bool,
-    previous_terminal_state: Option<database::types::RunState>,
+    previous_concluded_state: Option<database::types::RunState>,
 ) -> Option<NotificationEvent> {
     if has_fuzz_crash && channel.notify_on_fuzz_crash {
         return Some(NotificationEvent::FuzzCrash);
@@ -848,7 +839,7 @@ pub fn event_for_channel(
         },
         database::types::RunState::Succeeded => {
             if channel.notify_on_recovery
-                && previous_terminal_state == Some(database::types::RunState::Failed)
+                && previous_concluded_state == Some(database::types::RunState::Failed)
             {
                 Some(NotificationEvent::RunRecovered)
             } else {
@@ -873,7 +864,7 @@ pub(crate) async fn enqueue_run_notifications(
     if !eval.has_fuzz_crash
         && eval.state != database::types::RunState::Failed
         && !(eval.state == database::types::RunState::Succeeded
-            && eval.previous_terminal_state == Some(database::types::RunState::Failed))
+            && eval.previous_concluded_state == Some(database::types::RunState::Failed))
     {
         return Ok(());
     }
@@ -895,7 +886,7 @@ pub(crate) async fn enqueue_run_notifications(
             channel,
             eval.state,
             eval.has_fuzz_crash,
-            eval.previous_terminal_state,
+            eval.previous_concluded_state,
         ) else {
             continue;
         };
@@ -944,12 +935,20 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:169.254.169.254",
             "::ffff:10.0.0.5",
+            "::127.0.0.1",
+            "64:ff9b::a00:1",
+            "2001::1",
+            "2001:db8::1",
+            "2002:7f00:1::1",
+            "3fff::1",
+            "ff02::1",
         ];
         for raw in blocked {
             let ip: std::net::IpAddr = raw.parse().unwrap();
             assert!(crate::notifications::is_forbidden_ip(ip), "{raw} must be blocked");
         }
-        let allowed = ["1.1.1.1", "8.8.8.8", "149.154.167.220", "2606:4700:4700::1111"];
+        let allowed =
+            ["1.1.1.1", "8.8.8.8", "149.154.167.220", "2606:4700:4700::1111", "2a00:1450::1"];
         for raw in allowed {
             let ip: std::net::IpAddr = raw.parse().unwrap();
             assert!(!crate::notifications::is_forbidden_ip(ip), "{raw} must be allowed");

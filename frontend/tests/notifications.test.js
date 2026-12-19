@@ -19,6 +19,8 @@ test("validateChannelName trims valid names and rejects empty or control chars",
   });
   assert.equal(validateChannelName("   ").ok, false);
   assert.equal(validateChannelName("bad\nname").ok, false);
+  assert.equal(validateChannelName("é".repeat(80)).ok, true);
+  assert.equal(validateChannelName("é".repeat(81)).ok, false);
 });
 
 test("validateTelegramBotToken validates BotFather token shape", () => {
@@ -37,6 +39,8 @@ test("validateTelegramChatId accepts numeric chat IDs and @channels", () => {
     value: "@garimpo_alerts",
   });
   assert.equal(validateTelegramChatId("invalid chat").ok, false);
+  assert.equal(validateTelegramChatId("1".repeat(21)).ok, false);
+  assert.equal(validateTelegramChatId(`@${"a".repeat(33)}`).ok, false);
 });
 
 test("validateWebhookUrl enforces HTTPS and rejects localhost or embedded creds", () => {
@@ -65,9 +69,10 @@ test("parseChannelKind, parseTriggerEvents, and formatSubscribedEvents", () => {
   assert.equal(parseChannelKind("telegram"), "telegram");
   assert.equal(parseChannelKind("webhook"), "webhook");
   assert.equal(parseChannelKind("slack"), null);
-  assert.deepEqual(parseTriggerEvents(["push", "schedule", "push", "unknown"]), [
+  assert.deepEqual(parseTriggerEvents(["push", "idle", "schedule", "push", "unknown"]), [
     "push",
     "schedule",
+    "idle",
   ]);
   assert.deepEqual(
     formatSubscribedEvents({

@@ -1,4 +1,4 @@
-DROP INDEX runs_previous_terminal_by_project_ref;
+DROP INDEX runs_concluded_by_project_ref;
 DROP INDEX project_notification_channels_enabled_by_project;
 DROP TABLE project_notification_channels;
 DROP FUNCTION valid_notification_trigger_events(run_trigger_event[]);

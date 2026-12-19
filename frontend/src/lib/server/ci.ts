@@ -1268,6 +1268,8 @@ export async function deleteProjectSecret(
   );
 }
 
+const NOTIFICATION_TIMEOUT_MS = 15_000;
+
 function notificationChannelKindView(kind: NotificationChannelKind): NotificationChannelKindView {
   switch (kind) {
     case NotificationChannelKind.TELEGRAM:
@@ -1303,12 +1305,14 @@ function triggerEventToProto(event: TriggerEventFilterView): RunTriggerEvent {
       return RunTriggerEvent.PULL_REQUEST;
     case "schedule":
       return RunTriggerEvent.SCHEDULE;
+    case "idle":
+      return RunTriggerEvent.IDLE;
     case "manual":
       return RunTriggerEvent.MANUAL;
   }
 }
 
-function triggerEventFromProto(event: RunTriggerEvent): TriggerEventFilterView | null {
+function triggerEventFromProto(event: RunTriggerEvent): TriggerEventFilterView {
   switch (event) {
     case RunTriggerEvent.PUSH:
       return "push";
@@ -1316,23 +1320,18 @@ function triggerEventFromProto(event: RunTriggerEvent): TriggerEventFilterView |
       return "pull_request";
     case RunTriggerEvent.SCHEDULE:
       return "schedule";
+    case RunTriggerEvent.IDLE:
+      return "idle";
     case RunTriggerEvent.MANUAL:
       return "manual";
     default:
-      return null;
+      throw new InvalidResponseError(`Unknown RunTriggerEvent: ${event}`);
   }
 }
 
 function notificationChannelView(
   channel: ProjectNotificationChannelMeta,
 ): ProjectNotificationChannelView {
-  const triggerEvents: TriggerEventFilterView[] = [];
-  for (const raw of channel.triggerEvents) {
-    const mapped = triggerEventFromProto(raw);
-    if (mapped !== null) {
-      triggerEvents.push(mapped);
-    }
-  }
   return {
     id: channel.id.toString(),
     projectId: channel.projectId.toString(),
@@ -1346,7 +1345,7 @@ function notificationChannelView(
     notifyOnRecovery: channel.notifyOnRecovery,
     notifyOnFuzzCrash: channel.notifyOnFuzzCrash,
     branchPattern: channel.branchPattern ?? null,
-    triggerEvents,
+    triggerEvents: channel.triggerEvents.map((event) => triggerEventFromProto(event)),
     lastDeliveryAt: iso(channel.lastDeliveryAt),
     lastDeliveryStatus: notificationDeliveryStatusView(channel.lastDeliveryStatus),
     lastDeliveryHttpStatus: channel.lastDeliveryHttpStatus ?? null,
@@ -1427,7 +1426,7 @@ export async function createProjectNotificationChannel(
       branchPattern: params.branchPattern ?? undefined,
       triggerEvents: params.triggerEvents.map((event) => triggerEventToProto(event)),
     },
-    { metadata: authMetadata(token) },
+    { metadata: authMetadata(token), timeoutMs: NOTIFICATION_TIMEOUT_MS },
   );
   if (!response.channel) {
     throw new InvalidResponseError("CreateNotifyChannel response missing channel metadata");
@@ -1480,7 +1479,7 @@ export async function updateProjectNotificationChannel(
       branchPattern: params.branchPattern ?? undefined,
       triggerEvents: params.triggerEvents.map((event) => triggerEventToProto(event)),
     },
-    { metadata: authMetadata(token) },
+    { metadata: authMetadata(token), timeoutMs: NOTIFICATION_TIMEOUT_MS },
   );
   if (!response.channel) {
     throw new InvalidResponseError("UpdateNotifyChannel response missing channel metadata");
@@ -1532,7 +1531,7 @@ export async function testProjectNotificationChannel(
       projectId: params.projectId,
       channelId: params.channelId,
     },
-    { metadata: authMetadata(token) },
+    { metadata: authMetadata(token), timeoutMs: NOTIFICATION_TIMEOUT_MS },
   );
   return {
     delivered: response.delivered,

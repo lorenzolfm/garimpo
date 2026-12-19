@@ -738,15 +738,18 @@ fn proto_trigger_event(event: database::types::RunTriggerEvent) -> i32 {
 fn proto_notification_channel_meta(
     meta: &database::queries::notifications::NotificationChannelMeta,
 ) -> crate::proto::ProjectNotificationChannelMeta {
-    let kind = match meta.kind {
-        database::types::notifications::NotificationChannelKind::Telegram => {
-            crate::proto::NotificationChannelKind::Telegram.into()
-        },
-        database::types::notifications::NotificationChannelKind::Webhook => {
-            crate::proto::NotificationChannelKind::Webhook.into()
+    let (kind, telegram_chat_id, has_signing_secret) = match &meta.target {
+        database::queries::notifications::ChannelTargetMeta::Telegram { chat_id } => (
+            crate::proto::NotificationChannelKind::Telegram,
+            Some(chat_id.as_str().to_owned()),
+            false,
+        ),
+        database::queries::notifications::ChannelTargetMeta::Webhook { has_signing_secret } => {
+            (crate::proto::NotificationChannelKind::Webhook, None, *has_signing_secret)
         },
     };
-    let last_delivery_status = meta.last_delivery_status.map(|status| match status {
+    let last_delivery = meta.last_delivery.as_ref();
+    let last_delivery_status = last_delivery.map(|delivery| match delivery.outcome.status() {
         database::types::notifications::NotificationDeliveryStatus::Succeeded => {
             crate::proto::NotificationDeliveryStatus::Succeeded.into()
         },
@@ -758,22 +761,24 @@ fn proto_notification_channel_meta(
         id: *meta.id,
         project_id: *meta.project_id,
         name: meta.name.as_str().to_owned(),
-        kind,
+        kind: kind.into(),
         target_preview: meta.target_preview.as_str().to_owned(),
-        telegram_chat_id: meta.telegram_chat_id.as_ref().map(|id| id.as_str().to_owned()),
-        has_signing_secret: meta.has_signing_secret,
+        telegram_chat_id,
+        has_signing_secret,
         enabled: meta.enabled,
         notify_on_failure: meta.notify_on_failure,
         notify_on_recovery: meta.notify_on_recovery,
         notify_on_fuzz_crash: meta.notify_on_fuzz_crash,
         branch_pattern: meta.branch_pattern.as_ref().map(|p| p.as_str().to_owned()),
         trigger_events: meta.trigger_events.iter().copied().map(proto_trigger_event).collect(),
-        last_delivery_at: meta.last_delivery_at.map(crate::grpc::timestamp),
+        last_delivery_at: last_delivery.map(|delivery| crate::grpc::timestamp(delivery.at)),
         last_delivery_status,
-        last_delivery_http_status: meta
-            .last_delivery_http_status
-            .and_then(|code| u32::try_from(code).ok()),
-        last_delivery_error: meta.last_delivery_error.clone(),
+        last_delivery_http_status: last_delivery
+            .and_then(|delivery| delivery.outcome.http_status())
+            .map(|http_status| u32::from(http_status.get())),
+        last_delivery_error: last_delivery
+            .and_then(|delivery| delivery.outcome.error())
+            .map(str::to_owned),
         created_at: Some(crate::grpc::timestamp(meta.created_at)),
         updated_at: Some(crate::grpc::timestamp(meta.updated_at)),
     }
@@ -3334,12 +3339,18 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 tonic::Status::invalid_argument(format!("telegram_chat_id: {error}"))
             })?;
         let trigger_events = parse_notify_trigger_events(&request.trigger_events)?;
-        let signing_secret = if request.clear_signing_secret {
-            features::notifications::SigningSecretChange::Clear
-        } else if let Some(secret) = request.replace_signing_secret {
-            features::notifications::SigningSecretChange::Replace(zeroize::Zeroizing::new(secret))
-        } else {
-            features::notifications::SigningSecretChange::Keep
+        let signing_secret = match (request.clear_signing_secret, request.replace_signing_secret) {
+            (false, None) => features::notifications::SigningSecretChange::Keep,
+            (true, None) => features::notifications::SigningSecretChange::Clear,
+            (false, Some(secret)) => features::notifications::SigningSecretChange::Replace(
+                zeroize::Zeroizing::new(secret),
+            ),
+            (true, Some(secret)) => {
+                drop(zeroize::Zeroizing::new(secret));
+                return Err(tonic::Status::invalid_argument(
+                    "clear_signing_secret and replace_signing_secret exclude each other",
+                ));
+            },
         };
         let outcome = features::notifications::update_project_notification_channel(
             &self.state.database,
@@ -3424,21 +3435,14 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         .await
         .map_err(|error| notification_feature_status(&error))?;
         match outcome {
-            features::notifications::TestNotificationChannelOutcome::Delivered { http_status } => {
+            features::notifications::TestNotificationChannelOutcome::Tested(delivery) => {
                 Ok(tonic::Response::new(crate::proto::TestNotifyChannelResponse {
-                    delivered: true,
-                    http_status: Some(u32::from(http_status)),
-                    error: None,
+                    delivered: delivery.status()
+                        == database::types::notifications::NotificationDeliveryStatus::Succeeded,
+                    http_status: delivery.http_status().map(|status| u32::from(status.get())),
+                    error: delivery.error().map(str::to_owned),
                 }))
             },
-            features::notifications::TestNotificationChannelOutcome::Failed {
-                http_status,
-                message,
-            } => Ok(tonic::Response::new(crate::proto::TestNotifyChannelResponse {
-                delivered: false,
-                http_status: http_status.map(u32::from),
-                error: Some(message),
-            })),
             features::notifications::TestNotificationChannelOutcome::NotFound => {
                 Err(tonic::Status::not_found("notification channel not found"))
             },

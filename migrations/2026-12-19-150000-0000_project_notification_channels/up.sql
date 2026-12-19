@@ -81,21 +81,25 @@ CREATE TABLE project_notification_channels (
     valid_notification_trigger_events(trigger_events)
   ),
   CONSTRAINT project_notification_channels_delivery_consistent CHECK (
-    (
-      last_delivery_at IS NULL
-      AND last_delivery_status IS NULL
-      AND last_delivery_http_status IS NULL
-      AND last_delivery_error IS NULL
-    )
-    OR (
-      last_delivery_at IS NOT NULL
-      AND isfinite(last_delivery_at)
-      AND last_delivery_status IS NOT NULL
-    )
+    CASE last_delivery_status
+      WHEN 'succeeded' THEN
+        last_delivery_at IS NOT NULL
+        AND last_delivery_http_status IS NOT NULL
+        AND last_delivery_error IS NULL
+      WHEN 'failed' THEN
+        last_delivery_at IS NOT NULL
+        AND last_delivery_error IS NOT NULL
+      ELSE
+        last_delivery_at IS NULL
+        AND last_delivery_http_status IS NULL
+        AND last_delivery_error IS NULL
+    END
+  ),
+  CONSTRAINT project_notification_channels_delivery_at_finite CHECK (
+    isfinite(last_delivery_at)
   ),
   CONSTRAINT project_notification_channels_http_status_valid CHECK (
-    last_delivery_http_status IS NULL
-    OR last_delivery_http_status BETWEEN 100 AND 599
+    last_delivery_http_status BETWEEN 100 AND 999
   ),
   CONSTRAINT project_notification_channels_error_valid CHECK (
     last_delivery_error IS NULL
@@ -115,6 +119,6 @@ CREATE INDEX project_notification_channels_enabled_by_project
   ON project_notification_channels (project_id, id)
   WHERE enabled;
 
-CREATE INDEX runs_previous_terminal_by_project_ref
+CREATE INDEX runs_concluded_by_project_ref
   ON runs (project_id, ref_name, id DESC)
-  WHERE state IN ('succeeded', 'failed', 'cancelled');
+  WHERE state IN ('succeeded', 'failed');

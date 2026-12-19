@@ -126,6 +126,7 @@ pub(crate) async fn conclude_cancelled_run(
         )
         .await?;
     }
+    crate::notifications::enqueue_run_notifications(connection, run.run.id).await?;
     let lookups: Vec<crate::metrics::TerminalJobLookup> = newly_cancelled
         .iter()
         .map(|job| {

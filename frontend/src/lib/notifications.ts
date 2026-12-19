@@ -1,13 +1,12 @@
 export const NOTIFICATION_CHANNELS_PER_PROJECT_MAX = 20;
-export const CHANNEL_NAME_MAX_LENGTH = 64;
+export const CHANNEL_NAME_MAX_LENGTH = 80;
 export const WEBHOOK_URL_MAX_BYTES = 2048;
 export const TELEGRAM_BOT_TOKEN_MAX_BYTES = 256;
-export const TELEGRAM_CHAT_ID_MAX_LENGTH = 64;
 export const SIGNING_SECRET_MAX_BYTES = 4096;
 
 export type NotificationChannelKindView = "telegram" | "webhook";
 export type NotificationDeliveryStatusView = "succeeded" | "failed";
-export type TriggerEventFilterView = "push" | "pull_request" | "schedule" | "manual";
+export type TriggerEventFilterView = "push" | "pull_request" | "schedule" | "idle" | "manual";
 
 export const TRIGGER_EVENT_OPTIONS: readonly {
   value: TriggerEventFilterView;
@@ -16,6 +15,7 @@ export const TRIGGER_EVENT_OPTIONS: readonly {
   { value: "push", label: "Push" },
   { value: "pull_request", label: "Pull request" },
   { value: "schedule", label: "Schedule" },
+  { value: "idle", label: "Idle" },
   { value: "manual", label: "Manual" },
 ];
 
@@ -69,7 +69,7 @@ export function validateChannelName(raw: string): ValidationResult<string> {
   if (value.length === 0) {
     return { ok: false, error: "Channel name is required." };
   }
-  if (value.length > CHANNEL_NAME_MAX_LENGTH) {
+  if ([...value].length > CHANNEL_NAME_MAX_LENGTH) {
     return {
       ok: false,
       error: `Channel name must be at most ${CHANNEL_NAME_MAX_LENGTH} characters.`,
@@ -94,7 +94,7 @@ export function validateTelegramBotToken(raw: string): ValidationResult<string> 
     return { ok: false, error: "Telegram bot token must have the format <bot_id>:<secret>." };
   }
   const [botId, secret] = parts;
-  if (!/^\d{1,20}$/.test(botId) || !/^[A-Za-z0-9_-]{16,128}$/.test(secret)) {
+  if (!/^\d{1,20}$/.test(botId) || !/^[A-Za-z0-9_-]{16,}$/.test(secret)) {
     return { ok: false, error: "Telegram bot token format is invalid." };
   }
   return { ok: true, value };
@@ -105,10 +105,7 @@ export function validateTelegramChatId(raw: string): ValidationResult<string> {
   if (value.length === 0) {
     return { ok: false, error: "Telegram chat ID is required." };
   }
-  if (value.length > TELEGRAM_CHAT_ID_MAX_LENGTH) {
-    return { ok: false, error: "Telegram chat ID is too long." };
-  }
-  if (!/^-?\d+$/.test(value) && !/^@[A-Za-z0-9_]{5,}$/.test(value)) {
+  if (!/^-?\d{1,20}$/.test(value) && !/^@[A-Za-z0-9_]{5,32}$/.test(value)) {
     return {
       ok: false,
       error: "Telegram chat ID must be a numeric chat ID (e.g. -1001234567890) or @channel.",
@@ -176,22 +173,9 @@ export function validateOptionalBranchPattern(raw: string): ValidationResult<str
 }
 
 export function parseTriggerEvents(entries: FormDataEntryValue[]): TriggerEventFilterView[] {
-  const seen = new Set<TriggerEventFilterView>();
-  const out: TriggerEventFilterView[] = [];
-  for (const entry of entries) {
-    if (
-      entry === "push" ||
-      entry === "pull_request" ||
-      entry === "schedule" ||
-      entry === "manual"
-    ) {
-      if (!seen.has(entry)) {
-        seen.add(entry);
-        out.push(entry);
-      }
-    }
-  }
-  return out;
+  return TRIGGER_EVENT_OPTIONS.map((option) => option.value).filter((value) =>
+    entries.includes(value),
+  );
 }
 
 export function formatSubscribedEvents(channel: ProjectNotificationChannelView): string[] {

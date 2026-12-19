@@ -137,7 +137,6 @@ impl Worker {
                 database,
                 github: None,
                 sentinel: None,
-                cipher: None,
                 notifications: None,
             },
             sessions,

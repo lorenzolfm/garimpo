@@ -282,7 +282,9 @@ async fn serve(
         let sender: std::sync::Arc<dyn features::notifications::NotificationSender> = cloned;
         sender
     });
-    let outbox_cipher = std::sync::Arc::clone(&cipher);
+    let notification_delivery = notification_client.map(|client| {
+        garimpo::notifications::Delivery { client, cipher: std::sync::Arc::clone(&cipher) }
+    });
     let webhook_trusted_senders = std::sync::Arc::new(
         webhook.as_ref().map_or_else(features::github::TrustedSenders::default_owner, |settings| {
             settings.trusted_senders.clone()
@@ -516,9 +518,8 @@ async fn serve(
         });
         let outbox_context = garimpo::outbox::Context {
             database: databases.outbox.clone(),
-            cipher: Some(outbox_cipher),
             github: github_client.clone(),
-            notifications: notification_client,
+            notifications: notification_delivery,
             sentinel: Some(sentinel_runtime),
         };
         let outbox_sessions = databases.sessions.clone();

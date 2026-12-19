@@ -5,10 +5,111 @@ use diesel::QueryDsl as _;
 use diesel::SelectableHelper as _;
 
 pub const CHANNELS_PER_PROJECT_MAX: u16 = 20;
-const FAILED_JOBS_PER_RUN_MAX: u16 = 256;
 
 const _: () = assert!(CHANNELS_PER_PROJECT_MAX >= 1);
-const _: () = assert!(FAILED_JOBS_PER_RUN_MAX >= 1);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChannelTargetMeta {
+    Telegram { chat_id: crate::types::notifications::TelegramChatId },
+    Webhook { has_signing_secret: bool },
+}
+
+impl ChannelTargetMeta {
+    fn from_columns(
+        id: crate::types::NotificationChannelId,
+        kind: crate::types::notifications::NotificationChannelKind,
+        telegram_chat_id: Option<crate::types::notifications::TelegramChatId>,
+        has_signing_secret: bool,
+    ) -> Self {
+        match (kind, telegram_chat_id, has_signing_secret) {
+            (
+                crate::types::notifications::NotificationChannelKind::Telegram,
+                Some(chat_id),
+                false,
+            ) => Self::Telegram { chat_id },
+            (
+                crate::types::notifications::NotificationChannelKind::Webhook,
+                None,
+                has_signing_secret,
+            ) => Self::Webhook { has_signing_secret },
+            (kind, chat_id, has_signing_secret) => unreachable!(
+                "notification channel {}: {kind:?}, {chat_id:?}, signing {has_signing_secret}",
+                *id
+            ),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeliveryOutcome {
+    Succeeded { http_status: crate::types::notifications::DeliveryHttpStatus },
+    Failed { http_status: Option<crate::types::notifications::DeliveryHttpStatus>, error: String },
+}
+
+impl DeliveryOutcome {
+    #[must_use]
+    pub const fn status(&self) -> crate::types::notifications::NotificationDeliveryStatus {
+        match self {
+            Self::Succeeded { .. } => {
+                crate::types::notifications::NotificationDeliveryStatus::Succeeded
+            },
+            Self::Failed { .. } => crate::types::notifications::NotificationDeliveryStatus::Failed,
+        }
+    }
+
+    #[must_use]
+    pub const fn http_status(&self) -> Option<crate::types::notifications::DeliveryHttpStatus> {
+        match self {
+            Self::Succeeded { http_status } => Some(*http_status),
+            Self::Failed { http_status, .. } => *http_status,
+        }
+    }
+
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            Self::Succeeded { .. } => None,
+            Self::Failed { error, .. } => Some(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LastDelivery {
+    pub at: time::OffsetDateTime,
+    pub outcome: DeliveryOutcome,
+}
+
+impl LastDelivery {
+    fn from_columns(
+        id: crate::types::NotificationChannelId,
+        at: Option<time::OffsetDateTime>,
+        status: Option<crate::types::notifications::NotificationDeliveryStatus>,
+        http_status: Option<crate::types::notifications::DeliveryHttpStatus>,
+        error: Option<String>,
+    ) -> Option<Self> {
+        let (at, outcome) = match (at, status, http_status, error) {
+            (None, None, None, None) => return None,
+            (
+                Some(at),
+                Some(crate::types::notifications::NotificationDeliveryStatus::Succeeded),
+                Some(http_status),
+                None,
+            ) => (at, DeliveryOutcome::Succeeded { http_status }),
+            (
+                Some(at),
+                Some(crate::types::notifications::NotificationDeliveryStatus::Failed),
+                http_status,
+                Some(error),
+            ) => (at, DeliveryOutcome::Failed { http_status, error }),
+            (at, status, http_status, error) => unreachable!(
+                "notification channel {}: {at:?}, {status:?}, {http_status:?}, {error:?}",
+                *id
+            ),
+        };
+        Some(Self { at, outcome })
+    }
+}
 
 #[expect(clippy::struct_excessive_bools, reason = "maps directly to SQL boolean columns")]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,20 +117,15 @@ pub struct NotificationChannelMeta {
     pub id: crate::types::NotificationChannelId,
     pub project_id: crate::types::ProjectId,
     pub name: crate::types::notifications::NotificationChannelName,
-    pub kind: crate::types::notifications::NotificationChannelKind,
+    pub target: ChannelTargetMeta,
     pub target_preview: crate::types::notifications::TargetPreview,
-    pub telegram_chat_id: Option<crate::types::notifications::TelegramChatId>,
-    pub has_signing_secret: bool,
     pub enabled: bool,
     pub notify_on_failure: bool,
     pub notify_on_recovery: bool,
     pub notify_on_fuzz_crash: bool,
     pub branch_pattern: Option<crate::types::ci::BranchPattern>,
     pub trigger_events: Vec<crate::types::RunTriggerEvent>,
-    pub last_delivery_at: Option<time::OffsetDateTime>,
-    pub last_delivery_status: Option<crate::types::notifications::NotificationDeliveryStatus>,
-    pub last_delivery_http_status: Option<i16>,
-    pub last_delivery_error: Option<String>,
+    pub last_delivery: Option<LastDelivery>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -56,7 +152,7 @@ struct NotificationChannelMetaRow {
     trigger_events: Vec<Option<crate::types::RunTriggerEvent>>,
     last_delivery_at: Option<time::OffsetDateTime>,
     last_delivery_status: Option<crate::types::notifications::NotificationDeliveryStatus>,
-    last_delivery_http_status: Option<i16>,
+    last_delivery_http_status: Option<crate::types::notifications::DeliveryHttpStatus>,
     last_delivery_error: Option<String>,
     created_at: time::OffsetDateTime,
     updated_at: time::OffsetDateTime,
@@ -64,26 +160,30 @@ struct NotificationChannelMetaRow {
 
 impl From<NotificationChannelMetaRow> for NotificationChannelMeta {
     fn from(row: NotificationChannelMetaRow) -> Self {
-        let trigger_events: Vec<crate::types::RunTriggerEvent> =
-            row.trigger_events.into_iter().flatten().collect();
         Self {
             id: row.id,
             project_id: row.project_id,
             name: row.name,
-            kind: row.kind,
+            target: ChannelTargetMeta::from_columns(
+                row.id,
+                row.kind,
+                row.telegram_chat_id,
+                row.has_signing_secret,
+            ),
             target_preview: row.target_preview,
-            telegram_chat_id: row.telegram_chat_id,
-            has_signing_secret: row.has_signing_secret,
             enabled: row.enabled,
             notify_on_failure: row.notify_on_failure,
             notify_on_recovery: row.notify_on_recovery,
             notify_on_fuzz_crash: row.notify_on_fuzz_crash,
             branch_pattern: row.branch_pattern,
-            trigger_events,
-            last_delivery_at: row.last_delivery_at,
-            last_delivery_status: row.last_delivery_status,
-            last_delivery_http_status: row.last_delivery_http_status,
-            last_delivery_error: row.last_delivery_error,
+            trigger_events: row.trigger_events.into_iter().flatten().collect(),
+            last_delivery: LastDelivery::from_columns(
+                row.id,
+                row.last_delivery_at,
+                row.last_delivery_status,
+                row.last_delivery_http_status,
+                row.last_delivery_error,
+            ),
             created_at: row.created_at,
             updated_at: row.updated_at,
         }
@@ -91,13 +191,23 @@ impl From<NotificationChannelMetaRow> for NotificationChannelMeta {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct StoredNotificationChannel {
-    pub meta: NotificationChannelMeta,
-    pub target_ciphertext: crate::types::SealedBytea<seal::Sensitive>,
-    pub secret_ciphertext: Option<crate::types::SealedBytea<seal::Sensitive>>,
+pub enum StoredChannelTarget {
+    Telegram {
+        bot_token: crate::types::SealedBytea<seal::Sensitive>,
+        chat_id: crate::types::notifications::TelegramChatId,
+    },
+    Webhook {
+        url: crate::types::SealedBytea<seal::Sensitive>,
+        signing_secret: Option<crate::types::SealedBytea<seal::Sensitive>>,
+    },
 }
 
-#[expect(clippy::struct_excessive_bools, reason = "maps directly to SQL boolean columns")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredNotificationChannel {
+    pub enabled: bool,
+    pub target: StoredChannelTarget,
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::project_notification_channels,
@@ -105,57 +215,33 @@ pub struct StoredNotificationChannel {
 )]
 struct StoredNotificationChannelRow {
     id: crate::types::NotificationChannelId,
-    project_id: crate::types::ProjectId,
     name: crate::types::notifications::NotificationChannelName,
     kind: crate::types::notifications::NotificationChannelKind,
     target_ciphertext: crate::types::SealedBytea<seal::Sensitive>,
     target_preview: crate::types::notifications::TargetPreview,
     telegram_chat_id: Option<crate::types::notifications::TelegramChatId>,
     secret_ciphertext: Option<crate::types::SealedBytea<seal::Sensitive>>,
-    has_signing_secret: bool,
     enabled: bool,
-    notify_on_failure: bool,
-    notify_on_recovery: bool,
-    notify_on_fuzz_crash: bool,
-    branch_pattern: Option<crate::types::ci::BranchPattern>,
-    trigger_events: Vec<Option<crate::types::RunTriggerEvent>>,
-    last_delivery_at: Option<time::OffsetDateTime>,
-    last_delivery_status: Option<crate::types::notifications::NotificationDeliveryStatus>,
-    last_delivery_http_status: Option<i16>,
-    last_delivery_error: Option<String>,
-    created_at: time::OffsetDateTime,
-    updated_at: time::OffsetDateTime,
 }
 
 impl From<StoredNotificationChannelRow> for StoredNotificationChannel {
     fn from(row: StoredNotificationChannelRow) -> Self {
-        let trigger_events: Vec<crate::types::RunTriggerEvent> =
-            row.trigger_events.into_iter().flatten().collect();
-        Self {
-            meta: NotificationChannelMeta {
-                id: row.id,
-                project_id: row.project_id,
-                name: row.name,
-                kind: row.kind,
-                target_preview: row.target_preview,
-                telegram_chat_id: row.telegram_chat_id,
-                has_signing_secret: row.has_signing_secret,
-                enabled: row.enabled,
-                notify_on_failure: row.notify_on_failure,
-                notify_on_recovery: row.notify_on_recovery,
-                notify_on_fuzz_crash: row.notify_on_fuzz_crash,
-                branch_pattern: row.branch_pattern,
-                trigger_events,
-                last_delivery_at: row.last_delivery_at,
-                last_delivery_status: row.last_delivery_status,
-                last_delivery_http_status: row.last_delivery_http_status,
-                last_delivery_error: row.last_delivery_error,
-                created_at: row.created_at,
-                updated_at: row.updated_at,
+        let has_signing_secret = row.secret_ciphertext.is_some();
+        let target = match ChannelTargetMeta::from_columns(
+            row.id,
+            row.kind,
+            row.telegram_chat_id,
+            has_signing_secret,
+        ) {
+            ChannelTargetMeta::Telegram { chat_id } => {
+                StoredChannelTarget::Telegram { bot_token: row.target_ciphertext, chat_id }
             },
-            target_ciphertext: row.target_ciphertext,
-            secret_ciphertext: row.secret_ciphertext,
-        }
+            ChannelTargetMeta::Webhook { .. } => StoredChannelTarget::Webhook {
+                url: row.target_ciphertext,
+                signing_secret: row.secret_ciphertext,
+            },
+        };
+        Self { enabled: row.enabled, target }
     }
 }
 
@@ -164,11 +250,8 @@ impl From<StoredNotificationChannelRow> for StoredNotificationChannel {
 pub struct CreateNotificationChannelInput {
     pub project_id: crate::types::ProjectId,
     pub name: crate::types::notifications::NotificationChannelName,
-    pub kind: crate::types::notifications::NotificationChannelKind,
-    pub target_ciphertext: crate::types::SealedBytea<seal::Sensitive>,
+    pub target: StoredChannelTarget,
     pub target_preview: crate::types::notifications::TargetPreview,
-    pub telegram_chat_id: Option<crate::types::notifications::TelegramChatId>,
-    pub secret_ciphertext: Option<crate::types::SealedBytea<seal::Sensitive>>,
     pub enabled: bool,
     pub notify_on_failure: bool,
     pub notify_on_recovery: bool,
@@ -185,9 +268,27 @@ pub enum SigningSecretUpdate {
 }
 
 #[derive(Debug, Clone)]
-pub struct TargetRotation {
-    pub target_ciphertext: crate::types::SealedBytea<seal::Sensitive>,
+pub struct TelegramChatUpdate {
+    pub chat_id: crate::types::notifications::TelegramChatId,
     pub target_preview: crate::types::notifications::TargetPreview,
+}
+
+#[derive(Debug, Clone)]
+pub struct WebhookUrlUpdate {
+    pub url: crate::types::SealedBytea<seal::Sensitive>,
+    pub target_preview: crate::types::notifications::TargetPreview,
+}
+
+#[derive(Debug, Clone)]
+pub enum ChannelTargetUpdate {
+    Telegram {
+        bot_token: Option<crate::types::SealedBytea<seal::Sensitive>>,
+        chat: Option<TelegramChatUpdate>,
+    },
+    Webhook {
+        url: Option<WebhookUrlUpdate>,
+        signing_secret: SigningSecretUpdate,
+    },
 }
 
 #[expect(clippy::struct_excessive_bools, reason = "maps directly to SQL boolean columns")]
@@ -196,10 +297,7 @@ pub struct UpdateNotificationChannelInput {
     pub project_id: crate::types::ProjectId,
     pub channel_id: crate::types::NotificationChannelId,
     pub name: crate::types::notifications::NotificationChannelName,
-    pub target_rotation: Option<TargetRotation>,
-    pub telegram_chat_id: Option<crate::types::notifications::TelegramChatId>,
-    pub target_preview_override: Option<crate::types::notifications::TargetPreview>,
-    pub signing_secret: SigningSecretUpdate,
+    pub target: ChannelTargetUpdate,
     pub enabled: bool,
     pub notify_on_failure: bool,
     pub notify_on_recovery: bool,
@@ -382,23 +480,35 @@ pub async fn create_project_notification_channel(
         return Ok(CreateNotificationChannelOutcome::LimitReached);
     }
     let trigger_events = dedup_trigger_events(&input.trigger_events);
-    let has_signing_secret = input.secret_ciphertext.is_some();
+    let (kind, target_ciphertext, telegram_chat_id, secret_ciphertext) = match &input.target {
+        StoredChannelTarget::Telegram { bot_token, chat_id } => (
+            crate::types::notifications::NotificationChannelKind::Telegram,
+            bot_token,
+            Some(chat_id),
+            None,
+        ),
+        StoredChannelTarget::Webhook { url, signing_secret } => (
+            crate::types::notifications::NotificationChannelKind::Webhook,
+            url,
+            None,
+            signing_secret.as_ref(),
+        ),
+    };
     let created: Option<NotificationChannelMetaRow> =
         diesel::insert_into(crate::schema::project_notification_channels::table)
             .values((
                 crate::schema::project_notification_channels::project_id.eq(input.project_id),
                 crate::schema::project_notification_channels::name.eq(&input.name),
-                crate::schema::project_notification_channels::kind.eq(input.kind),
+                crate::schema::project_notification_channels::kind.eq(kind),
                 crate::schema::project_notification_channels::target_ciphertext
-                    .eq(&input.target_ciphertext),
+                    .eq(target_ciphertext),
                 crate::schema::project_notification_channels::target_preview
                     .eq(&input.target_preview),
-                crate::schema::project_notification_channels::telegram_chat_id
-                    .eq(&input.telegram_chat_id),
+                crate::schema::project_notification_channels::telegram_chat_id.eq(telegram_chat_id),
                 crate::schema::project_notification_channels::secret_ciphertext
-                    .eq(&input.secret_ciphertext),
+                    .eq(secret_ciphertext),
                 crate::schema::project_notification_channels::has_signing_secret
-                    .eq(has_signing_secret),
+                    .eq(secret_ciphertext.is_some()),
                 crate::schema::project_notification_channels::enabled.eq(input.enabled),
                 crate::schema::project_notification_channels::notify_on_failure
                     .eq(input.notify_on_failure),
@@ -459,29 +569,38 @@ pub async fn update_project_notification_channel(
         }
     }
     let now = connection.now();
-    let (target_ciphertext, target_preview) = match &input.target_rotation {
-        Some(rotated) => (rotated.target_ciphertext.clone(), rotated.target_preview.clone()),
-        None => (
-            existing.target_ciphertext,
-            input.target_preview_override.clone().unwrap_or(existing.target_preview),
-        ),
-    };
-    let telegram_chat_id = match existing.kind {
-        crate::types::notifications::NotificationChannelKind::Telegram => {
-            input.telegram_chat_id.clone().or(existing.telegram_chat_id)
-        },
-        crate::types::notifications::NotificationChannelKind::Webhook => None,
-    };
-    let secret_ciphertext = match existing.kind {
-        crate::types::notifications::NotificationChannelKind::Telegram => None,
-        crate::types::notifications::NotificationChannelKind::Webhook => {
-            match &input.signing_secret {
-                SigningSecretUpdate::Keep => existing.secret_ciphertext,
-                SigningSecretUpdate::Clear => None,
-                SigningSecretUpdate::Replace(sealed) => Some(sealed.clone()),
-            }
-        },
-    };
+    let (target_ciphertext, target_preview, telegram_chat_id, secret_ciphertext) =
+        match (&input.target, existing.kind) {
+            (
+                ChannelTargetUpdate::Telegram { bot_token, chat },
+                crate::types::notifications::NotificationChannelKind::Telegram,
+            ) => {
+                let (chat_id, target_preview) = match chat {
+                    Some(chat) => (Some(chat.chat_id.clone()), chat.target_preview.clone()),
+                    None => (existing.telegram_chat_id, existing.target_preview),
+                };
+                let bot_token = bot_token.clone().unwrap_or(existing.target_ciphertext);
+                (bot_token, target_preview, chat_id, None)
+            },
+            (
+                ChannelTargetUpdate::Webhook { url, signing_secret },
+                crate::types::notifications::NotificationChannelKind::Webhook,
+            ) => {
+                let (url, target_preview) = match url {
+                    Some(update) => (update.url.clone(), update.target_preview.clone()),
+                    None => (existing.target_ciphertext, existing.target_preview),
+                };
+                let signing_secret = match signing_secret {
+                    SigningSecretUpdate::Keep => existing.secret_ciphertext,
+                    SigningSecretUpdate::Clear => None,
+                    SigningSecretUpdate::Replace(sealed) => Some(sealed.clone()),
+                };
+                (url, target_preview, None, signing_secret)
+            },
+            (ChannelTargetUpdate::Telegram { .. } | ChannelTargetUpdate::Webhook { .. }, kind) => {
+                unreachable!("notification channel {} stays {kind:?}", *input.channel_id)
+            },
+        };
     let has_signing_secret = secret_ciphertext.is_some();
     let trigger_events = dedup_trigger_events(&input.trigger_events);
     let updated: Option<NotificationChannelMetaRow> = diesel::update(
@@ -547,24 +666,21 @@ fn sanitize_delivery_error(raw: &str) -> String {
 pub async fn record_notification_delivery(
     connection: &mut crate::WriteConnection<'_>,
     channel_id: crate::types::NotificationChannelId,
-    status: crate::types::notifications::NotificationDeliveryStatus,
-    http_status: Option<i16>,
-    error_message: Option<&str>,
+    outcome: &DeliveryOutcome,
 ) -> Result<RecordNotificationDeliveryOutcome, crate::Error> {
     assert!(*channel_id > 0);
-    if let Some(code) = http_status {
-        assert!((100..=599).contains(&code), "invalid HTTP status code {code}");
-    }
     let now = connection.now();
-    let error_text = error_message.map(sanitize_delivery_error);
+    let error_text = outcome.error().map(sanitize_delivery_error);
     let updated = diesel::update(
         crate::schema::project_notification_channels::table
             .filter(crate::schema::project_notification_channels::id.eq(channel_id)),
     )
     .set((
         crate::schema::project_notification_channels::last_delivery_at.eq(Some(now)),
-        crate::schema::project_notification_channels::last_delivery_status.eq(Some(status)),
-        crate::schema::project_notification_channels::last_delivery_http_status.eq(http_status),
+        crate::schema::project_notification_channels::last_delivery_status
+            .eq(Some(outcome.status())),
+        crate::schema::project_notification_channels::last_delivery_http_status
+            .eq(outcome.http_status()),
         crate::schema::project_notification_channels::last_delivery_error.eq(error_text),
     ))
     .execute_at_most_one(connection)
@@ -655,7 +771,7 @@ pub async fn load_run_notification_context(
         )
         .select(JobNameStateRow::as_select())
         .order(crate::schema::jobs::name.asc())
-        .load_at_most(connection, FAILED_JOBS_PER_RUN_MAX)
+        .load_at_most(connection, crate::queries::ci_runs::RUN_JOBS_MAX)
         .await?;
     let mut failed_jobs = Vec::new();
     let mut crashed_jobs = Vec::new();
@@ -690,7 +806,7 @@ pub struct RunNotificationEval {
     pub trigger_event: crate::types::RunTriggerEvent,
     pub state: crate::types::RunState,
     pub has_fuzz_crash: bool,
-    pub previous_terminal_state: Option<crate::types::RunState>,
+    pub previous_concluded_state: Option<crate::types::RunState>,
 }
 
 pub async fn load_run_notification_eval(
@@ -706,28 +822,26 @@ pub async fn load_run_notification_eval(
     let Some(run) = run else {
         return Ok(None);
     };
-    let crashed_job: Option<crate::types::JobId> = crate::schema::jobs::table
+    let crashed_jobs: Vec<crate::types::JobId> = crate::schema::jobs::table
         .filter(crate::schema::jobs::run_id.eq(run_id))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Crashed))
         .select(crate::schema::jobs::id)
-        .limit(1)
-        .load_at_most_one(connection)
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;
-    let previous_terminal_state = if run.state == crate::types::RunState::Succeeded {
+    let previous_concluded_state = if run.state == crate::types::RunState::Succeeded {
         crate::schema::runs::table
             .filter(crate::schema::runs::project_id.eq(run.project_id))
             .filter(crate::schema::runs::ref_name.eq(&run.ref_name))
             .filter(crate::schema::runs::id.lt(run.id))
-            .filter(crate::schema::runs::state.eq_any([
-                crate::types::RunState::Succeeded,
-                crate::types::RunState::Failed,
-                crate::types::RunState::Cancelled,
-            ]))
+            .filter(
+                crate::schema::runs::state
+                    .eq_any([crate::types::RunState::Succeeded, crate::types::RunState::Failed]),
+            )
             .select(crate::schema::runs::state)
             .order(crate::schema::runs::id.desc())
-            .limit(1)
-            .load_at_most_one(connection)
+            .load_up_to(connection, std::num::NonZeroU16::MIN)
             .await?
+            .pop()
     } else {
         None
     };
@@ -737,7 +851,7 @@ pub async fn load_run_notification_eval(
         ref_name: run.ref_name,
         trigger_event: run.trigger_event,
         state: run.state,
-        has_fuzz_crash: crashed_job.is_some(),
-        previous_terminal_state,
+        has_fuzz_crash: !crashed_jobs.is_empty(),
+        previous_concluded_state,
     }))
 }
