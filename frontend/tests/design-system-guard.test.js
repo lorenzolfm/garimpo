@@ -39,7 +39,6 @@ const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
  * @type {Readonly<Record<string, number>>}
  */
 const PALETTE_CLASS_BASELINE = Object.freeze({
-  "lib/components/FuzzJobSummaryCard.svelte": 30,
   "lib/components/JobLogViewer.svelte": 21,
   "lib/components/MarkdownSummary.svelte": 15,
   "lib/components/MutationReport.svelte": 3,
@@ -50,7 +49,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
   "lib/components/schedule/SlotBookingForm.svelte": 1,
   "lib/components/schedule/SlotDetailPanel.svelte": 18,
   "lib/components/schedule/WeekCalendar.svelte": 3,
-  "lib/fuzz.ts": 11,
   "lib/live-refresh.ts": 2,
   "lib/performance.ts": 15,
   "lib/runs.ts": 6,
@@ -59,8 +57,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
   "routes/admin/totp/+page.svelte": 1,
   "routes/projects/[slug]/+layout.svelte": 13,
   "routes/projects/[slug]/+page.svelte": 7,
-  "routes/projects/[slug]/crashes/[artifactId]/+page.svelte": 61,
-  "routes/projects/[slug]/fuzzing/+page.svelte": 46,
   "routes/projects/[slug]/observability/+page.svelte": 1,
   "routes/schedule/+page.svelte": 16,
 });
@@ -93,8 +89,6 @@ const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "routes/machines/+page.svelte": 9,
   "routes/performance/+page.svelte": 3,
   "routes/projects/+page.svelte": 5,
-  "routes/projects/[slug]/crashes/[artifactId]/+page.svelte": 1,
-  "routes/projects/[slug]/fuzzing/+page.svelte": 2,
   "routes/projects/[slug]/observability/+page.svelte": 7,
   "routes/runs/+page.svelte": 2,
   "routes/runs/[id]/+page.svelte": 11,
