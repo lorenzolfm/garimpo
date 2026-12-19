@@ -22,15 +22,49 @@ the card was raised on, with its own dates, and follow-up compares against it.
   and the pass must share the check, head commit, event and base commit, because a run with
   another event or base can do different work. Earlier attempts of a run count too, from the
   release that began keeping their outcomes.
-- **Cargo cache misses** require five distinct runs that each rebuilt at least five
-  external crates after restoring artifacts. The estimate projects the sampled build
-  time, including zero for scans without misses, over successful runs of the check.
-  Cargo reports whole commands, so the time includes work beyond dependency rebuilds.
+- **Cargo cache misses** require five distinct runs whose commands together rebuilt at least
+  five external crates after restoring artifacts. See [Cargo cache misses](#cargo-cache-misses).
   Follow-up compares whole-job p95 with the original whole-job p95.
 
 The sweep reads up to eight recent successful runs for each of up to 16 checks per
 project, scanning up to 64 log chunks and 512 KiB from the successful attempt.
 Missing or truncated logs can hide expensive steps or cache misses.
+
+## Cargo cache misses
+
+The sweep records every Cargo command that finished after a derivation restored its artifacts,
+with its package selection and its counts of external and workspace crates. The card shows how
+many commands rebuilt external crates, the total number of commands, and the commands with the
+most rebuilds in the latest affected run.
+
+Cargo reports the time of a whole command, including workspace crates. The sweep takes the cost
+of the rebuilds from the first of these that applies:
+
+1. **Measured**: the time above the median of comparable commands in the project's sampled logs
+   that rebuilt no external crates. A comparable command has the same subcommand, packages,
+   targets, features and number of workspace crates. `check` and `clippy` generate no code for
+   the crates that they check, so they also compare across profiles and target platforms. Other
+   subcommands need the same profile, target platform and configuration.
+2. **Estimated**: the command's time multiplied by the share of external crates among the crates
+   that it built. Crates take different times to build, so this can be too high or too low.
+3. **Upper bound**: the whole time, when the command built no workspace crates to split it with.
+
+The estimate sums the costs of a run, counts zero for scans without misses, and projects the
+result over the successful runs of the check. Measured and estimated costs decide the rank. When
+they stay under ten minutes per week and the upper bounds raise the total above it, the card says
+"At most" and ranks below every CI card with a measured or estimated cost.
+
+The recommended option depends on how the commands that rebuilt differ from the commands of the
+same derivation that rebuilt nothing:
+
+- Another package or target selection with the same profile, target platform and configuration:
+  run those selections in the deps derivation. Each selection resolves its own features. Misses
+  from several selections get the same advice when no command reused the cache.
+- Another profile, target platform, configuration or set of features: align them with the deps
+  derivation.
+- Nothing to compare with: run the same commands in the deps derivation.
+
+When a run has several causes, the one with the most rebuilt crates decides.
 
 ## History and ownership
 

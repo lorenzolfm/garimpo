@@ -1,3 +1,4 @@
+mod cargo;
 mod fleet;
 mod recheck;
 
@@ -15,7 +16,6 @@ const CI_MIN_WEEKLY_MINUTES: f64 = 10.0;
 const FLAKY_CHECK_MIN_RATE: f64 = 0.05;
 const QUEUE_WAIT_P95_MIN_SECONDS: f64 = 60.0;
 const CACHE_RUNS_PER_CHECK: u32 = 8;
-const CARGO_CACHE_MISS_MIN_EXTERNAL_CRATES: u32 = 5;
 const FUZZ_CRASH_RATE_MIN_RUNS: u32 = 3;
 const FUZZ_CRASH_RATE_THRESHOLD: f64 = 0.20;
 const FUZZ_EXEC_REGRESSION_DROP_RATIO: f64 = 0.30;
@@ -77,12 +77,19 @@ pub struct MutationClusterSignal {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct CargoCacheMissSignal {
+pub struct CargoCommandRun {
+    pub derivation: String,
+    pub command: String,
+    pub external_crates: u32,
+    pub workspace_crates: u32,
+    pub seconds: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CargoJobScan {
     pub check_name: String,
     pub run_id: database::types::RunId,
-    pub external_crates: u32,
-    pub rebuild_seconds: f64,
-    pub command: String,
+    pub commands: Vec<CargoCommandRun>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -126,7 +133,7 @@ pub struct SuggestionInputs {
     pub fuzz_crashes: Vec<FuzzCrashSignal>,
     pub fuzz_targets: Vec<FuzzTargetRunStats>,
     pub mutation_clusters: Vec<MutationClusterSignal>,
-    pub cargo_cache_misses: Vec<CargoCacheMissSignal>,
+    pub cargo_scans: Vec<CargoJobScan>,
     pub sentinel_findings: Vec<SentinelFindingSignal>,
     pub trace_anomalies: Vec<TraceAnomalySignal>,
     pub outcome_history: std::collections::BTreeMap<
@@ -184,13 +191,6 @@ pub struct SweepSummary {
 pub enum SweepProjectOutcome {
     Swept(SweepSummary),
     ProjectNotFound,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct CargoCacheMissHit {
-    pub external_crates: u32,
-    pub rebuild_seconds: f64,
-    pub command: String,
 }
 
 fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
@@ -1232,120 +1232,7 @@ fn suggest_metrics_and_ci(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsi
         });
     }
 
-    let mut by_check = std::collections::BTreeMap::new();
-    for miss in &inputs.cargo_cache_misses {
-        if !inputs.is_removed(&miss.check_name)
-            && miss.external_crates >= CARGO_CACHE_MISS_MIN_EXTERNAL_CRATES
-            && miss.rebuild_seconds.is_finite()
-            && miss.rebuild_seconds > 0.0
-        {
-            by_check
-                .entry(&miss.check_name)
-                .or_insert_with(std::collections::BTreeMap::new)
-                .insert(miss.run_id, miss);
-        }
-    }
-    for hits in by_check.values() {
-        let Some(miss) = hits.values().next_back() else { continue };
-        let count = u32::try_from(hits.len()).unwrap_or(u32::MAX);
-        let total = hits.values().map(|hit| hit.rebuild_seconds).sum::<f64>();
-        let Some(&runs) = inputs.successful_runs.get(&miss.check_name) else { continue };
-        let scanned = runs.min(CACHE_RUNS_PER_CHECK);
-        if scanned < count {
-            continue;
-        }
-        let projected = total * f64::from(runs) / f64::from(scanned);
-        let Some(rank_score) = weekly_rank(count, projected, inputs.recent_days) else { continue };
-        let rebuild_seconds = total / f64::from(count);
-        let fp = check_fingerprint("metrics:cargo-cache-miss", &miss.check_name);
-        let metric = database::types::insights::InsightMetric::JobDurationP95;
-        let scope = check_or_project_scope(&miss.check_name);
-        let target = database::types::insights::InsightTarget::try_new(metric, scope)
-            .unwrap_or_else(|_| unreachable!("JobDurationP95 accepts check/project"));
-        let Some(series) = inputs
-            .check_duration_series
-            .iter()
-            .find(|series| series.check_name == miss.check_name && series.sample_count >= count)
-        else {
-            continue;
-        };
-        let Some(baseline_value) = series.p95_seconds.and_then(|seconds| {
-            database::types::insights::MetricValue::try_new(metric, seconds).ok()
-        }) else {
-            continue;
-        };
-        let confidence = make_confidence(0.82);
-        let query = format!("check=\"{}\" command=\"{}\"", miss.check_name, miss.command);
-        let link = format!("/runs/{}", *miss.run_id);
-        let link_label = format!("Inspect run #{}", *miss.run_id);
-        let evidence = make_evidence(
-            &format!(
-                "{} rebuilt external crates after restoring artifacts in {} runs from {period}.",
-                miss.check_name, count
-            ),
-            Some("cargo_dependency_cache_miss"),
-            Some(&query),
-            Some(&link),
-            Some(&link_label),
-            count,
-            vec![
-                format!("Latest command rebuilt {} crates: {}", miss.external_crates, miss.command),
-                format!("Mean build time on a miss: {}", format_duration_brief(rebuild_seconds)),
-                format!(
-                    "Projected {count} misses in {scanned} scans across {runs} successful runs."
-                ),
-            ],
-        );
-        let options = make_options(vec![
-            make_option(
-                "Align cargo flags, features, and RUSTFLAGS with the deps derivation",
-                "Restores full dependency cache hits cleanly; \
-                 requires auditing flake.nix check args.",
-                database::types::insights::OptionEffort::Low,
-                true,
-            ),
-            make_option(
-                "Create a dedicated cargoArtifacts derivation for this check profile",
-                "Guarantees cache alignment for specialized flags (e.g. clippy/test); \
-                 adds one derivation.",
-                database::types::insights::OptionEffort::Medium,
-                false,
-            ),
-            make_option(
-                "Verify Nix cache push and substituter hits for deps",
-                "Fixes cold-worker rebuilds if cache uploads were skipped; \
-                 needs cache diagnostics.",
-                database::types::insights::OptionEffort::Low,
-                false,
-            ),
-        ]);
-        out.push(SuggestedInsight {
-            signal_kind: kind,
-            fingerprint: fp,
-            target,
-            title: make_title(&format!(
-                "Repeated Cargo dependency rebuilds in {}",
-                miss.check_name
-            )),
-            summary: make_summary(&format!(
-                "{} runs averaged {} compiling after restoring cargoArtifacts.",
-                count,
-                format_duration_brief(rebuild_seconds)
-            )),
-            action: make_action(&format!(
-                "Compare {} flags with the cached build. Run #{} rebuilt {} crates.",
-                miss.command, *miss.run_id, miss.external_crates
-            )),
-            evidence,
-            options,
-            expected_impact: weekly_impact(rank_score),
-            confidence,
-            rank_score,
-            baseline_value,
-            baseline_days: inputs.recent_days,
-            baseline_sample_count: make_sample_count(series.sample_count),
-        });
-    }
+    cargo::suggest_cache_misses(inputs, out);
 }
 
 fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
@@ -1796,6 +1683,19 @@ struct CargoBuildState {
     restored: bool,
     command: String,
     external: u32,
+    workspace: u32,
+}
+
+impl CargoBuildState {
+    fn new(restored: bool, command: &str) -> Self {
+        Self { restored, command: command.to_owned(), external: 0, workspace: 0 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CrateSource {
+    External,
+    Workspace,
 }
 
 fn strip_ansi_codes(raw: &str) -> String {
@@ -1851,25 +1751,21 @@ fn parse_cargo_command(body: &str) -> Option<&str> {
     if stripped.starts_with("cargo ") { Some(stripped) } else { None }
 }
 
-fn is_external_crate_line(body: &str) -> bool {
-    let Some(rest) = body.strip_prefix("Compiling ").or_else(|| body.strip_prefix("Checking "))
-    else {
-        return false;
-    };
-    let Some((_crate_name, after_name)) = rest.split_once(" v") else {
-        return false;
-    };
-    if !after_name.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-        return false;
+fn parse_crate_source(body: &str) -> Option<CrateSource> {
+    let rest = body.strip_prefix("Compiling ").or_else(|| body.strip_prefix("Checking "))?;
+    let (_crate_name, after_name) = rest.split_once(" v")?;
+    if !after_name.starts_with(|first: char| first.is_ascii_digit()) {
+        return None;
     }
-    match after_name.split_once(" (") {
-        None => true,
-        Some((_, source_tail)) => {
-            source_tail.starts_with("https://")
-                || source_tail.starts_with("http://")
-                || source_tail.starts_with("ssh://")
-                || source_tail.starts_with("git://")
-        },
+    let Some((_, source)) = after_name.split_once(" (") else {
+        return Some(CrateSource::External);
+    };
+    if ["https://", "http://", "ssh://", "git://"].iter().any(|scheme| source.starts_with(scheme)) {
+        Some(CrateSource::External)
+    } else if source.starts_with('/') {
+        Some(CrateSource::Workspace)
+    } else {
+        None
     }
 }
 
@@ -1893,7 +1789,7 @@ fn parse_finished_seconds(body: &str) -> Option<f64> {
 
 #[derive(Default)]
 struct CargoScan {
-    worst: Option<CargoCacheMissHit>,
+    restored: Vec<CargoCommandRun>,
     slowest: Option<(String, f64)>,
 }
 
@@ -1919,10 +1815,7 @@ fn process_cargo_log_line(
                 line.strip_prefix("[garimpo-worker] running `").and_then(|s| s.strip_suffix('`'))
                 && cmd.starts_with("cargo ")
             {
-                builds.insert(
-                    String::new(),
-                    CargoBuildState { restored: false, command: cmd.to_owned(), external: 0 },
-                );
+                builds.insert(String::new(), CargoBuildState::new(false, cmd));
             }
         }
         return;
@@ -1940,26 +1833,24 @@ fn process_cargo_log_line(
     {
         builds.insert(
             derivation.to_owned(),
-            CargoBuildState {
-                restored: !is_deps_derivation(derivation),
-                command: "cargo".to_owned(),
-                external: 0,
-            },
+            CargoBuildState::new(!is_deps_derivation(derivation), "cargo"),
         );
     } else if let Some(cmd) = parse_cargo_command(body) {
         let restored = builds.get(derivation).is_some_and(|b| b.restored);
-        builds.insert(
-            derivation.to_owned(),
-            CargoBuildState { restored, command: cmd.to_owned(), external: 0 },
-        );
-    } else if is_external_crate_line(body) {
-        if let Some(entry) = builds.get_mut(derivation) {
-            entry.external = entry.external.saturating_add(1);
-        } else {
-            builds.insert(
-                derivation.to_owned(),
-                CargoBuildState { restored: false, command: "cargo".to_owned(), external: 1 },
-            );
+        builds.insert(derivation.to_owned(), CargoBuildState::new(restored, cmd));
+    } else if let Some(source) = parse_crate_source(body) {
+        match source {
+            CrateSource::External => {
+                let entry = builds
+                    .entry(derivation.to_owned())
+                    .or_insert_with(|| CargoBuildState::new(false, "cargo"));
+                entry.external = entry.external.saturating_add(1);
+            },
+            CrateSource::Workspace => {
+                if let Some(entry) = builds.get_mut(derivation) {
+                    entry.workspace = entry.workspace.saturating_add(1);
+                }
+            },
         }
     } else if let Some(seconds) = parse_finished_seconds(body) {
         *completed_commands += 1;
@@ -1977,42 +1868,25 @@ fn process_cargo_log_line(
         if let Some(state) = previous
             && state.restored
         {
-            builds.insert(
-                derivation.to_owned(),
-                CargoBuildState { restored: true, command: state.command.clone(), external: 0 },
-            );
-            if state.external > 0 {
-                let hit = CargoCacheMissHit {
-                    external_crates: state.external,
-                    rebuild_seconds: seconds,
-                    command: state.command,
-                };
-                let replace = scan.worst.as_ref().is_none_or(|cur| {
-                    hit.external_crates > cur.external_crates
-                        || (hit.external_crates == cur.external_crates
-                            && hit.rebuild_seconds > cur.rebuild_seconds)
-                });
-                if replace {
-                    scan.worst = Some(hit);
-                }
-            }
+            builds.insert(derivation.to_owned(), CargoBuildState::new(true, "cargo"));
+            scan.restored.push(CargoCommandRun {
+                derivation: derivation.to_owned(),
+                command: state.command,
+                external_crates: state.external,
+                workspace_crates: state.workspace,
+                seconds,
+            });
         }
     } else if body.starts_with("error: could not compile ")
         && let Some(entry) = builds.get_mut(derivation)
     {
         if entry.restored {
             entry.external = 0;
+            entry.workspace = 0;
         } else {
             builds.remove(derivation);
         }
     }
-}
-
-#[must_use]
-pub fn scan_cargo_log_for_cache_misses(
-    chunks: &[database::queries::insights::JobLogChunkForScan],
-) -> Option<CargoCacheMissHit> {
-    scan_cargo_log(chunks).worst
 }
 
 fn scan_cargo_log(chunks: &[database::queries::insights::JobLogChunkForScan]) -> CargoScan {
@@ -2067,6 +1941,7 @@ fn scan_cargo_log(chunks: &[database::queries::insights::JobLogChunkForScan]) ->
         }
     }
     assert!(builds.len() <= CARGO_LOG_BUILDS_MAX);
+    assert!(scan.restored.len() <= CARGO_LOG_COMMANDS_MAX);
     scan
 }
 
@@ -2247,7 +2122,7 @@ async fn collect_project_inputs(
     if let Some(fleet) = fleet {
         fleet.observe(project, &jobs, recent_start);
     }
-    let mut cargo_cache_misses = Vec::new();
+    let mut cargo_scans = Vec::new();
     let mut slow_steps = std::collections::BTreeMap::new();
     let mut successful_runs = std::collections::BTreeMap::new();
     let mut scanned_checks = std::collections::BTreeSet::new();
@@ -2280,13 +2155,11 @@ async fn collect_project_inputs(
                 ),
             );
         }
-        if let Some(hit) = scan.worst {
-            cargo_cache_misses.push(CargoCacheMissSignal {
+        if !scan.restored.is_empty() {
+            cargo_scans.push(CargoJobScan {
                 check_name: name.to_owned(),
                 run_id: job.run_id,
-                external_crates: hit.external_crates,
-                rebuild_seconds: hit.rebuild_seconds,
-                command: hit.command,
+                commands: scan.restored,
             });
         }
     }
@@ -2496,7 +2369,7 @@ async fn collect_project_inputs(
         fuzz_crashes,
         fuzz_targets,
         mutation_clusters,
-        cargo_cache_misses,
+        cargo_scans,
         sentinel_findings,
         trace_anomalies: Vec::new(),
         outcome_history,
@@ -2726,13 +2599,7 @@ mod tests {
                 exclude_re: r"database/src/queries/insights\.rs:.*check_bounds".to_owned(),
                 run_id: None,
             }],
-            cargo_cache_misses: vec![super::CargoCacheMissSignal {
-                check_name: "clippy".to_owned(),
-                run_id: database::types::RunId::try_from(99_i64).unwrap(),
-                external_crates: 140,
-                rebuild_seconds: 184.0,
-                command: "cargo clippy --workspace".to_owned(),
-            }],
+            cargo_scans: Vec::new(),
             sentinel_findings: vec![
                 super::SentinelFindingSignal {
                     fingerprint: "a1b2c3d4e5f60708".to_owned(),
@@ -2847,7 +2714,7 @@ mod tests {
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
             mutation_clusters: Vec::new(),
-            cargo_cache_misses: Vec::new(),
+            cargo_scans: Vec::new(),
             sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
             outcome_history: std::collections::BTreeMap::new(),
@@ -2871,7 +2738,7 @@ mod tests {
     }
 
     #[test]
-    fn cargo_log_scanner_detects_rebuilt_external_crates_and_ignores_deps_derivation() {
+    fn cargo_log_scanner_records_every_restored_command_and_ignores_the_deps_derivation() {
         let make_chunk = |stream, text: &str| database::queries::insights::JobLogChunkForScan {
             stream,
             data: database::types::ci::JobLogChunkData::try_from(text.as_bytes().to_vec()).unwrap(),
@@ -2884,15 +2751,32 @@ mod tests {
             "garimpo-clippy>    Checking tokio v1.54.1\n",
             "garimpo-clippy>    Checking database v0.1.0 (/build/source/database)\n",
             "garimpo-clippy>     Finished `dev` profile [unoptimized] target(s) in 1m 12.5s\n",
+            "garimpo-clippy> + cargo clippy -p seal\n",
+            "garimpo-clippy>    Checking seal v0.1.0 (/build/source/seal)\n",
+            "garimpo-clippy>     Finished `dev` profile [unoptimized] target(s) in 3s\n",
+            "garimpo-clippy>    Compiling fork v0.1.0 (https://github.com/a/b?rev=c#c)\n",
+            "garimpo-clippy>     Finished `dev` profile [unoptimized] target(s) in 4s\n",
         );
-        let hit = super::scan_cargo_log_for_cache_misses(&[make_chunk(
-            database::types::JobLogStream::Stderr,
-            rebuilt_log,
-        )])
-        .expect("should detect cache miss");
-        assert_eq!(hit.external_crates, 2);
-        assert!((hit.rebuild_seconds - 72.5).abs() < 1e-6);
-        assert_eq!(hit.command, "cargo clippy --workspace");
+        let scan = |text| {
+            super::scan_cargo_log(&[make_chunk(database::types::JobLogStream::Stderr, text)])
+                .restored
+        };
+        let run =
+            |derivation: &str, command: &str, crates: (u32, u32), seconds| super::CargoCommandRun {
+                derivation: derivation.to_owned(),
+                command: command.to_owned(),
+                external_crates: crates.0,
+                workspace_crates: crates.1,
+                seconds,
+            };
+        assert_eq!(
+            scan(rebuilt_log),
+            [
+                run("garimpo-clippy", "cargo clippy --workspace", (2, 1), 72.5),
+                run("garimpo-clippy", "cargo clippy -p seal", (0, 1), 3.0),
+                run("garimpo-clippy", "cargo", (1, 0), 4.0),
+            ]
+        );
 
         let deps_only_log = concat!(
             "garimpo-deps> copying cargo artifacts from /nix/store/empty\n",
@@ -2900,13 +2784,7 @@ mod tests {
             "garimpo-deps>    Compiling serde v1.0.230\n",
             "garimpo-deps>     Finished `dev` profile [unoptimized] target(s) in 40.0s\n",
         );
-        assert!(
-            super::scan_cargo_log_for_cache_misses(&[make_chunk(
-                database::types::JobLogStream::Stderr,
-                deps_only_log,
-            )])
-            .is_none()
-        );
+        assert_eq!(scan(deps_only_log), []);
 
         let ansi_and_eof_log = concat!(
             "garimpo-test> copying cargo artifacts from /nix/store/abc-deps\n",
@@ -2914,14 +2792,10 @@ mod tests {
             "garimpo-test> \x1b[1;32m   Compiling\x1b[0m serde v1.0.230\n",
             "garimpo-test>     Finished `test` profile [unoptimized] target(s) in 12.5s",
         );
-        let eof_hit = super::scan_cargo_log_for_cache_misses(&[make_chunk(
-            database::types::JobLogStream::Stderr,
-            ansi_and_eof_log,
-        )])
-        .expect("should detect cache miss across CSI 2K and EOF without trailing newline");
-        assert_eq!(eof_hit.external_crates, 1);
-        assert_eq!(eof_hit.command, "cargo nextest run");
-        assert!((eof_hit.rebuild_seconds - 12.5).abs() < 1e-6);
+        assert_eq!(
+            scan(ansi_and_eof_log),
+            [run("garimpo-test", "cargo nextest run", (1, 0), 12.5)]
+        );
 
         assert!(
             super::parse_finished_seconds("Finished `dev` profile target(s) in -1.0s").is_none()
@@ -2982,13 +2856,17 @@ mod tests {
             }],
             fuzz_targets: Vec::new(),
             mutation_clusters: Vec::new(),
-            cargo_cache_misses: (1_i64..=6)
-                .map(|id| super::CargoCacheMissSignal {
+            cargo_scans: (1_i64..=6)
+                .map(|id| super::CargoJobScan {
                     check_name: "clippy".to_owned(),
                     run_id: database::types::RunId::try_from(id).unwrap(),
-                    external_crates: 10,
-                    rebuild_seconds: if id == 6 { f64::INFINITY } else { 600.0 },
-                    command: long_cmd.clone(),
+                    commands: vec![super::CargoCommandRun {
+                        derivation: "clippy".to_owned(),
+                        command: long_cmd.clone(),
+                        external_crates: 10,
+                        workspace_crates: 1,
+                        seconds: if id == 6 { f64::INFINITY } else { 600.0 },
+                    }],
                 })
                 .collect(),
             sentinel_findings: vec![super::SentinelFindingSignal {
@@ -3126,7 +3004,7 @@ mod tests {
                     run_id: None,
                 },
             ],
-            cargo_cache_misses: Vec::new(),
+            cargo_scans: Vec::new(),
             sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
             outcome_history: std::collections::BTreeMap::new(),
@@ -3263,7 +3141,7 @@ mod tests {
             fuzz_crashes: Vec::new(),
             fuzz_targets: Vec::new(),
             mutation_clusters: Vec::new(),
-            cargo_cache_misses: Vec::new(),
+            cargo_scans: Vec::new(),
             sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
             outcome_history: std::collections::BTreeMap::new(),
