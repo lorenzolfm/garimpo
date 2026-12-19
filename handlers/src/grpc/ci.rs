@@ -2316,6 +2316,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 database::types::ArtifactKind::StepArtifact
             },
         };
+        if kind == database::types::ArtifactKind::StepArtifact && !meta.has_payload {
+            return Err(tonic::Status::invalid_argument("a step artifact must have a payload"));
+        }
         let relative_path = meta
             .relative_path
             .parse::<database::types::ArtifactRelativePath>()
@@ -2447,6 +2450,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             features::runs::UploadJobArtifactOutcome::TooManyArtifacts => {
                 Err(tonic::Status::resource_exhausted("job artifact count exceeds limit"))
             },
+            features::runs::UploadJobArtifactOutcome::OutsideLeasedAttempt => {
+                Err(tonic::Status::invalid_argument(
+                    "a step artifact path must start with step-artifacts/attempt-<attempt>/",
+                ))
+            },
             features::runs::UploadJobArtifactOutcome::PayloadTooLarge => {
                 Err(tonic::Status::resource_exhausted("artifact payload exceeds size limit"))
             },
@@ -2466,7 +2474,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let worker = authenticate_worker(
             &self.state.database,
             request.metadata(),
-            crate::grpc::database_status,
+            crate::grpc::retried_database_status,
         )
         .await?;
         let req = request.into_inner();
@@ -2486,7 +2494,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             upstream_job_name,
         )
         .await
-        .map_err(|error| crate::grpc::database_status(&error))?
+        .map_err(|error| crate::grpc::retried_database_status(&error))?
         {
             features::runs::ListUpstreamStepArtifactsOutcome::Listed { job_name, artifacts } => {
                 let job_name_str = job_name.as_str();
@@ -2518,7 +2526,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let worker = authenticate_worker(
             &self.state.database,
             request.metadata(),
-            crate::grpc::database_status,
+            crate::grpc::retried_database_status,
         )
         .await?;
         let req = request.into_inner();
@@ -2538,7 +2546,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             artifact_public_id,
         )
         .await
-        .map_err(|error| crate::grpc::database_status(&error))?
+        .map_err(|error| crate::grpc::retried_database_status(&error))?
         {
             features::runs::GetUpstreamStepArtifactPayloadOutcome::Found {
                 job_name,

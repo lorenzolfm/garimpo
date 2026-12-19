@@ -327,7 +327,7 @@ export type StepArtifactView = {
   jobId: string | null;
   jobPublicId: string;
   jobName: string;
-  relativePath: string;
+  attempt: number;
   displayPath: string;
   artifactName: string | null;
   sizeBytes: number;
@@ -341,12 +341,14 @@ export type StepArtifactJobGroup = {
   artifacts: StepArtifactView[];
 };
 
-export function stepArtifactDisplayPath(relativePath: string, jobName: string): string {
-  const prefix = `step-artifacts/${jobName}/`;
-  if (relativePath.startsWith(prefix) && relativePath.length > prefix.length) {
-    return relativePath.slice(prefix.length);
+export type StepArtifactLocation = { attempt: number; storedPath: string };
+
+export function parseStepArtifactPath(relativePath: string): StepArtifactLocation | null {
+  const match = /^step-artifacts\/attempt-(\d+)\/(?:files|named\/[^/]+)\/(.+)$/.exec(relativePath);
+  if (match === null) {
+    return null;
   }
-  return relativePath;
+  return { attempt: Number(match[1]), storedPath: match[2] };
 }
 
 export function groupStepArtifactsByJob(

@@ -16,6 +16,7 @@ pub enum UploadJobArtifactOutcome {
     StaleLease,
     Conflict,
     TooManyArtifacts,
+    OutsideLeasedAttempt,
     PayloadTooLarge,
     SizeMismatch,
     DigestMismatch,
@@ -713,6 +714,9 @@ pub async fn record_job_artifact_for_lease(
         },
         database::queries::runs::RecordJobArtifactOutcome::TooManyArtifacts => {
             UploadJobArtifactOutcome::TooManyArtifacts
+        },
+        database::queries::runs::RecordJobArtifactOutcome::OutsideLeasedAttempt => {
+            UploadJobArtifactOutcome::OutsideLeasedAttempt
         },
     })
 }

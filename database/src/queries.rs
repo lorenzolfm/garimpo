@@ -40,6 +40,14 @@ pub mod signal_queries;
 
 pub(crate) mod sql_functions {
     diesel::define_sql_function! {
+        #[sql_name = "starts_with"]
+        fn artifact_path_starts_with(
+            path: crate::schema::sql_types::ArtifactRelativePath,
+            prefix: diesel::sql_types::Text,
+        ) -> diesel::sql_types::Bool;
+    }
+
+    diesel::define_sql_function! {
         fn job_step_policy(
             kind: crate::schema::sql_types::JobKind,
             spec_json: diesel::sql_types::Jsonb,

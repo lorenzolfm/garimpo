@@ -19,7 +19,7 @@ import type {
 } from "$lib/performance";
 import {
   RUNS_SHOW_MAX,
-  stepArtifactDisplayPath,
+  parseStepArtifactPath,
   type JobView,
   type LogChunkView,
   type LogStreamName,
@@ -1257,30 +1257,12 @@ export async function deleteProjectSecret(
   );
 }
 
-type ParsedStepArtifactMetadata = {
-  artifactName: string | null;
-  stepName: string | null;
-};
-
-function parseStepArtifactMetadata(metadataJson: string): ParsedStepArtifactMetadata {
-  try {
-    const parsed: unknown = JSON.parse(metadataJson);
-    if (parsed !== null && typeof parsed === "object") {
-      const record = parsed as Record<string, unknown>;
-      const artifactName =
-        typeof record.artifact_name === "string" && record.artifact_name.trim().length > 0
-          ? record.artifact_name.trim()
-          : null;
-      const stepName =
-        typeof record.step_name === "string" && record.step_name.trim().length > 0
-          ? record.step_name.trim()
-          : null;
-      return { artifactName, stepName };
-    }
-  } catch {
-    return { artifactName: null, stepName: null };
+function parseStepArtifactName(metadataJson: string): string | null {
+  const metadata: unknown = JSON.parse(metadataJson);
+  if (metadata === null || typeof metadata !== "object" || !("artifact_name" in metadata)) {
+    return null;
   }
-  return { artifactName: null, stepName: null };
+  return typeof metadata.artifact_name === "string" ? metadata.artifact_name : null;
 }
 
 function artifactSizeToNumber(sizeBytes: bigint): number {
@@ -1308,16 +1290,18 @@ export async function listRunStepArtifacts(
   }
   return response.artifacts.map((artifact) => {
     const job = jobsByPublicId.get(artifact.jobPublicId) ?? null;
-    const meta = parseStepArtifactMetadata(artifact.metadataJson);
-    const jobName = job?.name ?? meta.stepName ?? artifact.jobPublicId;
+    const location = parseStepArtifactPath(artifact.relativePath);
+    if (location === null) {
+      throw new InvalidResponseError(`unexpected step artifact path: ${artifact.relativePath}`);
+    }
     return {
       publicId: artifact.publicId,
       jobId: job?.id ?? null,
       jobPublicId: artifact.jobPublicId,
-      jobName,
-      relativePath: artifact.relativePath,
-      displayPath: stepArtifactDisplayPath(artifact.relativePath, jobName),
-      artifactName: meta.artifactName,
+      jobName: job?.name ?? artifact.jobPublicId,
+      attempt: location.attempt,
+      displayPath: location.storedPath,
+      artifactName: parseStepArtifactName(artifact.metadataJson),
       sizeBytes: artifactSizeToNumber(artifact.sizeBytes),
       createdAt: iso(artifact.createdAt),
     };

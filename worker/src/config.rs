@@ -959,6 +959,7 @@ pub struct ArtifactDownloadSpec {
     pub name: Option<ArtifactName>,
     pub path: Option<ArtifactTargetPath>,
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepConfig {
     pub name: StepName,
@@ -1176,6 +1177,32 @@ impl CiConfig {
         Ok(())
     }
 
+    fn validate_artifact_downloads(&self) -> Result<(), ConfigError> {
+        for step in &self.steps {
+            for download in &step.download_artifacts {
+                let uploads = self
+                    .steps
+                    .iter()
+                    .find(|candidate| candidate.name == download.from)
+                    .map_or(&[][..], |source| source.artifacts.as_slice());
+                let reason = if uploads.is_empty() {
+                    "download_artifacts.from must reference a ci.toml step that declares artifacts"
+                } else if download.name.is_some()
+                    && !uploads.iter().any(|upload| upload.name == download.name)
+                {
+                    "download_artifacts.name must match an artifact name on the source step"
+                } else {
+                    continue;
+                };
+                return Err(ConfigError::InvalidArtifact {
+                    step: step.name.as_str().to_owned(),
+                    reason,
+                });
+            }
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub fn matching_steps(&self, context: &RunContext) -> Vec<&StepConfig> {
         let order = self.topological_order().unwrap_or_else(|_| (0..self.steps.len()).collect());
@@ -1210,6 +1237,7 @@ impl CiConfig {
         }
 
         let config = Self { nix, steps };
+        config.validate_artifact_downloads()?;
         if config.nix.enabled {
             drop(config.topological_order()?);
         } else {
@@ -1405,42 +1433,16 @@ fn validate_relative_workspace_path(
     raw: &str,
     allow_glob: bool,
 ) -> Result<String, ConfigError> {
-    if raw.is_empty() || raw.len() > MAX_ARTIFACT_PATH_LEN {
-        return Err(ConfigError::InvalidArtifact {
-            step: step.to_owned(),
-            reason: "artifact path must be 1..=255 bytes",
-        });
-    }
-    if raw.starts_with('/') || raw.contains('\\') || raw.bytes().any(|b| b == 0 || b < 0x20) {
-        return Err(ConfigError::InvalidArtifact {
-            step: step.to_owned(),
-            reason: "artifact path must be a safe relative POSIX path",
-        });
-    }
-    if !allow_glob && (raw.contains('*') || raw.contains('?')) {
+    if !allow_glob && raw.contains(['*', '?']) {
         return Err(ConfigError::InvalidArtifact {
             step: step.to_owned(),
             reason: "target extraction path must not contain glob wildcards",
         });
     }
     let trimmed = raw.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return Err(ConfigError::InvalidArtifact {
-            step: step.to_owned(),
-            reason: "artifact path must not be empty",
-        });
-    }
-    let mut segments = Vec::new();
-    for segment in trimmed.split('/') {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return Err(ConfigError::InvalidArtifact {
-                step: step.to_owned(),
-                reason: "artifact path must not contain empty, '.', or '..' segments",
-            });
-        }
-        segments.push(segment);
-    }
-    Ok(segments.join("/"))
+    crate::step_artifacts::check_relative_path(trimmed)
+        .map_err(|reason| ConfigError::InvalidArtifact { step: step.to_owned(), reason })?;
+    Ok(trimmed.to_owned())
 }
 
 fn parse_step_artifacts(
@@ -2351,6 +2353,27 @@ download_artifacts = [{ from = "build" }]
             crate::config::CiConfig::parse_toml(missing_need),
             Err(crate::config::ConfigError::InvalidArtifact { .. })
         ));
+
+        for (upload, download) in [
+            ("", "{ from = 'build' }"),
+            ("artifacts = ['dist']", "{ from = 'build', name = 'dist' }"),
+            (
+                "artifacts = { name = 'dist', paths = ['dist'] }",
+                "{ from = 'build', name = 'typo' }",
+            ),
+        ] {
+            let unmatched = format!(
+                "[[steps]]\nname = 'build'\ncommand = 'true'\n{upload}\n[[steps]]\nname = \
+                 'test'\nneeds = ['build']\ncommand = 'true'\ndownload_artifacts = [{download}]\n"
+            );
+            assert!(
+                matches!(
+                    crate::config::CiConfig::parse_toml(&unmatched),
+                    Err(crate::config::ConfigError::InvalidArtifact { .. })
+                ),
+                "{unmatched}"
+            );
+        }
 
         let unknown_key =
             "[[steps]]\nname = 'a'\ncommand = 'true'\nartifacts = { paths = ['a'], bogus = 1 }\n";

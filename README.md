@@ -61,6 +61,34 @@ Set `junit_reports` on a step to show its test results on the run page and in th
 example `junit_reports = ["target/nextest/default/junit.xml", "packages/**/junit.xml"]`. Paths are
 relative to the repository root. `*` matches within one path segment and `**` matches any number.
 
+Set `artifacts` on a step to keep files from its workspace. The run page lists them for download
+for 30 days. A later step that lists the producer in `needs` can fetch them before it runs:
+
+```toml
+[[steps]]
+name = "build"
+command = "cargo build --release"
+artifacts = [
+  { name = "dist", paths = ["target/release/app", "assets"] },
+  { paths = ["logs/**/*.log"], when = "on_failure" },
+]
+
+[[steps]]
+name = "smoke"
+needs = ["build"]
+command = "./imported/target/release/app --version"
+download_artifacts = [{ from = "build", name = "dist", path = "imported" }]
+```
+
+Artifact paths use the same wildcards as `junit_reports`, and a path to a directory includes its
+files. `when` is `"on_success"` by default and can be `"on_failure"` or `"always"`. A named
+artifact that holds a directory or several files is stored as one `.tar.zst` archive. Other files
+are stored one by one. Downloads keep the paths relative to the repository root and the executable
+bit, and write below `path` when you set it. Without `name`, a download fetches every artifact from
+the latest attempt of the source step. The step fails if there is nothing to download, or if it
+passed but its artifacts could not be stored. An attempt can store 64 artifacts of up to 16 MiB
+each, and an archive can hold 128 MiB before compression. Symbolic links and `.git` are left out.
+
 By default, `when.status = "on_success"` requires successful dependencies. Use `"on_failure"`
 to run after at least one dependency fails, or `"always"` to run after all dependencies finish
 regardless of outcome. A skipped failure hook does not trigger another failure hook. Branch and

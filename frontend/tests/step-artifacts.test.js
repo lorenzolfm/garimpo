@@ -35,12 +35,17 @@ after(async () => {
 });
 
 describe("step artifacts helpers", () => {
-  it("strips the step-artifacts/<job>/ prefix for display paths", () => {
-    assert.equal(
-      runsLib.stepArtifactDisplayPath("step-artifacts/build/dist/app.tar.gz", "build"),
-      "dist/app.tar.gz",
+  it("splits stored paths into the attempt and the path within the artifact", () => {
+    assert.deepEqual(
+      runsLib.parseStepArtifactPath("step-artifacts/attempt-1/files/dist/app.tar.gz"),
+      { attempt: 1, storedPath: "dist/app.tar.gz" },
     );
-    assert.equal(runsLib.stepArtifactDisplayPath("other/path.txt", "build"), "other/path.txt");
+    assert.deepEqual(
+      runsLib.parseStepArtifactPath("step-artifacts/attempt-12/named/dist/dist.tar.zst"),
+      { attempt: 12, storedPath: "dist.tar.zst" },
+    );
+    assert.equal(runsLib.parseStepArtifactPath("junit/attempt-1/junit.xml"), null);
+    assert.equal(runsLib.parseStepArtifactPath("step-artifacts/build/app"), null);
   });
 
   it("groups step artifacts by job while preserving order", () => {
@@ -50,7 +55,7 @@ describe("step artifacts helpers", () => {
         jobId: "10",
         jobPublicId: "01950000-0000-7000-8000-000000000010",
         jobName: "build",
-        relativePath: "step-artifacts/build/dist/app",
+        attempt: 1,
         displayPath: "dist/app",
         artifactName: "dist",
         sizeBytes: 2048,
@@ -61,7 +66,7 @@ describe("step artifacts helpers", () => {
         jobId: "11",
         jobPublicId: "01950000-0000-7000-8000-000000000011",
         jobName: "test",
-        relativePath: "step-artifacts/test/junit.xml",
+        attempt: 1,
         displayPath: "junit.xml",
         artifactName: null,
         sizeBytes: 512,
@@ -72,7 +77,7 @@ describe("step artifacts helpers", () => {
         jobId: "10",
         jobPublicId: "01950000-0000-7000-8000-000000000010",
         jobName: "build",
-        relativePath: "step-artifacts/build/dist/checksums.txt",
+        attempt: 1,
         displayPath: "dist/checksums.txt",
         artifactName: null,
         sizeBytes: 128,
@@ -106,7 +111,7 @@ describe("RunArtifactsSection component", () => {
             jobId: "10",
             jobPublicId: "01950000-0000-7000-8000-000000000010",
             jobName: "build",
-            relativePath: "step-artifacts/build/dist.tar.zst",
+            attempt: 1,
             displayPath: "dist.tar.zst",
             artifactName: "dist",
             sizeBytes: 4096,
@@ -117,7 +122,7 @@ describe("RunArtifactsSection component", () => {
             jobId: "11",
             jobPublicId: "01950000-0000-7000-8000-000000000011",
             jobName: "e2e",
-            relativePath: "step-artifacts/e2e/screenshots/fail.png",
+            attempt: 2,
             displayPath: "screenshots/fail.png",
             artifactName: null,
             sizeBytes: 512,
@@ -135,6 +140,8 @@ describe("RunArtifactsSection component", () => {
     assert.equal(body.includes("e2e"), true);
     assert.equal(body.includes("screenshots/fail.png"), true);
     assert.equal(body.includes("512 B"), true);
+    assert.equal(body.includes("attempt 2"), true);
+    assert.equal(body.includes("attempt 1"), false);
     assert.equal(
       body.includes('href="/runs/42/artifacts/01950000-0000-7000-8000-000000000001/download"'),
       true,

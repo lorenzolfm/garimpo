@@ -67,6 +67,11 @@
                           {artifact.artifactName}
                         </span>
                       {/if}
+                      {#if artifact.attempt > 1}
+                        <span class="font-mono text-[11px] text-fg-muted">
+                          {`attempt ${artifact.attempt}`}
+                        </span>
+                      {/if}
                     </div>
                   </div>
                   <div class="flex shrink-0 items-center gap-3">

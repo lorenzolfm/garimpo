@@ -7259,6 +7259,159 @@ async fn stored_step_policies_and_skips_are_constrained() -> Result<(), Box<dyn 
     Ok(())
 }
 
+async fn store_step_artifact(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    lease: &database::queries::ci_runs::LeasedJob,
+    path: &str,
+    payload: &[u8],
+) -> Result<database::queries::runs::RecordJobArtifactOutcome, Box<dyn std::error::Error>> {
+    let input = database::queries::runs::NewJobArtifact {
+        job_id: lease.job.id,
+        kind: database::types::ArtifactKind::StepArtifact,
+        relative_path: path.parse()?,
+        size_bytes: database::types::NonNegativeBigint::try_from(i64::try_from(payload.len())?)?,
+        sha256: database::types::Sha256Digest::try_from(vec![payload[0]; 32])?,
+        metadata_json: serde_json::json!({}),
+    };
+    Ok(pool
+        .write(async |connection| {
+            database::queries::runs::record_job_artifact_for_lease(
+                connection,
+                worker_id,
+                lease.lease_id,
+                &input,
+                Some(payload),
+            )
+            .await
+        })
+        .await?)
+}
+
+#[tokio::test]
+async fn step_artifacts_belong_to_one_attempt_and_reach_only_dependents()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "artifacts", vec!["nix".to_owned()], 2).await?;
+    let created = create_run_with_jobs(
+        pool,
+        project.id,
+        1,
+        vec![
+            ci_step("build", vec![], 2, serde_json::json!({}))?,
+            ci_step("test", vec!["build"], 1, serde_json::json!({}))?,
+        ],
+    )
+    .await?;
+
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(
+        database::queries::ci_runs::LEASE_TTL_DEFAULT,
+    )?;
+    let first = lease_ready_job(pool, worker.id, ttl).await?;
+    for index in 0..database::queries::runs::ARTIFACTS_PER_JOB_MAX {
+        let path = format!("step-artifacts/attempt-1/files/{index}");
+        let stored = store_step_artifact(pool, worker.id, &first, &path, b"old").await?;
+        assert!(matches!(stored, database::queries::runs::RecordJobArtifactOutcome::Created(_)));
+    }
+    assert_eq!(
+        store_step_artifact(pool, worker.id, &first, "step-artifacts/attempt-1/files/x", b"old")
+            .await?,
+        database::queries::runs::RecordJobArtifactOutcome::TooManyArtifacts
+    );
+    let stale = pool
+        .read(async |connection| {
+            database::queries::runs::list_artifacts_for_run(connection, created.run.id, None, false)
+                .await
+        })
+        .await?
+        .first()
+        .map(|artifact| artifact.public_id)
+        .unwrap();
+    let failed = database::queries::ci_runs::JobCompletion::Failed {
+        exit_code: std::num::NonZeroI32::new(1),
+        summary_markdown: None,
+    };
+    assert!(matches!(
+        finish_step(pool, worker.id, &first, failed).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+    ));
+
+    let second = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(second.job.id, first.job.id);
+    for path in ["step-artifacts/attempt-1/files/0", "files/0"] {
+        assert_eq!(
+            store_step_artifact(pool, worker.id, &second, path, b"new").await?,
+            database::queries::runs::RecordJobArtifactOutcome::OutsideLeasedAttempt
+        );
+    }
+    let path = "step-artifacts/attempt-2/files/0";
+    let stored = store_step_artifact(pool, worker.id, &second, path, b"new").await?;
+    let database::queries::runs::RecordJobArtifactOutcome::Created(current) = stored else {
+        panic!("expected the second attempt to store its artifact, got {stored:?}");
+    };
+    succeed_leased_job(pool, worker.id, second.job.id, second.lease_id, ttl).await?;
+
+    let dependent = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(&*dependent.job.name, "test");
+    let list = async |name: &str| {
+        let name: database::types::JobName = name.parse().unwrap();
+        pool.read(async |connection| {
+            database::queries::runs::list_upstream_step_artifacts_for_lease(
+                connection,
+                worker.id,
+                dependent.lease_id,
+                dependent.job.id,
+                &name,
+            )
+            .await
+        })
+        .await
+    };
+    assert_eq!(
+        list("build").await?,
+        database::queries::runs::ListUpstreamStepArtifactsOutcome::Listed {
+            job_name: "build".parse()?,
+            artifacts: vec![(*current).clone()],
+        }
+    );
+    assert_eq!(
+        list("test").await?,
+        database::queries::runs::ListUpstreamStepArtifactsOutcome::NotInDependsOn
+    );
+    let fetch = async |lease: &database::queries::ci_runs::LeasedJob, public_id| {
+        pool.read(async |connection| {
+            database::queries::runs::get_upstream_step_artifact_payload_for_lease(
+                connection,
+                worker.id,
+                lease.lease_id,
+                lease.job.id,
+                public_id,
+            )
+            .await
+        })
+        .await
+    };
+    assert_eq!(
+        fetch(&dependent, current.public_id).await?,
+        database::queries::runs::GetUpstreamStepArtifactPayloadOutcome::Found {
+            job_name: "build".parse()?,
+            artifact: current.clone(),
+            payload: Some(b"new".to_vec()),
+        }
+    );
+    assert_eq!(
+        fetch(&dependent, stale).await?,
+        database::queries::runs::GetUpstreamStepArtifactPayloadOutcome::NotFound
+    );
+    assert_eq!(
+        fetch(&second, current.public_id).await?,
+        database::queries::runs::GetUpstreamStepArtifactPayloadOutcome::StaleLease
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
 -> Result<(), Box<dyn std::error::Error>> {

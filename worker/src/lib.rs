@@ -6,6 +6,7 @@ pub mod logging;
 pub mod logs;
 pub mod mutation_diff;
 pub mod nix;
+pub mod path_glob;
 pub mod pipeline;
 pub mod secrets;
 pub mod step;
