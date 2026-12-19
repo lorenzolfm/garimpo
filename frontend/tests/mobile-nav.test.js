@@ -111,14 +111,11 @@ describe("responsive header layout", () => {
     const body = await response.text();
     assert.equal(response.status, 404);
 
-    // Control plane badge is visible on sm..md, hidden at lg, and visible again at xl:
-    assert.match(
-      body,
-      new RegExp(
-        '<span[^>]*class="[^"]*\\bhidden\\b[^"]*\\bsm:inline-flex\\b[^"]*\\blg:hidden\\b[^"]*' +
-          '\\bxl:inline-flex\\b[^"]*"[^>]*>\\s*control plane\\s*</span>',
-      ),
-    );
+    // Control plane badge is visible on sm..md, and gives its room to the nav from lg up:
+    const badge = body.match(/<span[^>]*class="([^"]*)"[^>]*>\s*control plane\s*<\/span>/);
+    assert.ok(badge);
+    const shown = badge[1].split(/\s+/).filter((name) => /(^|:)(hidden|inline-flex)$/.test(name));
+    assert.deepEqual(shown, ["hidden", "sm:inline-flex", "lg:hidden"]);
 
     // Desktop nav + quick-jump trigger + Sign out container is hidden below lg:
     assert.match(

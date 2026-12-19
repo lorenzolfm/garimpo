@@ -86,3 +86,34 @@ For completeness, the server also exports these infrastructure instruments:
    ```
 
 3. Open Grafana at <http://127.0.0.1:3000> -> **Explore** -> **Mimir** and query any of the PromQL series above (for example, `garimpo_jobs`, `garimpo_jobs_leases_overdue`, `garimpo_workers`, `garimpo_jobs_completed`, `garimpo_job_queue_wait_bucket`, `garimpo_job_run_duration_bucket`, `garimpo_github_webhooks`, `garimpo_github_check_run_failures`).
+
+## Data Sources
+
+A signed-in admin connects a Grafana under **Data sources** (`/data-sources`), with no deployment
+change. Project probes then read its Loki, Prometheus (or Mimir) and Tempo datasources, which
+garimpo calls **feeds**.
+
+1. **Create a token.** In Grafana, add a service account with the **Viewer** role and create a
+   token for it. garimpo warns when a token can do more than read.
+2. **Connect.** Paste the Grafana URL and the token. garimpo first checks that the URL answers as
+   a Grafana, without the token, then lists the datasources. An unreachable host, a redirect,
+   something other than Grafana, a refused token and a token that sees no usable feed each show
+   their own error, and nothing is saved.
+3. **Map the project.** On the project's observability page, choose feeds and **Suggest scope**.
+   garimpo proposes the services named like the project's slug (for `elo`: `elo`, `elo-signet`,
+   `elo-testnet4`). Nothing is saved until a person saves the scope.
+4. **Add a probe** and choose its feed. Metrics need a Prometheus feed, logs a Loki feed, and
+   traces a Tempo or Prometheus feed. The next sweep runs it.
+
+Rules garimpo keeps:
+
+- The token is sealed in Postgres, bound to its own row. No page, API answer, log line or trace
+  shows it. To change it, paste a new one. To change the URL, connect a new data source.
+- Requests go only to the host of the base URL, with a timeout and a size limit. Redirects are
+  never followed.
+- The URL must use `https`. Plain `http` is an explicit choice for a private or in-cluster host,
+  and garimpo refuses it when the name resolves to a public address.
+- A data source that probes use can't be disconnected. The error names the probes.
+- garimpo keeps at most 64 feeds of one Grafana: first those that probes use, then those it
+  already knows.
+- A datasource that disappears from Grafana is marked missing at the next check. Its probes stay.

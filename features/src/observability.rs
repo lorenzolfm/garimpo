@@ -22,7 +22,8 @@ pub struct ProjectObservabilityView {
     pub project_public_id: database::types::Uuidv7,
     pub project_slug: database::types::ProjectSlug,
     pub observability: Option<ConfiguredProjectObservability>,
-    pub probes: Vec<database::queries::observability::ProjectProbeRow>,
+    pub probes: Vec<database::queries::observability::ProjectProbeWithFeed>,
+    pub feeds: Vec<database::queries::data_sources::FeedRef>,
 }
 
 #[must_use]
@@ -57,17 +58,86 @@ pub enum SetProjectObservabilityOutcome {
 pub struct UpsertProjectProbeRequest {
     pub probe_public_id: Option<database::types::Uuidv7>,
     pub name: database::types::sentinel::SentinelProbeName,
-    pub spec: database::types::observability::ValidatedProbeSpec,
+    pub feed: FeedChoice,
+    pub draft: ProbeDraft,
     pub enabled: bool,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedChoice {
+    PublicId(database::types::Uuidv7),
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProbeDraft {
+    pub kind: database::types::observability::ProjectProbeKind,
+    pub query: database::types::observability::ObservabilityProbeQuery,
+    pub threshold: Option<database::types::observability::ProbeThreshold>,
+    pub window_seconds: database::types::observability::ObservabilityWindowSeconds,
+    pub severity: database::types::observability::ProjectProbeSeverity,
+}
+
+impl ProbeDraft {
+    fn on(
+        &self,
+        feed_type: database::types::data_sources::DataSourceFeedType,
+    ) -> Result<
+        database::types::observability::ValidatedProbeSpec,
+        database::types::observability::ObservabilityValueError,
+    > {
+        database::types::observability::ValidatedProbeSpec::try_new(
+            self.kind,
+            feed_type,
+            self.query.clone(),
+            self.threshold,
+            self.window_seconds,
+            self.severity,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnusableFeed {
+    NotFound,
+    Missing(database::types::data_sources::DataSourceFeedUid),
+    NoneConnected(database::types::data_sources::DataSourceFeedType),
+    Several(database::types::data_sources::DataSourceFeedType),
+    Invalid(database::types::observability::ObservabilityValueError),
+}
+
+impl std::fmt::Display for UnusableFeed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => formatter.write_str("feed not found"),
+            Self::Missing(uid) => {
+                write!(formatter, "feed {} is gone from its Grafana", uid.as_str())
+            },
+            Self::NoneConnected(feed_type) => write!(
+                formatter,
+                "no connected data source has a {} feed: connect a Grafana first",
+                feed_type.label()
+            ),
+            Self::Several(feed_type) => write!(
+                formatter,
+                "several {} feeds are connected: name one by its feed_public_id",
+                feed_type.label()
+            ),
+            Self::Invalid(error) => write!(formatter, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for UnusableFeed {}
 
 #[must_use]
 #[derive(Debug, Clone, PartialEq)]
 pub enum UpsertProbeTxOutcome {
-    Saved { probe: database::queries::observability::ProjectProbeRow, created: bool },
+    Saved { probe: Box<database::queries::observability::ProjectProbeWithFeed>, created: bool },
     ProbeNotFound,
     NameConflict,
     TooManyProbes,
+    UnusableFeed(UnusableFeed),
 }
 
 #[must_use]
@@ -76,13 +146,14 @@ pub enum UpsertProjectProbeOutcome {
     Saved {
         project_public_id: database::types::Uuidv7,
         project_slug: database::types::ProjectSlug,
-        probe: database::queries::observability::ProjectProbeRow,
+        probe: Box<database::queries::observability::ProjectProbeWithFeed>,
         created: bool,
     },
     ProjectNotFound,
     ProbeNotFound,
     NameConflict,
     TooManyProbes,
+    UnusableFeed(UnusableFeed),
 }
 
 #[must_use]
@@ -90,7 +161,7 @@ pub enum UpsertProjectProbeOutcome {
 pub enum SetProjectProbeEnabledOutcome {
     Updated {
         project_public_id: database::types::Uuidv7,
-        probe: database::queries::observability::ProjectProbeRow,
+        probe: Box<database::queries::observability::ProjectProbeWithFeed>,
     },
     NotFound,
 }
@@ -98,7 +169,7 @@ pub enum SetProjectProbeEnabledOutcome {
 #[must_use]
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeleteProbeTxOutcome {
-    Deleted(database::queries::observability::ProjectProbeRow),
+    Deleted(Box<database::queries::observability::ProjectProbeWithFeed>),
     NotFound,
 }
 
@@ -107,7 +178,7 @@ pub enum DeleteProbeTxOutcome {
 pub enum DeleteProbeByIdOutcome {
     Deleted {
         project_public_id: database::types::Uuidv7,
-        probe: database::queries::observability::ProjectProbeRow,
+        probe: Box<database::queries::observability::ProjectProbeWithFeed>,
     },
     NotFound,
 }
@@ -118,7 +189,7 @@ pub enum DeleteProjectProbeOutcome {
     Deleted {
         project_public_id: database::types::Uuidv7,
         project_slug: database::types::ProjectSlug,
-        probe: database::queries::observability::ProjectProbeRow,
+        probe: Box<database::queries::observability::ProjectProbeWithFeed>,
     },
     ProjectNotFound,
     ProbeNotFound,
@@ -186,6 +257,91 @@ async fn resolve_project(
     }
 }
 
+pub(crate) async fn project_slug(
+    connection: &mut database::ReadConnection<'_>,
+    lookup: &ProjectLookup,
+) -> Result<Option<database::types::ProjectSlug>, database::Error> {
+    Ok(resolve_project(connection, lookup).await?.map(|project| project.slug))
+}
+
+const fn default_feed_type(
+    kind: database::types::observability::ProjectProbeKind,
+) -> database::types::data_sources::DataSourceFeedType {
+    match kind {
+        database::types::observability::ProjectProbeKind::Metrics => {
+            database::types::data_sources::DataSourceFeedType::Prometheus
+        },
+        database::types::observability::ProjectProbeKind::Logs => {
+            database::types::data_sources::DataSourceFeedType::Loki
+        },
+        database::types::observability::ProjectProbeKind::Traces => {
+            database::types::data_sources::DataSourceFeedType::Tempo
+        },
+    }
+}
+
+async fn feed_of(
+    connection: &mut database::ReadConnection<'_>,
+    feed_id: database::types::DataSourceFeedId,
+) -> Result<database::queries::data_sources::FeedRef, database::Error> {
+    let found = database::queries::data_sources::get_feed_by_id(connection, feed_id).await?;
+    Ok(found.unwrap_or_else(|| unreachable!("project_probes_feed_fkey keeps a probe's feed")))
+}
+
+async fn with_feed(
+    connection: &mut database::ReadConnection<'_>,
+    probe: database::queries::observability::ProjectProbeRow,
+) -> Result<Box<database::queries::observability::ProjectProbeWithFeed>, database::Error> {
+    let feed = feed_of(connection, probe.feed_id).await?;
+    Ok(Box::new(database::queries::observability::ProjectProbeWithFeed { probe, feed }))
+}
+
+async fn choose_feed(
+    connection: &mut database::ReadConnection<'_>,
+    existing: Option<&database::queries::observability::ProjectProbeRow>,
+    choice: FeedChoice,
+    draft: &ProbeDraft,
+) -> Result<Result<database::queries::data_sources::FeedRef, UnusableFeed>, database::Error> {
+    let found = match choice {
+        FeedChoice::PublicId(public_id) => {
+            let found = database::queries::data_sources::get_feed(connection, public_id).await?;
+            let Some(found) = found else {
+                return Ok(Err(UnusableFeed::NotFound));
+            };
+            found
+        },
+        FeedChoice::Default => {
+            if let Some(existing) = existing
+                && draft.kind.allows_feed(existing.feed_type)
+            {
+                return feed_of(connection, existing.feed_id).await.map(Ok);
+            }
+            let wanted = default_feed_type(draft.kind);
+            let mut matching: Vec<_> = database::queries::data_sources::list_feeds(connection)
+                .await?
+                .into_iter()
+                .filter(|found| {
+                    found.feed.feed_type == wanted
+                        && found.feed.missing_since.is_none()
+                        && found.source.enabled
+                })
+                .collect();
+            let Some(only) = matching.pop() else {
+                return Ok(Err(UnusableFeed::NoneConnected(wanted)));
+            };
+            if !matching.is_empty() {
+                return Ok(Err(UnusableFeed::Several(wanted)));
+            }
+            only
+        },
+    };
+    let is_current = existing.is_some_and(|row| row.feed_id == found.feed.id);
+    if found.feed.missing_since.is_some() && !is_current {
+        return Ok(Err(UnusableFeed::Missing(found.feed.uid)));
+    }
+    Ok(Ok(found))
+}
+
 pub async fn get_project_observability_in_tx(
     connection: &mut database::ReadConnection<'_>,
     lookup: &ProjectLookup,
@@ -202,12 +358,14 @@ pub async fn get_project_observability_in_tx(
             });
     let probes =
         database::queries::observability::list_project_probes(connection, project.id).await?;
+    let feeds = database::queries::data_sources::list_feeds(connection).await?;
     Ok(GetProjectObservabilityOutcome::Found(Box::new(ProjectObservabilityView {
         project_id: project.id,
         project_public_id: project.public_id,
         project_slug: project.slug,
         observability,
         probes,
+        feeds,
     })))
 }
 
@@ -266,55 +424,64 @@ pub async fn upsert_project_probe_in_tx(
         database::queries::observability::lock_project_for_probe_write(connection, project_id)
             .await?;
     assert!(locked, "caller resolved project before upsert_project_probe_in_tx");
-    let params = database::queries::observability::UpsertProjectProbeParams {
-        name: request.name.clone(),
-        spec: request.spec.clone(),
-        enabled: request.enabled,
-    };
-    if let Some(public_id) = request.probe_public_id {
-        let Some(existing) =
-            database::queries::observability::get_project_probe_by_public_id(connection, public_id)
+    let existing = match request.probe_public_id {
+        Some(public_id) => {
+            let found = database::queries::observability::get_project_probe_by_public_id(
+                connection, public_id,
+            )
+            .await?;
+            let Some(existing) = found.filter(|probe| probe.project_id == project_id) else {
+                return Ok(UpsertProbeTxOutcome::ProbeNotFound);
+            };
+            if existing.name != request.name
+                && database::queries::observability::get_project_probe_by_name(
+                    connection,
+                    project_id,
+                    &request.name,
+                )
                 .await?
-        else {
-            return Ok(UpsertProbeTxOutcome::ProbeNotFound);
-        };
-        if existing.project_id != project_id {
-            return Ok(UpsertProbeTxOutcome::ProbeNotFound);
-        }
-        if existing.name != request.name
-            && database::queries::observability::get_project_probe_by_name(
+                .is_some()
+            {
+                return Ok(UpsertProbeTxOutcome::NameConflict);
+            }
+            Some(existing)
+        },
+        None => {
+            database::queries::observability::get_project_probe_by_name(
                 connection,
                 project_id,
                 &request.name,
             )
             .await?
-            .is_some()
-        {
-            return Ok(UpsertProbeTxOutcome::NameConflict);
-        }
-        let updated = database::queries::observability::update_project_probe(
+        },
+    };
+    let feed =
+        match choose_feed(connection, existing.as_ref(), request.feed, &request.draft).await? {
+            Ok(feed) => feed,
+            Err(unusable) => return Ok(UpsertProbeTxOutcome::UnusableFeed(unusable)),
+        };
+    let spec = match request.draft.on(feed.feed.feed_type) {
+        Ok(spec) => spec,
+        Err(error) => {
+            return Ok(UpsertProbeTxOutcome::UnusableFeed(UnusableFeed::Invalid(error)));
+        },
+    };
+    let params = database::queries::observability::UpsertProjectProbeParams {
+        name: request.name.clone(),
+        feed_id: feed.feed.id,
+        spec,
+        enabled: request.enabled,
+    };
+    if let Some(existing) = existing {
+        let probe = database::queries::observability::update_project_probe(
             connection,
             existing.id,
             &params,
         )
         .await?;
-        return Ok(UpsertProbeTxOutcome::Saved { probe: updated, created: false });
-    }
-
-    if let Some(existing) = database::queries::observability::get_project_probe_by_name(
-        connection,
-        project_id,
-        &request.name,
-    )
-    .await?
-    {
-        let updated = database::queries::observability::update_project_probe(
-            connection,
-            existing.id,
-            &params,
-        )
-        .await?;
-        return Ok(UpsertProbeTxOutcome::Saved { probe: updated, created: false });
+        let probe =
+            Box::new(database::queries::observability::ProjectProbeWithFeed { probe, feed });
+        return Ok(UpsertProbeTxOutcome::Saved { probe, created: false });
     }
 
     let existing_count =
@@ -323,11 +490,12 @@ pub async fn upsert_project_probe_in_tx(
         return Ok(UpsertProbeTxOutcome::TooManyProbes);
     }
     let public_id = database::types::Uuidv7::new(connection.now());
-    let created = database::queries::observability::insert_project_probe(
+    let probe = database::queries::observability::insert_project_probe(
         connection, project_id, public_id, &params,
     )
     .await?;
-    Ok(UpsertProbeTxOutcome::Saved { probe: created, created: true })
+    let probe = Box::new(database::queries::observability::ProjectProbeWithFeed { probe, feed });
+    Ok(UpsertProbeTxOutcome::Saved { probe, created: true })
 }
 
 pub async fn upsert_project_probe(
@@ -350,6 +518,9 @@ pub async fn upsert_project_probe(
             UpsertProbeTxOutcome::ProbeNotFound => UpsertProjectProbeOutcome::ProbeNotFound,
             UpsertProbeTxOutcome::NameConflict => UpsertProjectProbeOutcome::NameConflict,
             UpsertProbeTxOutcome::TooManyProbes => UpsertProjectProbeOutcome::TooManyProbes,
+            UpsertProbeTxOutcome::UnusableFeed(unusable) => {
+                UpsertProjectProbeOutcome::UnusableFeed(unusable)
+            },
         })
     })
     .await
@@ -375,7 +546,7 @@ pub async fn set_project_probe_enabled(
                 .await?;
         Ok(SetProjectProbeEnabledOutcome::Updated {
             project_public_id: project.public_id,
-            probe: updated,
+            probe: with_feed(connection, updated).await?,
         })
     })
     .await
@@ -401,7 +572,7 @@ pub async fn delete_project_probe_in_tx(
         },
     };
     Ok(match deleted {
-        Some(probe) => DeleteProbeTxOutcome::Deleted(probe),
+        Some(probe) => DeleteProbeTxOutcome::Deleted(with_feed(connection, probe).await?),
         None => DeleteProbeTxOutcome::NotFound,
     })
 }
@@ -443,7 +614,10 @@ pub async fn delete_project_probe_by_public_id(
         let project =
             database::queries::mcp_read::get_project_ref_by_id(connection, deleted.project_id)
                 .await?;
-        Ok(DeleteProbeByIdOutcome::Deleted { project_public_id: project.public_id, probe: deleted })
+        Ok(DeleteProbeByIdOutcome::Deleted {
+            project_public_id: project.public_id,
+            probe: with_feed(connection, deleted).await?,
+        })
     })
     .await
 }
@@ -524,6 +698,10 @@ mod tests {
         .await
         .unwrap();
 
+        let source =
+            crate::data_sources::testing::connected(&pool, "homelab", &[("loki", "loki")]).await;
+        let feed = super::FeedChoice::PublicId(source.feeds[0].public_id);
+
         let saved_scope = database::within(
             database::Budget::of(1),
             super::set_project_observability(
@@ -559,18 +737,19 @@ mod tests {
                 super::UpsertProjectProbeRequest {
                     probe_public_id: None,
                     name: "error-logs".parse().unwrap(),
-                    spec: database::types::observability::ValidatedProbeSpec::try_new(
-                        database::types::observability::ProjectProbeKind::Logs,
-                        database::types::observability::ObservabilityDatasourceUid::Loki,
-                        database::types::observability::ObservabilityProbeQuery::parse_trimmed(
-                            r#"{namespace="alpha-ns", service_name="alpha-api"}"#,
-                        )
-                        .unwrap(),
-                        None,
-                        database::types::observability::ObservabilityWindowSeconds::DEFAULT,
-                        database::types::observability::ProjectProbeSeverity::Warning,
-                    )
-                    .unwrap(),
+                    feed,
+                    draft: super::ProbeDraft {
+                        kind: database::types::observability::ProjectProbeKind::Logs,
+                        query:
+                            database::types::observability::ObservabilityProbeQuery::parse_trimmed(
+                                r#"{namespace="alpha-ns", service_name="alpha-api"}"#,
+                            )
+                            .unwrap(),
+                        threshold: None,
+                        window_seconds:
+                            database::types::observability::ObservabilityWindowSeconds::DEFAULT,
+                        severity: database::types::observability::ProjectProbeSeverity::Warning,
+                    },
                     enabled: true,
                 },
             ),
@@ -589,20 +768,21 @@ mod tests {
                 &pool,
                 super::ProjectLookup::Slug("beta".parse().unwrap()),
                 super::UpsertProjectProbeRequest {
-                    probe_public_id: Some(probe.public_id),
+                    probe_public_id: Some(probe.probe.public_id),
                     name: "hijack".parse().unwrap(),
-                    spec: database::types::observability::ValidatedProbeSpec::try_new(
-                        database::types::observability::ProjectProbeKind::Logs,
-                        database::types::observability::ObservabilityDatasourceUid::Loki,
-                        database::types::observability::ObservabilityProbeQuery::parse_trimmed(
-                            r#"{namespace="beta-ns"}"#,
-                        )
-                        .unwrap(),
-                        None,
-                        database::types::observability::ObservabilityWindowSeconds::DEFAULT,
-                        database::types::observability::ProjectProbeSeverity::Info,
-                    )
-                    .unwrap(),
+                    feed,
+                    draft: super::ProbeDraft {
+                        kind: database::types::observability::ProjectProbeKind::Logs,
+                        query:
+                            database::types::observability::ObservabilityProbeQuery::parse_trimmed(
+                                r#"{namespace="beta-ns"}"#,
+                            )
+                            .unwrap(),
+                        threshold: None,
+                        window_seconds:
+                            database::types::observability::ObservabilityWindowSeconds::DEFAULT,
+                        severity: database::types::observability::ProjectProbeSeverity::Info,
+                    },
                     enabled: true,
                 },
             ),
@@ -624,7 +804,7 @@ mod tests {
             panic!("expected view");
         };
         assert_eq!(view.probes.len(), 1);
-        assert_eq!(view.probes[0].public_id, probe.public_id);
+        assert_eq!(view.probes, std::slice::from_ref(&*probe));
 
         let deleted = database::within(
             database::Budget::of(1),
@@ -640,7 +820,7 @@ mod tests {
 
         let delete_again = database::within(
             database::Budget::of(1),
-            super::delete_project_probe_by_public_id(&pool, probe.public_id),
+            super::delete_project_probe_by_public_id(&pool, probe.probe.public_id),
         )
         .await
         .unwrap();

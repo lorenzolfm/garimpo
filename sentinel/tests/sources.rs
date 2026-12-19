@@ -328,3 +328,70 @@ fn alert_states_and_generator_links_are_kept() {
         ]
     );
 }
+
+#[test]
+fn a_grafana_is_recognised_by_its_health() {
+    let health = br#"{"database":"ok","version":"13.3.1","commit":"abc"}"#;
+    assert_eq!(sentinel::sources::parse_grafana_health(health).unwrap(), "ok");
+    for other in [&b"<html>"[..], br#"{"status":"ok"}"#, b"[]"] {
+        assert!(sentinel::sources::parse_grafana_health(other).is_err(), "{other:?}");
+    }
+}
+
+#[test]
+fn datasources_keep_their_uid_name_and_plugin_up_to_a_bound() {
+    let listed = br#"[{"id":1,"uid":"loki","name":"Loki","type":"loki","url":"http://loki"}]"#;
+    let found = sentinel::sources::parse_datasources(listed).unwrap();
+    let expected = sentinel::sources::Datasource {
+        uid: "loki".to_owned(),
+        name: "Loki".to_owned(),
+        plugin: "loki".to_owned(),
+    };
+    assert_eq!(found, [expected]);
+
+    let one = serde_json::json!({"uid": "a", "type": "loki"});
+    let max = sentinel::sources::DATASOURCES_MAX;
+    let body = |count: usize| serde_json::to_vec(&vec![one.clone(); count]).unwrap();
+    assert_eq!(sentinel::sources::parse_datasources(&body(max)).unwrap().len(), max);
+    assert_eq!(
+        sentinel::sources::parse_datasources(&body(max + 1)).unwrap_err(),
+        too_many("datasources", max + 1, max)
+    );
+}
+
+#[test]
+fn a_token_only_reads_when_every_permission_it_holds_does() {
+    let reach = |permissions: serde_json::Value| {
+        sentinel::sources::parse_token_reach(&serde_json::to_vec(&permissions).unwrap()).unwrap()
+    };
+    assert_eq!(
+        reach(serde_json::json!({"datasources:query": ["*"], "dashboards:read": ["*"]})),
+        sentinel::sources::TokenReach::ReadsOnly
+    );
+    for change in ["dashboards:write", "users:create", "alert.rules:delete", "unheard-of"] {
+        assert_eq!(
+            reach(serde_json::json!({"dashboards:read": ["*"], change: ["*"]})),
+            sentinel::sources::TokenReach::Changes,
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn label_values_parse_from_loki_prometheus_and_tempo() {
+    let labels = |body: &[u8]| sentinel::sources::parse_label_values(body);
+    assert_eq!(labels(br#"{"status":"success","data":["elo","api"]}"#).unwrap(), ["elo", "api"]);
+    assert_eq!(labels(br#"{"status":"success"}"#).unwrap(), Vec::<String>::new());
+    assert!(labels(br#"{"status":"error","error":"bad"}"#).is_err());
+
+    let tempo = br#"{"tagValues":[{"type":"string","value":"elo"}],"metrics":{}}"#;
+    assert_eq!(sentinel::sources::parse_tempo_tag_values(tempo).unwrap(), ["elo"]);
+    assert_eq!(sentinel::sources::parse_tempo_tag_values(b"{}").unwrap(), Vec::<String>::new());
+
+    let max = sentinel::sources::LABEL_VALUES_MAX;
+    let body = serde_json::json!({"status": "success", "data": vec!["a"; max + 1]});
+    assert_eq!(
+        labels(&serde_json::to_vec(&body).unwrap()).unwrap_err(),
+        too_many("label values", max + 1, max)
+    );
+}

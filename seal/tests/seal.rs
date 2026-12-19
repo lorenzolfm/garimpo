@@ -442,3 +442,48 @@ fn a_ciphertext_cut_short_anywhere_is_refused_as_too_short_or_by_its_tag() {
 
     for_each_class!(refused);
 }
+
+fn bound(
+    cipher: &seal::Cipher,
+    associated: &[u8],
+    plaintext: &str,
+) -> Result<seal::Ciphertext<seal::Sensitive>, seal::SealError> {
+    cipher.bound_to(associated).seal(plaintext)
+}
+
+#[test]
+fn a_bound_ciphertext_opens_only_with_what_it_was_bound_to() {
+    let cipher = seal::testing::cipher();
+    let sealed = bound(&cipher, b"row 1", "a token").unwrap();
+
+    let opened: String = cipher.bound_to(b"row 1").open(&sealed).unwrap();
+    assert_eq!(opened, "a token");
+
+    let mut wrong: Vec<&[u8]> = Vec::new();
+    for other in [b"row 2".as_slice(), b"row 1 ", b"row", b"\0"] {
+        let opened: Result<String, _> = cipher.bound_to(other).open(&sealed);
+        if opened != Err(seal::OpenError::TagMismatch) {
+            wrong.push(other);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_bound_ciphertext_and_an_unbound_one_never_open_as_each_other() {
+    let cipher = seal::testing::cipher();
+    let sealed = bound(&cipher, b"row 1", "a token").unwrap();
+    let unbound: seal::Ciphertext<seal::Sensitive> = cipher.seal("a token").unwrap();
+
+    let opened_unbound: Result<String, _> = cipher.open(&sealed);
+    let opened_bound: Result<String, _> = cipher.bound_to(b"row 1").open(&unbound);
+
+    assert_eq!(opened_unbound, Err(seal::OpenError::TagMismatch));
+    assert_eq!(opened_bound, Err(seal::OpenError::TagMismatch));
+}
+
+#[test]
+#[should_panic(expected = "a bound ciphertext names what it is bound to")]
+fn a_ciphertext_bound_to_nothing_is_refused() {
+    let _ = seal::testing::cipher().bound_to(b"");
+}

@@ -1,6 +1,7 @@
 mod bytea;
 pub mod ci;
 mod commit;
+pub mod data_sources;
 mod domain_text;
 mod enums;
 mod ids;
@@ -66,6 +67,8 @@ pub use self::ids::AdminSessionId;
 pub use self::ids::AdminTotpEnrolmentId;
 pub use self::ids::AdminTotpId;
 pub use self::ids::AdminUserId;
+pub use self::ids::DataSourceFeedId;
+pub use self::ids::DataSourceId;
 pub use self::ids::InsightId;
 pub use self::ids::JobArtifactId;
 pub use self::ids::JobId;

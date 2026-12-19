@@ -56,6 +56,7 @@ pub(crate) struct Settings {
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
     pub(crate) telemetry: telemetry::Settings,
+    pub(crate) ca_cert_file: Option<std::path::PathBuf>,
 }
 
 impl Settings {
@@ -80,9 +81,10 @@ impl Settings {
         let relying_party = sources.relying_party()?;
         let webhook = sources.webhook()?;
         let cache = sources.cache()?;
-        let github_app = sources.github_app(relying_party.origin())?;
+        let ca_cert_file = sources.ca_cert_file()?;
+        let github_app = sources.github_app(relying_party.origin(), ca_cert_file.clone())?;
         let projects_file = sources.projects_file()?;
-        let sentinel = sources.sentinel()?;
+        let sentinel = sources.sentinel(ca_cert_file.clone())?;
         let grafana_webhook_secret = sources.maybe_secret("GRAFANA_WEBHOOK_SECRET")?;
         if grafana_webhook_secret.is_some() && sentinel.is_none() {
             return Err("GRAFANA_WEBHOOK_SECRET requires SENTINEL_CONFIG".to_owned());
@@ -137,6 +139,7 @@ impl Settings {
                     .map_or_else(telemetry::Headers::default, Secret::into_exposed),
                 resource: sources.optional("OTEL_RESOURCE_ATTRIBUTES")?.unwrap_or_default(),
             },
+            ca_cert_file,
         };
         for key in SIGNAL_HEADERS {
             if sources.optional_text(key)?.is_some() {
@@ -410,6 +413,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
                     headers: _,
                     resource: _,
                 },
+            ca_cert_file: _,
         } = settings;
         let WebhookSettings { socket: _, secret: webhook_secret, trusted_senders: _ } = webhook;
         let GithubAppSettings {
@@ -576,7 +580,19 @@ impl<P: Process> Sources<P> {
         }
     }
 
-    fn github_app(&mut self, default_origin: &str) -> Result<Option<GithubAppSettings>, String> {
+    fn ca_cert_file(&mut self) -> Result<Option<std::path::PathBuf>, String> {
+        Ok(self
+            .lookup("SSL_CERT_FILE")?
+            .map(|(value, _)| value)
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| std::path::PathBuf::from(value.trim())))
+    }
+
+    fn github_app(
+        &mut self,
+        default_origin: &str,
+        ca_cert_file: Option<std::path::PathBuf>,
+    ) -> Result<Option<GithubAppSettings>, String> {
         let raw_app_id = self.maybe_take("GITHUB_APP_ID")?;
         let private_key =
             self.maybe_secret::<garimpo::github::AppPrivateKey>("GITHUB_APP_PRIVATE_KEY")?;
@@ -584,11 +600,6 @@ impl<P: Process> Sources<P> {
             self.maybe_parse::<garimpo::github::ApiBaseUrl>("GITHUB_API_BASE_URL")?;
         let details_base_url =
             self.maybe_parse::<garimpo::github::DetailsBaseUrl>("GITHUB_DETAILS_BASE_URL")?;
-        let ca_cert_file = self
-            .lookup("SSL_CERT_FILE")?
-            .map(|(value, _)| value)
-            .filter(|value| !value.is_empty())
-            .map(|value| std::path::PathBuf::from(value.as_str()));
         match (raw_app_id, private_key) {
             (None, None) => {
                 if api_base_url.is_some() {
@@ -712,7 +723,10 @@ impl<P: Process> Sources<P> {
         Ok(Some(std::path::PathBuf::from(raw.as_str())))
     }
 
-    fn sentinel(&mut self) -> Result<Option<Box<SentinelSettings>>, String> {
+    fn sentinel(
+        &mut self,
+        ca_cert_file: Option<std::path::PathBuf>,
+    ) -> Result<Option<Box<SentinelSettings>>, String> {
         let keys = [
             "SENTINEL_CONFIG",
             "GRAFANA_URL",
@@ -741,17 +755,12 @@ impl<P: Process> Sources<P> {
         if values.is_empty() {
             return Ok(None);
         }
-        if let Some((cert, _)) = self.lookup("SSL_CERT_FILE")? {
-            let trimmed = cert.trim();
-            if !trimmed.is_empty() {
-                values.insert("SSL_CERT_FILE", trimmed.to_owned());
-            }
-        }
         let lookup = |key: &str| match values.get(key) {
             Some(value) => Ok(value.clone()),
             None => Err(std::env::VarError::NotPresent),
         };
-        SentinelSettings::from_process(lookup).map(|settings| Some(Box::new(settings)))
+        let settings = SentinelSettings::from_process(lookup)?;
+        Ok(Some(Box::new(SentinelSettings { ca_cert_file, ..settings })))
     }
 
     fn relying_party(&mut self) -> Result<webauthn::RelyingParty, String> {
