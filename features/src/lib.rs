@@ -8,6 +8,7 @@ pub mod admin_sessions;
 pub mod admin_step_up;
 pub mod admin_totp;
 pub mod admins;
+pub mod analyses;
 pub mod batch;
 pub mod ci_projects;
 pub mod ci_runs;
@@ -15,10 +16,12 @@ pub mod ci_watch;
 pub mod ci_workers;
 pub mod cron;
 pub mod crons;
+pub mod data_sources;
 pub mod forwarded;
 pub mod fuzz;
 pub mod github;
 pub mod insights;
+pub mod junit;
 pub mod mcp;
 pub mod mcp_tokens;
 pub mod metrics;
@@ -33,6 +36,7 @@ pub mod projects;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;
+pub mod signals;
 pub mod watch;
 
 #[cfg(doctest)]

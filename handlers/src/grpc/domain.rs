@@ -114,6 +114,12 @@ fn proto_artifact_kind(value: database::types::ArtifactKind) -> i32 {
         database::types::ArtifactKind::MutationReport => {
             crate::proto::ArtifactKind::MutationReport.into()
         },
+        database::types::ArtifactKind::JunitReport => {
+            crate::proto::ArtifactKind::JunitReport.into()
+        },
+        database::types::ArtifactKind::StepArtifact => {
+            crate::proto::ArtifactKind::StepArtifact.into()
+        },
     }
 }
 
@@ -139,6 +145,8 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         managed_in_git: row.managed_in_git.is_some(),
         mode: proto_mode(row.effective_mode()),
+        config_sync_error: row.config_sync_error.clone(),
+        config_sync_error_at: row.config_sync_error_at.map(crate::grpc::timestamp),
     }
 }
 
@@ -1068,6 +1076,12 @@ impl crate::grpc::whole::public::RunsService for Runs {
             },
             crate::grpc::whole::public::artifact_kind_choice::Kind::MutationReport(()) => {
                 database::types::ArtifactKind::MutationReport
+            },
+            crate::grpc::whole::public::artifact_kind_choice::Kind::JunitReport(()) => {
+                database::types::ArtifactKind::JunitReport
+            },
+            crate::grpc::whole::public::artifact_kind_choice::Kind::StepArtifact(()) => {
+                database::types::ArtifactKind::StepArtifact
             },
         });
         let span = tracing::info_span!(

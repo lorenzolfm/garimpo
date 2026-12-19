@@ -3,6 +3,7 @@ import {
   PROJECTS_LIMIT,
   RUNS_FETCH_MAX,
   grpcProblem,
+  iso,
   listProjects,
   listUndeclaredRepos,
   parseBranch,
@@ -147,6 +148,8 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     appInstalled: boolean;
     appVisible: boolean;
     lastRunHasX8664LinuxChecks: boolean | null;
+    configSyncError: string | null;
+    configSyncErrorAt: string | null;
     defaultBranchRun: DefaultBranchRunSummary | null;
   }[] = [];
   let problem: string | null = null;
@@ -180,6 +183,8 @@ export const load: PageServerLoad = async ({ depends, url }) => {
         appInstalled,
         appVisible: appInstalled && githubRepoId !== null,
         lastRunHasX8664LinuxChecks: project.lastRunHasX8664LinuxChecks ?? null,
+        configSyncError: project.configSyncError ?? null,
+        configSyncErrorAt: iso(project.configSyncErrorAt),
         defaultBranchRun: null,
       };
     });

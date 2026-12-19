@@ -14,6 +14,8 @@ shapes_of_one_value!(
     crate::schema::sql_types::InsightScopeKind,
     crate::schema::sql_types::InsightSignalKind,
     crate::schema::sql_types::InsightState,
+    crate::schema::sql_types::InsightTitle,
+    crate::schema::sql_types::JobName,
     crate::schema::sql_types::JobState,
     crate::schema::sql_types::KeyCheckBlindIndex,
     crate::schema::sql_types::NixStoreHash,

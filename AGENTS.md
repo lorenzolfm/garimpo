@@ -133,11 +133,16 @@ Additional `dev` commands (`dev help` lists all):
 - `dev migrate`: run pending migrations on local Postgres
 - `dev mutants`: run `cargo mutants` on nextest
 - `dev fuzz <target | all>`: run `libFuzzer` against `fuzz/corpus`
-- `dev publish`: push the three images of a clean `HEAD` to GHCR, tagged with the commit.
-  On `main`, CI runs it once `nix` passes, then deploys `garimpo` and `garimpo-web`
-  through an auto-merged homelab pull request, also pinning `garimpo-worker` in the same
-  pull request whenever the worker's build inputs changed since the commit in
-  `apps/garimpo/worker.yaml`
+- `dev publish`: push four images (`garimpo`, `-web`, `-worker`, `-fuzz`) of a clean `HEAD`
+  to GHCR, tagged with the commit. `HEAD` must match `origin/main` unless you pass
+  `--allow-unpushed`. It is an emergency fallback and creates no provenance attestations
+
+On `main`, once `nix` passes, CI publishes those images and `garimpo-mutants` with
+`nix-ci-publish` from `prototypes/shared-ci`, tagged `<commit>` and `sha-<commit>`, plus `main`
+when the commit is still the branch tip. The `attest` job signs their provenance. The `deploy`
+job deploys `garimpo` and `garimpo-web` through an auto-merged homelab pull request, also
+pinning `garimpo-worker` in the same pull request whenever the worker's build inputs changed
+since the commit in `apps/garimpo/worker.yaml`.
 
 ## Repository Guardrails
 

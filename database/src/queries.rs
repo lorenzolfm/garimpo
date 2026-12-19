@@ -14,11 +14,14 @@ pub mod admin_user_passwords;
 pub mod admin_user_permissions;
 pub mod admin_user_totps;
 pub mod admin_users;
+pub mod analyses;
+pub mod analysts;
 pub mod ci_projects;
 pub mod ci_runs;
 pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
+pub mod data_sources;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
 pub mod insights;
@@ -35,8 +38,17 @@ pub mod projects;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;
+pub mod signal_queries;
 
 pub(crate) mod sql_functions {
+    diesel::define_sql_function! {
+        #[sql_name = "starts_with"]
+        fn artifact_path_starts_with(
+            path: crate::schema::sql_types::ArtifactRelativePath,
+            prefix: diesel::sql_types::Text,
+        ) -> diesel::sql_types::Bool;
+    }
+
     diesel::define_sql_function! {
         fn job_step_policy(
             kind: crate::schema::sql_types::JobKind,

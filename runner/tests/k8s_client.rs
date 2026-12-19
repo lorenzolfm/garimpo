@@ -514,6 +514,82 @@ async fn k8s_client_waits_for_the_job_verdict_before_classifying_a_failed_pod() 
 }
 
 #[tokio::test]
+async fn k8s_client_reports_why_a_pod_has_not_started() {
+    const PULL_ERROR: &str = "failed to authorize: 401 Unauthorized";
+    const NO_ROOM: &str = "0/1 nodes are available: 1 Insufficient memory.";
+
+    let handle = runner::JobHandle::for_run(sample_k8s_spec().run_id);
+    let waiting = |phase: &str, reason: &str| {
+        serde_json::json!({
+            "phase": phase,
+            "containerStatuses": [{
+                "name": "runner",
+                "state": { "waiting": { "reason": reason, "message": PULL_ERROR } },
+            }],
+        })
+    };
+    let blocked = |reason: &str, message: &str| {
+        runner::JobState::Blocked(runner::StartBlock::new(reason, Some(message)))
+    };
+    let cases = [
+        (waiting("Pending", "ContainerCreating"), runner::JobState::Pending),
+        (waiting("Pending", "PodInitializing"), runner::JobState::Pending),
+        (waiting("Pending", "ErrImagePull"), blocked("ErrImagePull", PULL_ERROR)),
+        (waiting("Pending", "ImagePullBackOff"), blocked("ImagePullBackOff", PULL_ERROR)),
+        (waiting("Failed", "ImagePullBackOff"), runner::JobState::Pending),
+        (
+            serde_json::json!({
+                "phase": "Pending",
+                "conditions": [{
+                    "type": "PodScheduled",
+                    "status": "False",
+                    "reason": "Unschedulable",
+                    "message": NO_ROOM,
+                }],
+            }),
+            blocked("Unschedulable", NO_ROOM),
+        ),
+        (
+            serde_json::json!({
+                "phase": "Pending",
+                "conditions": [
+                    { "type": "PodScheduled", "status": "True" },
+                    { "type": "Ready", "status": "False", "reason": "ContainersNotReady" },
+                ],
+            }),
+            runner::JobState::Pending,
+        ),
+    ];
+    let replies = cases
+        .iter()
+        .flat_map(|(pod_status, _)| {
+            [
+                serde_json::json!({ "status": { "active": 1 } }),
+                serde_json::json!({ "items": [{ "status": pod_status }] }),
+            ]
+        })
+        .map(|body| MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: body.to_string(),
+        })
+        .collect();
+
+    let (addr, server) = spawn_mock_k8s(replies).await.unwrap();
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        runner::K8sRunnerConfig::default(),
+    )
+    .unwrap();
+    for (pod_status, expected) in &cases {
+        assert_eq!(&client.poll(&handle).await.unwrap(), expected, "{pod_status}");
+    }
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn k8s_client_rejects_path_traversal_pod_name_and_propagates_pod_list_errors() {
     let spec = sample_k8s_spec();
     let handle = runner::JobHandle::for_run(spec.run_id);

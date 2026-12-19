@@ -124,6 +124,12 @@ pub async fn prune_expired_artifacts(
                     };
                     artifacts::retention::ArtifactKind::MutationReport { group_key }
                 },
+                database::types::ArtifactKind::JunitReport => {
+                    artifacts::retention::ArtifactKind::Log
+                },
+                database::types::ArtifactKind::StepArtifact => {
+                    artifacts::retention::ArtifactKind::StepArtifact
+                },
             };
             let size_bytes = u64::try_from(*row.size_bytes)
                 .unwrap_or_else(|_| unreachable!("NonNegativeBigint fits in u64"));

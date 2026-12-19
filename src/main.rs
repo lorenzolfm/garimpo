@@ -59,7 +59,7 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             Box::pin(serve(crate::environment::Settings::read()?)).await
         },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Create) => {
-            crate::commands::admin_create(crate::environment::Settings::read()?).await?;
+            Box::pin(crate::commands::admin_create(crate::environment::Settings::read()?)).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Deactivate) => {
@@ -73,6 +73,10 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(command)) => {
             crate::commands::admin_mcp_token(crate::environment::Settings::read()?, command)
                 .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Analyst(command)) => {
+            crate::commands::admin_analyst(crate::environment::Settings::read()?, command).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
@@ -148,6 +152,7 @@ async fn serve(
         drain_window,
         migrate_wait,
         telemetry,
+        ca_cert_file,
     } = settings;
     let github_client = match github_app {
         Some(app) => Some(std::sync::Arc::new(
@@ -162,14 +167,24 @@ async fn serve(
         )),
         None => None,
     };
-    let sentinel_runtime = match sentinel {
-        Some(sentinel_settings) => Some(std::sync::Arc::new(
-            crate::commands::build_sentinel_runtime(&sentinel_settings)
+    let configured_sentinel = match sentinel {
+        Some(sentinel_settings) => Some(
+            crate::commands::build_configured_sentinel(&sentinel_settings)
                 .map_err(|error| format!("sentinel: {error}"))?,
-        )),
+        ),
         None => None,
     };
     let (cipher, indexes) = (std::sync::Arc::new(cipher), std::sync::Arc::new(indexes));
+    let grafana_connector = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
+        garimpo::github::client::SharedTls::new(ca_cert_file.as_deref()),
+    ));
+    let sentinel_config =
+        configured_sentinel.as_ref().map(garimpo::sentinel::service::Configured::config);
+    let sentinel_runtime = std::sync::Arc::new(garimpo::sentinel::service::SentinelRuntime::new(
+        configured_sentinel,
+        std::sync::Arc::clone(&grafana_connector),
+        std::sync::Arc::clone(&cipher),
+    ));
     let crons = garimpo::crons::CRONS;
     #[cfg(feature = "testing")]
     let crons = if fast_enrolments { garimpo::crons::FAST_ENROLMENTS } else { crons };
@@ -224,7 +239,8 @@ async fn serve(
                     trusted_senders: config.trusted_senders.clone(),
                 }
             }),
-        });
+        })
+        .with_signals(grafana_connector.clone());
     let cache_cipher = std::sync::Arc::clone(&cipher);
     let cache_store = match cache.as_ref() {
         Some(crate::environment::CacheSettings { dir, .. }) => {
@@ -240,17 +256,17 @@ async fn serve(
             let writer: std::sync::Arc<dyn features::nix_cache::NarWriter> = cloned;
             writer
         });
-    let sentinel_config = sentinel_runtime.as_ref().map(|runtime| runtime.config());
-    let sentinel_sweeper: Option<std::sync::Arc<dyn features::sentinel::SweepRunner>> =
-        sentinel_runtime.as_ref().map(|runtime| {
-            let cloned = std::sync::Arc::clone(runtime);
-            let sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> = cloned;
-            sweeper
-        });
+    let sentinel_sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> =
+        std::sync::Arc::<garimpo::sentinel::service::SentinelRuntime>::clone(&sentinel_runtime);
     let retention = cache
         .as_ref()
         .zip(cache_store.clone())
         .map(|(settings, store)| (store, settings.retention));
+    let webhook_trusted_senders = std::sync::Arc::new(
+        webhook.as_ref().map_or_else(features::github::TrustedSenders::default_owner, |settings| {
+            settings.trusted_senders.clone()
+        }),
+    );
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -266,7 +282,10 @@ async fn serve(
         grafana_webhook_secret: grafana_webhook_secret
             .map(|secret| std::sync::Arc::new(secret.into_exposed())),
         sentinel_config,
-        sentinel_sweeper,
+        sentinel_sweeper: Some(sentinel_sweeper),
+        signal_reader: Some(grafana_connector.clone()),
+        data_source_connector: grafana_connector,
+        webhook_trusted_senders,
     };
     let ran = 'ran: {
         let failed = |error: &dyn std::fmt::Display| {
@@ -466,7 +485,7 @@ async fn serve(
             garimpo::cron::Context {
                 database: databases.crons.clone(),
                 github: github_client.clone(),
-                sentinel: sentinel_runtime.clone(),
+                sentinel: Some(std::sync::Arc::clone(&sentinel_runtime)),
             },
             draining.clone(),
         );
@@ -476,7 +495,7 @@ async fn serve(
         let outbox_context = garimpo::outbox::Context {
             database: databases.outbox.clone(),
             github: github_client.clone(),
-            sentinel: sentinel_runtime,
+            sentinel: Some(sentinel_runtime),
         };
         let outbox_sessions = databases.sessions.clone();
         let outbox_addresses = outbox.addresses();

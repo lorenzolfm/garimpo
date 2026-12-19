@@ -51,18 +51,20 @@ impl features::insights::IssueStatusFetcher for FakeIssueFetcher {
     }
 }
 
-async fn seed_project_and_worker(
+async fn seed_project(
     pool: &database::Pool,
-) -> (database::types::ProjectId, database::types::WorkerId) {
+    slug: &str,
+    repo_id: i64,
+) -> database::types::ProjectId {
     let project = database::within(
         database::Budget::of(1),
         features::ci_projects::upsert_project(
             pool,
             &database::queries::ci_projects::UpsertProjectInput {
-                slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+                slug: database::types::ProjectSlug::try_from(slug).unwrap(),
                 github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
-                github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
-                github_repo_id: database::types::PositiveBigint::try_from(42_001).unwrap(),
+                github_repo: database::types::GithubRepoName::try_from(slug).unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(repo_id).unwrap(),
                 installation_id: database::types::PositiveBigint::try_from(7_001).unwrap(),
                 create_only: false,
                 default_branch: None,
@@ -78,11 +80,16 @@ async fn seed_project_and_worker(
     )
     .await
     .unwrap();
-    let project_id = match project {
+    match project {
         database::queries::ci_projects::UpsertProjectOutcome::Upserted(p) => p.id,
         other => panic!("expected upserted project, got {other:?}"),
-    };
+    }
+}
 
+async fn seed_project_and_worker(
+    pool: &database::Pool,
+) -> (database::types::ProjectId, database::types::WorkerId) {
+    let project_id = seed_project(pool, "garimpo", 42_001).await;
     let worker_name = database::types::WorkerName::try_from("homelab-2").unwrap();
     let ttl =
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_mins(15))
@@ -1376,6 +1383,43 @@ async fn worker_jobs_window_cap_keeps_the_most_recent_starts() {
     close.close();
 }
 
+async fn seed_evaluated_run(
+    client: &tokio_postgres::Client,
+    project_id: database::types::ProjectId,
+    (event, ref_name): (&str, &str),
+    at: time::OffsetDateTime,
+    eval_state: &str,
+    checks: &[&str],
+) {
+    let at = f64::from(u32::try_from(at.unix_timestamp()).unwrap());
+    client
+        .execute(
+            "WITH run AS (INSERT INTO runs (public_id, project_id, trigger_event, ref_name, \
+             head_sha, base_sha, pr_number, actor, state, version, priority, created_at, \
+             started_at, finished_at, updated_at) \
+             VALUES (uuidv7(), $1, $2::text::run_trigger_event, $3::text, repeat('e', 40), \
+             CASE WHEN $2::text = 'pull_request' THEN repeat('f', 40) END, \
+             CASE WHEN $2::text = 'pull_request' THEN 1 END, 'lorenzolfm', \
+             CASE WHEN $5::text = 'succeeded' THEN 'succeeded' ELSE 'failed' END::run_state, \
+             1, 'normal', to_timestamp($4), to_timestamp($4), to_timestamp($4), \
+             to_timestamp($4)) RETURNING id, created_at) \
+             INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch, \
+             required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id, \
+             summary_json, exit_code, created_at, started_at, finished_at, updated_at) \
+             SELECT uuidv7(), id, name, \
+             CASE WHEN name = 'nix-eval' THEN 'nix_eval' ELSE 'step' END::job_kind, \
+             ARRAY[]::text[], 'x86_64', ARRAY[]::text[], '{}', \
+             CASE WHEN name = 'nix-eval' THEN $5::text ELSE 'cancelled' END::job_state, \
+             2, 3, CASE WHEN name = 'nix-eval' THEN (SELECT min(id) FROM workers) END, 1, '{}', \
+             CASE WHEN name = 'nix-eval' THEN ($5::text <> 'succeeded')::int END, created_at, \
+             CASE WHEN name = 'nix-eval' THEN created_at END, created_at, created_at \
+             FROM run, unnest(array_prepend('nix-eval', $6::text[])) AS name",
+            &[&*project_id, &event, &ref_name, &at, &eval_state, &checks],
+        )
+        .await
+        .unwrap();
+}
+
 #[derive(Default)]
 struct RecordingIssueOpener {
     opened: std::sync::Mutex<Vec<(String, String, Vec<String>)>>,
@@ -1411,6 +1455,904 @@ impl features::insights::IssueOpener for RecordingIssueOpener {
 }
 
 #[tokio::test]
+async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now - time::Duration::days(10)));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    for i in 0..64 {
+        seed_project(&pool, &format!("disabled-{i}"), 43_000 + i).await;
+    }
+    client.execute("UPDATE projects SET enabled = false", &[]).await.unwrap();
+    let (root, worker_id) = seed_project_and_worker(&pool).await;
+    let mut projects = vec![root];
+    for i in 2..=5 {
+        projects.push(seed_project(&pool, &format!("app-{i}"), 42_000 + i).await);
+    }
+    *clock.lock().unwrap() = now;
+    let mut legacy = Vec::new();
+    for &project in &projects {
+        legacy.push((project, "metrics:queue-wait:project".to_owned()));
+    }
+    for i in 0..9 {
+        legacy.push((root, format!("metrics:slowest-check:gone-{i}")));
+    }
+    for key in [
+        "slowest-check:rare",
+        "cargo-cache-miss:tiny",
+        "slowest-check:minor",
+        "slowest-check:nix-flake-check",
+        "slowest-check:tests",
+    ] {
+        legacy.push((root, format!("metrics:{key}")));
+    }
+    assert_eq!(legacy.len(), 19);
+    let mut original = std::collections::BTreeSet::new();
+    for (project, key) in legacy {
+        let id: i64 = client
+            .query_one(
+                "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             state, created_at, updated_at) \
+             VALUES (uuidv7(), $1, 'metrics', $2::text, \
+             CASE WHEN $2::text = 'metrics:queue-wait:project' THEN 'queue_wait_p95' \
+             ELSE 'job_duration_p95' END::insight_metric, \
+             CASE WHEN $2::text = 'metrics:queue-wait:project' THEN 'project' \
+             ELSE 'check' END::insight_scope_kind, \
+             CASE WHEN $2::text <> 'metrics:queue-wait:project' \
+             THEN split_part($2::text, ':', 3) END, 'Legacy', 'Original', \
+             '{}', '[]', 0.5, 90, 400, '2026-12-01', '2026-12-10', 3, 0.1, 7, 50, 'open', \
+             '2026-12-10', '2026-12-10') RETURNING id",
+                &[&*project, &key],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        original.insert(id);
+    }
+    let current = ["queued", "nix-flake-check", "tests", "minor", "tiny", "rare"];
+    let main = ("push", "refs/heads/main");
+    seed_evaluated_run(&client, root, main, now, "succeeded", &current).await;
+    let mut seeds = Vec::new();
+    for i in 0..5_u32 {
+        let at = now - time::Duration::days(i64::from(i) + 1);
+        let mut add = |project_id, name: &str, wait, duration| {
+            let started_at = at + time::Duration::seconds(wait);
+            seeds.push(database::queries::performance::SeedCompletedRun {
+                project_id,
+                worker_id,
+                head_sha: fixed_sha(u32::try_from(seeds.len()).unwrap() + 9000),
+                check_name: database::types::JobName::try_from(name).unwrap(),
+                job_state: database::types::JobState::Succeeded,
+                exit_code: Some(0),
+                summary_markdown: None,
+                created_at: at,
+                started_at,
+                finished_at: started_at + time::Duration::seconds(duration),
+            });
+        };
+        for &project in &projects {
+            add(project, "queued", 120, 10);
+        }
+        add(root, "nix-flake-check", 0, 900);
+        add(root, "tests", 0, 600);
+        add(root, "minor", 0, 290);
+        add(root, "tiny", 0, 25);
+        if i < 3 {
+            add(root, "rare", 0, 3600);
+        }
+    }
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            for seed in &seeds {
+                database::queries::performance::seed_completed_run(connection, seed).await?;
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+    let log = concat!(
+        "test-deps> Finished `dev` profile target(s) in 12s\n",
+        "workspace-tests> Finished `test` profile target(s) in 8m 30s\n",
+    );
+    let tiny = concat!(
+        "build> copying cargo artifacts from /nix/store/abc-deps\n",
+        "build> Compiling serde v1.0.0\nbuild> Compiling tokio v1.0.0\n",
+        "build> Compiling hyper v1.0.0\nbuild> Compiling tonic v1.0.0\n",
+        "build> Compiling diesel v2.0.0\nbuild> Finished `dev` profile target(s) in 20s\n",
+    );
+    for (name, output) in [("nix-flake-check", log), ("tiny", tiny)] {
+        client
+            .execute(
+                "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at) \
+             SELECT id, 0, 'stderr', $1::bytea, 0, finished_at FROM jobs WHERE name = $2::text",
+                &[&output.as_bytes(), &name],
+            )
+            .await
+            .unwrap();
+    }
+    let sweep = |days| {
+        database::within(
+            database::Budget::of(1),
+            features::insights::suggest::sweep_all_projects(
+                &pool,
+                features::insights::BaselineDays::try_new(days).unwrap(),
+            ),
+        )
+    };
+    let list = |history| {
+        database::within(
+            database::Budget::of(1),
+            features::insights::list_insights_filtered(
+                &pool,
+                None,
+                None,
+                history,
+                None,
+                database::queries::insights::LIST_LIMIT_MAX_NZ,
+            ),
+        )
+    };
+    let first = sweep(7).await.unwrap();
+    assert_eq!((first.created, first.updated), (1, 2));
+    let cards = list(false).await.unwrap();
+    assert_eq!(cards.len(), 4);
+    let (unverified, cards): (Vec<_>, Vec<_>) =
+        cards.into_iter().partition(|card| card.recheck_note.is_some());
+    assert_eq!(unverified.len(), 1);
+    assert_eq!(unverified[0].target.scope().to_string(), "check:rare");
+    assert!(unverified[0].recheck_note.as_deref().unwrap().contains("3 of the 5 needed"));
+    assert_eq!(cards.iter().map(|c| c.rank_score.get()).collect::<Vec<_>>(), [75., 50., 50.]);
+    let fleet = cards.iter().find(|c| c.title.as_str() == "Fleet CI queue wait").unwrap();
+    for name in ["garimpo", "app-2", "app-3", "app-4", "app-5"] {
+        assert!(fleet.evidence.affected_projects().iter().any(|(_, slug)| slug.as_str() == name));
+    }
+    assert!(fleet.summary.as_ref().unwrap().as_str().contains("4 slots"));
+    assert!(original.contains(&*fleet.previous_insight_id.unwrap()));
+    let filtered = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(
+            &pool,
+            Some(projects[2]),
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, fleet.id);
+    let affected = projects[2];
+    let (mcp, _) = database::within(
+        database::Budget::of(1),
+        pool.read(async move |connection| {
+            database::queries::mcp_read::list_insights_filtered(
+                connection,
+                database::queries::mcp_read::InsightsOf::ProjectAndFleet(affected),
+                Some(database::types::insights::InsightState::Open),
+                None,
+                database::queries::mcp_read::PageLimit::DEFAULT,
+            )
+            .await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(mcp.len(), 1);
+    assert_eq!(mcp[0].id, fleet.id);
+    assert!(fleet.action.as_str().contains("garimpo/nix-flake-check"));
+    let (_, body, _) = features::insights::render_handoff_issue(
+        fleet,
+        &database::types::ProjectSlug::try_from("garimpo").unwrap(),
+        None,
+        None,
+    );
+    assert!(body.contains("on `fleet`"));
+    for private_detail in ["app-2", "homelab-2", "nix-flake-check"] {
+        assert!(!body.contains(private_detail));
+    }
+    assert!(cards.iter().any(|c| c.action.as_str().contains("workspace-tests")));
+    assert!(cards.iter().any(|c| c.action.as_str().contains("timings are missing")));
+    for card in &cards {
+        assert!(card.evidence.sample_count() >= 5);
+        assert!(card.expected_impact.as_ref().unwrap().as_str().contains("min lost/week"));
+        if card.id != fleet.id {
+            assert!(original.contains(&*card.id));
+            assert!(card.summary.as_ref().unwrap().as_str().contains("Daily p95"));
+        }
+    }
+    let history = list(true).await.unwrap();
+    assert_eq!(history.len(), 20);
+    let removed = "The project's latest complete runs no longer include this check.";
+    let expired: Vec<_> = history.iter().filter_map(|c| c.expiry_reason.as_deref()).collect();
+    assert_eq!(expired.len(), 16);
+    assert_eq!(expired.iter().filter(|reason| **reason == removed).count(), 9);
+    assert_eq!(sweep(7).await.unwrap().updated, 3);
+    *clock.lock().unwrap() = now + time::Duration::days(8);
+    let fleet_id = fleet.id;
+    let reserve = || {
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                database::queries::insights::reserve_handoff(connection, fleet_id).await
+            }),
+        )
+    };
+    let until = reserve().await.unwrap().unwrap();
+    assert!(reserve().await.unwrap().is_none());
+    sweep(30).await.unwrap();
+    let pending = list(false).await.unwrap();
+    assert_eq!(pending.len(), 4);
+    for card in &pending {
+        assert_eq!(card.recheck_note.is_none(), card.id == fleet_id);
+    }
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            database::queries::insights::release_handoff(connection, fleet_id, until).await
+        }),
+    )
+    .await
+    .unwrap();
+    sweep(30).await.unwrap();
+    let quiet = list(false).await.unwrap();
+    assert_eq!(quiet.len(), 4);
+    for card in &quiet {
+        assert!(card.recheck_note.as_deref().unwrap().starts_with("No recent runs."));
+    }
+    let record = |from: time::OffsetDateTime, wait: i64, duration: i64| {
+        let mut runs = Vec::new();
+        for day in 0..5_u32 {
+            for name in ["queued", "nix-flake-check", "tests", "rare"] {
+                let created_at = from + time::Duration::days(i64::from(day));
+                let wait = if name == "queued" { wait } else { 0 };
+                let duration = if name == "queued" { 10 } else { duration };
+                let started_at = created_at + time::Duration::seconds(wait);
+                runs.push(database::queries::performance::SeedCompletedRun {
+                    project_id: root,
+                    worker_id,
+                    head_sha: fixed_sha(day),
+                    check_name: database::types::JobName::try_from(name).unwrap(),
+                    job_state: database::types::JobState::Succeeded,
+                    exit_code: Some(0),
+                    summary_markdown: None,
+                    created_at,
+                    started_at,
+                    finished_at: started_at + time::Duration::seconds(duration),
+                });
+            }
+        }
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                for run in &runs {
+                    database::queries::performance::seed_completed_run(connection, run).await?;
+                }
+                Ok(())
+            }),
+        )
+    };
+    record(now + time::Duration::days(9), 0, 30).await.unwrap();
+    *clock.lock().unwrap() = now + time::Duration::days(14);
+    sweep(30).await.unwrap();
+    assert_eq!(list(false).await.unwrap(), Vec::new());
+    record(now + time::Duration::days(22), 600, 900).await.unwrap();
+    *clock.lock().unwrap() = now + time::Duration::days(27);
+    let returned = sweep(30).await.unwrap();
+    assert_eq!(returned.created, 4);
+    for card in list(false).await.unwrap() {
+        let earlier = quiet.iter().find(|old| old.fingerprint == card.fingerprint).unwrap();
+        assert_eq!(card.previous_insight_id, Some(earlier.id));
+        assert_ne!(card.id, earlier.id);
+    }
+    let focused = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights_filtered(
+            &pool,
+            None,
+            None,
+            true,
+            Some(fleet.id),
+            std::num::NonZeroU16::MIN,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(focused[0].id, fleet.id);
+    assert!(focused[0].expiry_reason.is_some());
+    let current = list(false).await.unwrap();
+    let queue = current.iter().find(|card| card.fingerprint == fleet.fingerprint).unwrap();
+    let dismissed = database::within(
+        database::Budget::of(1),
+        features::insights::dismiss_insight(&pool, queue.id),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(dismissed, features::insights::DismissInsightOutcome::Dismissed(_)));
+    assert_eq!(sweep(30).await.unwrap().skipped, 1);
+    assert!(list(false).await.unwrap().iter().all(|card| card.fingerprint != fleet.fingerprint));
+    close.close();
+}
+
+#[tokio::test]
+async fn ci_sweep_confirms_from_recent_runs_and_drops_removed_checks() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now - time::Duration::days(40)));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+
+    let record = |name: &str, days_ago: i64, runs: u32, wait: i64, duration: i64| {
+        let seeds: Vec<_> = (0..runs)
+            .map(|index| {
+                let created_at =
+                    now - time::Duration::days(days_ago) + time::Duration::hours(i64::from(index));
+                let started_at = created_at + time::Duration::seconds(wait);
+                database::queries::performance::SeedCompletedRun {
+                    project_id,
+                    worker_id,
+                    head_sha: fixed_sha(index),
+                    check_name: database::types::JobName::try_from(name).unwrap(),
+                    job_state: database::types::JobState::Succeeded,
+                    exit_code: Some(0),
+                    summary_markdown: None,
+                    created_at,
+                    started_at,
+                    finished_at: started_at + time::Duration::seconds(duration),
+                }
+            })
+            .collect();
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                for seed in &seeds {
+                    database::queries::performance::seed_completed_run(connection, seed).await?;
+                }
+                Ok(())
+            }),
+        )
+    };
+    let sweep = || {
+        database::within(
+            database::Budget::of(1),
+            features::insights::suggest::sweep_all_projects(
+                &pool,
+                features::insights::BaselineDays::DEFAULT,
+            ),
+        )
+    };
+    let list = |history| {
+        database::within(
+            database::Budget::of(1),
+            features::insights::list_insights_filtered(
+                &pool,
+                None,
+                None,
+                history,
+                None,
+                database::queries::insights::LIST_LIMIT_MAX_NZ,
+            ),
+        )
+    };
+    let keys = |cards: &[database::queries::insights::Insight]| -> Vec<String> {
+        let mut keys: Vec<_> = cards
+            .iter()
+            .map(|card| card.fingerprint.as_ref().unwrap().as_str().to_owned())
+            .collect();
+        keys.sort();
+        keys
+    };
+
+    record("removed", 16, 10, 3_000, 900).await.unwrap();
+    record("release", 16, 10, 0, 900).await.unwrap();
+    record("regressed", 16, 30, 0, 30).await.unwrap();
+    *clock.lock().unwrap() = now - time::Duration::days(14);
+    sweep().await.unwrap();
+    let before = list(false).await.unwrap();
+    assert_eq!(
+        keys(&before),
+        [
+            "metrics:queue-wait:fleet",
+            "metrics:slowest-check:release",
+            "metrics:slowest-check:removed",
+        ]
+    );
+
+    let main = ("push", "refs/heads/main");
+    let pull = ("pull_request", "refs/pull/1/head");
+    let at = |days| now - time::Duration::days(days);
+    let everything = ["removed", "release", "regressed"];
+    seed_evaluated_run(&client, project_id, main, at(13), "succeeded", &everything).await;
+    seed_evaluated_run(&client, project_id, main, at(12), "succeeded", &["release"]).await;
+    seed_evaluated_run(&client, project_id, pull, at(13), "succeeded", &everything).await;
+    record("regressed", 3, 6, 5, 900).await.unwrap();
+    record("removed", 3, 6, 5, 900).await.unwrap();
+    record("fuzz:parser", 3, 6, 5, 900).await.unwrap();
+    *clock.lock().unwrap() = now;
+    sweep().await.unwrap();
+    let still_in_a_pull_request = list(false).await.unwrap();
+    assert!(keys(&still_in_a_pull_request).contains(&"metrics:slowest-check:removed".to_owned()));
+
+    let rest = ["regressed"];
+    seed_evaluated_run(&client, project_id, pull, at(2), "succeeded", &rest).await;
+    seed_evaluated_run(&client, project_id, pull, at(1), "failed", &[]).await;
+    sweep().await.unwrap();
+    let open = list(false).await.unwrap();
+    assert_eq!(
+        keys(&open),
+        [
+            "metrics:slowest-check:fuzz:parser",
+            "metrics:slowest-check:regressed",
+            "metrics:slowest-check:release",
+        ]
+    );
+    let find = |key: &str| open.iter().find(|card| keys(&[(*card).clone()]) == [key]).unwrap();
+    let release = find("metrics:slowest-check:release");
+    assert!(before.iter().any(|card| card.id == release.id));
+    assert!(release.recheck_note.as_deref().unwrap().starts_with("No recent runs."));
+    let regressed = find("metrics:slowest-check:regressed");
+    assert_eq!(regressed.recheck_note, None);
+    assert_eq!(
+        regressed.baseline_window_end - regressed.baseline_window_start,
+        time::Duration::WEEK
+    );
+    assert!(regressed.evidence.summary().contains("from 2026-12-07 to 2026-12-14"));
+    assert!(regressed.summary.as_ref().unwrap().as_str().contains("2026-11-28"));
+
+    let history = list(true).await.unwrap();
+    let reason = |key: &str| {
+        history
+            .iter()
+            .filter(|card| keys(&[(*card).clone()]) == [key])
+            .find_map(|card| card.expiry_reason.clone())
+            .unwrap()
+    };
+    assert!(reason("metrics:slowest-check:removed").contains("no longer include this check"));
+    assert!(reason("metrics:queue-wait:fleet").contains("no longer confirm"));
+
+    let recheck = |verdict: database::queries::insights::RecheckVerdict| {
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                database::queries::insights::recheck_open_suggestions(
+                    connection,
+                    database::queries::insights::RecheckScope::Project(project_id),
+                    &|_| verdict.clone(),
+                )
+                .await
+            }),
+        )
+    };
+    recheck(database::queries::insights::RecheckVerdict::Confirmed).await.unwrap();
+    let confirmed = list(false).await.unwrap();
+    assert_eq!(keys(&confirmed), keys(&open));
+    assert!(confirmed.iter().all(|card| card.recheck_note.is_none()));
+    sweep().await.unwrap();
+
+    let opener = RecordingIssueOpener {
+        opened: std::sync::Mutex::new(Vec::new()),
+        next_number: std::sync::atomic::AtomicI32::new(700),
+    };
+    let filed = database::within(
+        database::Budget::of(2),
+        features::insights::handoff_insight_to_github(&pool, Some(&opener), release.id, None),
+    )
+    .await
+    .unwrap();
+    let features::insights::HandoffInsightOutcome::Filed { insight, .. } = filed else {
+        panic!("expected Filed outcome, got {filed:?}");
+    };
+    assert_eq!(insight.recheck_note, None);
+    client
+        .execute("UPDATE insights SET recheck_note = 'Stale' WHERE state = 'open'", &[])
+        .await
+        .unwrap();
+    for card in list(true).await.unwrap() {
+        let unfiled = matches!(
+            card.lifecycle,
+            database::types::insights::InsightLifecycle::Open { github_issue_number: None }
+        );
+        assert_eq!(card.recheck_note.is_some(), unfiled);
+    }
+    assert!(opener.opened.lock().unwrap()[0].1.contains("- No recent runs."));
+    close.close();
+}
+
+async fn seed_run_with_jobs(
+    client: &tokio_postgres::Client,
+    project_id: database::types::ProjectId,
+    at: time::OffsetDateTime,
+    jobs: &[(&str, &str, i32, i32)],
+) -> i64 {
+    let at = f64::from(u32::try_from(at.unix_timestamp()).unwrap());
+    let names: Vec<_> = jobs.iter().map(|(name, ..)| *name).collect();
+    let cache: Vec<_> = jobs.iter().map(|(_, cache, ..)| *cache).collect();
+    let starts: Vec<_> = jobs.iter().map(|(_, _, start, _)| *start).collect();
+    let finishes: Vec<_> = jobs.iter().map(|(.., finish)| *finish).collect();
+    client
+        .query_one(
+            "WITH run AS (INSERT INTO runs (public_id, project_id, trigger_event, ref_name, \
+             head_sha, actor, state, version, priority, created_at, started_at, finished_at, \
+             updated_at) \
+             SELECT uuidv7(), $1, 'push', 'refs/heads/main', repeat('e', 40), 'lorenzolfm', \
+             'succeeded', 1, 'normal', to_timestamp($2), to_timestamp($2), \
+             to_timestamp($2 + max(finish)), to_timestamp($2 + max(finish)) \
+             FROM unnest($6::int[]) AS finish RETURNING id), \
+             added AS (INSERT INTO jobs (public_id, run_id, name, kind, depends_on, \
+             required_arch, required_labels, spec_json, state, attempt, max_attempts, worker_id, \
+             lease_id, summary_json, exit_code, created_at, started_at, finished_at, updated_at) \
+             SELECT uuidv7(), run.id, name, 'nix_build', ARRAY[]::text[], 'x86_64', \
+             ARRAY[]::text[], jsonb_build_object('cache_status', cache, 'rebuild', false), \
+             'succeeded', 1, 3, (SELECT min(id) FROM workers), 1, '{}', 0, to_timestamp($2), \
+             to_timestamp($2 + start), to_timestamp($2 + finish), to_timestamp($2 + finish) \
+             FROM run, unnest($3::text[], $4::text[], $5::int[], $6::int[]) \
+             AS job (name, cache, start, finish)) \
+             SELECT id FROM run",
+            &[&*project_id, &at, &names, &cache, &starts, &finishes],
+        )
+        .await
+        .unwrap()
+        .get(0)
+}
+
+#[tokio::test]
+async fn sweep_ranks_queues_checks_and_shared_builds_by_how_much_later_runs_finish() {
+    const APP: &str = "/nix/store/r7j1fasksn9h27h1gjzhma8q4sxnmkhv-app-tested-0.1.0.drv";
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), clock);
+    let pool = db.pool();
+    let (project_id, _) = seed_project_and_worker(&pool).await;
+    let checks_project = seed_project(&pool, "checks", 42_002).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+
+    let waiting: Vec<_> = (0..14).map(|index| format!("check-{index}")).collect();
+    let waiting: Vec<_> =
+        waiting.iter().map(|name| (name.as_str(), "not_built", 600, 610)).collect();
+    for day in 1..=5 {
+        let at = now - time::Duration::days(day);
+        seed_run_with_jobs(&client, project_id, at, &waiting).await;
+        let built = [
+            ("image", "not_built", 0, 703),
+            ("package", "not_built", 0, 700),
+            ("clippy", "not_built", 0, 400),
+        ];
+        let run = seed_run_with_jobs(&client, checks_project, at, &built).await;
+        let cached =
+            [("image", "local", 0, 2), ("package", "cached", 0, 30), ("clippy", "local", 0, 1)];
+        let later = at + time::Duration::hours(1);
+        seed_run_with_jobs(&client, checks_project, later, &cached).await;
+        let plan = format!("this derivation will be built:\n  {APP}\n");
+        let logs = [
+            ("image", 1, plan.clone()),
+            ("image", 2, format!("building '{APP}'...\napp-tested> Running tests\n")),
+            ("image", 602, "app-tested> Finished\n".to_owned()),
+            ("package", 1, plan),
+        ];
+        for (name, seconds, text) in logs {
+            client
+                .execute(
+                    "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, \
+                     created_at) SELECT id, (SELECT count(*) FROM job_log_chunks \
+                     WHERE job_id = jobs.id), 'stderr', $1::bytea, \
+                     (SELECT coalesce(sum(octet_length(data)), 0)::bigint \
+                     FROM job_log_chunks WHERE job_id = jobs.id), \
+                     started_at + make_interval(secs => $2) FROM jobs \
+                     WHERE run_id = $3 AND name = $4::text",
+                    &[&text.as_bytes(), &f64::from(seconds), &run, &name],
+                )
+                .await
+                .unwrap();
+        }
+    }
+    database::within(
+        database::Budget::of(1),
+        features::insights::suggest::sweep_all_projects(
+            &pool,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+    .unwrap();
+    let cards = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(
+            &pool,
+            None,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    let ranks: Vec<_> = cards
+        .iter()
+        .map(|card| (card.fingerprint.as_ref().unwrap().as_str(), card.rank_score.get()))
+        .collect();
+    assert_eq!(
+        ranks,
+        [
+            ("metrics:queue-wait:fleet", 50.0),
+            ("metrics:shared-derivation:app-tested-0.1.0", 5.0 * 303.0 / 60.0),
+        ]
+    );
+    let shared = &cards[1];
+    assert_eq!(shared.title.as_str(), "Building app-tested-0.1.0 holds up image and package");
+    let details = shared.evidence.details();
+    assert!(
+        details.iter().any(|line| {
+            line.contains("11.7m over 5 uncached runs. 5 of 10 runs (50%) were cached")
+        }),
+        "{details:?}"
+    );
+    close.close();
+}
+
+#[tokio::test]
+async fn sweep_counts_every_cargo_command_that_rebuilt_dependencies() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), clock);
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+
+    let seeds: Vec<_> = (0..6_u32)
+        .map(|day| {
+            let created_at = now - time::Duration::days(i64::from(day) + 1);
+            database::queries::performance::SeedCompletedRun {
+                project_id,
+                worker_id,
+                head_sha: fixed_sha(day),
+                check_name: database::types::JobName::try_from("clippy").unwrap(),
+                job_state: database::types::JobState::Succeeded,
+                exit_code: Some(0),
+                summary_markdown: None,
+                created_at,
+                started_at: created_at,
+                finished_at: created_at + time::Duration::seconds(280),
+            }
+        })
+        .collect();
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            for seed in &seeds {
+                database::queries::performance::seed_completed_run(connection, seed).await?;
+            }
+            Ok(())
+        }),
+    )
+    .await
+    .unwrap();
+    let log = concat!(
+        "app-clippy> decompressing cargo artifacts from /nix/store/abc-app-deps/target.tar.zst\n",
+        "app-clippy> +++ command cargo clippy --locked --all-targets --workspace\n",
+        "app-clippy>     Checking seal v0.1.0 (/build/source/seal)\n",
+        "app-clippy>     Checking totp v0.1.0 (/build/source/totp)\n",
+        "app-clippy>     Finished `dev` profile [unoptimized] target(s) in 20.00s\n",
+        "app-clippy> +++ command cargo clippy --locked -p seal --lib\n",
+        "app-clippy>     Checking aead v0.6.1\n",
+        "app-clippy>     Checking aes v0.9.4\n",
+        "app-clippy>    Compiling getrandom v0.4.3\n",
+        "app-clippy>     Checking seal v0.1.0 (/build/source/seal)\n",
+        "app-clippy>     Finished `dev` profile [unoptimized] target(s) in 2m 00s\n",
+        "app-clippy> +++ command cargo clippy --locked -p totp --lib\n",
+        "app-clippy>     Checking hmac v0.13.0\n",
+        "app-clippy>     Checking sha1 v0.11.0\n",
+        "app-clippy>     Checking digest v0.11.3\n",
+        "app-clippy>     Checking totp v0.1.0 (/build/source/totp)\n",
+        "app-clippy>     Finished `dev` profile [unoptimized] target(s) in 2m 00s\n",
+    );
+    client
+        .execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at) \
+             SELECT id, 0, 'stderr', $1::bytea, 0, finished_at FROM jobs",
+            &[&log.as_bytes()],
+        )
+        .await
+        .unwrap();
+
+    database::within(
+        database::Budget::of(1),
+        features::insights::suggest::sweep_all_projects(
+            &pool,
+            features::insights::BaselineDays::DEFAULT,
+        ),
+    )
+    .await
+    .unwrap();
+    let cards = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights(
+            &pool,
+            Some(project_id),
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(cards.len(), 1);
+    let card = &cards[0];
+    assert_eq!(card.fingerprint.as_ref().unwrap().as_str(), "metrics:cargo-cache-miss:clippy");
+    assert!((card.rank_score.get() - 18.0).abs() < 1e-6);
+    let summary = card.summary.as_ref().unwrap().as_str();
+    assert!(summary.contains("2 of 3 Cargo commands"), "{summary}");
+    assert!(summary.contains("rebuilt 6 external crates"), "{summary}");
+    let option = card.options.as_slice().iter().find(|option| option.recommended()).unwrap();
+    assert!(option.title().contains("package selections"));
+    assert!(option.tradeoffs().contains("`-p seal --lib`, `-p totp --lib`"));
+    close.close();
+}
+
+#[tokio::test]
+async fn sweep_expires_a_flaky_check_whose_runs_had_other_events_or_bases() {
+    const COMMITS: u32 = 8;
+    const PUSHES_WITHOUT_BASE: u32 = 3;
+
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now - time::Duration::days(10)));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    *clock.lock().unwrap() = now;
+
+    let check = database::types::JobName::try_from("lint").unwrap();
+    let seed = |commit: u32, hours: i64, job_state| {
+        let at = now - time::Duration::days(3) + time::Duration::hours(hours);
+        database::queries::performance::SeedCompletedRun {
+            project_id,
+            worker_id,
+            head_sha: fixed_sha(commit),
+            check_name: check.clone(),
+            job_state,
+            exit_code: Some(i32::from(job_state != database::types::JobState::Succeeded)),
+            summary_markdown: None,
+            created_at: at,
+            started_at: at,
+            finished_at: at + time::Duration::seconds(280),
+        }
+    };
+    let push = |commit: u32| database::queries::performance::SeedTrigger::Push {
+        base_sha: (commit >= PUSHES_WITHOUT_BASE).then(|| fixed_sha(100 + commit)),
+    };
+    let mut recorded = Vec::new();
+    let mut push_passes = Vec::new();
+    for commit in 0..COMMITS {
+        recorded.push((seed(commit, 0, database::types::JobState::Failed), push(commit)));
+        recorded.push((
+            seed(commit, 1, database::types::JobState::Succeeded),
+            database::queries::performance::SeedTrigger::PullRequest { base_sha: fixed_sha(200) },
+        ));
+        push_passes.push((seed(commit, 2, database::types::JobState::Succeeded), push(commit)));
+    }
+    let save = |runs: Vec<_>| {
+        database::within(
+            database::Budget::of(1),
+            pool.write(async move |connection| {
+                for (run, trigger) in &runs {
+                    database::queries::performance::seed_triggered_run(connection, run, trigger)
+                        .await?;
+                }
+                Ok(())
+            }),
+        )
+    };
+    save(recorded).await.unwrap();
+
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let open_id: i64 = client
+        .query_one(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             state, created_at, updated_at) \
+             VALUES (uuidv7(), $1, 'metrics', 'metrics:flaky-check:lint', 'flaky_rate', 'check', \
+             'lint', 'Stabilize flaky check lint', 'Diagnose lint', '{}', '[]', 0.5, 50, 0.065, \
+             '2026-12-01', '2026-12-10', 123, 0.1, 7, 50, 'open', '2026-12-10', '2026-12-10') \
+             RETURNING id",
+            &[&*project_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let sweep = || {
+        database::within(
+            database::Budget::of(1),
+            features::insights::suggest::sweep_all_projects(
+                &pool,
+                features::insights::BaselineDays::try_new(7).unwrap(),
+            ),
+        )
+    };
+    let list = |history| {
+        database::within(
+            database::Budget::of(1),
+            features::insights::list_insights_filtered(
+                &pool,
+                None,
+                None,
+                history,
+                None,
+                database::queries::insights::LIST_LIMIT_MAX_NZ,
+            ),
+        )
+    };
+    let measure = || async {
+        let outcome = database::within(
+            database::Budget::of(1),
+            features::insights::create_insight_for_project(
+                &pool,
+                &features::insights::CreateInsightInput {
+                    project_slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+                    target: database::types::insights::InsightTarget::try_new(
+                        database::types::insights::InsightMetric::FlakyRate,
+                        database::types::insights::InsightScope::Check(check.clone()),
+                    )
+                    .unwrap(),
+                    title: database::types::insights::InsightTitle::parse("Lint".to_owned())
+                        .unwrap(),
+                    action: database::types::insights::InsightAction::parse("Measure".to_owned())
+                        .unwrap(),
+                    github_issue_number: None,
+                    baseline_days: features::insights::BaselineDays::try_new(7).unwrap(),
+                    threshold_ratio: database::types::insights::ThresholdRatio::try_new(0.10)
+                        .unwrap(),
+                    reflect_window_days: database::types::insights::ReflectWindowDays::try_new(7)
+                        .unwrap(),
+                    reflect_min_runs: database::types::insights::ReflectMinRuns::try_new(50)
+                        .unwrap(),
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let features::insights::CreateInsightOutcome::Created(insight) = outcome else {
+            panic!("expected a measured insight");
+        };
+        (insight.baseline_value.get(), *insight.baseline_sample_count)
+    };
+
+    sweep().await.unwrap();
+    assert_eq!(list(false).await.unwrap(), Vec::new());
+    let history = list(true).await.unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(*history[0].id, open_id);
+    assert!(history[0].expiry_reason.is_some());
+    assert_eq!(measure().await, (0.0, 8));
+
+    save(push_passes).await.unwrap();
+    sweep().await.unwrap();
+    let current = list(false).await.unwrap();
+    let flaky = current.iter().find(|card| card.previous_insight_id.is_some()).unwrap();
+    assert_eq!(flaky.previous_insight_id.map(|id| *id), Some(open_id));
+    assert!((flaky.baseline_value.get() - 1.0).abs() < 1e-9);
+    assert_eq!(measure().await, (1.0, 8));
+    close.close();
+}
+
+#[tokio::test]
 async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     let test_db = database::testing::test_database().await;
     let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
@@ -1424,7 +2366,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     let check_slow = database::types::JobName::try_from("nix-flake-check").unwrap();
     let check_clippy = database::types::JobName::try_from("clippy").unwrap();
     let mut seeds = Vec::new();
-    for i in 0_u32..4 {
+    for i in 0_u32..7 {
         let at = base_now - time::Duration::days(i64::from(i) + 1);
         seeds.push(database::queries::performance::SeedCompletedRun {
             project_id,
@@ -1436,7 +2378,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
             summary_markdown: None,
             created_at: at,
             started_at: at + time::Duration::seconds(90),
-            finished_at: at + time::Duration::seconds(510),
+            finished_at: at + time::Duration::seconds(810),
         });
     }
     let flaky_sha = fixed_sha(7100);
@@ -1681,7 +2623,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
             panic!("project exists")
         },
     };
-    assert!(first_sweep.created >= 6, "expected suggestions from all 5 signals: {first_sweep:?}");
+    assert!(first_sweep.created >= 5, "expected suggestions from all 5 signals: {first_sweep:?}");
     assert_eq!(first_sweep.updated, 0);
 
     let second_sweep = match database::within(
@@ -1834,6 +2776,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
             Some(project_id),
             Some(database::types::insights::InsightSignalKind::Logs),
             true,
+            None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
         ),
     )
@@ -2112,6 +3055,7 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
             Some(project_id),
             Some(database::types::insights::InsightSignalKind::Mutation),
             false,
+            None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
         ),
     )
@@ -2242,6 +3186,7 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
             Some(project_id),
             Some(database::types::insights::InsightSignalKind::Mutation),
             false,
+            None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
         ),
     )
@@ -2431,6 +3376,7 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
             Some(project_id),
             Some(database::types::insights::InsightSignalKind::Mutation),
             false,
+            None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
         ),
     )
@@ -2563,6 +3509,7 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
             Some(project_id),
             Some(database::types::insights::InsightSignalKind::Mutation),
             false,
+            None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
         ),
     )
@@ -2681,6 +3628,7 @@ async fn create_mutation_insight_sets_mutation_signal_kind() {
             Some(project_id),
             Some(database::types::insights::InsightSignalKind::Mutation),
             false,
+            None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
         ),
     )
@@ -2689,5 +3637,238 @@ async fn create_mutation_insight_sets_mutation_signal_kind() {
     assert_eq!(mutation_insights.len(), 1);
     assert_eq!(mutation_insights[0].id, created.id);
 
+    close.close();
+}
+
+#[tokio::test]
+async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
+    const WORKED: &str = r#"{"executions":50000,"crash_count":0}"#;
+    const NOTHING: &str = r#"{"corpus_files":0,"crash_count":0}"#;
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, worker_id) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+
+    let seconds = |at: time::OffsetDateTime| f64::from(u32::try_from(at.unix_timestamp()).unwrap());
+    let add_target = async |name: &str, enabled: bool| {
+        client
+            .execute(
+                "INSERT INTO targets (public_id, project_id, name, kind, cpu_millicores, \
+                 memory_mib, default_duration_seconds, enabled, created_at, updated_at) \
+                 VALUES (uuidv7(), $1, $2::text::target_name, 'fuzz', 1000, 512, 60, $3, \
+                 to_timestamp($4), to_timestamp($4))",
+                &[&*project_id, &name, &enabled, &seconds(now)],
+            )
+            .await
+            .unwrap();
+    };
+    let add_run = async |target: &str, state: &str, summary: &str, at: time::OffsetDateTime| {
+        let run_id: i64 = client
+            .query_one(
+                "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, \
+                 actor, state, version, priority, created_at, started_at, finished_at, \
+                 updated_at) VALUES (uuidv7(), $1, 'schedule', 'refs/heads/main', $2::text, \
+                 'lorenzolfm', 'failed', 1, 'low', to_timestamp($3), to_timestamp($3), \
+                 to_timestamp($3), to_timestamp($3)) RETURNING id",
+                &[&*project_id, &fixed_sha(9001).as_str(), &seconds(at)],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let (name, linked_target) = if state == "crashed" {
+            ("triggered".to_owned(), Some(target))
+        } else {
+            (format!("fuzz:{target}"), None)
+        };
+        let job_id: i64 = client
+            .query_one(
+                "INSERT INTO jobs (public_id, run_id, target_id, name, kind, depends_on, \
+                 required_arch, required_labels, spec_json, state, attempt, max_attempts, \
+                 worker_id, lease_id, summary_json, created_at, started_at, finished_at, \
+                 updated_at) VALUES (uuidv7(), $1, (SELECT id FROM targets \
+                 WHERE project_id = $7 AND name = $8::text), $2::text, 'fuzz', ARRAY[]::text[], \
+                 'x86_64', ARRAY[]::text[], '{}'::jsonb, $3::text::job_state, 1, 1, $4, 1, \
+                 $5::text::jsonb, to_timestamp($6), to_timestamp($6), to_timestamp($6), \
+                 to_timestamp($6)) RETURNING id",
+                &[
+                    &run_id,
+                    &name,
+                    &state,
+                    &*worker_id,
+                    &summary,
+                    &seconds(at),
+                    &*project_id,
+                    &linked_target,
+                ],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        job_id
+    };
+    let sweep = || {
+        database::within(
+            database::Budget::of(1),
+            features::insights::suggest::sweep_all_projects(
+                &pool,
+                features::insights::BaselineDays::DEFAULT,
+            ),
+        )
+    };
+    let list = async |history| {
+        let cards = database::within(
+            database::Budget::of(1),
+            features::insights::list_insights_filtered(
+                &pool,
+                None,
+                None,
+                history,
+                None,
+                database::queries::insights::LIST_LIMIT_MAX_NZ,
+            ),
+        )
+        .await
+        .unwrap();
+        cards
+            .into_iter()
+            .map(|card| (card.fingerprint.as_ref().unwrap().as_str().to_owned(), card))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let keys = |cards: &std::collections::BTreeMap<String, _>| -> Vec<String> {
+        cards.keys().cloned().collect()
+    };
+
+    let earlier = now - time::Duration::days(1);
+    for (name, enabled) in
+        [("idle", true), ("busy", true), ("crasher", true), ("retired", false), ("second", true)]
+    {
+        add_target(name, enabled).await;
+    }
+    for state in ["failed", "timed_out", "timed_out"] {
+        add_run("idle", state, NOTHING, earlier).await;
+        add_run("retired", state, NOTHING, earlier).await;
+        add_run("busy", "timed_out", WORKED, earlier).await;
+    }
+    add_run("crasher", "crashed", WORKED, earlier).await;
+    let late_crash = add_run("crasher", "timed_out", WORKED, earlier).await;
+    for state in ["succeeded", "timed_out", "timed_out"] {
+        add_run("crasher", state, WORKED, earlier).await;
+    }
+    client
+        .execute(
+            "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, size_bytes, \
+             sha256, metadata_json, created_at, acknowledged_at) \
+             VALUES (uuidv7(), $1, 'crash', 'crashes/crash-01', 16, \
+             decode(repeat('ab', 32), 'hex'), '{}'::jsonb, to_timestamp($2), to_timestamp($2))",
+            &[&late_crash, &seconds(earlier)],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             state, created_at, updated_at) \
+             SELECT uuidv7(), $1, 'fuzz', 'fuzz:crash-rate:' || name, 'failure_rate', 'check', \
+             'fuzz:' || name, 'Reduce crash rate', 'Resolve crashes', '{}', '[]', 0.5, 50, \
+             0.67, to_timestamp($2) - interval '30 days', to_timestamp($2), 3, 0.1, 7, 50, \
+             'open', to_timestamp($2), to_timestamp($2) \
+             FROM unnest(ARRAY['idle', 'busy', 'unknown']) AS name",
+            &[&*project_id, &seconds(earlier)],
+        )
+        .await
+        .unwrap();
+
+    sweep().await.unwrap();
+    let open = list(false).await;
+    assert_eq!(keys(&open), ["fuzz:crash-rate:crasher", "fuzz:crash-rate:unknown", "fuzz:no-work"]);
+    assert!(open["fuzz:crash-rate:unknown"].recheck_note.is_some());
+    let crasher = &open["fuzz:crash-rate:crasher"];
+    assert!((crasher.baseline_value.get() - 0.4).abs() < 1e-9);
+    assert!(crasher.evidence.summary().contains("crashed in 2/5 recent runs"));
+    let no_work = &open["fuzz:no-work"];
+    assert_eq!(no_work.title.as_str(), "Fuzz target idle does no work");
+    assert_eq!(
+        no_work.evidence.summary(),
+        "Fuzz target idle recorded no executions in the latest 3 runs: 2 timed out, 1 failed."
+    );
+    assert!((no_work.baseline_value.get() - 3.0 / 11.0).abs() < 1e-9);
+    let history = list(true).await;
+    for expired in ["fuzz:crash-rate:idle", "fuzz:crash-rate:busy"] {
+        assert!(history[expired].expiry_reason.as_deref().unwrap().contains("without a crash"));
+    }
+
+    for _ in 0..3 {
+        add_run("second", "timed_out", NOTHING, earlier).await;
+    }
+    sweep().await.unwrap();
+    let shared = list(false).await;
+    assert_eq!(keys(&shared), keys(&open));
+    let no_work = &shared["fuzz:no-work"];
+    assert_eq!(no_work.id, open["fuzz:no-work"].id);
+    assert_eq!(no_work.title.as_str(), "2 fuzz targets do no work");
+    assert!(no_work.evidence.summary().contains("(idle, second)"));
+    assert!(no_work.evidence.details().contains(&"second: latest 3 runs: 3 timed out".to_owned()));
+
+    for target in ["idle", "second"] {
+        add_run(target, "timed_out", WORKED, now - time::Duration::hours(1)).await;
+    }
+    sweep().await.unwrap();
+    assert_eq!(keys(&list(false).await), ["fuzz:crash-rate:crasher", "fuzz:crash-rate:unknown"]);
+    let reason = list(true).await["fuzz:no-work"].expiry_reason.clone().unwrap();
+    assert!(reason.contains("no longer confirm"));
+
+    client
+        .execute(
+            "INSERT INTO insights (public_id, project_id, signal_kind, fingerprint, metric, \
+             scope_kind, scope_value, title, action, evidence_json, options_json, confidence, \
+             rank_score, baseline_value, baseline_window_start, baseline_window_end, \
+             baseline_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, \
+             state, github_issue_number, tracking_started_at, created_at, updated_at) \
+             SELECT uuidv7(), $1, 'fuzz', card.fingerprint, 'failure_rate', \
+             card.scope::insight_scope_kind, card.check_name, 'Fuzz card', 'Fix it', '{}', '[]', \
+             0.5, 50, 1.0, to_timestamp($2) - interval '30 days', to_timestamp($2), 3, 0.1, 7, \
+             1, 'tracking', card.issue, to_timestamp($2), to_timestamp($2), to_timestamp($2) \
+             FROM (VALUES ('fuzz:crash-rate:idle', 'check', 'fuzz:idle', 701), \
+             ('fuzz:no-work', 'project', NULL, 702)) \
+             AS card (fingerprint, scope, check_name, issue)",
+            &[&*project_id, &seconds(now)],
+        )
+        .await
+        .unwrap();
+    let after = now + time::Duration::days(1);
+    for (state, summary) in
+        [("timed_out", WORKED), ("timed_out", NOTHING), ("failed", NOTHING), ("crashed", NOTHING)]
+    {
+        add_run("idle", state, summary, after).await;
+    }
+    *clock.lock().unwrap() = now + time::Duration::days(8);
+    let reflected =
+        database::within(database::Budget::of(3), features::insights::reflect_once(&pool, None))
+            .await
+            .unwrap();
+    assert_eq!(reflected.evaluated, 2);
+    let values: Vec<(String, f64, i32)> = client
+        .query(
+            "SELECT fingerprint, result_value, result_sample_count FROM insights \
+             WHERE evaluated_at IS NOT NULL ORDER BY fingerprint",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect();
+    assert_eq!(
+        values,
+        [("fuzz:crash-rate:idle".to_owned(), 0.25, 4), ("fuzz:no-work".to_owned(), 0.5, 4)]
+    );
     close.close();
 }

@@ -1,12 +1,12 @@
+import { parseAnalysisKind, type ProjectAnalysesView } from "$lib/analyses";
 import { isValidProjectSlug } from "$lib/fuzz";
 import {
   COMPARATOR_OPTIONS,
-  DATASOURCE_UID_OPTIONS,
   OBSERVABILITY_WINDOW_SECONDS_MAX,
   OBSERVABILITY_WINDOW_SECONDS_MIN,
   PROBE_KIND_OPTIONS,
   SEVERITY_OPTIONS,
-  isAllowedDatasource,
+  feedsOfSources,
   isValidKubernetesNamespace,
   isValidLokiSelector,
   isValidProbeName,
@@ -15,14 +15,24 @@ import {
   isValidUuid,
   normalizeProbeQueryInput,
   parseServiceNamesInput,
-  type ObservabilityDatasourceUidName,
+  type ProbeFeedView,
   type ProbeThresholdComparatorName,
   type ProbeThresholdView,
   type ProjectProbeKindName,
   type ProjectProbeSeverityName,
 } from "$lib/observability";
+import {
+  parseCheckName,
+  parseWindowDays,
+  resolveServerSelectedCheck,
+  type ProjectPerformanceView,
+  type WindowDays,
+} from "$lib/performance";
+import { listProjectAnalyses, requestAnalysis, setAnalysisEnabled } from "$lib/server/analyses";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
-import { grpcCode, grpcProblem } from "$lib/server/ci";
+import { getProjectPerformance, grpcCode, grpcProblem } from "$lib/server/ci";
+import { handleCreateInsightAction } from "$lib/server/insights";
+import { dataSourcesProblem, listDataSources, suggestMapping } from "$lib/server/data-sources";
 import {
   deleteProjectProbe,
   getProjectObservabilityBySlug,
@@ -35,20 +45,101 @@ import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ params, parent, locals }) => {
+interface ConnectedFeeds {
+  dataSources: number | null;
+  feeds: ProbeFeedView[];
+  feedsProblem: string | null;
+}
+
+async function connectedFeeds(session: App.Locals["session"]): Promise<ConnectedFeeds> {
+  if (session?.status !== "authenticated") {
+    return { dataSources: null, feeds: [], feedsProblem: null };
+  }
+  try {
+    const sources = await listDataSources(session.token);
+    return { dataSources: sources.length, feeds: feedsOfSources(sources), feedsProblem: null };
+  } catch (caught) {
+    const feedsProblem = dataSourcesProblem(caught).message;
+    return { dataSources: null, feeds: [], feedsProblem };
+  }
+}
+
+interface ProjectAnalysisState {
+  analysis: ProjectAnalysesView | null;
+  analysisProblem: string | null;
+}
+
+async function projectAnalysis(
+  session: App.Locals["session"],
+  observability: Promise<{ projectPublicId: string }>,
+): Promise<ProjectAnalysisState> {
+  if (session?.status !== "authenticated") {
+    return { analysis: null, analysisProblem: null };
+  }
+  const { projectPublicId } = await observability;
+  try {
+    const analysis = await listProjectAnalyses(session.token, projectPublicId);
+    return { analysis, analysisProblem: null };
+  } catch (caught) {
+    return { analysis: null, analysisProblem: observabilityProblem(caught).message };
+  }
+}
+
+function nonEmptyProblem(caught: unknown): string {
+  const message = grpcProblem(caught).trim();
+  return message.length > 0 ? message : "unexpected error";
+}
+
+export type ProjectObservabilityState =
+  | {
+      kind: "ready";
+      selectedCheck: string | null;
+      performance: ProjectPerformanceView;
+    }
+  | {
+      kind: "performance_error";
+      selectedCheck: string | null;
+      problem: string;
+    };
+
+export const load: PageServerLoad = async ({ params, parent, locals, url, depends }) => {
   const slug = params.slug;
   if (!isValidProjectSlug(slug)) {
     error(404, "No such project.");
   }
-  await parent();
+  depends("garimpo:project-observability");
+  const { project } = await parent();
+  const windowDays: WindowDays = parseWindowDays(url.searchParams.get("days"));
+  const requestedCheck = parseCheckName(url.searchParams.get("check"));
+
+  const observabilityPromise = getProjectObservabilityBySlug(slug);
+  const performancePromise: Promise<ProjectObservabilityState> = getProjectPerformance(
+    BigInt(project.id),
+    windowDays,
+  )
+    .then((performance): ProjectObservabilityState => ({
+      kind: "ready",
+      selectedCheck: resolveServerSelectedCheck(performance.checkDurationSeries, requestedCheck),
+      performance,
+    }))
+    .catch((caught): ProjectObservabilityState => {
+      console.error("GetProjectPerformance failed:", caught);
+      return {
+        kind: "performance_error",
+        selectedCheck: requestedCheck,
+        problem: nonEmptyProblem(caught),
+      };
+    });
+
+  let obsData;
+  let connected: ConnectedFeeds;
+  let analysed: ProjectAnalysisState;
   try {
-    const data = await getProjectObservabilityBySlug(slug);
-    return {
-      pageTitle: `${slug} · Observability`,
-      canManage: locals.session !== null,
-      observability: data.observability,
-      probes: data.probes,
-    };
+    [obsData, connected, analysed] = await Promise.all([
+      observabilityPromise,
+      connectedFeeds(locals.session),
+      projectAnalysis(locals.session, observabilityPromise),
+    ]);
   } catch (caught) {
     if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
       error(404, "No such project.");
@@ -59,17 +150,23 @@ export const load: PageServerLoad = async ({ params, parent, locals }) => {
     console.error("GetProjectObservability failed:", caught);
     error(502, grpcProblem(caught));
   }
+
+  const state = await performancePromise;
+  return {
+    ...connected,
+    ...analysed,
+    pageTitle: `${slug} · Observability`,
+    canManage: locals.session !== null,
+    observability: obsData.observability,
+    probes: obsData.probes,
+    windowDays,
+    state,
+  };
 };
 
 function parseKind(raw: string): ProjectProbeKindName | null {
   return PROBE_KIND_OPTIONS.includes(raw as ProjectProbeKindName)
     ? (raw as ProjectProbeKindName)
-    : null;
-}
-
-function parseDatasource(raw: string): ObservabilityDatasourceUidName | null {
-  return DATASOURCE_UID_OPTIONS.includes(raw as ObservabilityDatasourceUidName)
-    ? (raw as ObservabilityDatasourceUidName)
     : null;
 }
 
@@ -85,6 +182,59 @@ function parseSeverity(raw: string): ProjectProbeSeverityName | null {
 }
 
 export const actions: Actions = {
+  createInsight: async ({ request, params }) =>
+    handleCreateInsightAction(request, { pinnedProjectSlug: params.slug }),
+
+  setAnalysisEnabled: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const slug = event.params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { analysisError: "Unknown project." });
+    }
+    const form = await event.request.formData();
+    const enabledRaw = readFormString(form, "enabled").trim();
+    if (enabledRaw !== "true" && enabledRaw !== "false") {
+      return fail(400, { analysisError: "Invalid request." });
+    }
+    try {
+      const { projectPublicId } = await getProjectObservabilityBySlug(slug);
+      const saved = await setAnalysisEnabled(session.token, projectPublicId, enabledRaw === "true");
+      if (saved.enabled) {
+        return { analysisMessage: `Analysis is on for ${slug}.` };
+      }
+      const cancelled = saved.cancelled > 0 ? ` Cancelled ${saved.cancelled} that were open.` : "";
+      return { analysisMessage: `Analysis is off for ${slug}.${cancelled}` };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return fail(problem.status, { analysisError: problem.message });
+    }
+  },
+
+  requestAnalysis: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const slug = event.params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { analysisError: "Unknown project." });
+    }
+    const form = await event.request.formData();
+    const kind = parseAnalysisKind(readFormString(form, "kind").trim());
+    if (kind === null) {
+      return fail(400, { analysisError: "Choose what to analyze." });
+    }
+    try {
+      const { projectPublicId } = await getProjectObservabilityBySlug(slug);
+      const asked = await requestAnalysis(session.token, projectPublicId, kind);
+      return {
+        analysisMessage: asked.alreadyOpen
+          ? "One is open already, so no other was queued."
+          : "Queued. It starts when a runner is free.",
+      };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return fail(problem.status, { analysisError: problem.message });
+    }
+  },
+
   saveScope: async (event) => {
     const session = requireAuthenticatedSession(event.locals);
     const slug = event.params.slug;
@@ -157,6 +307,54 @@ export const actions: Actions = {
     }
   },
 
+  suggestScope: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const slug = event.params.slug;
+    if (!isValidProjectSlug(slug)) {
+      return fail(404, { scopeError: "Unknown project." });
+    }
+    const form = await event.request.formData();
+    const feeds = [
+      readFormString(form, "serviceFeed").trim(),
+      readFormString(form, "traceFeed").trim(),
+    ].filter((feed) => feed.length > 0);
+    if (feeds.length === 0 || !feeds.every(isValidUuid)) {
+      return fail(400, { scopeError: "Choose a feed to read the labels of." });
+    }
+    try {
+      const current = await getProjectObservabilityBySlug(slug);
+      const found = await suggestMapping(session.token, current.projectPublicId, feeds);
+      if (found.serviceNames.length === 0 && found.tempoServices.length === 0) {
+        return fail(404, {
+          scopeError:
+            `No service in these feeds is named ${slug} or starts with ${slug}-. ` +
+            "Fill in the scope by hand.",
+        });
+      }
+      const saved = current.observability;
+      const tempoService = found.tempoServices.includes(slug) ? slug : found.tempoServices[0];
+      const others = found.namespaces.slice(1);
+      return {
+        scopeSuggestion:
+          "Suggested from the labels. Nothing is saved until you check it and choose Save scope." +
+          (others.length > 0 ? ` The services also run in ${others.join(", ")}.` : ""),
+        scopeValues: {
+          namespace: found.namespaces[0] ?? saved?.namespace ?? "default",
+          serviceNames: (found.serviceNames.length > 0
+            ? found.serviceNames
+            : (saved?.serviceNames ?? [])
+          ).join(", "),
+          lokiSelector: saved?.lokiSelector ?? "",
+          tempoService: tempoService ?? saved?.tempoService ?? "",
+          enabled: saved?.enabled ?? true,
+        },
+      };
+    } catch (caught) {
+      const problem = dataSourcesProblem(caught);
+      return fail(problem.status, { scopeError: problem.message });
+    }
+  },
+
   saveProbe: async (event) => {
     const session = requireAuthenticatedSession(event.locals);
     const slug = event.params.slug;
@@ -167,7 +365,7 @@ export const actions: Actions = {
     const probePublicIdRaw = readFormString(form, "probePublicId").trim();
     const name = readFormString(form, "name").trim();
     const kindRaw = readFormString(form, "kind").trim();
-    const datasourceRaw = readFormString(form, "datasourceUid").trim();
+    const feedPublicId = readFormString(form, "feedPublicId").trim();
     const query = normalizeProbeQueryInput(readFormString(form, "query"));
     const comparatorRaw = readFormString(form, "thresholdComparator").trim();
     const thresholdValueRaw = readFormString(form, "thresholdValue").trim();
@@ -179,7 +377,7 @@ export const actions: Actions = {
       probePublicId: probePublicIdRaw,
       name,
       kind: kindRaw,
-      datasourceUid: datasourceRaw,
+      feedPublicId,
       query,
       thresholdComparator: comparatorRaw,
       thresholdValue: thresholdValueRaw,
@@ -203,12 +401,8 @@ export const actions: Actions = {
     if (!kind) {
       return fail(400, { probeError: "Kind must be metrics, logs, or traces.", probeValues });
     }
-    const datasourceUid = parseDatasource(datasourceRaw);
-    if (!datasourceUid || !isAllowedDatasource(kind, datasourceUid)) {
-      return fail(400, {
-        probeError: `Datasource "${datasourceRaw}" is not valid for ${kind} probes.`,
-        probeValues,
-      });
+    if (!isValidUuid(feedPublicId)) {
+      return fail(400, { probeError: "Choose a feed of a connected data source.", probeValues });
     }
     if (!isValidProbeQuery(query)) {
       return fail(400, {
@@ -272,7 +466,7 @@ export const actions: Actions = {
         probePublicId: probePublicIdRaw.length > 0 ? probePublicIdRaw : null,
         name,
         kind,
-        datasourceUid,
+        feedPublicId,
         query,
         threshold,
         windowSeconds,

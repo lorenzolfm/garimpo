@@ -101,7 +101,7 @@
           <SectionHeading title="Two-Factor Auth (TOTP)" level="h2" />
           <svg
             aria-hidden="true"
-            class="h-4 w-4 shrink-0 text-status-ok-dot"
+            class={["h-4 w-4 shrink-0", data.totpEnabled ? "text-status-ok-dot" : "text-fg-muted"]}
             viewBox="0 0 24 24"
             fill="none"
             stroke="currentColor"
@@ -110,11 +110,25 @@
             stroke-linejoin="round"
           >
             <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-            <path d="m9 12 2 2 4-4" />
+            {#if data.totpEnabled}
+              <path d="m9 12 2 2 4-4" />
+            {/if}
           </svg>
         </div>
+        <div>
+          <StatusBadge
+            tone={data.totpEnabled ? "ok" : "neutral"}
+            label={data.totpEnabled ? "Enabled" : "Not enabled"}
+            size="sm"
+            live={false}
+          />
+        </div>
         <p class="text-sm leading-relaxed text-fg-secondary">
-          Enroll an authenticator app, generate recovery codes, or remove TOTP.
+          {#if data.totpEnabled}
+            Authenticator app verification is active for your account.
+          {:else}
+            Enroll an authenticator app to require a 6-digit code and recovery codes.
+          {/if}
         </p>
       </div>
       <div>
@@ -123,7 +137,7 @@
           class="inline-flex min-h-9 items-center rounded-sm font-mono text-xs font-medium
                  text-accent transition-colors hover:text-accent-hover"
         >
-          Manage TOTP &rarr;
+          {data.totpEnabled ? "Manage TOTP" : "Set up TOTP"} &rarr;
         </a>
       </div>
     </SurfaceCard>

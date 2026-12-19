@@ -45,7 +45,7 @@ async function loadSection<T>(
 }
 
 export const load: PageServerLoad = async ({ locals }) => {
-  const { token, publicId } = requireAuthenticatedSession(locals);
+  const { token, publicId, totpEnabled } = requireAuthenticatedSession(locals);
 
   const [passkeys, permissions, crons] = await Promise.all([
     loadSection<PasskeySummary>(async () => ({
@@ -61,6 +61,7 @@ export const load: PageServerLoad = async ({ locals }) => {
 
   return {
     publicId,
+    totpEnabled,
     passkeys,
     permissions,
     crons,

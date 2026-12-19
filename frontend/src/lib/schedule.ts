@@ -122,6 +122,7 @@ export interface ProjectScheduleOption {
   slug: string;
   enabled: boolean;
   config: ProjectConfigState;
+  configSyncError?: string | null;
 }
 
 export interface WorkerOption {
@@ -280,6 +281,62 @@ export function isValidCapacityUnit(value: string): boolean {
   return CAPACITY_UNIT_PATTERN.test(value.trim());
 }
 
+export interface ScheduleFilters {
+  machine?: string | null;
+  project?: string | null;
+  kind?: BatchKindName | null;
+}
+
+export function hasActiveScheduleFilters(filters: ScheduleFilters): boolean {
+  return Boolean(filters.machine || filters.project || filters.kind);
+}
+
+type ScheduleItem = Pick<SlotView, "capacityUnit" | "projectSlug" | "kind">;
+
+export function filtersForBooking(filters: ScheduleFilters, item: ScheduleItem) {
+  return {
+    machine: filters.machine === item.capacityUnit ? item.capacityUnit : null,
+    project:
+      filters.project?.toLowerCase() === item.projectSlug.toLowerCase() ? item.projectSlug : null,
+    kind: filters.kind === item.kind ? item.kind : null,
+  };
+}
+
+export function filterScheduleItems<T extends ScheduleItem>(
+  items: readonly T[],
+  filters: ScheduleFilters,
+): T[] {
+  const project = filters.project?.toLowerCase();
+  return items.filter(
+    (item) =>
+      (!filters.machine || item.capacityUnit === filters.machine) &&
+      (!project || item.projectSlug.toLowerCase() === project) &&
+      (!filters.kind || item.kind === filters.kind),
+  );
+}
+
+export function buildProjectChoices(
+  projects: readonly Pick<ProjectScheduleOption, "slug">[],
+  extraSlugs: readonly string[] = [],
+): string[] {
+  const seen = new Map<string, string>();
+  for (const project of projects) {
+    const trimmed = project.slug.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed.length > 0 && !seen.has(key)) {
+      seen.set(key, trimmed);
+    }
+  }
+  for (const rawSlug of extraSlugs) {
+    const trimmed = rawSlug.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed.length > 0 && !seen.has(key)) {
+      seen.set(key, trimmed);
+    }
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b));
+}
+
 export function isValidMutationShardCount(value: number): boolean {
   return (
     Number.isInteger(value) &&
@@ -376,71 +433,72 @@ export const SLOT_STATE_VISUALS: Record<SlotDisplayState, SlotStateVisual> = {
   booked: {
     label: "booked",
     blockClass:
-      "border-amber-400/45 bg-amber-500/12 text-amber-100 hover:border-amber-300/70 " +
-      "hover:bg-amber-500/18",
-    badgeClass: "border-amber-400/40 bg-amber-500/15 text-amber-200",
-    dotClass: "bg-amber-400",
+      "border-status-warning-border bg-status-warning-bg text-status-warning-text " +
+      "hover:border-status-warning-dot/70",
+    badgeClass: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
+    dotClass: "bg-status-warning-dot",
   },
   running: {
     label: "running",
     blockClass:
-      "border-sky-400/60 bg-sky-500/18 text-sky-100 hover:border-sky-300/80 hover:bg-sky-500/24",
-    badgeClass: "border-sky-400/50 bg-sky-500/20 text-sky-200",
-    dotClass: "bg-sky-400",
+      "border-status-info-border bg-status-info-bg text-status-info-text " +
+      "hover:border-status-info-dot/75",
+    badgeClass: "border-status-info-border bg-status-info-bg text-status-info-text",
+    dotClass: "bg-status-info-dot",
   },
   done: {
     label: "done",
     blockClass:
-      "border-emerald-400/45 bg-emerald-500/12 text-emerald-100 hover:border-emerald-300/70 " +
-      "hover:bg-emerald-500/18",
-    badgeClass: "border-emerald-400/40 bg-emerald-500/15 text-emerald-200",
-    dotClass: "bg-emerald-400",
+      "border-status-ok-border bg-status-ok-bg text-status-ok-text " +
+      "hover:border-status-ok-dot/70",
+    badgeClass: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
+    dotClass: "bg-status-ok-dot",
   },
   crashed: {
     label: "crashed",
     blockClass:
-      "border-rose-400/60 bg-rose-500/18 text-rose-100 hover:border-rose-300/80 " +
-      "hover:bg-rose-500/24",
-    badgeClass: "border-rose-400/50 bg-rose-500/20 text-rose-200",
-    dotClass: "bg-rose-400",
+      "border-status-error-border bg-status-error-bg text-status-error-text " +
+      "hover:border-status-error-dot/75",
+    badgeClass: "border-status-error-border bg-status-error-bg text-status-error-text",
+    dotClass: "bg-status-error-dot",
   },
   missed: {
     label: "missed",
     blockClass:
-      "border-orange-400/45 bg-orange-500/12 text-orange-100 hover:border-orange-300/70 " +
-      "hover:bg-orange-500/18",
-    badgeClass: "border-orange-400/40 bg-orange-500/15 text-orange-200",
-    dotClass: "bg-orange-400",
+      "border-status-missed-border bg-status-missed-bg text-status-missed-text " +
+      "hover:border-status-missed-dot/70",
+    badgeClass: "border-status-missed-border bg-status-missed-bg text-status-missed-text",
+    dotClass: "bg-status-missed-dot",
   },
   cancelled: {
     label: "cancelled",
     blockClass:
-      "border-zinc-600/60 bg-zinc-800/60 text-zinc-300 hover:border-zinc-500 hover:bg-zinc-800/80",
-    badgeClass: "border-zinc-600 bg-zinc-800 text-zinc-300",
-    dotClass: "bg-zinc-400",
+      "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text " +
+      "hover:border-border-strong",
+    badgeClass: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
+    dotClass: "bg-status-neutral-dot",
   },
 };
 
-export function jobStateBadgeClass(state: string): string {
+export function jobStateTone(state: string): StatusTone {
   switch (state) {
     case "succeeded":
-      return "border-emerald-500/40 bg-emerald-500/10 text-emerald-200";
+      return "ok";
     case "crashed":
     case "failed":
     case "timed_out":
     case "worker_lost":
-      return "border-rose-500/40 bg-rose-500/15 text-rose-200";
+      return "error";
     case "running":
     case "leased":
-      return "border-sky-500/40 bg-sky-500/15 text-sky-200";
+      return "info";
     case "stopping":
     case "preempted":
     case "incomplete":
-      return "border-amber-500/40 bg-amber-500/15 text-amber-200";
+      return "warning";
     case "cancelled":
-      return "border-zinc-600 bg-zinc-800 text-zinc-300";
     default:
-      return "border-zinc-600/80 bg-zinc-900 text-zinc-200";
+      return "neutral";
   }
 }
 
@@ -536,18 +594,29 @@ export function missingTargetsNotice(
   switch (project.config.status) {
     case "not_synced": {
       const noun = context.kind === "booking" ? "schedule" : "slot";
+      if (project.configSyncError) {
+        return (
+          `${project.slug}'s garimpo.toml failed to sync: ${project.configSyncError}. ` +
+          `Fix garimpo.toml on its default branch before starting this ${noun}.`
+        );
+      }
       return (
         `${project.slug}'s garimpo.toml has never been synced. ` +
-        `Push to its default branch or run SyncProjectConfig to import targets ` +
+        `Push garimpo.toml to its default branch to sync targets ` +
         `before starting this ${noun}.`
       );
     }
-    case "synced":
-      return context.kind === "booking"
-        ? `${project.slug} has no enabled ${kind} targets. ` +
+    case "synced": {
+      const base =
+        context.kind === "booking"
+          ? `${project.slug} has no enabled ${kind} targets. ` +
             `You can save the schedule, but starting it requires at least one enabled target.`
-        : `No enabled ${kind} targets are configured for ${project.slug}. ` +
+          : `No enabled ${kind} targets are configured for ${project.slug}. ` +
             `Enable at least one ${kind} target before starting this slot.`;
+      return project.configSyncError
+        ? `${base} Latest garimpo.toml sync failed: ${project.configSyncError}.`
+        : base;
+    }
     default:
       return assertNever(project.config);
   }
@@ -1541,9 +1610,9 @@ export function parseScheduleQueryPrefill(
   let projectPublicId: string | null = null;
   if (rawProject.length > 0) {
     const lower = rawProject.toLowerCase();
-    const matched = isValidUuid(rawProject)
-      ? projects.find((project) => project.publicId.toLowerCase() === lower)
-      : projects.find((project) => project.slug.toLowerCase() === lower);
+    const matched =
+      projects.find((project) => project.slug.toLowerCase() === lower) ??
+      projects.find((project) => project.publicId.toLowerCase() === lower);
     if (matched) {
       projectPublicId = matched.publicId;
     }

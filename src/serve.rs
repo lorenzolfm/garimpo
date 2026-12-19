@@ -242,6 +242,8 @@ async fn serve_on(
 #[cfg(test)]
 mod admin_tests;
 #[cfg(test)]
+mod analyses_tests;
+#[cfg(test)]
 mod cache_tests;
 #[cfg(test)]
 mod ci_tests;
@@ -250,6 +252,8 @@ mod fuzz_tests;
 #[cfg(test)]
 mod github_tests;
 #[cfg(test)]
+mod log_upload_tests;
+#[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]
 mod rest_tests;
@@ -257,3 +261,5 @@ mod rest_tests;
 mod schedules_tests;
 #[cfg(test)]
 mod sentinel_tests;
+#[cfg(test)]
+mod signals_tests;

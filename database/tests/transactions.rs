@@ -1559,6 +1559,57 @@ async fn a_closed_pool_ends_its_connections_and_takes_no_more() {
     );
 }
 
+#[tokio::test]
+async fn a_closed_pool_still_counts_a_connection_in_use() {
+    let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let meters = opentelemetry_sdk::metrics::SdkMeterProvider::builder()
+        .with_reader(opentelemetry_sdk::metrics::PeriodicReader::builder(metrics.clone()).build())
+        .build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+    let (test_database, _client) = setup().await.unwrap();
+    let (database, closer) = database_runtime::Database::build_with_budgeting(
+        test_database.database_url(),
+        database_runtime::PoolOptions::new("test", ONE, CONNECTION_WAIT_MAX),
+        database::Budgeting::WhenScoped,
+    );
+    let closer = std::sync::Mutex::new(Some(closer));
+
+    let read = database
+        .read(async |connection| {
+            closer.lock().unwrap().take().unwrap().close();
+            meters.force_flush().unwrap();
+            diesel::select(pg_backend_pid()).load_one::<i32>(connection).await
+        })
+        .await;
+    read.unwrap();
+
+    let exported = metrics.get_finished_metrics().unwrap();
+    let connections = exported
+        .last()
+        .unwrap()
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .find(|metric| metric.name() == "db.client.connection.count")
+        .unwrap();
+    let opentelemetry_sdk::metrics::data::AggregatedMetrics::I64(
+        opentelemetry_sdk::metrics::data::MetricData::Sum(connections),
+    ) = connections.data()
+    else {
+        panic!("db.client.connection.count");
+    };
+    let mut by_state: Vec<_> = connections
+        .data_points()
+        .map(|point| {
+            let state = point
+                .attributes()
+                .find(|key_value| key_value.key.as_str() == "db.client.connection.state");
+            (state.unwrap().value.to_string(), point.value())
+        })
+        .collect();
+    by_state.sort();
+    assert_eq!(by_state, [("idle".to_owned(), 0), ("used".to_owned(), 1)]);
+}
+
 fn unix_socket_path(url: &str) -> Result<(String, String, std::path::PathBuf), String> {
     let config: tokio_postgres::Config = url.parse().map_err(|error| format!("{error}"))?;
     let (Some(user), Some(dbname), [tokio_postgres::config::Host::Unix(directory)], [port]) =

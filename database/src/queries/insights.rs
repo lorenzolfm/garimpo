@@ -1,9 +1,15 @@
 use crate::Run as _;
+use diesel::PgJsonbExpressionMethods as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
+pair_not_equal!(crate::schema::job_log_chunks::table, crate::schema::jobs::table);
+
+const LEGACY_QUEUE: &str = "metrics:queue-wait:project";
+pub const FLEET_QUEUE: &str = "metrics:queue-wait:fleet";
 pub const LIST_LIMIT_MAX: u16 = 256;
 pub const REFLECT_BATCH_MAX: u16 = 128;
 pub const CARGO_LOG_CHUNKS_MAX: u16 = 64;
@@ -45,6 +51,9 @@ pub struct Insight {
     pub confidence: crate::types::insights::InsightConfidence,
     pub rank_score: crate::types::insights::InsightRankScore,
     pub chosen_option: Option<crate::types::insights::InsightTitle>,
+    pub expiry_reason: Option<crate::types::NonEmptyText>,
+    pub previous_insight_id: Option<crate::types::InsightId>,
+    pub recheck_note: Option<crate::types::NonEmptyText>,
     pub baseline_value: crate::types::insights::MetricValue,
     pub baseline_window_start: time::OffsetDateTime,
     pub baseline_window_end: time::OffsetDateTime,
@@ -80,6 +89,7 @@ pub struct SignalOutcomeCounts {
 pub struct JobLogChunkForScan {
     pub stream: crate::types::JobLogStream,
     pub data: crate::types::ci::JobLogChunkData,
+    pub created_at: time::OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,6 +234,9 @@ struct InsightRow {
     confidence: f64,
     rank_score: f64,
     chosen_option: Option<crate::types::insights::InsightTitle>,
+    expiry_reason: Option<crate::types::NonEmptyText>,
+    previous_insight_id: Option<crate::types::InsightId>,
+    recheck_note: Option<crate::types::NonEmptyText>,
     baseline_value: f64,
     baseline_window_start: time::OffsetDateTime,
     baseline_window_end: time::OffsetDateTime,
@@ -285,6 +298,9 @@ impl Insight {
             confidence,
             rank_score,
             chosen_option,
+            expiry_reason,
+            previous_insight_id,
+            recheck_note,
             baseline_value,
             baseline_window_start,
             baseline_window_end,
@@ -303,6 +319,9 @@ impl Insight {
             created_at,
             updated_at,
         } = row;
+        let unfiled =
+            state == crate::types::insights::InsightState::Open && github_issue_number.is_none();
+        let recheck_note = recheck_note.filter(|_| unfiled);
         if updated_at < created_at {
             return Err(corrupt_insight(id, "updated_at precedes created_at"));
         }
@@ -493,6 +512,9 @@ impl Insight {
             confidence,
             rank_score,
             chosen_option,
+            expiry_reason,
+            previous_insight_id,
+            recheck_note,
             baseline_value,
             baseline_window_start,
             baseline_window_end,
@@ -588,14 +610,20 @@ pub async fn upsert_suggested_insight(
         crate::types::insights::InsightState::Tracking,
         crate::types::insights::InsightState::Dismissed,
     ];
-    let existing: Option<InsightRow> = crate::schema::insights::table
-        .filter(
-            crate::schema::insights::project_id
-                .eq(input.project_id)
-                .and(crate::schema::insights::fingerprint.eq(Some(fingerprint)))
-                .and(crate::schema::insights::state.eq_any(active_states)),
-        )
-        .order(crate::schema::insights::id.desc())
+    let fleet = fingerprint.as_str() == FLEET_QUEUE;
+    let matching = || {
+        let mut query = crate::schema::insights::table
+            .filter(crate::schema::insights::fingerprint.eq(Some(fingerprint)))
+            .order(crate::schema::insights::id.desc())
+            .into_boxed();
+        if !fleet {
+            query = query.filter(crate::schema::insights::project_id.eq(input.project_id));
+        }
+        query
+    };
+    let existing: Option<InsightRow> = matching()
+        .filter(crate::schema::insights::state.eq_any(active_states))
+        .filter(crate::schema::insights::expiry_reason.is_null())
         .select(InsightRow::as_select())
         .load_at_most_one(connection)
         .await?;
@@ -604,15 +632,21 @@ pub async fn upsert_suggested_insight(
             && row.github_issue_number.is_none()
         {
             let updated: Option<InsightRow> = diesel::update(
-                crate::schema::insights::table.filter(
-                    crate::schema::insights::id
-                        .eq(row.id)
-                        .and(
-                            crate::schema::insights::state
-                                .eq(crate::types::insights::InsightState::Open),
-                        )
-                        .and(crate::schema::insights::github_issue_number.is_null()),
-                ),
+                crate::schema::insights::table
+                    .filter(
+                        crate::schema::insights::handoff_until
+                            .is_null()
+                            .or(crate::schema::insights::handoff_until.le(now)),
+                    )
+                    .filter(
+                        crate::schema::insights::id
+                            .eq(row.id)
+                            .and(
+                                crate::schema::insights::state
+                                    .eq(crate::types::insights::InsightState::Open),
+                            )
+                            .and(crate::schema::insights::github_issue_number.is_null()),
+                    ),
             )
             .set((
                 crate::schema::insights::title.eq(&input.title),
@@ -623,6 +657,7 @@ pub async fn upsert_suggested_insight(
                 crate::schema::insights::expected_impact.eq(&input.expected_impact),
                 crate::schema::insights::confidence.eq(input.confidence.get()),
                 crate::schema::insights::rank_score.eq(input.rank_score.get()),
+                crate::schema::insights::recheck_note.eq(None::<crate::types::NonEmptyText>),
                 crate::schema::insights::updated_at.eq(now),
             ))
             .returning(InsightRow::as_select())
@@ -642,11 +677,30 @@ pub async fn upsert_suggested_insight(
         }
         return Ok(UpsertSuggestedOutcome::AlreadyTrackedOrDismissed);
     }
+    let previous: Vec<crate::types::InsightId> = matching()
+        .select(crate::schema::insights::id)
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    let mut previous_id = previous.first().copied();
+    if fleet && previous_id.is_none() {
+        let legacy = crate::types::insights::InsightFingerprint::parse(LEGACY_QUEUE.to_owned())
+            .unwrap_or_else(|_| unreachable!("valid legacy queue fingerprint"));
+        previous_id = crate::schema::insights::table
+            .filter(crate::schema::insights::project_id.eq(input.project_id))
+            .filter(crate::schema::insights::fingerprint.eq(Some(legacy)))
+            .order(crate::schema::insights::id.desc())
+            .select(crate::schema::insights::id)
+            .load_up_to(connection, std::num::NonZeroU16::MIN)
+            .await?
+            .into_iter()
+            .next();
+    }
     let public_id = crate::types::Uuidv7::new(now);
     let scope_value = input.target.scope().scope_value();
     let inserted: Option<InsightRow> = diesel::insert_into(crate::schema::insights::table)
         .values((
             (
+                crate::schema::insights::previous_insight_id.eq(previous_id),
                 crate::schema::insights::public_id.eq(public_id),
                 crate::schema::insights::project_id.eq(input.project_id),
                 crate::schema::insights::signal_kind.eq(input.signal_kind),
@@ -700,6 +754,138 @@ pub async fn upsert_suggested_insight(
     }
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
+pub struct OpenSuggestion {
+    pub id: crate::types::InsightId,
+    #[diesel(
+        select_expression = crate::schema::insights::fingerprint.assume_not_null(),
+        select_expression_type = diesel::dsl::AssumeNotNull<crate::schema::insights::fingerprint>,
+    )]
+    pub fingerprint: crate::types::insights::InsightFingerprint,
+    pub scope_value: Option<crate::types::NonEmptyText>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecheckVerdict {
+    Keep,
+    Confirmed,
+    Expire(&'static str),
+    Unverified(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecheckScope {
+    Project(crate::types::ProjectId),
+    FleetQueue,
+}
+
+pub async fn recheck_open_suggestions(
+    connection: &mut crate::WriteConnection<'_>,
+    scope: RecheckScope,
+    judge: &(dyn Fn(&OpenSuggestion) -> RecheckVerdict + Sync),
+) -> Result<(), crate::Error> {
+    let now = connection.now();
+    let mut after = None;
+    loop {
+        let mut query = crate::schema::insights::table
+            .filter(crate::schema::insights::state.eq(crate::types::insights::InsightState::Open))
+            .filter(crate::schema::insights::github_issue_number.is_null())
+            .filter(crate::schema::insights::fingerprint.is_not_null())
+            .filter(
+                crate::schema::insights::handoff_until
+                    .is_null()
+                    .or(crate::schema::insights::handoff_until.le(now)),
+            )
+            .filter(crate::schema::insights::updated_at.le(now))
+            .into_boxed();
+        query = match scope {
+            RecheckScope::Project(project_id) => {
+                query.filter(crate::schema::insights::project_id.eq(project_id))
+            },
+            RecheckScope::FleetQueue => {
+                let queues = [FLEET_QUEUE, LEGACY_QUEUE].map(|key| {
+                    crate::types::insights::InsightFingerprint::parse(key.to_owned())
+                        .unwrap_or_else(|_| unreachable!("valid queue fingerprint"))
+                });
+                query.filter(crate::schema::insights::fingerprint.eq_any(queues))
+            },
+        };
+        if let Some(last) = after {
+            query = query.filter(crate::schema::insights::id.gt(last));
+        }
+        let rows: Vec<OpenSuggestion> = query
+            .order(crate::schema::insights::id.asc())
+            .select(OpenSuggestion::as_select())
+            .load_up_to(connection, LIST_LIMIT_MAX_NZ)
+            .await?;
+        let mut by_verdict: std::collections::BTreeMap<
+            RecheckVerdict,
+            Vec<crate::types::InsightId>,
+        > = std::collections::BTreeMap::new();
+        for row in &rows {
+            by_verdict.entry(judge(row)).or_default().push(row.id);
+        }
+        for (verdict, ids) in by_verdict {
+            settle_suggestions(connection, &verdict, &ids).await?;
+        }
+        if rows.len() < usize::from(LIST_LIMIT_MAX) {
+            break;
+        }
+        after = rows.last().map(|row| row.id);
+    }
+    Ok(())
+}
+
+async fn settle_suggestions(
+    connection: &mut crate::WriteConnection<'_>,
+    verdict: &RecheckVerdict,
+    ids: &[crate::types::InsightId],
+) -> Result<(), crate::Error> {
+    assert!(ids.len() <= usize::from(LIST_LIMIT_MAX));
+    let (state, expiry_reason, recheck_note) = match verdict {
+        RecheckVerdict::Keep => return Ok(()),
+        RecheckVerdict::Confirmed => (crate::types::insights::InsightState::Open, None, None),
+        RecheckVerdict::Expire(reason) => {
+            (crate::types::insights::InsightState::Dismissed, Some((*reason).to_owned()), None)
+        },
+        RecheckVerdict::Unverified(note) => {
+            (crate::types::insights::InsightState::Open, None, Some(note.clone()))
+        },
+    };
+    let [expiry_reason, recheck_note] = [expiry_reason, recheck_note].map(|text| {
+        text.map(|raw| {
+            crate::types::NonEmptyText::try_from(raw)
+                .unwrap_or_else(|_| unreachable!("recheck verdicts explain themselves"))
+        })
+    });
+    let now = connection.now();
+    diesel::update(
+        crate::schema::insights::table
+            .filter(crate::schema::insights::id.eq_any(ids))
+            .filter(crate::schema::insights::state.eq(crate::types::insights::InsightState::Open))
+            .filter(crate::schema::insights::github_issue_number.is_null())
+            .filter(
+                crate::schema::insights::handoff_until
+                    .is_null()
+                    .or(crate::schema::insights::handoff_until.le(now)),
+            )
+            .filter(crate::schema::insights::updated_at.le(now)),
+    )
+    .set((
+        crate::schema::insights::state.eq(state),
+        crate::schema::insights::handoff_until.eq(None::<time::OffsetDateTime>),
+        crate::schema::insights::expiry_reason.eq(expiry_reason),
+        crate::schema::insights::recheck_note.eq(recheck_note),
+        crate::schema::insights::updated_at.eq(now),
+    ))
+    .execute_at_most(connection, ids.len())
+    .await?;
+    Ok(())
+}
+
 pub async fn get_insight_with_project(
     connection: &mut crate::ReadConnection<'_>,
     insight_id: crate::types::InsightId,
@@ -727,24 +913,72 @@ pub async fn get_insight_with_project(
     }))
 }
 
+pub async fn reserve_handoff(
+    connection: &mut crate::WriteConnection<'_>,
+    insight_id: crate::types::InsightId,
+) -> Result<Option<time::OffsetDateTime>, crate::Error> {
+    let now = connection.now();
+    let until = now.get() + time::Duration::minutes(5);
+    diesel::update(
+        crate::schema::insights::table
+            .filter(crate::schema::insights::id.eq(insight_id))
+            .filter(crate::schema::insights::state.eq(crate::types::insights::InsightState::Open))
+            .filter(crate::schema::insights::github_issue_number.is_null())
+            .filter(
+                crate::schema::insights::handoff_until
+                    .is_null()
+                    .or(crate::schema::insights::handoff_until.le(now)),
+            ),
+    )
+    .set(crate::schema::insights::handoff_until.eq(Some(until)))
+    .returning(crate::schema::insights::id)
+    .get_at_most_one::<crate::types::InsightId>(connection)
+    .await
+    .map(|id| id.map(|_| until))
+}
+
+pub async fn release_handoff(
+    connection: &mut crate::WriteConnection<'_>,
+    insight_id: crate::types::InsightId,
+    until: time::OffsetDateTime,
+) -> Result<(), crate::Error> {
+    diesel::update(
+        crate::schema::insights::table
+            .filter(crate::schema::insights::id.eq(insight_id))
+            .filter(crate::schema::insights::handoff_until.eq(Some(until))),
+    )
+    .set(crate::schema::insights::handoff_until.eq(None::<time::OffsetDateTime>))
+    .execute_at_most(connection, 1)
+    .await?;
+    Ok(())
+}
+
 pub async fn link_insight_issue(
     connection: &mut crate::WriteConnection<'_>,
     insight_id: crate::types::InsightId,
+    until: time::OffsetDateTime,
     github_issue_number: crate::types::PositiveInteger,
     chosen_option: Option<&crate::types::insights::InsightTitle>,
 ) -> Result<LinkIssueOutcome, crate::Error> {
     let now = connection.now();
     let updated: Option<InsightRow> = diesel::update(
-        crate::schema::insights::table.filter(
-            crate::schema::insights::id
-                .eq(insight_id)
-                .and(crate::schema::insights::state.eq(crate::types::insights::InsightState::Open))
-                .and(crate::schema::insights::github_issue_number.is_null()),
-        ),
+        crate::schema::insights::table
+            .filter(crate::schema::insights::handoff_until.eq(Some(until)))
+            .filter(
+                crate::schema::insights::id
+                    .eq(insight_id)
+                    .and(
+                        crate::schema::insights::state
+                            .eq(crate::types::insights::InsightState::Open),
+                    )
+                    .and(crate::schema::insights::github_issue_number.is_null()),
+            ),
     )
     .set((
+        crate::schema::insights::handoff_until.eq(None::<time::OffsetDateTime>),
         crate::schema::insights::github_issue_number.eq(Some(github_issue_number)),
         crate::schema::insights::chosen_option.eq(chosen_option),
+        crate::schema::insights::recheck_note.eq(None::<crate::types::NonEmptyText>),
         crate::schema::insights::updated_at.eq(now),
     ))
     .returning(InsightRow::as_select())
@@ -766,19 +1000,26 @@ pub async fn dismiss_insight(
     insight_id: crate::types::InsightId,
 ) -> Result<DismissInsightOutcome, crate::Error> {
     let now = connection.now();
-    let updated: Option<InsightRow> =
-        diesel::update(
-            crate::schema::insights::table.filter(crate::schema::insights::id.eq(insight_id).and(
+    let updated: Option<InsightRow> = diesel::update(
+        crate::schema::insights::table
+            .filter(
+                crate::schema::insights::handoff_until
+                    .is_null()
+                    .or(crate::schema::insights::handoff_until.le(now)),
+            )
+            .filter(crate::schema::insights::id.eq(insight_id).and(
                 crate::schema::insights::state.eq(crate::types::insights::InsightState::Open),
             )),
-        )
-        .set((
-            crate::schema::insights::state.eq(crate::types::insights::InsightState::Dismissed),
-            crate::schema::insights::updated_at.eq(now),
-        ))
-        .returning(InsightRow::as_select())
-        .get_at_most_one(connection)
-        .await?;
+    )
+    .set((
+        crate::schema::insights::state.eq(crate::types::insights::InsightState::Dismissed),
+        crate::schema::insights::handoff_until.eq(None::<time::OffsetDateTime>),
+        crate::schema::insights::recheck_note.eq(None::<crate::types::NonEmptyText>),
+        crate::schema::insights::updated_at.eq(now),
+    ))
+    .returning(InsightRow::as_select())
+    .get_at_most_one(connection)
+    .await?;
     match updated {
         Some(row) => {
             let dismissed = Insight::from_row(row)?;
@@ -797,7 +1038,7 @@ pub async fn list_insights(
     project_id: Option<crate::types::ProjectId>,
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<Insight>, crate::Error> {
-    list_insights_filtered(connection, project_id, None, false, limit).await
+    list_insights_filtered(connection, project_id, None, false, None, limit).await
 }
 
 pub async fn list_insights_filtered(
@@ -805,12 +1046,18 @@ pub async fn list_insights_filtered(
     project_id: Option<crate::types::ProjectId>,
     signal_kind: Option<crate::types::insights::InsightSignalKind>,
     include_dismissed: bool,
+    focus_id: Option<crate::types::InsightId>,
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<Insight>, crate::Error> {
     assert!(limit.get() <= LIST_LIMIT_MAX);
     let mut query = crate::schema::insights::table.into_boxed();
     if let Some(project_id) = project_id {
-        query = query.filter(crate::schema::insights::project_id.eq(project_id));
+        let affected = serde_json::json!({"affected_projects": [{"id": *project_id}]});
+        query = query.filter(
+            crate::schema::insights::project_id
+                .eq(project_id)
+                .or(crate::schema::insights::evidence_json.contains(affected)),
+        );
     }
     if let Some(signal_kind) = signal_kind {
         query = query.filter(crate::schema::insights::signal_kind.eq(signal_kind));
@@ -820,8 +1067,11 @@ pub async fn list_insights_filtered(
             crate::schema::insights::state.ne(crate::types::insights::InsightState::Dismissed),
         );
     }
+    if let Some(id) = focus_id {
+        query = query.order(crate::schema::insights::id.eq(id).desc());
+    }
     let rows: Vec<InsightRow> = query
-        .order((
+        .then_order_by((
             crate::schema::insights::rank_score.desc(),
             crate::schema::insights::confidence.desc(),
             crate::schema::insights::created_at.desc(),
@@ -887,9 +1137,24 @@ pub async fn list_job_log_chunks_for_scan(
     job_id: crate::types::JobId,
 ) -> Result<Vec<JobLogChunkForScan>, crate::Error> {
     crate::schema::job_log_chunks::table
-        .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
-        .order(crate::schema::job_log_chunks::seq.asc())
         .select(JobLogChunkForScan::as_select())
+        .inner_join(crate::schema::jobs::table)
+        .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
+        .filter(
+            crate::schema::job_log_chunks::seq
+                .nullable()
+                .ge(crate::schema::jobs::first_log_seq)
+                .or(crate::schema::jobs::first_log_seq.is_null().and(
+                    crate::schema::jobs::attempt
+                        .le(crate::types::NonNegativeSmallint::try_from(1)
+                            .unwrap_or_else(|_| unreachable!()))
+                        .or(crate::schema::job_log_chunks::created_at.nullable().between(
+                            crate::schema::jobs::started_at,
+                            crate::schema::jobs::finished_at,
+                        )),
+                )),
+        )
+        .order(crate::schema::job_log_chunks::seq.asc())
         .load_up_to(connection, CARGO_LOG_CHUNKS_MAX_NZ)
         .await
 }

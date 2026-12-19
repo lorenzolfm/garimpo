@@ -4,12 +4,15 @@ use std::io::Write as _;
 pub const MCP_TOKEN_NAME_SIZE_MAX: usize = 64;
 pub const MCP_TOKEN_TEXT_BYTES_MAX: usize = 256;
 pub const MCP_TOKEN_BYTES: usize = 32;
+pub const SIGNAL_QUERY_BYTES_MAX: usize = 4_096;
 pub const MCP_TOKEN_DIGEST_BYTES: usize = 32;
 pub const MCP_TOKEN_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const MCP_TOKEN_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(30 * 24);
+pub const ANALYST_TOKEN_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == MCP_TOKEN_DIGEST_BYTES);
 const _: () = assert!(MCP_TOKEN_TTL_MIN.as_secs() < MCP_TOKEN_TTL_MAX.as_secs());
+const _: () = assert!(ANALYST_TOKEN_TTL_MAX.as_secs() < MCP_TOKEN_TTL_MAX.as_secs());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct McpTokenValueError(&'static str);
@@ -45,22 +48,27 @@ impl std::error::Error for McpTokenValueError {}
 pub enum McpTokenScope {
     Read,
     Write,
+    Analyst,
 }
 
 impl McpTokenScope {
-    pub const ALL: &[Self] = &[Self::Read, Self::Write];
+    pub const ALL: &[Self] = &[Self::Read, Self::Write, Self::Analyst];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Read => "read",
             Self::Write => "write",
+            Self::Analyst => "analyst",
         }
     }
 
     #[must_use]
-    pub const fn allows(self, required: Self) -> bool {
-        matches!((self, required), (Self::Read, Self::Read) | (Self::Write, _))
+    pub const fn writes(self) -> bool {
+        match self {
+            Self::Write => true,
+            Self::Read | Self::Analyst => false,
+        }
     }
 }
 
@@ -77,7 +85,8 @@ impl std::str::FromStr for McpTokenScope {
         match text {
             "read" => Ok(Self::Read),
             "write" => Ok(Self::Write),
-            _ => Err(McpTokenValueError("scope must be 'read' or 'write'")),
+            "analyst" => Ok(Self::Analyst),
+            _ => Err(McpTokenValueError("scope must be 'read', 'write' or 'analyst'")),
         }
     }
 }
@@ -419,6 +428,84 @@ impl std::str::FromStr for McpTokenTtl {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnalystTokenTtl(McpTokenTtl);
+
+impl AnalystTokenTtl {
+    #[must_use]
+    pub const fn get(self) -> McpTokenTtl {
+        self.0
+    }
+}
+
+impl TryFrom<McpTokenTtl> for AnalystTokenTtl {
+    type Error = McpTokenValueError;
+
+    fn try_from(ttl: McpTokenTtl) -> Result<Self, Self::Error> {
+        if ttl.get() > ANALYST_TOKEN_TTL_MAX {
+            return Err(McpTokenValueError("an analyst token's ttl must be in 1s..=24h"));
+        }
+        Ok(Self(ttl))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTokenGrant<Project> {
+    Read { ttl: McpTokenTtl },
+    Write { ttl: McpTokenTtl },
+    Analyst { project: Project, ttl: AnalystTokenTtl },
+}
+
+impl<Project> McpTokenGrant<Project> {
+    #[must_use]
+    pub const fn scope(&self) -> McpTokenScope {
+        match self {
+            Self::Read { .. } => McpTokenScope::Read,
+            Self::Write { .. } => McpTokenScope::Write,
+            Self::Analyst { .. } => McpTokenScope::Analyst,
+        }
+    }
+
+    #[must_use]
+    pub const fn ttl(&self) -> McpTokenTtl {
+        match self {
+            Self::Read { ttl } | Self::Write { ttl } => *ttl,
+            Self::Analyst { ttl, .. } => ttl.get(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpTokenReach {
+    EveryProject,
+    OneProject(crate::types::ProjectId),
+}
+
+impl McpTokenReach {
+    #[must_use]
+    pub fn holds(self, project: crate::types::ProjectId) -> bool {
+        match self {
+            Self::EveryProject => true,
+            Self::OneProject(own) => own == project,
+        }
+    }
+}
+
+crate::types::domain_text::validated_text_domain!(
+    SignalQueryText as "signal_query_text" over SignalQueryText,
+    check: check_signal_query_text
+);
+
+fn check_signal_query_text(value: &str) -> Result<(), &'static str> {
+    if value.len() > SIGNAL_QUERY_BYTES_MAX {
+        return Err("must be at most 4096 bytes");
+    }
+    if value.contains('\0') {
+        return Err("must not contain NUL bytes");
+    }
+    Ok(())
+}
+
 #[derive(Clone, PartialEq, Eq, diesel::expression::AsExpression)]
 #[diesel(sql_type = crate::schema::sql_types::Sha256)]
 pub struct McpTokenDigest([u8; MCP_TOKEN_DIGEST_BYTES]);
@@ -460,10 +547,9 @@ mod tests {
             assert!(bad.parse::<crate::types::mcp::McpTokenName>().is_err(), "{bad:?}");
         }
 
-        assert_eq!(
-            "read".parse::<crate::types::mcp::McpTokenScope>(),
-            Ok(crate::types::mcp::McpTokenScope::Read)
-        );
+        for scope in crate::types::mcp::McpTokenScope::ALL {
+            assert_eq!(scope.as_str().parse::<crate::types::mcp::McpTokenScope>(), Ok(*scope));
+        }
         for bad in ["", "admin", "READ"] {
             assert!(bad.parse::<crate::types::mcp::McpTokenScope>().is_err(), "{bad:?}");
         }
@@ -493,6 +579,12 @@ mod tests {
         );
         for bad in ["", "0s", "0d", "31d", "721h", "30", "1w", "-1d", "999999999999999999999d"] {
             assert!(bad.parse::<crate::types::mcp::McpTokenTtl>().is_err(), "{bad:?}");
+        }
+
+        for (text, short) in [("1s", true), ("24h", true), ("25h", false), ("30d", false)] {
+            let ttl: crate::types::mcp::McpTokenTtl = text.parse().unwrap();
+            let analyst = crate::types::mcp::AnalystTokenTtl::try_from(ttl);
+            assert_eq!(analyst.is_ok(), short, "{text}");
         }
 
         let digest = crate::types::mcp::McpTokenDigest::from_token_bytes(b"gmcp_secret");

@@ -2,7 +2,15 @@
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
-  import { AlertBanner, DataTable, SurfaceCard, type DataTableColumns } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    Button,
+    DataTable,
+    HiddenInput,
+    StatusBadge,
+    SurfaceCard,
+    type DataTableColumns,
+  } from "$lib/components/ui";
   import { formatDuration as formatRunDuration } from "$lib/runs";
   import {
     SLOT_STATE_VISUALS,
@@ -16,7 +24,7 @@
     formatSlotDateTimeRange,
     formatSlotTimeRange,
     isDifferentTimeZone,
-    jobStateBadgeClass,
+    jobStateTone,
     missingTargetsNotice,
     slotDisplayState,
     slotDurationSeconds as computeSlotDurationSeconds,
@@ -91,6 +99,11 @@
   const cancelLabel = $derived(schedule !== null ? "Cancel this night" : "Cancel slot");
   const runIdForLinks = $derived(run?.id || slot.runId);
   const slotShardLabel = $derived(formatShardLabel(slot.shardIndex, slot.shardCount));
+  const projectHref = $derived(`/projects/${encodeURIComponent(slot.projectSlug)}`);
+  const kindHref = $derived(
+    slot.kind === "mutation" ? `${projectHref}/mutants` : `${projectHref}/fuzzing`,
+  );
+  const kindLinkLabel = $derived(slot.kind === "mutation" ? "Mutant queue" : "Fuzzing");
 
   let pendingAction = $state<"start" | "cancel" | "toggle" | null>(null);
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -152,26 +165,27 @@
         </span>
         {#if slotShardLabel}
           <span
-            class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2.5 py-0.5 font-mono
-                   text-xs text-violet-200"
+            class="rounded-full border border-category-border bg-category-bg px-2.5 py-0.5 font-mono
+                   text-xs text-category-text"
           >
             {slotShardLabel}
           </span>
         {/if}
         {#if slot.status === "active" && slot.hasCrashedJob}
-          <span
-            class="rounded-full border border-rose-500/40 bg-rose-500/15 px-2.5 py-0.5 font-mono
-                   text-xs text-rose-200"
-          >
-            crash found
-          </span>
+          <StatusBadge tone="error" label="crash found" size="sm" live={false} />
         {/if}
       </div>
 
       <p class="font-mono text-xs text-fg-secondary">
         {formatSlotDateTimeRange(slot.startsAt, slot.endsAt, browserTimeZone)} ({browserTimeZone}) ·
         {formatSliceDuration(slotDurationSeconds)} · machine
-        <span class="text-fg-primary">{slot.capacityUnit}</span>
+        <a
+          href="/machines"
+          class="text-fg-primary underline decoration-border-strong underline-offset-2
+                 hover:text-accent-hover"
+        >
+          {slot.capacityUnit}
+        </a>
       </p>
 
       {#if showScheduleTz && effectiveScheduleTz}
@@ -186,7 +200,7 @@
           Recurring: {formatDaysOfWeekSummary(schedule.daysOfWeek)} at
           {formatMinuteOfDay(schedule.startMinuteOfDay)} ({schedule.timeZone}) ·
           {formatSliceDuration(schedule.durationSeconds)} ·
-          <span class={schedule.enabled ? "text-emerald-300" : "text-amber-300"}>
+          <span class={schedule.enabled ? "text-status-ok-text" : "text-status-warning-text"}>
             {schedule.enabled ? "Schedule active" : "Schedule paused"}
           </span>
         </p>
@@ -225,6 +239,28 @@
     </a>
   </div>
 
+  <nav aria-label="Related views" class="flex flex-wrap items-center gap-2">
+    <Button href={projectHref} variant="secondary" size="sm" class="min-h-9 bg-surface-elevated">
+      Open project
+    </Button>
+    <Button href={kindHref} variant="secondary" size="sm" class="min-h-9 bg-surface-elevated">
+      {kindLinkLabel}
+    </Button>
+    <Button href="/machines" variant="secondary" size="sm" class="min-h-9 bg-surface-elevated">
+      Machines
+    </Button>
+    {#if runIdForLinks}
+      <Button
+        href={`/runs/${runIdForLinks}`}
+        variant="secondary"
+        size="sm"
+        class="min-h-9 font-mono text-accent hover:text-accent-hover"
+      >
+        Open run #{runIdForLinks}
+      </Button>
+    {/if}
+  </nav>
+
   <div class="flex flex-wrap items-center gap-2.5">
     {#if canStartNow}
       <form
@@ -244,16 +280,16 @@
           };
         }}
       >
-        <input type="hidden" name="slotPublicId" value={slot.publicId} />
-        <button
+        <HiddenInput name="slotPublicId" value={slot.publicId} />
+        <Button
           type="submit"
+          variant="primary"
+          size="sm"
           disabled={pendingAction !== null}
-          class="inline-flex min-h-10 items-center rounded-control bg-accent px-3.5 text-xs
-                 font-semibold text-canvas transition-colors hover:bg-accent-hover
-                 disabled:cursor-not-allowed disabled:opacity-60"
+          class="min-h-10"
         >
           {pendingAction === "start" ? "Starting…" : "Start now"}
-        </button>
+        </Button>
       </form>
     {/if}
 
@@ -282,55 +318,53 @@
               };
             }}
           >
-            <input type="hidden" name="slotPublicId" value={slot.publicId} />
-            <button
+            <HiddenInput name="slotPublicId" value={slot.publicId} />
+            <Button
               type="submit"
+              variant="destructive"
+              size="sm"
               disabled={pendingAction !== null}
-              class="inline-flex min-h-10 items-center rounded-control border border-rose-500/50
-                     bg-rose-500/15 px-3.5 text-xs font-medium text-rose-200 transition-colors
-                     hover:bg-rose-500/25 disabled:cursor-not-allowed disabled:opacity-60"
+              class="min-h-10"
             >
               {pendingAction === "cancel" ? "Cancelling…" : "Confirm cancel"}
-            </button>
+            </Button>
           </form>
-          <button
-            bind:this={keepSlotButton}
-            type="button"
+          <Button
+            bind:element={keepSlotButton}
+            variant="secondary"
+            size="sm"
             disabled={pendingAction !== null}
             onclick={() => void dismissCancelConfirmation()}
-            class="inline-flex min-h-10 items-center rounded-control border border-border-default
-                   bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary
-                   transition-colors hover:border-border-strong disabled:opacity-60"
+            class="min-h-10 bg-surface-elevated"
           >
             Keep slot
-          </button>
+          </Button>
         </div>
       {:else}
-        <button
-          bind:this={cancelTriggerButton}
-          type="button"
+        <Button
+          bind:element={cancelTriggerButton}
+          variant="secondary"
+          size="sm"
           disabled={pendingAction !== null}
           onclick={() => void openCancelConfirmation()}
-          class="inline-flex min-h-10 items-center rounded-control border border-border-default
-                 bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary transition-colors
-                 hover:border-rose-500/60 hover:text-rose-200 disabled:opacity-60"
+          class="min-h-10 bg-surface-elevated hover:border-status-error-border
+                 hover:text-status-error-text"
         >
           {cancelLabel}
-        </button>
+        </Button>
       {/if}
     {/if}
 
     {#if schedule}
-      <button
-        type="button"
+      <Button
+        variant="secondary"
+        size="sm"
         disabled={pendingAction !== null}
         onclick={() => onEditSchedule(schedule)}
-        class="inline-flex min-h-10 items-center rounded-control border border-border-default
-               bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary transition-colors
-               hover:border-border-strong disabled:opacity-60"
+        class="min-h-10 bg-surface-elevated"
       >
         Edit schedule
-      </button>
+      </Button>
 
       <form
         method="POST"
@@ -349,47 +383,35 @@
           };
         }}
       >
-        <input type="hidden" name="schedulePublicId" value={schedule.publicId} />
-        <input type="hidden" name="enabled" value={schedule.enabled ? "false" : "true"} />
-        <button
+        <HiddenInput name="schedulePublicId" value={schedule.publicId} />
+        <HiddenInput name="enabled" value={schedule.enabled ? "false" : "true"} />
+        <Button
           type="submit"
+          variant="secondary"
+          size="sm"
           disabled={pendingAction !== null}
           aria-label={schedule.enabled
             ? `Pause schedule for ${schedule.projectSlug} ${schedule.kind}`
             : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
-          class="inline-flex min-h-10 items-center rounded-control border border-border-default
-                 bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary transition-colors
-                 hover:border-border-strong disabled:opacity-60"
+          class="min-h-10 bg-surface-elevated"
         >
           {#if pendingAction === "toggle"}
             {schedule.enabled ? "Pausing…" : "Resuming…"}
           {:else}
             {schedule.enabled ? "Pause schedule" : "Resume schedule"}
           {/if}
-        </button>
+        </Button>
       </form>
     {:else if canEditSlot}
-      <button
-        type="button"
+      <Button
+        variant="secondary"
+        size="sm"
         disabled={pendingAction !== null}
         onclick={() => onEditSlot(slot)}
-        class="inline-flex min-h-10 items-center rounded-control border border-border-default
-               bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary transition-colors
-               hover:border-border-strong disabled:opacity-60"
+        class="min-h-10 bg-surface-elevated"
       >
         Edit slot
-      </button>
-    {/if}
-
-    {#if runIdForLinks}
-      <a
-        href={`/runs/${runIdForLinks}`}
-        class="inline-flex min-h-10 items-center rounded-control border border-border-default
-               bg-surface-subtle px-3.5 font-mono text-xs font-medium text-accent
-               transition-colors hover:border-border-strong hover:text-accent-hover"
-      >
-        Open run #{runIdForLinks}
-      </a>
+      </Button>
     {/if}
   </div>
 
@@ -411,26 +433,24 @@
                 <span>{job.targetName}</span>
                 {#if jobShardLabel}
                   <span
-                    class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2 py-0.5
-                           text-[11px] text-violet-200"
+                    class="rounded-full border border-category-border bg-category-bg px-2 py-0.5
+                           text-[11px] text-category-text"
                   >
                     {jobShardLabel}
                   </span>
                 {/if}
               </div>
               {#if job.exitCode !== null && job.exitCode !== 0}
-                <div class="text-[11px] text-rose-300">exit {job.exitCode}</div>
+                <div class="text-[11px] text-status-error-text">exit {job.exitCode}</div>
               {/if}
             </td>
             <td class="px-4 py-2.5">
-              <span
-                class={[
-                  "inline-block rounded border px-2 py-0.5 font-mono text-xs",
-                  jobStateBadgeClass(job.state),
-                ]}
-              >
-                {job.state}
-              </span>
+              <StatusBadge
+                tone={jobStateTone(job.state)}
+                label={job.state}
+                size="sm"
+                live={false}
+              />
             </td>
             <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
               {formatRunDuration(job.startedAt, job.finishedAt, now)}

@@ -9,6 +9,8 @@ import {
 } from "$lib/backend-status";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
 import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
+import { DataSourcesServiceClient } from "$lib/proto/garimpo/v1/data_sources.grpc-client";
+import { ProjectAnalysisServiceClient } from "$lib/proto/garimpo/v1/analyses.grpc-client";
 import { ObservabilityServiceClient } from "$lib/proto/garimpo/v1/observability.grpc-client";
 import { ProjectsServiceClient } from "$lib/proto/garimpo/v1/projects.grpc-client";
 import { RunsServiceClient } from "$lib/proto/garimpo/v1/runs.grpc-client";
@@ -99,7 +101,9 @@ let controlClient: ControlServiceClient | undefined;
 let projectsClient: ProjectsServiceClient | undefined;
 let runsClient: RunsServiceClient | undefined;
 let schedulesClient: SchedulesServiceClient | undefined;
+let dataSourcesClient: DataSourcesServiceClient | undefined;
 let observabilityClient: ObservabilityServiceClient | undefined;
+let projectAnalysesClient: ProjectAnalysisServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
 
 export function invariant(condition: unknown, message: string): asserts condition {
@@ -189,8 +193,24 @@ export function schedules(): SchedulesServiceClient {
   ));
 }
 
+export function dataSources(): DataSourcesServiceClient {
+  return (dataSourcesClient ??= new DataSourcesServiceClient(
+    parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+    credentials.createInsecure(),
+    CHANNEL_OPTIONS,
+  ));
+}
+
 export function observability(): ObservabilityServiceClient {
   return (observabilityClient ??= new ObservabilityServiceClient(
+    parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
+    credentials.createInsecure(),
+    CHANNEL_OPTIONS,
+  ));
+}
+
+export function projectAnalyses(): ProjectAnalysisServiceClient {
+  return (projectAnalysesClient ??= new ProjectAnalysisServiceClient(
     parseEndpoint("GARIMPO_GRPC_URL", env.GARIMPO_GRPC_URL, DEV_GARIMPO_GRPC_TARGET),
     credentials.createInsecure(),
     CHANNEL_OPTIONS,

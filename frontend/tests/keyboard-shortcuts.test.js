@@ -81,7 +81,7 @@ function createFakeTimers() {
 }
 
 describe("keyboard shortcut router", () => {
-  it("routes all 9 g-chords to their matching section paths", () => {
+  it("routes all 10 g-chords to their matching section paths", () => {
     const expectedChords = [
       ["o", "/"],
       ["p", "/projects"],
@@ -91,6 +91,7 @@ describe("keyboard shortcut router", () => {
       ["f", "/performance"],
       ["i", "/insights"],
       ["n", "/sentinel"],
+      ["d", "/data-sources"],
       ["a", "/admin"],
     ];
 

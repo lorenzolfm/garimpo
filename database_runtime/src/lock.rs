@@ -19,8 +19,7 @@ const SESSION: &str = "SET SESSION default_transaction_isolation = 'read committ
                        SET SESSION tcp_user_timeout = '20s'";
 
 const MIGRATION_SETTINGS: &str = "SET SESSION default_transaction_isolation = 'serializable'; \
-                                  SET SESSION lock_timeout = '2s'; \
-                                  SET SESSION transaction_timeout = '10s'";
+                                  SET SESSION lock_timeout = '2s'";
 
 const CAPACITY_SESSION: &str = "SET SESSION default_transaction_isolation = 'read committed'; \
                                 SET SESSION statement_timeout = '5s'; \

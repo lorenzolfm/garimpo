@@ -107,6 +107,8 @@ enum ArtifactKind {
   ARTIFACT_KIND_CRASH = 1;
   ARTIFACT_KIND_CORPUS_SUMMARY = 2;
   ARTIFACT_KIND_MUTATION_REPORT = 3;
+  ARTIFACT_KIND_JUNIT_REPORT = 4;
+  ARTIFACT_KIND_STEP_ARTIFACT = 5;
 }
 
 enum InsightMetric {
@@ -246,6 +248,8 @@ message Project {
   ProjectMode mode = 16;
   optional string cache_name = 17;
   string default_branch = 18;
+  optional string config_sync_error = 19;
+  optional google.protobuf.Timestamp config_sync_error_at = 20;
 }
 
 message ProjectSecretMeta {
@@ -275,6 +279,8 @@ message Run {
   google.protobuf.Timestamp updated_at = 15;
   optional bool root_flake_has_x86_64_linux_checks = 16;
   RunPriority priority = 17;
+  optional int64 superseded_by_run_id = 18;
+  optional string public_id = 19;
 }
 
 message Job {
@@ -371,6 +377,7 @@ message InsightEvidence {
   optional string link_label = 5;
   uint32 sample_count = 6;
   repeated string details = 7;
+  repeated string affected_projects = 8;
 }
 
 message InsightOption {
@@ -413,6 +420,9 @@ message Insight {
   double confidence = 28;
   double rank_score = 29;
   optional string chosen_option = 30;
+  optional string expiry_reason = 31;
+  optional int64 previous_insight_id = 32;
+  optional string recheck_note = 33;
 }
 
 message DailyDurationPoint {
@@ -489,4 +499,38 @@ message PerformanceSummary {
   uint32 flaky_pairs = 11;
   uint32 evaluated_pairs = 12;
   double flaky_rate = 13;
+}
+
+enum WebhookDeliveryStatus {
+  WEBHOOK_DELIVERY_STATUS_UNSPECIFIED = 0;
+  WEBHOOK_DELIVERY_STATUS_ACCEPTED = 1;
+  WEBHOOK_DELIVERY_STATUS_DEDUPLICATED = 2;
+  WEBHOOK_DELIVERY_STATUS_DUPLICATE = 3;
+  WEBHOOK_DELIVERY_STATUS_IGNORED = 4;
+  WEBHOOK_DELIVERY_STATUS_REJECTED = 5;
+  WEBHOOK_DELIVERY_STATUS_BAD_REQUEST = 6;
+  WEBHOOK_DELIVERY_STATUS_INVALID_SIGNATURE = 7;
+}
+
+message WebhookDelivery {
+  string delivery_id = 1;
+  string event_name = 2;
+  google.protobuf.Timestamp received_at = 3;
+  WebhookDeliveryStatus status = 4;
+  optional string reason = 5;
+  optional int32 http_status = 6;
+  optional int64 project_id = 7;
+  optional int64 github_repo_id = 8;
+  optional string action = 9;
+  optional string ref_name = 10;
+  optional string head_sha = 11;
+  optional string actor = 12;
+  optional int64 run_id = 13;
+  optional int64 deduplicated_run_id = 14;
+  optional int64 job_id = 15;
+  optional string replayed_from_delivery_id = 16;
+  bool payload_available = 17;
+  bool payload_expired = 18;
+  optional int32 payload_bytes = 19;
+  optional google.protobuf.Timestamp payload_expires_at = 20;
 }

@@ -299,6 +299,19 @@ async fn measure_mutation_cluster_on_connection(
     Ok(crate::performance::TargetMeasurement::Measured { value, sample_count })
 }
 
+async fn measurement_projects(
+    connection: &mut database::ReadConnection<'_>,
+    owner: database::types::ProjectId,
+    fingerprint: Option<&database::types::insights::InsightFingerprint>,
+) -> Result<Vec<database::types::ProjectId>, database::Error> {
+    if fingerprint.is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE) {
+        let projects = database::queries::ci_projects::list_insight_projects(connection).await?;
+        Ok(projects.into_iter().map(|p| p.id).collect())
+    } else {
+        Ok(vec![owner])
+    }
+}
+
 async fn measure_target_on_connection(
     connection: &mut database::ReadConnection<'_>,
     project_id: database::types::ProjectId,
@@ -314,6 +327,45 @@ async fn measure_target_on_connection(
             connection,
             project_id,
             fingerprint,
+            window_start,
+            window_end,
+        )
+        .await;
+    }
+    if fingerprint.is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE) {
+        let mut waits = Vec::new();
+        let mut runs = std::collections::BTreeSet::new();
+        for id in measurement_projects(connection, project_id, fingerprint).await? {
+            let jobs = database::queries::performance::list_project_jobs_in_window(
+                connection,
+                id,
+                window_start,
+                window_end,
+            )
+            .await?;
+            for (_, job, seconds) in crate::performance::compute_queue_wait_samples(&jobs) {
+                waits.push(seconds);
+                runs.insert(job.run_id);
+            }
+        }
+        let Some(p95) = crate::performance::percentile(&waits, 0.95) else {
+            return Ok(crate::performance::TargetMeasurement::NoSamples);
+        };
+        return Ok(crate::performance::TargetMeasurement::Measured {
+            value: database::types::insights::MetricValue::try_new(metric, p95)
+                .unwrap_or_else(|_| unreachable!("queue duration is finite and non-negative")),
+            sample_count: database::types::NonNegativeInteger::try_from(
+                i32::try_from(runs.len()).unwrap_or(i32::MAX),
+            )
+            .unwrap_or_else(|_| unreachable!("run count is non-negative")),
+        });
+    }
+    if let Some(card) = fingerprint.and_then(suggest::fuzzing::FuzzCard::of) {
+        return suggest::fuzzing::measure(
+            connection,
+            project_id,
+            card,
+            target,
             window_start,
             window_end,
         )
@@ -467,6 +519,7 @@ pub async fn list_insights_filtered(
     project_id: Option<database::types::ProjectId>,
     signal_kind: Option<database::types::insights::InsightSignalKind>,
     include_dismissed: bool,
+    focus_id: Option<database::types::InsightId>,
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<database::queries::insights::Insight>, database::Error> {
     pool.read(async move |connection| {
@@ -475,6 +528,7 @@ pub async fn list_insights_filtered(
             project_id,
             signal_kind,
             include_dismissed,
+            focus_id,
             limit,
         )
         .await
@@ -517,6 +571,16 @@ pub fn render_handoff_issue(
     chosen_option: Option<&database::types::insights::InsightOption>,
     details_base_url: Option<&str>,
 ) -> (String, String, Vec<String>) {
+    let fleet = insight
+        .fingerprint
+        .as_ref()
+        .is_some_and(|fp| fp.as_str() == database::queries::insights::FLEET_QUEUE);
+    let action = if fleet {
+        "Review job overlap and worker capacity in the internal fleet insight."
+    } else {
+        insight.action.as_str()
+    };
+    let scope = if fleet { "fleet".to_owned() } else { insight.target.scope().to_string() };
     let title = insight.title.as_str().to_owned();
     assert_ne!(title, "");
     let mut lines: Vec<String> = Vec::new();
@@ -525,7 +589,7 @@ pub fn render_handoff_issue(
     if let Some(summary) = insight.summary.as_ref() {
         lines.push(summary.as_str().to_owned());
     } else {
-        lines.push(insight.action.as_str().to_owned());
+        lines.push(action.to_owned());
     }
     lines.push(String::new());
     lines.push(format!("- Signal source: `{}`", insight.signal_kind.as_str()));
@@ -538,11 +602,11 @@ pub fn render_handoff_issue(
     lines.push("## Scope".to_owned());
     lines.push(String::new());
     lines.push(format!("- Project: `{}`", project_slug.as_str()));
-    lines.push(format!("- Action: {}", insight.action.as_str()));
+    lines.push(format!("- Action: {action}"));
     lines.push(format!(
         "- Target metric: `{}` on `{}` (baseline `{:.4}`, {} samples)",
         insight.target.metric(),
-        insight.target.scope(),
+        scope,
         insight.baseline_value.get(),
         *insight.baseline_sample_count,
     ));
@@ -563,11 +627,16 @@ pub fn render_handoff_issue(
         let label = insight.evidence.link_label().unwrap_or("Evidence link");
         lines.push(format_evidence_reference(link, label, details_base_url));
     }
+    if let Some(note) = insight.recheck_note.as_deref() {
+        lines.push(format!("- {note}"));
+    }
     if insight.evidence.sample_count() > 0 {
         lines.push(format!("- Sample count: {}", insight.evidence.sample_count()));
     }
-    for detail in insight.evidence.details() {
-        lines.push(format!("- {detail}"));
+    if !fleet {
+        for detail in insight.evidence.details() {
+            lines.push(format!("- {detail}"));
+        }
     }
 
     lines.push(String::new());
@@ -583,7 +652,7 @@ pub fn render_handoff_issue(
         lines.push(String::new());
         lines.push(format!("Tradeoffs: {}", option.tradeoffs()));
     } else {
-        lines.push(insight.action.as_str().to_owned());
+        lines.push(action.to_owned());
     }
 
     let alternatives: Vec<&database::types::insights::InsightOption> = insight
@@ -613,7 +682,7 @@ pub fn render_handoff_issue(
         "- [ ] After this issue closes, garimpo Reflect tracks `{}` on `{}` for at least {} day(s) \
          and {} completed run(s), expecting at least {:.0}% improvement from baseline `{:.4}`.",
         insight.target.metric(),
-        insight.target.scope(),
+        scope,
         insight.reflect_window_days.days(),
         insight.reflect_min_runs.runs(),
         insight.threshold_ratio.get() * 100.0,
@@ -637,31 +706,41 @@ pub async fn handoff_insight_to_github(
     let Some(opener) = issue_opener else {
         return Ok(HandoffInsightOutcome::GithubNotConfigured);
     };
-    let Some(loaded) = pool
-        .read(async move |connection| {
-            database::queries::insights::get_insight_with_project(connection, insight_id).await
-        })
-        .await?
-    else {
-        return Ok(HandoffInsightOutcome::NotFound);
-    };
-    if !matches!(
-        loaded.insight.lifecycle,
-        database::types::insights::InsightLifecycle::Open { github_issue_number: None }
-    ) {
-        return Ok(HandoffInsightOutcome::NotOpenOrAlreadyFiled);
-    }
-
-    let options = loaded.insight.options.as_slice();
-    let chosen = match option_index {
-        Some(idx) => {
-            let Some(opt) = options.get(idx) else {
-                return Ok(HandoffInsightOutcome::InvalidOptionIndex);
+    let reservation = pool
+        .write(async move |connection| {
+            let Some(loaded) =
+                database::queries::insights::get_insight_with_project(connection, insight_id)
+                    .await?
+            else {
+                return Ok(Err(HandoffInsightOutcome::NotFound));
             };
-            Some(opt)
-        },
-        None => options.iter().find(|opt| opt.recommended()).or_else(|| options.first()),
+            if !matches!(
+                loaded.insight.lifecycle,
+                database::types::insights::InsightLifecycle::Open { github_issue_number: None }
+            ) {
+                return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
+            }
+            let options = loaded.insight.options.as_slice();
+            if option_index.is_some_and(|idx| idx >= options.len()) {
+                return Ok(Err(HandoffInsightOutcome::InvalidOptionIndex));
+            }
+            let Some(until) =
+                database::queries::insights::reserve_handoff(connection, insight_id).await?
+            else {
+                return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
+            };
+            Ok(Ok((loaded, until)))
+        })
+        .await?;
+    let (loaded, until) = match reservation {
+        Ok(pair) => pair,
+        Err(outcome) => return Ok(outcome),
     };
+    let options = loaded.insight.options.as_slice();
+    let chosen = option_index
+        .and_then(|idx| options.get(idx))
+        .or_else(|| options.iter().find(|opt| opt.recommended()))
+        .or_else(|| options.first());
 
     let (title, body, labels) = render_handoff_issue(
         &loaded.insight,
@@ -682,7 +761,13 @@ pub async fn handoff_insight_to_github(
         .await
     {
         Ok(issue) => issue,
-        Err(error) => return Ok(HandoffInsightOutcome::GithubError(error.to_string())),
+        Err(error) => {
+            pool.write(async move |connection| {
+                database::queries::insights::release_handoff(connection, insight_id, until).await
+            })
+            .await?;
+            return Ok(HandoffInsightOutcome::GithubError(error.to_string()));
+        },
     };
 
     let chosen_title = chosen.map(database::types::insights::InsightOption::as_insight_title);
@@ -692,6 +777,7 @@ pub async fn handoff_insight_to_github(
             database::queries::insights::link_insight_issue(
                 connection,
                 insight_id,
+                until,
                 issue_number,
                 chosen_title.as_ref(),
             )
@@ -853,14 +939,23 @@ pub async fn reflect_once(
                 if now < min_end {
                     continue;
                 }
-                let completed_runs =
-                    database::queries::performance::count_completed_project_runs_in_window(
-                        connection,
-                        insight.project_id,
-                        insight.tracking_started_at,
-                        now,
-                    )
-                    .await?;
+                let mut completed_runs = 0;
+                for id in measurement_projects(
+                    connection,
+                    insight.project_id,
+                    insight.fingerprint.as_ref(),
+                )
+                .await?
+                {
+                    completed_runs +=
+                        database::queries::performance::count_completed_project_runs_in_window(
+                            connection,
+                            id,
+                            insight.tracking_started_at,
+                            now,
+                        )
+                        .await?;
+                }
                 if completed_runs < u64::from(insight.reflect_min_runs.runs()) {
                     continue;
                 }

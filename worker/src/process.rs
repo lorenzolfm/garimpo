@@ -70,12 +70,25 @@ impl Stopper {
         if let Some(cause) = self.cause {
             return cause;
         }
-        let shutdown = &self.shutdown;
         let deadline = self.deadline;
+        let cause = tokio::select! {
+            cause = self.wait_past_deadline() => cause,
+            () = tokio::time::sleep_until(deadline) => StopCause::TimedOut,
+        };
+        self.cause = Some(cause);
+        cause
+    }
+
+    pub async fn wait_past_deadline(&mut self) -> StopCause {
+        if let Some(cause) = self.cause
+            && cause != StopCause::TimedOut
+        {
+            return cause;
+        }
+        let shutdown = &self.shutdown;
         let keeper = &mut self.keeper;
         let cause = tokio::select! {
             () = shutdown.cancelled() => StopCause::Shutdown,
-            () = tokio::time::sleep_until(deadline) => StopCause::TimedOut,
             joined = async {
                 match keeper.as_mut() {
                     Some(handle) => handle.await,
@@ -92,6 +105,7 @@ impl Stopper {
                 }
             },
         };
+        assert_ne!(cause, StopCause::TimedOut, "only the deadline times a job out");
         self.cause = Some(cause);
         cause
     }
@@ -107,7 +121,7 @@ impl Drop for Stopper {
 
 #[derive(Debug)]
 pub enum StepEnd {
-    Exited { status: std::process::ExitStatus, stderr_tail: Vec<u8> },
+    Exited { status: std::process::ExitStatus, stdout_tail: Vec<u8>, stderr_tail: Vec<u8> },
     SpawnFailed(std::io::Error),
     WaitFailed(std::io::Error),
     Stopped(StopCause),
@@ -232,16 +246,18 @@ async fn drain_readers(
     mut stdout_reader: Option<tokio::task::JoinHandle<Vec<u8>>>,
     mut stderr_reader: Option<tokio::task::JoinHandle<Vec<u8>>>,
     wait: std::time::Duration,
-) -> Vec<u8> {
+) -> (Vec<u8>, Vec<u8>) {
     assert!(!wait.is_zero(), "reader drain timeout must be positive");
     let mut stdout_done = stdout_reader.is_none();
     let mut stderr_done = stderr_reader.is_none();
+    let mut stdout_tail = Vec::new();
     let mut stderr_tail = Vec::new();
     let timed_out = tokio::time::timeout(wait, async {
         let wait_stdout = async {
             if let Some(handle) = stdout_reader.as_mut() {
-                if let Err(error) = handle.await {
-                    tracing::warn!(%error, "stdout reader task failed");
+                match handle.await {
+                    Ok(tail) => stdout_tail = tail,
+                    Err(error) => tracing::warn!(%error, "stdout reader task failed"),
                 }
                 stdout_done = true;
             }
@@ -268,7 +284,7 @@ async fn drain_readers(
             handle.abort();
         }
     }
-    stderr_tail
+    (stdout_tail, stderr_tail)
 }
 
 async fn terminate(group: rustix::process::Pid, child: &mut tokio::process::Child) {
@@ -320,7 +336,13 @@ async fn run_inner(
         )));
     };
     let stdout_reader = child.stdout.take().map(|stdout| {
-        tokio::spawn(read_into(stdout, step.stdout, logs.clone(), step.masker.clone(), None))
+        tokio::spawn(read_into(
+            stdout,
+            step.stdout,
+            logs.clone(),
+            step.masker.clone(),
+            Some(STDERR_TAIL_CAP),
+        ))
     });
     let stderr_reader = child.stderr.take().map(|stderr| {
         tokio::spawn(read_into(
@@ -356,9 +378,12 @@ async fn run_inner(
         },
     };
     signal_group(group, rustix::process::Signal::KILL);
-    let stderr_tail = drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
+    let (stdout_tail, stderr_tail) =
+        drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
     match raw_end {
-        RawEnd::Exited(status) => TimedStepEnd::Step(StepEnd::Exited { status, stderr_tail }),
+        RawEnd::Exited(status) => {
+            TimedStepEnd::Step(StepEnd::Exited { status, stdout_tail, stderr_tail })
+        },
         RawEnd::WaitFailed(error) => TimedStepEnd::Step(StepEnd::WaitFailed(error)),
         RawEnd::Stopped(cause) => TimedStepEnd::Step(StepEnd::Stopped(cause)),
         RawEnd::AttemptTimedOut => match stopper.check_stopped().await {
@@ -581,13 +606,14 @@ mod tests {
             std::future::pending::<Vec<u8>>().await
         });
         let stderr_handle = tokio::spawn(async { b"error: Nix daemon disconnected".to_vec() });
-        let tail = crate::process::drain_readers(
+        let (stdout_tail, stderr_tail) = crate::process::drain_readers(
             Some(stdout_handle),
             Some(stderr_handle),
             std::time::Duration::from_millis(50),
         )
         .await;
-        assert_eq!(tail, b"error: Nix daemon disconnected");
+        assert_eq!(stdout_tail, b"");
+        assert_eq!(stderr_tail, b"error: Nix daemon disconnected");
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(200), done_rx)
                 .await

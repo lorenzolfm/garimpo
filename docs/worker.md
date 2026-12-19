@@ -118,6 +118,75 @@ The cleanup log reports indexed compressed bytes after each pass and warns when
 they still exceed the high watermark. Check volume usage separately for temporary
 files and downloads awaiting cleanup.
 
+## Server restarts
+
+A lease lasts 180 seconds by default (`--lease-ttl-secs`) and the worker renews it every
+10 seconds. Jobs keep running while garimpo is unreachable, as long as a renewal succeeds
+before the lease expires. A job that ends meanwhile keeps reporting its outcome for up to
+120 seconds. If a worker dies without releasing its leases, garimpo needs up to the whole
+lease to notice, and only then requeues the jobs or ends them as `worker_lost`.
+
+[Log uploads](#log-uploads) are retried for a shorter time than outcomes, so a long
+restart can leave a gap in a job's log.
+
+Stopping a worker while garimpo is unreachable can also take about two minutes, because
+the worker keeps trying to release its leases. A shorter stop grace period
+(`timeoutStopSec` in the Nix modules, 45 seconds by default, or
+`terminationGracePeriodSeconds` on Kubernetes) ends those attempts, and the leases then
+have to expire.
+
+## Log uploads
+
+The worker sends each log chunk with its offset in the output of the current lease.
+Garimpo stores a chunk once: a repeat succeeds without writing, and it refuses a gap
+the worker did not declare or an overlap that differs. A failed upload, including one
+whose commit outcome is unknown, can therefore be retried: up to 6 attempts within
+45 seconds. Meanwhile the worker buffers up to 4 MiB of new output and drops the rest.
+
+When an upload runs out of attempts or the buffer overflows, the next chunk declares
+the loss. Garimpo then writes `N bytes of log were lost to a failed upload` with the
+number of bytes it does not have. If the job ends first, the buffered rest gets one
+last attempt of up to 10 seconds. Bytes lost at the very end appear only in
+`garimpo.worker.log.bytes_lost`, which can also count bytes that did arrive when the
+answer to the last attempt was lost.
+
+Each lease says whether the server stores chunks by offset. Against an older server
+the worker sends no offsets and tries each upload once. An older worker sends no
+offsets, and garimpo appends its chunks as they arrive.
+
+## Garbage collection during CI
+
+Put `nix-store` on the worker's PATH alongside `nix` and `nix-eval-jobs`. The worker
+starts `nix-store --serve --write` with the same store settings as the evaluator.
+For each derivation and output it sends `QueryValidPaths` with locking enabled and
+substitution disabled. Nix registers a temporary root even for an output that has
+yet to be built. A missing derivation triggers one fresh evaluation.
+
+In a distributed run, the evaluating worker keeps the connection open until a
+heartbeat confirms that all Nix builds in the run have finished. Upgrade the server
+first so it can send release instructions. An older server ignores the request and
+the worker keeps those roots until it exits. At 64 retained or reserved sessions,
+the worker stops advertising evaluation capacity until a session is released.
+It can still build jobs. Each build worker protects the derivation and known
+outputs through cache upload, including when it must build from the checkout
+because the derivation is missing.
+
+The publish job uses Python 3 and the same Nix protocol. It builds and roots the
+publisher and archives before pushing. The publisher inherits the pipe to
+`nix-store` across exec. Closing the pipe releases the roots, including on a crash.
+
+To test on Linux with user namespaces enabled, run these commands in the dev shell.
+
+```sh
+cargo build -p garimpo-worker
+bash scripts/test-nix-gc.sh
+```
+
+The test mounts a disposable Nix store and gives its daemon a separate PID namespace
+and a private `/tmp`. It runs garbage collection during a local image publish and
+between evaluation and build, then checks cleanup after normal exit and SIGKILL.
+It also exercises single-user Nix.
+
 ## Container image (`.#workerImage`)
 
 The Linux OCI image (`packages.<system>.workerImage`, built in `nix/worker-image.nix`) is designed to run over a host- or daemon-mounted `/nix/store` with a read-only root filesystem.

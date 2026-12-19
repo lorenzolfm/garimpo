@@ -19,10 +19,12 @@ import type {
 } from "$lib/performance";
 import {
   RUNS_SHOW_MAX,
+  parseStepArtifactPath,
   type JobView,
   type LogChunkView,
   type LogStreamName,
   type RunView,
+  type StepArtifactView,
 } from "$lib/runs";
 import {
   PROJECT_SECRET_PLAINTEXT_BYTES_MAX,
@@ -31,6 +33,11 @@ import {
   validateSecretName,
   type ProjectSecretMetaView,
 } from "$lib/secrets";
+import type {
+  WebhookDeliveryDetailView,
+  WebhookDeliveryStatusName,
+  WebhookDeliveryView,
+} from "$lib/webhooks";
 import type {
   GetProjectPerformanceResponse,
   ListRunsResponse,
@@ -45,6 +52,7 @@ import type {
   Project,
   ProjectSecretMeta,
   Run,
+  WebhookDelivery,
   Worker,
 } from "$lib/proto/garimpo/v1/types";
 import {
@@ -59,6 +67,7 @@ import {
   RunPriority,
   RunState,
   RunTriggerEvent,
+  WebhookDeliveryStatus,
   WorkerArch,
   WorkerOs,
   WorkerStatus,
@@ -73,6 +82,7 @@ import {
   invariant,
   isServiceError,
   projects,
+  runs,
   unary,
 } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
@@ -119,6 +129,7 @@ function runPriority(priority: RunPriority): RunView["priority"] {
 export function runView(run: Run): RunView {
   return {
     id: run.id.toString(),
+    publicId: run.publicId ?? null,
     projectId: run.projectId.toString(),
     trigger: enumName(RunTriggerEvent, run.triggerEvent),
     refName: run.refName,
@@ -128,6 +139,8 @@ export function runView(run: Run): RunView {
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),
+    supersededByRunId:
+      run.supersededByRunId === undefined ? null : run.supersededByRunId.toString(),
     createdAt: iso(run.createdAt),
     startedAt: iso(run.startedAt),
     finishedAt: iso(run.finishedAt),
@@ -137,6 +150,7 @@ export function runView(run: Run): RunView {
 export function jobView(job: Job): JobView {
   return {
     id: job.id.toString(),
+    publicId: job.publicId ?? null,
     name: job.name,
     kind: enumName(JobKind, job.kind),
     state: enumName(JobState, job.state),
@@ -755,6 +769,7 @@ export function stitchInsightView(insight: Insight): StitchInsightView {
     linkLabel: insight.evidence?.linkLabel ?? null,
     sampleCount: insight.evidence?.sampleCount ?? 0,
     details: insight.evidence?.details ?? [],
+    affectedProjects: insight.evidence?.affectedProjects ?? [],
   };
   const options: InsightOptionView[] = insight.options.map((option) => ({
     title: option.title,
@@ -777,6 +792,9 @@ export function stitchInsightView(insight: Insight): StitchInsightView {
     expectedImpact: insight.expectedImpact ?? null,
     confidence: insight.confidence,
     rankScore: insight.rankScore,
+    expiryReason: insight.expiryReason,
+    previousInsightId: insight.previousInsightId?.toString(),
+    recheckNote: insight.recheckNote,
     chosenOption: insight.chosenOption ?? null,
     baselineValue: insight.baselineValue,
     baselineWindowStart: iso(insight.baselineWindowStart),
@@ -992,6 +1010,7 @@ export async function createInsight(params: CreateInsightParams): Promise<Insigh
 }
 
 export type ListInsightsParams = {
+  focusId?: bigint;
   projectId?: bigint;
   includeDismissed?: boolean;
   limit?: number;
@@ -1002,6 +1021,7 @@ export async function listInsights(params: ListInsightsParams = {}): Promise<Sti
   const response = await unary(client, client.listInsights, {
     projectId: params.projectId,
     includeDismissed: params.includeDismissed,
+    focusId: params.focusId,
     limit: params.limit ?? 200,
   });
   return response.insights.map(stitchInsightView);
@@ -1235,4 +1255,222 @@ export async function deleteProjectSecret(
     },
     { metadata: authMetadata(token) },
   );
+}
+
+function parseStepArtifactName(metadataJson: string): string | null {
+  const metadata: unknown = JSON.parse(metadataJson);
+  if (metadata === null || typeof metadata !== "object" || !("artifact_name" in metadata)) {
+    return null;
+  }
+  return typeof metadata.artifact_name === "string" ? metadata.artifact_name : null;
+}
+
+function artifactSizeToNumber(sizeBytes: bigint): number {
+  if (sizeBytes < 0n || sizeBytes > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new InvalidResponseError(`artifact size_bytes out of range: ${sizeBytes.toString()}`);
+  }
+  return Number(sizeBytes);
+}
+
+export async function listRunStepArtifacts(
+  runPublicId: string,
+  jobs: readonly JobView[],
+): Promise<StepArtifactView[]> {
+  const client = runs();
+  const response = await unary(client, client.listArtifacts, {
+    runPublicId,
+    kind: { kind: { oneofKind: "stepArtifact", stepArtifact: {} } },
+    unacknowledgedOnly: false,
+  });
+  const jobsByPublicId = new Map<string, JobView>();
+  for (const job of jobs) {
+    if (job.publicId) {
+      jobsByPublicId.set(job.publicId, job);
+    }
+  }
+  return response.artifacts.map((artifact) => {
+    const job = jobsByPublicId.get(artifact.jobPublicId) ?? null;
+    const location = parseStepArtifactPath(artifact.relativePath);
+    if (location === null) {
+      throw new InvalidResponseError(`unexpected step artifact path: ${artifact.relativePath}`);
+    }
+    return {
+      publicId: artifact.publicId,
+      jobId: job?.id ?? null,
+      jobPublicId: artifact.jobPublicId,
+      jobName: job?.name ?? artifact.jobPublicId,
+      attempt: location.attempt,
+      displayPath: location.storedPath,
+      artifactName: parseStepArtifactName(artifact.metadataJson),
+      sizeBytes: artifactSizeToNumber(artifact.sizeBytes),
+      createdAt: iso(artifact.createdAt),
+    };
+  });
+}
+
+function webhookDeliveryStatusName(status: WebhookDeliveryStatus): WebhookDeliveryStatusName {
+  switch (status) {
+    case WebhookDeliveryStatus.ACCEPTED:
+      return "accepted";
+    case WebhookDeliveryStatus.DEDUPLICATED:
+      return "deduplicated";
+    case WebhookDeliveryStatus.DUPLICATE:
+      return "duplicate";
+    case WebhookDeliveryStatus.IGNORED:
+      return "ignored";
+    case WebhookDeliveryStatus.REJECTED:
+      return "rejected";
+    case WebhookDeliveryStatus.BAD_REQUEST:
+      return "bad_request";
+    case WebhookDeliveryStatus.INVALID_SIGNATURE:
+      return "invalid_signature";
+    case WebhookDeliveryStatus.UNSPECIFIED:
+      return "unknown";
+  }
+}
+
+function protoWebhookDeliveryStatus(
+  status: WebhookDeliveryStatusName | null | undefined,
+): WebhookDeliveryStatus | undefined {
+  switch (status) {
+    case "accepted":
+      return WebhookDeliveryStatus.ACCEPTED;
+    case "deduplicated":
+      return WebhookDeliveryStatus.DEDUPLICATED;
+    case "duplicate":
+      return WebhookDeliveryStatus.DUPLICATE;
+    case "ignored":
+      return WebhookDeliveryStatus.IGNORED;
+    case "rejected":
+      return WebhookDeliveryStatus.REJECTED;
+    case "bad_request":
+      return WebhookDeliveryStatus.BAD_REQUEST;
+    case "invalid_signature":
+      return WebhookDeliveryStatus.INVALID_SIGNATURE;
+    default:
+      return undefined;
+  }
+}
+
+function webhookDeliveryView(delivery: WebhookDelivery): WebhookDeliveryView {
+  if (!delivery.deliveryId) {
+    throw new InvalidResponseError("WebhookDelivery.delivery_id must be non-empty");
+  }
+  return {
+    deliveryId: delivery.deliveryId,
+    eventName: delivery.eventName,
+    receivedAt: iso(delivery.receivedAt),
+    status: webhookDeliveryStatusName(delivery.status),
+    reason: delivery.reason ?? null,
+    httpStatus: delivery.httpStatus ?? null,
+    projectId: delivery.projectId !== undefined ? delivery.projectId.toString() : null,
+    githubRepoId: delivery.githubRepoId !== undefined ? delivery.githubRepoId.toString() : null,
+    action: delivery.action ?? null,
+    refName: delivery.refName ?? null,
+    headSha: delivery.headSha ?? null,
+    actor: delivery.actor ?? null,
+    runId: delivery.runId !== undefined ? delivery.runId.toString() : null,
+    deduplicatedRunId:
+      delivery.deduplicatedRunId !== undefined ? delivery.deduplicatedRunId.toString() : null,
+    jobId: delivery.jobId !== undefined ? delivery.jobId.toString() : null,
+    replayedFromDeliveryId: delivery.replayedFromDeliveryId ?? null,
+    payloadAvailable: delivery.payloadAvailable,
+    payloadExpired: delivery.payloadExpired,
+    payloadBytes: delivery.payloadBytes ?? null,
+    payloadExpiresAt: iso(delivery.payloadExpiresAt),
+  };
+}
+
+export interface WebhookDeliveryListFilters {
+  status?: WebhookDeliveryStatusName | null;
+  eventName?: string | null;
+  limit?: number;
+  beforeDeliveryId?: string | null;
+}
+
+export async function listProjectWebhookDeliveries(
+  token: string,
+  projectId: bigint,
+  filters: WebhookDeliveryListFilters = {},
+): Promise<{ deliveries: WebhookDeliveryView[]; nextBeforeDeliveryId: string | null }> {
+  invariant(projectId > 0n, "listProjectWebhookDeliveries requires a positive projectId");
+  const client = control();
+  const response = await unary(
+    client,
+    client.listWebhookDeliveries,
+    {
+      scope: { oneofKind: "projectId", projectId },
+      status: protoWebhookDeliveryStatus(filters.status),
+      eventName: filters.eventName || undefined,
+      limit: filters.limit ?? 50,
+      beforeDeliveryId: filters.beforeDeliveryId || undefined,
+    },
+    { metadata: authMetadata(token) },
+  );
+  return {
+    deliveries: response.deliveries.map(webhookDeliveryView),
+    nextBeforeDeliveryId: response.nextBeforeDeliveryId ?? null,
+  };
+}
+
+export async function listUnmatchedWebhookDeliveries(
+  token: string,
+  filters: WebhookDeliveryListFilters = {},
+): Promise<{ deliveries: WebhookDeliveryView[]; nextBeforeDeliveryId: string | null }> {
+  const client = control();
+  const response = await unary(
+    client,
+    client.listWebhookDeliveries,
+    {
+      scope: { oneofKind: "unmatched", unmatched: {} },
+      status: protoWebhookDeliveryStatus(filters.status),
+      eventName: filters.eventName || undefined,
+      limit: filters.limit ?? 50,
+      beforeDeliveryId: filters.beforeDeliveryId || undefined,
+    },
+    { metadata: authMetadata(token) },
+  );
+  return {
+    deliveries: response.deliveries.map(webhookDeliveryView),
+    nextBeforeDeliveryId: response.nextBeforeDeliveryId ?? null,
+  };
+}
+
+export async function getWebhookDelivery(
+  token: string,
+  deliveryId: string,
+): Promise<WebhookDeliveryDetailView> {
+  invariant(deliveryId.trim().length > 0, "getWebhookDelivery requires a deliveryId");
+  const client = control();
+  const response = await unary(
+    client,
+    client.getWebhookDelivery,
+    { deliveryId },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.delivery) {
+    throw new InvalidResponseError("GetWebhookDelivery response missing delivery");
+  }
+  return {
+    delivery: webhookDeliveryView(response.delivery),
+    payloadJson: response.payloadJson ?? null,
+  };
+}
+
+export async function replayWebhookDelivery(
+  token: string,
+  deliveryId: string,
+): Promise<WebhookDeliveryView> {
+  invariant(deliveryId.trim().length > 0, "replayWebhookDelivery requires a deliveryId");
+  const client = control();
+  const response = await unary(
+    client,
+    client.replayWebhookDelivery,
+    { deliveryId },
+    { metadata: authMetadata(token) },
+  );
+  if (!response.delivery) {
+    throw new InvalidResponseError("ReplayWebhookDelivery response missing delivery");
+  }
+  return webhookDeliveryView(response.delivery);
 }

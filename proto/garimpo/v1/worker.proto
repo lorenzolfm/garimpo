@@ -19,6 +19,8 @@ service WorkerService {
   rpc QueryMissingPaths(QueryMissingPathsRequest) returns (QueryMissingPathsResponse);
   rpc UploadNar(stream UploadNarRequest) returns (UploadNarResponse);
   rpc UploadJobArtifact(stream UploadJobArtifactRequest) returns (UploadJobArtifactResponse);
+  rpc ListUpstreamArtifacts(ListUpstreamArtifactsRequest) returns (ListUpstreamArtifactsResponse);
+  rpc GetUpstreamArtifact(GetUpstreamArtifactRequest) returns (stream GetUpstreamArtifactResponse);
 }
 
 message PairRequest {
@@ -44,11 +46,13 @@ message HeartbeatRequest {
   uint32 active_jobs = 4;
   uint32 blocked_ci_slots = 5;
   optional string blocked_ci_slots_by = 6;
+  repeated int64 rooted_run_ids = 7;
 }
 
 message HeartbeatResponse {
   Worker worker = 1;
   bool drain_requested = 2;
+  repeated int64 release_rooted_run_ids = 3;
 }
 
 message LeaseJobRequest {
@@ -76,6 +80,7 @@ message LeasedJobAssignment {
   optional string cache_push_name = 8;
   CacheSubstituter cache_substituter = 9;
   repeated string cache_push_branches = 10;
+  bool log_positions = 11;
 }
 
 message LeaseJobResponse {
@@ -104,11 +109,17 @@ message ReleaseLeaseResponse {
   Run run = 2;
 }
 
+message LogPosition {
+  uint64 offset = 1;
+  uint64 lost_before = 2;
+}
+
 message StreamLogsRequest {
   int64 job_id = 1;
   int64 lease_id = 2;
   JobLogStreamInput stream = 3;
   bytes data = 4;
+  optional LogPosition position = 5;
 }
 
 message StreamLogsResponse {
@@ -267,6 +278,8 @@ message ArtifactKindInput {
     google.protobuf.Empty crash = 1;
     google.protobuf.Empty corpus_summary = 2;
     google.protobuf.Empty mutation_report = 3;
+    google.protobuf.Empty junit_report = 4;
+    google.protobuf.Empty step_artifact = 5;
   }
 }
 
@@ -293,5 +306,37 @@ message UploadJobArtifactResponse {
   oneof outcome {
     google.protobuf.Empty created = 2;
     google.protobuf.Empty already_present = 3;
+  }
+}
+
+message UpstreamJobArtifact {
+  string public_id = 1;
+  string job_name = 2;
+  string relative_path = 3;
+  uint64 size_bytes = 4;
+  bytes sha256 = 5;
+  string metadata_json = 6;
+}
+
+message ListUpstreamArtifactsRequest {
+  int64 job_id = 1;
+  int64 lease_id = 2;
+  string upstream_job_name = 3;
+}
+
+message ListUpstreamArtifactsResponse {
+  repeated UpstreamJobArtifact artifacts = 1;
+}
+
+message GetUpstreamArtifactRequest {
+  int64 job_id = 1;
+  int64 lease_id = 2;
+  string artifact_uuid = 3;
+}
+
+message GetUpstreamArtifactResponse {
+  oneof payload {
+    UpstreamJobArtifact artifact = 1;
+    bytes chunk = 2;
   }
 }

@@ -7,6 +7,8 @@ pub const LINE_MAX_BYTES: usize = 64 * 1024;
 pub const ALERTS_MAX: usize = 5_000;
 pub const TRACES_MAX: usize = 500;
 pub const ANNOTATION_MAX_CHARS: usize = 4_096;
+pub const DATASOURCES_MAX: usize = 1_000;
+pub const LABEL_VALUES_MAX: usize = 10_000;
 
 const _: () = assert!(SERIES_MAX > 0);
 
@@ -40,7 +42,7 @@ impl std::fmt::Display for SourceError {
                 write!(formatter, "response holds {count} {what}, more than {max}")
             },
             Self::InvalidValue { value } => write!(formatter, "{value:?} is not a sample value"),
-            Self::InvalidTime { value } => write!(formatter, "{value:?} is not an RFC 3339 time"),
+            Self::InvalidTime { value } => write!(formatter, "{value:?} is not a valid time"),
         }
     }
 }
@@ -447,4 +449,339 @@ impl AlertFields {
             state,
         })
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct Datasource {
+    pub uid: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(rename = "type")]
+    pub plugin: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenReach {
+    ReadsOnly,
+    Changes,
+}
+
+const READING_VERBS: [&str; 6] = ["read", "list", "query", "get", "access", "explore"];
+
+#[derive(serde::Deserialize)]
+struct GrafanaHealth {
+    database: String,
+}
+
+pub fn parse_grafana_health(body: &[u8]) -> Result<String, SourceError> {
+    bounded(body)?;
+    let health: GrafanaHealth = json(body)?;
+    Ok(health.database)
+}
+
+pub fn parse_datasources(body: &[u8]) -> Result<Vec<Datasource>, SourceError> {
+    bounded(body)?;
+    let listed: Vec<Datasource> = json(body)?;
+    if listed.len() > DATASOURCES_MAX {
+        return Err(SourceError::TooMany {
+            what: "datasources",
+            count: listed.len(),
+            max: DATASOURCES_MAX,
+        });
+    }
+    Ok(listed)
+}
+
+pub fn parse_token_reach(body: &[u8]) -> Result<TokenReach, SourceError> {
+    bounded(body)?;
+    let granted: std::collections::BTreeMap<String, Vec<String>> = json(body)?;
+    let reads = |action: &String| {
+        action.rsplit([':', '.']).next().is_some_and(|verb| READING_VERBS.contains(&verb))
+    };
+    Ok(if granted.keys().all(reads) { TokenReach::ReadsOnly } else { TokenReach::Changes })
+}
+
+#[derive(serde::Deserialize)]
+struct LabelValues {
+    status: String,
+    #[serde(default)]
+    data: Option<Vec<String>>,
+}
+
+pub fn parse_label_values(body: &[u8]) -> Result<Vec<String>, SourceError> {
+    bounded(body)?;
+    let answer: LabelValues = json(body)?;
+    if answer.status != "success" {
+        return Err(SourceError::Failed { error_type: answer.status, error: String::new() });
+    }
+    bounded_values(answer.data.unwrap_or_default())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TempoTagValues {
+    #[serde(default)]
+    tag_values: Vec<TempoTagValue>,
+}
+
+#[derive(serde::Deserialize)]
+struct TempoTagValue {
+    value: String,
+}
+
+pub fn parse_tempo_tag_values(body: &[u8]) -> Result<Vec<String>, SourceError> {
+    bounded(body)?;
+    let answer: TempoTagValues = json(body)?;
+    bounded_values(answer.tag_values.into_iter().map(|found| found.value).collect())
+}
+
+fn bounded_values(values: Vec<String>) -> Result<Vec<String>, SourceError> {
+    if values.len() > LABEL_VALUES_MAX {
+        return Err(SourceError::TooMany {
+            what: "label values",
+            count: values.len(),
+            max: LABEL_VALUES_MAX,
+        });
+    }
+    Ok(values)
+}
+
+pub type Labels = std::collections::BTreeMap<String, String>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Series {
+    pub labels: Labels,
+    pub points: Vec<(i64, f64)>,
+}
+
+#[derive(serde::Deserialize)]
+struct MatrixItem {
+    #[serde(default)]
+    metric: Labels,
+    #[serde(default)]
+    values: Vec<(f64, String)>,
+}
+
+fn whole_seconds(seconds: f64) -> Result<i64, SourceError> {
+    std::time::Duration::try_from_secs_f64(seconds)
+        .ok()
+        .and_then(|since_epoch| i64::try_from(since_epoch.as_secs()).ok())
+        .ok_or_else(|| SourceError::InvalidTime { value: seconds.to_string() })
+}
+
+fn at_nanoseconds(text: &str) -> Result<time::OffsetDateTime, SourceError> {
+    text.parse::<u64>()
+        .ok()
+        .and_then(|since_epoch| {
+            time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(since_epoch)).ok()
+        })
+        .ok_or_else(|| SourceError::InvalidTime { value: text.to_owned() })
+}
+
+pub fn parse_matrix(body: &[u8]) -> Result<Vec<Series>, SourceError> {
+    let data = data(body)?;
+    if data.result_type != "matrix" {
+        return Err(SourceError::UnexpectedResult { result_type: data.result_type });
+    }
+    let items: Vec<MatrixItem> = json_value(data.result)?;
+    at_most("series", items.len(), SERIES_MAX)?;
+    items
+        .into_iter()
+        .map(|item| {
+            check_labels(&item.metric)?;
+            let points = item
+                .values
+                .iter()
+                .map(|(at, value)| Ok((whole_seconds(*at)?, parse_value(value)?)))
+                .collect::<Result<_, SourceError>>()?;
+            Ok(Series { labels: item.metric, points })
+        })
+        .collect()
+}
+
+fn at_most(what: &'static str, count: usize, max: usize) -> Result<(), SourceError> {
+    if count > max {
+        return Err(SourceError::TooMany { what, count, max });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamLine {
+    pub service: Option<String>,
+    pub at: time::OffsetDateTime,
+    pub line: String,
+}
+
+#[derive(serde::Deserialize)]
+struct LabelledStreamItem {
+    #[serde(default)]
+    stream: Labels,
+    #[serde(default)]
+    values: Vec<(String, String)>,
+}
+
+pub fn parse_stream_lines(body: &[u8]) -> Result<Vec<StreamLine>, SourceError> {
+    let data = data(body)?;
+    if data.result_type != "streams" {
+        return Err(SourceError::UnexpectedResult { result_type: data.result_type });
+    }
+    let items: Vec<LabelledStreamItem> = json_value(data.result)?;
+    at_most("log lines", items.iter().map(|item| item.values.len()).sum(), LINES_MAX)?;
+    let mut lines = Vec::new();
+    for item in items {
+        let service = item.stream.get("service_name");
+        for (at, line) in item.values {
+            let at = at_nanoseconds(&at)?;
+            lines.push(StreamLine { service: service.cloned(), at, line });
+        }
+    }
+    lines.sort_by_key(|line| std::cmp::Reverse(line.at));
+    Ok(lines)
+}
+
+#[derive(serde::Deserialize)]
+struct SeriesLabels {
+    status: String,
+    #[serde(default)]
+    data: Option<Vec<Labels>>,
+}
+
+pub fn parse_series_labels(body: &[u8]) -> Result<Vec<Labels>, SourceError> {
+    bounded(body)?;
+    let answer: SeriesLabels = json(body)?;
+    if answer.status != "success" {
+        return Err(SourceError::Failed { error_type: answer.status, error: String::new() });
+    }
+    let found = answer.data.unwrap_or_default();
+    at_most("series", found.len(), SERIES_MAX)?;
+    Ok(found)
+}
+
+#[derive(serde::Deserialize)]
+struct MetricMetadata {
+    #[serde(default)]
+    data: std::collections::BTreeMap<String, Vec<MetricType>>,
+}
+
+#[derive(serde::Deserialize)]
+struct MetricType {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+pub fn parse_metric_types(
+    body: &[u8],
+) -> Result<std::collections::BTreeMap<String, String>, SourceError> {
+    bounded(body)?;
+    let answer: MetricMetadata = json(body)?;
+    Ok(answer
+        .data
+        .into_iter()
+        .filter_map(|(name, kinds)| Some((name, kinds.into_iter().next()?.kind)))
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub trace_id: String,
+    pub span_id: String,
+    pub service: String,
+    pub name: String,
+    pub started_at: time::OffsetDateTime,
+    pub duration_ns: u64,
+    pub attributes: Labels,
+}
+
+#[derive(serde::Deserialize)]
+struct SpanSearch {
+    #[serde(default)]
+    traces: Vec<SpanSearchTrace>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpanSearchTrace {
+    #[serde(rename = "traceID")]
+    trace_id: String,
+    #[serde(default)]
+    span_sets: Vec<SpanSet>,
+}
+
+#[derive(serde::Deserialize)]
+struct SpanSet {
+    #[serde(default)]
+    spans: Vec<RawSpan>,
+    #[serde(default)]
+    matched: usize,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSpan {
+    #[serde(rename = "spanID")]
+    span_id: String,
+    #[serde(default)]
+    name: String,
+    start_time_unix_nano: String,
+    duration_nanos: String,
+    #[serde(default)]
+    attributes: Vec<RawAttribute>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawAttribute {
+    key: String,
+    #[serde(default)]
+    value: serde_json::Map<String, serde_json::Value>,
+}
+
+fn attribute_text(value: &serde_json::Map<String, serde_json::Value>) -> String {
+    match value.values().next() {
+        None => String::new(),
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundSpans {
+    pub traces: usize,
+    pub more_spans: bool,
+    pub spans: Vec<Span>,
+}
+
+pub fn parse_spans(body: &[u8]) -> Result<FoundSpans, SourceError> {
+    bounded(body)?;
+    let answer: SpanSearch = json(body)?;
+    at_most("traces", answer.traces.len(), TRACES_MAX)?;
+    let traces = answer.traces.len();
+    let more_spans = answer
+        .traces
+        .iter()
+        .flat_map(|trace| &trace.span_sets)
+        .any(|set| set.matched > set.spans.len());
+    let mut spans = Vec::new();
+    for trace in answer.traces {
+        for raw in trace.span_sets.into_iter().flat_map(|set| set.spans) {
+            let mut attributes: Labels = raw
+                .attributes
+                .iter()
+                .map(|attribute| (attribute.key.clone(), attribute_text(&attribute.value)))
+                .collect();
+            spans.push(Span {
+                trace_id: trace.trace_id.clone(),
+                span_id: raw.span_id,
+                service: attributes.remove("service.name").unwrap_or_default(),
+                name: raw.name,
+                started_at: at_nanoseconds(&raw.start_time_unix_nano)?,
+                duration_ns: raw
+                    .duration_nanos
+                    .parse()
+                    .map_err(|_| SourceError::InvalidValue { value: raw.duration_nanos.clone() })?,
+                attributes,
+            });
+        }
+    }
+    Ok(FoundSpans { traces, more_spans, spans })
 }

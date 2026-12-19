@@ -1375,6 +1375,7 @@ mod tests {
         database::queries::ci_runs::RunRecord {
             github_check_run_id: None,
             id: database::types::RunId::try_from(10).unwrap(),
+            public_id: "01950000-0000-7000-8000-000000000010".parse().unwrap(),
             project_id: database::types::ProjectId::try_from(1).unwrap(),
             trigger,
             ref_name: database::types::GitRefName::try_from(ref_name).unwrap(),

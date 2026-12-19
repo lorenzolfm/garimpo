@@ -1,3 +1,4 @@
+import { isValidProjectSlug } from "$lib/fuzz";
 import {
   MUTATION_SHARD_COUNT_MAX,
   MUTATION_SHARD_COUNT_MIN,
@@ -20,6 +21,8 @@ import {
   type DaysOfWeekValue,
   type RepeatMode,
   type ScheduleQueryPrefill,
+  type SlotView,
+  type ScheduleView,
   type SelectedSlotState,
 } from "$lib/schedule";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
@@ -44,6 +47,10 @@ import type { Actions, PageServerLoad } from "./$types";
 const INVALID_MACHINE_MESSAGE =
   "Machine name must use lowercase letters, digits, '-', or '_', and start and end with a " +
   "letter or digit.";
+
+function bookingIdentity({ capacityUnit, projectSlug, kind }: SlotView | ScheduleView) {
+  return { capacityUnit, projectSlug, kind };
+}
 
 function parseBatchKind(raw: string): BatchKindName | null {
   if (raw === "fuzz" || raw === "mutation") {
@@ -203,6 +210,9 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
   const selectedSlotId = isValidUuid(rawSlot) ? rawSlot.trim() : null;
   const rawMachine = url.searchParams.get("machine")?.trim() ?? "";
   const machineFilter = isValidCapacityUnit(rawMachine) ? rawMachine : null;
+  const rawProject = url.searchParams.get("project")?.trim().toLowerCase() ?? "";
+  const rawKind = url.searchParams.get("kind")?.trim().toLowerCase() ?? "";
+  const kindFilter = parseBatchKind(rawKind);
 
   try {
     const [projects, workers, schedules, slots, selectedSlotState] = await Promise.all([
@@ -216,6 +226,22 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       loadSelectedSlotState(selectedSlotId),
     ]);
 
+    let projectFilter = isValidProjectSlug(rawProject) ? rawProject : null;
+    if (isValidUuid(rawProject)) {
+      const knownSlug =
+        projects.some((project) => project.slug === rawProject) ||
+        schedules.some((schedule) => schedule.projectSlug === rawProject) ||
+        slots.some((slot) => slot.projectSlug === rawProject);
+      if (!knownSlug) {
+        projectFilter =
+          projects.find((project) => project.publicId.toLowerCase() === rawProject)?.slug ??
+          schedules.find((schedule) => schedule.projectPublicId.toLowerCase() === rawProject)
+            ?.projectSlug ??
+          slots.find((slot) => slot.projectPublicId.toLowerCase() === rawProject)?.projectSlug ??
+          null;
+      }
+    }
+
     const queryPrefill = parseScheduleQueryPrefill(url.searchParams, projects);
 
     return {
@@ -223,6 +249,8 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       loadedAt: now.toISOString(),
       weekStart,
       machineFilter,
+      projectFilter,
+      kindFilter,
       selectedSlotId,
       selectedSlotState,
       queryPrefill,
@@ -235,11 +263,17 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
     console.error("Loading schedule page failed:", caught);
     const { message } = scheduleProblem(caught);
     const emptyPrefill: ScheduleQueryPrefill = { openBooking: false };
+    const fallbackProjectFilter =
+      rawProject.length > 0 && !isValidUuid(rawProject) && isValidProjectSlug(rawProject)
+        ? rawProject
+        : null;
     return {
       problem: message,
       loadedAt: now.toISOString(),
       weekStart,
       machineFilter,
+      projectFilter: fallbackProjectFilter,
+      kindFilter,
       selectedSlotId,
       selectedSlotState: { kind: "none" } as SelectedSlotState,
       queryPrefill: emptyPrefill,
@@ -297,7 +331,7 @@ export const actions = {
           ok: true as const,
           slotPublicId: slot.publicId,
           slotStartsAt: slot.startsAt,
-          slotCapacityUnit: slot.capacityUnit,
+          booking: bookingIdentity(slot),
           schedulePublicId: null as string | null,
           summary: `Booked one-off ${slot.projectSlug} ${slot.kind} slot on ${slot.capacityUnit}.`,
         };
@@ -340,7 +374,7 @@ export const actions = {
         ok: true as const,
         slotPublicId: materializedSlots[0]?.publicId ?? null,
         slotStartsAt: materializedSlots[0]?.startsAt ?? null,
-        slotCapacityUnit: schedule.capacityUnit,
+        booking: bookingIdentity(schedule),
         schedulePublicId: schedule.publicId,
         summary:
           `Scheduled ${schedule.projectSlug} ${schedule.kind} on ${schedule.capacityUnit} ` +
@@ -420,7 +454,7 @@ export const actions = {
         ok: true as const,
         slotPublicId: materializedSlots[0]?.publicId ?? null,
         slotStartsAt: materializedSlots[0]?.startsAt ?? null,
-        slotCapacityUnit: schedule.capacityUnit,
+        booking: bookingIdentity(schedule),
         schedulePublicId: schedule.publicId,
         summary: `Updated schedule for ${schedule.projectSlug} ${schedule.kind}.`,
       };
@@ -469,7 +503,7 @@ export const actions = {
         ok: true as const,
         slotPublicId: slot.publicId,
         slotStartsAt: slot.startsAt,
-        slotCapacityUnit: slot.capacityUnit,
+        booking: bookingIdentity(slot),
         summary: `Updated slot for ${slot.projectSlug} ${slot.kind}.`,
       };
     } catch (caught) {

@@ -11,9 +11,12 @@
     type CargoTiming,
   } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
+  import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
+  import TestReport from "$lib/components/TestReport.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
+  import { reportHasContent } from "$lib/junit-report";
   import MutationReport from "$lib/components/MutationReport.svelte";
   import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
@@ -29,6 +32,7 @@
   } from "$lib/components/ui";
   import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
+    buildRunsUrl,
     formatDuration,
     formatTime,
     formatWorkerLabel,
@@ -41,15 +45,15 @@
     type RunSnapshot,
     type RunView,
   } from "$lib/runs";
+  import { stripAnsi } from "$lib/ansi";
+  import { formatJobLineHash, type JobLineSelection } from "$lib/log-line-links";
   import {
     appendSegment,
-    formatLineFragment,
     groupByJob,
     hasJobLogOutput,
     joinJobLogText,
     LogChunkDecoder,
     type JobLog,
-    type LogLineFragment,
   } from "$lib/run-log";
   import {
     COPY_FEEDBACK_DURATION_MS,
@@ -101,6 +105,7 @@
     commands: CargoTiming[];
     activeCommands: readonly CargoTiming[];
   };
+  type LineTarget = JobLineSelection & { pending: boolean };
   type LogViewerHandle = {
     focusSearch(): void;
     nextMatch(): void;
@@ -125,7 +130,7 @@
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
-  let lineTarget = $state<(LogLineFragment & { pending: boolean }) | null>(null);
+  let lineTarget = $state<LineTarget | null>(null);
   let logViewer = $state<LogViewerHandle | undefined>(undefined);
   let userSelectedJobId = $state<string | null>(null);
   let jobFilter = $state<JobListFilter>("all");
@@ -213,7 +218,7 @@
       }
       const log = logs[jobId];
       for (const segment of delta.segments) {
-        log.commands.push(...log.cargo.append(segment));
+        log.commands.push(...log.cargo.append({ ...segment, text: stripAnsi(segment.text) }));
         appendSegment(log.segments, segment.stream, segment.text);
       }
       log.activeCommands = log.cargo.activeTimings();
@@ -273,7 +278,15 @@
     }
     const { search, hash } = window.location;
     const resolution = resolvePopStateJobId(jobs, search, hash);
-    lineTarget = resolution.kind === "line" ? { ...resolution, pending: true } : null;
+    lineTarget =
+      resolution.kind === "line"
+        ? {
+            jobId: resolution.jobId,
+            startLine: resolution.line,
+            endLine: resolution.endLine ?? resolution.line,
+            pending: true,
+          }
+        : null;
     userSelectedJobId =
       resolution.kind === "line" || resolution.kind === "select"
         ? resolution.jobId
@@ -379,7 +392,9 @@
       statusAnnouncement = "Stream ended.";
       source.close();
       clearInterval(timer);
-      if (jobs.some((job) => job.kind === "fuzz" || job.kind === "mutation")) {
+      if (
+        jobs.some((job) => job.kind === "step" || job.kind === "fuzz" || job.kind === "mutation")
+      ) {
         void invalidateAll();
       }
     });
@@ -569,13 +584,16 @@
     heading?.focus({ preventScroll: true });
   }
 
-  function selectLine(jobId: string, line: number) {
-    lineTarget = { jobId, line, pending: false };
-    syncJobUrl(jobId, formatLineFragment(jobId, line));
+  function selectLines(selection: JobLineSelection) {
+    lineTarget = { ...selection, pending: false };
+    syncJobUrl(
+      selection.jobId,
+      formatJobLineHash(selection.jobId, selection.startLine, selection.endLine),
+    );
   }
 
   function clearRevealedLine(jobId: string, line: number) {
-    if (lineTarget?.jobId === jobId && lineTarget.line === line) {
+    if (lineTarget?.jobId === jobId && lineTarget.startLine === line) {
       lineTarget.pending = false;
     }
   }
@@ -645,7 +663,15 @@
     options: { announce: boolean; hashOnly?: boolean },
   ) {
     const resolution = resolvePopStateJobId(jobs, search, hash, options.hashOnly);
-    lineTarget = resolution.kind === "line" ? { ...resolution, pending: true } : null;
+    lineTarget =
+      resolution.kind === "line"
+        ? {
+            jobId: resolution.jobId,
+            startLine: resolution.line,
+            endLine: resolution.endLine ?? resolution.line,
+            pending: true,
+          }
+        : null;
     if (resolution.kind === "keep") {
       return;
     }
@@ -823,7 +849,29 @@
         run.finishedAt,
         now,
       )}
-      {#if run.cancelReason}· cancel reason: {runCancelReasonLabel(run.cancelReason)}{/if}
+      {#if run.cancelReason}
+        · cancel reason: {runCancelReasonLabel(run.cancelReason)}
+        {#if run.cancelReason === "superseded"}
+          {#if run.supersededByRunId}
+            <a
+              href={`/runs/${run.supersededByRunId}`}
+              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium text-accent
+                     underline-offset-2 transition-colors hover:text-accent-hover hover:underline"
+            >
+              Superseded by #{run.supersededByRunId} →
+            </a>
+          {:else}
+            {@const branch = run.refName.replace(/^refs\/heads\//, "")}
+            <a
+              href={buildRunsUrl({ projectId: run.projectId, branch })}
+              class="ml-1 inline-flex items-center gap-0.5 rounded-sm font-medium text-accent
+                     underline-offset-2 transition-colors hover:text-accent-hover hover:underline"
+            >
+              View newer runs on {branch} →
+            </a>
+          {/if}
+        {/if}
+      {/if}
     </span>
     {#each data.mcpActions as action}
       {@const label =
@@ -928,31 +976,29 @@
                   {submittingCancel ? "Cancelling…" : "Confirm cancel"}
                 </Button>
               </form>
-              <button
-                bind:this={keepRunningButton}
+              <Button
+                bind:element={keepRunningButton}
                 type="button"
+                variant="secondary"
+                size="sm"
                 disabled={submittingCancel}
                 onclick={() => void dismissCancelConfirmation()}
-                class="inline-flex min-h-9 items-center rounded-control border border-border-default
-                       bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary
-                       transition-colors hover:border-border-strong hover:bg-surface
-                       disabled:cursor-not-allowed disabled:opacity-60"
+                class="min-h-9"
               >
                 Keep running
-              </button>
+              </Button>
             </div>
           {:else}
-            <button
-              bind:this={cancelTriggerButton}
+            <Button
+              bind:element={cancelTriggerButton}
               type="button"
+              variant="secondary"
+              size="sm"
               onclick={() => void openCancelConfirmation()}
-              class="inline-flex min-h-9 items-center rounded-control border border-border-default
-                     bg-surface-elevated px-3.5 text-xs font-medium text-fg-primary
-                     transition-colors hover:border-status-error-border
-                     hover:text-status-error-text"
+              class="min-h-9 hover:border-status-error-border hover:text-status-error-text"
             >
               Cancel run
-            </button>
+            </Button>
           {/if}
         {:else}
           <div class="flex flex-wrap items-center gap-2">
@@ -965,11 +1011,10 @@
                 <HiddenInput name="mode" value="failed_only" />
                 <Button
                   type="submit"
-                  variant="secondary"
+                  variant="warning"
                   size="sm"
                   disabled={rerunning !== null}
-                  class="min-h-9 border-status-warning-border bg-status-warning-bg
-                         text-status-warning-text hover:border-accent hover:bg-surface-elevated"
+                  class="min-h-9"
                 >
                   {rerunning?.kind === "failed_only" ? "Rerunning failed…" : "Rerun failed jobs"}
                 </Button>
@@ -986,7 +1031,7 @@
                 variant="secondary"
                 size="sm"
                 disabled={rerunning !== null}
-                class="min-h-9 bg-surface-elevated hover:bg-surface"
+                class="min-h-9"
               >
                 {rerunning?.kind === "all" ? "Rerunning all…" : "Rerun all jobs"}
               </Button>
@@ -1047,6 +1092,10 @@
     />
   {/if}
 
+  {#if (data.stepArtifacts?.length ?? 0) > 0}
+    <RunArtifactsSection runId={run.id} artifacts={data.stepArtifacts ?? []} />
+  {/if}
+
   {#if failingJobs.length > 0}
     <section
       aria-label="Failing jobs summary"
@@ -1064,13 +1113,14 @@
       <div class="mt-2.5 flex flex-wrap gap-2">
         {#each failingJobs as job (job.id)}
           {@const active = selectedJobEntry?.job.id === job.id}
-          <button
+          <Button
             type="button"
+            variant="plain"
             aria-current={active ? "true" : undefined}
             onclick={() => selectJob(job)}
             class={[
               "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
-                "font-mono text-xs font-medium transition-colors",
+                "font-mono text-xs font-medium",
               active
                 ? "border-accent bg-surface-elevated text-fg-primary"
                 : "border-status-error-border bg-surface/80 text-status-error-text " +
@@ -1082,7 +1132,7 @@
             {#if job.exitCode !== null}
               <span class="shrink-0 text-[11px] text-fg-muted">exit {job.exitCode}</span>
             {/if}
-          </button>
+          </Button>
         {/each}
       </div>
     </section>
@@ -1094,34 +1144,36 @@
       aria-label="Filter jobs"
       class="inline-flex rounded-control border border-border-default bg-surface p-0.5"
     >
-      <button
+      <Button
         type="button"
+        variant="plain"
         aria-pressed={jobFilter === "all"}
         onclick={() => setJobFilter("all")}
         class={[
           "inline-flex min-h-9 items-center rounded-sm border px-2.5 font-mono text-xs " +
-            "font-medium transition-colors",
+            "font-medium",
           jobFilter === "all"
             ? "border-accent/60 bg-surface-elevated text-fg-primary"
             : "border-transparent text-fg-secondary hover:text-fg-primary",
         ]}
       >
         All ({jobs.length})
-      </button>
-      <button
+      </Button>
+      <Button
         type="button"
+        variant="plain"
         aria-pressed={jobFilter === "failed"}
         onclick={() => setJobFilter("failed")}
         class={[
           "inline-flex min-h-9 items-center rounded-sm border px-2.5 font-mono text-xs " +
-            "font-medium transition-colors",
+            "font-medium",
           jobFilter === "failed"
             ? "border-accent/60 bg-surface-elevated text-fg-primary"
             : "border-transparent text-fg-secondary hover:text-fg-primary",
         ]}
       >
         Failed ({failingJobs.length})
-      </button>
+      </Button>
     </div>
   {/snippet}
 
@@ -1129,30 +1181,31 @@
     {#if visibleJobs.length === 0}
       <div class="px-3.5 py-6 text-center">
         <p class="font-mono text-xs text-fg-muted">No failing jobs in this run.</p>
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           onclick={() => setJobFilter("all")}
-          class="mt-2.5 inline-flex min-h-9 items-center rounded-control border
-                 border-border-default bg-surface-elevated px-3 font-mono text-xs font-medium
-                 text-fg-primary transition-colors hover:border-border-strong hover:bg-surface"
+          class="mt-2.5 min-h-9 font-mono"
         >
           Show all jobs
-        </button>
+        </Button>
       </div>
     {:else}
       <div data-job-list class="divide-y divide-border-subtle">
         {#each visibleJobs as job, index (job.id)}
           {@const active = selectedJobEntry?.job.id === job.id}
           {@const sidebarWorker = formatWorkerLabel(job.workerId, data.workerNames)}
-          <button
+          <Button
             type="button"
+            variant="plain"
+            fullWidth
             data-job-item
             aria-current={active ? "true" : undefined}
             onclick={() => selectJob(job, { closeMobile: closeOnSelect })}
-            onkeydown={(event) => handleJobListKeydown(event, index)}
+            onkeydown={(event: KeyboardEvent) => handleJobListKeydown(event, index)}
             class={[
-              "flex min-h-11 w-full flex-col gap-1.5 border-l-2 px-3.5 py-2.5 text-left " +
-                "transition-colors",
+              "flex min-h-11 flex-col gap-1.5 border-l-2 px-3.5 py-2.5 text-left",
               active
                 ? "border-l-accent bg-surface-elevated text-fg-primary"
                 : "border-l-transparent text-fg-secondary hover:bg-surface-subtle " +
@@ -1181,7 +1234,7 @@
                 <span class="truncate">· {sidebarWorker}</span>
               {/if}
             </div>
-          </button>
+          </Button>
         {/each}
       </div>
     {/if}
@@ -1200,14 +1253,16 @@
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">
-        <button
-          bind:this={mobileSelectorTrigger}
+        <Button
+          bind:element={mobileSelectorTrigger}
           type="button"
+          variant="plain"
+          fullWidth
           aria-expanded={mobileJobsOpen}
           aria-controls="mobile-job-drawer"
           onclick={() => (mobileJobsOpen = !mobileJobsOpen)}
-          class="flex min-h-11 w-full items-center justify-between gap-3 bg-surface-header/60 px-4
-                 py-2.5 text-left transition-colors hover:bg-surface-elevated"
+          class="flex min-h-11 items-center justify-between gap-3 bg-surface-header/60 px-4 py-2.5
+                 text-left hover:bg-surface-elevated"
         >
           <div class="min-w-0 flex-1">
             <span class="block font-mono text-xs text-fg-muted">
@@ -1228,7 +1283,7 @@
               {mobileJobsOpen ? "▲" : "▼"}
             </span>
           </div>
-        </button>
+        </Button>
         {#if mobileJobsOpen}
           <div id="mobile-job-drawer" class="border-t border-border-subtle">
             <div class="border-b border-border-subtle bg-surface-header/40 px-3.5 py-2.5">
@@ -1302,15 +1357,14 @@
                 · wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
                 {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
               </div>
-              <button
+              <Button
                 type="button"
+                variant="secondary"
+                size="sm"
                 disabled={!hasOutput}
                 aria-label={copyButtonAriaLabel(copyFeedback, selectedJob.id, selectedJob.name)}
                 onclick={() => void copyLogs(selectedJob)}
-                class="inline-flex min-h-9 items-center gap-1.5 rounded-control border
-                       border-border-default bg-surface-elevated px-3 text-xs font-medium
-                       text-fg-primary transition-colors hover:border-border-strong
-                       hover:bg-surface disabled:cursor-not-allowed disabled:opacity-50"
+                class="min-h-9 gap-1.5"
               >
                 <svg
                   aria-hidden="true"
@@ -1327,7 +1381,7 @@
                   />
                 </svg>
                 <span>{copyButtonText(copyFeedback, selectedJob.id)}</span>
-              </button>
+              </Button>
               {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
                 <form
                   method="POST"
@@ -1338,21 +1392,19 @@
                     name: selectedJob.name,
                   }))}
                 >
-                  <input type="hidden" name="jobId" value={selectedJob.id} />
-                  <button
+                  <HiddenInput name="jobId" value={selectedJob.id} />
+                  <Button
                     type="submit"
+                    variant="warning"
+                    size="sm"
                     disabled={rerunning !== null}
                     aria-label={`Rerun job ${selectedJob.name}`}
-                    class="inline-flex min-h-9 items-center rounded-control border
-                           border-status-warning-border bg-status-warning-bg px-3 text-xs
-                           font-medium text-status-warning-text transition-colors
-                           hover:border-accent hover:bg-surface-elevated
-                           disabled:cursor-not-allowed disabled:opacity-50"
+                    class="min-h-9"
                   >
                     {rerunning?.kind === "job" && rerunning.id === selectedJob.id
                       ? "Rerunning…"
                       : "Rerun job"}
-                  </button>
+                  </Button>
                 </form>
               {/if}
             </div>
@@ -1367,7 +1419,14 @@
             <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
           {/if}
           {#if selectedJob.finishedAt && report?.attempt === selectedJob.attempt}
-            <TestTimings suites={report.suites} />
+            {#if reportHasContent(report.junit)}
+              {#key `${selectedJob.id}:${report.attempt}`}
+                <TestReport report={report.junit} />
+              {/key}
+            {/if}
+            {#if report.suites.length > 0}
+              <TestTimings suites={report.suites} />
+            {/if}
           {/if}
           {#if jobCargoTimings.length > 0}
             <CargoTimings timings={jobCargoTimings} />
@@ -1380,12 +1439,18 @@
               {log}
               {connection}
               pinnedPage={pinnedPages[selectedJob.id] ?? null}
-              activeLine={lineTarget?.jobId === selectedJob.id ? lineTarget.line : null}
+              selectedLines={lineTarget?.jobId === selectedJob.id
+                ? {
+                    jobId: lineTarget.jobId,
+                    startLine: lineTarget.startLine,
+                    endLine: lineTarget.endLine,
+                  }
+                : null}
               pendingScrollLine={lineTarget?.jobId === selectedJob.id && lineTarget.pending
-                ? lineTarget.line
+                ? lineTarget.startLine
                 : null}
               onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
-              onSelectLine={(line) => selectLine(selectedJob.id, line)}
+              onSelectLines={selectLines}
               onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
             />
           {/key}

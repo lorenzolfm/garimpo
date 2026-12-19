@@ -11,8 +11,12 @@ commands:
   admin deactivate        deactivate an admin user (reads email from stdin)
   admin remove-passkeys   remove all passkeys for an admin user (reads email from stdin)
   admin mcp-token create  mint an MCP token (--name <agent> --scope read|write --ttl <=30d)
+                          or --scope analyst --project <slug> --ttl <=24h, for one project
   admin mcp-token list    list MCP tokens
   admin mcp-token revoke  revoke an MCP token (--name <agent>)
+  admin analyst create    make a pairing token for an analyst runner (--name <machine>)
+  admin analyst list      list analyst runners
+  admin analyst revoke    revoke an analyst runner (--name <machine>)
   admin pairing-token create --machine <name> [--ttl <duration>] [--label <label>...]
                           create a one-time worker pairing token (prints token on stdout)
   admin worker list       list paired workers
@@ -105,11 +109,17 @@ pub(crate) enum CacheCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AnalystCommand {
+    Create { name: database::types::analyses::AnalystName },
+    List,
+    Revoke { name: database::types::analyses::AnalystName },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum McpTokenCommand {
     Create {
         name: database::types::mcp::McpTokenName,
-        scope: database::types::mcp::McpTokenScope,
-        ttl: database::types::mcp::McpTokenTtl,
+        grant: database::types::mcp::McpTokenGrant<database::types::ProjectSlug>,
     },
     List,
     Revoke {
@@ -140,6 +150,7 @@ pub(crate) enum AdminCommand {
     Deactivate,
     RemovePasskeys,
     McpToken(McpTokenCommand),
+    Analyst(AnalystCommand),
     PairingToken(PairingTokenCommand),
     Worker(WorkerCommand),
     Insight(InsightCommand),
@@ -157,6 +168,9 @@ pub(crate) enum UsageError {
     MissingMcpTokenSubcommand,
     UnknownMcpTokenSubcommand,
     InvalidMcpTokenArguments(&'static str),
+    MissingAnalystSubcommand,
+    UnknownAnalystSubcommand,
+    InvalidAnalystArguments(&'static str),
     MissingPairingTokenSubcommand,
     UnknownPairingTokenSubcommand,
     InvalidPairingTokenArgs(&'static str),
@@ -196,7 +210,11 @@ impl std::fmt::Display for UsageError {
             Self::UnknownMcpTokenSubcommand => {
                 write!(f, "unknown mcp-token subcommand\n\n{USAGE}")
             },
-            Self::InvalidMcpTokenArguments(reason) => write!(f, "{reason}\n\n{USAGE}"),
+            Self::InvalidMcpTokenArguments(reason) | Self::InvalidAnalystArguments(reason) => {
+                write!(f, "{reason}\n\n{USAGE}")
+            },
+            Self::MissingAnalystSubcommand => write!(f, "missing analyst subcommand\n\n{USAGE}"),
+            Self::UnknownAnalystSubcommand => write!(f, "unknown analyst subcommand\n\n{USAGE}"),
             Self::MissingPairingTokenSubcommand => {
                 write!(f, "missing pairing-token subcommand\n\n{USAGE}")
             },
@@ -255,6 +273,7 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
     let mut name: Option<database::types::mcp::McpTokenName> = None;
     let mut scope: Option<database::types::mcp::McpTokenScope> = None;
     let mut ttl: Option<database::types::mcp::McpTokenTtl> = None;
+    let mut project: Option<database::types::ProjectSlug> = None;
     let mut iter = args.iter();
     while let Some(&arg) = iter.next() {
         let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
@@ -291,7 +310,7 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
                 )?;
                 let parsed = raw.parse::<database::types::mcp::McpTokenScope>().map_err(|_| {
                     UsageError::InvalidMcpTokenArguments(
-                        "invalid --scope: expected 'read' or 'write'",
+                        "invalid --scope: expected 'read', 'write' or 'analyst'",
                     )
                 })?;
                 scope = Some(parsed);
@@ -314,6 +333,22 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
                 })?;
                 ttl = Some(parsed);
             },
+            "--project" => {
+                if project.is_some() {
+                    return Err(UsageError::InvalidMcpTokenArguments(
+                        "duplicate --project flag for 'admin mcp-token create'",
+                    ));
+                }
+                let raw = next_mcp_flag_value(
+                    arg,
+                    &mut iter,
+                    "missing value for --project in 'admin mcp-token create'",
+                )?;
+                let parsed = raw.parse::<database::types::ProjectSlug>().map_err(|_| {
+                    UsageError::InvalidMcpTokenArguments("invalid --project: expected a slug")
+                })?;
+                project = Some(parsed);
+            },
             _ => {
                 return Err(UsageError::InvalidMcpTokenArguments(
                     "unknown argument for 'admin mcp-token create'",
@@ -327,8 +362,38 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
     let scope = scope.ok_or(UsageError::InvalidMcpTokenArguments(
         "missing required --scope for 'admin mcp-token create'",
     ))?;
-    let ttl = ttl.unwrap_or(database::types::mcp::McpTokenTtl::DEFAULT);
-    Ok(McpTokenCommand::Create { name, scope, ttl })
+    Ok(McpTokenCommand::Create { name, grant: mcp_token_grant(scope, project, ttl)? })
+}
+
+fn mcp_token_grant(
+    scope: database::types::mcp::McpTokenScope,
+    project: Option<database::types::ProjectSlug>,
+    ttl: Option<database::types::mcp::McpTokenTtl>,
+) -> Result<database::types::mcp::McpTokenGrant<database::types::ProjectSlug>, UsageError> {
+    let everywhere = ttl.unwrap_or(database::types::mcp::McpTokenTtl::DEFAULT);
+    match (scope, project) {
+        (database::types::mcp::McpTokenScope::Read, None) => {
+            Ok(database::types::mcp::McpTokenGrant::Read { ttl: everywhere })
+        },
+        (database::types::mcp::McpTokenScope::Write, None) => {
+            Ok(database::types::mcp::McpTokenGrant::Write { ttl: everywhere })
+        },
+        (
+            database::types::mcp::McpTokenScope::Read | database::types::mcp::McpTokenScope::Write,
+            Some(_),
+        ) => Err(UsageError::InvalidMcpTokenArguments("--project goes only with --scope analyst")),
+        (database::types::mcp::McpTokenScope::Analyst, None) => {
+            Err(UsageError::InvalidMcpTokenArguments("--scope analyst needs a --project to read"))
+        },
+        (database::types::mcp::McpTokenScope::Analyst, Some(project)) => {
+            let ttl = ttl
+                .and_then(|ttl| database::types::mcp::AnalystTokenTtl::try_from(ttl).ok())
+                .ok_or(UsageError::InvalidMcpTokenArguments(
+                    "--scope analyst needs a --ttl in 1s..=24h (e.g. 30m, 4h)",
+                ))?;
+            Ok(database::types::mcp::McpTokenGrant::Analyst { project, ttl })
+        },
+    }
 }
 
 fn parse_mcp_token_revoke(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
@@ -364,6 +429,38 @@ fn parse_mcp_token_revoke(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
         "missing required --name for 'admin mcp-token revoke'",
     ))?;
     Ok(McpTokenCommand::Revoke { name })
+}
+
+fn parse_analyst_name(args: &[&str]) -> Result<database::types::analyses::AnalystName, UsageError> {
+    let raw = match args {
+        ["--name", raw] => raw,
+        [flag] => flag.strip_prefix("--name=").ok_or(UsageError::InvalidAnalystArguments(
+            "expected --name <machine> for 'admin analyst'",
+        ))?,
+        _ => {
+            return Err(UsageError::InvalidAnalystArguments(
+                "expected --name <machine> for 'admin analyst'",
+            ));
+        },
+    };
+    raw.parse().map_err(|_| {
+        UsageError::InvalidAnalystArguments(
+            "invalid --name: expected lowercase letters, digits and single hyphens",
+        )
+    })
+}
+
+fn parse_analyst(args: &[&str]) -> Result<AnalystCommand, UsageError> {
+    match args {
+        [] => Err(UsageError::MissingAnalystSubcommand),
+        ["create", rest @ ..] => Ok(AnalystCommand::Create { name: parse_analyst_name(rest)? }),
+        ["list"] => Ok(AnalystCommand::List),
+        ["list", _, ..] => {
+            Err(UsageError::InvalidAnalystArguments("unexpected argument for 'admin analyst list'"))
+        },
+        ["revoke", rest @ ..] => Ok(AnalystCommand::Revoke { name: parse_analyst_name(rest)? }),
+        [_, ..] => Err(UsageError::UnknownAnalystSubcommand),
+    }
 }
 
 fn parse_mcp_token(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
@@ -862,6 +959,9 @@ impl Command {
             ["admin", "mcp-token", rest @ ..] => {
                 Ok(Self::Admin(AdminCommand::McpToken(parse_mcp_token(rest)?)))
             },
+            ["admin", "analyst", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::Analyst(parse_analyst(rest)?)))
+            },
             ["admin", "pairing-token"] => Err(UsageError::MissingPairingTokenSubcommand),
             ["admin", "pairing-token", "create", rest @ ..] => {
                 let args = parse_pairing_token_create(rest)?;
@@ -940,9 +1040,9 @@ pub(crate) fn write_version(out: &mut impl std::io::Write) -> std::io::Result<()
     out.flush()
 }
 
-pub(crate) fn build_sentinel_runtime(
+pub(crate) fn build_configured_sentinel(
     settings: &crate::environment::SentinelSettings,
-) -> Result<garimpo::sentinel::service::SentinelRuntime, String> {
+) -> Result<garimpo::sentinel::service::Configured, String> {
     let text = read_bounded(&settings.config, sentinel::config::CONFIG_BYTES_MAX)
         .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
     let config = sentinel::config::parse(&text)
@@ -999,7 +1099,7 @@ pub(crate) fn build_sentinel_runtime(
         },
         None => None,
     };
-    Ok(garimpo::sentinel::service::SentinelRuntime::new(
+    Ok(garimpo::sentinel::service::Configured::new(
         std::sync::Arc::new(config),
         grafana,
         github,
@@ -1238,37 +1338,59 @@ fn read_bounded(path: &std::path::Path, max: usize) -> Result<String, ReadBounde
     String::from_utf8(bytes).map_err(ReadBoundedError::InvalidUtf8)
 }
 
+async fn with_command_database<F>(
+    database_url: crate::environment::Secret<database_runtime::Url>,
+    run: F,
+) -> Result<(), String>
+where
+    F: AsyncFnOnce(
+        &database_runtime::Database,
+        &database_runtime::Sessions,
+        &mut std::io::StdoutLock<'static>,
+    ) -> Result<(), String>,
+{
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let result = run(&database, &sessions, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    result
+}
+
+async fn ensure_no_pending_migrations(sessions: &database_runtime::Sessions) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
     let email =
         read_email(std::io::stdin().lock()).map_err(|error| format!("admin create: {error}"))?;
     let crate::environment::Settings { database_url, cipher, indexes, .. } = settings;
     let host = kernel_host()?;
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let made =
-        create(&database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    made
+    with_command_database(database_url, async |database, sessions, out| {
+        create(database, sessions, &hasher, &cipher, &indexes, &email, &host, out).await
+    })
+    .await
 }
 
 pub(crate) async fn admin_deactivate(settings: crate::environment::Settings) -> Result<(), String> {
     let email = read_email(std::io::stdin().lock())
         .map_err(|error| format!("admin deactivate: {error}"))?;
     let crate::environment::Settings { database_url, indexes, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let deactivated = deactivate(&database, &sessions, &indexes, &email, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    deactivated
+    with_command_database(database_url, async |database, sessions, out| {
+        deactivate(database, sessions, &indexes, &email, out).await
+    })
+    .await
 }
 
 async fn deactivate(
@@ -1278,13 +1400,7 @@ async fn deactivate(
     email: &features::admins::Email,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -1313,15 +1429,10 @@ pub(crate) async fn admin_remove_passkeys(
         .map_err(|error| format!("admin remove-passkeys: {error}"))?;
     let crate::environment::Settings { database_url, indexes, .. } = settings;
     let host = kernel_host()?;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let removed = remove_passkeys(&database, &sessions, &indexes, &email, &host, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    removed
+    with_command_database(database_url, async |database, sessions, out| {
+        remove_passkeys(database, sessions, &indexes, &email, &host, out).await
+    })
+    .await
 }
 
 async fn remove_passkeys(
@@ -1332,13 +1443,7 @@ async fn remove_passkeys(
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -1367,16 +1472,11 @@ pub(crate) async fn admin_pairing_token_create(
     args: PairingTokenCreateArgs,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let mut err = std::io::stderr().lock();
-    let created = pairing_token_create(&database, &sessions, &args, &mut out, &mut err).await;
-    close_pool.close();
-    close_sessions.close();
-    created
+    with_command_database(database_url, async |database, sessions, out| {
+        let mut err = std::io::stderr().lock();
+        pairing_token_create(database, sessions, &args, out, &mut err).await
+    })
+    .await
 }
 
 async fn pairing_token_create(
@@ -1386,13 +1486,7 @@ async fn pairing_token_create(
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let issued = database::within(
         database::Budget::of(1),
@@ -1430,15 +1524,10 @@ pub(crate) async fn admin_worker_list(
     settings: crate::environment::Settings,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let listed = worker_list(&database, &sessions, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    listed
+    with_command_database(database_url, async |database, sessions, out| {
+        worker_list(database, sessions, out).await
+    })
+    .await
 }
 
 async fn worker_list(
@@ -1446,13 +1535,7 @@ async fn worker_list(
     sessions: &database_runtime::Sessions,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let limit = std::num::NonZeroU16::new(features::ci_workers::LIST_LIMIT_MAX)
         .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
@@ -1481,15 +1564,10 @@ pub(crate) async fn admin_worker_revoke(
     machine: database::types::WorkerName,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let revoked = worker_revoke(&database, &sessions, &machine, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    revoked
+    with_command_database(database_url, async |database, sessions, out| {
+        worker_revoke(database, sessions, &machine, out).await
+    })
+    .await
 }
 
 async fn worker_revoke(
@@ -1498,13 +1576,7 @@ async fn worker_revoke(
     machine: &database::types::WorkerName,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -1532,15 +1604,10 @@ pub(crate) async fn admin_worker_update(
     args: WorkerUpdateArgs,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let updated = worker_update(&database, &sessions, &args, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    updated
+    with_command_database(database_url, async |database, sessions, out| {
+        worker_update(database, sessions, &args, out).await
+    })
+    .await
 }
 
 async fn worker_update(
@@ -1549,13 +1616,7 @@ async fn worker_update(
     args: &WorkerUpdateArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -1594,20 +1655,13 @@ pub(crate) async fn admin_insight(
     command: InsightCommand,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let outcome = match command {
-        InsightCommand::Create(args) => insight_create(&database, &sessions, &args, &mut out).await,
+    with_command_database(database_url, async move |database, sessions, out| match command {
+        InsightCommand::Create(args) => insight_create(database, sessions, &args, out).await,
         InsightCommand::List { project } => {
-            insight_list(&database, &sessions, project.as_ref(), &mut out).await
+            insight_list(database, sessions, project.as_ref(), out).await
         },
-    };
-    close_pool.close();
-    close_sessions.close();
-    outcome
+    })
+    .await
 }
 
 async fn insight_create(
@@ -1616,13 +1670,7 @@ async fn insight_create(
     args: &InsightCreateArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let input = features::insights::CreateInsightInput {
         project_slug: args.project.clone(),
@@ -1673,13 +1721,7 @@ async fn insight_list(
     project: Option<&database::types::ProjectSlug>,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let limit = database::queries::insights::LIST_LIMIT_MAX_NZ;
     let insights = match project {
@@ -1772,13 +1814,7 @@ async fn create(
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
     let outcome = database::within(
@@ -1839,9 +1875,9 @@ const PASSWORD_LABEL: &str = "password: ";
 const MCP_TOKEN_LABEL: &str = "token: ";
 const MCP_TOKEN_NAME_TAKEN: &str = "admin mcp-token create: an active token has that name already";
 
-pub(crate) async fn admin_mcp_token(
+pub(crate) async fn admin_analyst(
     settings: crate::environment::Settings,
-    command: McpTokenCommand,
+    command: AnalystCommand,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
     let (database, close_pool) =
@@ -1849,16 +1885,21 @@ pub(crate) async fn admin_mcp_token(
     let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
     drop(database_url);
     let mut out = std::io::stdout().lock();
-    let result = run_mcp_token(&database, &sessions, command, &mut out).await;
+    let result = run_analyst(&database, &sessions, command, &mut out).await;
     close_pool.close();
     close_sessions.close();
     result
 }
 
-async fn run_mcp_token(
+fn rfc3339(at: time::OffsetDateTime) -> String {
+    at.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|error| unreachable!("timestamp formats: {error}"))
+}
+
+async fn run_analyst(
     database: &database_runtime::Database,
     sessions: &database_runtime::Sessions,
-    command: McpTokenCommand,
+    command: AnalystCommand,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
     let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
@@ -1870,10 +1911,94 @@ async fn run_mcp_token(
     }
     let pool = database.pool();
     match command {
-        McpTokenCommand::Create { name, scope, ttl } => {
+        AnalystCommand::Create { name } => {
+            let enrolling = features::analyses::enrol(&pool, name);
+            let outcome = database::within(database::Budget::of(1), enrolling)
+                .await
+                .map_err(|error| format!("admin analyst create: {error}"))?;
+            let features::analyses::EnrolOutcome::Enrolled { analyst, pairing_token } = outcome
+            else {
+                return Err("admin analyst create: an analyst with that name is enrolled; revoke \
+                            it first"
+                    .to_owned());
+            };
+            out.write_all(b"pairing token: ")
+                .and_then(|()| out.write_all(pairing_token.as_bytes()))
+                .and_then(|()| writeln!(out, "\nname: {}", analyst.name.as_str()))
+                .and_then(|()| out.flush())
+                .map_err(|error| {
+                    format!(
+                        "admin analyst create: the pairing token wasn't shown, so revoke '{}' \
+                         and create it again: {error}",
+                        analyst.name.as_str()
+                    )
+                })
+        },
+        AnalystCommand::List => {
+            let analysts =
+                database::within(database::Budget::of(1), features::analyses::list_analysts(&pool))
+                    .await
+                    .map_err(|error| format!("admin analyst list: {error}"))?;
+            for analyst in analysts {
+                let state = match (analyst.revoked_at, analyst.paired_at) {
+                    (Some(at), _) => format!("revoked ({})", rfc3339(at)),
+                    (None, Some(_)) => "paired".to_owned(),
+                    (None, None) => {
+                        format!("unpaired (until {})", rfc3339(analyst.pairing_expires_at))
+                    },
+                };
+                let seen = analyst.last_seen_at.map_or_else(|| "never".to_owned(), rfc3339);
+                writeln!(out, "{} state={state} last_seen={seen}", analyst.name.as_str())
+                    .map_err(|error| format!("admin analyst list: {error}"))?;
+            }
+            out.flush().map_err(|error| format!("admin analyst list: {error}"))
+        },
+        AnalystCommand::Revoke { name } => {
+            let shown = name.as_str().to_owned();
             let outcome = database::within(
                 database::Budget::of(1),
-                features::mcp_tokens::prepare(&pool, name, scope, ttl),
+                features::analyses::revoke_analyst(&pool, name),
+            )
+            .await
+            .map_err(|error| format!("admin analyst revoke: {error}"))?;
+            match outcome {
+                database::queries::analysts::RevokeAnalystOutcome::Revoked(_) => {
+                    writeln!(out, "revoked analyst '{shown}'")
+                        .and_then(|()| out.flush())
+                        .map_err(|error| format!("admin analyst revoke: {error}"))
+                },
+                database::queries::analysts::RevokeAnalystOutcome::NotFound => {
+                    Err(format!("admin analyst revoke: no analyst is named '{shown}'"))
+                },
+            }
+        },
+    }
+}
+
+pub(crate) async fn admin_mcp_token(
+    settings: crate::environment::Settings,
+    command: McpTokenCommand,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, .. } = settings;
+    with_command_database(database_url, async move |database, sessions, out| {
+        run_mcp_token(database, sessions, command, out).await
+    })
+    .await
+}
+
+async fn run_mcp_token(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    command: McpTokenCommand,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    ensure_no_pending_migrations(sessions).await?;
+    let pool = database.pool();
+    match command {
+        McpTokenCommand::Create { name, grant } => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::mcp_tokens::prepare(&pool, name, grant),
             )
             .await
             .map_err(|error| format!("admin mcp-token create: {error}"))?;
@@ -1881,6 +2006,12 @@ async fn run_mcp_token(
                 features::mcp_tokens::PrepareOutcome::Prepared(prepared) => prepared,
                 features::mcp_tokens::PrepareOutcome::NameTaken => {
                     return Err(MCP_TOKEN_NAME_TAKEN.to_owned());
+                },
+                features::mcp_tokens::PrepareOutcome::ProjectNotFound(slug) => {
+                    return Err(format!(
+                        "admin mcp-token create: no project has the slug '{}'",
+                        slug.as_str()
+                    ));
                 },
             };
             let token_value = prepared.token();
@@ -1955,9 +2086,12 @@ async fn run_mcp_token(
                         format!("revoked ({formatted})")
                     },
                 };
+                let project = row
+                    .project_slug
+                    .map_or_else(String::new, |slug| format!(" project={}", slug.as_str()));
                 writeln!(
                     out,
-                    "{} {} scope={} expires_at={} state={}",
+                    "{} {} scope={}{project} expires_at={} state={}",
                     *row.public_id, row.name, row.scope, expires_at, state
                 )
                 .map_err(|error| format!("admin mcp-token list: {error}"))?;
@@ -1992,16 +2126,10 @@ pub(crate) async fn admin_cache(
     command: CacheCommand,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, cipher, indexes, cache, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let result =
-        run_admin_cache(&database, &sessions, &cipher, &indexes, cache, command, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    result
+    with_command_database(database_url, async move |database, sessions, out| {
+        run_admin_cache(database, sessions, &cipher, &indexes, cache, command, out).await
+    })
+    .await
 }
 
 async fn run_admin_cache(
@@ -2013,13 +2141,7 @@ async fn run_admin_cache(
     command: CacheCommand,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     match command {
         CacheCommand::Import { cache, paths } => {
@@ -2173,6 +2295,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ensure_no_pending_migrations_allows_clean_database_and_refuses_pending() {
+        let (_test_database, _database, sessions, client) = setup().await;
+
+        crate::commands::ensure_no_pending_migrations(&sessions).await.unwrap();
+
+        let delete_latest = "DELETE FROM __diesel_schema_migrations
+                             WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
+                             RETURNING version";
+        let newest: String = client.query_one(delete_latest, &[]).await.unwrap().get(0);
+        let single = crate::commands::ensure_no_pending_migrations(&sessions).await.unwrap_err();
+        assert_eq!(
+            single,
+            format!("the database has migrations to run, which the service's boot runs: {newest}")
+        );
+
+        let previous: String = client.query_one(delete_latest, &[]).await.unwrap().get(0);
+        let multiple = crate::commands::ensure_no_pending_migrations(&sessions).await.unwrap_err();
+        assert_eq!(
+            multiple,
+            format!(
+                "the database has migrations to run, which the service's boot runs: \
+                 {previous}, {newest}"
+            )
+        );
+
+        let restore = "INSERT INTO __diesel_schema_migrations (version) VALUES ($1)";
+        client.execute(restore, &[&previous]).await.unwrap();
+        client.execute(restore, &[&newest]).await.unwrap();
+        crate::commands::ensure_no_pending_migrations(&sessions).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn admin_deactivate_refuses_migrations_to_run_and_says_where_it_wasnt_shown() {
         let (_test_database, database, sessions, client) = setup().await;
         create(&database, &sessions, &mut Writes(Vec::new())).await.unwrap();
@@ -2307,8 +2461,7 @@ mod tests {
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
                 crate::commands::McpTokenCommand::Create {
                     name: "claude-desktop".parse().unwrap(),
-                    scope: database::types::mcp::McpTokenScope::Read,
-                    ttl: "7d".parse().unwrap(),
+                    grant: database::types::mcp::McpTokenGrant::Read { ttl: "7d".parse().unwrap() },
                 },
             )))
         );
@@ -2317,11 +2470,36 @@ mod tests {
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
                 crate::commands::McpTokenCommand::Create {
                     name: "lune".parse().unwrap(),
-                    scope: database::types::mcp::McpTokenScope::Write,
-                    ttl: database::types::mcp::McpTokenTtl::DEFAULT,
+                    grant: database::types::mcp::McpTokenGrant::Write {
+                        ttl: database::types::mcp::McpTokenTtl::DEFAULT,
+                    },
                 },
             )))
         );
+        let analyst = ["admin", "mcp-token", "create", "--name", "elo-1", "--scope", "analyst"];
+        let analyst = |rest: &[&'static str]| parse(&[&analyst[..], rest].concat());
+        let hours: database::types::mcp::McpTokenTtl = "4h".parse().unwrap();
+        assert_eq!(
+            analyst(&["--project", "elo", "--ttl=4h"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
+                crate::commands::McpTokenCommand::Create {
+                    name: "elo-1".parse().unwrap(),
+                    grant: database::types::mcp::McpTokenGrant::Analyst {
+                        project: "elo".parse().unwrap(),
+                        ttl: hours.try_into().unwrap(),
+                    },
+                },
+            )))
+        );
+        for incomplete in [
+            &[][..],
+            &["--project", "elo"],
+            &["--ttl", "4h"],
+            &["--project", "elo", "--ttl", "25h"],
+            &["--project", "No Slug", "--ttl", "4h"],
+        ] {
+            assert!(analyst(incomplete).is_err(), "{incomplete:?}");
+        }
         assert_eq!(
             parse(&["admin", "mcp-token", "list"]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
@@ -2343,6 +2521,7 @@ mod tests {
             &["admin", "mcp-token", "create", "--name", "lune", "--scope", "read", "--ttl", "31d"],
             &["admin", "mcp-token", "create", "--name", "lune", "--scope", "read", "--ttl", "0s"],
             &["admin", "mcp-token", "create", "--name", "BadName", "--scope", "read"],
+            &["admin", "mcp-token", "create", "--name=lune", "--scope=read", "--project=elo"],
             &["admin", "mcp-token", "list", "extra"],
             &["admin", "mcp-token", "revoke"],
         ] {
@@ -2355,8 +2534,7 @@ mod tests {
         let (_test_database, database, sessions, client) = setup().await;
         let create_cmd = crate::commands::McpTokenCommand::Create {
             name: "claude-desktop".parse().unwrap(),
-            scope: database::types::mcp::McpTokenScope::Read,
-            ttl: "7d".parse().unwrap(),
+            grant: database::types::mcp::McpTokenGrant::Read { ttl: "7d".parse().unwrap() },
         };
 
         let refused =
@@ -2431,6 +2609,114 @@ mod tests {
         .unwrap();
         let revoked = String::from_utf8(revoke_out.0.concat()).unwrap();
         assert!(revoked.contains("revoked mcp token 'claude-desktop'"), "{revoked}");
+    }
+
+    #[test]
+    fn admin_analyst_takes_a_name_to_create_and_revoke() {
+        let analyst = |rest: &[&'static str]| parse(&[&["admin", "analyst"], rest].concat());
+        let expected = |command| {
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Analyst(command)))
+        };
+        assert_eq!(
+            analyst(&["create", "--name", "elo-1"]),
+            expected(crate::commands::AnalystCommand::Create { name: "elo-1".parse().unwrap() })
+        );
+        assert_eq!(analyst(&["list"]), expected(crate::commands::AnalystCommand::List));
+        assert_eq!(
+            analyst(&["revoke", "--name=elo-1"]),
+            expected(crate::commands::AnalystCommand::Revoke { name: "elo-1".parse().unwrap() })
+        );
+        for refused in [
+            &[][..],
+            &["nope"],
+            &["create"],
+            &["create", "--name"],
+            &["create", "--name", "Bad Name"],
+            &["list", "extra"],
+            &["revoke", "--name", "a", "b"],
+        ] {
+            assert!(analyst(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn admin_analyst_shows_a_pairing_token_once_and_keeps_only_its_digest() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let name: database::types::analyses::AnalystName = "desk".parse().unwrap();
+        let create = || crate::commands::AnalystCommand::Create { name: name.clone() };
+        let mut out = Writes(Vec::new());
+        crate::commands::run_analyst(&database, &sessions, create(), &mut out).await.unwrap();
+        let shown = String::from_utf8(out.0.concat()).unwrap();
+        let token = shown.strip_prefix("pairing token: ").unwrap().lines().next().unwrap();
+        assert!(token.starts_with("gapr_"), "{shown}");
+        let row: String =
+            client.query_one("SELECT analysts::text FROM analysts", &[]).await.unwrap().get(0);
+        assert!(!row.contains(token), "{row}");
+
+        let mut again = Writes(Vec::new());
+        let second = crate::commands::run_analyst(&database, &sessions, create(), &mut again).await;
+        assert!(second.unwrap_err().contains("revoke it first"));
+        assert_eq!(again.0.concat(), b"");
+
+        let mut out = Writes(Vec::new());
+        let list = crate::commands::AnalystCommand::List;
+        crate::commands::run_analyst(&database, &sessions, list.clone(), &mut out).await.unwrap();
+        let revoke = || crate::commands::AnalystCommand::Revoke { name: name.clone() };
+        crate::commands::run_analyst(&database, &sessions, revoke(), &mut out).await.unwrap();
+        let gone = crate::commands::run_analyst(&database, &sessions, revoke(), &mut out).await;
+        assert!(gone.unwrap_err().contains("no analyst is named 'desk'"));
+        crate::commands::run_analyst(&database, &sessions, list, &mut out).await.unwrap();
+        let shown = String::from_utf8(out.0.concat()).unwrap();
+        assert!(shown.contains("desk state=unpaired (until "), "{shown}");
+        assert!(shown.contains("revoked analyst 'desk'\n"), "{shown}");
+        assert!(shown.contains("desk state=revoked ("), "{shown}");
+    }
+
+    #[tokio::test]
+    async fn admin_mcp_token_create_binds_an_analyst_token_to_a_project_that_exists() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let create = |slug: &str| crate::commands::McpTokenCommand::Create {
+            name: "elo-analyst".parse().unwrap(),
+            grant: database::types::mcp::McpTokenGrant::Analyst {
+                project: slug.parse().unwrap(),
+                ttl: "4h".parse::<database::types::mcp::McpTokenTtl>().unwrap().try_into().unwrap(),
+            },
+        };
+
+        let mut out = Writes(Vec::new());
+        let refused =
+            crate::commands::run_mcp_token(&database, &sessions, create("nothing"), &mut out)
+                .await
+                .unwrap_err();
+        assert_eq!(refused, "admin mcp-token create: no project has the slug 'nothing'");
+        assert_eq!(out.0.concat(), b"");
+
+        client
+            .execute(
+                "INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
+                   installation_id, default_branch, visibility, trusted_authors_only,
+                   trusted_authors, allow_forks, default_labels, enabled, created_at, updated_at)
+                 VALUES (uuidv7(), 'elo', 'acme', 'elo', 1, 1, 'main', 'private', false, '{}',
+                   false, '{}', true, now(), now())",
+                &[],
+            )
+            .await
+            .unwrap();
+        crate::commands::run_mcp_token(&database, &sessions, create("elo"), &mut out)
+            .await
+            .unwrap();
+        let mut listed = Writes(Vec::new());
+        crate::commands::run_mcp_token(
+            &database,
+            &sessions,
+            crate::commands::McpTokenCommand::List,
+            &mut listed,
+        )
+        .await
+        .unwrap();
+        let listed = String::from_utf8(listed.0.concat()).unwrap();
+        assert!(listed.contains("elo-analyst scope=analyst"), "{listed}");
+        assert!(listed.contains("project=elo"), "{listed}");
     }
 
     #[test]

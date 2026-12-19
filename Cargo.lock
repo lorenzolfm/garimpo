@@ -980,6 +980,7 @@ dependencies = [
  "features",
  "flate2",
  "garimpo",
+ "garimpo-analyst",
  "garimpo-worker",
  "getrandom 0.4.3",
  "handlers",
@@ -992,6 +993,7 @@ dependencies = [
  "opentelemetry-proto",
  "opentelemetry_sdk",
  "password",
+ "proptest",
  "prost",
  "prost-types",
  "proto_build",
@@ -1024,6 +1026,25 @@ dependencies = [
  "webauthn",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "garimpo-analyst"
+version = "0.1.0"
+dependencies = [
+ "prost",
+ "prost-types",
+ "proto_build",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tonic",
+ "tonic-prost",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -1993,6 +2014,7 @@ name = "proto_build"
 version = "0.1.0"
 dependencies = [
  "prost",
+ "prost-build",
  "prost-types",
  "tonic-prost-build",
 ]

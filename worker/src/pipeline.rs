@@ -781,6 +781,7 @@ command = "echo ran-after-clippy"
         let limits =
             crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+        crate::nix::roots::install_fake_store(temp.path(), &mut nix_cfg.runtime_env).unwrap();
         nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
         nix_cfg.nix_binary = fake_nix.display().to_string();
         let pipeline_cfg = crate::pipeline::PipelineConfig {
@@ -863,6 +864,7 @@ command = "echo ran-after-clippy"
         let limits =
             crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+        crate::nix::roots::install_fake_store(temp.path(), &mut nix_cfg.runtime_env).unwrap();
         nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
         nix_cfg.nix_binary = fake_nix.display().to_string();
         nix_cfg.log_budget = crate::logs::LogBudget::new(16, 16);
@@ -1057,6 +1059,7 @@ command = "[ -f '{dir}/after-fast.done' ] && [ -f '{dir}/slow.done' ] && echo jo
         let limits =
             crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+        crate::nix::roots::install_fake_store(temp.path(), &mut nix_cfg.runtime_env).unwrap();
         nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
         nix_cfg.nix_binary = fake_nix.display().to_string();
         let pipeline_cfg = crate::pipeline::PipelineConfig {
@@ -1126,6 +1129,7 @@ command = "touch '{}/publish.ran'"
         let limits =
             crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
         let mut nix_cfg = crate::nix::NixExecutorConfig::new(limits, runtime_env.clone());
+        crate::nix::roots::install_fake_store(temp.path(), &mut nix_cfg.runtime_env).unwrap();
         nix_cfg.nix_eval_jobs_binary = fake_eval.display().to_string();
         nix_cfg.nix_binary = fake_nix.display().to_string();
         let pipeline_cfg = crate::pipeline::PipelineConfig {

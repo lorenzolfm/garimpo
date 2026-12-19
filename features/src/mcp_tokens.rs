@@ -32,7 +32,7 @@ const _: () = assert!(
     TOKEN_PREFIX.len() + ENCODED_TOKEN_BODY_BYTES <= database::types::mcp::MCP_TOKEN_TEXT_BYTES_MAX
 );
 
-fn generate_token()
+pub(crate) fn generate_token()
 -> Result<(zeroize::Zeroizing<String>, database::types::mcp::McpTokenDigest), Error> {
     let mut raw = zeroize::Zeroizing::new([0_u8; database::types::mcp::MCP_TOKEN_BYTES]);
     getrandom::fill(&mut *raw).map_err(Error::Random)?;
@@ -49,8 +49,7 @@ fn generate_token()
 
 pub struct PreparedMcpToken {
     name: database::types::mcp::McpTokenName,
-    scope: database::types::mcp::McpTokenScope,
-    ttl: database::types::mcp::McpTokenTtl,
+    grant: database::types::mcp::McpTokenGrant<database::types::ProjectId>,
     token: zeroize::Zeroizing<String>,
     digest: database::types::mcp::McpTokenDigest,
 }
@@ -60,8 +59,7 @@ impl std::fmt::Debug for PreparedMcpToken {
         formatter
             .debug_struct("PreparedMcpToken")
             .field("name", &self.name)
-            .field("scope", &self.scope)
-            .field("ttl", &self.ttl)
+            .field("grant", &self.grant)
             .finish_non_exhaustive()
     }
 }
@@ -78,6 +76,7 @@ impl PreparedMcpToken {
 pub enum PrepareOutcome {
     Prepared(PreparedMcpToken),
     NameTaken,
+    ProjectNotFound(database::types::ProjectSlug),
 }
 
 #[must_use]
@@ -104,31 +103,49 @@ pub enum RevokeOutcome {
 pub async fn prepare(
     pool: &database::Pool,
     name: database::types::mcp::McpTokenName,
-    scope: database::types::mcp::McpTokenScope,
-    ttl: database::types::mcp::McpTokenTtl,
+    grant: database::types::mcp::McpTokenGrant<database::types::ProjectSlug>,
 ) -> Result<PrepareOutcome, Error> {
     let check_name = name.clone();
-    let name_exists = pool
+    let checked = pool
         .read(async move |connection| {
-            database::queries::mcp_tokens::active_name_exists(connection, &check_name).await
+            if database::queries::mcp_tokens::active_name_exists(connection, &check_name).await? {
+                return Ok(Err(PrepareOutcome::NameTaken));
+            }
+            Ok(Ok(match &grant {
+                database::types::mcp::McpTokenGrant::Read { ttl } => {
+                    database::types::mcp::McpTokenGrant::Read { ttl: *ttl }
+                },
+                database::types::mcp::McpTokenGrant::Write { ttl } => {
+                    database::types::mcp::McpTokenGrant::Write { ttl: *ttl }
+                },
+                database::types::mcp::McpTokenGrant::Analyst { project, ttl } => {
+                    let found =
+                        database::queries::projects::get_by_slug(connection, project).await?;
+                    let Some(found) = found else {
+                        return Ok(Err(PrepareOutcome::ProjectNotFound(project.clone())));
+                    };
+                    database::types::mcp::McpTokenGrant::Analyst { project: found.id, ttl: *ttl }
+                },
+            }))
         })
         .await?;
-    if name_exists {
-        return Ok(PrepareOutcome::NameTaken);
-    }
+    let grant = match checked {
+        Ok(grant) => grant,
+        Err(refused) => return Ok(refused),
+    };
     let (token, digest) = generate_token()?;
-    Ok(PrepareOutcome::Prepared(PreparedMcpToken { name, scope, ttl, token, digest }))
+    Ok(PrepareOutcome::Prepared(PreparedMcpToken { name, grant, token, digest }))
 }
 
 pub async fn create(
     pool: &database::Pool,
     prepared: PreparedMcpToken,
 ) -> Result<CreateOutcome, database::Error> {
-    let PreparedMcpToken { name, scope, ttl, token, digest } = prepared;
+    let PreparedMcpToken { name, grant, token, digest } = prepared;
     drop(token);
     let created = pool
         .write(async move |connection| {
-            database::queries::mcp_tokens::create(connection, &name, scope, &digest, ttl).await
+            database::queries::mcp_tokens::create(connection, &name, grant, &digest).await
         })
         .await?;
     Ok(match created {

@@ -45,6 +45,8 @@ pub enum TargetMeasurement {
     NoSamples,
 }
 
+const NO_WORK_SECONDS_MAX: f64 = 1.0;
+
 const CACHE_ERROR_PATTERNS: &[&str] = &[
     "pushing build outputs to garimpo cache failed",
     "unable to download '",
@@ -219,6 +221,8 @@ pub struct CheckDurationSeries {
     pub sample_count: u32,
     pub p50_seconds: Option<f64>,
     pub p95_seconds: Option<f64>,
+    pub cached_count: u32,
+    pub uncached_p50_seconds: Option<f64>,
     pub infra_failures: u32,
     pub code_failures: u32,
     pub evaluated_commits: u32,
@@ -341,6 +345,16 @@ fn non_negative_seconds(start: time::OffsetDateTime, end: time::OffsetDateTime) 
     if raw.is_finite() && raw > 0.0 { raw } else { 0.0 }
 }
 
+pub(crate) fn is_cached(job: &database::queries::performance::PerformanceJob) -> bool {
+    let (Some(started_at), Some(finished_at)) = (job.started_at, job.finished_at) else {
+        return false;
+    };
+    job.kind == database::types::JobKind::NixBuild
+        && job.state == database::types::JobState::Succeeded
+        && (job.output_existed
+            || non_negative_seconds(started_at, finished_at) < NO_WORK_SECONDS_MAX)
+}
+
 fn build_day_keys(start: time::OffsetDateTime, end: time::OffsetDateTime) -> Vec<time::Date> {
     assert!(end >= start);
     let first = start.date();
@@ -384,71 +398,107 @@ fn interval_overlap_seconds(
     non_negative_seconds(start, end)
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ComparableJobs<'a> {
+    check_name: &'a str,
+    head_sha: &'a str,
+    trigger_event: database::types::RunTriggerEvent,
+    base_sha: Option<&'a str>,
+}
+
+struct DatedOutcome {
+    class: JobOutcomeClass,
+    at: time::OffsetDateTime,
+    job_id: database::types::JobId,
+}
+
+fn attempt_outcomes(
+    job: &database::queries::performance::PerformanceJob,
+) -> impl Iterator<Item = DatedOutcome> {
+    let latest = DatedOutcome {
+        class: classify_job_outcome(job.state, job.summary_markdown.as_deref()),
+        at: job.finished_at.unwrap_or(job.created_at),
+        job_id: job.id,
+    };
+    job.earlier_attempts
+        .iter()
+        .map(|attempt| DatedOutcome {
+            class: classify_job_outcome(attempt.state, attempt.summary_markdown.as_deref()),
+            at: attempt.finished_at,
+            job_id: job.id,
+        })
+        .chain(std::iter::once(latest))
+}
+
+fn first_pass_after_code_failure(mut outcomes: Vec<DatedOutcome>) -> Option<time::OffsetDateTime> {
+    outcomes.sort_by_key(|outcome| (outcome.at, outcome.job_id));
+    outcomes
+        .iter()
+        .skip_while(|outcome| outcome.class != JobOutcomeClass::CodeFailure)
+        .find(|outcome| outcome.class == JobOutcomeClass::Succeeded)
+        .map(|outcome| outcome.at)
+}
+
 #[must_use]
 pub fn analyze_flaky_checks(
     jobs: &[database::queries::performance::PerformanceJob],
     day_keys: &[time::Date],
 ) -> FlakyAnalysis {
-    let mut by_pair: std::collections::BTreeMap<
-        (&str, &str),
-        Vec<&database::queries::performance::PerformanceJob>,
-    > = std::collections::BTreeMap::new();
+    let mut comparable: std::collections::BTreeMap<ComparableJobs<'_>, Vec<DatedOutcome>> =
+        std::collections::BTreeMap::new();
     let mut evaluated_on_day: std::collections::BTreeMap<
-        time::Date,
-        std::collections::BTreeSet<(&str, &str)>,
-    > = std::collections::BTreeMap::new();
-    let mut flaky_on_day: std::collections::BTreeMap<
         time::Date,
         std::collections::BTreeSet<(&str, &str)>,
     > = std::collections::BTreeMap::new();
 
     for job in jobs {
-        let class = classify_job_outcome(job.state, job.summary_markdown.as_deref());
-        if matches!(class, JobOutcomeClass::Pending | JobOutcomeClass::Cancelled) {
-            continue;
+        for outcome in attempt_outcomes(job) {
+            if matches!(outcome.class, JobOutcomeClass::Pending | JobOutcomeClass::Cancelled) {
+                continue;
+            }
+            evaluated_on_day
+                .entry(outcome.at.date())
+                .or_default()
+                .insert((job.name.as_str(), job.head_sha.as_str()));
+            comparable
+                .entry(ComparableJobs {
+                    check_name: job.name.as_str(),
+                    head_sha: job.head_sha.as_str(),
+                    trigger_event: job.trigger_event,
+                    base_sha: job.base_sha.as_ref().map(database::types::Commit::as_str),
+                })
+                .or_default()
+                .push(outcome);
         }
-        let key = (job.name.as_str(), job.head_sha.as_str());
-        by_pair.entry(key).or_default().push(job);
-        let day = job.finished_at.unwrap_or(job.created_at).date();
-        evaluated_on_day.entry(day).or_default().insert(key);
     }
 
+    let mut flaky_since: std::collections::BTreeMap<(&str, &str), Option<time::OffsetDateTime>> =
+        std::collections::BTreeMap::new();
+    for (key, outcomes) in comparable {
+        let passed_at = first_pass_after_code_failure(outcomes);
+        flaky_since
+            .entry((key.check_name, key.head_sha))
+            .and_modify(|since| *since = since.iter().copied().chain(passed_at).min())
+            .or_insert(passed_at);
+    }
+
+    let mut flaky_on_day: std::collections::BTreeMap<time::Date, u32> =
+        std::collections::BTreeMap::new();
     let mut per_check_evaluated: std::collections::BTreeMap<&str, u32> =
         std::collections::BTreeMap::new();
     let mut per_check_flaky: std::collections::BTreeMap<&str, u32> =
         std::collections::BTreeMap::new();
-    let mut total_evaluated_pairs: u32 = 0;
+    let total_evaluated_pairs = u32_count(flaky_since.len());
     let mut total_flaky_pairs: u32 = 0;
-
-    for ((check_name, head_sha), mut group) in by_pair {
-        group.sort_by_key(|job| (job.finished_at.unwrap_or(job.created_at), job.id));
-        total_evaluated_pairs = total_evaluated_pairs.saturating_add(1);
+    for ((check_name, _), since) in flaky_since {
         let evaluated_entry = per_check_evaluated.entry(check_name).or_insert(0);
         *evaluated_entry = evaluated_entry.saturating_add(1);
-
-        let mut saw_code_failure = false;
-        let mut flaky_pass_day: Option<time::Date> = None;
-        for job in group {
-            match classify_job_outcome(job.state, job.summary_markdown.as_deref()) {
-                JobOutcomeClass::CodeFailure => {
-                    saw_code_failure = true;
-                },
-                JobOutcomeClass::Succeeded if saw_code_failure => {
-                    if flaky_pass_day.is_none() {
-                        flaky_pass_day = Some(job.finished_at.unwrap_or(job.created_at).date());
-                    }
-                },
-                JobOutcomeClass::Succeeded
-                | JobOutcomeClass::InfrastructureFailure(_)
-                | JobOutcomeClass::Cancelled
-                | JobOutcomeClass::Pending => {},
-            }
-        }
-        if let Some(pass_day) = flaky_pass_day {
+        if let Some(since) = since {
             total_flaky_pairs = total_flaky_pairs.saturating_add(1);
             let flaky_entry = per_check_flaky.entry(check_name).or_insert(0);
             *flaky_entry = flaky_entry.saturating_add(1);
-            flaky_on_day.entry(pass_day).or_default().insert((check_name, head_sha));
+            let day_entry = flaky_on_day.entry(since.date()).or_insert(0);
+            *day_entry = day_entry.saturating_add(1);
         }
     }
 
@@ -476,7 +526,7 @@ pub fn analyze_flaky_checks(
         .iter()
         .map(|&date| {
             let evaluated = evaluated_on_day.get(&date).map_or(0, |set| u32_count(set.len()));
-            let flaky = flaky_on_day.get(&date).map_or(0, |set| u32_count(set.len()));
+            let flaky = flaky_on_day.get(&date).copied().unwrap_or(0);
             DailyFlakyPoint {
                 date,
                 evaluated_pairs: evaluated,
@@ -490,7 +540,7 @@ pub fn analyze_flaky_checks(
     FlakyAnalysis { by_check, daily, total_evaluated_pairs, total_flaky_pairs }
 }
 
-fn compute_queue_wait_samples(
+pub(crate) fn compute_queue_wait_samples(
     jobs: &[database::queries::performance::PerformanceJob],
 ) -> Vec<(time::Date, &database::queries::performance::PerformanceJob, f64)> {
     let mut finished_by_run_and_name: std::collections::BTreeMap<
@@ -511,14 +561,14 @@ fn compute_queue_wait_samples(
         let Some(started_at) = job.started_at else {
             continue;
         };
-        let mut ready_at = job.created_at;
-        for dep in job.depends_on.as_slice() {
-            if let Some(&dep_finished) = finished_by_run_and_name.get(&(job.run_id, dep.as_str()))
-                && dep_finished > ready_at
-            {
-                ready_at = dep_finished;
-            }
-        }
+        let Some(ready_at) =
+            job.depends_on.as_slice().iter().try_fold(job.created_at, |ready, dep| {
+                let finished = finished_by_run_and_name.get(&(job.run_id, dep.as_str()))?;
+                Some(ready.max(*finished))
+            })
+        else {
+            continue;
+        };
         let wait_secs = non_negative_seconds(ready_at, started_at);
         out.push((job.created_at.date(), job, wait_secs));
     }
@@ -735,6 +785,8 @@ pub fn compute_project_performance(
 
     let mut check_durations_all: std::collections::BTreeMap<&str, Vec<f64>> =
         std::collections::BTreeMap::new();
+    let mut uncached_durations: std::collections::BTreeMap<&str, Vec<f64>> =
+        std::collections::BTreeMap::new();
     let mut check_durations_by_day: std::collections::BTreeMap<
         &str,
         std::collections::BTreeMap<time::Date, Vec<f64>>,
@@ -762,6 +814,9 @@ pub fn compute_project_performance(
         {
             let secs = non_negative_seconds(started_at, finished_at);
             check_durations_all.entry(name).or_default().push(secs);
+            if !is_cached(job) {
+                uncached_durations.entry(name).or_default().push(secs);
+            }
             check_durations_by_day.entry(name).or_default().entry(day).or_default().push(secs);
         }
         match class {
@@ -810,11 +865,15 @@ pub fn compute_project_performance(
                 .collect();
             let (evaluated_commits, flaky_commits) =
                 flaky_by_check.get(check_name).copied().unwrap_or((0, 0));
+            let uncached = uncached_durations.get(check_name).map_or(&[][..], Vec::as_slice);
+            assert!(uncached.len() <= samples.len());
             CheckDurationSeries {
                 check_name: check_name.to_owned(),
                 sample_count: u32_count(samples.len()),
                 p50_seconds: percentile(&samples, 0.50),
                 p95_seconds: percentile(&samples, 0.95),
+                cached_count: u32_count(samples.len() - uncached.len()),
+                uncached_p50_seconds: percentile(uncached, 0.50),
                 infra_failures: check_infra_failures.get(check_name).copied().unwrap_or(0),
                 code_failures: check_code_failures.get(check_name).copied().unwrap_or(0),
                 evaluated_commits,
@@ -1167,7 +1226,13 @@ mod tests {
             id: database::types::JobId::try_from(id).unwrap(),
             run_id: database::types::RunId::try_from(run_id).unwrap(),
             head_sha: head_sha.parse().unwrap(),
+            trigger_event: database::types::RunTriggerEvent::Push,
+            base_sha: None,
+            earlier_attempts: Vec::new(),
+            run_state: database::types::RunState::Succeeded,
             name: database::types::JobName::try_from(name).unwrap(),
+            kind: database::types::JobKind::NixBuild,
+            output_existed: false,
             depends_on: database::types::ci::JobDependencies::empty(),
             state,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
@@ -1178,6 +1243,55 @@ mod tests {
             started_at,
             finished_at,
         }
+    }
+
+    #[test]
+    fn only_successful_nix_builds_without_work_count_as_cached() {
+        let build = |output_existed, seconds| {
+            let at = time::OffsetDateTime::UNIX_EPOCH;
+            let mut job = sample_job(
+                1,
+                1,
+                "1111111111111111111111111111111111111111",
+                "package",
+                database::types::JobState::Succeeded,
+                None,
+                at,
+                Some(at),
+                Some(at + time::Duration::seconds(seconds)),
+            );
+            job.output_existed = output_existed;
+            job
+        };
+        assert!(super::is_cached(&build(true, 30)));
+        assert!(super::is_cached(&build(false, 0)));
+        assert!(!super::is_cached(&build(false, 1)));
+        let mut failed = build(true, 0);
+        failed.state = database::types::JobState::Failed;
+        assert!(!super::is_cached(&failed));
+        let mut step = build(false, 0);
+        step.kind = database::types::JobKind::Step;
+        assert!(!super::is_cached(&step));
+    }
+
+    #[test]
+    fn queue_wait_excludes_jobs_missing_dependency_timings() {
+        let at = time::OffsetDateTime::UNIX_EPOCH;
+        let mut job = sample_job(
+            1,
+            1,
+            "1111111111111111111111111111111111111111",
+            "test",
+            database::types::JobState::Succeeded,
+            None,
+            at,
+            Some(at + time::Duration::minutes(10)),
+            Some(at + time::Duration::minutes(11)),
+        );
+        job.depends_on =
+            database::types::ci::JobDependencies::parse(vec!["build".to_owned()], &job.name)
+                .unwrap();
+        assert_eq!(super::compute_queue_wait_samples(&[job]), Vec::new());
     }
 
     #[test]
@@ -1370,6 +1484,104 @@ mod tests {
         assert_eq!(analysis.daily.len(), 1);
         assert_eq!(analysis.daily[0].flaky_pairs, 1);
         assert_eq!(analysis.daily[0].evaluated_pairs, 4);
+    }
+
+    #[test]
+    fn flaky_check_compares_only_the_same_commit_event_and_base() {
+        let failed = database::types::JobState::Failed;
+        let passed = database::types::JobState::Succeeded;
+        let lost = database::types::JobState::WorkerLost;
+        let push = database::types::RunTriggerEvent::Push;
+        let pull = database::types::RunTriggerEvent::PullRequest;
+
+        let at = time::OffsetDateTime::from_unix_timestamp(1_797_200_000).unwrap();
+        let day = [at.date()];
+        let job = |minutes: i64, state, trigger_event, base: Option<char>| {
+            let finished_at = at + time::Duration::minutes(minutes);
+            let mut job = sample_job(
+                minutes,
+                minutes,
+                "1111111111111111111111111111111111111111",
+                "lint",
+                state,
+                None,
+                finished_at,
+                Some(finished_at),
+                Some(finished_at),
+            );
+            job.trigger_event = trigger_event;
+            job.base_sha = base.map(|digit| digit.to_string().repeat(40).parse().unwrap());
+            job
+        };
+        let attempt = |minutes: i64, state| database::queries::performance::AttemptOutcome {
+            state,
+            summary_markdown: None,
+            finished_at: at + time::Duration::minutes(minutes),
+        };
+        let retried = |earlier: Vec<_>, latest| {
+            let mut job = job(9, latest, push, None);
+            job.earlier_attempts = earlier;
+            vec![job]
+        };
+        let cases = [
+            (
+                "push without a base, then pull request",
+                vec![job(1, failed, push, None), job(2, passed, pull, Some('a'))],
+                0,
+            ),
+            (
+                "push and pull request with one base",
+                vec![job(1, failed, push, Some('a')), job(2, passed, pull, Some('a'))],
+                0,
+            ),
+            (
+                "same event, different bases",
+                vec![job(1, failed, pull, Some('a')), job(2, passed, pull, Some('b'))],
+                0,
+            ),
+            (
+                "same event, base appears later",
+                vec![job(1, failed, push, None), job(2, passed, push, Some('a'))],
+                0,
+            ),
+            (
+                "same event and base",
+                vec![job(1, failed, pull, Some('a')), job(2, passed, pull, Some('a'))],
+                1,
+            ),
+            (
+                "same event without bases",
+                vec![job(1, failed, push, None), job(2, passed, push, None)],
+                1,
+            ),
+            (
+                "flaky for both events counts its commit once",
+                vec![
+                    job(1, failed, push, None),
+                    job(2, passed, push, None),
+                    job(3, failed, pull, Some('a')),
+                    job(4, passed, pull, Some('a')),
+                ],
+                1,
+            ),
+            ("failed attempt, then pass", retried(vec![attempt(1, failed)], passed), 1),
+            ("passed attempt, then failure", retried(vec![attempt(1, passed)], failed), 0),
+            ("lost worker, then pass", retried(vec![attempt(1, lost)], passed), 0),
+            (
+                "failed and passed attempts, then failure",
+                retried(vec![attempt(1, failed), attempt(2, passed)], failed),
+                1,
+            ),
+        ];
+        for (name, jobs, flaky) in cases {
+            let analysis = crate::performance::analyze_flaky_checks(&jobs, &day);
+            assert_eq!(analysis.total_evaluated_pairs, 1, "{name}");
+            assert_eq!(analysis.total_flaky_pairs, flaky, "{name}");
+            assert_eq!(analysis.by_check[0].evaluated_commits, 1, "{name}");
+            assert_eq!(analysis.by_check[0].flaky_commits, flaky, "{name}");
+            assert_eq!(analysis.daily[0].evaluated_pairs, 1, "{name}");
+            assert_eq!(analysis.daily[0].flaky_pairs, flaky, "{name}");
+        }
     }
 
     #[test]

@@ -16,6 +16,7 @@ pub enum UploadJobArtifactOutcome {
     StaleLease,
     Conflict,
     TooManyArtifacts,
+    OutsideLeasedAttempt,
     PayloadTooLarge,
     SizeMismatch,
     DigestMismatch,
@@ -676,16 +677,26 @@ pub async fn record_job_artifact_for_lease(
             return Ok(UploadJobArtifactOutcome::DigestMismatch);
         }
     }
+    let junit_report = payload
+        .as_deref()
+        .filter(|_| input.kind == database::types::ArtifactKind::JunitReport)
+        .map(|bytes| crate::junit::parse_junit_artifact(&input.relative_path, bytes));
     let outcome = pool
         .write(async move |connection| {
-            database::queries::runs::record_job_artifact_for_lease(
+            let outcome = database::queries::runs::record_job_artifact_for_lease(
                 connection,
                 worker_id,
                 lease_id,
                 &input,
                 payload.as_deref(),
             )
-            .await
+            .await?;
+            if let database::queries::runs::RecordJobArtifactOutcome::Created(row) = &outcome
+                && let Some(report) = &junit_report
+            {
+                crate::junit::merge_leased_job_test_report(connection, row, report.clone()).await?;
+            }
+            Ok(outcome)
         })
         .await?;
     Ok(match outcome {
@@ -703,6 +714,9 @@ pub async fn record_job_artifact_for_lease(
         },
         database::queries::runs::RecordJobArtifactOutcome::TooManyArtifacts => {
             UploadJobArtifactOutcome::TooManyArtifacts
+        },
+        database::queries::runs::RecordJobArtifactOutcome::OutsideLeasedAttempt => {
+            UploadJobArtifactOutcome::OutsideLeasedAttempt
         },
     })
 }
@@ -725,4 +739,98 @@ pub async fn get_artifact_payload(
         })
     })
     .await
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListUpstreamStepArtifactsOutcome {
+    Listed {
+        job_name: database::types::JobName,
+        artifacts: Vec<database::queries::runs::JobArtifactRow>,
+    },
+    StaleLease,
+    NotInDependsOn,
+    UpstreamJobNotFound,
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetUpstreamStepArtifactPayloadOutcome {
+    Found {
+        job_name: database::types::JobName,
+        artifact: Box<database::queries::runs::JobArtifactRow>,
+        payload: Option<Vec<u8>>,
+    },
+    StaleLease,
+    NotFound,
+}
+
+pub async fn list_upstream_step_artifacts_for_lease(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    lease_id: database::types::LeaseId,
+    job_id: database::types::JobId,
+    upstream_job_name: database::types::JobName,
+) -> Result<ListUpstreamStepArtifactsOutcome, database::Error> {
+    let outcome = pool
+        .read(async move |connection| {
+            database::queries::runs::list_upstream_step_artifacts_for_lease(
+                connection,
+                worker_id,
+                lease_id,
+                job_id,
+                &upstream_job_name,
+            )
+            .await
+        })
+        .await?;
+    Ok(match outcome {
+        database::queries::runs::ListUpstreamStepArtifactsOutcome::Listed {
+            job_name,
+            artifacts,
+        } => ListUpstreamStepArtifactsOutcome::Listed { job_name, artifacts },
+        database::queries::runs::ListUpstreamStepArtifactsOutcome::StaleLease => {
+            ListUpstreamStepArtifactsOutcome::StaleLease
+        },
+        database::queries::runs::ListUpstreamStepArtifactsOutcome::NotInDependsOn => {
+            ListUpstreamStepArtifactsOutcome::NotInDependsOn
+        },
+        database::queries::runs::ListUpstreamStepArtifactsOutcome::UpstreamJobNotFound => {
+            ListUpstreamStepArtifactsOutcome::UpstreamJobNotFound
+        },
+    })
+}
+
+pub async fn get_upstream_step_artifact_payload_for_lease(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    lease_id: database::types::LeaseId,
+    job_id: database::types::JobId,
+    artifact_public_id: database::types::Uuidv7,
+) -> Result<GetUpstreamStepArtifactPayloadOutcome, database::Error> {
+    let outcome = pool
+        .read(async move |connection| {
+            database::queries::runs::get_upstream_step_artifact_payload_for_lease(
+                connection,
+                worker_id,
+                lease_id,
+                job_id,
+                artifact_public_id,
+            )
+            .await
+        })
+        .await?;
+    Ok(match outcome {
+        database::queries::runs::GetUpstreamStepArtifactPayloadOutcome::Found {
+            job_name,
+            artifact,
+            payload,
+        } => GetUpstreamStepArtifactPayloadOutcome::Found { job_name, artifact, payload },
+        database::queries::runs::GetUpstreamStepArtifactPayloadOutcome::StaleLease => {
+            GetUpstreamStepArtifactPayloadOutcome::StaleLease
+        },
+        database::queries::runs::GetUpstreamStepArtifactPayloadOutcome::NotFound => {
+            GetUpstreamStepArtifactPayloadOutcome::NotFound
+        },
+    })
 }

@@ -82,6 +82,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             active_jobs: 0,
             blocked_ci_slots: 0,
             blocked_ci_slots_by: None,
+            rooted_run_ids: Vec::new(),
         })
         .await
         .unwrap_err();
@@ -106,6 +107,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 active_jobs: 0,
                 blocked_ci_slots: 0,
                 blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
             },
             &bearer,
         ))
@@ -263,6 +265,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 stream: Some(crate::proto::job_log_stream_input::Stream::Stdout(())),
             }),
             data: b"evaluating flake\n".to_vec(),
+            position: None,
         },
         crate::proto::StreamLogsRequest {
             job_id: eval_job.id,
@@ -271,6 +274,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 stream: Some(crate::proto::job_log_stream_input::Stream::Stderr(())),
             }),
             data: baseline.as_bytes().to_vec(),
+            position: None,
         },
         crate::proto::StreamLogsRequest {
             job_id: eval_job.id,
@@ -279,6 +283,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 stream: Some(crate::proto::job_log_stream_input::Stream::System(())),
             }),
             data: b"done\n".to_vec(),
+            position: None,
         },
     ]);
     let streamed =
@@ -407,6 +412,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                     stream: Some(crate::proto::job_log_stream_input::Stream::Stderr(())),
                 }),
                 data: output.as_bytes().to_vec(),
+                position: None,
             }]),
             &bearer,
         ))
@@ -414,6 +420,32 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .unwrap()
         .into_inner();
     assert_eq!(logged.chunks_accepted, 1);
+    let junit_xml = b"<testsuite name=\"lib\"><testcase name=\"slow_on_pr\"/></testsuite>".to_vec();
+    let junit_metadata = crate::proto::UploadJobArtifactMetadata {
+        job_id,
+        lease_id,
+        kind: Some(crate::proto::ArtifactKindInput {
+            kind: Some(crate::proto::artifact_kind_input::Kind::JunitReport(())),
+        }),
+        relative_path: "junit/attempt-1/junit.xml".to_owned(),
+        size_bytes: u64::try_from(junit_xml.len()).unwrap(),
+        sha256: <sha2::Sha256 as sha2::Digest>::digest(&junit_xml).to_vec(),
+        metadata_json: "{}".to_owned(),
+        has_payload: true,
+    };
+    worker_client
+        .upload_job_artifact(bearer_request(
+            tokio_stream::iter(
+                [
+                    crate::proto::upload_job_artifact_request::Payload::Metadata(junit_metadata),
+                    crate::proto::upload_job_artifact_request::Payload::Chunk(junit_xml),
+                ]
+                .map(|payload| crate::proto::UploadJobArtifactRequest { payload: Some(payload) }),
+            ),
+            &bearer,
+        ))
+        .await
+        .unwrap();
     let finished = worker_client
         .complete_job(bearer_request(
             crate::proto::CompleteJobRequest {
@@ -442,6 +474,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     assert_eq!(suite.slowest[1].main_ms, Some(1000));
     assert_eq!(suite.last.as_ref().unwrap().name, "lib other");
     assert_eq!(suite.last.as_ref().unwrap().alone_ms, None);
+    assert_eq!(report.junit.unwrap().passed, 1);
 
     control
         .revoke_worker(crate::proto::RevokeWorkerRequest { worker_id: worker.id })
@@ -466,6 +499,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                 active_jobs: 0,
                 blocked_ci_slots: 0,
                 blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
             },
             &bearer,
         ))
@@ -1253,6 +1287,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
 
     let listed = control
         .list_insights(crate::proto::ListInsightsRequest {
+            focus_id: None,
             project_id: Some(project.id),
             limit: Some(50),
             signal_kind: None,
@@ -1296,6 +1331,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
 
     let listed_after = control
         .list_insights(crate::proto::ListInsightsRequest {
+            focus_id: None,
             project_id: Some(project.id),
             limit: Some(50),
             signal_kind: None,
@@ -1399,6 +1435,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
 
     let listed_default = control
         .list_insights(crate::proto::ListInsightsRequest {
+            focus_id: None,
             project_id: Some(project.id),
             limit: Some(50),
             signal_kind: None,
@@ -1411,6 +1448,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
 
     let listed_with_dismissed = control
         .list_insights(crate::proto::ListInsightsRequest {
+            focus_id: Some(created.id),
             project_id: Some(project.id),
             limit: Some(50),
             signal_kind: Some(i32::from(crate::proto::InsightSignalKind::Ci)),
@@ -1423,6 +1461,7 @@ async fn control_grpc_returns_project_performance_and_insights() {
 
     let bad_signal = control
         .list_insights(crate::proto::ListInsightsRequest {
+            focus_id: None,
             project_id: Some(project.id),
             limit: Some(50),
             signal_kind: Some(i32::from(crate::proto::InsightSignalKind::Unspecified)),
@@ -2269,6 +2308,24 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .assignment
         .unwrap();
     let eval_job = leased.job.unwrap();
+    let worker = paired.worker.unwrap();
+    let mut root_client = worker_client.clone();
+    let mut released = async || {
+        let request = crate::proto::HeartbeatRequest {
+            hardware: worker.hardware,
+            capabilities: worker.capabilities,
+            accepting_work: true,
+            rooted_run_ids: vec![run_id],
+            ..Default::default()
+        };
+        root_client
+            .heartbeat(bearer_request(request, &bearer))
+            .await
+            .unwrap()
+            .into_inner()
+            .release_rooted_run_ids
+    };
+    assert_eq!(released().await, Vec::<i64>::new());
     drop(
         worker_client
             .complete_job(bearer_request(
@@ -2286,6 +2343,8 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
             .await
             .unwrap(),
     );
+
+    assert_eq!(released().await, [run_id]);
 
     let (pg_client, pg_conn) =
         tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
@@ -2474,6 +2533,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 active_jobs: 1,
                 blocked_ci_slots,
                 blocked_ci_slots_by: blocked_ci_slots_by.map(str::to_owned),
+                rooted_run_ids: Vec::new(),
             },
             &bearer,
         )

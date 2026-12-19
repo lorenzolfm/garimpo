@@ -92,7 +92,7 @@ impl ControlGrpc {
             &request.plaintext_value,
         )
         .await
-        .map_err(|error| secret_feature_status(&error))?;
+        .map_err(|error| secret_feature_status(&error, crate::grpc::database_status))?;
         match outcome {
             database::queries::ci_projects::UpsertProjectSecretOutcome::Upserted(meta) => {
                 Ok(proto_secret_meta(&meta))
@@ -301,7 +301,9 @@ fn parse_limit(
         .ok_or_else(|| tonic::Status::invalid_argument(format!("limit must be in 1..={max}")))
 }
 
-fn extract_bearer_token(metadata: &tonic::metadata::MetadataMap) -> Result<&str, tonic::Status> {
+pub(super) fn extract_bearer_token(
+    metadata: &tonic::metadata::MetadataMap,
+) -> Result<&str, tonic::Status> {
     let header = metadata
         .get("authorization")
         .ok_or_else(|| tonic::Status::unauthenticated("missing authorization header"))?;
@@ -320,11 +322,12 @@ fn extract_bearer_token(metadata: &tonic::metadata::MetadataMap) -> Result<&str,
 async fn authenticate_worker(
     pool: &database::Pool,
     metadata: &tonic::metadata::MetadataMap,
+    database_status: fn(&database::Error) -> tonic::Status,
 ) -> Result<database::queries::ci_workers::Worker, tonic::Status> {
     let token = extract_bearer_token(metadata)?;
     match features::ci_workers::authenticate_worker(pool, token)
         .await
-        .map_err(|error| crate::grpc::database_status(&error))?
+        .map_err(|error| database_status(&error))?
     {
         features::ci_workers::AuthenticateWorkerOutcome::Authenticated(worker) => Ok(worker),
         features::ci_workers::AuthenticateWorkerOutcome::Unauthenticated => {
@@ -343,9 +346,12 @@ fn worker_feature_status(error: &features::ci_workers::Error) -> tonic::Status {
     }
 }
 
-fn secret_feature_status(error: &features::ci_projects::SecretError) -> tonic::Status {
+fn secret_feature_status(
+    error: &features::ci_projects::SecretError,
+    database_status: fn(&database::Error) -> tonic::Status,
+) -> tonic::Status {
     match error {
-        features::ci_projects::SecretError::Database(error) => crate::grpc::database_status(error),
+        features::ci_projects::SecretError::Database(error) => database_status(error),
         features::ci_projects::SecretError::Seal(seal::SealError::Empty) => {
             tonic::Status::invalid_argument("plaintext_value must not be empty")
         },
@@ -486,6 +492,32 @@ fn parse_log_stream(
         },
         crate::grpc::whole::public::job_log_stream_input::Stream::System(()) => {
             database::types::JobLogStream::System
+        },
+    }
+}
+
+fn parse_log_position(
+    position: &crate::grpc::whole::public::LogPosition,
+) -> Result<database::queries::ci_runs::LogPosition, tonic::Status> {
+    database::queries::ci_runs::LogPosition::try_new(position.offset, position.lost_before)
+        .ok_or_else(|| {
+            tonic::Status::invalid_argument(
+                "position.lost_before must not exceed position.offset, which must be below 2^62",
+            )
+        })
+}
+
+fn log_position_refused(refusal: database::queries::ci_runs::LogPositionRefusal) -> tonic::Status {
+    match refusal {
+        database::queries::ci_runs::LogPositionRefusal::Gap { offset, stored_end } => {
+            tonic::Status::out_of_range(format!(
+                "a log chunk at offset {offset} leaves an undeclared gap after {stored_end}"
+            ))
+        },
+        database::queries::ci_runs::LogPositionRefusal::Overlap { offset, stored_end } => {
+            tonic::Status::already_exists(format!(
+                "a log chunk at offset {offset} differs from the log stored up to {stored_end}"
+            ))
         },
     }
 }
@@ -660,7 +692,20 @@ fn proto_project(
         mode: mode.into(),
         cache_name: project.cache_name.as_ref().map(|name| name.as_str().to_owned()),
         default_branch: (*project.default_branch).to_owned(),
+        config_sync_error: None,
+        config_sync_error_at: None,
     }
+}
+
+fn proto_listed_project(
+    listed: &database::queries::ci_projects::ListedProject,
+) -> crate::proto::Project {
+    let mut project = proto_project(&listed.project, listed.last_run_has_x86_64_linux_checks);
+    if let Some(error) = &listed.config_sync_error {
+        project.config_sync_error = Some(error.message.clone());
+        project.config_sync_error_at = Some(crate::grpc::timestamp(error.at));
+    }
+    project
 }
 
 fn proto_secret_meta(
@@ -684,15 +729,21 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         database::types::RunTriggerEvent::Schedule => crate::proto::RunTriggerEvent::Schedule,
         database::types::RunTriggerEvent::Idle => crate::proto::RunTriggerEvent::Idle,
     };
-    let (state, cancel_reason, started_at, finished_at) = match run.lifecycle {
+    let (state, cancel_reason, superseded_by_run_id, started_at, finished_at) = match run.lifecycle
+    {
         database::queries::ci_runs::RunLifecycle::Pending => {
-            (crate::proto::RunState::Pending, None, None, None)
+            (crate::proto::RunState::Pending, None, None, None, None)
         },
-        database::queries::ci_runs::RunLifecycle::Running { started_at } => {
-            (crate::proto::RunState::Running, None, Some(crate::grpc::timestamp(started_at)), None)
-        },
+        database::queries::ci_runs::RunLifecycle::Running { started_at } => (
+            crate::proto::RunState::Running,
+            None,
+            None,
+            Some(crate::grpc::timestamp(started_at)),
+            None,
+        ),
         database::queries::ci_runs::RunLifecycle::Succeeded { started_at, finished_at } => (
             crate::proto::RunState::Succeeded,
+            None,
             None,
             Some(crate::grpc::timestamp(started_at)),
             Some(crate::grpc::timestamp(finished_at)),
@@ -700,27 +751,29 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at } => (
             crate::proto::RunState::Failed,
             None,
+            None,
             Some(crate::grpc::timestamp(started_at)),
             Some(crate::grpc::timestamp(finished_at)),
         ),
         database::queries::ci_runs::RunLifecycle::Cancelled { started_at, finished_at, reason } => {
-            let reason = match reason {
+            let (reason, superseded_by_run_id) = match reason {
                 database::queries::ci_runs::RunCancellation::UserRequested => {
-                    crate::proto::RunCancelReason::UserRequested
+                    (crate::proto::RunCancelReason::UserRequested, None)
                 },
-                database::queries::ci_runs::RunCancellation::Superseded { .. } => {
-                    crate::proto::RunCancelReason::Superseded
+                database::queries::ci_runs::RunCancellation::Superseded { by_run_id } => {
+                    (crate::proto::RunCancelReason::Superseded, by_run_id.map(|id| *id))
                 },
                 database::queries::ci_runs::RunCancellation::Timeout => {
-                    crate::proto::RunCancelReason::Timeout
+                    (crate::proto::RunCancelReason::Timeout, None)
                 },
                 database::queries::ci_runs::RunCancellation::Untrusted => {
-                    crate::proto::RunCancelReason::Untrusted
+                    (crate::proto::RunCancelReason::Untrusted, None)
                 },
             };
             (
                 crate::proto::RunState::Cancelled,
                 Some(reason.into()),
+                superseded_by_run_id,
                 started_at.map(crate::grpc::timestamp),
                 Some(crate::grpc::timestamp(finished_at)),
             )
@@ -745,12 +798,14 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         .into(),
         state: state.into(),
         cancel_reason,
+        superseded_by_run_id,
         version: *run.version,
         created_at: Some(crate::grpc::timestamp(run.created_at)),
         started_at,
         finished_at,
         updated_at: Some(crate::grpc::timestamp(run.updated_at)),
         root_flake_has_x86_64_linux_checks: run.root_flake_has_x86_64_linux_checks,
+        public_id: Some(run.public_id.to_string()),
     }
 }
 
@@ -1064,6 +1119,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const QUERY_MISSING_PATHS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const UPLOAD_NAR_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const UPLOAD_JOB_ARTIFACT_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LIST_UPSTREAM_ARTIFACTS_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const GET_UPSTREAM_ARTIFACT_TRANSACTIONS: database::Budget = database::Budget::of(2);
+
+    type GetUpstreamArtifactStream = UpstreamArtifactPayloadStream;
 
     async fn pair(
         &self,
@@ -1129,7 +1188,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::HeartbeatRequest>,
     ) -> Result<tonic::Response<crate::proto::HeartbeatResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let blocked_ci_slots =
             parse_blocked_ci_slots(request.blocked_ci_slots, request.blocked_ci_slots_by)?;
@@ -1143,16 +1207,28 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         );
         let hardware = parse_hardware(&request.hardware)?;
         let capabilities = parse_capabilities(&request.capabilities)?;
-        let outcome = features::ci_workers::heartbeat(
+        if request.rooted_run_ids.len() > usize::from(u16::MAX) {
+            return Err(tonic::Status::invalid_argument("too many rooted runs"));
+        }
+        let rooted_runs = request
+            .rooted_run_ids
+            .into_iter()
+            .map(|id| {
+                database::types::RunId::try_from(id)
+                    .map_err(|_| tonic::Status::invalid_argument("invalid rooted run id"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (outcome, release) = features::ci_workers::heartbeat(
             &self.state.database,
             worker.id,
             hardware,
             capabilities,
             request.accepting_work,
             blocked_ci_slots,
+            rooted_runs,
         )
         .await
-        .map_err(|error| crate::grpc::database_status(&error))?;
+        .map_err(|error| crate::grpc::retried_database_status(&error))?;
         match outcome {
             database::queries::ci_workers::HeartbeatOutcome::Recorded(worker) => {
                 let drain_requested = matches!(
@@ -1160,6 +1236,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     database::queries::ci_workers::WorkerLifecycle::Draining { .. }
                 );
                 Ok(tonic::Response::new(crate::proto::HeartbeatResponse {
+                    release_rooted_run_ids: release.into_iter().map(|id| *id).collect(),
                     worker: Some(proto_worker(&worker)),
                     drain_requested,
                 }))
@@ -1175,7 +1252,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::LeaseJobRequest>,
     ) -> Result<tonic::Response<crate::proto::LeaseJobResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let span = tracing::info_span!(
             "lease_job",
             worker_id = *worker.id,
@@ -1198,7 +1280,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 lease_ttl,
             )
             .await
-            .map_err(|error| secret_feature_status(&error))?;
+            .map_err(|error| secret_feature_status(&error, crate::grpc::retried_database_status))?;
             let assignment = match outcome {
                 features::ci_runs::LeaseAssignmentOutcome::Assigned {
                     leased,
@@ -1334,6 +1416,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     Some(crate::proto::LeasedJobAssignment {
                         cache_substituter,
                         cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
+                        log_positions: true,
                         job: Some(proto_job(&leased.job)),
                         run: Some(proto_run(&leased.run)),
                         lease_id: leased.lease_id.get(),
@@ -1364,7 +1447,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::RenewLeaseRequest>,
     ) -> Result<tonic::Response<crate::proto::RenewLeaseResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
@@ -1393,7 +1481,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 request.mark_running,
             )
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
+            .map_err(|error| crate::grpc::retried_database_status(&error))?;
             match outcome {
                 database::queries::ci_runs::RenewLeaseOutcome::Renewed {
                     lease_expires_at, ..
@@ -1420,7 +1508,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ReleaseLeaseRequest>,
     ) -> Result<tonic::Response<crate::proto::ReleaseLeaseResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
@@ -1441,7 +1534,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 lease_id,
             )
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?
+            .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
                 database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run }
                 | database::queries::ci_runs::ReleaseLeaseOutcome::WorkerLost {
@@ -1463,7 +1556,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::WholeStream<crate::proto::StreamLogsRequest>>,
     ) -> Result<tonic::Response<crate::proto::StreamLogsResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let span = tracing::info_span!(
             "stream_logs",
             worker_id = *worker.id,
@@ -1504,7 +1602,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 let log_stream = parse_log_stream(&chunk.stream);
                 let data = database::types::ci::JobLogChunkData::try_new(chunk.data)
                     .map_err(|error| tonic::Status::invalid_argument(format!("data: {error}")))?;
-                batch.push(database::queries::ci_runs::LogChunkInput { stream: log_stream, data });
+                let position = chunk.position.as_ref().map(parse_log_position).transpose()?;
+                batch.push(database::queries::ci_runs::LogChunkInput {
+                    stream: log_stream,
+                    data,
+                    position,
+                });
                 chunks_received += 1;
                 if batch.len() == batch_max {
                     let outcome = features::ci_runs::append_log_chunks(
@@ -1515,7 +1618,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         &batch,
                     )
                     .await
-                    .map_err(|error| crate::grpc::database_status(&error))?;
+                    .map_err(|error| crate::grpc::retried_database_status(&error))?;
                     batch.clear();
                     match outcome {
                         database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
@@ -1527,6 +1630,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                                 truncated = true;
                                 break;
                             }
+                        },
+                        database::queries::ci_runs::AppendLogChunksOutcome::Refused(refusal) => {
+                            return Err(log_position_refused(refusal));
                         },
                         database::queries::ci_runs::AppendLogChunksOutcome::StaleLease => {
                             return Err(tonic::Status::failed_precondition(
@@ -1548,7 +1654,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     &batch,
                 )
                 .await
-                .map_err(|error| crate::grpc::database_status(&error))?
+                .map_err(|error| crate::grpc::retried_database_status(&error))?
                 {
                     database::queries::ci_runs::AppendLogChunksOutcome::Appended(appended) => {
                         chunks_accepted += appended.chunks_accepted;
@@ -1556,6 +1662,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         total_bytes = u32::try_from(*appended.total_bytes)
                             .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"));
                         truncated = appended.truncated;
+                    },
+                    database::queries::ci_runs::AppendLogChunksOutcome::Refused(refusal) => {
+                        return Err(log_position_refused(refusal));
                     },
                     database::queries::ci_runs::AppendLogChunksOutcome::StaleLease => {
                         return Err(tonic::Status::failed_precondition(
@@ -1579,7 +1688,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ReportEvalJobsRequest>,
     ) -> Result<tonic::Response<crate::proto::ReportEvalJobsResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let eval_job_id = database::types::JobId::try_from(request.eval_job_id)
             .map_err(|_| tonic::Status::invalid_argument("eval_job_id must be positive"))?;
@@ -1602,7 +1716,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 &new_jobs,
             )
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?
+            .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
                 database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs, .. }
                 | database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported {
@@ -1629,7 +1743,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::CompleteJobRequest>,
     ) -> Result<tonic::Response<crate::proto::CompleteJobResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
@@ -1730,7 +1849,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 root_flake_has_x86_64_linux_checks,
             )
             .await
-            .map_err(|error| crate::grpc::database_status(&error))?
+            .map_err(|error| crate::grpc::retried_database_status(&error))?
             {
                 database::queries::ci_runs::CompleteJobOutcome::Completed { job, run, .. }
                 | database::queries::ci_runs::CompleteJobOutcome::Requeued { job, run }
@@ -1756,7 +1875,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ReportRunFlakeChecksRequest>,
     ) -> Result<tonic::Response<crate::proto::ReportRunFlakeChecksResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let request = request.into_inner();
         let job_id = database::types::JobId::try_from(request.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
@@ -1783,7 +1907,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::QueryMissingPathsRequest>,
     ) -> Result<tonic::Response<crate::proto::QueryMissingPathsResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::database_status,
+        )
+        .await?;
         if self.state.nar_writer.is_none() {
             return Err(tonic::Status::failed_precondition(
                 "binary cache storage is not configured on this server",
@@ -1846,7 +1975,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::WholeStream<crate::proto::UploadNarRequest>>,
     ) -> Result<tonic::Response<crate::proto::UploadNarResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::database_status,
+        )
+        .await?;
         let Some(nar_writer) = self.state.nar_writer.as_ref().map(std::sync::Arc::clone) else {
             return Err(tonic::Status::failed_precondition(
                 "binary cache storage is not configured on this server",
@@ -2155,7 +2289,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             crate::grpc::whole::WholeStream<crate::proto::UploadJobArtifactRequest>,
         >,
     ) -> Result<tonic::Response<crate::proto::UploadJobArtifactResponse>, tonic::Status> {
-        let worker = authenticate_worker(&self.state.database, request.metadata()).await?;
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
         let deadline = tokio::time::Instant::now() + UPLOAD_ARTIFACT_TIMEOUT;
         let mut stream = request.into_inner();
         let first_message = tokio::time::timeout_at(deadline, stream.message())
@@ -2185,7 +2324,16 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             crate::grpc::whole::public::artifact_kind_input::Kind::MutationReport(()) => {
                 database::types::ArtifactKind::MutationReport
             },
+            crate::grpc::whole::public::artifact_kind_input::Kind::JunitReport(()) => {
+                database::types::ArtifactKind::JunitReport
+            },
+            crate::grpc::whole::public::artifact_kind_input::Kind::StepArtifact(()) => {
+                database::types::ArtifactKind::StepArtifact
+            },
         };
+        if kind == database::types::ArtifactKind::StepArtifact && !meta.has_payload {
+            return Err(tonic::Status::invalid_argument("a step artifact must have a payload"));
+        }
         let relative_path = meta
             .relative_path
             .parse::<database::types::ArtifactRelativePath>()
@@ -2317,6 +2465,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             features::runs::UploadJobArtifactOutcome::TooManyArtifacts => {
                 Err(tonic::Status::resource_exhausted("job artifact count exceeds limit"))
             },
+            features::runs::UploadJobArtifactOutcome::OutsideLeasedAttempt => {
+                Err(tonic::Status::invalid_argument(
+                    "a step artifact path must start with step-artifacts/attempt-<attempt>/",
+                ))
+            },
             features::runs::UploadJobArtifactOutcome::PayloadTooLarge => {
                 Err(tonic::Status::resource_exhausted("artifact payload exceeds size limit"))
             },
@@ -2327,6 +2480,160 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 Err(tonic::Status::invalid_argument("artifact payload SHA-256 mismatch"))
             },
         }
+    }
+
+    async fn list_upstream_artifacts(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListUpstreamArtifactsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListUpstreamArtifactsResponse>, tonic::Status> {
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
+        let req = request.into_inner();
+        let job_id = database::types::JobId::try_from(req.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let lease_id = database::types::LeaseId::try_from(req.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+        let upstream_job_name =
+            database::types::JobName::try_from(req.upstream_job_name).map_err(|error| {
+                tonic::Status::invalid_argument(format!("upstream_job_name: {error}"))
+            })?;
+        match features::runs::list_upstream_step_artifacts_for_lease(
+            &self.state.database,
+            worker.id,
+            lease_id,
+            job_id,
+            upstream_job_name,
+        )
+        .await
+        .map_err(|error| crate::grpc::retried_database_status(&error))?
+        {
+            features::runs::ListUpstreamStepArtifactsOutcome::Listed { job_name, artifacts } => {
+                let job_name_str = job_name.as_str();
+                Ok(tonic::Response::new(crate::proto::ListUpstreamArtifactsResponse {
+                    artifacts: artifacts
+                        .iter()
+                        .map(|row| proto_upstream_artifact(job_name_str, row))
+                        .collect(),
+                }))
+            },
+            features::runs::ListUpstreamStepArtifactsOutcome::StaleLease => {
+                Err(tonic::Status::failed_precondition("stale or inactive job lease"))
+            },
+            features::runs::ListUpstreamStepArtifactsOutcome::NotInDependsOn => {
+                Err(tonic::Status::permission_denied(
+                    "upstream job is not declared in this job's dependencies",
+                ))
+            },
+            features::runs::ListUpstreamStepArtifactsOutcome::UpstreamJobNotFound => {
+                Err(tonic::Status::not_found("upstream job not found in run"))
+            },
+        }
+    }
+
+    async fn get_upstream_artifact(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetUpstreamArtifactRequest>,
+    ) -> Result<tonic::Response<Self::GetUpstreamArtifactStream>, tonic::Status> {
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
+        let req = request.into_inner();
+        let job_id = database::types::JobId::try_from(req.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let lease_id = database::types::LeaseId::try_from(req.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+        let artifact_public_id = req
+            .artifact_uuid
+            .parse::<database::types::Uuidv7>()
+            .map_err(|error| tonic::Status::invalid_argument(format!("artifact_uuid: {error}")))?;
+        match features::runs::get_upstream_step_artifact_payload_for_lease(
+            &self.state.database,
+            worker.id,
+            lease_id,
+            job_id,
+            artifact_public_id,
+        )
+        .await
+        .map_err(|error| crate::grpc::retried_database_status(&error))?
+        {
+            features::runs::GetUpstreamStepArtifactPayloadOutcome::Found {
+                job_name,
+                artifact,
+                payload: Some(payload),
+            } => Ok(tonic::Response::new(UpstreamArtifactPayloadStream {
+                artifact: Some(proto_upstream_artifact(job_name.as_str(), &artifact)),
+                payload,
+                offset: 0,
+            })),
+            features::runs::GetUpstreamStepArtifactPayloadOutcome::Found {
+                payload: None, ..
+            } => Err(tonic::Status::not_found("artifact payload is not stored")),
+            features::runs::GetUpstreamStepArtifactPayloadOutcome::StaleLease => {
+                Err(tonic::Status::failed_precondition("stale or inactive job lease"))
+            },
+            features::runs::GetUpstreamStepArtifactPayloadOutcome::NotFound => {
+                Err(tonic::Status::not_found("upstream step artifact not found"))
+            },
+        }
+    }
+}
+
+fn proto_upstream_artifact(
+    job_name: &str,
+    row: &database::queries::runs::JobArtifactRow,
+) -> crate::proto::UpstreamJobArtifact {
+    let size_bytes = u64::try_from(*row.size_bytes)
+        .unwrap_or_else(|_| unreachable!("NonNegativeBigint fits in u64"));
+    crate::proto::UpstreamJobArtifact {
+        public_id: row.public_id.to_string(),
+        job_name: job_name.to_owned(),
+        relative_path: row.relative_path.clone().into_string(),
+        size_bytes,
+        sha256: row.sha256.as_bytes().to_vec(),
+        metadata_json: row.metadata_json.to_string(),
+    }
+}
+
+pub(crate) struct UpstreamArtifactPayloadStream {
+    artifact: Option<crate::proto::UpstreamJobArtifact>,
+    payload: Vec<u8>,
+    offset: usize,
+}
+
+impl tonic::codegen::tokio_stream::Stream for UpstreamArtifactPayloadStream {
+    type Item = Result<crate::proto::GetUpstreamArtifactResponse, tonic::Status>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(artifact) = this.artifact.take() {
+            return std::task::Poll::Ready(Some(Ok(crate::proto::GetUpstreamArtifactResponse {
+                payload: Some(crate::proto::get_upstream_artifact_response::Payload::Artifact(
+                    artifact,
+                )),
+            })));
+        }
+        if this.offset >= this.payload.len() {
+            return std::task::Poll::Ready(None);
+        }
+        let end = this
+            .offset
+            .saturating_add(features::runs::ARTIFACT_CHUNK_BYTES_MAX)
+            .min(this.payload.len());
+        let chunk = this.payload[this.offset..end].to_vec();
+        this.offset = end;
+        std::task::Poll::Ready(Some(Ok(crate::proto::GetUpstreamArtifactResponse {
+            payload: Some(crate::proto::get_upstream_artifact_response::Payload::Chunk(chunk)),
+        })))
     }
 }
 
@@ -2351,13 +2658,16 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const RERUN_JOB_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const WATCH_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const STREAM_JOB_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const GET_JOB_TEST_TIMINGS_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CREATE_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const SWEEP_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const HANDOFF_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const DISMISS_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_WEBHOOK_DELIVERIES_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const GET_WEBHOOK_DELIVERY_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const REPLAY_WEBHOOK_DELIVERY_TRANSACTIONS: database::Budget = database::Budget::of(3);
 
     type WatchRunStream = ChannelStream<crate::proto::WatchRunResponse>;
     type StreamJobLogsStream = ChannelStream<crate::proto::StreamJobLogsResponse>;
@@ -2495,12 +2805,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::ListProjectsResponse {
-            projects: projects
-                .iter()
-                .map(|listed| {
-                    proto_project(&listed.project, listed.last_run_has_x86_64_linux_checks)
-                })
-                .collect(),
+            projects: projects.iter().map(proto_listed_project).collect(),
         }))
     }
 
@@ -3216,29 +3521,41 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .for_job(job_id, attempt)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
-        let report = (!suites.is_empty()).then(|| crate::proto::JobTestTimings {
-            attempt: request.attempt,
-            suites: suites
-                .iter()
-                .map(|suite| crate::proto::NextestSuite {
-                    test_count: suite.test_count,
-                    total_ms: suite.total_ms,
-                    slowest: suite
-                        .slowest
-                        .iter()
-                        .map(|test| crate::proto::SlowTest {
+        let junit =
+            match features::junit::get_job_test_report(&self.state.database, job_id, attempt)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
+            {
+                features::junit::GetJobTestReportOutcome::Found(report) => {
+                    Some(proto_junit_test_report(*report))
+                },
+                features::junit::GetJobTestReportOutcome::NotFound => None,
+            };
+        let report =
+            (!suites.is_empty() || junit.is_some()).then(|| crate::proto::JobTestTimings {
+                attempt: request.attempt,
+                suites: suites
+                    .iter()
+                    .map(|suite| crate::proto::NextestSuite {
+                        test_count: suite.test_count,
+                        total_ms: suite.total_ms,
+                        slowest: suite
+                            .slowest
+                            .iter()
+                            .map(|test| crate::proto::SlowTest {
+                                name: test.name.clone(),
+                                ms: test.ms,
+                                main_ms: test.main_ms,
+                            })
+                            .collect(),
+                        last: suite.last.as_ref().map(|test| crate::proto::FinalTest {
                             name: test.name.clone(),
-                            ms: test.ms,
-                            main_ms: test.main_ms,
-                        })
-                        .collect(),
-                    last: suite.last.as_ref().map(|test| crate::proto::FinalTest {
-                        name: test.name.clone(),
-                        alone_ms: test.alone_ms,
-                    }),
-                })
-                .collect(),
-        });
+                            alone_ms: test.alone_ms,
+                        }),
+                    })
+                    .collect(),
+                junit,
+            });
         Ok(tonic::Response::new(crate::proto::GetJobTestTimingsResponse { report }))
     }
 
@@ -3373,11 +3690,19 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             None => None,
         };
         let include_dismissed = request.include_dismissed.unwrap_or(false);
+        let focus_id = request
+            .focus_id
+            .map(|raw| {
+                database::types::InsightId::try_from(raw)
+                    .map_err(|_| tonic::Status::invalid_argument("focus_id must be positive"))
+            })
+            .transpose()?;
         let insights = features::insights::list_insights_filtered(
             &self.state.database,
             project_id,
             signal_kind,
             include_dismissed,
+            focus_id,
             limit,
         )
         .await
@@ -3621,6 +3946,221 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             },
         }
     }
+
+    async fn list_webhook_deliveries(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListWebhookDeliveriesRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListWebhookDeliveriesResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let scope = match request.scope {
+            crate::grpc::whole::public::list_webhook_deliveries_request::Scope::ProjectId(raw) => {
+                let project_id = database::types::ProjectId::try_from(raw)
+                    .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+                database::queries::github_webhook_deliveries::WebhookDeliveryScope::Project(
+                    project_id,
+                )
+            },
+            crate::grpc::whole::public::list_webhook_deliveries_request::Scope::Unmatched(()) => {
+                database::queries::github_webhook_deliveries::WebhookDeliveryScope::Unmatched
+            },
+        };
+        let status = request
+            .status
+            .map(|raw| match raw {
+                crate::proto::WebhookDeliveryStatus::Accepted => {
+                    Ok(database::types::WebhookDeliveryStatus::Accepted)
+                },
+                crate::proto::WebhookDeliveryStatus::Deduplicated => {
+                    Ok(database::types::WebhookDeliveryStatus::Deduplicated)
+                },
+                crate::proto::WebhookDeliveryStatus::Duplicate => {
+                    Ok(database::types::WebhookDeliveryStatus::Duplicate)
+                },
+                crate::proto::WebhookDeliveryStatus::Ignored => {
+                    Ok(database::types::WebhookDeliveryStatus::Ignored)
+                },
+                crate::proto::WebhookDeliveryStatus::Rejected => {
+                    Ok(database::types::WebhookDeliveryStatus::Rejected)
+                },
+                crate::proto::WebhookDeliveryStatus::BadRequest => {
+                    Ok(database::types::WebhookDeliveryStatus::BadRequest)
+                },
+                crate::proto::WebhookDeliveryStatus::InvalidSignature => {
+                    Ok(database::types::WebhookDeliveryStatus::InvalidSignature)
+                },
+                crate::proto::WebhookDeliveryStatus::Unspecified => {
+                    Err(tonic::Status::invalid_argument("status must be specified"))
+                },
+            })
+            .transpose()?;
+        let event_name = request
+            .event_name
+            .map(|raw| {
+                let trimmed = raw.trim();
+                database::queries::github_webhook_deliveries::WebhookEventName::parse(trimmed)
+                    .map_err(|error| {
+                        tonic::Status::invalid_argument(format!("event_name: {error}"))
+                    })
+            })
+            .transpose()?;
+        let before_delivery_id = request
+            .before_delivery_id
+            .map(|raw| {
+                database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(raw).map_err(
+                    |error| tonic::Status::invalid_argument(format!("before_delivery_id: {error}")),
+                )
+            })
+            .transpose()?;
+        let limit = request
+            .limit
+            .unwrap_or(database::queries::github_webhook_deliveries::DELIVERY_LIST_LIMIT_DEFAULT);
+        let filter = database::queries::github_webhook_deliveries::WebhookDeliveryFilter {
+            scope,
+            status,
+            event_name,
+            limit,
+            before_delivery_id,
+        };
+        let page = features::github::list_webhook_deliveries(&self.state.database, &filter)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        let database::queries::github_webhook_deliveries::ListDeliveriesOutcome::Listed(page) =
+            page
+        else {
+            return Err(tonic::Status::invalid_argument(
+                "before_delivery_id: no such webhook delivery",
+            ));
+        };
+        Ok(tonic::Response::new(crate::proto::ListWebhookDeliveriesResponse {
+            deliveries: page.deliveries.iter().map(proto_webhook_delivery).collect(),
+            next_before_delivery_id: page.next_before_delivery_id.map(|id| id.as_str().to_owned()),
+        }))
+    }
+
+    async fn get_webhook_delivery(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetWebhookDeliveryRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetWebhookDeliveryResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let delivery_id = database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+            request.delivery_id,
+        )
+        .map_err(|error| tonic::Status::invalid_argument(format!("delivery_id: {error}")))?;
+        match features::github::get_webhook_delivery(&self.state.database, &delivery_id)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::github::GetWebhookDeliveryOutcome::Found(detail) => {
+                let payload_json =
+                    detail.payload.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+                Ok(tonic::Response::new(crate::proto::GetWebhookDeliveryResponse {
+                    delivery: Some(proto_webhook_delivery(&detail.summary)),
+                    payload_json,
+                }))
+            },
+            features::github::GetWebhookDeliveryOutcome::NotFound => {
+                Err(tonic::Status::not_found("webhook delivery not found"))
+            },
+        }
+    }
+
+    async fn replay_webhook_delivery(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ReplayWebhookDeliveryRequest>,
+    ) -> Result<tonic::Response<crate::proto::ReplayWebhookDeliveryResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let delivery_id = database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+            request.delivery_id,
+        )
+        .map_err(|error| tonic::Status::invalid_argument(format!("delivery_id: {error}")))?;
+        match features::github::replay_webhook_delivery(
+            &self.state.database,
+            &self.state.webhook_trusted_senders,
+            &delivery_id,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?
+        {
+            features::github::ReplayWebhookDeliveryOutcome::Replayed(summary) => {
+                Ok(tonic::Response::new(crate::proto::ReplayWebhookDeliveryResponse {
+                    delivery: Some(proto_webhook_delivery(&summary)),
+                }))
+            },
+            features::github::ReplayWebhookDeliveryOutcome::NotFound => {
+                Err(tonic::Status::not_found("webhook delivery not found"))
+            },
+            features::github::ReplayWebhookDeliveryOutcome::PayloadExpired => Err(
+                tonic::Status::failed_precondition("webhook payload has expired and been pruned"),
+            ),
+            features::github::ReplayWebhookDeliveryOutcome::PayloadUnavailable => {
+                Err(tonic::Status::failed_precondition(
+                    "webhook delivery has no stored payload to replay",
+                ))
+            },
+        }
+    }
+}
+
+fn proto_webhook_delivery_status(
+    status: Option<database::types::WebhookDeliveryStatus>,
+) -> crate::proto::WebhookDeliveryStatus {
+    match status {
+        None => crate::proto::WebhookDeliveryStatus::Unspecified,
+        Some(database::types::WebhookDeliveryStatus::Accepted) => {
+            crate::proto::WebhookDeliveryStatus::Accepted
+        },
+        Some(database::types::WebhookDeliveryStatus::Deduplicated) => {
+            crate::proto::WebhookDeliveryStatus::Deduplicated
+        },
+        Some(database::types::WebhookDeliveryStatus::Duplicate) => {
+            crate::proto::WebhookDeliveryStatus::Duplicate
+        },
+        Some(database::types::WebhookDeliveryStatus::Ignored) => {
+            crate::proto::WebhookDeliveryStatus::Ignored
+        },
+        Some(database::types::WebhookDeliveryStatus::Rejected) => {
+            crate::proto::WebhookDeliveryStatus::Rejected
+        },
+        Some(database::types::WebhookDeliveryStatus::BadRequest) => {
+            crate::proto::WebhookDeliveryStatus::BadRequest
+        },
+        Some(database::types::WebhookDeliveryStatus::InvalidSignature) => {
+            crate::proto::WebhookDeliveryStatus::InvalidSignature
+        },
+    }
+}
+
+fn proto_webhook_delivery(
+    summary: &database::queries::github_webhook_deliveries::WebhookDeliverySummary,
+) -> crate::proto::WebhookDelivery {
+    crate::proto::WebhookDelivery {
+        delivery_id: summary.delivery_id.as_str().to_owned(),
+        event_name: summary.event_name.as_str().to_owned(),
+        received_at: Some(crate::grpc::timestamp(summary.received_at)),
+        status: proto_webhook_delivery_status(summary.status).into(),
+        reason: summary.reason.clone(),
+        http_status: summary.http_status.map(i32::from),
+        project_id: summary.project_id.map(|id| *id),
+        github_repo_id: summary.github_repo_id.map(|id| *id),
+        action: summary.action.clone(),
+        ref_name: summary.ref_name.clone(),
+        head_sha: summary.head_sha.clone(),
+        actor: summary.actor.clone(),
+        run_id: summary.run_id.map(|id| *id),
+        deduplicated_run_id: summary.deduplicated_run_id.map(|id| *id),
+        job_id: summary.job_id.map(|id| *id),
+        replayed_from_delivery_id: summary
+            .replayed_from_delivery_id
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        payload_available: summary.payload_available,
+        payload_expired: summary.payload_expired,
+        payload_bytes: summary.payload_bytes,
+        payload_expires_at: summary.payload_expires_at.map(crate::grpc::timestamp),
+    }
 }
 
 fn parse_insight_metric(
@@ -3858,6 +4398,12 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         link_label: insight.evidence.link_label().map(str::to_owned),
         sample_count: insight.evidence.sample_count(),
         details: insight.evidence.details().to_vec(),
+        affected_projects: insight
+            .evidence
+            .affected_projects()
+            .iter()
+            .map(|(_, slug)| slug.as_str().to_owned())
+            .collect(),
     };
     let options = insight
         .options
@@ -3897,6 +4443,9 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         expected_impact: insight.expected_impact.as_ref().map(|i| i.as_str().to_owned()),
         confidence: insight.confidence.get(),
         rank_score: insight.rank_score.get(),
+        expiry_reason: insight.expiry_reason.as_deref().map(str::to_owned),
+        previous_insight_id: insight.previous_insight_id.map(|id| *id),
+        recheck_note: insight.recheck_note.as_deref().map(str::to_owned),
         chosen_option: insight.chosen_option.as_ref().map(|c| c.as_str().to_owned()),
     }
 }
@@ -4130,6 +4679,54 @@ async fn drain_log_pages(
     true
 }
 
+fn proto_junit_test_report(
+    report: features::junit::JunitTestReport,
+) -> crate::proto::JunitTestReport {
+    crate::proto::JunitTestReport {
+        passed: report.passed,
+        failed: report.failed,
+        errored: report.errored,
+        skipped: report.skipped,
+        duration_ms: report.duration_ms,
+        suites: report
+            .suites
+            .into_iter()
+            .map(|suite| crate::proto::JunitSuiteSummary {
+                name: suite.name,
+                passed: suite.passed,
+                failed: suite.failed,
+                errored: suite.errored,
+                skipped: suite.skipped,
+                duration_ms: suite.duration_ms,
+            })
+            .collect(),
+        failures: report
+            .failures
+            .into_iter()
+            .map(|failure| crate::proto::JunitTestFailure {
+                suite: failure.suite,
+                classname: failure.classname,
+                name: failure.name,
+                kind: match failure.kind {
+                    features::junit::JunitFailureKind::Failure => {
+                        crate::proto::JunitFailureKind::Failure.into()
+                    },
+                    features::junit::JunitFailureKind::Error => {
+                        crate::proto::JunitFailureKind::Error.into()
+                    },
+                },
+                duration_ms: failure.duration_ms,
+                message: failure.message,
+                trace: failure.trace,
+                trace_truncated: failure.trace_truncated,
+                artifact_public_id: failure.artifact_public_id,
+            })
+            .collect(),
+        truncated_failures: report.truncated_failures,
+        warnings: report.warnings,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     struct CheckPermitDrainer {
@@ -4326,5 +4923,130 @@ mod tests {
                 "head_sha",
             );
         }
+    }
+
+    fn sample_run_record(
+        lifecycle: database::queries::ci_runs::RunLifecycle,
+    ) -> database::queries::ci_runs::RunRecord {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        database::queries::ci_runs::RunRecord {
+            id: database::types::RunId::try_from(4821).unwrap(),
+            public_id: "01900000-0000-7000-8000-000000004821"
+                .parse::<database::types::Uuidv7>()
+                .unwrap(),
+            project_id: database::types::ProjectId::try_from(7).unwrap(),
+            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            priority: database::types::ci::RunPriority::Normal,
+            lifecycle,
+            version: database::types::PositiveBigint::try_from(1).unwrap(),
+            root_flake_has_x86_64_linux_checks: Some(true),
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn proto_run_populates_superseded_by_run_id_only_when_superseded_with_replacement() {
+        let finished_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_060).unwrap();
+        let replacement = database::types::RunId::try_from(4824).unwrap();
+
+        let superseded_with_id = super::proto_run(&sample_run_record(
+            database::queries::ci_runs::RunLifecycle::Cancelled {
+                started_at: None,
+                finished_at,
+                reason: database::queries::ci_runs::RunCancellation::Superseded {
+                    by_run_id: Some(replacement),
+                },
+            },
+        ));
+        assert_eq!(superseded_with_id.state, i32::from(crate::proto::RunState::Cancelled));
+        assert_eq!(
+            superseded_with_id.cancel_reason,
+            Some(i32::from(crate::proto::RunCancelReason::Superseded)),
+        );
+        assert_eq!(superseded_with_id.superseded_by_run_id, Some(4824));
+
+        let superseded_without_id = super::proto_run(&sample_run_record(
+            database::queries::ci_runs::RunLifecycle::Cancelled {
+                started_at: None,
+                finished_at,
+                reason: database::queries::ci_runs::RunCancellation::Superseded { by_run_id: None },
+            },
+        ));
+        assert_eq!(
+            superseded_without_id.cancel_reason,
+            Some(i32::from(crate::proto::RunCancelReason::Superseded)),
+        );
+        assert_eq!(superseded_without_id.superseded_by_run_id, None);
+
+        for reason in [
+            database::queries::ci_runs::RunCancellation::UserRequested,
+            database::queries::ci_runs::RunCancellation::Timeout,
+            database::queries::ci_runs::RunCancellation::Untrusted,
+        ] {
+            let cancelled = super::proto_run(&sample_run_record(
+                database::queries::ci_runs::RunLifecycle::Cancelled {
+                    started_at: None,
+                    finished_at,
+                    reason,
+                },
+            ));
+            assert_eq!(cancelled.superseded_by_run_id, None, "unexpected id for {reason:?}");
+        }
+
+        let pending =
+            super::proto_run(&sample_run_record(database::queries::ci_runs::RunLifecycle::Pending));
+        assert_eq!(pending.superseded_by_run_id, None);
+    }
+
+    #[test]
+    fn proto_project_populates_config_sync_error_fields() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let error_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_123).unwrap();
+        let project = database::queries::ci_projects::Project {
+            id: database::types::ProjectId::try_from(7).unwrap(),
+            slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+            github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+            github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
+            github_repo_id: Some(database::types::PositiveBigint::try_from(1001).unwrap()),
+            installation_id: Some(database::types::PositiveBigint::try_from(42).unwrap()),
+            default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+            visibility: database::types::ProjectVisibility::Public,
+            mode: database::types::ProjectMode::Gate,
+            trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+            default_labels: database::types::ci::Labels::empty(),
+            config_override_toml: None,
+            cache_name: None,
+            cache_push_branches: database::types::ci::CachePushBranches::default(),
+            enabled: true,
+            managed_in_git: true,
+            created_at: now,
+            updated_at: now,
+        };
+
+        let mut listed = database::queries::ci_projects::ListedProject {
+            project,
+            last_run_has_x86_64_linux_checks: Some(true),
+            config_sync_error: Some(database::queries::ci_projects::ConfigSyncError {
+                message: "parse error at line 14: unknown field".to_owned(),
+                at: error_at,
+            }),
+        };
+        let mapped = super::proto_listed_project(&listed);
+        assert_eq!(
+            mapped.config_sync_error.as_deref(),
+            Some("parse error at line 14: unknown field"),
+        );
+        assert_eq!(mapped.config_sync_error_at, Some(crate::grpc::timestamp(error_at)));
+
+        listed.config_sync_error = None;
+        let mapped_clean = super::proto_listed_project(&listed);
+        assert_eq!(mapped_clean, super::proto_project(&listed.project, Some(true)));
+        assert_eq!(mapped_clean.config_sync_error, None);
+        assert_eq!(mapped_clean.config_sync_error_at, None);
     }
 }

@@ -1,7 +1,7 @@
 use sha2::Digest as _;
 use tower::ServiceExt as _;
 
-async fn pool_of(
+pub(super) async fn pool_of(
     test_database: &database::testing::TestDatabase,
 ) -> (database::Pool, database_runtime::Closer, tokio_postgres::Client) {
     let options = database_runtime::PoolOptions::new(
@@ -18,22 +18,23 @@ async fn pool_of(
 }
 
 async fn mint_read_token(pool: &database::Pool, name: &str, ttl: &str) -> String {
-    mint_token(pool, name, ttl, database::types::mcp::McpTokenScope::Read).await
+    let ttl = ttl.parse().unwrap();
+    mint_token(pool, name, database::types::mcp::McpTokenGrant::Read { ttl }).await
 }
 
 pub(super) async fn mint_writer(pool: &database::Pool, name: &str) -> String {
-    mint_token(pool, name, "1d", database::types::mcp::McpTokenScope::Write).await
+    let ttl = "1d".parse().unwrap();
+    mint_token(pool, name, database::types::mcp::McpTokenGrant::Write { ttl }).await
 }
 
-async fn mint_token(
+pub(super) async fn mint_token(
     pool: &database::Pool,
     name: &str,
-    ttl: &str,
-    scope: database::types::mcp::McpTokenScope,
+    grant: database::types::mcp::McpTokenGrant<database::types::ProjectSlug>,
 ) -> String {
     let prepared = database::within(
         database::Budget::of(1),
-        features::mcp_tokens::prepare(pool, name.parse().unwrap(), scope, ttl.parse().unwrap()),
+        features::mcp_tokens::prepare(pool, name.parse().unwrap(), grant),
     )
     .await
     .unwrap();
@@ -52,7 +53,7 @@ async fn mint_token(
     token
 }
 
-async fn post_mcp(
+pub(super) async fn post_mcp(
     router: &axum::Router,
     token: Option<&str>,
     body: &serde_json::Value,
@@ -516,6 +517,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         .map(|data| database::queries::ci_runs::LogChunkInput {
             stream: database::types::JobLogStream::Stdout,
             data: database::types::ci::JobLogChunkData::try_new(data.clone()).unwrap(),
+            position: None,
         })
         .collect();
     let appended = database::within(
@@ -846,7 +848,7 @@ async fn per_token_rate_limit_caps_calls_per_minute_independently() {
 }
 
 #[tokio::test]
-async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradictory_args() {
+async fn job_log_pages_small_chunks_and_masks_secrets_from_an_analyst() {
     let test_database = database::testing::test_database().await;
     let (pool, closer, client) = pool_of(&test_database).await;
     let router = handlers::mcp::router(handlers::mcp::McpState::new(
@@ -983,10 +985,49 @@ async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradict
     assert_eq!(tail["start_byte"], serde_json::json!((1200 - 1024) * 10));
     assert!(tail["content"].as_str().unwrap().ends_with("FINAL-LINE"), "{tail}");
 
+    let secret = format!("ghp_{}", "0123456789abcdefghijABCDEFGHIJ012345");
+    let line = format!("\ncloning with {secret} now\n");
+    client
+        .execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             VALUES ($1, 1200, 'stdout', convert_to($2, 'UTF8')::job_log_chunk_data,
+                 12000::non_negative_integer, now())",
+            &[&*job.id, &line],
+        )
+        .await
+        .unwrap();
+    let hours: database::types::mcp::McpTokenTtl = "4h".parse().unwrap();
+    let grant = database::types::mcp::McpTokenGrant::Analyst {
+        project: "small-chunks".parse().unwrap(),
+        ttl: hours.try_into().unwrap(),
+    };
+    let analyst = mint_token(&pool, "log-analyst", grant).await;
+    let read = async |token: &str, start: usize, max_bytes: usize| {
+        let arguments = serde_json::json!({
+            "job_id": job.public_id.to_string(), "start_byte": start, "max_bytes": max_bytes
+        });
+        let page = tool_json(&call_tool(&router, token, "job_log", arguments).await);
+        page["content"].as_str().unwrap().to_owned()
+    };
+    let end = 12_000 + line.len();
+    assert!(read(&token, 12_000, 200).await.contains(&secret));
+    for page_bytes in [7, 20, 100] {
+        let mut whole = String::new();
+        for start in (11_990..end).step_by(page_bytes) {
+            whole.push_str(&read(&analyst, start, page_bytes).await);
+        }
+        assert_eq!(whole.len(), end - 11_990, "masking keeps every offset");
+        assert!(whole.contains("cloning with ") && whole.ends_with(" now\n"), "{whole}");
+        for piece in secret.as_bytes()[4..].windows(6) {
+            let piece = std::str::from_utf8(piece).unwrap();
+            assert!(!whole.contains(piece), "{page_bytes}: {piece} in {whole}");
+        }
+    }
+
     closer.close();
 }
 
-async fn upsert_test_project(
+pub(super) async fn upsert_test_project(
     pool: &database::Pool,
     slug: &str,
     repo_id: i64,
@@ -2001,6 +2042,27 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
     closer.close();
 }
 
+async fn seed_feeds(client: &tokio_postgres::Client) {
+    client
+        .batch_execute(
+            "INSERT INTO data_sources (public_id, name, kind, base_url, token, token_access,
+                 enabled, last_checked_at, last_check_outcome, created_at, updated_at)
+             VALUES ('01900000-0000-7000-8000-000000000001'::uuidv7, 'homelab', 'grafana',
+                 'https://grafana.example.com', decode('0001' || repeat('00', 40), 'hex'), 'viewer',
+                 true, now(), 'healthy', now(), now());
+             INSERT INTO data_source_feeds (public_id, data_source_id, uid, name, feed_type,
+                 created_at, updated_at)
+             SELECT feed.public_id::uuidv7, source.id, feed.uid, feed.uid,
+                 feed.feed_type::data_source_feed_type, now(), now()
+               FROM data_sources source, (VALUES
+                 ('01900000-0000-7000-8000-000000000002', 'mimir', 'prometheus'),
+                 ('01900000-0000-7000-8000-000000000003', 'loki', 'loki')
+               ) AS feed (public_id, uid, feed_type);",
+        )
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
     let test_database = database::testing::test_database().await;
@@ -2019,6 +2081,28 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
     let project = upsert_test_project(&pool, "garimpo", 401, true).await;
     assert_eq!(project.slug.as_str(), "garimpo");
 
+    let nothing_connected = call_tool(
+        &router,
+        &writer,
+        "upsert_project_probe",
+        serde_json::json!({
+            "project": "garimpo",
+            "name": "http-5xx",
+            "kind": "metrics",
+            "query": "up"
+        }),
+    )
+    .await;
+    assert_eq!(nothing_connected["result"]["isError"], serde_json::json!(true));
+    assert!(
+        nothing_connected["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("connect a Grafana first"),
+        "{nothing_connected}"
+    );
+    seed_feeds(&client).await;
+
     let initial = tool_json(
         &call_tool(
             &router,
@@ -2031,6 +2115,13 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
     assert_eq!(initial["project_slug"], serde_json::json!("garimpo"));
     assert_eq!(initial["observability"], serde_json::Value::Null);
     assert_eq!(initial["probes"], serde_json::json!([]));
+    let feeds = initial["feeds"].as_array().unwrap();
+    let feed_of = |uid: &str| {
+        let found = feeds.iter().find(|feed| feed["datasource_uid"] == uid).unwrap();
+        assert_eq!(found["data_source"], serde_json::json!("homelab"));
+        found["feed_public_id"].clone()
+    };
+    let (mimir, loki) = (feed_of("mimir"), feed_of("loki"));
 
     let denied = call_tool(
         &router,
@@ -2072,7 +2163,6 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
                 "project": "garimpo",
                 "name": "http-5xx",
                 "kind": "metrics",
-                "datasource_uid": "mimir",
                 "query": "sum(rate(http_5xx[5m]))",
                 "threshold": { "comparator": ">", "value": 0.05 },
                 "window_seconds": 900,
@@ -2096,7 +2186,7 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
                 "probe_id": probe_id,
                 "name": "http-5xx",
                 "kind": "metrics",
-                "datasource_uid": "mimir",
+                "feed_public_id": mimir,
                 "query": "sum(rate(http_5xx[15m]))",
                 "threshold": { "comparator": ">=", "value": 1.0 },
                 "window_seconds": 1800,
@@ -2117,7 +2207,7 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
             "project": "garimpo",
             "name": "bad-log-probe",
             "kind": "logs",
-            "datasource_uid": "loki",
+            "feed_public_id": loki,
             "query": r#"{namespace="prod-ci"}"#,
             "threshold": { "comparator": ">", "value": 1.0 }
         }),
@@ -2193,7 +2283,7 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
         )
         .await
         .unwrap();
-    assert_eq!(audit_rows.len(), 8);
+    assert_eq!(audit_rows.len(), 9);
     let action_count: i64 = client
         .query_one("SELECT count(*) FROM mcp_observability_actions", &[])
         .await

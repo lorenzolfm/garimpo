@@ -12,8 +12,14 @@ import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ locals }) => {
   const session = requireAnySession(locals);
+  if (session.status === "must_change_password") {
+    return {
+      mustChangePassword: true as const,
+    };
+  }
   return {
-    mustChangePassword: session.status === "must_change_password",
+    mustChangePassword: false as const,
+    totpEnabled: session.totpEnabled,
   };
 };
 
@@ -25,7 +31,8 @@ export const actions: Actions = {
     const currentPassword = readFormString(formData, "currentPassword");
     const newPassword = readFormString(formData, "newPassword");
     const confirmPassword = readFormString(formData, "confirmPassword");
-    const secondFactor = parseSecondFactor(formData, { allowNone: true });
+    const totpRequired = session.status === "authenticated" && session.totpEnabled;
+    const secondFactor = parseSecondFactor(formData, { allowNone: !totpRequired });
     const kind = secondFactor.ok ? secondFactor.value.kind : secondFactor.kind;
 
     if (!currentPassword || !newPassword || !confirmPassword) {

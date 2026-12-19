@@ -55,6 +55,8 @@ fn sample_run(id: i64, state: garimpo_cli::proto::RunState) -> garimpo_cli::prot
         updated_at: Some(ts(1_766_000_100)),
         root_flake_has_x86_64_linux_checks: Some(true),
         priority: i32::from(garimpo_cli::proto::RunPriority::Normal),
+        superseded_by_run_id: None,
+        public_id: None,
     }
 }
 
@@ -153,6 +155,8 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                 mode: i32::from(garimpo_cli::proto::ProjectMode::Gate),
                 cache_name: None,
                 default_branch: "main".to_owned(),
+                config_sync_error: None,
+                config_sync_error_at: None,
             }],
         }))
     }
@@ -509,6 +513,30 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
         &self,
         _request: tonic::Request<garimpo_cli::proto::DismissInsightRequest>,
     ) -> Result<tonic::Response<garimpo_cli::proto::DismissInsightResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn list_webhook_deliveries(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::ListWebhookDeliveriesRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::ListWebhookDeliveriesResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn get_webhook_delivery(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::GetWebhookDeliveryRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::GetWebhookDeliveryResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn replay_webhook_delivery(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::ReplayWebhookDeliveryRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::ReplayWebhookDeliveryResponse>, tonic::Status>
+    {
         Err(tonic::Status::unimplemented("unused"))
     }
 }

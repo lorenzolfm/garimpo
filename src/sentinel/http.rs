@@ -4,9 +4,22 @@ pub const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 pub const RESPONSE_BYTES_MAX: usize = sentinel::sources::BODY_BYTES_MAX;
 pub const TOKEN_FILE_BYTES_MAX: usize = 64 * 1024;
 pub const ERROR_EXCERPT_CHARS: usize = 512;
+pub const REDACTED: &str = "[REDACTED]";
 pub const USER_AGENT: &str = concat!("garimpo-sentinel/", env!("CARGO_PKG_VERSION"));
 
 const _: () = assert!(!TIMEOUT.is_zero());
+
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub timeout: std::time::Duration,
+    pub response_bytes_max: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { timeout: TIMEOUT, response_bytes_max: RESPONSE_BYTES_MAX }
+    }
+}
 
 #[derive(Debug)]
 pub enum Error {
@@ -88,6 +101,10 @@ impl Token {
         Ok(Self(zeroize::Zeroizing::new(value.to_owned())))
     }
 
+    fn redact(&self, text: &str) -> String {
+        text.replace(self.0.as_str(), REDACTED)
+    }
+
     fn bearer_header(&self) -> (http::HeaderName, http::HeaderValue) {
         let formatted = zeroize::Zeroizing::new(format!("Bearer {}", self.0.as_str()));
         let mut value = http::HeaderValue::from_str(&formatted)
@@ -161,11 +178,21 @@ impl Client {
         token: Token,
         accept: &'static str,
     ) -> Result<Self, Error> {
+        Self::bounded(endpoint, tls, token, accept, Limits::default())
+    }
+
+    pub fn bounded(
+        endpoint: crate::github::client::ApiBaseUrl,
+        tls: &mut crate::github::client::SharedTls,
+        token: Token,
+        accept: &'static str,
+        limits: Limits,
+    ) -> Result<Self, Error> {
         let transport = crate::github::client::HttpTransport::new_with_tls(
             endpoint,
             tls,
-            TIMEOUT,
-            RESPONSE_BYTES_MAX,
+            limits.timeout,
+            limits.response_bytes_max,
         )?;
         Ok(Self {
             transport,
@@ -195,6 +222,21 @@ impl Client {
         self
     }
 
+    #[must_use]
+    pub fn private_hosts_only(mut self) -> Self {
+        self.transport = self.transport.private_hosts_only();
+        self
+    }
+
+    #[must_use]
+    pub fn redact(&self, text: &str) -> String {
+        self.token.redact(text)
+    }
+
+    pub async fn get_without_token(&self, path_and_query: &str) -> Result<Response, Error> {
+        self.exchange(http::Method::GET, path_and_query, None, None).await
+    }
+
     pub async fn get(&self, path_and_query: &str) -> Result<Response, Error> {
         self.send(http::Method::GET, path_and_query, None).await
     }
@@ -219,11 +261,21 @@ impl Client {
         path_and_query: &str,
         body: Option<Vec<u8>>,
     ) -> Result<Response, Error> {
-        assert!(path_and_query.starts_with('/'));
         let auth_header = match &self.auth_header {
             AuthHeader::Raw(name) => self.token.named_header(name.clone()),
             AuthHeader::Bearer => self.token.bearer_header(),
         };
+        self.exchange(method, path_and_query, Some(auth_header), body).await
+    }
+
+    async fn exchange(
+        &self,
+        method: http::Method,
+        path_and_query: &str,
+        auth_header: Option<(http::HeaderName, http::HeaderValue)>,
+        body: Option<Vec<u8>>,
+    ) -> Result<Response, Error> {
+        assert!(path_and_query.starts_with('/'));
         let (status, response_body) = self
             .transport
             .send(crate::github::client::TransportRequest {
@@ -241,7 +293,7 @@ impl Client {
             return Err(Error::Status {
                 status,
                 path: path_only(path_and_query).to_owned(),
-                excerpt: sentinel::finding::one_line(&text, ERROR_EXCERPT_CHARS),
+                excerpt: sentinel::finding::one_line(&self.redact(&text), ERROR_EXCERPT_CHARS),
             });
         }
         Ok(Response { status, body: response_body })

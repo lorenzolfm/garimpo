@@ -1,5 +1,6 @@
 pub const DEFAULT_DATA_MOUNT_PATH: &str = "/data";
 pub const LOG_READ_MAX_BYTES: usize = 4 * 1024 * 1024;
+const START_BLOCK_TEXT_BYTES_MAX: usize = 1_024;
 pub const DEFAULT_MAX_CONCURRENT_JOBS: std::num::NonZeroU32 = nonzero_u32(2);
 pub const DEFAULT_MAX_CPU_MILLICORES: std::num::NonZeroU32 = nonzero_u32(6_000);
 pub const DEFAULT_MAX_MEMORY_MIB: std::num::NonZeroU32 = nonzero_u32(8_192);
@@ -644,8 +645,48 @@ const fn is_lower_alnum(byte: u8) -> bool {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct StartBlock {
+    reason: String,
+    message: Option<String>,
+}
+
+impl StartBlock {
+    #[must_use]
+    pub fn new(reason: &str, message: Option<&str>) -> Self {
+        Self {
+            reason: single_line(reason),
+            message: message.map(single_line).filter(|text| !text.is_empty()),
+        }
+    }
+
+    #[must_use]
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+}
+
+impl std::fmt::Display for StartBlock {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.message {
+            Some(message) => write!(formatter, "{}: {message}", self.reason),
+            None => formatter.write_str(&self.reason),
+        }
+    }
+}
+
+fn single_line(raw: &str) -> String {
+    let bounded = &raw[..raw.floor_char_boundary(START_BLOCK_TEXT_BYTES_MAX)];
+    bounded
+        .split(|ch: char| ch.is_whitespace() || ch.is_control())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum JobState {
     Pending,
+    Blocked(StartBlock),
     Running,
     Succeeded,
     Failed { exit_code: Option<i32>, reason: String },
@@ -931,6 +972,8 @@ mod tests {
     fn job_state_terminal_classification_is_exact() {
         assert!(!crate::spec::JobState::Pending.is_terminal());
         assert!(!crate::spec::JobState::Running.is_terminal());
+        let block = crate::spec::StartBlock::new("ImagePullBackOff", None);
+        assert!(!crate::spec::JobState::Blocked(block).is_terminal());
         assert!(crate::spec::JobState::Succeeded.is_terminal());
         assert!(
             crate::spec::JobState::Failed { exit_code: Some(1), reason: "Error".to_owned() }
@@ -938,6 +981,17 @@ mod tests {
         );
         assert!(crate::spec::JobState::TimedOut.is_terminal());
         assert!(crate::spec::JobState::Cancelled.is_terminal());
+    }
+
+    #[test]
+    fn start_block_text_is_one_bounded_line() {
+        let block = crate::spec::StartBlock::new("ErrImagePull", Some("denied:\r\n\x1b 401\n"));
+        assert_eq!(block.to_string(), "ErrImagePull: denied: 401");
+        assert_eq!(crate::spec::StartBlock::new("Unschedulable", Some(" \n")).message, None);
+
+        let long = "é".repeat(crate::spec::START_BLOCK_TEXT_BYTES_MAX);
+        let message = crate::spec::StartBlock::new("ErrImagePull", Some(&long)).message.unwrap();
+        assert_eq!(message.len(), crate::spec::START_BLOCK_TEXT_BYTES_MAX);
     }
 
     fn helper_spec() -> crate::spec::RunSpec {

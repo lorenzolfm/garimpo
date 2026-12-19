@@ -70,6 +70,9 @@ impl Served {
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
         };
+        let connector = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
+            garimpo::github::client::SharedTls::default(),
+        ));
         let state = handlers::state::AppState {
             database: pool,
             cipher,
@@ -79,12 +82,19 @@ impl Served {
             clone_token_minter: None,
             accessible_repo_lister: None,
             issue_opener: None,
+            data_source_connector: std::sync::Arc::<garimpo::data_sources::GrafanaConnector>::clone(
+                &connector,
+            ),
+            signal_reader: Some(connector),
             cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
+            webhook_trusted_senders: std::sync::Arc::new(
+                features::github::TrustedSenders::default_owner(),
+            ),
         };
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;

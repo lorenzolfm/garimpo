@@ -7,6 +7,7 @@ import {
   type StitchStage,
 } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
+import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
 import type { RunView } from "$lib/runs";
 import type { BatchKindName, SlotStatusName, SlotView } from "$lib/schedule";
 
@@ -72,6 +73,8 @@ export interface BriefingProject {
   readonly slug: string;
   readonly defaultBranch: string;
   readonly enabled: boolean;
+  readonly configSyncError?: string | null;
+  readonly configSyncErrorAt?: string | null;
 }
 
 export interface BriefingFinding {
@@ -129,10 +132,20 @@ export interface DefaultBranchFailureItem {
   readonly href: string;
 }
 
+export interface ConfigSyncErrorItem {
+  readonly projectId: string;
+  readonly projectSlug: string;
+  readonly error: string;
+  readonly errorAt: string | null;
+  readonly href: string;
+}
+
 export interface DefaultBranchFailuresBriefing {
   readonly totalProjects: number;
   readonly failureCount: number;
   readonly items: readonly DefaultBranchFailureItem[];
+  readonly configSyncErrorCount: number;
+  readonly configSyncErrors: readonly ConfigSyncErrorItem[];
 }
 
 export interface BriefingInsightItem {
@@ -520,12 +533,37 @@ function deriveDefaultBranchFailures(
     });
   }
 
+  let configSyncErrorCount = 0;
+  const configSyncErrors: ConfigSyncErrorItem[] = [];
+  for (const project of projectsSource.data) {
+    if (!project.enabled || !hasConfigSyncError(project.configSyncError)) {
+      continue;
+    }
+    configSyncErrorCount++;
+    if (configSyncErrors.length === BRIEFING_FAILURES_MAX) {
+      continue;
+    }
+    const preview = formatConfigSyncErrorPreview(project.configSyncError);
+    assertInvariant(preview !== null, "config sync error must have a preview");
+    configSyncErrors.push({
+      projectId: project.id,
+      projectSlug: project.slug,
+      error: preview,
+      errorAt: project.configSyncErrorAt ?? null,
+      href: `/projects/${encodeURIComponent(project.slug)}`,
+    });
+  }
+
   const items = failures.slice(0, BRIEFING_FAILURES_MAX);
   assertInvariant(
     items.length <= BRIEFING_FAILURES_MAX,
     "failure items exceeded BRIEFING_FAILURES_MAX",
   );
   assertInvariant(items.length <= failures.length, "failure items cannot exceed failureCount");
+  assertInvariant(
+    configSyncErrors.length === Math.min(configSyncErrorCount, BRIEFING_FAILURES_MAX),
+    "config sync error preview count mismatch",
+  );
 
   return {
     status: "ok",
@@ -533,6 +571,8 @@ function deriveDefaultBranchFailures(
       totalProjects: projectsSource.data.length,
       failureCount: failures.length,
       items,
+      configSyncErrorCount,
+      configSyncErrors,
     },
   };
 }

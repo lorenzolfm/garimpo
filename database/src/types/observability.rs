@@ -53,23 +53,18 @@ impl ProjectProbeKind {
     }
 
     #[must_use]
-    pub const fn default_datasource_uid(self) -> ObservabilityDatasourceUid {
-        match self {
-            Self::Metrics => ObservabilityDatasourceUid::Mimir,
-            Self::Logs => ObservabilityDatasourceUid::Loki,
-            Self::Traces => ObservabilityDatasourceUid::Tempo,
-        }
-    }
-
-    #[must_use]
-    pub const fn allows_datasource(self, uid: ObservabilityDatasourceUid) -> bool {
+    pub const fn allows_feed(
+        self,
+        feed_type: crate::types::data_sources::DataSourceFeedType,
+    ) -> bool {
         matches!(
-            (self, uid),
-            (Self::Metrics, ObservabilityDatasourceUid::Mimir)
-                | (Self::Logs, ObservabilityDatasourceUid::Loki)
+            (self, feed_type),
+            (Self::Metrics, crate::types::data_sources::DataSourceFeedType::Prometheus)
+                | (Self::Logs, crate::types::data_sources::DataSourceFeedType::Loki)
                 | (
                     Self::Traces,
-                    ObservabilityDatasourceUid::Tempo | ObservabilityDatasourceUid::Mimir
+                    crate::types::data_sources::DataSourceFeedType::Tempo
+                        | crate::types::data_sources::DataSourceFeedType::Prometheus
                 )
         )
     }
@@ -89,36 +84,6 @@ impl std::str::FromStr for ProjectProbeKind {
             "logs" => Ok(Self::Logs),
             "traces" => Ok(Self::Traces),
             _ => Err(ObservabilityValueError("kind must be 'metrics', 'logs', or 'traces'")),
-        }
-    }
-}
-
-crate::types::ci::sql_enum! {
-    pub ObservabilityDatasourceUid
-        as crate::schema::sql_types::ObservabilityDatasourceUid, "observability_datasource_uid"
-    {
-        Mimir => "mimir",
-        Loki => "loki",
-        Tempo => "tempo",
-    }
-}
-
-impl ObservabilityDatasourceUid {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        self.label()
-    }
-}
-
-impl std::str::FromStr for ObservabilityDatasourceUid {
-    type Err = ObservabilityValueError;
-
-    fn from_str(text: &str) -> Result<Self, Self::Err> {
-        match text {
-            "mimir" => Ok(Self::Mimir),
-            "loki" => Ok(Self::Loki),
-            "tempo" => Ok(Self::Tempo),
-            _ => Err(ObservabilityValueError("datasource_uid must be 'mimir', 'loki', or 'tempo'")),
         }
     }
 }
@@ -517,17 +482,17 @@ impl ProbeThreshold {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TraceProbeDatasource {
+pub enum TraceProbeFeed {
     Tempo,
-    Mimir,
+    Prometheus,
 }
 
-impl TraceProbeDatasource {
+impl TraceProbeFeed {
     #[must_use]
-    pub const fn as_datasource_uid(self) -> ObservabilityDatasourceUid {
+    pub const fn as_feed_type(self) -> crate::types::data_sources::DataSourceFeedType {
         match self {
-            Self::Tempo => ObservabilityDatasourceUid::Tempo,
-            Self::Mimir => ObservabilityDatasourceUid::Mimir,
+            Self::Tempo => crate::types::data_sources::DataSourceFeedType::Tempo,
+            Self::Prometheus => crate::types::data_sources::DataSourceFeedType::Prometheus,
         }
     }
 }
@@ -536,38 +501,50 @@ impl TraceProbeDatasource {
 pub enum ProbeExecutionSpec {
     Metrics { threshold: Option<ProbeThreshold> },
     Logs,
-    Traces { datasource: TraceProbeDatasource, threshold: Option<ProbeThreshold> },
+    Traces { feed: TraceProbeFeed, threshold: Option<ProbeThreshold> },
 }
 
 impl ProbeExecutionSpec {
     pub const fn try_new(
         kind: ProjectProbeKind,
-        datasource_uid: ObservabilityDatasourceUid,
+        feed_type: crate::types::data_sources::DataSourceFeedType,
         threshold: Option<ProbeThreshold>,
     ) -> Result<Self, ObservabilityValueError> {
-        match (kind, datasource_uid, threshold) {
-            (ProjectProbeKind::Metrics, ObservabilityDatasourceUid::Mimir, threshold) => {
-                Ok(Self::Metrics { threshold })
-            },
+        match (kind, feed_type, threshold) {
+            (
+                ProjectProbeKind::Metrics,
+                crate::types::data_sources::DataSourceFeedType::Prometheus,
+                threshold,
+            ) => Ok(Self::Metrics { threshold }),
             (ProjectProbeKind::Metrics, _, _) => {
-                Err(ObservabilityValueError("metrics probes require datasource_uid 'mimir'"))
+                Err(ObservabilityValueError("metrics probes need a prometheus feed"))
             },
-            (ProjectProbeKind::Logs, ObservabilityDatasourceUid::Loki, None) => Ok(Self::Logs),
-            (ProjectProbeKind::Logs, ObservabilityDatasourceUid::Loki, Some(_)) => {
-                Err(ObservabilityValueError("logs probes do not accept a numeric threshold"))
-            },
+            (
+                ProjectProbeKind::Logs,
+                crate::types::data_sources::DataSourceFeedType::Loki,
+                None,
+            ) => Ok(Self::Logs),
+            (
+                ProjectProbeKind::Logs,
+                crate::types::data_sources::DataSourceFeedType::Loki,
+                Some(_),
+            ) => Err(ObservabilityValueError("logs probes do not accept a numeric threshold")),
             (ProjectProbeKind::Logs, _, _) => {
-                Err(ObservabilityValueError("logs probes require datasource_uid 'loki'"))
+                Err(ObservabilityValueError("logs probes need a loki feed"))
             },
-            (ProjectProbeKind::Traces, ObservabilityDatasourceUid::Tempo, threshold) => {
-                Ok(Self::Traces { datasource: TraceProbeDatasource::Tempo, threshold })
+            (
+                ProjectProbeKind::Traces,
+                crate::types::data_sources::DataSourceFeedType::Tempo,
+                threshold,
+            ) => Ok(Self::Traces { feed: TraceProbeFeed::Tempo, threshold }),
+            (
+                ProjectProbeKind::Traces,
+                crate::types::data_sources::DataSourceFeedType::Prometheus,
+                threshold,
+            ) => Ok(Self::Traces { feed: TraceProbeFeed::Prometheus, threshold }),
+            (ProjectProbeKind::Traces, crate::types::data_sources::DataSourceFeedType::Loki, _) => {
+                Err(ObservabilityValueError("traces probes need a tempo or prometheus feed"))
             },
-            (ProjectProbeKind::Traces, ObservabilityDatasourceUid::Mimir, threshold) => {
-                Ok(Self::Traces { datasource: TraceProbeDatasource::Mimir, threshold })
-            },
-            (ProjectProbeKind::Traces, ObservabilityDatasourceUid::Loki, _) => Err(
-                ObservabilityValueError("traces probes require datasource_uid 'tempo' or 'mimir'"),
-            ),
         }
     }
 
@@ -581,11 +558,11 @@ impl ProbeExecutionSpec {
     }
 
     #[must_use]
-    pub const fn datasource_uid(self) -> ObservabilityDatasourceUid {
+    pub const fn feed_type(self) -> crate::types::data_sources::DataSourceFeedType {
         match self {
-            Self::Metrics { .. } => ObservabilityDatasourceUid::Mimir,
-            Self::Logs => ObservabilityDatasourceUid::Loki,
-            Self::Traces { datasource, .. } => datasource.as_datasource_uid(),
+            Self::Metrics { .. } => crate::types::data_sources::DataSourceFeedType::Prometheus,
+            Self::Logs => crate::types::data_sources::DataSourceFeedType::Loki,
+            Self::Traces { feed, .. } => feed.as_feed_type(),
         }
     }
 
@@ -609,13 +586,13 @@ pub struct ValidatedProbeSpec {
 impl ValidatedProbeSpec {
     pub fn try_new(
         kind: ProjectProbeKind,
-        datasource_uid: ObservabilityDatasourceUid,
+        feed_type: crate::types::data_sources::DataSourceFeedType,
         query: ObservabilityProbeQuery,
         threshold: Option<ProbeThreshold>,
         window_seconds: ObservabilityWindowSeconds,
         severity: ProjectProbeSeverity,
     ) -> Result<Self, ObservabilityValueError> {
-        let execution = ProbeExecutionSpec::try_new(kind, datasource_uid, threshold)?;
+        let execution = ProbeExecutionSpec::try_new(kind, feed_type, threshold)?;
         Ok(Self { execution, query, window_seconds, severity })
     }
 
@@ -630,8 +607,8 @@ impl ValidatedProbeSpec {
     }
 
     #[must_use]
-    pub const fn datasource_uid(&self) -> ObservabilityDatasourceUid {
-        self.execution.datasource_uid()
+    pub const fn feed_type(&self) -> crate::types::data_sources::DataSourceFeedType {
+        self.execution.feed_type()
     }
 
     #[must_use]
@@ -700,7 +677,7 @@ mod tests {
     }
 
     #[test]
-    fn probe_spec_makes_illegal_kind_datasource_and_threshold_states_unrepresentable() {
+    fn probe_spec_makes_illegal_kind_feed_and_threshold_states_unrepresentable() {
         let query =
             super::ObservabilityProbeQuery::parse_trimmed("sum(rate(http_errors[5m]))").unwrap();
         let window = super::ObservabilityWindowSeconds::DEFAULT;
@@ -718,7 +695,7 @@ mod tests {
         assert!(
             super::ValidatedProbeSpec::try_new(
                 super::ProjectProbeKind::Metrics,
-                super::ObservabilityDatasourceUid::Mimir,
+                crate::types::data_sources::DataSourceFeedType::Prometheus,
                 query.clone(),
                 Some(threshold),
                 window,
@@ -729,7 +706,7 @@ mod tests {
         assert!(
             super::ValidatedProbeSpec::try_new(
                 super::ProjectProbeKind::Metrics,
-                super::ObservabilityDatasourceUid::Loki,
+                crate::types::data_sources::DataSourceFeedType::Loki,
                 query.clone(),
                 Some(threshold),
                 window,
@@ -740,7 +717,7 @@ mod tests {
         assert!(
             super::ValidatedProbeSpec::try_new(
                 super::ProjectProbeKind::Logs,
-                super::ObservabilityDatasourceUid::Loki,
+                crate::types::data_sources::DataSourceFeedType::Loki,
                 query.clone(),
                 Some(threshold),
                 window,
@@ -751,7 +728,7 @@ mod tests {
         assert!(
             super::ValidatedProbeSpec::try_new(
                 super::ProjectProbeKind::Logs,
-                super::ObservabilityDatasourceUid::Loki,
+                crate::types::data_sources::DataSourceFeedType::Loki,
                 query.clone(),
                 None,
                 window,
@@ -762,7 +739,7 @@ mod tests {
         assert!(
             super::ValidatedProbeSpec::try_new(
                 super::ProjectProbeKind::Traces,
-                super::ObservabilityDatasourceUid::Tempo,
+                crate::types::data_sources::DataSourceFeedType::Tempo,
                 query.clone(),
                 Some(threshold),
                 window,
@@ -773,7 +750,7 @@ mod tests {
         assert!(
             super::ValidatedProbeSpec::try_new(
                 super::ProjectProbeKind::Traces,
-                super::ObservabilityDatasourceUid::Loki,
+                crate::types::data_sources::DataSourceFeedType::Loki,
                 query,
                 None,
                 window,

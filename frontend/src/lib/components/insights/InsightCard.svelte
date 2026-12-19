@@ -6,9 +6,11 @@
     canHandoffStage,
     defaultOptionIndex,
     effortLabel,
+    formatBaselinePeriod,
     formatConfidence,
     formatReflectSummary,
     isExternalHref,
+    recurrenceHref,
     safeEvidenceHref,
     signalKindLabel,
     signalKindTone,
@@ -58,9 +60,17 @@
       ? selectedOptionIndex
       : defaultOptionIndex(insight.options),
   );
+  const affected = $derived(insight.evidence.affectedProjects ?? []);
+  const fleet = $derived(affected.length > 0);
   const stage = $derived(stitchStage(insight));
+  const baselinePeriod = $derived(formatBaselinePeriod(insight));
   const reflectSummary = $derived(formatReflectSummary(insight));
-  const evidenceHref = $derived(safeEvidenceHref(insight.evidence.link));
+  const evidenceLink = $derived(
+    fleet && insight.metric === "queue_wait_p95" && insight.evidence.link === "/performance"
+      ? { link: "/machines", linkLabel: "View machines" }
+      : insight.evidence,
+  );
+  const evidenceHref = $derived(safeEvidenceHref(evidenceLink.link));
   const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
   const canHandoff = $derived(canHandoffStage(stage));
   const canDismiss = $derived(canDismissStage(stage));
@@ -116,11 +126,26 @@
         />
         <StatusBadge
           tone={stitchStageTone(stage)}
-          label={stitchStageLabel(stage)}
+          label={insight.expiryReason ? "Expired" : stitchStageLabel(stage)}
           size="sm"
           live={false}
         />
-        {#if project}
+        {#if insight.recheckNote}
+          <StatusBadge tone="neutral" label="Not rechecked" size="sm" live={false} />
+        {/if}
+        {#if fleet}
+          <StatusBadge tone="neutral" label="Fleet" size="sm" live={false} />
+          {#each affected as slug}
+            <a
+              href={`/projects/${encodeURIComponent(slug)}`}
+              class="inline-flex items-center rounded-control border border-border-subtle
+                     bg-surface-subtle px-2 py-0.5 font-mono text-xs text-fg-secondary
+                     transition-colors hover:border-border-strong hover:text-fg-primary"
+            >
+              {slug}
+            </a>
+          {/each}
+        {:else if project}
           <a
             href={`/projects/${encodeURIComponent(project.slug)}`}
             class="inline-flex items-center rounded-control border border-border-subtle
@@ -135,6 +160,20 @@
         </span>
       </div>
 
+      {#if insight.expiryReason}
+        <p class="text-sm text-fg-secondary">{insight.expiryReason}</p>
+      {/if}
+      {#if insight.recheckNote}
+        <p class="text-sm text-fg-secondary">{insight.recheckNote}</p>
+      {/if}
+      {#if insight.previousInsightId}
+        <a
+          href={recurrenceHref(insight.previousInsightId, actionQuery)}
+          class="text-xs text-accent underline underline-offset-2 hover:text-accent-hover"
+        >
+          Previous occurrence #{insight.previousInsightId}
+        </a>
+      {/if}
       <h2 class="text-base font-semibold tracking-tight text-fg-primary sm:text-lg">
         {insight.title}
       </h2>
@@ -208,10 +247,13 @@
       </span>
       <div class="flex flex-wrap items-center gap-3 font-mono text-xs text-fg-secondary">
         <span>
-          {metricLabel(insight.metric)} ({formatScope(insight.scope)}):
+          {metricLabel(insight.metric)} ({fleet ? "Fleet" : formatScope(insight.scope)}):
           <strong class="text-fg-primary">
             {formatMetricValue(insight.metric, insight.baselineValue)}
           </strong>
+          {#if baselinePeriod}
+            ({baselinePeriod})
+          {/if}
         </span>
         {#if insight.evidence.sampleCount > 0}
           <span>{insight.evidence.sampleCount} samples</span>
@@ -223,7 +265,7 @@
             rel={evidenceExternal ? "noopener noreferrer" : undefined}
             class="text-accent underline underline-offset-2 hover:text-accent-hover"
           >
-            {insight.evidence.linkLabel ?? "View evidence"}
+            {evidenceLink.linkLabel ?? "View evidence"}
           </a>
         {/if}
       </div>
@@ -316,8 +358,12 @@
     class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3"
   >
     <p class="text-xs text-fg-secondary">
-      Hand-off opens a tracked GitHub issue with your chosen option; garimpo never edits code or
-      opens PRs.
+      {#if fleet && project}
+        Hand-off opens a tracked GitHub issue in {project.repository}.
+      {:else}
+        Hand-off opens a tracked GitHub issue with your chosen option. garimpo never edits code or
+        opens PRs.
+      {/if}
     </p>
     <div class="flex flex-wrap items-center gap-2">
       {#if canHandoff}

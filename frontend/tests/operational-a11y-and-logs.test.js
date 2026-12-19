@@ -317,6 +317,7 @@ describe("operational contrast and target sizes", () => {
         data: {
           pageTitle: "Admin",
           publicId: "adm_1234567890",
+          totpEnabled: true,
           passkeys: { status: "ok", items: [] },
           crons: {
             status: "ok",

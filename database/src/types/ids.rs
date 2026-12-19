@@ -94,6 +94,11 @@ diesel_ids!(
     ScheduleId(i64) as BigInt,
     SlotId(i64) as BigInt,
     ProjectProbeId(i64) as BigInt,
+    DataSourceId(i64) as BigInt,
+    DataSourceFeedId(i64) as BigInt,
+    AnalystId(i64) as BigInt,
+    AnalysisId(i64) as BigInt,
+    AnalystInsightId(i64) as BigInt,
 );
 
 diesel_ids!(
@@ -118,6 +123,11 @@ positive_ids!(
     ScheduleId,
     SlotId,
     ProjectProbeId,
+    DataSourceId,
+    DataSourceFeedId,
+    AnalystId,
+    AnalysisId,
+    AnalystInsightId,
     LeaseId,
 );
 

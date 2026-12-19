@@ -152,7 +152,48 @@ pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 6] {
+pub const PRUNE_WEBHOOK_PAYLOADS: crate::cron::Cron = crate::cron::Cron::new(
+    "prune-webhook-payloads",
+    std::time::Duration::from_hours(1),
+    std::time::Duration::from_mins(5),
+    database::Budget::of(2),
+    |context, _stop| {
+        Box::pin(async move {
+            let pool = context.database.pool();
+            let summary = features::github::prune_expired_webhook_payloads(&pool).await?;
+            let deleted_unverified =
+                features::github::delete_stale_unverified_deliveries(&pool).await?;
+            tracing::info!(
+                pruned = summary.pruned_count,
+                reclaimed_bytes = summary.reclaimed_bytes,
+                deleted_unverified,
+                "pruned expired webhook delivery payloads"
+            );
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+pub const ENQUEUE_ANALYSES: crate::cron::Cron = crate::cron::Cron::new(
+    "enqueue-analyses",
+    std::time::Duration::from_mins(5),
+    std::time::Duration::from_secs(30),
+    database::Budget::of(1),
+    |context, _stop| {
+        Box::pin(async move {
+            let enqueued = features::analyses::enqueue_due(&context.database.pool()).await?;
+            tracing::info!(
+                findings = enqueued.findings,
+                reviews = enqueued.reviews,
+                over_budget = enqueued.over_budget,
+                "queued the analyses that were due"
+            );
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 8] {
     [
         enrolments,
         EXPIRE_CHALLENGES,
@@ -160,6 +201,8 @@ const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 6] {
         ARTIFACT_RETENTION,
         REFLECT_INSIGHTS,
         SENTINEL_SWEEP,
+        PRUNE_WEBHOOK_PAYLOADS,
+        ENQUEUE_ANALYSES,
     ]
 }
 

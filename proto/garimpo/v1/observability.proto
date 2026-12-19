@@ -1,6 +1,7 @@
 syntax = "proto3";
 package garimpo.v1;
 
+import "garimpo/v1/data_sources.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
@@ -17,13 +18,6 @@ enum ProjectProbeKind {
   PROJECT_PROBE_KIND_METRICS = 1;
   PROJECT_PROBE_KIND_LOGS = 2;
   PROJECT_PROBE_KIND_TRACES = 3;
-}
-
-enum ObservabilityDatasourceUid {
-  OBSERVABILITY_DATASOURCE_UID_UNSPECIFIED = 0;
-  OBSERVABILITY_DATASOURCE_UID_MIMIR = 1;
-  OBSERVABILITY_DATASOURCE_UID_LOKI = 2;
-  OBSERVABILITY_DATASOURCE_UID_TEMPO = 3;
 }
 
 enum ProbeThresholdComparator {
@@ -60,12 +54,23 @@ message ProjectObservability {
   google.protobuf.Timestamp updated_at = 10;
 }
 
+message ProbeFeed {
+  string public_id = 1;
+  string uid = 2;
+  string name = 3;
+  DataSourceFeedType type = 4;
+  string data_source_name = 5;
+  bool data_source_enabled = 6;
+  google.protobuf.Timestamp missing_since = 7;
+}
+
 message ProjectProbe {
+  reserved 5;
+  reserved "datasource_uid";
   string public_id = 1;
   string project_public_id = 2;
   string name = 3;
   ProjectProbeKind kind = 4;
-  ObservabilityDatasourceUid datasource_uid = 5;
   string query = 6;
   optional ProbeThreshold threshold = 7;
   uint32 window_seconds = 8;
@@ -73,6 +78,7 @@ message ProjectProbe {
   bool enabled = 10;
   google.protobuf.Timestamp created_at = 11;
   google.protobuf.Timestamp updated_at = 12;
+  ProbeFeed feed = 13;
 }
 
 message GetObservabilityRequest {
@@ -106,6 +112,8 @@ message SetObservabilityResponse {
 }
 
 message UpsertProbeRequest {
+  reserved 6;
+  reserved "datasource_uid";
   oneof lookup {
     string project_public_id = 1;
     string project_slug = 2;
@@ -113,12 +121,12 @@ message UpsertProbeRequest {
   optional string probe_public_id = 3;
   string name = 4;
   ProjectProbeKind kind = 5;
-  ObservabilityDatasourceUid datasource_uid = 6;
   string query = 7;
   optional ProbeThreshold threshold = 8;
   uint32 window_seconds = 9;
   ProjectProbeSeverity severity = 10;
   bool enabled = 11;
+  string feed_public_id = 12;
 }
 
 message UpsertProbeResponse {

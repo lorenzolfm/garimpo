@@ -3,7 +3,7 @@ pub enum ProjectProbeDispatch {
     Metrics { comparison: sentinel::config::Comparison, threshold: f64 },
     Logs,
     TracesTempo { comparison: sentinel::config::Comparison, threshold: f64 },
-    TracesMimir { comparison: sentinel::config::Comparison, threshold: f64 },
+    TracesPrometheus { comparison: sentinel::config::Comparison, threshold: f64 },
 }
 
 #[derive(Debug, Clone)]
@@ -12,6 +12,7 @@ pub struct ProjectProbeTarget {
     pub project_repo: sentinel::config::Repo,
     pub probe_name: sentinel::config::ProbeName,
     pub dispatch: ProjectProbeDispatch,
+    pub data_source_id: database::types::DataSourceId,
     pub datasource_uid: sentinel::config::DatasourceUid,
     pub query: String,
     pub window_seconds: database::types::observability::ObservabilityWindowSeconds,
@@ -24,6 +25,7 @@ pub struct LoadedProjectProbes {
     pub probes: Vec<ProjectProbeTarget>,
     pub repos: Vec<sentinel::config::Repo>,
     pub failures: Vec<(sentinel::config::ProbeName, String)>,
+    pub connections: Vec<database::queries::data_sources::SealedConnection>,
 }
 
 #[must_use]
@@ -97,11 +99,10 @@ pub async fn load_active_probes_in_tx(
                 unreachable!("SentinelProbeName matches sentinel::ProbeName: {error}")
             });
         let execution = row.probe.execution();
-        let datasource_uid =
-            sentinel::config::DatasourceUid::parse(execution.datasource_uid().as_str())
-                .unwrap_or_else(|error| {
-                    unreachable!("ObservabilityDatasourceUid is a valid DatasourceUid: {error}")
-                });
+        let datasource_uid = sentinel::config::DatasourceUid::parse(row.feed.feed.uid.as_str())
+            .unwrap_or_else(|error| {
+                unreachable!("DataSourceFeedUid is a valid DatasourceUid: {error}")
+            });
         let dispatch = match execution {
             database::types::observability::ProbeExecutionSpec::Metrics { threshold } => {
                 let (comparison, threshold) = resolve_threshold(threshold);
@@ -109,23 +110,24 @@ pub async fn load_active_probes_in_tx(
             },
             database::types::observability::ProbeExecutionSpec::Logs => ProjectProbeDispatch::Logs,
             database::types::observability::ProbeExecutionSpec::Traces {
-                datasource: database::types::observability::TraceProbeDatasource::Tempo,
+                feed: database::types::observability::TraceProbeFeed::Tempo,
                 threshold,
             } => {
                 let (comparison, threshold) = resolve_threshold(threshold);
                 ProjectProbeDispatch::TracesTempo { comparison, threshold }
             },
             database::types::observability::ProbeExecutionSpec::Traces {
-                datasource: database::types::observability::TraceProbeDatasource::Mimir,
+                feed: database::types::observability::TraceProbeFeed::Prometheus,
                 threshold,
             } => {
                 let (comparison, threshold) = resolve_threshold(threshold);
-                ProjectProbeDispatch::TracesMimir { comparison, threshold }
+                ProjectProbeDispatch::TracesPrometheus { comparison, threshold }
             },
         };
         let is_traces = matches!(
             dispatch,
-            ProjectProbeDispatch::TracesTempo { .. } | ProjectProbeDispatch::TracesMimir { .. }
+            ProjectProbeDispatch::TracesTempo { .. }
+                | ProjectProbeDispatch::TracesPrometheus { .. }
         );
         let default_subject = row
             .observability
@@ -145,12 +147,21 @@ pub async fn load_active_probes_in_tx(
             project_repo,
             probe_name,
             dispatch,
+            data_source_id: row.feed.source.id,
             datasource_uid,
             query: row.probe.query.into_string(),
             window_seconds: row.probe.window_seconds,
             severity: map_severity(row.probe.severity),
             default_subject,
         });
+    }
+    let used: std::collections::BTreeSet<database::types::DataSourceId> =
+        loaded.probes.iter().map(|probe| probe.data_source_id).collect();
+    if !used.is_empty() {
+        let ids: Vec<database::types::DataSourceId> = used.into_iter().collect();
+        loaded.connections =
+            database::queries::data_sources::list_sealed_connections(connection, &ids).await?;
+        assert_eq!(loaded.connections.len(), ids.len());
     }
     Ok(loaded)
 }

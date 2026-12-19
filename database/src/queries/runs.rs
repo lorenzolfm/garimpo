@@ -435,6 +435,11 @@ pub enum RecordJobArtifactOutcome {
     StaleLease,
     Conflict,
     TooManyArtifacts,
+    OutsideLeasedAttempt,
+}
+
+fn step_artifact_prefix(attempt: crate::types::NonNegativeSmallint) -> String {
+    format!("step-artifacts/attempt-{}/", *attempt)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,7 +506,7 @@ pub async fn record_job_artifact_for_lease(
     let active_lease = crate::schema::jobs::state
         .eq_any(active_states)
         .and(crate::schema::jobs::lease_expires_at.gt(now));
-    let fenced: Option<crate::types::JobId> =
+    let fenced: Option<crate::types::NonNegativeSmallint> =
         if input.kind == crate::types::ArtifactKind::MutationReport {
             let stopped_mutation = crate::schema::jobs::kind
                 .eq(crate::types::JobKind::Mutation)
@@ -510,7 +515,7 @@ pub async fn record_job_artifact_for_lease(
             crate::schema::jobs::table
                 .filter(base_filter)
                 .filter(active_lease.or(stopped_mutation))
-                .select(crate::schema::jobs::id)
+                .select(crate::schema::jobs::attempt)
                 .for_update()
                 .load_at_most_one(connection)
                 .await?
@@ -518,13 +523,22 @@ pub async fn record_job_artifact_for_lease(
             crate::schema::jobs::table
                 .filter(base_filter)
                 .filter(active_lease)
-                .select(crate::schema::jobs::id)
+                .select(crate::schema::jobs::attempt)
                 .for_update()
                 .load_at_most_one(connection)
                 .await?
         };
-    if fenced.is_none() {
+    let Some(attempt) = fenced else {
         return Ok(RecordJobArtifactOutcome::StaleLease);
+    };
+    assert!(*attempt > 0, "a leased job has started at least one attempt");
+    let step_prefix = (input.kind == crate::types::ArtifactKind::StepArtifact)
+        .then(|| step_artifact_prefix(attempt));
+    if let Some(prefix) = &step_prefix {
+        assert!(payload.is_some(), "a step artifact always stores its payload");
+        if !input.relative_path.starts_with(prefix) {
+            return Ok(RecordJobArtifactOutcome::OutsideLeasedAttempt);
+        }
     }
 
     let existing: Option<JobArtifactRow> = crate::schema::job_artifacts::table
@@ -551,11 +565,32 @@ pub async fn record_job_artifact_for_lease(
         return Ok(RecordJobArtifactOutcome::Conflict);
     }
 
-    let existing_count: i64 = crate::schema::job_artifacts::table
-        .filter(crate::schema::job_artifacts::job_id.eq(input.job_id))
-        .count()
-        .load_one(connection)
-        .await?;
+    let of_the_job = crate::schema::job_artifacts::table
+        .filter(crate::schema::job_artifacts::job_id.eq(input.job_id));
+    let existing_count: i64 = match &step_prefix {
+        Some(prefix) => {
+            of_the_job
+                .filter(
+                    crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::StepArtifact),
+                )
+                .filter(crate::queries::sql_functions::artifact_path_starts_with(
+                    crate::schema::job_artifacts::relative_path,
+                    prefix,
+                ))
+                .count()
+                .load_one(connection)
+                .await?
+        },
+        None => {
+            of_the_job
+                .filter(
+                    crate::schema::job_artifacts::kind.ne(crate::types::ArtifactKind::StepArtifact),
+                )
+                .count()
+                .load_one(connection)
+                .await?
+        },
+    };
     if existing_count >= ARTIFACTS_PER_JOB_MAX {
         return Ok(RecordJobArtifactOutcome::TooManyArtifacts);
     }
@@ -571,6 +606,147 @@ pub async fn record_job_artifact_for_lease(
             .await?;
     }
     Ok(RecordJobArtifactOutcome::Created(Box::new(created)))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListUpstreamStepArtifactsOutcome {
+    Listed { job_name: crate::types::JobName, artifacts: Vec<JobArtifactRow> },
+    StaleLease,
+    NotInDependsOn,
+    UpstreamJobNotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetUpstreamStepArtifactPayloadOutcome {
+    Found {
+        job_name: crate::types::JobName,
+        artifact: Box<JobArtifactRow>,
+        payload: Option<Vec<u8>>,
+    },
+    StaleLease,
+    NotFound,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct LeaseJobContextRow {
+    run_id: crate::types::RunId,
+    depends_on: Vec<Option<String>>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct UpstreamJobRow {
+    id: crate::types::JobId,
+    name: crate::types::JobName,
+    attempt: crate::types::NonNegativeSmallint,
+}
+
+async fn leased_job_context(
+    connection: &mut crate::ReadConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    lease_id: crate::types::LeaseId,
+    job_id: crate::types::JobId,
+) -> Result<Option<LeaseJobContextRow>, crate::Error> {
+    let now = connection.now();
+    crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(job_id))
+        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+        .filter(crate::schema::jobs::lease_id.eq(lease_id))
+        .filter(crate::schema::jobs::state.eq_any([
+            crate::types::JobState::Leased,
+            crate::types::JobState::Running,
+            crate::types::JobState::Stopping,
+        ]))
+        .filter(crate::schema::jobs::lease_expires_at.gt(now))
+        .select(LeaseJobContextRow::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+impl LeaseJobContextRow {
+    fn depends_on(&self, name: &crate::types::JobName) -> bool {
+        self.depends_on.iter().flatten().any(|dependency| dependency == name.as_str())
+    }
+}
+
+pub async fn list_upstream_step_artifacts_for_lease(
+    connection: &mut crate::ReadConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    lease_id: crate::types::LeaseId,
+    job_id: crate::types::JobId,
+    upstream_job_name: &crate::types::JobName,
+) -> Result<ListUpstreamStepArtifactsOutcome, crate::Error> {
+    let current = leased_job_context(connection, worker_id, lease_id, job_id).await?;
+    let Some(current) = current else {
+        return Ok(ListUpstreamStepArtifactsOutcome::StaleLease);
+    };
+    if !current.depends_on(upstream_job_name) {
+        return Ok(ListUpstreamStepArtifactsOutcome::NotInDependsOn);
+    }
+    let upstream: Option<UpstreamJobRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq(current.run_id))
+        .filter(crate::schema::jobs::name.eq(upstream_job_name))
+        .select(UpstreamJobRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(upstream) = upstream else {
+        return Ok(ListUpstreamStepArtifactsOutcome::UpstreamJobNotFound);
+    };
+    let artifacts = crate::schema::job_artifacts::table
+        .filter(crate::schema::job_artifacts::job_id.eq(upstream.id))
+        .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::StepArtifact))
+        .filter(crate::queries::sql_functions::artifact_path_starts_with(
+            crate::schema::job_artifacts::relative_path,
+            step_artifact_prefix(upstream.attempt),
+        ))
+        .order(crate::schema::job_artifacts::id.asc())
+        .select(JobArtifactRow::as_select())
+        .load_up_to(connection, ARTIFACTS_PER_QUERY_MAX_NZ)
+        .await?;
+    Ok(ListUpstreamStepArtifactsOutcome::Listed { job_name: upstream.name, artifacts })
+}
+
+pub async fn get_upstream_step_artifact_payload_for_lease(
+    connection: &mut crate::ReadConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    lease_id: crate::types::LeaseId,
+    job_id: crate::types::JobId,
+    artifact_public_id: crate::types::Uuidv7,
+) -> Result<GetUpstreamStepArtifactPayloadOutcome, crate::Error> {
+    let current = leased_job_context(connection, worker_id, lease_id, job_id).await?;
+    let Some(current) = current else {
+        return Ok(GetUpstreamStepArtifactPayloadOutcome::StaleLease);
+    };
+    let artifact: Option<JobArtifactRow> = crate::schema::job_artifacts::table
+        .filter(crate::schema::job_artifacts::public_id.eq(artifact_public_id))
+        .filter(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::StepArtifact))
+        .select(JobArtifactRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(artifact) = artifact else {
+        return Ok(GetUpstreamStepArtifactPayloadOutcome::NotFound);
+    };
+    let upstream: Option<UpstreamJobRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::id.eq(artifact.job_id))
+        .filter(crate::schema::jobs::run_id.eq(current.run_id))
+        .select(UpstreamJobRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let Some(upstream) = upstream else {
+        return Ok(GetUpstreamStepArtifactPayloadOutcome::NotFound);
+    };
+    if !current.depends_on(&upstream.name)
+        || !artifact.relative_path.starts_with(&step_artifact_prefix(upstream.attempt))
+    {
+        return Ok(GetUpstreamStepArtifactPayloadOutcome::NotFound);
+    }
+    let payload = artifact_payload(connection, &artifact).await?;
+    Ok(GetUpstreamStepArtifactPayloadOutcome::Found {
+        job_name: upstream.name,
+        artifact: Box::new(artifact),
+        payload,
+    })
 }
 
 pub async fn get_artifact_with_payload(
@@ -885,11 +1061,13 @@ pub async fn list_retention_artifacts(
 ) -> Result<Vec<JobArtifactRow>, crate::Error> {
     crate::schema::job_artifacts::table
         .filter(
-            crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::MutationReport).or(
-                crate::schema::job_artifacts::kind
+            crate::schema::job_artifacts::kind
+                .eq(crate::types::ArtifactKind::MutationReport)
+                .or(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::JunitReport))
+                .or(crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::StepArtifact))
+                .or(crate::schema::job_artifacts::kind
                     .eq(crate::types::ArtifactKind::Crash)
-                    .and(crate::schema::job_artifacts::acknowledged_at.is_not_null()),
-            ),
+                    .and(crate::schema::job_artifacts::acknowledged_at.is_not_null())),
         )
         .order((
             crate::schema::job_artifacts::created_at.asc(),

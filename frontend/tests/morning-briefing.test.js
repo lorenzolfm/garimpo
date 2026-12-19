@@ -80,6 +80,7 @@ function makeRun(overrides = {}) {
     actor: "lorenzolfm",
     state: "succeeded",
     cancelReason: null,
+    supersededByRunId: null,
     createdAt: "2026-12-17T07:30:00.000Z",
     startedAt: "2026-12-17T07:31:00.000Z",
     finishedAt: "2026-12-17T07:35:00.000Z",
@@ -668,5 +669,71 @@ describe("MorningBriefingCards SSR", () => {
     });
     assert.match(disconnected.body, /Status unavailable while disconnected\./);
     assert.match(disconnected.body, /opacity-75/);
+  });
+
+  it("counts all config failures while limiting previews", () => {
+    const count = briefing.BRIEFING_FAILURES_MAX + 1;
+    const projects = Array.from({ length: count }, (_, index) => ({
+      id: String(index + 1),
+      slug: `project-${index}`,
+      enabled: true,
+      defaultBranch: "main",
+      configSyncError: "invalid config",
+      configSyncErrorAt: NOW_ISO,
+    }));
+    const data = briefing.deriveMorningBriefing(
+      makeSources({ projects: { status: "ok", data: projects } }),
+      NOW_ISO,
+    );
+    assert.equal(data.defaultBranchFailures.status, "ok");
+    assert.equal(data.defaultBranchFailures.data.configSyncErrorCount, count);
+    assert.equal(data.defaultBranchFailures.data.configSyncErrors.length, count - 1);
+  });
+
+  it("flags projects with config sync errors instead of showing all-green", () => {
+    const data = briefing.deriveMorningBriefing(
+      makeSources({
+        projects: {
+          status: "ok",
+          data: [
+            {
+              id: "1",
+              slug: "garimpo",
+              defaultBranch: "main",
+              enabled: true,
+              configSyncError: "parse error at line 14\nunknown field `fuzz_timeout`",
+              configSyncErrorAt: NOW_ISO,
+            },
+            {
+              id: "2",
+              slug: "disabled-repo",
+              defaultBranch: "main",
+              enabled: false,
+              configSyncError: "ignored when disabled",
+              configSyncErrorAt: NOW_ISO,
+            },
+          ],
+        },
+        runs: {
+          status: "ok",
+          data: [makeRun({ id: "600", projectId: "1", state: "succeeded" })],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    assert.equal(data.defaultBranchFailures.status, "ok");
+    assert.equal(data.defaultBranchFailures.data.failureCount, 0);
+    assert.equal(data.defaultBranchFailures.data.configSyncErrorCount, 1);
+    assert.equal(data.defaultBranchFailures.data.configSyncErrors[0].href, "/projects/garimpo");
+
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+
+    assert.doesNotMatch(body, /All default branches green/);
+    assert.match(body, /1 config sync error/);
+    assert.match(body, /href="\/projects\/garimpo"/);
+    assert.match(body, /parse error at line 14 unknown field `fuzz_timeout`/);
   });
 });

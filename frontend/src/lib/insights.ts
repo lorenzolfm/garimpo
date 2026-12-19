@@ -46,6 +46,7 @@ export type InsightEvidenceView = {
   linkLabel: string | null;
   sampleCount: number;
   details: string[];
+  affectedProjects?: string[];
 };
 
 export type StitchInsightLifecycleView =
@@ -66,6 +67,9 @@ export type StitchInsightView = {
   expectedImpact: string | null;
   confidence: number;
   rankScore: number;
+  expiryReason?: string;
+  previousInsightId?: string;
+  recheckNote?: string;
   chosenOption: string | null;
   baselineValue: number;
   baselineWindowStart: string | null;
@@ -96,10 +100,9 @@ export const STAGE_FILTER_PILLS = Object.freeze([
 
 export type StageFilterId = (typeof STAGE_FILTER_PILLS)[number]["id"];
 
-export type CardSelection =
-  | { kind: "none" }
-  | { kind: "focused"; insightId: string }
-  | { kind: "dismiss_armed"; insightId: string };
+type InitialCardSelection = { kind: "none" } | { kind: "focused"; insightId: string };
+
+export type CardSelection = InitialCardSelection | { kind: "dismiss_armed"; insightId: string };
 
 export type InsightsProjectOption = {
   id: string;
@@ -173,6 +176,15 @@ export function canHandoffStage(stage: StitchStage): boolean {
 
 export function canDismissStage(stage: StitchStage): boolean {
   return stage === "open" || stage === "issue_filed";
+}
+
+export function initialCardSelection(
+  focusId: string | null | undefined,
+  insights: readonly StitchInsightView[],
+): InitialCardSelection {
+  if (!focusId) return { kind: "none" };
+  const match = insights.find((item) => item.id === focusId);
+  return match ? { kind: "focused", insightId: match.id } : { kind: "none" };
 }
 
 export function reconcileCardSelection(
@@ -378,6 +390,25 @@ export function effortLabel(effort: OptionEffortName): string {
   }
 }
 
+const SWEPT_METRIC =
+  /^metrics:(slowest-check|shared-derivation|flaky-check|cargo-cache-miss|queue-wait):/;
+
+const PERIOD_DAY = new Intl.DateTimeFormat("en-GB", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  timeZone: "UTC",
+});
+
+export function formatBaselinePeriod(insight: StitchInsightView): string | null {
+  const { fingerprint, baselineWindowStart, baselineWindowEnd } = insight;
+  if (fingerprint !== null && !SWEPT_METRIC.test(fingerprint)) return null;
+  if (baselineWindowStart === null || baselineWindowEnd === null) return null;
+  const [start, end] = [baselineWindowStart, baselineWindowEnd].map((raw) => new Date(raw));
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
+  return `${PERIOD_DAY.format(start)} to ${PERIOD_DAY.format(end)}`;
+}
+
 export function formatConfidence(confidence: number): string {
   if (!Number.isFinite(confidence)) return "—";
   const pct = Math.round(Math.max(0, Math.min(1, confidence)) * 100);
@@ -417,4 +448,16 @@ export function safeEvidenceHref(link: string | null): string | null {
 
 export function isExternalHref(href: string): boolean {
   return href.startsWith("https://") || href.startsWith("http://");
+}
+
+export function recurrenceHref(previousInsightId: string, actionQuery = ""): string {
+  const current = new URLSearchParams(actionQuery);
+  const params = new URLSearchParams();
+  const project = current.get("project")?.trim();
+  if (project) params.set("project", project);
+  const signal = parseSignalFilter(current.get("signal"));
+  if (signal !== "all") params.set("signal", signal);
+  params.set("dismissed", "1");
+  params.set("focus", previousInsightId);
+  return `/insights?${params.toString()}#insight-card-${previousInsightId}`;
 }

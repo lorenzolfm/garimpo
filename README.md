@@ -57,6 +57,38 @@ Each step gets one attempt by default. Set `max_attempts` from 1 to 100 to retry
 timeouts. The limit includes the first attempt. With `allow_failure = true`, an exhausted failure
 or timeout stays visible and counts as success for dependencies and the run.
 
+Set `junit_reports` on a step to show its test results on the run page and in the GitHub check, for
+example `junit_reports = ["target/nextest/default/junit.xml", "packages/**/junit.xml"]`. Paths are
+relative to the repository root. `*` matches within one path segment and `**` matches any number.
+
+Set `artifacts` on a step to keep files from its workspace. The run page lists them for download
+for 30 days. A later step that lists the producer in `needs` can fetch them before it runs:
+
+```toml
+[[steps]]
+name = "build"
+command = "cargo build --release"
+artifacts = [
+  { name = "dist", paths = ["target/release/app", "assets"] },
+  { paths = ["logs/**/*.log"], when = "on_failure" },
+]
+
+[[steps]]
+name = "smoke"
+needs = ["build"]
+command = "./imported/target/release/app --version"
+download_artifacts = [{ from = "build", name = "dist", path = "imported" }]
+```
+
+Artifact paths use the same wildcards as `junit_reports`, and a path to a directory includes its
+files. `when` is `"on_success"` by default and can be `"on_failure"` or `"always"`. A named
+artifact that holds a directory or several files is stored as one `.tar.zst` archive. Other files
+are stored one by one. Downloads keep the paths relative to the repository root and the executable
+bit, and write below `path` when you set it. Without `name`, a download fetches every artifact from
+the latest attempt of the source step. The step fails if there is nothing to download, or if it
+passed but its artifacts could not be stored. An attempt can store 64 artifacts of up to 16 MiB
+each, and an archive can hold 128 MiB before compression. Symbolic links and `.git` are left out.
+
 By default, `when.status = "on_success"` requires successful dependencies. Use `"on_failure"`
 to run after at least one dependency fails, or `"always"` to run after all dependencies finish
 regardless of outcome. A skipped failure hook does not trigger another failure hook. Branch and
@@ -94,6 +126,8 @@ See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` re
 
 Connect to `/mcp` on `MCP_SOCKET` with a bearer token. Mint a separate token for each agent.
 Use `--scope read` for inspection or `--scope write` to include the four actions below.
+Use `--scope analyst --project <slug> --ttl 4h` for an agent that studies one project: it reads
+that project's CI and its metrics, logs, and traces. See [docs/mcp.md](docs/mcp.md).
 
 ```sh
 garimpo admin mcp-token create --name ci-repair --scope write --ttl 7d
@@ -128,6 +162,7 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Product rename checklist](docs/rename-checklist.md)
 - [ADR-003: This repo becomes `garimpo` and takes over the standalone `garimpo` project](docs/adr-003-garimpo-takeover.md) — naming, mapping of old `garimpo` concepts to this repo's issues, crate-by-crate port plan, schema merge, and what happens to each open old `garimpo` issue.
 - [GitOps Runbook: Projects and Machine Enrollment](docs/gitops-runbook.md) — adding/removing repos in `projects.toml`, minting CLI pairing tokens, enrolling homelab/NixOS/darwin workers, re-pairing after state-dir loss, and revoking machines.
+- [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst`.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.
 - [`garimpo-worker` container image and Kubernetes deployment](docs/worker.md) — self-contained OCI image layout outside `/nix/store`, homelab-2 pod manifest over `github-runner-nix-daemon`, and local verification runbook.
 

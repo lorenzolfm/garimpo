@@ -2,16 +2,32 @@
   import type { Snippet } from "svelte";
   import type { HTMLInputAttributes } from "svelte/elements";
 
-  interface Props extends Omit<HTMLInputAttributes, "size" | "class" | "value"> {
-    label?: string | Snippet;
-    type?: "text" | "password" | "email" | "search" | "tel" | "url";
-    defaultValue?: string;
-    value?: string;
-    size?: "sm" | "md";
-    mono?: boolean;
-    class?: string;
-    wrapperClass?: string;
-  }
+  type InputValue =
+    | { type: "number"; value?: number; defaultValue?: number }
+    | {
+        type?:
+          | "text"
+          | "password"
+          | "email"
+          | "search"
+          | "tel"
+          | "url"
+          | "datetime-local"
+          | "date"
+          | "time";
+        value?: string;
+        defaultValue?: string;
+      };
+
+  type Props = Omit<HTMLInputAttributes, "size" | "class" | keyof InputValue> &
+    InputValue & {
+      label?: string | Snippet;
+      element?: HTMLInputElement;
+      size?: "sm" | "md";
+      mono?: boolean;
+      class?: string;
+      wrapperClass?: string;
+    };
 
   const controlId = $props.id();
   let {
@@ -20,6 +36,7 @@
     type = "text",
     defaultValue,
     value = $bindable(defaultValue),
+    element = $bindable(),
     size = "md",
     mono = false,
     class: className = "",
@@ -40,6 +57,7 @@
 
 {#snippet inputControl()}
   <input
+    bind:this={element}
     {id}
     {...rest}
     {type}

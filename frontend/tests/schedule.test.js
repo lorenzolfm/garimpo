@@ -1066,6 +1066,120 @@ describe("schedule pure logic", () => {
       /has unknown status/,
     );
   });
+
+  it("filters slots and recurring schedules by combined machine, project, and kind", () => {
+    const baseSlot = {
+      schedulePublicId: null,
+      scheduleDate: null,
+      scheduleTimeZone: "UTC",
+      startsAt: "2026-12-17T01:00:00.000Z",
+      endsAt: "2026-12-17T03:00:00.000Z",
+      status: /** @type {"scheduled"} */ ("scheduled"),
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      hasCrashedJob: false,
+      createdAt: null,
+      updatedAt: null,
+      shardIndex: null,
+      shardCount: null,
+    };
+    const slots = [
+      {
+        ...baseSlot,
+        publicId: "slot-1",
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        kind: /** @type {"mutation"} */ ("mutation"),
+        capacityUnit: "m1",
+      },
+      {
+        ...baseSlot,
+        publicId: "slot-2",
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        kind: /** @type {"fuzz"} */ ("fuzz"),
+        capacityUnit: "m1",
+      },
+      {
+        ...baseSlot,
+        publicId: "slot-3",
+        projectPublicId: OTHER_PROJECT_ID,
+        projectSlug: "garimpo",
+        kind: /** @type {"mutation"} */ ("mutation"),
+        capacityUnit: "m1",
+      },
+      {
+        ...baseSlot,
+        publicId: "slot-4",
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        kind: /** @type {"mutation"} */ ("mutation"),
+        capacityUnit: "m2",
+      },
+    ];
+    const baseSchedule = {
+      daysOfWeek: scheduleLib.everyNightDays(),
+      startMinuteOfDay: 60,
+      timeZone: "UTC",
+      durationSeconds: 7200,
+      enabled: true,
+      createdAt: null,
+      updatedAt: null,
+      shardCount: null,
+      nextShard: null,
+      shardCoverage: null,
+    };
+    const schedules = [
+      {
+        ...baseSchedule,
+        publicId: "sched-1",
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        kind: /** @type {"mutation"} */ ("mutation"),
+        capacityUnit: "m1",
+      },
+      {
+        ...baseSchedule,
+        publicId: "sched-2",
+        projectPublicId: OTHER_PROJECT_ID,
+        projectSlug: "garimpo",
+        kind: /** @type {"fuzz"} */ ("fuzz"),
+        capacityUnit: "m2",
+      },
+    ];
+
+    assert.deepEqual(
+      scheduleLib.filtersForBooking({ machine: "m1", project: "elo", kind: "mutation" }, slots[1]),
+      { machine: "m1", project: "elo", kind: null },
+    );
+    assert.deepEqual(
+      scheduleLib.filtersForBooking({ machine: "m2", project: "elo", kind: "mutation" }, slots[2]),
+      { machine: null, project: null, kind: "mutation" },
+    );
+    assert.equal(scheduleLib.hasActiveScheduleFilters({}), false);
+    assert.equal(
+      scheduleLib.hasActiveScheduleFilters({ machine: "m1", project: null, kind: null }),
+      true,
+    );
+    assert.equal(scheduleLib.filterScheduleItems(slots, {}).length, 4);
+    assert.deepEqual(
+      scheduleLib
+        .filterScheduleItems(slots, { machine: "m1", project: "ELO", kind: "mutation" })
+        .map((slot) => slot.publicId),
+      ["slot-1"],
+    );
+    assert.deepEqual(
+      scheduleLib
+        .filterScheduleItems(schedules, { machine: "m1", project: "elo", kind: "mutation" })
+        .map((schedule) => schedule.publicId),
+      ["sched-1"],
+    );
+    assert.deepEqual(
+      scheduleLib.buildProjectChoices([{ slug: "garimpo" }, { slug: "elo" }], ["ELO", "raft-rs"]),
+      ["elo", "garimpo", "raft-rs"],
+    );
+  });
 });
 
 describe("schedule SSR and accessibility", () => {
@@ -1592,9 +1706,234 @@ describe("schedule SSR and accessibility", () => {
     assert.match(body, /tabindex="0"[^>]*data-date="2026-12-14"[^>]*data-hour="0"/);
     assert.match(body, /tabindex="-1"[^>]*data-date="2026-12-14"[^>]*data-hour="1"/);
     assert.match(body, /aria-label="Book slot on Monday, Dec 14 at 00:00"/);
-    assert.match(body, /aria-label="Book slot on Monday, Dec 14"[^>]*>\s*\+ Book/);
+    assert.match(
+      body,
+      /aria-label="Book slot on Monday, Dec 14"[^>]*>\s*(?:<!--[^>]*-->\s*)*\+ Book/,
+    );
     assert.match(body, /aria-label="Selected machine status"/);
     assert.match(body, /homelab-1 · online · x86-64 · fuzz/);
+  });
+
+  it("renders cross-route links across detail, recurring, and booking UI", () => {
+    const fuzzSlot = {
+      publicId: SLOT_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      schedulePublicId: SCHEDULE_ID,
+      scheduleDate: "2026-12-17",
+      scheduleTimeZone: "UTC",
+      kind: "fuzz",
+      capacityUnit: "m1",
+      startsAt: "2026-12-17T04:00:00.000Z",
+      endsAt: "2026-12-17T06:00:00.000Z",
+      status: "completed",
+      runId: "42",
+      runPublicId: RUN_PUBLIC_ID,
+      runState: "succeeded",
+      hasCrashedJob: false,
+      createdAt: null,
+      updatedAt: null,
+      shardIndex: null,
+      shardCount: null,
+    };
+
+    const fuzzDetail = render(slotDetailPanelComponent, {
+      props: {
+        detail: { slot: fuzzSlot, schedule: null, run: null, jobs: [] },
+        projects: [],
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-17T10:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+    assert.match(fuzzDetail.body, /href="\/projects\/elo"/);
+    assert.match(fuzzDetail.body, /href="\/projects\/elo\/fuzzing"/);
+    assert.match(fuzzDetail.body, /href="\/machines"/);
+    assert.match(fuzzDetail.body, /href="\/runs\/42"/);
+
+    const mutationDetail = render(slotDetailPanelComponent, {
+      props: {
+        detail: { slot: { ...fuzzSlot, kind: "mutation" }, schedule: null, run: null, jobs: [] },
+        projects: [],
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-17T10:00:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+    assert.match(mutationDetail.body, /href="\/projects\/elo\/mutants"/);
+
+    const emptyBooking = render(bookingFormComponent, {
+      props: {
+        mode: { kind: "new" },
+        projects: [],
+        workers: [],
+        existingSlots: [],
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-17T10:00:00.000Z"),
+        serverProblem: null,
+        onClose: () => {},
+        onSuccess: () => {},
+      },
+    });
+    assert.match(emptyBooking.body, /href="\/projects"/);
+
+    const fallbackEditBooking = render(bookingFormComponent, {
+      props: {
+        mode: { kind: "edit-slot", slot: { ...fuzzSlot, status: "scheduled" } },
+        projects: [],
+        workers: [],
+        existingSlots: [],
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-16T10:00:00.000Z"),
+        serverProblem: null,
+        onClose: () => {},
+        onSuccess: () => {},
+      },
+    });
+    assert.match(
+      fallbackEditBooking.body,
+      /<option[^>]*value="01950000-0000-7000-8000-000000000001"[^>]*>elo<\/option>/,
+    );
+    assert.doesNotMatch(fallbackEditBooking.body, /SyncProjectConfig/);
+  });
+
+  it("filters Next up, calendar, and Recurring schedules and renders reset empty states", () => {
+    const matchingSlot = {
+      publicId: SLOT_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      schedulePublicId: SCHEDULE_ID,
+      scheduleDate: "2026-12-17",
+      scheduleTimeZone: "UTC",
+      kind: "mutation",
+      capacityUnit: "m1",
+      startsAt: "2026-12-17T10:00:00.000Z",
+      endsAt: "2026-12-17T12:00:00.000Z",
+      status: "scheduled",
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      hasCrashedJob: false,
+      createdAt: null,
+      updatedAt: null,
+      shardIndex: 1,
+      shardCount: 7,
+    };
+    const hiddenSlot = {
+      ...matchingSlot,
+      publicId: "01950000-0000-7000-8000-000000000299",
+      projectPublicId: OTHER_PROJECT_ID,
+      projectSlug: "garimpo",
+      kind: "fuzz",
+      capacityUnit: "m2",
+      shardIndex: null,
+      shardCount: null,
+    };
+    const matchingSchedule = {
+      publicId: SCHEDULE_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      kind: "mutation",
+      capacityUnit: "m1",
+      daysOfWeek: scheduleLib.everyNightDays(),
+      startMinuteOfDay: 600,
+      timeZone: "UTC",
+      durationSeconds: 7200,
+      enabled: true,
+      createdAt: null,
+      updatedAt: null,
+      shardCount: 7,
+      nextShard: 2,
+      shardCoverage: null,
+    };
+    const hiddenSchedule = {
+      ...matchingSchedule,
+      publicId: "01950000-0000-7000-8000-000000000199",
+      projectPublicId: OTHER_PROJECT_ID,
+      projectSlug: "garimpo",
+      kind: "fuzz",
+      capacityUnit: "m2",
+      shardCount: null,
+      nextShard: null,
+    };
+
+    const filtered = render(schedulePage, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          loadedAt: "2026-12-17T08:00:00.000Z",
+          weekStart: "2026-12-14",
+          machineFilter: "m1",
+          projectFilter: "elo",
+          kindFilter: "mutation",
+          selectedSlotId: null,
+          selectedSlotState: { kind: "none" },
+          queryPrefill: { openBooking: false },
+          projects: [
+            {
+              publicId: ELO_PROJECT_ID,
+              slug: "elo",
+              enabled: true,
+              config: { status: "not_synced" },
+            },
+            {
+              publicId: OTHER_PROJECT_ID,
+              slug: "garimpo",
+              enabled: true,
+              config: { status: "not_synced" },
+            },
+          ],
+          workers: [],
+          schedules: [matchingSchedule, hiddenSchedule],
+          slots: [matchingSlot, hiddenSlot],
+        },
+        form: null,
+      },
+    });
+
+    assert.match(filtered.body, /Filtered: m1 · elo · Mutation/);
+    assert.match(filtered.body, /1 of 2/);
+    assert.match(filtered.body, /href="\/projects\/elo"/);
+    assert.match(filtered.body, /href="\/machines"/);
+    assert.ok(
+      filtered.body.includes(
+        'href="/schedule?week=2026-12-21&amp;machine=m1' +
+          '&amp;project=elo&amp;kind=mutation&amp;book=0"',
+      ),
+    );
+    assert.doesNotMatch(filtered.body, /href="\/projects\/garimpo"/);
+
+    const emptyFiltered = render(schedulePage, {
+      props: {
+        data: {
+          pageTitle: "Schedule",
+          problem: null,
+          loadedAt: "2026-12-17T08:00:00.000Z",
+          weekStart: "2026-12-14",
+          machineFilter: "m1",
+          projectFilter: "garimpo",
+          kindFilter: "mutation",
+          selectedSlotId: null,
+          selectedSlotState: { kind: "none" },
+          queryPrefill: { openBooking: false },
+          projects: [],
+          workers: [],
+          schedules: [matchingSchedule],
+          slots: [matchingSlot],
+        },
+        form: null,
+      },
+    });
+    assert.match(emptyFiltered.body, /No slots match the current filters/);
+    assert.match(emptyFiltered.body, /No recurring schedules match the current filters/);
+    assert.match(emptyFiltered.body, /Clear filters/);
   });
 });
 
@@ -1880,5 +2219,82 @@ describe("schedule end-to-end HTTP flow", () => {
     const disabledHtml = await disabledRes.text();
     assert.equal(disabledRes.status, 200);
     assert.doesNotMatch(disabledHtml, /<dialog[^>]*aria-labelledby="booking-form-heading"/);
+  });
+
+  it("surfaces garimpo.toml sync errors in missingTargetsNotice", () => {
+    const failedUnsynced = {
+      publicId: OTHER_PROJECT_ID,
+      slug: "garimpo",
+      enabled: true,
+      config: /** @type {const} */ ({ status: "not_synced" }),
+      configSyncError: "unknown field `bogus`",
+    };
+    const neverSynced = {
+      publicId: OTHER_PROJECT_ID,
+      slug: "garimpo",
+      enabled: true,
+      config: /** @type {const} */ ({ status: "not_synced" }),
+      configSyncError: null,
+    };
+    const failedSynced = {
+      publicId: ELO_PROJECT_ID,
+      slug: "elo",
+      enabled: true,
+      config: { status: /** @type {const} */ ("synced"), targets: [] },
+      configSyncError: "invalid TOML syntax",
+    };
+
+    const bookingFailed = scheduleLib.missingTargetsNotice(failedUnsynced, "fuzz", {
+      kind: "booking",
+    });
+    assert.match(bookingFailed, /garimpo's garimpo\.toml failed to sync: unknown field `bogus`/);
+    assert.doesNotMatch(bookingFailed, /has never been synced/);
+
+    const slotFailed = scheduleLib.missingTargetsNotice(failedUnsynced, "mutation", {
+      kind: "slot",
+      fallbackSlug: "garimpo",
+    });
+    assert.match(slotFailed, /before starting this slot\./);
+
+    const bookingNeverSynced = scheduleLib.missingTargetsNotice(neverSynced, "fuzz", {
+      kind: "booking",
+    });
+    assert.match(bookingNeverSynced, /has never been synced/);
+    assert.match(bookingNeverSynced, /Push garimpo.toml to its default branch to sync targets/);
+    assert.doesNotMatch(bookingNeverSynced, /SyncProjectConfig/);
+
+    const syncedWithError = scheduleLib.missingTargetsNotice(failedSynced, "fuzz", {
+      kind: "booking",
+    });
+    assert.match(syncedWithError, /Latest garimpo\.toml sync failed: invalid TOML syntax\./);
+  });
+
+  it("parses machine, project, and kind query params for week links", async () => {
+    const res = await fetch(
+      `${origin}/schedule?week=2026-12-14&machine=homelab-1&project=elo&kind=mutation&book=0`,
+      { headers: { cookie: COOKIE } },
+    );
+    const html = await res.text();
+    assert.equal(res.status, 200);
+    assert.match(html, /Filtered: homelab-1 · elo · Mutation/);
+    for (const week of ["2026-12-07", "2026-12-21"]) {
+      const href = html.match(new RegExp(`href="(/schedule\\?week=${week}[^"]*)"`))?.[1];
+      assert.ok(href);
+      const link = new URL(href.replaceAll("&amp;", "&"), origin);
+      assert.equal(link.searchParams.get("machine"), "homelab-1");
+      assert.equal(link.searchParams.get("project"), "elo");
+      assert.equal(link.searchParams.get("kind"), "mutation");
+      const page = await fetch(link, { headers: { cookie: COOKIE } });
+      assert.equal(page.status, 200);
+      assert.doesNotMatch(await page.text(), /<dialog[^>]*aria-labelledby="booking-form-heading"/);
+    }
+  });
+
+  it("rejects project filters outside the project slug grammar", async () => {
+    const res = await fetch(`${origin}/schedule?project=bad.slug&book=0`, {
+      headers: { cookie: COOKIE },
+    });
+    assert.equal(res.status, 200);
+    assert.doesNotMatch(await res.text(), /Clear filters/);
   });
 });
