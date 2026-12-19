@@ -233,7 +233,7 @@ struct RunRow {
     started_at: Option<time::OffsetDateTime>,
     finished_at: Option<time::OffsetDateTime>,
     updated_at: time::OffsetDateTime,
-    inputs_json: crate::types::ci::RunInputs,
+    inputs_json: Option<crate::types::ci::RunInputs>,
 }
 
 impl RunRecord {
@@ -262,6 +262,7 @@ impl RunRecord {
             updated_at,
             inputs_json,
         } = row;
+        let inputs_json = inputs_json.unwrap_or_else(crate::types::ci::RunInputs::empty);
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
         };
@@ -1541,8 +1542,7 @@ async fn insert_run(
     let now = connection.now();
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());
     let run_public_id = crate::types::Uuidv7::new(now);
-    let empty_inputs = crate::types::ci::RunInputs::empty();
-    let inputs_json = input.trigger.inputs().unwrap_or(&empty_inputs);
+    let inputs_json = input.trigger.inputs().filter(|inputs| !inputs.is_empty());
     let run_row: RunRow = diesel::insert_into(crate::schema::runs::table)
         .values((
             crate::schema::runs::public_id.eq(run_public_id),
