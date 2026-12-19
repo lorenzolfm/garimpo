@@ -89,6 +89,7 @@ pub struct SignalOutcomeCounts {
 pub struct JobLogChunkForScan {
     pub stream: crate::types::JobLogStream,
     pub data: crate::types::ci::JobLogChunkData,
+    pub created_at: time::OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
