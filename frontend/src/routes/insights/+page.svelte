@@ -9,6 +9,7 @@
     cancelCardDismiss,
     canDismissStage,
     canHandoffStage,
+    initialCardSelection,
     reconcileCardSelection,
     safeEvidenceHref,
     SIGNAL_FILTER_TABS,
@@ -24,7 +25,9 @@
 
   let { data, form }: PageProps = $props();
   let sweeping = $state(false);
-  let selection = $state<CardSelection>({ kind: "none" });
+  let selection = $state<CardSelection>(
+    untrack(() => initialCardSelection(data.focusId, data.insights)),
+  );
   const effectiveSelection = $derived(reconcileCardSelection(selection, data.insights));
 
   const projectById = $derived(
@@ -85,11 +88,23 @@
       data.selectedSignal,
       data.selectedStage,
       data.showDismissed,
+      data.focusId ?? null,
     ]);
+    const focusId = data.focusId ?? null;
     const insights = data.insights;
     untrack(() => {
-      if (lastFilterKey !== null && filterKey !== lastFilterKey) {
-        selection = { kind: "none" };
+      if (lastFilterKey === null) {
+        const initial = initialCardSelection(focusId, insights);
+        if (initial.kind === "focused") {
+          selection = initial;
+          scrollCardIntoView(initial.insightId);
+        }
+      } else if (filterKey !== lastFilterKey) {
+        const next = initialCardSelection(focusId, insights);
+        selection = next;
+        if (next.kind === "focused") {
+          scrollCardIntoView(next.insightId);
+        }
       } else {
         const reconciled = reconcileCardSelection(selection, insights);
         if (reconciled !== selection) {
@@ -194,7 +209,8 @@
         Stitch Loop · Suggest → Options → Hand-off → Reflect
       </span>
     {/snippet}
-    Ranked recommendations from fuzzing, mutation, metrics, logs, and traces.
+    Ranked by estimated weekly CI minutes lost across fuzzing, mutation, metrics, logs, and traces.
+    <span>Estimates can overlap across cards.</span>
     {#snippet status()}
       <form
         method="POST"

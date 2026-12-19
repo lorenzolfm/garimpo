@@ -179,6 +179,15 @@ export function canDismissStage(stage: StitchStage): boolean {
   return stage === "open" || stage === "issue_filed";
 }
 
+export function initialCardSelection(
+  focusId: string | null | undefined,
+  insights: readonly StitchInsightView[],
+): CardSelection {
+  if (!focusId) return { kind: "none" };
+  const match = insights.find((item) => item.id === focusId);
+  return match ? { kind: "focused", insightId: match.id } : { kind: "none" };
+}
+
 export function reconcileCardSelection(
   selection: CardSelection,
   insights: readonly StitchInsightView[],
@@ -440,4 +449,16 @@ export function safeEvidenceHref(link: string | null): string | null {
 
 export function isExternalHref(href: string): boolean {
   return href.startsWith("https://") || href.startsWith("http://");
+}
+
+export function recurrenceHref(previousInsightId: string, actionQuery = ""): string {
+  const current = new URLSearchParams(actionQuery);
+  const params = new URLSearchParams();
+  const project = current.get("project")?.trim();
+  if (project) params.set("project", project);
+  const signal = parseSignalFilter(current.get("signal"));
+  if (signal !== "all") params.set("signal", signal);
+  params.set("dismissed", "1");
+  params.set("focus", previousInsightId);
+  return `/insights?${params.toString()}#insight-card-${previousInsightId}`;
 }

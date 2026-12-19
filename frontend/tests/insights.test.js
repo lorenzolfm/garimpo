@@ -478,6 +478,29 @@ describe("insights domain helpers", () => {
       kind: "focused",
       insightId: "101",
     });
+
+    assert.deepEqual(insightsLib.initialCardSelection("102", list), {
+      kind: "focused",
+      insightId: "102",
+    });
+    assert.deepEqual(insightsLib.initialCardSelection("999", list), { kind: "none" });
+    assert.deepEqual(insightsLib.initialCardSelection(null, list), { kind: "none" });
+    assert.deepEqual(insightsLib.initialCardSelection(undefined, list), { kind: "none" });
+  });
+
+  it("builds recurrence links preserving project and signal while clearing stage", () => {
+    assert.equal(
+      insightsLib.recurrenceHref("92"),
+      "/insights?dismissed=1&focus=92#insight-card-92",
+    );
+    assert.equal(
+      insightsLib.recurrenceHref("92", "project=alpha&signal=metrics&stage=open"),
+      "/insights?project=alpha&signal=metrics&dismissed=1&focus=92#insight-card-92",
+    );
+    assert.equal(
+      insightsLib.recurrenceHref("92", "signal=all&stage=issue_filed&focus=50&dismissed=1"),
+      "/insights?dismissed=1&focus=92#insight-card-92",
+    );
   });
 });
 
@@ -677,6 +700,35 @@ describe("/insights Stitch-Loop page rendering", () => {
     assert.doesNotMatch(nonDismissable.body, /Confirm dismiss/);
     assert.doesNotMatch(nonDismissable.body, /data-action="dismiss"/);
   });
+
+  it("focuses the matching card from focusId and renders the weekly ranking cue", () => {
+    const items = sampleInsights();
+    const { body } = render(insightsPage, {
+      props: {
+        data: {
+          projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+          selectedProjectSlug: null,
+          selectedSignal: "all",
+          selectedStage: "all",
+          showDismissed: true,
+          focusId: "102",
+          tabCounts: insightsLib.countBySignalTab(items),
+          stageCounts: insightsLib.countByStage(items),
+          insights: items,
+          problem: null,
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /Ranked by estimated weekly CI minutes lost/);
+    assert.match(body, /Estimates\s+can overlap across cards\./);
+    assert.match(
+      body,
+      /<article[^>]*id="insight-card-102"[^>]*class="[^"]*border-accent[^"]*outline-2/,
+    );
+    assert.doesNotMatch(body, /<article[^>]*id="insight-card-101"[^>]*class="[^"]*border-accent/);
+  });
 });
 
 it("shows affected projects, weekly cost and recurrence history on a fleet card", () => {
@@ -686,14 +738,34 @@ it("shows affected projects, weekly cost and recurrence history on a fleet card"
     signalKind: "ci",
     title: "Fleet CI queue wait",
     expectedImpact: "~42.0 min lost/week",
-    evidence: { ...base.evidence, affectedProjects: ["alpha", "beta"] },
+    evidence: {
+      ...base.evidence,
+      link: "/machines",
+      linkLabel: "View machines",
+      affectedProjects: ["alpha", "beta"],
+    },
     previousInsightId: "92",
   };
   const card = render(insightCard, { props: { insight } });
-  assert.match(card.body, /href="\/projects\/alpha"/);
-  assert.match(card.body, /href="\/projects\/beta"/);
+  assert.match(
+    card.body,
+    /<a[^>]*href="\/projects\/alpha"[^>]*class="[^"]*rounded-control border border-border-subtle/,
+  );
+  assert.match(
+    card.body,
+    /<a[^>]*href="\/projects\/beta"[^>]*class="[^"]*rounded-control border border-border-subtle/,
+  );
   assert.match(card.body, /42.0 min lost\/week/);
+  assert.match(card.body, /href="\/machines"[^>]*>\s*View machines\s*<\/a>/);
   assert.match(card.body, /href="\/insights\?dismissed=1&amp;focus=92#insight-card-92"/);
+
+  const filteredCard = render(insightCard, {
+    props: { insight, actionQuery: "project=alpha&signal=metrics&stage=open" },
+  });
+  const expectedFilteredHref =
+    'href="/insights?project=alpha&amp;signal=metrics&amp;dismissed=1&amp;focus=92' +
+    '#insight-card-92"';
+  assert.ok(filteredCard.body.includes(expectedFilteredHref));
 
   const expired = render(insightCard, {
     props: {

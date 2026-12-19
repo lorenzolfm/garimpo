@@ -142,8 +142,8 @@ impl FleetQueue {
                 &summary,
                 Some("queue_wait_p95"),
                 None,
-                Some("/performance"),
-                Some("View performance"),
+                Some("/machines"),
+                Some("View machines"),
                 runs,
                 details,
             )
@@ -173,5 +173,40 @@ impl FleetQueue {
             baseline_sample_count: crate::insights::suggest::make_sample_count(runs),
         };
         Some((owner, suggestion))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FleetQueue;
+
+    #[test]
+    fn fleet_queue_suggestion_links_to_machines() {
+        let mut fleet = FleetQueue::default();
+        for run in 1..=5 {
+            fleet.waits.push(180.0);
+            fleet.delays.push(180.0);
+            fleet.runs.insert(database::types::RunId::try_from(run).unwrap());
+        }
+        fleet.affected.insert(
+            database::types::ProjectSlug::try_from("alpha").unwrap(),
+            database::types::ProjectId::try_from(1).unwrap(),
+        );
+        fleet.affected.insert(
+            database::types::ProjectSlug::try_from("beta").unwrap(),
+            database::types::ProjectId::try_from(2).unwrap(),
+        );
+        let online = vec![database::queries::performance::OnlineCapacity {
+            name: database::types::WorkerName::try_from("worker-ci-01").unwrap(),
+            max_concurrency: database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+            blocked_ci_slots: Some(database::types::PositiveSmallint::try_from(1).unwrap()),
+        }];
+        let days = crate::insights::BaselineDays::try_new(7).unwrap();
+        let (owner, suggestion) = fleet
+            .suggestion(&online, days, time::OffsetDateTime::UNIX_EPOCH, "Jobs occupying slots.")
+            .expect("fleet suggestion should be emitted");
+        assert_eq!(owner, database::types::ProjectId::try_from(1).unwrap());
+        assert_eq!(suggestion.evidence.link(), Some("/machines"));
+        assert_eq!(suggestion.evidence.link_label(), Some("View machines"));
     }
 }

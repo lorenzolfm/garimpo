@@ -10,6 +10,7 @@
     formatConfidence,
     formatReflectSummary,
     isExternalHref,
+    recurrenceHref,
     safeEvidenceHref,
     signalKindLabel,
     signalKindTone,
@@ -131,8 +132,10 @@
           <StatusBadge tone="neutral" label="Fleet" size="sm" live={false} />
           {#each affected as slug}
             <a
-              class="font-mono text-xs text-accent underline"
               href={`/projects/${encodeURIComponent(slug)}`}
+              class="inline-flex items-center rounded-control border border-border-subtle
+                     bg-surface-subtle px-2 py-0.5 font-mono text-xs text-fg-secondary
+                     transition-colors hover:border-border-strong hover:text-fg-primary"
             >
               {slug}
             </a>
@@ -160,9 +163,8 @@
       {/if}
       {#if insight.previousInsightId}
         <a
-          href={`/insights?dismissed=1&focus=${insight.previousInsightId}` +
-            `#insight-card-${insight.previousInsightId}`}
-          class="text-xs text-accent underline"
+          href={recurrenceHref(insight.previousInsightId, actionQuery)}
+          class="text-xs text-accent underline underline-offset-2 hover:text-accent-hover"
         >
           Previous occurrence #{insight.previousInsightId}
         </a>
