@@ -3,8 +3,10 @@ import {
   appendSegment,
   findFirstErrorLine,
   indexLogLines,
+  parsePageAnsiRuns,
   type LogLine,
   type LogSegment,
+  type StreamStyles,
 } from "$lib/run-log";
 
 export const LOG_PAGE_LINES = 1_000;
@@ -21,6 +23,7 @@ type Position = { segment: number; offset: number };
 export class LogPages {
   readonly #segments: readonly LogSegment[];
   readonly #starts: Position[] = [{ segment: 0, offset: 0 }];
+  readonly #startStyles: StreamStyles[] = [new Map()];
   #cursor: Position = { segment: 0, offset: 0 };
   #lineCount = 0;
   #partial: LogSegment["stream"] | null = null;
@@ -42,7 +45,11 @@ export class LogPages {
           if (this.#lineCount === this.#starts.length * LOG_PAGE_LINES) {
             const completed = this.#starts.length - 1;
             this.#starts.push({ segment, offset });
-            this.#firstError ??= findFirstErrorLine(this.#readPage(completed))?.number ?? null;
+            const lines = this.#readPage(completed);
+            this.#startStyles.push(
+              parsePageAnsiRuns(lines, this.#startStyles[completed]).endStyles,
+            );
+            this.#firstError ??= findFirstErrorLine(lines)?.number ?? null;
           }
           this.#lineCount++;
         }
@@ -63,6 +70,14 @@ export class LogPages {
 
   read(page: number): readonly LogLine[] {
     return page === this.#starts.length - 1 ? this.#tail : this.#readPage(page);
+  }
+
+  startStyles(page: number): StreamStyles {
+    const styles = this.#startStyles[page];
+    if (styles === undefined) {
+      throw new Error("Invariant violation: missing log page styles");
+    }
+    return styles;
   }
 
   #readPage(page: number) {

@@ -142,6 +142,8 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         managed_in_git: row.managed_in_git.is_some(),
         mode: proto_mode(row.effective_mode()),
+        config_sync_error: row.config_sync_error.clone(),
+        config_sync_error_at: row.config_sync_error_at.map(crate::grpc::timestamp),
     }
 }
 

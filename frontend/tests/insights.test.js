@@ -678,3 +678,55 @@ describe("/insights Stitch-Loop page rendering", () => {
     assert.doesNotMatch(nonDismissable.body, /data-action="dismiss"/);
   });
 });
+
+it("shows affected projects, weekly cost and recurrence history on a fleet card", () => {
+  const base = sampleInsights()[0];
+  const insight = {
+    ...base,
+    signalKind: "ci",
+    title: "Fleet CI queue wait",
+    expectedImpact: "~42.0 min lost/week",
+    evidence: { ...base.evidence, affectedProjects: ["alpha", "beta"] },
+    previousInsightId: "92",
+  };
+  const card = render(insightCard, { props: { insight } });
+  assert.match(card.body, /href="\/projects\/alpha"/);
+  assert.match(card.body, /href="\/projects\/beta"/);
+  assert.match(card.body, /42.0 min lost\/week/);
+  assert.match(card.body, /href="\/insights\?dismissed=1&amp;focus=92#insight-card-92"/);
+
+  const expired = render(insightCard, {
+    props: {
+      insight: {
+        ...insight,
+        state: "dismissed",
+        expiryReason: "No longer confirmed by the CI sweep.",
+      },
+    },
+  });
+  assert.match(expired.body, /Expired/);
+  assert.match(expired.body, /No longer confirmed by the CI sweep/);
+  assert.doesNotMatch(expired.body, /data-action="dismiss"/);
+});
+
+it("marks a card without recent runs and dates the number it was raised on", () => {
+  const insight = {
+    ...sampleInsights()[0],
+    fingerprint: "metrics:slowest-check:release",
+    metric: "job_duration_p95",
+    baselineValue: 660,
+    baselineWindowStart: "2026-12-12T07:00:00.000Z",
+    baselineWindowEnd: "2026-12-19T07:00:00.000Z",
+  };
+  const note = "No recent runs. The last 7 days have nothing to check this card against.";
+  const quiet = render(insightCard, { props: { insight: { ...insight, recheckNote: note } } });
+  assert.match(quiet.body, /Not rechecked/);
+  assert.match(quiet.body, /No recent runs\. The last 7 days have nothing/);
+  assert.match(quiet.body, /12 Dec 2026 to 19 Dec 2026/);
+
+  const confirmed = render(insightCard, { props: { insight } });
+  assert.doesNotMatch(confirmed.body, /Not rechecked/);
+
+  const crash = { ...insight, fingerprint: "fuzz:crash:abc" };
+  assert.doesNotMatch(render(insightCard, { props: { insight: crash } }).body, /12 Dec 2026/);
+});

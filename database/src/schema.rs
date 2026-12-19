@@ -816,6 +816,10 @@ diesel::table! {
         confidence -> Float8,
         rank_score -> Float8,
         chosen_option -> Nullable<InsightTitle>,
+        handoff_until -> Nullable<Timestamptz>,
+        expiry_reason -> Nullable<NonEmptyText>,
+        previous_insight_id -> Nullable<Int8>,
+        recheck_note -> Nullable<NonEmptyText>,
     }
 }
 
@@ -845,6 +849,21 @@ diesel::table! {
         metadata_json -> Jsonb,
         acknowledged_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::JobState;
+    use super::sql_types::CiSummaryMarkdown;
+
+    job_attempt_outcomes (job_id, attempt) {
+        job_id -> Int8,
+        attempt -> NonNegativeSmallint,
+        state -> JobState,
+        summary_markdown -> Nullable<CiSummaryMarkdown>,
+        finished_at -> Timestamptz,
     }
 }
 
@@ -895,6 +914,7 @@ diesel::table! {
     use super::sql_types::PositiveBigint;
     use super::sql_types::CiSummaryMarkdown;
     use super::sql_types::Tautology;
+    use super::sql_types::RunPriority;
 
     jobs (id) {
         id -> Int8,
@@ -924,6 +944,7 @@ diesel::table! {
         updated_at -> Timestamptz,
         first_log_seq -> Nullable<NonNegativeBigint>,
         condition_skipped -> Nullable<Tautology>,
+        aged_lease_priority -> Nullable<RunPriority>,
     }
 }
 
@@ -1262,6 +1283,8 @@ diesel::table! {
         mode -> Nullable<ProjectMode>,
         cache_name -> Nullable<NixCacheName>,
         cache_push_branches -> Nullable<Array<Nullable<Text>>>,
+        config_sync_error -> Nullable<Text>,
+        config_sync_error_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -1505,6 +1528,8 @@ diesel::table! {
         cap_fuzz -> Nullable<Bool>,
         blocked_ci_slots -> Nullable<PositiveSmallint>,
         blocked_ci_slots_by -> Nullable<JobName>,
+        last_ci_lease_promoted -> Nullable<Tautology>,
+        last_batch_lease_promoted -> Nullable<Tautology>,
     }
 }
 
@@ -1527,6 +1552,7 @@ diesel::joinable!(github_webhook_deliveries -> runs (deduplicated_run_id));
 diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
+diesel::joinable!(job_attempt_outcomes -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(job_test_reports -> jobs (job_id));
 diesel::joinable!(jobs -> runs (run_id));

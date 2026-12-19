@@ -21,8 +21,16 @@ import {
   type ProjectProbeKindName,
   type ProjectProbeSeverityName,
 } from "$lib/observability";
+import {
+  parseCheckName,
+  parseWindowDays,
+  resolveServerSelectedCheck,
+  type ProjectPerformanceView,
+  type WindowDays,
+} from "$lib/performance";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
-import { grpcCode, grpcProblem } from "$lib/server/ci";
+import { getProjectPerformance, grpcCode, grpcProblem } from "$lib/server/ci";
+import { handleCreateInsightAction } from "$lib/server/insights";
 import {
   deleteProjectProbe,
   getProjectObservabilityBySlug,
@@ -35,20 +43,55 @@ import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ params, parent, locals }) => {
+function nonEmptyProblem(caught: unknown): string {
+  const message = grpcProblem(caught).trim();
+  return message.length > 0 ? message : "unexpected error";
+}
+
+export type ProjectObservabilityState =
+  | {
+      kind: "ready";
+      selectedCheck: string | null;
+      performance: ProjectPerformanceView;
+    }
+  | {
+      kind: "performance_error";
+      selectedCheck: string | null;
+      problem: string;
+    };
+
+export const load: PageServerLoad = async ({ params, parent, locals, url, depends }) => {
   const slug = params.slug;
   if (!isValidProjectSlug(slug)) {
     error(404, "No such project.");
   }
-  await parent();
+  depends("garimpo:project-observability");
+  const { project } = await parent();
+  const windowDays: WindowDays = parseWindowDays(url.searchParams.get("days"));
+  const requestedCheck = parseCheckName(url.searchParams.get("check"));
+
+  const observabilityPromise = getProjectObservabilityBySlug(slug);
+  const performancePromise: Promise<ProjectObservabilityState> = getProjectPerformance(
+    BigInt(project.id),
+    windowDays,
+  )
+    .then((performance): ProjectObservabilityState => ({
+      kind: "ready",
+      selectedCheck: resolveServerSelectedCheck(performance.checkDurationSeries, requestedCheck),
+      performance,
+    }))
+    .catch((caught): ProjectObservabilityState => {
+      console.error("GetProjectPerformance failed:", caught);
+      return {
+        kind: "performance_error",
+        selectedCheck: requestedCheck,
+        problem: nonEmptyProblem(caught),
+      };
+    });
+
+  let obsData;
   try {
-    const data = await getProjectObservabilityBySlug(slug);
-    return {
-      pageTitle: `${slug} · Observability`,
-      canManage: locals.session !== null,
-      observability: data.observability,
-      probes: data.probes,
-    };
+    obsData = await observabilityPromise;
   } catch (caught) {
     if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
       error(404, "No such project.");
@@ -59,6 +102,16 @@ export const load: PageServerLoad = async ({ params, parent, locals }) => {
     console.error("GetProjectObservability failed:", caught);
     error(502, grpcProblem(caught));
   }
+
+  const state = await performancePromise;
+  return {
+    pageTitle: `${slug} · Observability`,
+    canManage: locals.session !== null,
+    observability: obsData.observability,
+    probes: obsData.probes,
+    windowDays,
+    state,
+  };
 };
 
 function parseKind(raw: string): ProjectProbeKindName | null {
@@ -85,6 +138,9 @@ function parseSeverity(raw: string): ProjectProbeSeverityName | null {
 }
 
 export const actions: Actions = {
+  createInsight: async ({ request, params }) =>
+    handleCreateInsightAction(request, { pinnedProjectSlug: params.slug }),
+
   saveScope: async (event) => {
     const session = requireAuthenticatedSession(event.locals);
     const slug = event.params.slug;

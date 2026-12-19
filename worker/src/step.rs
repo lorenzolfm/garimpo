@@ -88,6 +88,7 @@ pub struct StepOutcome {
     pub duration: std::time::Duration,
     pub log_summary: crate::logs::LogSummary,
     pub summary_markdown: String,
+    pub annotations: Vec<crate::annotations::DiagnosticAnnotation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,6 +420,7 @@ pub(crate) async fn execute_step_with_masker(
 
     let duration = started.elapsed();
     let log_summary = recorder.finish();
+    let annotations = crate::annotations::extract_annotations(&log_summary.tail_text, masker);
     let summary_markdown = format_step_check_run_summary(
         step.name.as_str(),
         &status,
@@ -436,6 +438,7 @@ pub(crate) async fn execute_step_with_masker(
         duration,
         log_summary,
         summary_markdown,
+        annotations,
     })
 }
 
@@ -472,6 +475,7 @@ pub fn skipped_outcome(step_name: &str, reason: StepSkipReason) -> StepOutcome {
         duration: std::time::Duration::ZERO,
         log_summary: empty_logs,
         summary_markdown,
+        annotations: Vec::new(),
     }
 }
 

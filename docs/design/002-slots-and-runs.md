@@ -75,6 +75,29 @@ Inside a fuzz run, each target tracks its own state (`pending`, `running`, `comp
 fuzz run is preempted after one or more targets already crashed, the overall run ends as
 `preempted` while the per-target breakdown still surfaces every crash found.
 
+## Lease Order
+
+A worker that has a free slot leases one job per request. Gate projects come before shadow
+projects. Within each group, jobs go by the run's priority (`high`, `normal`, `low`), then by age.
+
+A job that has been ready for more than one hour is _aged_. Aging can move a job ahead of
+higher-priority work, with these limits:
+
+- While aged jobs run on the worker, another aged job cannot move ahead of work whose priority is
+  higher than that of the lowest-priority aged job running there. Aged low-priority jobs thus take
+  at most one slot by aging while higher-priority jobs are ready. They use every slot when nothing
+  else is ready.
+- Aging never decides two leases in a row. After an aged job moves up, the next lease goes by the
+  run's own priority. On a worker with one slot, aged and high-priority jobs therefore alternate.
+
+CI jobs and batch jobs are separate queues, and each queue applies these rules on its own.
+
+This gives a bound. Suppose no job stays active for more than `H` later leases from its queue, with
+`H` at least 1. Once a job is aged and `n` older jobs wait ahead of it in the same queue, it is
+leased within `(n + 1) * (2 * H + 1)` leases. If no aged job is active and aging did not decide the
+last lease, `1 + n * (2 * H + 1)` leases are enough. The bound does not cover a shadow project's job
+while gate work is ready.
+
 ## Edge Cases
 
 ### Graceful Stop Protocol

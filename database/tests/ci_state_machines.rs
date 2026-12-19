@@ -955,6 +955,19 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
     };
     assert_eq!(mid_run.lifecycle.state(), database::types::RunState::Running);
 
+    let pending = async |worker_id| {
+        setup
+            .database
+            .read(async |connection| {
+                database::queries::ci_runs::pending_nix_runs(connection, worker_id, &[mid_run.id])
+                    .await
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(pending(worker_b.id).await, [mid_run.id]);
+    assert_eq!(pending(worker_a.id).await, Vec::<database::types::RunId>::new());
+
     let leased_build = setup
         .database
         .write(async |connection| {
@@ -966,6 +979,17 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
         panic!("expected build job to become eligible, got {leased_build:?}");
     };
     assert_eq!(build_lease.job.name.as_str(), "build");
+    assert_eq!(pending(worker_b.id).await, [mid_run.id]);
+    succeed_leased_job(
+        &setup.database,
+        worker_a.id,
+        build_lease.job.id,
+        build_lease.lease_id,
+        lease_ttl,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending(worker_b.id).await, Vec::<database::types::RunId>::new());
 }
 
 #[tokio::test]
@@ -3228,7 +3252,7 @@ async fn lease_next_job_prioritizes_gating_projects_over_older_shadow_jobs() {
         other => panic!("expected Created, got {other:?}"),
     };
 
-    setup.advance(std::time::Duration::from_secs(5));
+    setup.advance(std::time::Duration::from_secs(3601));
     let mut unmatched_gate_spec =
         job_spec("gate-unmatched-label", database::types::JobKind::Step, vec![], 1).unwrap();
     unmatched_gate_spec.required_labels =
@@ -3832,8 +3856,375 @@ async fn lease_next_job_orders_by_priority_then_age_and_promotes_after_one_hour(
     let promoted = lease().await?;
     assert_eq!(promoted.job.run_id, bots[0]);
     assert_eq!(promoted.run.priority, database::types::ci::RunPriority::Low);
-    assert_eq!(lease().await?.job.run_id, bots[1]);
+    assert_eq!(lease().await?.job.run_id, main.run.id);
     Ok(())
+}
+
+async fn queue_job(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    priority: database::types::ci::RunPriority,
+    kind: database::types::JobKind,
+    label: &str,
+    sha_seed: usize,
+) -> Result<database::types::JobId, Box<dyn std::error::Error>> {
+    let manual = database::queries::ci_runs::RunTrigger::Manual { base_sha: None };
+    let (trigger, actor) = match priority {
+        database::types::ci::RunPriority::High => (push_trigger(), "lorenzolfm"),
+        database::types::ci::RunPriority::Normal => (manual, "lorenzolfm"),
+        database::types::ci::RunPriority::Low => (manual, "google-labs-stitch[bot]"),
+    };
+    let mut job = job_spec("check", kind, vec![], 1)?;
+    job.required_labels = database::types::ci::Labels::parse(vec![label.to_owned()])?;
+    let input = database::queries::ci_runs::CreateRunInput {
+        project_id,
+        trigger,
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: database::types::Commit::try_from(format!("{sha_seed:040x}"))?,
+        actor: database::types::GithubActor::try_from(actor)?,
+        jobs: vec![job],
+    };
+    let created = pool
+        .write(async |connection| database::queries::ci_runs::create_run(connection, &input).await)
+        .await?;
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = created else {
+        return Err(format!("expected Created, got {created:?}").into());
+    };
+    assert_eq!(created.run.priority, priority);
+    Ok(created.jobs[0].id)
+}
+
+async fn queue_jobs(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    priority: database::types::ci::RunPriority,
+    kind: database::types::JobKind,
+    sha_seeds: std::ops::Range<usize>,
+) -> Result<Vec<database::types::JobId>, Box<dyn std::error::Error>> {
+    let mut jobs = Vec::new();
+    for sha_seed in sha_seeds {
+        jobs.push(queue_job(pool, project_id, priority, kind, "nix", sha_seed).await?);
+    }
+    Ok(jobs)
+}
+
+async fn fuzz_capable_worker(
+    pool: &database::Pool,
+    name: &str,
+    label: &str,
+    max_concurrency: i16,
+) -> Result<database::queries::ci_workers::Worker, Box<dyn std::error::Error>> {
+    let caps = database::types::ci::WorkerCapabilities::new(
+        database::types::ci::NixCapability::Available { eval_jobs: true },
+        true,
+        false,
+    )
+    .with_fuzz(true);
+    pair_worker_with_caps(pool, name, vec![label.to_owned()], caps, max_concurrency).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aged_jobs_take_one_slot_while_fresh_high_priority_work_waits()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "six-slots", vec!["nix".to_owned()], 6).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let lease = || lease_ready_job(pool, worker.id, ttl);
+    let step = database::types::JobKind::Step;
+    let low = database::types::ci::RunPriority::Low;
+    let aged = queue_jobs(pool, project.id, low, step, 0..70).await?;
+    setup.advance(std::time::Duration::from_secs(3601));
+    let high = database::types::ci::RunPriority::High;
+    let fresh = queue_jobs(pool, project.id, high, step, 70..80).await?;
+
+    let concurrent = tokio::try_join!(lease(), lease(), lease(), lease(), lease(), lease())?;
+    let mut leased = <[_; 6]>::from(concurrent);
+    leased.sort_by_key(|leased| leased.job.id);
+    assert_eq!(
+        leased.each_ref().map(|leased| leased.job.id),
+        [aged[0], fresh[0], fresh[1], fresh[2], fresh[3], fresh[4]]
+    );
+
+    for (finished, next) in [(1, fresh[5]), (0, aged[1]), (2, fresh[6])] {
+        let finished = &leased[finished];
+        succeed_leased_job(pool, worker.id, finished.job.id, finished.lease_id, ttl).await?;
+        assert_eq!(lease().await?.job.id, next);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn aged_jobs_fill_every_slot_then_yield_to_new_higher_priority_work()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "aged-only", vec!["nix".to_owned()], 3).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let lease = || lease_ready_job(pool, worker.id, ttl);
+    let finish = |leased: Box<database::queries::ci_runs::LeasedJob>| async move {
+        succeed_leased_job(pool, worker.id, leased.job.id, leased.lease_id, ttl).await
+    };
+    let step = database::types::JobKind::Step;
+    let low = database::types::ci::RunPriority::Low;
+    let aged = queue_jobs(pool, project.id, low, step, 0..5).await?;
+    setup.advance(std::time::Duration::from_secs(3601));
+    let first = lease().await?;
+    let second = lease().await?;
+    let third = lease().await?;
+    assert_eq!([first.job.id, second.job.id, third.job.id], aged[..3]);
+
+    let normal = database::types::ci::RunPriority::Normal;
+    let fresh = queue_jobs(pool, project.id, normal, step, 5..9).await?;
+    finish(first).await?;
+    assert_eq!(lease().await?.job.id, fresh[0]);
+    finish(second).await?;
+    assert_eq!(lease().await?.job.id, fresh[1]);
+    finish(third).await?;
+    assert_eq!(lease().await?.job.id, aged[3]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn aged_normal_priority_jobs_do_not_hold_back_an_older_low_priority_job()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "two-slots", vec!["nix".to_owned()], 2).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let step = database::types::JobKind::Step;
+    let low = database::types::ci::RunPriority::Low;
+    let normal = database::types::ci::RunPriority::Normal;
+    let lows = queue_jobs(pool, project.id, low, step, 0..2).await?;
+    let normals = queue_jobs(pool, project.id, normal, step, 2..6).await?;
+    setup.advance(std::time::Duration::from_secs(3601));
+
+    let first = lease_ready_job(pool, worker.id, ttl).await?;
+    let second = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!([first.job.id, second.job.id], [lows[0], normals[0]]);
+    succeed_leased_job(pool, worker.id, first.job.id, first.lease_id, ttl).await?;
+    let third = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(third.job.id, lows[1]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_slot_ci_and_batch_queues_alternate_aged_and_high_priority_jobs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let worker = fuzz_capable_worker(pool, "single-slot", "nix", 1).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let low = database::types::ci::RunPriority::Low;
+    let high = database::types::ci::RunPriority::High;
+    let step = database::types::JobKind::Step;
+    let mutation = database::types::JobKind::Mutation;
+    let aged_ci = queue_jobs(pool, project.id, low, step, 0..3).await?;
+    let aged_batch = queue_jobs(pool, project.id, low, mutation, 10..13).await?;
+    setup.advance(std::time::Duration::from_secs(3601));
+    let high_ci = queue_jobs(pool, project.id, high, step, 20..23).await?;
+    let high_batch = queue_jobs(pool, project.id, high, mutation, 30..33).await?;
+
+    for round in 0..3 {
+        for (ci, batch) in
+            [(aged_ci[round], aged_batch[round]), (high_ci[round], high_batch[round])]
+        {
+            let first = lease_ready_job(pool, worker.id, ttl).await?;
+            let second = lease_ready_job(pool, worker.id, ttl).await?;
+            assert_eq!([first.job.id, second.job.id], [ci, batch], "round {round}");
+            for leased in [first, second] {
+                succeed_leased_job(pool, worker.id, leased.job.id, leased.lease_id, ttl).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+const AGING_HOLD_LEASES_MAX: usize = 3;
+const AGED_LEASE_GAP_MAX: usize = 2 * AGING_HOLD_LEASES_MAX + 1;
+
+#[derive(Debug, Clone)]
+struct AgingStep {
+    arrival: Option<database::types::ci::RunPriority>,
+    elapsed_minutes: u64,
+    finished: proptest::sample::Index,
+}
+
+#[derive(Debug, Clone)]
+struct AgingCase {
+    batch: bool,
+    max_concurrency: i16,
+    backlog: Vec<database::types::ci::RunPriority>,
+    steps: Vec<AgingStep>,
+}
+
+fn aging_cases() -> impl proptest::strategy::Strategy<Value = AgingCase> {
+    use proptest::strategy::Strategy as _;
+    let priority = || proptest::sample::select(database::types::ci::RunPriority::ALL);
+    let arrival = proptest::prop_oneof![
+        4 => proptest::strategy::Just(Some(database::types::ci::RunPriority::High)),
+        3 => priority().prop_map(Some),
+        1 => proptest::strategy::Just(None),
+    ];
+    let step =
+        (arrival, 0_u64..=14, proptest::arbitrary::any::<proptest::sample::Index>()).prop_map(
+            |(arrival, elapsed_minutes, finished)| AgingStep { arrival, elapsed_minutes, finished },
+        );
+    (
+        proptest::arbitrary::any::<bool>(),
+        1_i16..=3,
+        proptest::collection::vec(priority(), 1..=5),
+        proptest::collection::vec(step, 1..=12),
+    )
+        .prop_map(|(batch, max_concurrency, backlog, steps)| AgingCase {
+            batch,
+            max_concurrency,
+            backlog,
+            steps,
+        })
+}
+
+struct WaitingJob {
+    id: database::types::JobId,
+    priority: database::types::ci::RunPriority,
+    queued_at: time::OffsetDateTime,
+    leased_by: Option<usize>,
+}
+
+struct HeldJob {
+    leased: Box<database::queries::ci_runs::LeasedJob>,
+    aged: bool,
+    leases_since: usize,
+}
+
+#[derive(Default)]
+struct AgingCoverage {
+    cases: usize,
+    queued: usize,
+    ci_overtakes: usize,
+    batch_overtakes: usize,
+    capped: usize,
+    aged_arrivals: usize,
+}
+
+async fn check_aging_case(
+    setup: &Setup,
+    project_id: database::types::ProjectId,
+    case: &AgingCase,
+    coverage: &mut AgingCoverage,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pool = &setup.database;
+    coverage.cases += 1;
+    let label = format!("aging-{}", coverage.cases);
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_hours(1))?;
+    let worker = fuzz_capable_worker(pool, &label, &label, case.max_concurrency).await?;
+    let (kind, slots) = if case.batch {
+        (database::types::JobKind::Mutation, 1)
+    } else {
+        (database::types::JobKind::Step, usize::try_from(case.max_concurrency)?)
+    };
+    let now = || *setup.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut waiting: Vec<WaitingJob> = Vec::new();
+    let mut held: Vec<HeldJob> = Vec::new();
+    for (older, &priority) in case.backlog.iter().enumerate() {
+        setup.advance(std::time::Duration::from_secs(1));
+        coverage.queued += 1;
+        let id = queue_job(pool, project_id, priority, kind, &label, coverage.queued).await?;
+        let leased_by = Some(1 + older * AGED_LEASE_GAP_MAX);
+        waiting.push(WaitingJob { id, priority, queued_at: now(), leased_by });
+    }
+    setup.advance(std::time::Duration::from_secs(3601));
+    let leases_max = (case.backlog.len() + 1) * AGED_LEASE_GAP_MAX;
+    let mut last_overtook = false;
+    for (lease_number, step) in (1..=leases_max).zip(case.steps.iter().cycle()) {
+        if let Some(priority) = step.arrival {
+            coverage.queued += 1;
+            let id = queue_job(pool, project_id, priority, kind, &label, coverage.queued).await?;
+            waiting.push(WaitingJob { id, priority, queued_at: now(), leased_by: None });
+        }
+        if waiting.is_empty() {
+            break;
+        }
+        for (older, job) in waiting.iter_mut().enumerate() {
+            if job.leased_by.is_none() && now() - job.queued_at > time::Duration::HOUR {
+                job.leased_by = Some(lease_number - 1 + (older + 1) * AGED_LEASE_GAP_MAX);
+                coverage.aged_arrivals += 1;
+            }
+        }
+        while held.len() >= slots
+            || held.first().is_some_and(|job| job.leases_since >= AGING_HOLD_LEASES_MAX)
+        {
+            let overdue = held[0].leases_since >= AGING_HOLD_LEASES_MAX;
+            let finished = held.remove(if overdue { 0 } else { step.finished.index(held.len()) });
+            let database::queries::ci_runs::LeasedJob { job, lease_id, .. } = *finished.leased;
+            succeed_leased_job(pool, worker.id, job.id, lease_id, ttl).await?;
+        }
+
+        let leased = lease_ready_job(pool, worker.id, ttl).await?;
+        let position = waiting
+            .iter()
+            .position(|job| job.id == leased.job.id)
+            .ok_or("leased a job that was not waiting")?;
+        let chosen = waiting.remove(position);
+        let aged = now() - chosen.queued_at > time::Duration::HOUR;
+        let best = waiting.iter().map(|job| job.priority).min().unwrap_or(chosen.priority);
+        let overtook = chosen.priority > best;
+        let aged_slot_taken = held.iter().any(|job| job.aged && job.leased.run.priority > best);
+        if overtook {
+            assert!(aged, "only aging lets a job overtake: {case:?}");
+            assert!(!aged_slot_taken, "a second aged job overtook: {case:?}");
+            assert!(!last_overtook, "aged jobs overtook twice in a row: {case:?}");
+            *(if case.batch {
+                &mut coverage.batch_overtakes
+            } else {
+                &mut coverage.ci_overtakes
+            }) += 1;
+        } else if aged_slot_taken {
+            coverage.capped += 1;
+        }
+        last_overtook = overtook;
+        for job in &waiting {
+            assert!(
+                job.leased_by.is_none_or(|bound| lease_number < bound),
+                "job {:?} still waits after {lease_number} leases: {case:?}",
+                job.id
+            );
+        }
+        for job in &mut held {
+            job.leases_since += 1;
+        }
+        held.push(HeldJob { leased, aged, leases_since: 0 });
+        setup.advance(std::time::Duration::from_mins(step.elapsed_minutes));
+    }
+    Ok(())
+}
+
+#[test]
+fn every_aged_job_is_leased_within_a_bounded_number_of_leases() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let config = proptest::test_runner::Config {
+        cases: proptest::test_runner::Config::default().cases.div_ceil(8),
+        failure_persistence: None,
+        ..proptest::test_runner::Config::default()
+    };
+    let mut runner = proptest::test_runner::TestRunner::new(config);
+    let coverage = std::cell::RefCell::new(AgingCoverage::default());
+    let setup = runtime.block_on(Setup::new());
+    let project_id = runtime.block_on(create_sample_project(&setup.database)).unwrap().id;
+    runner
+        .run(&aging_cases(), |case| {
+            runtime
+                .block_on(check_aging_case(&setup, project_id, &case, &mut coverage.borrow_mut()))
+                .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))
+        })
+        .unwrap();
+    let AgingCoverage { ci_overtakes, batch_overtakes, capped, aged_arrivals, .. } =
+        coverage.into_inner();
+    assert!(ci_overtakes > 0 && batch_overtakes > 0 && capped > 0 && aged_arrivals > 0);
 }
 
 struct SupersededRuns(Vec<database::queries::ci_runs::SupersededRun>);
@@ -6504,6 +6895,116 @@ async fn step_retries_allow_failure_and_when_status_reconcile_correctly()
     assert_eq!(job.lifecycle.state(), database::types::JobState::TimedOut);
     let report = lease_ready_job(pool, worker.id, ttl).await?;
     assert_eq!(report.job.name.as_str(), "report");
+    Ok(())
+}
+
+#[tokio::test]
+async fn requeued_jobs_keep_the_outcome_of_each_finished_attempt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "attempts", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(
+        database::queries::ci_runs::LEASE_TTL_DEFAULT,
+    )?;
+    let steps = vec![ci_step("flaky", vec![], 3, serde_json::json!({}))?];
+    let run = create_run_with_jobs(pool, project.id, 1, steps).await?.run;
+    let attempts = || async {
+        let jobs = pool
+            .read(async |connection| {
+                let now = connection.now().get();
+                database::queries::performance::list_project_jobs_in_window(
+                    connection,
+                    project.id,
+                    start_time(),
+                    now,
+                )
+                .await
+            })
+            .await?;
+        assert_eq!(jobs.len(), 1);
+        Ok::<_, database::Error>(
+            jobs[0]
+                .earlier_attempts
+                .iter()
+                .map(|attempt| {
+                    let summary = attempt.summary_markdown.as_deref().map(str::to_owned);
+                    (attempt.state, summary)
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+    let rerun_all = || {
+        pool.write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                run.id,
+                database::queries::ci_runs::RerunRunMode::All,
+            )
+            .await
+        })
+    };
+    let failed = |summary: &str| {
+        Ok::<_, Box<dyn std::error::Error>>(database::queries::ci_runs::JobCompletion::Failed {
+            exit_code: std::num::NonZeroI32::new(1),
+            summary_markdown: Some(database::types::SummaryMarkdown::try_from(summary)?),
+        })
+    };
+    let pause = std::time::Duration::from_secs(5);
+    let first = (database::types::JobState::Failed, Some("first".to_owned()));
+    let third = (database::types::JobState::Failed, Some("third".to_owned()));
+    let retried = [first.clone(), third.clone()];
+    let passed = (database::types::JobState::Succeeded, None);
+
+    let lease = lease_ready_job(pool, worker.id, ttl).await?;
+    setup.advance(pause);
+    assert!(matches!(
+        finish_step(pool, worker.id, &lease, failed("first")?).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+    ));
+    assert_eq!(attempts().await?, std::slice::from_ref(&first));
+
+    let lease = lease_ready_job(pool, worker.id, ttl).await?;
+    setup.advance(pause);
+    let timed_out = database::queries::ci_runs::JobCompletion::TimedOut { summary_markdown: None };
+    assert!(matches!(
+        finish_step(pool, worker.id, &lease, timed_out).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+    ));
+    assert_eq!(attempts().await?, std::slice::from_ref(&first));
+
+    let lease = lease_ready_job(pool, worker.id, ttl).await?;
+    setup.advance(pause);
+    assert!(matches!(
+        finish_step(pool, worker.id, &lease, failed("third")?).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+    assert_eq!(attempts().await?, std::slice::from_ref(&first));
+
+    setup.advance(pause);
+    assert!(matches!(rerun_all().await?, database::queries::ci_runs::RerunRunOutcome::Requeued(_)));
+    assert_eq!(attempts().await?, retried);
+    let cancelled = pool
+        .write(async |connection| {
+            database::queries::ci_runs::cancel_run(
+                connection,
+                run.id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(cancelled, database::queries::ci_runs::CancelRunOutcome::Cancelled { .. }));
+    assert!(matches!(rerun_all().await?, database::queries::ci_runs::RerunRunOutcome::Requeued(_)));
+    assert_eq!(attempts().await?, retried);
+
+    let lease = lease_ready_job(pool, worker.id, ttl).await?;
+    setup.advance(pause);
+    succeed_leased_job(pool, worker.id, lease.job.id, lease.lease_id, ttl).await?;
+    assert_eq!(attempts().await?, retried);
+    assert!(matches!(rerun_all().await?, database::queries::ci_runs::RerunRunOutcome::Requeued(_)));
+    assert_eq!(attempts().await?, [first, third, passed]);
     Ok(())
 }
 

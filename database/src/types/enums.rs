@@ -258,7 +258,8 @@ pub enum RunTriggerEvent {
 }
 
 impl RunTriggerEvent {
-    const ALL: &[Self] = &[Self::Push, Self::PullRequest, Self::Manual, Self::Schedule, Self::Idle];
+    pub const ALL: &[Self] =
+        &[Self::Push, Self::PullRequest, Self::Manual, Self::Schedule, Self::Idle];
 
     pub const GITHUB_WEBHOOK: [Self; 2] = [Self::Push, Self::PullRequest];
 

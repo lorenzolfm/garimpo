@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { goto, invalidate } from "$app/navigation";
+  import { afterNavigate, goto, invalidate } from "$app/navigation";
+  import { navigating } from "$app/state";
   import {
     AlertBanner,
     Button,
@@ -20,6 +21,9 @@
     formatDuration,
     formatTime,
     isTerminalRun,
+    isValidActorFilter,
+    isValidBranchFilter,
+    isValidShaFilter,
     normalizeActorFilter,
     normalizeBranchFilter,
     normalizeShaFilter,
@@ -28,6 +32,7 @@
     shortSha,
     stateTone,
     triggerFilterParam,
+    type RunStateFilter,
     type RunsFilters,
   } from "$lib/runs";
   import type { PageData } from "./$types";
@@ -46,6 +51,14 @@
     { label: "trigger" },
     { label: "created" },
     { label: "took" },
+  ];
+
+  const STATE_PRESETS: readonly { label: string; value: RunStateFilter | null }[] = [
+    { label: "All", value: null },
+    { label: "Failed", value: "failed" },
+    { label: "Running", value: "running" },
+    { label: "Pending", value: "pending" },
+    { label: "Cancelled", value: "cancelled" },
   ];
 
   let { data }: { data: PageData } = $props();
@@ -144,7 +157,12 @@
   }
 
   async function loadOlder() {
-    if (applyingFilters || loadingOlder || data.paging?.state !== "more") {
+    if (
+      applyingFilters ||
+      loadingOlder ||
+      navigating.to !== null ||
+      data.paging?.state !== "more"
+    ) {
       return;
     }
     const nextShow = data.paging.nextShow;
@@ -168,6 +186,7 @@
     void data.show;
     if (
       applyingFilters ||
+      navigating.to !== null ||
       sentinel === undefined ||
       data.paging?.state !== "more" ||
       loadOlderError !== null
@@ -184,6 +203,11 @@
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
+  });
+
+  afterNavigate(() => {
+    loadOlderError = null;
+    filterError = null;
   });
 
   async function refresh() {
@@ -254,6 +278,28 @@
       </div>
     {/snippet}
   </PageHeader>
+
+  <nav aria-label="State presets" class="flex flex-wrap items-center gap-2">
+    {#each STATE_PRESETS as preset (preset.label)}
+      {@const active = stateFilter === preset.value}
+      {@const nextState = preset.value !== null && active ? null : preset.value}
+      <Button
+        href={buildRunsUrl({ ...currentFilters, state: nextState })}
+        variant="plain"
+        aria-current={active ? "page" : undefined}
+        class={[
+          "inline-flex min-h-9 items-center rounded-control border px-3 font-mono text-xs " +
+            "font-medium",
+          active
+            ? "border-accent/60 bg-surface-elevated text-fg-primary"
+            : "border-border-default bg-surface-subtle text-fg-secondary " +
+              "hover:border-border-strong hover:text-fg-primary",
+        ]}
+      >
+        {preset.label}
+      </Button>
+    {/each}
+  </nav>
 
   <form
     method="get"
@@ -401,6 +447,10 @@
     <DataTable caption="Runs" columns={runColumns} density="compact">
       {#each data.runs as run (run.id)}
         {@const project = data.projectSummaries[run.projectId]}
+        {@const refLabel = run.refName.replace(/^refs\/heads\//, "")}
+        {@const commitShort = shortSha(run.headSha)}
+        {@const commitFilter = commitShort.toLowerCase()}
+        {@const parsedTrigger = parseRunTriggerFilter(run.trigger)}
         <tr class="transition-colors hover:bg-surface-subtle">
           <td class="px-4 py-3 font-mono text-xs">
             <a
@@ -421,7 +471,14 @@
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-primary">
             <span class="inline-flex items-center gap-1.5">
-              <span>{project?.slug ?? run.projectId}</span>
+              <a
+                href={buildRunsUrl({ ...currentFilters, projectId: run.projectId })}
+                title={`Filter by project ${project?.slug ?? run.projectId}`}
+                class="rounded-sm underline-offset-2 transition-colors hover:text-accent
+                       hover:underline"
+              >
+                {project?.slug ?? run.projectId}
+              </a>
               {#if project?.mode === "shadow"}
                 <span
                   title={SHADOW_MODE_HINT}
@@ -434,11 +491,59 @@
             </span>
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-primary">
-            {run.refName.replace(/^refs\/heads\//, "")}
+            {#if isValidBranchFilter(refLabel)}
+              <a
+                href={buildRunsUrl({ ...currentFilters, branch: refLabel })}
+                title={`Filter by ref ${refLabel}`}
+                class="rounded-sm underline-offset-2 transition-colors hover:text-accent
+                       hover:underline"
+              >
+                {refLabel}
+              </a>
+            {:else}
+              {refLabel}
+            {/if}
           </td>
-          <td class="px-4 py-3 font-mono text-xs text-fg-secondary">{shortSha(run.headSha)}</td>
+          <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+            {#if isValidShaFilter(commitFilter)}
+              <a
+                href={buildRunsUrl({ ...currentFilters, sha: commitFilter })}
+                title={`Filter by commit ${commitShort}`}
+                class="rounded-sm underline-offset-2 transition-colors hover:text-accent
+                       hover:underline"
+              >
+                {commitShort}
+              </a>
+            {:else}
+              {commitShort}
+            {/if}
+          </td>
           <td class="px-4 py-3 text-xs text-fg-secondary">
-            {runTriggerLabel(run.trigger)} · {run.actor}
+            {#if parsedTrigger !== null}
+              <a
+                href={buildRunsUrl({ ...currentFilters, trigger: parsedTrigger })}
+                title={`Filter by trigger ${runTriggerLabel(run.trigger)}`}
+                class="rounded-sm underline-offset-2 transition-colors hover:text-accent
+                       hover:underline"
+              >
+                {runTriggerLabel(run.trigger)}
+              </a>
+            {:else}
+              {runTriggerLabel(run.trigger)}
+            {/if}
+            {" · "}
+            {#if isValidActorFilter(run.actor)}
+              <a
+                href={buildRunsUrl({ ...currentFilters, actor: run.actor })}
+                title={`Filter by actor ${run.actor}`}
+                class="rounded-sm underline-offset-2 transition-colors hover:text-accent
+                       hover:underline"
+              >
+                {run.actor}
+              </a>
+            {:else}
+              {run.actor}
+            {/if}
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
             {formatTime(run.createdAt)}

@@ -35,6 +35,10 @@ let mutationJobs = 1;
 /** @type {bigint[]} */
 let reportRequests = [];
 let acknowledged = false;
+/** @type {string | undefined} */
+let mockConfigSyncError = undefined;
+/** @type {{ seconds: bigint; nanos: number } | undefined} */
+let mockConfigSyncErrorAt = undefined;
 /** @type {{ artifactPublicId: string; acknowledgeMatchingSignature: boolean }[]} */
 let acknowledgeCalls = [];
 
@@ -105,6 +109,8 @@ function sampleProject() {
     updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
     managedInGit: true,
     mode: 1,
+    configSyncError: mockConfigSyncError,
+    configSyncErrorAt: mockConfigSyncErrorAt,
   };
 }
 
@@ -694,6 +700,55 @@ describe("fuzzing pure helpers", () => {
     assert.equal(fuzzLib.sanitizeDownloadFilename(crashFilename), crashFilename);
     assert.equal(fuzzLib.sanitizeDownloadFilename('../bad";name\r\n.bin'), "bad__name__.bin");
     assert.equal(fuzzLib.sanitizeDownloadFilename(".."), "crash-input.bin");
+
+    assert.equal(fuzzLib.deltaToneClass("positive"), "text-status-ok-text");
+    assert.equal(fuzzLib.deltaToneClass("negative"), "text-status-error-text");
+    assert.equal(fuzzLib.deltaToneClass("neutral"), "text-fg-muted");
+
+    assert.equal(
+      fuzzLib.crashKindTone("panic"),
+      "border-status-error-border bg-status-error-bg text-status-error-text",
+    );
+    assert.equal(
+      fuzzLib.crashKindTone("oom"),
+      "border-status-warning-border bg-status-warning-bg text-status-warning-text",
+    );
+    assert.equal(
+      fuzzLib.crashKindTone("slow_unit"),
+      "border-status-info-border bg-status-info-bg text-status-info-text",
+    );
+
+    assert.equal(fuzzLib.acknowledgeConfirmPrompt(1), "Acknowledge this occurrence?");
+    assert.equal(fuzzLib.acknowledgeConfirmPrompt(4), "Acknowledge all 4 occurrences?");
+
+    const sampleCrashes = [
+      { signature: "s1", targetName: "parse_manifest", kind: "panic" },
+      { signature: "s2", targetName: "parse_manifest", kind: "oom" },
+      { signature: "s3", targetName: "eval_nix_expr", kind: "timeout" },
+    ];
+    const largeGroup = [{ signature: "s1", occurrenceCount: 120 }];
+    assert.equal(fuzzLib.crashGroupOccurrenceCount(largeGroup, "s1", 64), 120);
+    assert.equal(fuzzLib.crashGroupOccurrenceCount(largeGroup, "missing", 3), 3);
+    assert.deepEqual(fuzzLib.collectCrashTargets(sampleCrashes, [{ name: "decode_wire_frame" }]), [
+      "decode_wire_frame",
+      "eval_nix_expr",
+      "parse_manifest",
+    ]);
+    assert.deepEqual(fuzzLib.collectCrashKinds(sampleCrashes), ["oom", "panic", "timeout"]);
+    assert.equal(fuzzLib.filterCrashGroups(sampleCrashes, "", "").length, 3);
+    assert.deepEqual(
+      fuzzLib
+        .filterCrashGroups(sampleCrashes, "parse_manifest", "")
+        .map((/** @type {any} */ c) => c.signature),
+      ["s1", "s2"],
+    );
+    assert.deepEqual(
+      fuzzLib
+        .filterCrashGroups(sampleCrashes, "parse_manifest", "oom")
+        .map((/** @type {any} */ c) => c.signature),
+      ["s2"],
+    );
+    assert.deepEqual(fuzzLib.filterCrashGroups(sampleCrashes, "decode_wire_frame", ""), []);
   });
 });
 
@@ -815,10 +870,15 @@ describe("fuzzing results UI", () => {
     const initialHtml = await initial.text();
     assert.equal(initial.status, 200);
     assert.match(initialHtml, /Fuzz targets/);
+    assert.match(initialHtml, /Book fuzz slot/);
+    assert.match(initialHtml, new RegExp(`/schedule\\?project=${slug}&amp;kind=fuzz`));
+    assert.match(initialHtml, /aria-label="Filter by target"/);
+    assert.match(initialHtml, /aria-label="Filter by kind"/);
     assert.match(initialHtml, /cbor_reader/);
     assert.match(initialHtml, /Run #42/);
     assert.match(initialHtml, /Seen 2×/);
     assert.match(initialHtml, new RegExp(crashSignature));
+    assert.doesNotMatch(initialHtml, /Confirm acknowledge/);
 
     const wrongProjectAck = await visit("/projects/other-project/fuzzing?/acknowledge", {
       artifactPublicId: artifactId,
@@ -858,6 +918,9 @@ describe("fuzzing results UI", () => {
     assert.match(html, new RegExp(`/projects/${slug}/crashes/${artifactId}/download`));
     assert.match(html, /Unacknowledged/);
     assert.match(html, /2\s+occurrences with this signature/);
+    assert.match(html, /Ready-to-paste Rust regression test/);
+    assert.doesNotMatch(html, /artifacts::report/);
+    assert.doesNotMatch(html, /Confirm acknowledge/);
 
     const ackResponse = await visit(`/projects/${slug}/crashes/${artifactId}?/acknowledge`, {});
     assert.equal(ackResponse.status, 200);
@@ -890,5 +953,28 @@ describe("fuzzing results UI", () => {
     });
     assert.equal(unauth.status, 303);
     assert.match(unauth.headers.get("location") ?? "", /^\/login/);
+  });
+
+  it("renders garimpo.toml sync error banner across project tabs when present", async () => {
+    const cleanResponse = await visit(`/projects/${slug}`);
+    const cleanHtml = await cleanResponse.text();
+    assert.equal(cleanResponse.status, 200);
+    assert.doesNotMatch(cleanHtml, /garimpo\.toml sync failed/);
+
+    mockConfigSyncError = "unknown field `bogus_key`, expected one of `name`, `image`";
+    mockConfigSyncErrorAt = { seconds: 1_700_086_400n, nanos: 0 };
+    try {
+      for (const path of [`/projects/${slug}`, `/projects/${slug}/fuzzing`]) {
+        const res = await visit(path);
+        const html = await res.text();
+        assert.equal(res.status, 200);
+        assert.match(html, /garimpo\.toml sync failed/);
+        assert.match(html, /unknown field `bogus_key`/);
+        assert.match(html, /Last failed 2023-11-15 22:13:20 UTC/);
+      }
+    } finally {
+      mockConfigSyncError = undefined;
+      mockConfigSyncErrorAt = undefined;
+    }
   });
 });

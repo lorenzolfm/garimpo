@@ -555,6 +555,7 @@
                   --tag-latest <name>        Additional tag to push (e.g. "main" when on branch tip)
                   --extra-tag <name>         Additional immutable tag to push; may be repeated
                   --flake <ref>              Flake reference (default: .)
+                  --archive <path>           Prebuilt archive, repeated in images-json order
                   --dest-dir <path>          Copy images to local dir:<path> instead of pushing (for testing)
                   --digest-manifest <path>   Write JSON array of published image digests to <path>
                   -h, --help                 Show this help
@@ -587,6 +588,7 @@
                 tag_latest=""
                 extra_tags=()
                 flake="."
+                archives=()
                 dest_dir=""
                 digest_manifest=""
 
@@ -633,6 +635,11 @@
                     --flake)
                       require_arg "$1" "$#" "''${2:-}"
                       flake="$2"
+                      shift 2
+                      ;;
+                    --archive)
+                      require_arg "$1" "$#" "''${2:-}"
+                      archives+=("$2")
                       shift 2
                       ;;
                     --dest-dir)
@@ -744,6 +751,9 @@
 
                 manifest_parts=()
                 count="$(jq 'length' <<< "$images_json")"
+                if (( ''${#archives[@]} != 0 && ''${#archives[@]} != count )); then
+                  die_usage "provide one --archive per image"
+                fi
                 for ((i = 0; i < count; i++)); do
                   attr="$(jq -r --argjson i "$i" '.[$i].attr' <<< "$images_json")"
                   suffix="$(jq -r --argjson i "$i" '.[$i].suffix // ""' <<< "$images_json")"
@@ -751,8 +761,12 @@
                   out_link="$work_dir/image-$i"
                   digest_file="$work_dir/digest-$i"
 
-                  nix build -L --no-update-lock-file --out-link "$out_link" "''${flake}#''${attr}"
-                  archive="$(readlink -f "$out_link")"
+                  if (( ''${#archives[@]} )); then
+                    archive="''${archives[i]}"
+                  else
+                    nix build -L --no-update-lock-file --out-link "$out_link" "''${flake}#''${attr}"
+                    archive="$(readlink -f "$out_link")"
+                  fi
                   if [[ ! -f "$archive" ]]; then
                     echo "nix-ci-publish: expected archive file at $archive for $attr" >&2
                     exit 1

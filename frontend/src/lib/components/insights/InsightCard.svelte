@@ -6,6 +6,7 @@
     canHandoffStage,
     defaultOptionIndex,
     effortLabel,
+    formatBaselinePeriod,
     formatConfidence,
     formatReflectSummary,
     isExternalHref,
@@ -58,7 +59,10 @@
       ? selectedOptionIndex
       : defaultOptionIndex(insight.options),
   );
+  const affected = $derived(insight.evidence.affectedProjects ?? []);
+  const fleet = $derived(affected.length > 0);
   const stage = $derived(stitchStage(insight));
+  const baselinePeriod = $derived(formatBaselinePeriod(insight));
   const reflectSummary = $derived(formatReflectSummary(insight));
   const evidenceHref = $derived(safeEvidenceHref(insight.evidence.link));
   const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
@@ -116,11 +120,24 @@
         />
         <StatusBadge
           tone={stitchStageTone(stage)}
-          label={stitchStageLabel(stage)}
+          label={insight.expiryReason ? "Expired" : stitchStageLabel(stage)}
           size="sm"
           live={false}
         />
-        {#if project}
+        {#if insight.recheckNote}
+          <StatusBadge tone="neutral" label="Not rechecked" size="sm" live={false} />
+        {/if}
+        {#if fleet}
+          <StatusBadge tone="neutral" label="Fleet" size="sm" live={false} />
+          {#each affected as slug}
+            <a
+              class="font-mono text-xs text-accent underline"
+              href={`/projects/${encodeURIComponent(slug)}`}
+            >
+              {slug}
+            </a>
+          {/each}
+        {:else if project}
           <a
             href={`/projects/${encodeURIComponent(project.slug)}`}
             class="inline-flex items-center rounded-control border border-border-subtle
@@ -135,6 +152,21 @@
         </span>
       </div>
 
+      {#if insight.expiryReason}
+        <p class="text-sm text-fg-secondary">{insight.expiryReason}</p>
+      {/if}
+      {#if insight.recheckNote}
+        <p class="text-sm text-fg-secondary">{insight.recheckNote}</p>
+      {/if}
+      {#if insight.previousInsightId}
+        <a
+          href={`/insights?dismissed=1&focus=${insight.previousInsightId}` +
+            `#insight-card-${insight.previousInsightId}`}
+          class="text-xs text-accent underline"
+        >
+          Previous occurrence #{insight.previousInsightId}
+        </a>
+      {/if}
       <h2 class="text-base font-semibold tracking-tight text-fg-primary sm:text-lg">
         {insight.title}
       </h2>
@@ -208,10 +240,13 @@
       </span>
       <div class="flex flex-wrap items-center gap-3 font-mono text-xs text-fg-secondary">
         <span>
-          {metricLabel(insight.metric)} ({formatScope(insight.scope)}):
+          {metricLabel(insight.metric)} ({fleet ? "Fleet" : formatScope(insight.scope)}):
           <strong class="text-fg-primary">
             {formatMetricValue(insight.metric, insight.baselineValue)}
           </strong>
+          {#if baselinePeriod}
+            ({baselinePeriod})
+          {/if}
         </span>
         {#if insight.evidence.sampleCount > 0}
           <span>{insight.evidence.sampleCount} samples</span>
@@ -316,8 +351,12 @@
     class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3"
   >
     <p class="text-xs text-fg-secondary">
-      Hand-off opens a tracked GitHub issue with your chosen option; garimpo never edits code or
-      opens PRs.
+      {#if fleet && project}
+        Hand-off opens a tracked GitHub issue in {project.repository}.
+      {:else}
+        Hand-off opens a tracked GitHub issue with your chosen option. garimpo never edits code or
+        opens PRs.
+      {/if}
     </p>
     <div class="flex flex-wrap items-center gap-2">
       {#if canHandoff}
