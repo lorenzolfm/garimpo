@@ -277,7 +277,7 @@ the full homelab and routes each service to its repository (`garimpo`, `elo`, `s
   A resolution advances only its finding's last-seen time and starts the
   `quiet_after_hours` wait from the last observation or resolution, whichever is later. A later
   sweep can deliver the Quiet comment when that wait expires. The server reserves a serial outbox
-  slot for webhook triage and checks for 73 usable Postgres connections across two pods and a
+  slot for webhook triage and checks for 75 usable Postgres connections across two pods and a
   command.
 - **Test signals (#212, implemented).** [Project test probes](#project-test-probes) bring fuzz
   crashes, surviving mutants and repeated failures into the same planner, ledger and budgets.

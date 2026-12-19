@@ -55,6 +55,7 @@ pub use self::enums::RunState;
 pub use self::enums::RunTriggerEvent;
 pub use self::enums::TerminalJobState;
 pub use self::enums::UnknownEnumValue;
+pub use self::enums::WebhookDeliveryStatus;
 pub use self::enums::WebhookRole;
 pub use self::enums::WorkerArch;
 pub use self::enums::WorkerOs;

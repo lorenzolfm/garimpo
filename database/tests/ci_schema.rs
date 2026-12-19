@@ -122,6 +122,33 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "storing the payload of an unverified webhook",
+        "INSERT INTO github_webhook_deliveries (
+           delivery_id, event_name, received_at, status, http_status,
+           payload, payload_bytes, payload_expires_at
+         )
+         SELECT 'hello', 'push', created_at, 'invalid_signature', 401,
+                'x'::bytea, 1, created_at FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "dropping a webhook payload without recording when",
+        "INSERT INTO github_webhook_deliveries (
+           delivery_id, event_name, received_at, status, http_status,
+           payload_bytes, payload_expires_at
+         )
+         SELECT 'hello', 'push', created_at, 'rejected', 403, 1, created_at FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "naming the run of a webhook that was not accepted",
+        "INSERT INTO github_webhook_deliveries (
+           delivery_id, event_name, received_at, status, http_status, run_id
+         )
+         SELECT 'hello', 'push', created_at, 'ignored', 200, id FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "pull request with both a branch and an independent head",
         "INSERT INTO github_ref_heads (project_id, ref_name, source_ref, head_sha)
          SELECT id, 'refs/heads/main', 'refs/heads/main', repeat('a', 40) FROM projects;

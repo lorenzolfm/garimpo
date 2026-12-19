@@ -32,6 +32,13 @@
       description:
         "Inspect any admin's RBAC grants, add time-bounded permissions, or revoke active access.",
     },
+    {
+      href: "/admin/webhooks",
+      label: "Webhooks",
+      title: "Unmatched Webhooks",
+      description:
+        "Inspect invalid-signature, malformed, and unregistered-repository webhook failures.",
+    },
   ] as const;
 </script>
 
