@@ -1194,6 +1194,12 @@ impl CiConfig {
     fn validate_artifact_downloads(&self) -> Result<(), ConfigError> {
         for step in &self.steps {
             for download in &step.download_artifacts {
+                if !step.needs.contains(&download.from) {
+                    return Err(ConfigError::InvalidArtifact {
+                        step: step.name.as_str().to_owned(),
+                        reason: "download_artifacts.from must reference a step listed in needs",
+                    });
+                }
                 let uploads = self
                     .steps
                     .iter()
@@ -1719,8 +1725,7 @@ fn parse_step_config(
         junit_reports.push(pattern);
     }
     let artifacts = parse_step_artifacts(name.as_str(), raw.artifacts)?;
-    let download_artifacts =
-        parse_step_download_artifacts(name.as_str(), &needs, raw.download_artifacts)?;
+    let download_artifacts = parse_step_download_artifacts(name.as_str(), raw.download_artifacts)?;
 
     Ok(StepConfig {
         name,
@@ -1810,7 +1815,6 @@ fn parse_step_artifacts(
 
 fn parse_step_download_artifacts(
     step: &str,
-    needs: &[StepName],
     raw: Vec<RawArtifactDownload>,
 ) -> Result<Vec<ArtifactDownloadSpec>, ConfigError> {
     if raw.len() > MAX_STEP_ARTIFACT_DOWNLOADS {
@@ -1822,12 +1826,6 @@ fn parse_step_download_artifacts(
     let mut parsed = Vec::with_capacity(raw.len());
     for item in raw {
         let from = StepName::parse(&item.from)?;
-        if !needs.contains(&from) {
-            return Err(ConfigError::InvalidArtifact {
-                step: step.to_owned(),
-                reason: "download_artifacts.from must reference a step listed in needs",
-            });
-        }
         let name = match item.name {
             Some(raw_name) => Some(ArtifactName::parse(step, &raw_name)?),
             None => None,
@@ -2932,6 +2930,62 @@ arch = ["x86_64", "aarch64"]
                 .collect::<Vec<_>>(),
             vec!["reports/aarch64/junit.xml", "reports/common.xml"]
         );
+    }
+
+    #[test]
+    fn downloads_from_one_combination_of_a_needed_matrix() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "build"
+command = "true"
+artifacts = { name = "dist-{matrix.arch}", paths = ["target/{matrix.arch}/app"] }
+[steps.matrix]
+arch = ["x86_64", "aarch64"]
+
+[[steps]]
+name = "smoke"
+needs = ["build/{matrix.arch}"]
+command = "true"
+download_artifacts = [
+  { from = "build/{matrix.arch}", name = "dist-{matrix.arch}", path = "in/{matrix.arch}" },
+]
+[steps.matrix]
+arch = ["x86_64", "aarch64"]
+
+[[steps]]
+name = "bundle"
+needs = ["build"]
+command = "true"
+download_artifacts = [
+  { from = "build/x86_64", name = "dist-x86_64", path = "bundle/x86_64" },
+]
+"#;
+        let cfg = crate::config::CiConfig::parse_toml(toml).unwrap();
+        assert_eq!(cfg.steps.len(), 5);
+        assert_eq!(
+            cfg.steps[0].artifacts[0].name.as_ref().map(crate::config::ArtifactName::as_str),
+            Some("dist-x86_64")
+        );
+        assert_eq!(cfg.steps[0].artifacts[0].paths[0].as_str(), "target/x86_64/app");
+        assert_eq!(cfg.steps[2].download_artifacts[0].from.as_str(), "build/x86_64");
+        assert_eq!(
+            cfg.steps[2].download_artifacts[0]
+                .name
+                .as_ref()
+                .map(crate::config::ArtifactName::as_str),
+            Some("dist-x86_64")
+        );
+        assert_eq!(
+            cfg.steps[2].download_artifacts[0]
+                .path
+                .as_ref()
+                .map(crate::config::ArtifactTargetPath::as_str),
+            Some("in/x86_64")
+        );
+        assert_eq!(cfg.steps[4].download_artifacts[0].from.as_str(), "build/x86_64");
     }
 
     #[test]
