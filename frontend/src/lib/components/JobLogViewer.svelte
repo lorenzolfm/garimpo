@@ -1,7 +1,7 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { ansiStyleClass, ansiStyleToCss, type StyledRun } from "$lib/ansi";
-  import { Button } from "$lib/components/ui";
+  import { Button, TextInput } from "$lib/components/ui";
   import { isLineSelected, selectJobLine, type JobLineSelection } from "$lib/log-line-links";
   import { LogPages, pageForLine } from "$lib/log-pages";
   import {
@@ -379,15 +379,17 @@
          py-2"
 >
   <div class="flex flex-wrap items-center gap-2">
-    <input
-      bind:this={searchElement}
+    <TextInput
+      bind:element={searchElement}
       type="search"
+      size="sm"
+      mono
       bind:value={searchInput}
       onkeydown={onSearchKeydown}
       placeholder="Search logs…"
       aria-label={`Search logs of ${job.name}`}
-      class="min-h-9 w-56 rounded-control border border-border-default bg-canvas px-2.5 font-mono
-             text-xs text-fg-primary placeholder:text-fg-muted sm:w-64"
+      wrapperClass="w-56 sm:w-64"
+      class="min-h-9"
     />
     <Button
       type="button"
@@ -528,16 +530,16 @@
         >{/each}{:else}<span class="block px-4 py-1 text-fg-muted">{placeholder(job.state)}</span
       >{/if}</pre>
   {#if canFollow && pinnedPage !== null}
-    <button
+    <Button
       type="button"
+      variant="primary"
+      size="sm"
       aria-label={`Follow live logs for ${job.name}`}
       onclick={follow}
-      class="absolute right-4 bottom-4 inline-flex min-h-9 items-center gap-1.5 rounded-full
-             bg-accent px-3.5 py-1.5 text-xs font-semibold text-canvas shadow-lg shadow-canvas/80
-             transition-colors hover:bg-accent-hover"
+      class="absolute right-4 bottom-4 min-h-9 gap-1.5 rounded-full shadow-lg shadow-canvas/80"
     >
       <span aria-hidden="true">&darr;</span>
       <span>Follow live logs</span>
-    </button>
+    </Button>
   {/if}
 </div>

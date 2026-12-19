@@ -819,6 +819,7 @@ diesel::table! {
         handoff_until -> Nullable<Timestamptz>,
         expiry_reason -> Nullable<NonEmptyText>,
         previous_insight_id -> Nullable<Int8>,
+        recheck_note -> Nullable<NonEmptyText>,
     }
 }
 
@@ -896,6 +897,7 @@ diesel::table! {
     use super::sql_types::PositiveBigint;
     use super::sql_types::CiSummaryMarkdown;
     use super::sql_types::Tautology;
+    use super::sql_types::RunPriority;
 
     jobs (id) {
         id -> Int8,
@@ -925,6 +927,7 @@ diesel::table! {
         updated_at -> Timestamptz,
         first_log_seq -> Nullable<NonNegativeBigint>,
         condition_skipped -> Nullable<Tautology>,
+        aged_lease_priority -> Nullable<RunPriority>,
     }
 }
 
@@ -1508,6 +1511,8 @@ diesel::table! {
         cap_fuzz -> Nullable<Bool>,
         blocked_ci_slots -> Nullable<PositiveSmallint>,
         blocked_ci_slots_by -> Nullable<JobName>,
+        last_ci_lease_promoted -> Nullable<Tautology>,
+        last_batch_lease_promoted -> Nullable<Tautology>,
     }
 }
 

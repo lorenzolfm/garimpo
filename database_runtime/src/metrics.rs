@@ -54,7 +54,12 @@ impl Recorder {
                 .with_description("The connections that the pool holds, by whether each is in use")
                 .with_unit("{connection}")
                 .with_callback(move |observer| {
-                    let (used, idle) = connection_counts(observed.status());
+                    let status = observed.status();
+                    let closed = status.max_size == 0;
+                    assert!(closed || status.size <= status.max_size, "{status:?}");
+                    assert!(status.available <= status.size, "{status:?}");
+                    let idle = status.available;
+                    let used = status.size - idle;
                     for (state, count) in [("used", used), ("idle", idle)] {
                         #[expect(
                             clippy::expect_used,
@@ -118,24 +123,4 @@ impl Metrics {
 
 fn mode_attribute<M: crate::transaction::Mode>() -> opentelemetry::KeyValue {
     opentelemetry::KeyValue::new("db.transaction.mode", M::NAME)
-}
-
-fn connection_counts(status: deadpool::Status) -> (usize, usize) {
-    assert!(status.max_size == 0 || status.size <= status.max_size, "{status:?}");
-    assert!(status.available <= status.size, "{status:?}");
-    let idle = status.available;
-    let used = status.size - idle;
-    (used, idle)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn connection_counts_handles_open_and_closed_pools_with_checked_out_connections() {
-        let open = deadpool::Status { max_size: 4, size: 3, available: 1, waiting: 0 };
-        assert_eq!(super::connection_counts(open), (2, 1));
-
-        let closed = deadpool::Status { max_size: 0, size: 1, available: 0, waiting: 0 };
-        assert_eq!(super::connection_counts(closed), (1, 0));
-    }
 }

@@ -343,6 +343,69 @@ describe("runs list page", () => {
     assert.match(body, /<option[^>]*value="999"[^>]*>project #999<\/option>/);
     assert.match(body, /No runs for this project yet\./);
   });
+
+  it("renders state preset chips and clickable filter links that preserve active filters", () => {
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [sampleRuns[0]],
+          projectSummaries: {
+            1: { slug: "garimpo", mode: "gate" },
+          },
+          projects: [{ id: "1", slug: "garimpo" }],
+          filters: {
+            projectId: null,
+            state: "failed",
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+
+    assert.match(body, /aria-label="State presets"/);
+    assert.match(body, /<a[^>]*href="\/runs"[^>]*>[\s\S]*?All[\s\S]*?<\/a>/);
+    assert.match(
+      body,
+      /<a[^>]*href="\/runs"[^>]*aria-current="page"[^>]*>[\s\S]*?Failed[\s\S]*?<\/a>/,
+    );
+    assert.match(body, /<a[^>]*href="\/runs\?state=running"[^>]*>[\s\S]*?Running[\s\S]*?<\/a>/);
+    assert.match(body, /<a[^>]*href="\/runs\?state=pending"[^>]*>[\s\S]*?Pending[\s\S]*?<\/a>/);
+    assert.match(body, /<a[^>]*href="\/runs\?state=cancelled"[^>]*>[\s\S]*?Cancelled[\s\S]*?<\/a>/);
+
+    assert.match(
+      body,
+      /<a[^>]*href="\/runs\?project=1&amp;state=failed"[^>]*>[\s\S]*?garimpo[\s\S]*?<\/a>/,
+    );
+    assert.match(
+      body,
+      /<a[^>]*href="\/runs\?state=failed&amp;branch=main"[^>]*>[\s\S]*?main[\s\S]*?<\/a>/,
+    );
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="/runs\\?state=failed&amp;sha=a1b2c3d4e5f6"[^>]*>[\\s\\S]*?' +
+          "a1b2c3d4e5f6[\\s\\S]*?</a>",
+      ),
+    );
+    assert.match(
+      body,
+      /<a[^>]*href="\/runs\?state=failed&amp;trigger=push"[^>]*>[\s\S]*?Push[\s\S]*?<\/a>/,
+    );
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="/runs\\?state=failed&amp;actor=lorenzolfm"[^>]*>[\\s\\S]*?' +
+          "lorenzolfm[\\s\\S]*?</a>",
+      ),
+    );
+  });
 });
 
 describe("run detail page", () => {
@@ -416,6 +479,14 @@ describe("run detail page", () => {
     assert.match(body, /homelab-nix-01/);
     assert.match(body, /worker #99/);
     assert.match(body, /Rerun job/);
+    for (const label of ["Rerun job", "Rerun failed jobs"]) {
+      const button = body
+        .match(/<button\b[^>]*>[\s\S]*?<\/button>/g)
+        ?.find((markup) => markup.includes(label));
+      assert.ok(button, `missing button ${label}`);
+      assert.match(button, /\bbg-status-warning-bg\b/);
+      assert.doesNotMatch(button, /\bbg-surface-subtle\b/);
+    }
     assert.match(body, /value="501"/);
     assert.doesNotMatch(body, /value="502"/);
     assert.match(body, /cannot rerun job while a dependency is failed or cancelled/);
@@ -525,5 +596,81 @@ describe("run detail page", () => {
     assert.doesNotMatch(body, /Rerun failed jobs/);
     assert.doesNotMatch(body, /Rerun all jobs/);
     assert.match(body, /Cancel run/);
+  });
+
+  it("renders a direct replacement link for superseded runs with supersededByRunId", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #4821",
+          run: {
+            ...baseRun,
+            id: "4821",
+            state: "cancelled",
+            cancelReason: "superseded",
+            supersededByRunId: "4824",
+          },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          jobs: [],
+        },
+        form: null,
+      },
+    });
+    assert.match(
+      body,
+      /<a[^>]*href="\/runs\/4824"[^>]*>[\s\S]*?Superseded by #4824 →[\s\S]*?<\/a>/,
+    );
+  });
+
+  it("falls back to a filtered /runs link when a superseded run has no replacement id", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #4821",
+          run: {
+            ...baseRun,
+            id: "4821",
+            projectId: "7",
+            refName: "refs/heads/main",
+            state: "cancelled",
+            cancelReason: "superseded",
+            supersededByRunId: null,
+          },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          jobs: [],
+        },
+        form: null,
+      },
+    });
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="/runs\\?project=7&amp;branch=main"[^>]*>[\\s\\S]*?' +
+          "View newer runs on main →[\\s\\S]*?</a>",
+      ),
+    );
+  });
+
+  it("maps optional supersededByRunId in server runView", async () => {
+    const { runView } = await vite.ssrLoadModule("/src/lib/server/ci.ts");
+    const { RunCancelReason, RunPriority, RunState, RunTriggerEvent } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const baseProto = {
+      id: 4821n,
+      projectId: 7n,
+      triggerEvent: RunTriggerEvent.PUSH,
+      refName: "refs/heads/main",
+      headSha: "a".repeat(40),
+      actor: "lorenzolfm",
+      state: RunState.CANCELLED,
+      cancelReason: RunCancelReason.SUPERSEDED,
+      version: 1n,
+      priority: RunPriority.NORMAL,
+    };
+    assert.equal(runView({ ...baseProto, supersededByRunId: 4824n }).supersededByRunId, "4824");
+    assert.equal(runView(baseProto).supersededByRunId, null);
   });
 });

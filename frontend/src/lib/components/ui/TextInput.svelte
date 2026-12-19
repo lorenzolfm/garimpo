@@ -7,6 +7,7 @@
     type?: "text" | "password" | "email" | "search" | "tel" | "url" | "datetime-local";
     defaultValue?: string;
     value?: string;
+    element?: HTMLInputElement;
     size?: "sm" | "md";
     mono?: boolean;
     class?: string;
@@ -20,6 +21,7 @@
     type = "text",
     defaultValue,
     value = $bindable(defaultValue),
+    element = $bindable(),
     size = "md",
     mono = false,
     class: className = "",
@@ -40,6 +42,7 @@
 
 {#snippet inputControl()}
   <input
+    bind:this={element}
     {id}
     {...rest}
     {type}

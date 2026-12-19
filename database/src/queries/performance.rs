@@ -27,9 +27,22 @@ const WINDOW_WORKERS_MAX_NZ: std::num::NonZeroU16 =
         None => unreachable!(),
     };
 
+const LATEST_REFS_PER_EVENT: usize = 3;
+const LATEST_RUNS_MAX: u16 = 20;
+const LATEST_CHECKS_MAX_NZ: std::num::NonZeroU16 =
+    match std::num::NonZeroU16::new(LATEST_RUNS_MAX * crate::queries::ci_runs::RUN_JOBS_MAX) {
+        Some(value) => value,
+        None => unreachable!(),
+    };
+
 const _: () = assert!(WINDOW_RUNS_MAX > 0);
 const _: () = assert!(WINDOW_JOBS_MAX >= WINDOW_RUNS_MAX);
 const _: () = assert!(WINDOW_WORKERS_MAX > 0);
+#[expect(clippy::as_conversions, reason = "a u16 widens to a usize, as `From` isn't const")]
+const _: () = assert!(
+    crate::types::RunTriggerEvent::ALL.len() * (LATEST_REFS_PER_EVENT + 1)
+        <= LATEST_RUNS_MAX as usize
+);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerformanceRun {
@@ -260,6 +273,71 @@ pub async fn list_project_jobs_in_window(
             finished_at: row.finished_at,
         })
         .collect())
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+struct CompleteRunRow {
+    id: crate::types::RunId,
+    trigger_event: crate::types::RunTriggerEvent,
+    ref_name: crate::types::GitRefName,
+    created_at: time::OffsetDateTime,
+}
+
+pub async fn list_current_checks(
+    connection: &mut crate::ReadConnection<'_>,
+    project: &crate::queries::ci_projects::Project,
+    from: time::OffsetDateTime,
+) -> Result<Option<std::collections::BTreeSet<crate::types::JobName>>, crate::Error> {
+    let evaluated = diesel::dsl::exists(
+        crate::schema::jobs::table
+            .filter(crate::schema::jobs::run_id.eq(crate::schema::runs::id))
+            .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::NixEval))
+            .filter(crate::schema::jobs::state.eq(crate::types::JobState::Succeeded)),
+    );
+    let mut latest: Vec<CompleteRunRow> = crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(project.id))
+        .filter(crate::schema::runs::created_at.ge(from))
+        .filter(
+            crate::schema::runs::state
+                .eq_any([crate::types::RunState::Succeeded, crate::types::RunState::Failed]),
+        )
+        .filter(evaluated)
+        .distinct_on((crate::schema::runs::trigger_event, crate::schema::runs::ref_name))
+        .order((
+            crate::schema::runs::trigger_event.asc(),
+            crate::schema::runs::ref_name.asc(),
+            crate::schema::runs::created_at.desc(),
+            crate::schema::runs::id.desc(),
+        ))
+        .select(CompleteRunRow::as_select())
+        .load_up_to(connection, WINDOW_RUNS_MAX_NZ)
+        .await?;
+    if latest.is_empty() {
+        return Ok(None);
+    }
+    latest.sort_by_key(|run| std::cmp::Reverse((run.created_at, run.id)));
+    let default_ref = format!("refs/heads/{}", &*project.default_branch);
+    let mut refs_by_event: std::collections::BTreeMap<crate::types::RunTriggerEvent, usize> =
+        std::collections::BTreeMap::new();
+    let mut run_ids = Vec::new();
+    for run in latest {
+        let refs = refs_by_event.entry(run.trigger_event).or_default();
+        if run.ref_name.as_str() == default_ref {
+            run_ids.push(run.id);
+        } else if *refs < LATEST_REFS_PER_EVENT {
+            *refs += 1;
+            run_ids.push(run.id);
+        }
+    }
+    assert!(run_ids.len() <= usize::from(LATEST_RUNS_MAX));
+    let names: Vec<crate::types::JobName> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq_any(&run_ids))
+        .select(crate::schema::jobs::name)
+        .distinct()
+        .load_up_to(connection, LATEST_CHECKS_MAX_NZ)
+        .await?;
+    Ok(Some(names.into_iter().collect()))
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]

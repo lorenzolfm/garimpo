@@ -206,19 +206,16 @@ jobs:
           tip="$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)"
           manifest="$RUNNER_TEMP/digest-manifest.json"
           args=(
-            --images-json "$IMAGES_JSON"
             --repository "$GITHUB_REPOSITORY"
             --sha "$GITHUB_SHA"
             --extra-tag "$GITHUB_SHA"
             --username "$GITHUB_ACTOR"
-            --flake .
             --digest-manifest "$manifest"
           )
           if [[ "$tip" == "$GITHUB_SHA" ]]; then
             args+=(--tag-latest main)
           fi
-          nix run --no-update-lock-file \
-            path:./prototypes/shared-ci#nix-ci-publish -- "${args[@]}"
+          python3 scripts/publish.py "${args[@]}"
 
           if ! jq -e '
             type == "array"

@@ -6,6 +6,7 @@
     canHandoffStage,
     defaultOptionIndex,
     effortLabel,
+    formatBaselinePeriod,
     formatConfidence,
     formatReflectSummary,
     isExternalHref,
@@ -61,6 +62,7 @@
   const affected = $derived(insight.evidence.affectedProjects ?? []);
   const fleet = $derived(affected.length > 0);
   const stage = $derived(stitchStage(insight));
+  const baselinePeriod = $derived(formatBaselinePeriod(insight));
   const reflectSummary = $derived(formatReflectSummary(insight));
   const evidenceHref = $derived(safeEvidenceHref(insight.evidence.link));
   const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
@@ -122,6 +124,9 @@
           size="sm"
           live={false}
         />
+        {#if insight.recheckNote}
+          <StatusBadge tone="neutral" label="Not rechecked" size="sm" live={false} />
+        {/if}
         {#if fleet}
           <StatusBadge tone="neutral" label="Fleet" size="sm" live={false} />
           {#each affected as slug}
@@ -149,6 +154,9 @@
 
       {#if insight.expiryReason}
         <p class="text-sm text-fg-secondary">{insight.expiryReason}</p>
+      {/if}
+      {#if insight.recheckNote}
+        <p class="text-sm text-fg-secondary">{insight.recheckNote}</p>
       {/if}
       {#if insight.previousInsightId}
         <a
@@ -236,6 +244,9 @@
           <strong class="text-fg-primary">
             {formatMetricValue(insight.metric, insight.baselineValue)}
           </strong>
+          {#if baselinePeriod}
+            ({baselinePeriod})
+          {/if}
         </span>
         {#if insight.evidence.sampleCount > 0}
           <span>{insight.evidence.sampleCount} samples</span>
