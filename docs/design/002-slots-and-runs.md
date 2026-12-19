@@ -92,10 +92,11 @@ higher-priority work, with these limits:
 
 CI jobs and batch jobs are separate queues, and each queue applies these rules on its own.
 
-This gives a bound. Suppose no job stays active for more than `H` later leases from its queue. An
-aged job with `n` older jobs ahead of it in the same queue is then leased within
-`1 + n * (2 * H + 1)` leases. The bound does not cover a shadow project's job while gate work is
-ready.
+This gives a bound. Suppose no job stays active for more than `H` later leases from its queue, with
+`H` at least 1. Once a job is aged and `n` older jobs wait ahead of it in the same queue, it is
+leased within `(n + 1) * (2 * H + 1)` leases. If no aged job is active and aging did not decide the
+last lease, `1 + n * (2 * H + 1)` leases are enough. The bound does not cover a shadow project's job
+while gate work is ready.
 
 ## Edge Cases
 

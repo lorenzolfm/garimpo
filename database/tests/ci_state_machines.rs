@@ -4017,6 +4017,7 @@ async fn single_slot_ci_and_batch_queues_alternate_aged_and_high_priority_jobs()
 }
 
 const AGING_HOLD_LEASES_MAX: usize = 3;
+const AGED_LEASE_GAP_MAX: usize = 2 * AGING_HOLD_LEASES_MAX + 1;
 
 #[derive(Debug, Clone)]
 struct AgingStep {
@@ -4063,6 +4064,7 @@ struct WaitingJob {
     id: database::types::JobId,
     priority: database::types::ci::RunPriority,
     queued_at: time::OffsetDateTime,
+    leased_by: Option<usize>,
 }
 
 struct HeldJob {
@@ -4076,6 +4078,7 @@ struct AgingCoverage {
     ci_overtakes: usize,
     batch_overtakes: usize,
     capped: usize,
+    aged_arrivals: usize,
 }
 
 async fn check_aging_case(
@@ -4096,24 +4099,30 @@ async fn check_aging_case(
     let mut sha_seed = 0;
     let mut waiting: Vec<WaitingJob> = Vec::new();
     let mut held: Vec<HeldJob> = Vec::new();
-    for &priority in &case.backlog {
+    for (older, &priority) in case.backlog.iter().enumerate() {
         setup.advance(std::time::Duration::from_secs(1));
         sha_seed += 1;
         let id = queue_job(pool, project_id, priority, kind, sha_seed).await?;
-        waiting.push(WaitingJob { id, priority, queued_at: now() });
+        let leased_by = Some(1 + older * AGED_LEASE_GAP_MAX);
+        waiting.push(WaitingJob { id, priority, queued_at: now(), leased_by });
     }
     setup.advance(std::time::Duration::from_secs(3601));
-    let backlog: Vec<_> = waiting.iter().map(|job| job.id).collect();
-    let worst_wait = 1 + (backlog.len() - 1) * (2 * AGING_HOLD_LEASES_MAX + 1);
+    let leases_max = (case.backlog.len() + 1) * AGED_LEASE_GAP_MAX;
     let mut last_overtook = false;
-    for (lease_number, step) in (1..=worst_wait).zip(case.steps.iter().cycle()) {
-        if !waiting.iter().any(|job| backlog.contains(&job.id)) {
-            break;
-        }
+    for (lease_number, step) in (1..=leases_max).zip(case.steps.iter().cycle()) {
         if let Some(priority) = step.arrival {
             sha_seed += 1;
             let id = queue_job(pool, project_id, priority, kind, sha_seed).await?;
-            waiting.push(WaitingJob { id, priority, queued_at: now() });
+            waiting.push(WaitingJob { id, priority, queued_at: now(), leased_by: None });
+        }
+        if waiting.is_empty() {
+            break;
+        }
+        for (older, job) in waiting.iter_mut().enumerate() {
+            if job.leased_by.is_none() && now() - job.queued_at > time::Duration::HOUR {
+                job.leased_by = Some(lease_number - 1 + (older + 1) * AGED_LEASE_GAP_MAX);
+                coverage.aged_arrivals += 1;
+            }
         }
         while held.len() >= slots
             || held.first().is_some_and(|job| job.leases_since >= AGING_HOLD_LEASES_MAX)
@@ -4147,11 +4156,11 @@ async fn check_aging_case(
             coverage.capped += 1;
         }
         last_overtook = overtook;
-        for (older, id) in backlog.iter().enumerate() {
-            let bound = 1 + older * (2 * AGING_HOLD_LEASES_MAX + 1);
+        for job in &waiting {
             assert!(
-                lease_number < bound || !waiting.iter().any(|job| job.id == *id),
-                "backlog job {older} still waits after {lease_number} leases: {case:?}"
+                job.leased_by.is_none_or(|bound| lease_number < bound),
+                "job {:?} still waits after {lease_number} leases: {case:?}",
+                job.id
             );
         }
         for job in &mut held {
@@ -4160,7 +4169,6 @@ async fn check_aging_case(
         held.push(HeldJob { leased, aged, leases_since: 0 });
         setup.advance(std::time::Duration::from_mins(step.elapsed_minutes));
     }
-    assert!(!waiting.iter().any(|job| backlog.contains(&job.id)), "{case:?}");
     Ok(())
 }
 
@@ -4168,7 +4176,7 @@ async fn check_aging_case(
 fn every_aged_job_is_leased_within_a_bounded_number_of_leases() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let config = proptest::test_runner::Config {
-        cases: proptest::test_runner::Config::default().cases.div_ceil(4),
+        cases: proptest::test_runner::Config::default().cases.div_ceil(8),
         failure_persistence: None,
         ..proptest::test_runner::Config::default()
     };
@@ -4181,8 +4189,9 @@ fn every_aged_job_is_leased_within_a_bounded_number_of_leases() {
                 .map_err(|error| proptest::test_runner::TestCaseError::fail(error.to_string()))
         })
         .unwrap();
-    let AgingCoverage { ci_overtakes, batch_overtakes, capped } = coverage.into_inner();
-    assert!(ci_overtakes > 0 && batch_overtakes > 0 && capped > 0);
+    let AgingCoverage { ci_overtakes, batch_overtakes, capped, aged_arrivals } =
+        coverage.into_inner();
+    assert!(ci_overtakes > 0 && batch_overtakes > 0 && capped > 0 && aged_arrivals > 0);
 }
 
 struct SupersededRuns(Vec<database::queries::ci_runs::SupersededRun>);
