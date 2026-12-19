@@ -349,6 +349,7 @@ enum SyncProjectConfigAction {
         github_owner: database::types::GithubLogin,
         github_repo: database::types::GithubRepoName,
         default_branch: database::types::NonEmptyText,
+        expected_previous_config: Option<database::types::ConfigToml>,
         error: String,
         installation_update: Option<InstallationIdUpdate>,
     },
@@ -358,6 +359,7 @@ enum SyncProjectConfigAction {
         github_owner: database::types::GithubLogin,
         github_repo: database::types::GithubRepoName,
         default_branch: database::types::NonEmptyText,
+        expected_error_at: time::OffsetDateTime,
         installation_update: Option<InstallationIdUpdate>,
     },
     Apply {
@@ -491,6 +493,7 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                     github_owner: project.github_owner,
                     github_repo: project.github_repo,
                     default_branch: project.default_branch,
+                    expected_previous_config: project.synced_config_toml,
                     error: reason,
                     installation_update: None,
                 }));
@@ -513,24 +516,23 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 None => SyncProjectConfigAction::NoOp,
             };
 
-        let has_config_sync_error =
-            project.config_sync_error.is_some() || project.config_sync_error_at.is_some();
+        let config_sync_error_at = project.config_sync_error_at;
         let clear_or_fallback_action =
             |slug: database::types::ProjectSlug,
              github_owner: database::types::GithubLogin,
              github_repo: database::types::GithubRepoName,
              default_branch: database::types::NonEmptyText| {
-                if has_config_sync_error {
-                    SyncProjectConfigAction::ClearConfigError {
+                match config_sync_error_at {
+                    Some(expected_error_at) => SyncProjectConfigAction::ClearConfigError {
                         project_id,
                         slug,
                         github_owner,
                         github_repo,
                         default_branch,
+                        expected_error_at,
                         installation_update,
-                    }
-                } else {
-                    fallback_action(github_owner, github_repo)
+                    },
+                    None => fallback_action(github_owner, github_repo),
                 }
             };
 
@@ -592,6 +594,7 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                                 github_owner: project.github_owner,
                                 github_repo: project.github_repo,
                                 default_branch: project.default_branch,
+                                expected_previous_config: project.synced_config_toml,
                                 error: reason,
                                 installation_update,
                             }
@@ -673,6 +676,7 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 github_owner,
                 github_repo,
                 default_branch,
+                expected_previous_config,
                 error,
                 installation_update,
             } => {
@@ -697,6 +701,14 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 if let Some(update) = *installation_update {
                     persist_refreshed_installation_id(connection, *project_id, update).await?;
                 }
+                if current.synced_config_toml != *expected_previous_config {
+                    tracing::info!(
+                        project_id = **project_id,
+                        slug = &*current.slug,
+                        "project config changed concurrently during sync; skipping stale error"
+                    );
+                    return Ok(());
+                }
                 database::queries::projects::record_config_sync_error(
                     connection,
                     *project_id,
@@ -711,6 +723,7 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 github_owner,
                 github_repo,
                 default_branch,
+                expected_error_at,
                 installation_update,
             } => {
                 let Some(current) =
@@ -733,6 +746,14 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                 }
                 if let Some(update) = *installation_update {
                     persist_refreshed_installation_id(connection, *project_id, update).await?;
+                }
+                if current.config_sync_error_at != Some(*expected_error_at) {
+                    tracing::info!(
+                        project_id = **project_id,
+                        slug = &*current.slug,
+                        "project config error changed concurrently during sync; keeping newer error"
+                    );
+                    return Ok(());
                 }
                 database::queries::projects::clear_config_sync_error(connection, *project_id)
                     .await?;
@@ -770,14 +791,8 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                     persist_refreshed_installation_id(connection, *project_id, update).await?;
                 }
                 if current.synced_config_toml.as_ref() == Some(prepared.config_toml()) {
-                    if current.config_sync_error.is_some() || current.config_sync_error_at.is_some()
-                    {
-                        database::queries::projects::clear_config_sync_error(
-                            connection,
-                            *project_id,
-                        )
+                    database::queries::projects::clear_config_sync_error(connection, *project_id)
                         .await?;
-                    }
                     return Ok(());
                 }
                 if current.synced_config_toml != *expected_previous_config {

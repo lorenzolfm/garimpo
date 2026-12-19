@@ -170,7 +170,9 @@
 
   {#if data.project.configSyncError}
     <AlertBanner tone="error" title="garimpo.toml sync failed">
-      <p class="font-mono text-xs break-words">{data.project.configSyncError}</p>
+      <p class="font-mono text-xs break-words whitespace-pre-wrap">
+        {data.project.configSyncError}
+      </p>
       {#if data.project.configSyncErrorAt}
         <p class="mt-1 text-xs text-fg-secondary">
           Last failed {formatTimestamp(data.project.configSyncErrorAt)}

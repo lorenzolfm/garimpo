@@ -6634,6 +6634,144 @@ async fn default_branch_push_syncs_garimpo_toml_retries_and_keeps_valid_config()
     assert_eq!(after_recovery.project.as_ref().and_then(|p| p.config_sync_error_at.as_ref()), None);
 }
 
+async fn prepare_config_sync(
+    harness: &WalkingHarness,
+    project_id: database::types::ProjectId,
+) -> garimpo::github::SyncProjectConfigPlan {
+    use garimpo::outbox::Prepared as _;
+
+    let context = garimpo::outbox::Context {
+        database: harness.public_db.clone(),
+        github: Some(std::sync::Arc::clone(&harness.github_client)),
+        sentinel: None,
+    };
+    Box::pin(database::within(
+        features::github::SyncProjectConfig::TRANSACTIONS,
+        features::github::SyncProjectConfig::prepare(
+            context,
+            features::github::SyncProjectConfig::new(project_id),
+        ),
+    ))
+    .await
+    .unwrap()
+}
+
+async fn commit_config_sync(
+    harness: &WalkingHarness,
+    project_id: database::types::ProjectId,
+    plan: &garimpo::github::SyncProjectConfigPlan,
+) -> Option<String> {
+    use garimpo::outbox::Prepared as _;
+
+    database::within(
+        database::Budget::of(1),
+        harness.public_db.pool().write(async |connection| {
+            features::github::SyncProjectConfig::commit(connection, plan).await?;
+            database::queries::projects::get_by_id(connection, project_id).await
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .config_sync_error
+}
+
+#[tokio::test]
+async fn stale_config_sync_plans_keep_newer_state_and_upsert_retries_a_failed_sync() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    let project_id =
+        database::types::ProjectId::try_from(harness.register_garimpo_project(&mut control).await)
+            .unwrap();
+    let pool = harness.public_db.pool();
+    let file_key = ("lorenzolfm/garimpo".to_owned(), "garimpo.toml".to_owned(), "main".to_owned());
+    let valid = sample_project_garimpo_toml("garimpo", &["frame"]);
+
+    tokio::time::timeout(WAIT_MAX, async {
+        while database::within(
+            database::Budget::of(1),
+            pool.read(async |connection| {
+                database::queries::outbox::has_live_with_field(
+                    connection,
+                    <features::github::SyncProjectConfig as features::outbox::Message>::ADDRESS,
+                    "project_id",
+                    &project_id.to_string(),
+                )
+                .await
+            }),
+        )
+        .await
+        .unwrap()
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the sync enqueued on registration finishes");
+
+    harness
+        .mock_state
+        .files
+        .lock()
+        .await
+        .insert(file_key.clone(), "[project]\nslug = \0\n".to_owned());
+    let stale_record = prepare_config_sync(&harness, project_id).await;
+    let synced = database::within(
+        database::Budget::of(1),
+        features::projects::sync_config(&pool, "garimpo".parse().unwrap(), &valid),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(synced, features::projects::SyncProjectConfigOutcome::Synced { .. }));
+    assert_eq!(commit_config_sync(&harness, project_id, &stale_record).await, None);
+
+    let fresh_record = prepare_config_sync(&harness, project_id).await;
+    let recorded = commit_config_sync(&harness, project_id, &fresh_record).await.unwrap();
+    assert!(recorded.contains("invalid garimpo.toml"), "{recorded}");
+    assert!(recorded.contains('\u{FFFD}'), "{recorded}");
+
+    harness.mock_state.files.lock().await.insert(file_key, valid);
+    let stale_clear = prepare_config_sync(&harness, project_id).await;
+    database::within(
+        database::Budget::of(1),
+        pool.write(async |connection| {
+            database::queries::projects::record_config_sync_error(
+                connection,
+                project_id,
+                "newer error",
+            )
+            .await
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        commit_config_sync(&harness, project_id, &stale_clear).await.as_deref(),
+        Some("newer error"),
+    );
+
+    assert_eq!(harness.register_garimpo_project(&mut control).await, *project_id);
+    tokio::time::timeout(WAIT_MAX, async {
+        loop {
+            let project = database::within(
+                database::Budget::of(1),
+                pool.read(async |connection| {
+                    database::queries::projects::get_by_id(connection, project_id).await
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            if project.config_sync_error.is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("upserting a project with a sync error retries the sync");
+}
+
 #[tokio::test]
 async fn out_of_order_default_branch_push_webhooks_keep_current_branch_config() {
     let harness = WalkingHarness::start(false).await;

@@ -282,9 +282,9 @@ pub async fn upsert(
             database::queries::projects::UpsertProjectOutcome::Upserted(project) => {
                 if project.enabled
                     && project.installation_id.is_some()
-                    && project.synced_config_toml.is_none()
+                    && (project.synced_config_toml.is_none() || project.config_sync_error.is_some())
                 {
-                    crate::github::enqueue_project_config_sync_if_absent(connection, project.id)
+                    crate::github::enqueue_project_config_sync_if_unclaimed(connection, project.id)
                         .await?;
                 }
                 Ok(UpsertProjectOutcome::Upserted(project))

@@ -417,6 +417,29 @@ async fn project_config_sync_error_lifecycle_and_truncation() {
     assert_eq!(cleared.config_sync_error, None);
     assert_eq!(cleared.config_sync_error_at, None);
 
+    let oversized_error = "x".repeat(database::queries::projects::CONFIG_SYNC_ERROR_BYTES_MAX + 1);
+    for (error, at, constraint) in [
+        (Some("unpaired"), None, "projects_config_sync_error_paired"),
+        (None, Some("2026-12-18T00:00:00Z"), "projects_config_sync_error_paired"),
+        (Some(""), Some("2026-12-18T00:00:00Z"), "projects_config_sync_error_bounds"),
+        (
+            Some(oversized_error.as_str()),
+            Some("2026-12-18T00:00:00Z"),
+            "projects_config_sync_error_bounds",
+        ),
+    ] {
+        let rejected = client
+            .execute(
+                "UPDATE projects
+                    SET config_sync_error = $2, config_sync_error_at = $3::text::timestamptz
+                  WHERE id = $1",
+                &[&project_id_raw, &error, &at],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.as_db_error().unwrap().constraint(), Some(constraint));
+    }
+
     let already_clear = database::within(
         database::Budget::of(1),
         pool.write(async move |connection| {
