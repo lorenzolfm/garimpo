@@ -8,6 +8,7 @@
     LiveRefreshControl,
     PageHeader,
     SectionHeading,
+    SegmentedToggle,
     StatusBadge,
     SurfaceCard,
     TextInput,
@@ -16,6 +17,7 @@
   import {
     GITHUB_APP_SETTINGS_URL,
     INITIAL_COPY_FEEDBACK,
+    STARTER_CI_TEMPLATES,
     copyAnnouncement,
     copyButtonAriaLabel,
     copyButtonLabel,
@@ -25,7 +27,11 @@
     hasConfigSyncError,
     normalizeDefaultBranch,
     projectStatus,
+    starterCiCopyKey,
+    starterCiTemplate,
+    starterInitCommandCopyKey,
     type CopyFeedback,
+    type StarterCiTemplateId,
   } from "$lib/projects";
   import { formatTime, shortSha, stateTone } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
@@ -77,6 +83,14 @@
   let settledUndeclared = $state<ResolvedUndeclaredState | null>(null);
   let undeclaredEpoch = 0;
   let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
+  let starterTemplateId = $state<StarterCiTemplateId>("nix");
+  let starterCiOpen = $state(false);
+  let starterCiDetails = $state<HTMLDetailsElement | undefined>(undefined);
+  const activeStarterTemplate = $derived(starterCiTemplate(starterTemplateId));
+  const starterTemplateOptions = STARTER_CI_TEMPLATES.map((template) => ({
+    value: template.id,
+    label: template.label,
+  }));
   let localFormOpen = $state(
     initialUpsert !== null || untrack(() => form?.action === "upsert" && Boolean(form.problem)),
   );
@@ -218,6 +232,13 @@
 
   function copySnippet(repository: string, snippet: string) {
     void copyController.copy(repository, snippet);
+  }
+
+  function openStarterCiConfig() {
+    starterCiOpen = true;
+    queueMicrotask(() => {
+      starterCiDetails?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
   }
 </script>
 
@@ -447,6 +468,14 @@
                     Last run found no
                     <code class="font-mono text-fg-primary">checks.x86_64-linux</code>
                     in the root flake.
+                    <a
+                      href="#starter-ci-config"
+                      onclick={openStarterCiConfig}
+                      class="ml-1 font-medium text-fg-primary underline underline-offset-2
+                             transition-colors hover:text-accent"
+                    >
+                      Add a starter ci.toml
+                    </a>
                   </p>
                 {/if}
                 {#if syncErrorPreview}
@@ -535,34 +564,127 @@
         repository to onboard it via GitOps.
       </p>
     </div>
-    <SurfaceCard as="div" padding="sm">
-      <p class="font-mono text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
-        GitOps onboarding checklist
-      </p>
-      <ol class="mt-2 list-decimal space-y-1 pl-5 text-xs text-fg-secondary">
-        <li>
-          Grant repository access in
-          <a
-            href={GITHUB_APP_SETTINGS_URL}
-            rel="noreferrer"
-            target="_blank"
-            class="font-medium text-fg-primary underline underline-offset-2 transition-colors
-                   hover:text-accent"
+    <div class="grid gap-3 lg:grid-cols-2">
+      <SurfaceCard as="div" padding="sm">
+        <p class="font-mono text-[11px] font-semibold uppercase tracking-wider text-fg-secondary">
+          GitOps onboarding checklist
+        </p>
+        <ol class="mt-2 list-decimal space-y-1 pl-5 text-xs text-fg-secondary">
+          <li>
+            Grant repository access in
+            <a
+              href={GITHUB_APP_SETTINGS_URL}
+              rel="noreferrer"
+              target="_blank"
+              class="font-medium text-fg-primary underline underline-offset-2 transition-colors
+                     hover:text-accent"
+            >
+              GitHub App settings
+            </a>.
+          </li>
+          <li>
+            Copy a <code class="font-mono text-fg-primary">[[projects]]</code> TOML block below into
+            <code class="font-mono text-fg-primary">projects.toml</code>.
+          </li>
+          <li>Merge the pull request and wait for Argo CD to sync the ConfigMap.</li>
+          <li>
+            Confirm the project reloads above with
+            <span class="font-mono text-fg-primary">managed in git</span> on the 5s live refresh.
+          </li>
+        </ol>
+      </SurfaceCard>
+
+      <SurfaceCard as="div" padding="sm">
+        <details id="starter-ci-config" bind:this={starterCiDetails} bind:open={starterCiOpen}>
+          <summary
+            class="cursor-pointer font-mono text-[11px] font-semibold uppercase tracking-wider
+                   text-fg-secondary"
           >
-            GitHub App settings
-          </a>.
-        </li>
-        <li>
-          Copy a <code class="font-mono text-fg-primary">[[projects]]</code> TOML block below into
-          <code class="font-mono text-fg-primary">projects.toml</code>.
-        </li>
-        <li>Merge the pull request and wait for Argo CD to sync the ConfigMap.</li>
-        <li>
-          Confirm the project reloads above with
-          <span class="font-mono text-fg-primary">managed in git</span> on the 5s live refresh.
-        </li>
-      </ol>
-    </SurfaceCard>
+            Starter ci.toml snippet
+            <span class="ml-1.5 font-normal normal-case tracking-normal text-fg-muted">
+              (or run garimpo-worker init)
+            </span>
+          </summary>
+          <div class="mt-3 space-y-3">
+            <SegmentedToggle
+              id="starter-ci-preset"
+              label="Template preset"
+              options={starterTemplateOptions}
+              bind:value={starterTemplateId}
+            />
+            <p class="text-xs text-fg-secondary">{activeStarterTemplate.summary}</p>
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <code
+                class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-2.5
+                       py-1 font-mono text-xs text-fg-primary"
+              >
+                {activeStarterTemplate.initCommand}
+              </code>
+              <Button
+                type="button"
+                variant={copyButtonVariant(
+                  copyFeedback,
+                  starterInitCommandCopyKey(activeStarterTemplate.id),
+                  "secondary",
+                )}
+                size="sm"
+                aria-label={copyButtonAriaLabel(
+                  copyFeedback,
+                  starterInitCommandCopyKey(activeStarterTemplate.id),
+                  `garimpo-worker init command for ${activeStarterTemplate.label}`,
+                )}
+                onclick={() =>
+                  copySnippet(
+                    starterInitCommandCopyKey(activeStarterTemplate.id),
+                    activeStarterTemplate.initCommand,
+                  )}
+              >
+                {copyButtonLabel(
+                  copyFeedback,
+                  starterInitCommandCopyKey(activeStarterTemplate.id),
+                  "Copy command",
+                )}
+              </Button>
+            </div>
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-mono text-[11px] text-fg-muted">ci.toml</span>
+                <Button
+                  type="button"
+                  variant={copyButtonVariant(
+                    copyFeedback,
+                    starterCiCopyKey(activeStarterTemplate.id),
+                    "primary",
+                  )}
+                  size="sm"
+                  aria-label={copyButtonAriaLabel(
+                    copyFeedback,
+                    starterCiCopyKey(activeStarterTemplate.id),
+                    `starter ci.toml for ${activeStarterTemplate.label}`,
+                  )}
+                  onclick={() =>
+                    copySnippet(
+                      starterCiCopyKey(activeStarterTemplate.id),
+                      activeStarterTemplate.ciToml,
+                    )}
+                >
+                  {copyButtonLabel(
+                    copyFeedback,
+                    starterCiCopyKey(activeStarterTemplate.id),
+                    "Copy ci.toml",
+                  )}
+                </Button>
+              </div>
+              <pre
+                class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3
+                       py-2 font-mono text-xs text-fg-primary"><code
+                  >{activeStarterTemplate.ciToml}</code
+                ></pre>
+            </div>
+          </div>
+        </details>
+      </SurfaceCard>
+    </div>
 
     {#snippet undeclaredContent(undeclaredState: ResolvedUndeclaredState)}
       {#if undeclaredState.kind === "error"}
