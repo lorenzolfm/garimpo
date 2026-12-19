@@ -276,7 +276,8 @@ message Run {
   google.protobuf.Timestamp updated_at = 15;
   optional bool root_flake_has_x86_64_linux_checks = 16;
   RunPriority priority = 17;
-  optional string public_id = 18;
+  optional int64 superseded_by_run_id = 18;
+  optional string public_id = 19;
 }
 
 message Job {
@@ -418,6 +419,7 @@ message Insight {
   optional string chosen_option = 30;
   optional string expiry_reason = 31;
   optional int64 previous_insight_id = 32;
+  optional string recheck_note = 33;
 }
 
 message DailyDurationPoint {

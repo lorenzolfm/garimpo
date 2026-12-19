@@ -80,6 +80,7 @@ function makeRun(overrides = {}) {
     actor: "lorenzolfm",
     state: "succeeded",
     cancelReason: null,
+    supersededByRunId: null,
     createdAt: "2026-12-17T07:30:00.000Z",
     startedAt: "2026-12-17T07:31:00.000Z",
     finishedAt: "2026-12-17T07:35:00.000Z",

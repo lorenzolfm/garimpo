@@ -118,6 +118,39 @@ The cleanup log reports indexed compressed bytes after each pass and warns when
 they still exceed the high watermark. Check volume usage separately for temporary
 files and downloads awaiting cleanup.
 
+## Garbage collection during CI
+
+Put `nix-store` on the worker's PATH alongside `nix` and `nix-eval-jobs`. The worker
+starts `nix-store --serve --write` with the same store settings as the evaluator.
+For each derivation and output it sends `QueryValidPaths` with locking enabled and
+substitution disabled. Nix registers a temporary root even for an output that has
+yet to be built. A missing derivation triggers one fresh evaluation.
+
+In a distributed run, the evaluating worker keeps the connection open until a
+heartbeat confirms that all Nix builds in the run have finished. Upgrade the server
+first so it can send release instructions. An older server ignores the request and
+the worker keeps those roots until it exits. At 64 retained or reserved sessions,
+the worker stops advertising evaluation capacity until a session is released.
+It can still build jobs. Each build worker protects the derivation and known
+outputs through cache upload, including when it must build from the checkout
+because the derivation is missing.
+
+The publish job uses Python 3 and the same Nix protocol. It builds and roots the
+publisher and archives before pushing. The publisher inherits the pipe to
+`nix-store` across exec. Closing the pipe releases the roots, including on a crash.
+
+To test on Linux with user namespaces enabled, run these commands in the dev shell.
+
+```sh
+cargo build -p garimpo-worker
+bash scripts/test-nix-gc.sh
+```
+
+The test mounts a disposable Nix store and gives its daemon a separate PID namespace
+and a private `/tmp`. It runs garbage collection during a local image publish and
+between evaluation and build, then checks cleanup after normal exit and SIGKILL.
+It also exercises single-user Nix.
+
 ## Container image (`.#workerImage`)
 
 The Linux OCI image (`packages.<system>.workerImage`, built in `nix/worker-image.nix`) is designed to run over a host- or daemon-mounted `/nix/store` with a read-only root filesystem.

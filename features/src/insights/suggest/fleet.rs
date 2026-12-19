@@ -11,8 +11,12 @@ impl FleetQueue {
         &mut self,
         project: &database::queries::ci_projects::Project,
         jobs: &[database::queries::performance::PerformanceJob],
+        since: time::OffsetDateTime,
     ) {
         for (_, job, seconds) in crate::performance::compute_queue_wait_samples(jobs) {
+            if job.created_at < since {
+                continue;
+            }
             self.waits.push(seconds);
             self.runs.insert(job.run_id);
             if seconds >= crate::insights::suggest::QUEUE_WAIT_P95_MIN_SECONDS {
@@ -24,6 +28,10 @@ impl FleetQueue {
                 }
             }
         }
+    }
+
+    pub(super) fn run_count(&self) -> u32 {
+        u32::try_from(self.runs.len()).unwrap_or(u32::MAX)
     }
 
     pub(super) async fn occupancy(
@@ -64,13 +72,14 @@ impl FleetQueue {
         &self,
         online: &[database::queries::performance::OnlineCapacity],
         days: crate::insights::BaselineDays,
+        end: time::OffsetDateTime,
         cause: &str,
     ) -> Option<(database::types::ProjectId, crate::insights::suggest::SuggestedInsight)> {
         let p95 = crate::performance::percentile(&self.waits, 0.95)?;
         if p95 < crate::insights::suggest::QUEUE_WAIT_P95_MIN_SECONDS {
             return None;
         }
-        let runs = u32::try_from(self.runs.len()).ok()?;
+        let runs = self.run_count();
         let rank_score =
             crate::insights::suggest::weekly_rank(runs, self.waits.iter().sum(), days)?;
         let owner = *self.affected.values().min()?;
@@ -86,9 +95,9 @@ impl FleetQueue {
             online.len()
         );
         let summary = format!(
-            "Jobs waited {} at p95 across {runs} runs in {} days.",
+            "Jobs waited {} at p95 across {runs} runs from {}.",
             crate::insights::suggest::format_duration_brief(p95),
-            days.days()
+            crate::insights::suggest::recheck::recent_period(end, days)
         );
         let metric = database::types::insights::InsightMetric::QueueWaitP95;
         let mut details = Vec::new();
@@ -148,6 +157,7 @@ impl FleetQueue {
             ),
             rank_score,
             baseline_value: database::types::insights::MetricValue::try_new(metric, p95).ok()?,
+            baseline_days: days,
             baseline_sample_count: crate::insights::suggest::make_sample_count(runs),
         };
         Some((owner, suggestion))

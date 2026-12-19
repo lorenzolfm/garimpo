@@ -132,6 +132,8 @@ export function runView(run: Run): RunView {
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),
+    supersededByRunId:
+      run.supersededByRunId === undefined ? null : run.supersededByRunId.toString(),
     createdAt: iso(run.createdAt),
     startedAt: iso(run.startedAt),
     finishedAt: iso(run.finishedAt),
@@ -785,6 +787,7 @@ export function stitchInsightView(insight: Insight): StitchInsightView {
     rankScore: insight.rankScore,
     expiryReason: insight.expiryReason,
     previousInsightId: insight.previousInsightId?.toString(),
+    recheckNote: insight.recheckNote,
     chosenOption: insight.chosenOption ?? null,
     baselineValue: insight.baselineValue,
     baselineWindowStart: iso(insight.baselineWindowStart),
