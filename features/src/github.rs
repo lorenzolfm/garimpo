@@ -1135,22 +1135,48 @@ pub fn check_run_output_header(
         database::queries::ci_runs::JobLifecycle::Failed {
             exit_code, summary_markdown, ..
         } => {
-            let title = match (mode, exit_code) {
-                (database::types::ProjectMode::Gate, Some(code)) => {
-                    format!("{name}: failed (exit code {})", code.get())
-                },
-                (database::types::ProjectMode::Gate, None) => format!("{name}: failed"),
-                (database::types::ProjectMode::Shadow, Some(code)) => {
-                    format!("{name}: shadow failed (exit code {})", code.get())
-                },
-                (database::types::ProjectMode::Shadow, None) => format!("{name}: shadow failed"),
+            let junit_report = context.test_report_json.as_ref().and_then(|value| {
+                serde_json::from_value::<artifacts::junit::JunitTestReport>(value.clone())
+                    .ok()
+                    .filter(|report| report.total_tests() > 0)
+            });
+            let title = if let Some(report) = junit_report
+                .as_ref()
+                .filter(|report| report.failed.saturating_add(report.errored) > 0)
+            {
+                let failing_total = report.failed.saturating_add(report.errored);
+                match mode {
+                    database::types::ProjectMode::Gate => {
+                        format!("{name}: {failing_total} failed, {} passed", report.passed)
+                    },
+                    database::types::ProjectMode::Shadow => {
+                        format!("{name}: shadow {failing_total} failed, {} passed", report.passed)
+                    },
+                }
+            } else {
+                match (mode, exit_code) {
+                    (database::types::ProjectMode::Gate, Some(code)) => {
+                        format!("{name}: failed (exit code {})", code.get())
+                    },
+                    (database::types::ProjectMode::Gate, None) => format!("{name}: failed"),
+                    (database::types::ProjectMode::Shadow, Some(code)) => {
+                        format!("{name}: shadow failed (exit code {})", code.get())
+                    },
+                    (database::types::ProjectMode::Shadow, None) => {
+                        format!("{name}: shadow failed")
+                    },
+                }
             };
-            let summary = format_terminal_summary(
+            let base_summary = format_terminal_summary(
                 mode,
                 summary_markdown.as_ref(),
                 || format!("Run #{run_id} failed on `{ref_name}`."),
                 || format!("Shadow run #{run_id} failed on `{ref_name}` (not gating)."),
             );
+            let summary = match junit_report.as_ref() {
+                Some(report) => format_junit_check_summary(report, &base_summary),
+                None => base_summary,
+            };
             (title, summary)
         },
         database::queries::ci_runs::JobLifecycle::Skipped { .. } => (
@@ -1269,6 +1295,46 @@ pub fn check_run_output_header(
     assert_ne!(title, "");
     assert_ne!(bounded_summary, "");
     (title, bounded_summary)
+}
+
+fn format_junit_check_summary(
+    report: &artifacts::junit::JunitTestReport,
+    base_summary: &str,
+) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Tests: {} passed, {} failed, {} errored, {} skipped",
+        report.passed, report.failed, report.errored, report.skipped
+    );
+    if !report.failures.is_empty() {
+        out.push_str("\nFailing tests:\n");
+        let shown = report.failures.len().min(crate::junit::GITHUB_CHECK_FAILING_TESTS_MAX);
+        for failure in &report.failures[..shown] {
+            let label = match failure.classname.as_deref() {
+                Some(classname) if !classname.is_empty() && classname != failure.name => {
+                    format!("{classname}::{}", failure.name)
+                },
+                _ => failure.name.clone(),
+            };
+            let _ = writeln!(out, "- `{label}`");
+        }
+        let omitted = report
+            .failures
+            .len()
+            .saturating_sub(shown)
+            .saturating_add(usize::try_from(report.truncated_failures).unwrap_or(usize::MAX));
+        if omitted > 0 {
+            let _ = writeln!(out, "- ... and {omitted} more failing tests");
+        }
+    }
+    if !base_summary.is_empty() {
+        out.push('\n');
+        out.push_str(base_summary);
+    }
+    out
 }
 
 #[must_use]
@@ -2704,6 +2770,7 @@ mod tests {
                     run,
                     job,
                     summary_json: serde_json::json!({}),
+                    test_report_json: None,
                 }
             };
 
@@ -2843,6 +2910,53 @@ mod tests {
             shadow_ansi_summary.contains("Shadow run #42 failed"),
             "expected shadow fallback summary, got: {shadow_ansi_summary}"
         );
+
+        let mut junit_ctx = make_context(
+            database::types::ProjectMode::Gate,
+            database::queries::ci_runs::JobLifecycle::Failed {
+                worker_id,
+                lease_id,
+                started_at: Some(now),
+                finished_at: now + time::Duration::seconds(5),
+                exit_code: std::num::NonZeroI32::new(1),
+                summary_markdown: None,
+            },
+        );
+        let failures: Vec<artifacts::junit::JunitTestFailure> = (0..12)
+            .map(|idx| artifacts::junit::JunitTestFailure {
+                suite: "unit".to_owned(),
+                classname: Some("auth".to_owned()),
+                name: format!("test_case_{idx}"),
+                kind: artifacts::junit::JunitFailureKind::Failure,
+                duration_ms: Some(15),
+                message: Some("assertion failed".to_owned()),
+                trace: None,
+                trace_truncated: false,
+                artifact_public_id: None,
+            })
+            .collect();
+        let junit_report = artifacts::junit::JunitTestReport {
+            passed: 5,
+            failed: 12,
+            errored: 1,
+            skipped: 2,
+            duration_ms: Some(1200),
+            suites: Vec::new(),
+            failures,
+            truncated_failures: 0,
+            warnings: Vec::new(),
+        };
+        junit_ctx.test_report_json = Some(serde_json::to_value(&junit_report).unwrap());
+        let (junit_title, junit_summary) = crate::github::check_run_output_header(&junit_ctx);
+        assert!(junit_title.ends_with(": 13 failed, 5 passed"), "title: {junit_title}");
+        assert!(
+            junit_summary.contains("Tests: 5 passed, 12 failed, 1 errored, 2 skipped"),
+            "summary: {junit_summary}"
+        );
+        assert!(junit_summary.contains("`auth::test_case_0`"), "summary: {junit_summary}");
+        assert!(junit_summary.contains("`auth::test_case_9`"), "summary: {junit_summary}");
+        assert!(!junit_summary.contains("`auth::test_case_10`"), "summary: {junit_summary}");
+        assert!(junit_summary.contains("... and 2 more failing tests"), "summary: {junit_summary}");
     }
 
     #[test]

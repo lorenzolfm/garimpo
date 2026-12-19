@@ -1,5 +1,6 @@
 pub mod batch;
 pub mod config;
+pub mod junit;
 pub mod logging;
 pub mod logs;
 pub mod mutation_diff;
