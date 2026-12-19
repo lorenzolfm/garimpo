@@ -139,7 +139,7 @@ function parseSeverity(raw: string): ProjectProbeSeverityName | null {
 
 export const actions: Actions = {
   createInsight: async ({ request, params }) =>
-    handleCreateInsightAction(request, { pinnedProjectSlug: params?.slug }),
+    handleCreateInsightAction(request, { pinnedProjectSlug: params.slug }),
 
   saveScope: async (event) => {
     const session = requireAuthenticatedSession(event.locals);

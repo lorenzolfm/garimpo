@@ -1135,6 +1135,7 @@ describe("project observability route and layout", () => {
       }),
     });
     const obsInvalid = await obsServer.actions.createInsight({
+      params: { slug: "garimpo" },
       request: new Request("http://localhost/projects/garimpo/observability?/createInsight", {
         method: "POST",
         body: invalidFields,
@@ -1170,6 +1171,7 @@ describe("project observability route and layout", () => {
       }),
     });
     const obsErr = await obsServer.actions.createInsight({
+      params: { slug: "garimpo" },
       request: new Request("http://localhost/projects/garimpo/observability?/createInsight", {
         method: "POST",
         body: validFields,
@@ -1178,6 +1180,50 @@ describe("project observability route and layout", () => {
     assert.deepEqual(obsErr, perfErr);
     assert.equal(obsErr.status, 400);
     assert.equal(obsErr.data.problem, "Invalid insight target.");
+  });
+
+  it("pins createInsight to the route project", async (t) => {
+    const { actions } = await vite.ssrLoadModule(
+      "/src/routes/projects/[slug]/observability/+page.server.ts",
+    );
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    /** @type {string[]} */
+    const requestedSlugs = [];
+    t.mock.method(
+      control(),
+      "createInsight",
+      (
+        /** @type {any} */ request,
+        /** @type {unknown} */ _metadata,
+        /** @type {unknown} */ _options,
+        /** @type {any} */ reply,
+      ) => {
+        requestedSlugs.push(request.projectSlug);
+        reply({ code: 3, details: "invalid insight target" });
+      },
+    );
+    const submit = (/** @type {Record<string, string>} */ project) =>
+      actions.createInsight({
+        params: { slug: "garimpo" },
+        request: new Request("http://localhost/projects/garimpo/observability?/createInsight", {
+          method: "POST",
+          body: new URLSearchParams({
+            ...project,
+            metric: "run_duration_p95",
+            scope: "project",
+            title: "Speed up builds",
+            action: "Enable the cache",
+          }),
+        }),
+      });
+
+    const mismatch = await submit({ projectSlug: "other" });
+    assert.equal(mismatch.status, 400);
+    assert.equal(mismatch.data.problem, "Submitted project does not match this page.");
+    assert.deepEqual(requestedSlugs, []);
+
+    await submit({});
+    assert.deepEqual(requestedSlugs, ["garimpo"]);
   });
 
   it("renders charts with Track buttons, tables, insights, and error state", () => {
@@ -1197,6 +1243,9 @@ describe("project observability route and layout", () => {
         data: {
           pageTitle: "garimpo · Observability",
           project,
+          canManage: false,
+          observability: null,
+          probes: [],
           windowDays: 30,
           state: {
             kind: "ready",
@@ -1295,6 +1344,9 @@ describe("project observability route and layout", () => {
         data: {
           pageTitle: "garimpo · Observability",
           project,
+          canManage: false,
+          observability: null,
+          probes: [],
           windowDays: 14,
           state: {
             kind: "performance_error",

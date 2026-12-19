@@ -12,7 +12,7 @@
   );
   const readyPerformance = $derived(data.state.kind === "ready" ? data.state.performance : null);
 
-  let localCheckSelection = $state.raw<{ data: PageData; checkName: string } | null>(null);
+  let localCheckSelection = $state<string | null>(null);
   let retryFailure = $state.raw<{ data: PageData; message: string } | null>(null);
 
   afterNavigate(() => {
@@ -21,11 +21,7 @@
   });
 
   const serverSelectedCheck = $derived(projectControls?.selectedCheck ?? null);
-  const selectedCheckName = $derived(
-    localCheckSelection !== null && localCheckSelection.data === data
-      ? localCheckSelection.checkName
-      : serverSelectedCheck,
-  );
+  const selectedCheckName = $derived(localCheckSelection ?? serverSelectedCheck);
   const activeCheck = $derived(
     readyPerformance
       ? resolveActiveCheck(readyPerformance.checkDurationSeries, selectedCheckName)
@@ -69,7 +65,7 @@
     if (readyPerformance === null) return;
     if (!readyPerformance.checkDurationSeries.some((item) => item.checkName === checkName)) return;
     if (selectedCheckName === checkName) return;
-    localCheckSelection = { data, checkName };
+    localCheckSelection = checkName;
     const nextUrl = new URL(page.url.href);
     nextUrl.searchParams.set("check", checkName);
     try {
