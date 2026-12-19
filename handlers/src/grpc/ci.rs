@@ -1143,13 +1143,25 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         );
         let hardware = parse_hardware(&request.hardware)?;
         let capabilities = parse_capabilities(&request.capabilities)?;
-        let outcome = features::ci_workers::heartbeat(
+        if request.rooted_run_ids.len() > usize::from(u16::MAX) {
+            return Err(tonic::Status::invalid_argument("too many rooted runs"));
+        }
+        let rooted_runs = request
+            .rooted_run_ids
+            .into_iter()
+            .map(|id| {
+                database::types::RunId::try_from(id)
+                    .map_err(|_| tonic::Status::invalid_argument("invalid rooted run id"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let (outcome, release) = features::ci_workers::heartbeat(
             &self.state.database,
             worker.id,
             hardware,
             capabilities,
             request.accepting_work,
             blocked_ci_slots,
+            rooted_runs,
         )
         .await
         .map_err(|error| crate::grpc::database_status(&error))?;
@@ -1160,6 +1172,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     database::queries::ci_workers::WorkerLifecycle::Draining { .. }
                 );
                 Ok(tonic::Response::new(crate::proto::HeartbeatResponse {
+                    release_rooted_run_ids: release.into_iter().map(|id| *id).collect(),
                     worker: Some(proto_worker(&worker)),
                     drain_requested,
                 }))

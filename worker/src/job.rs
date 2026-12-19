@@ -442,18 +442,25 @@ fn job_env(
     state_dir: &std::path::Path,
     scratch: &std::path::Path,
 ) -> Vec<(String, String)> {
+    scrubbed_job_env(runtime_env, state_dir, scratch).into_vars()
+}
+
+fn scrubbed_job_env(
+    runtime_env: &crate::secrets::WorkerRuntimeEnv,
+    state_dir: &std::path::Path,
+    scratch: &std::path::Path,
+) -> crate::secrets::ScrubbedEnv {
     let mut runtime = runtime_env.clone();
     let cache = state_dir.join(crate::agent::CACHE_DIR);
     runtime.xdg_cache_home = Some(cache.to_string_lossy().into_owned());
-    let scrubbed = crate::secrets::ScrubbedEnv::build(
+    crate::secrets::ScrubbedEnv::build(
         &runtime,
         &scratch.join("home"),
         &scratch.join("tmp"),
         &std::collections::BTreeMap::new(),
         &[],
         true,
-    );
-    scrubbed.vars().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
+    )
 }
 
 fn git_env(
@@ -3220,6 +3227,7 @@ async fn execute_nix_eval(
         },
     };
 
+    let mut gc_roots = None;
     let mut discovered = Vec::new();
     let mut eval_errors = Vec::new();
     let has_flake = root_flake_is_file(&source).await;
@@ -3333,7 +3341,7 @@ async fn execute_nix_eval(
         }
         discovered = eval_result.discovered;
         eval_errors = eval_result.eval_errors;
-        drop(eval_result.gc_roots);
+        gc_roots = Some(eval_result.gc_roots);
     }
 
     if let Some(first) = eval_errors.first() {
@@ -3416,6 +3424,11 @@ async fn execute_nix_eval(
                 Ok(count) => count,
                 Err(ending) => return (ending, stats),
             };
+        if planned.nix_count > 0
+            && let Some(roots) = gc_roots
+        {
+            context.nix_roots.lock().await.insert(run.id, roots);
+        }
         let mutation_suffix = if mutation_diff_planned { " and 1 mutation-diff job" } else { "" };
         logs.system(&format!(
             "queued {reported_count} job(s): {} flake check(s), \
@@ -3519,8 +3532,18 @@ async fn execute_nix_build(
         return (ending, stats);
     }
 
-    let env = job_env(runtime_env, &context.options.state_dir, scratch);
-    let drv_exists = std::path::Path::new(&spec.drv_path).exists();
+    let scrubbed = scrubbed_job_env(runtime_env, &context.options.state_dir, scratch);
+    let roots = crate::nix::roots::GcRoots::default();
+    let drv_exists = std::path::Path::new(&spec.drv_path).exists()
+        && tokio::select! {
+            cause = stopper.wait() => return (stopped(cause, context.options.job_timeout), stats),
+            result = roots.protect(&scrubbed, &spec.drv_path, &spec.outputs) => match result {
+                Ok(()) => true,
+                Err(crate::nix::NixError::MissingDerivation(_)) => false,
+                Err(error) => return (infra_failed(error.to_string()), stats),
+            },
+        };
+    let env = scrubbed.into_vars();
     let plan = select_nix_build_plan(&spec, drv_exists);
     let (argv, cwd) = match plan {
         NixBuildPlan::FromDrv { drv_path, args } => {
@@ -5764,6 +5787,7 @@ mod tests {
             host: crate::HostInfo::detect().unwrap(),
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
             nix_daemon: None,
+            nix_roots: tokio::sync::Mutex::default(),
             nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
             batch: None,
             poll_every: std::time::Duration::from_millis(50),
@@ -5824,6 +5848,7 @@ mod tests {
             host: crate::HostInfo::detect().unwrap(),
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
             nix_daemon: None,
+            nix_roots: tokio::sync::Mutex::default(),
             nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
             batch: None,
             poll_every: std::time::Duration::from_millis(50),

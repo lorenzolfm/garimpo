@@ -2615,6 +2615,27 @@ struct RunIdVersionRow {
     version: crate::types::PositiveBigint,
 }
 
+pub async fn pending_nix_runs(
+    connection: &mut crate::ReadConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    runs: &[crate::types::RunId],
+) -> Result<Vec<crate::types::RunId>, crate::Error> {
+    let eval = diesel::alias!(crate::schema::jobs as eval);
+    crate::schema::jobs::table
+        .inner_join(
+            eval.on(eval.field(crate::schema::jobs::run_id).eq(crate::schema::jobs::run_id)),
+        )
+        .filter(eval.field(crate::schema::jobs::kind).eq(crate::types::JobKind::NixEval))
+        .filter(eval.field(crate::schema::jobs::worker_id).eq(Some(worker_id)))
+        .filter(crate::schema::jobs::run_id.eq_any(runs))
+        .filter(crate::schema::jobs::kind.eq(crate::types::JobKind::NixBuild))
+        .filter(crate::schema::jobs::finished_at.is_null())
+        .select(crate::schema::jobs::run_id)
+        .distinct()
+        .load_up_to(connection, std::num::NonZeroU16::MAX)
+        .await
+}
+
 pub async fn report_eval_jobs(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,

@@ -955,6 +955,19 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
     };
     assert_eq!(mid_run.lifecycle.state(), database::types::RunState::Running);
 
+    let pending = async |worker_id| {
+        setup
+            .database
+            .read(async |connection| {
+                database::queries::ci_runs::pending_nix_runs(connection, worker_id, &[mid_run.id])
+                    .await
+            })
+            .await
+            .unwrap()
+    };
+    assert_eq!(pending(worker_b.id).await, [mid_run.id]);
+    assert_eq!(pending(worker_a.id).await, Vec::<database::types::RunId>::new());
+
     let leased_build = setup
         .database
         .write(async |connection| {
@@ -966,6 +979,17 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
         panic!("expected build job to become eligible, got {leased_build:?}");
     };
     assert_eq!(build_lease.job.name.as_str(), "build");
+    assert_eq!(pending(worker_b.id).await, [mid_run.id]);
+    succeed_leased_job(
+        &setup.database,
+        worker_a.id,
+        build_lease.job.id,
+        build_lease.lease_id,
+        lease_ttl,
+    )
+    .await
+    .unwrap();
+    assert_eq!(pending(worker_b.id).await, Vec::<database::types::RunId>::new());
 }
 
 #[tokio::test]

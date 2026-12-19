@@ -304,6 +304,7 @@ pub struct Context {
     pub options: crate::options::RunOptions,
     pub runtime_env: crate::secrets::WorkerRuntimeEnv,
     pub nix_daemon: Option<crate::nix_daemon::DaemonSocket>,
+    pub nix_roots: tokio::sync::Mutex<std::collections::BTreeMap<i64, crate::nix::roots::GcRoots>>,
     pub nix_daemon_health: crate::nix_daemon::DaemonHealth,
     pub batch: Option<BatchRuntime>,
     pub poll_every: std::time::Duration,
@@ -673,6 +674,7 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     let hardware = hardware(probe, &context.options.state_dir)
         .await
         .map_err(|error| tonic::Status::internal(error.to_string()))?;
+    let rooted = context.nix_roots.lock().await.clone();
     let blocked = context.slots.blocked_snapshot();
     let mut request = tonic::Request::new(crate::proto::HeartbeatRequest {
         hardware: Some(hardware),
@@ -681,9 +683,18 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         active_jobs: context.active_jobs.load(std::sync::atomic::Ordering::Relaxed),
         blocked_ci_slots: u32::from(blocked.blocked_ci_slots),
         blocked_ci_slots_by: blocked.held_by,
+        rooted_run_ids: rooted.keys().copied().collect(),
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
+    let mut roots = context.nix_roots.lock().await;
+    for id in response.release_rooted_run_ids {
+        if let Some(previous) = rooted.get(&id)
+            && roots.get(&id).is_some_and(|current| current.same_session(previous))
+        {
+            roots.remove(&id);
+        }
+    }
     Ok(response.drain_requested)
 }
 
@@ -876,6 +887,7 @@ pub async fn serve_with_runtime(
         ),
         runtime_env,
         nix_daemon,
+        nix_roots: tokio::sync::Mutex::default(),
         nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
         batch,
         poll_every,
