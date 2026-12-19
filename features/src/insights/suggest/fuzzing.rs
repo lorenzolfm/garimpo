@@ -94,15 +94,22 @@ fn target_of(name: &str) -> &str {
     name.strip_prefix("fuzz:").unwrap_or(name)
 }
 
+fn belongs_to(
+    job: &database::queries::runs::JobRow,
+    target_id: Option<database::types::TargetId>,
+    target_name: &str,
+) -> bool {
+    target_of(job.name.as_str()) == target_name
+        || (target_id.is_some() && job.target_id == target_id)
+}
+
 pub(super) fn finished_runs<'jobs>(
     jobs: &'jobs [database::queries::runs::JobRow],
     target: &database::queries::projects::TargetRow,
 ) -> Vec<&'jobs database::queries::runs::JobRow> {
     jobs.iter()
         .filter(|job| {
-            FINISHED.contains(&job.state)
-                && (job.target_id == Some(target.id)
-                    || target_of(job.name.as_str()) == target.name.as_str())
+            FINISHED.contains(&job.state) && belongs_to(job, Some(target.id), target.name.as_str())
         })
         .take(RUNS_PER_TARGET_MAX)
         .collect()
@@ -175,18 +182,25 @@ pub(crate) async fn measure(
 ) -> Result<crate::performance::TargetMeasurement, database::Error> {
     assert!(window_end >= window_start);
     let jobs = database::queries::fuzz::list_fuzz_jobs_for_project(connection, project_id).await?;
+    let targets =
+        database::queries::projects::list_targets_for_project(connection, project_id).await?;
+    let check = match target.scope() {
+        database::types::insights::InsightScope::Check(check) => {
+            let name = target_of(check.as_str());
+            let found = targets.iter().find(|row| {
+                row.kind == database::types::JobKind::Fuzz && row.name.as_str() == name
+            });
+            Some((found.map(|row| row.id), name))
+        },
+        database::types::insights::InsightScope::Project
+        | database::types::insights::InsightScope::Machine(_) => None,
+    };
     let in_scope: Vec<_> = jobs
         .iter()
         .filter(|job| {
             FINISHED.contains(&job.state)
                 && job.finished_at.is_some_and(|at| at >= window_start && at < window_end)
-                && match target.scope() {
-                    database::types::insights::InsightScope::Check(check) => {
-                        target_of(job.name.as_str()) == target_of(check.as_str())
-                    },
-                    database::types::insights::InsightScope::Project
-                    | database::types::insights::InsightScope::Machine(_) => true,
-                }
+                && check.is_none_or(|(id, name)| belongs_to(job, id, name))
         })
         .collect();
     let results = load_results(connection, &in_scope).await?;
@@ -245,11 +259,9 @@ pub(super) fn suggest_no_work(
     inputs: &crate::insights::suggest::SuggestionInputs,
     out: &mut Vec<crate::insights::suggest::SuggestedInsight>,
 ) {
-    let idle: Vec<_> = inputs
-        .fuzz_targets
-        .iter()
-        .filter(|stats| stats.latest_no_work.total() >= NO_WORK_MIN_RUNS)
-        .collect();
+    let enabled: Vec<_> = inputs.fuzz_targets.iter().filter(|stats| stats.enabled).collect();
+    let idle: Vec<_> =
+        enabled.iter().filter(|stats| stats.latest_no_work.total() >= NO_WORK_MIN_RUNS).collect();
     let Some(first) = idle.first() else {
         return;
     };
@@ -259,13 +271,10 @@ pub(super) fn suggest_no_work(
         timed_out: sum.timed_out.saturating_add(stats.latest_no_work.timed_out),
         failed: sum.failed.saturating_add(stats.latest_no_work.failed),
     });
-    let sampled = inputs
-        .fuzz_targets
-        .iter()
-        .fold(0_u32, |sum, stats| sum.saturating_add(stats.total_runs))
-        .max(1);
-    let no_work =
-        inputs.fuzz_targets.iter().fold(0_u32, |sum, stats| sum.saturating_add(stats.no_work_runs));
+    let sampled = enabled.iter().fold(0_u32, |sum, stats| sum.saturating_add(stats.total_runs));
+    let no_work = enabled.iter().fold(0_u32, |sum, stats| sum.saturating_add(stats.no_work_runs));
+    assert!(no_work >= NO_WORK_MIN_RUNS);
+    assert!(sampled >= no_work);
     let share = (f64::from(no_work) / f64::from(sampled)).clamp(0.0, 1.0);
 
     let (subject, title) = if idle.len() == 1 {

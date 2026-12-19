@@ -3680,16 +3680,31 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
             .await
             .unwrap()
             .get(0);
+        let (name, linked_target) = if state == "crashed" {
+            ("triggered".to_owned(), Some(target))
+        } else {
+            (format!("fuzz:{target}"), None)
+        };
         let job_id: i64 = client
             .query_one(
-                "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, required_arch, \
-                 required_labels, spec_json, state, attempt, max_attempts, worker_id, lease_id, \
-                 summary_json, created_at, started_at, finished_at, updated_at) \
-                 VALUES (uuidv7(), $1, $2::text, 'fuzz', ARRAY[]::text[], 'x86_64', \
-                 ARRAY[]::text[], '{}'::jsonb, $3::text::job_state, 1, 1, $4, 1, \
+                "INSERT INTO jobs (public_id, run_id, target_id, name, kind, depends_on, \
+                 required_arch, required_labels, spec_json, state, attempt, max_attempts, \
+                 worker_id, lease_id, summary_json, created_at, started_at, finished_at, \
+                 updated_at) VALUES (uuidv7(), $1, (SELECT id FROM targets \
+                 WHERE project_id = $7 AND name = $8::text), $2::text, 'fuzz', ARRAY[]::text[], \
+                 'x86_64', ARRAY[]::text[], '{}'::jsonb, $3::text::job_state, 1, 1, $4, 1, \
                  $5::text::jsonb, to_timestamp($6), to_timestamp($6), to_timestamp($6), \
                  to_timestamp($6)) RETURNING id",
-                &[&run_id, &format!("fuzz:{target}"), &state, &*worker_id, &summary, &seconds(at)],
+                &[
+                    &run_id,
+                    &name,
+                    &state,
+                    &*worker_id,
+                    &summary,
+                    &seconds(at),
+                    &*project_id,
+                    &linked_target,
+                ],
             )
             .await
             .unwrap()
@@ -3784,7 +3799,7 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
         no_work.evidence.summary(),
         "Fuzz target idle recorded no executions in the latest 3 runs: 2 timed out, 1 failed."
     );
-    assert!((no_work.baseline_value.get() - 6.0 / 14.0).abs() < 1e-9);
+    assert!((no_work.baseline_value.get() - 3.0 / 11.0).abs() < 1e-9);
     let history = list(true).await;
     for expired in ["fuzz:crash-rate:idle", "fuzz:crash-rate:busy"] {
         assert!(history[expired].expiry_reason.as_deref().unwrap().contains("without a crash"));

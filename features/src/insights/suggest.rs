@@ -61,6 +61,7 @@ pub struct FuzzCrashSignal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuzzTargetRunStats {
     pub target_name: String,
+    pub enabled: bool,
     pub total_runs: u32,
     pub crashed_runs: u32,
     pub no_work_runs: u32,
@@ -2470,14 +2471,11 @@ async fn collect_project_inputs(
         };
         fuzz_targets.push(FuzzTargetRunStats {
             target_name: target.name.clone().into_string(),
+            enabled: target.enabled,
             total_runs,
             crashed_runs: fuzzing::crashed_runs(&results),
             no_work_runs: fuzzing::no_work_runs(&results),
-            latest_no_work: if target.enabled {
-                fuzzing::latest_no_work(&results)
-            } else {
-                fuzzing::NoWorkRuns::default()
-            },
+            latest_no_work: fuzzing::latest_no_work(&results),
             latest_execs_per_sec,
             previous_execs_per_sec,
             stagnant_runs,
@@ -2900,6 +2898,7 @@ mod tests {
             }],
             fuzz_targets: vec![super::FuzzTargetRunStats {
                 target_name: "seal_open".to_owned(),
+                enabled: true,
                 total_runs: 5,
                 crashed_runs: 2,
                 no_work_runs: 0,

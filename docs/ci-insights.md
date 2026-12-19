@@ -122,9 +122,12 @@ failed, crashed or timed out.
 - **No work** is raised when the latest three or more runs of an enabled target timed out or failed
   without recording any executions. This usually means that the fuzzer never started. A run that
   fuzzed until its time limit recorded executions, so it does not count. Each project has one card.
-  It names the targets and says how their runs ended.
+  It names the targets and says how their runs ended. Its metric is the share of runs without work
+  across the sampled runs of all enabled targets.
 
 Follow-up counts runs by the same rules, so a run that only timed out does not look like a crash.
+It reads the project's latest 500 fuzz jobs, so on a busy project it can cover less than the whole
+follow-up window.
 
 ## History and ownership
 
