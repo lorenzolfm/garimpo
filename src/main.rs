@@ -235,7 +235,8 @@ async fn serve(
                     trusted_senders: config.trusted_senders.clone(),
                 }
             }),
-        });
+        })
+        .with_signals(grafana_connector.clone());
     let cache_cipher = std::sync::Arc::clone(&cipher);
     let cache_store = match cache.as_ref() {
         Some(crate::environment::CacheSettings { dir, .. }) => {

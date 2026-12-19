@@ -11,6 +11,7 @@ commands:
   admin deactivate        deactivate an admin user (reads email from stdin)
   admin remove-passkeys   remove all passkeys for an admin user (reads email from stdin)
   admin mcp-token create  mint an MCP token (--name <agent> --scope read|write --ttl <=30d)
+                          or --scope analyst --project <slug> --ttl <=24h, for one project
   admin mcp-token list    list MCP tokens
   admin mcp-token revoke  revoke an MCP token (--name <agent>)
   admin pairing-token create --machine <name> [--ttl <duration>] [--label <label>...]
@@ -108,8 +109,7 @@ pub(crate) enum CacheCommand {
 pub(crate) enum McpTokenCommand {
     Create {
         name: database::types::mcp::McpTokenName,
-        scope: database::types::mcp::McpTokenScope,
-        ttl: database::types::mcp::McpTokenTtl,
+        grant: database::types::mcp::McpTokenGrant<database::types::ProjectSlug>,
     },
     List,
     Revoke {
@@ -255,6 +255,7 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
     let mut name: Option<database::types::mcp::McpTokenName> = None;
     let mut scope: Option<database::types::mcp::McpTokenScope> = None;
     let mut ttl: Option<database::types::mcp::McpTokenTtl> = None;
+    let mut project: Option<database::types::ProjectSlug> = None;
     let mut iter = args.iter();
     while let Some(&arg) = iter.next() {
         let flag = arg.split_once('=').map_or(arg, |(name, _)| name);
@@ -291,7 +292,7 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
                 )?;
                 let parsed = raw.parse::<database::types::mcp::McpTokenScope>().map_err(|_| {
                     UsageError::InvalidMcpTokenArguments(
-                        "invalid --scope: expected 'read' or 'write'",
+                        "invalid --scope: expected 'read', 'write' or 'analyst'",
                     )
                 })?;
                 scope = Some(parsed);
@@ -314,6 +315,22 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
                 })?;
                 ttl = Some(parsed);
             },
+            "--project" => {
+                if project.is_some() {
+                    return Err(UsageError::InvalidMcpTokenArguments(
+                        "duplicate --project flag for 'admin mcp-token create'",
+                    ));
+                }
+                let raw = next_mcp_flag_value(
+                    arg,
+                    &mut iter,
+                    "missing value for --project in 'admin mcp-token create'",
+                )?;
+                let parsed = raw.parse::<database::types::ProjectSlug>().map_err(|_| {
+                    UsageError::InvalidMcpTokenArguments("invalid --project: expected a slug")
+                })?;
+                project = Some(parsed);
+            },
             _ => {
                 return Err(UsageError::InvalidMcpTokenArguments(
                     "unknown argument for 'admin mcp-token create'",
@@ -327,8 +344,38 @@ fn parse_mcp_token_create(args: &[&str]) -> Result<McpTokenCommand, UsageError> 
     let scope = scope.ok_or(UsageError::InvalidMcpTokenArguments(
         "missing required --scope for 'admin mcp-token create'",
     ))?;
-    let ttl = ttl.unwrap_or(database::types::mcp::McpTokenTtl::DEFAULT);
-    Ok(McpTokenCommand::Create { name, scope, ttl })
+    Ok(McpTokenCommand::Create { name, grant: mcp_token_grant(scope, project, ttl)? })
+}
+
+fn mcp_token_grant(
+    scope: database::types::mcp::McpTokenScope,
+    project: Option<database::types::ProjectSlug>,
+    ttl: Option<database::types::mcp::McpTokenTtl>,
+) -> Result<database::types::mcp::McpTokenGrant<database::types::ProjectSlug>, UsageError> {
+    let everywhere = ttl.unwrap_or(database::types::mcp::McpTokenTtl::DEFAULT);
+    match (scope, project) {
+        (database::types::mcp::McpTokenScope::Read, None) => {
+            Ok(database::types::mcp::McpTokenGrant::Read { ttl: everywhere })
+        },
+        (database::types::mcp::McpTokenScope::Write, None) => {
+            Ok(database::types::mcp::McpTokenGrant::Write { ttl: everywhere })
+        },
+        (
+            database::types::mcp::McpTokenScope::Read | database::types::mcp::McpTokenScope::Write,
+            Some(_),
+        ) => Err(UsageError::InvalidMcpTokenArguments("--project goes only with --scope analyst")),
+        (database::types::mcp::McpTokenScope::Analyst, None) => {
+            Err(UsageError::InvalidMcpTokenArguments("--scope analyst needs a --project to read"))
+        },
+        (database::types::mcp::McpTokenScope::Analyst, Some(project)) => {
+            let ttl = ttl
+                .and_then(|ttl| database::types::mcp::AnalystTokenTtl::try_from(ttl).ok())
+                .ok_or(UsageError::InvalidMcpTokenArguments(
+                    "--scope analyst needs a --ttl in 1s..=24h (e.g. 30m, 4h)",
+                ))?;
+            Ok(database::types::mcp::McpTokenGrant::Analyst { project, ttl })
+        },
+    }
 }
 
 fn parse_mcp_token_revoke(args: &[&str]) -> Result<McpTokenCommand, UsageError> {
@@ -1870,10 +1917,10 @@ async fn run_mcp_token(
     }
     let pool = database.pool();
     match command {
-        McpTokenCommand::Create { name, scope, ttl } => {
+        McpTokenCommand::Create { name, grant } => {
             let outcome = database::within(
                 database::Budget::of(1),
-                features::mcp_tokens::prepare(&pool, name, scope, ttl),
+                features::mcp_tokens::prepare(&pool, name, grant),
             )
             .await
             .map_err(|error| format!("admin mcp-token create: {error}"))?;
@@ -1881,6 +1928,12 @@ async fn run_mcp_token(
                 features::mcp_tokens::PrepareOutcome::Prepared(prepared) => prepared,
                 features::mcp_tokens::PrepareOutcome::NameTaken => {
                     return Err(MCP_TOKEN_NAME_TAKEN.to_owned());
+                },
+                features::mcp_tokens::PrepareOutcome::ProjectNotFound(slug) => {
+                    return Err(format!(
+                        "admin mcp-token create: no project has the slug '{}'",
+                        slug.as_str()
+                    ));
                 },
             };
             let token_value = prepared.token();
@@ -1955,9 +2008,12 @@ async fn run_mcp_token(
                         format!("revoked ({formatted})")
                     },
                 };
+                let project = row
+                    .project_slug
+                    .map_or_else(String::new, |slug| format!(" project={}", slug.as_str()));
                 writeln!(
                     out,
-                    "{} {} scope={} expires_at={} state={}",
+                    "{} {} scope={}{project} expires_at={} state={}",
                     *row.public_id, row.name, row.scope, expires_at, state
                 )
                 .map_err(|error| format!("admin mcp-token list: {error}"))?;
@@ -2307,8 +2363,7 @@ mod tests {
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
                 crate::commands::McpTokenCommand::Create {
                     name: "claude-desktop".parse().unwrap(),
-                    scope: database::types::mcp::McpTokenScope::Read,
-                    ttl: "7d".parse().unwrap(),
+                    grant: database::types::mcp::McpTokenGrant::Read { ttl: "7d".parse().unwrap() },
                 },
             )))
         );
@@ -2317,11 +2372,36 @@ mod tests {
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
                 crate::commands::McpTokenCommand::Create {
                     name: "lune".parse().unwrap(),
-                    scope: database::types::mcp::McpTokenScope::Write,
-                    ttl: database::types::mcp::McpTokenTtl::DEFAULT,
+                    grant: database::types::mcp::McpTokenGrant::Write {
+                        ttl: database::types::mcp::McpTokenTtl::DEFAULT,
+                    },
                 },
             )))
         );
+        let analyst = ["admin", "mcp-token", "create", "--name", "elo-1", "--scope", "analyst"];
+        let analyst = |rest: &[&'static str]| parse(&[&analyst[..], rest].concat());
+        let hours: database::types::mcp::McpTokenTtl = "4h".parse().unwrap();
+        assert_eq!(
+            analyst(&["--project", "elo", "--ttl=4h"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
+                crate::commands::McpTokenCommand::Create {
+                    name: "elo-1".parse().unwrap(),
+                    grant: database::types::mcp::McpTokenGrant::Analyst {
+                        project: "elo".parse().unwrap(),
+                        ttl: hours.try_into().unwrap(),
+                    },
+                },
+            )))
+        );
+        for incomplete in [
+            &[][..],
+            &["--project", "elo"],
+            &["--ttl", "4h"],
+            &["--project", "elo", "--ttl", "25h"],
+            &["--project", "No Slug", "--ttl", "4h"],
+        ] {
+            assert!(analyst(incomplete).is_err(), "{incomplete:?}");
+        }
         assert_eq!(
             parse(&["admin", "mcp-token", "list"]),
             Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::McpToken(
@@ -2343,6 +2423,7 @@ mod tests {
             &["admin", "mcp-token", "create", "--name", "lune", "--scope", "read", "--ttl", "31d"],
             &["admin", "mcp-token", "create", "--name", "lune", "--scope", "read", "--ttl", "0s"],
             &["admin", "mcp-token", "create", "--name", "BadName", "--scope", "read"],
+            &["admin", "mcp-token", "create", "--name=lune", "--scope=read", "--project=elo"],
             &["admin", "mcp-token", "list", "extra"],
             &["admin", "mcp-token", "revoke"],
         ] {
@@ -2355,8 +2436,7 @@ mod tests {
         let (_test_database, database, sessions, client) = setup().await;
         let create_cmd = crate::commands::McpTokenCommand::Create {
             name: "claude-desktop".parse().unwrap(),
-            scope: database::types::mcp::McpTokenScope::Read,
-            ttl: "7d".parse().unwrap(),
+            grant: database::types::mcp::McpTokenGrant::Read { ttl: "7d".parse().unwrap() },
         };
 
         let refused =
@@ -2431,6 +2511,53 @@ mod tests {
         .unwrap();
         let revoked = String::from_utf8(revoke_out.0.concat()).unwrap();
         assert!(revoked.contains("revoked mcp token 'claude-desktop'"), "{revoked}");
+    }
+
+    #[tokio::test]
+    async fn admin_mcp_token_create_binds_an_analyst_token_to_a_project_that_exists() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let create = |slug: &str| crate::commands::McpTokenCommand::Create {
+            name: "elo-analyst".parse().unwrap(),
+            grant: database::types::mcp::McpTokenGrant::Analyst {
+                project: slug.parse().unwrap(),
+                ttl: "4h".parse::<database::types::mcp::McpTokenTtl>().unwrap().try_into().unwrap(),
+            },
+        };
+
+        let mut out = Writes(Vec::new());
+        let refused =
+            crate::commands::run_mcp_token(&database, &sessions, create("nothing"), &mut out)
+                .await
+                .unwrap_err();
+        assert_eq!(refused, "admin mcp-token create: no project has the slug 'nothing'");
+        assert_eq!(out.0.concat(), b"");
+
+        client
+            .execute(
+                "INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
+                   installation_id, default_branch, visibility, trusted_authors_only,
+                   trusted_authors, allow_forks, default_labels, enabled, created_at, updated_at)
+                 VALUES (uuidv7(), 'elo', 'acme', 'elo', 1, 1, 'main', 'private', false, '{}',
+                   false, '{}', true, now(), now())",
+                &[],
+            )
+            .await
+            .unwrap();
+        crate::commands::run_mcp_token(&database, &sessions, create("elo"), &mut out)
+            .await
+            .unwrap();
+        let mut listed = Writes(Vec::new());
+        crate::commands::run_mcp_token(
+            &database,
+            &sessions,
+            crate::commands::McpTokenCommand::List,
+            &mut listed,
+        )
+        .await
+        .unwrap();
+        let listed = String::from_utf8(listed.0.concat()).unwrap();
+        assert!(listed.contains("elo-analyst scope=analyst"), "{listed}");
+        assert!(listed.contains("project=elo"), "{listed}");
     }
 
     #[test]

@@ -545,3 +545,229 @@ fn bounded_values(values: Vec<String>) -> Result<Vec<String>, SourceError> {
     }
     Ok(values)
 }
+
+pub type Labels = std::collections::BTreeMap<String, String>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Series {
+    pub labels: Labels,
+    pub points: Vec<(f64, f64)>,
+}
+
+#[derive(serde::Deserialize)]
+struct MatrixItem {
+    #[serde(default)]
+    metric: Labels,
+    #[serde(default)]
+    values: Vec<(f64, String)>,
+}
+
+pub fn parse_matrix(body: &[u8]) -> Result<Vec<Series>, SourceError> {
+    let data = data(body)?;
+    if data.result_type != "matrix" {
+        return Err(SourceError::UnexpectedResult { result_type: data.result_type });
+    }
+    let items: Vec<MatrixItem> = json_value(data.result)?;
+    at_most("series", items.len(), SERIES_MAX)?;
+    items
+        .into_iter()
+        .map(|item| {
+            check_labels(&item.metric)?;
+            let points = item
+                .values
+                .iter()
+                .map(|(at, value)| Ok((*at, parse_value(value)?)))
+                .collect::<Result<_, SourceError>>()?;
+            Ok(Series { labels: item.metric, points })
+        })
+        .collect()
+}
+
+fn at_most(what: &'static str, count: usize, max: usize) -> Result<(), SourceError> {
+    if count > max {
+        return Err(SourceError::TooMany { what, count, max });
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamLine {
+    pub service: Option<String>,
+    pub timestamp_ns: i128,
+    pub line: String,
+}
+
+#[derive(serde::Deserialize)]
+struct LabelledStreamItem {
+    #[serde(default)]
+    stream: Labels,
+    #[serde(default)]
+    values: Vec<(String, String)>,
+}
+
+pub fn parse_stream_lines(body: &[u8]) -> Result<Vec<StreamLine>, SourceError> {
+    let data = data(body)?;
+    if data.result_type != "streams" {
+        return Err(SourceError::UnexpectedResult { result_type: data.result_type });
+    }
+    let items: Vec<LabelledStreamItem> = json_value(data.result)?;
+    at_most("log lines", items.iter().map(|item| item.values.len()).sum(), LINES_MAX)?;
+    let mut lines = Vec::new();
+    for item in items {
+        let service = item.stream.get("service_name");
+        for (at, line) in item.values {
+            let timestamp_ns =
+                at.parse().map_err(|_| SourceError::InvalidTime { value: at.clone() })?;
+            lines.push(StreamLine { service: service.cloned(), timestamp_ns, line });
+        }
+    }
+    lines.sort_by_key(|line| std::cmp::Reverse(line.timestamp_ns));
+    Ok(lines)
+}
+
+#[derive(serde::Deserialize)]
+struct SeriesLabels {
+    status: String,
+    #[serde(default)]
+    data: Option<Vec<Labels>>,
+}
+
+pub fn parse_series_labels(body: &[u8]) -> Result<Vec<Labels>, SourceError> {
+    bounded(body)?;
+    let answer: SeriesLabels = json(body)?;
+    if answer.status != "success" {
+        return Err(SourceError::Failed { error_type: answer.status, error: String::new() });
+    }
+    let found = answer.data.unwrap_or_default();
+    at_most("series", found.len(), SERIES_MAX)?;
+    Ok(found)
+}
+
+#[derive(serde::Deserialize)]
+struct MetricMetadata {
+    #[serde(default)]
+    data: std::collections::BTreeMap<String, Vec<MetricType>>,
+}
+
+#[derive(serde::Deserialize)]
+struct MetricType {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+pub fn parse_metric_types(
+    body: &[u8],
+) -> Result<std::collections::BTreeMap<String, String>, SourceError> {
+    bounded(body)?;
+    let answer: MetricMetadata = json(body)?;
+    Ok(answer
+        .data
+        .into_iter()
+        .filter_map(|(name, kinds)| Some((name, kinds.into_iter().next()?.kind)))
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub trace_id: String,
+    pub span_id: String,
+    pub service: String,
+    pub name: String,
+    pub started_ns: i128,
+    pub duration_ns: u64,
+    pub attributes: Labels,
+}
+
+#[derive(serde::Deserialize)]
+struct SpanSearch {
+    #[serde(default)]
+    traces: Vec<SpanSearchTrace>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpanSearchTrace {
+    #[serde(rename = "traceID")]
+    trace_id: String,
+    #[serde(default)]
+    span_sets: Vec<SpanSet>,
+}
+
+#[derive(serde::Deserialize)]
+struct SpanSet {
+    #[serde(default)]
+    spans: Vec<RawSpan>,
+    #[serde(default)]
+    matched: usize,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawSpan {
+    #[serde(rename = "spanID")]
+    span_id: String,
+    #[serde(default)]
+    name: String,
+    start_time_unix_nano: String,
+    duration_nanos: String,
+    #[serde(default)]
+    attributes: Vec<RawAttribute>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawAttribute {
+    key: String,
+    #[serde(default)]
+    value: serde_json::Map<String, serde_json::Value>,
+}
+
+fn attribute_text(value: &serde_json::Map<String, serde_json::Value>) -> String {
+    match value.values().next() {
+        None => String::new(),
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundSpans {
+    pub traces: usize,
+    pub more_spans: bool,
+    pub spans: Vec<Span>,
+}
+
+pub fn parse_spans(body: &[u8]) -> Result<FoundSpans, SourceError> {
+    bounded(body)?;
+    let answer: SpanSearch = json(body)?;
+    at_most("traces", answer.traces.len(), TRACES_MAX)?;
+    let traces = answer.traces.len();
+    let more_spans = answer
+        .traces
+        .iter()
+        .flat_map(|trace| &trace.span_sets)
+        .any(|set| set.matched > set.spans.len());
+    let mut spans = Vec::new();
+    for trace in answer.traces {
+        for raw in trace.span_sets.into_iter().flat_map(|set| set.spans) {
+            let mut attributes: Labels = raw
+                .attributes
+                .iter()
+                .map(|attribute| (attribute.key.clone(), attribute_text(&attribute.value)))
+                .collect();
+            let time = |value: &String| SourceError::InvalidTime { value: value.clone() };
+            spans.push(Span {
+                trace_id: trace.trace_id.clone(),
+                span_id: raw.span_id,
+                service: attributes.remove("service.name").unwrap_or_default(),
+                name: raw.name,
+                started_ns: raw
+                    .start_time_unix_nano
+                    .parse()
+                    .map_err(|_| time(&raw.start_time_unix_nano))?,
+                duration_ns: raw.duration_nanos.parse().map_err(|_| time(&raw.duration_nanos))?,
+                attributes,
+            });
+        }
+    }
+    Ok(FoundSpans { traces, more_spans, spans })
+}

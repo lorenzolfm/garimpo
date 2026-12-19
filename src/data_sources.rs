@@ -3,6 +3,11 @@ const CHECK_LIMITS: crate::sentinel::http::Limits = crate::sentinel::http::Limit
     response_bytes_max: 4 * 1024 * 1024,
 };
 
+const SIGNAL_LIMITS: crate::sentinel::http::Limits = crate::sentinel::http::Limits {
+    timeout: std::time::Duration::from_secs(15),
+    response_bytes_max: 8 * 1024 * 1024,
+};
+
 const SERVICE_LABEL: &str = "service_name";
 const NAMESPACE_LABELS: [&str; 2] = ["namespace", "k8s_namespace_name"];
 const TEMPO_SERVICE_TAG: &str = "resource.service.name";
@@ -44,12 +49,7 @@ impl GrafanaConnector {
     ) -> Result<features::data_sources::Inspection, features::data_sources::Failure> {
         let grafana =
             self.grafana(target, CHECK_LIMITS).map_err(|error| unreachable_because(&error))?;
-        let database = grafana.health().await.map_err(|error| health_failure(&error))?;
-        if database != "ok" {
-            return Err(features::data_sources::Failure::Unreachable {
-                reason: "it says that its own database isn't ok".to_owned(),
-            });
-        }
+        check_health(&grafana).await?;
         let listed = grafana.datasources().await.map_err(|error| token_failure(&error))?;
         let feeds = usable_feeds(listed);
         if feeds.is_empty() {
@@ -83,10 +83,7 @@ impl GrafanaConnector {
     ) -> Result<Vec<String>, features::data_sources::Failure> {
         let grafana =
             self.grafana(target, CHECK_LIMITS).map_err(|error| unreachable_because(&error))?;
-        let uid =
-            sentinel::config::DatasourceUid::parse(query.uid.as_str()).unwrap_or_else(|error| {
-                unreachable!("DataSourceFeedUid is a valid DatasourceUid: {error}")
-            });
+        let uid = datasource_uid(query.uid);
         match query.label {
             features::data_sources::Label::Services => {
                 label_values(&grafana, &uid, query.feed_type, SERVICE_LABEL, None).await
@@ -105,6 +102,25 @@ impl GrafanaConnector {
             },
         }
     }
+}
+
+async fn check_health(
+    grafana: &crate::sentinel::grafana::Grafana,
+) -> Result<(), features::data_sources::Failure> {
+    let database = grafana.health().await.map_err(|error| health_failure(&error))?;
+    if database != "ok" {
+        return Err(features::data_sources::Failure::Unreachable {
+            reason: "it says that its own database isn't ok".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn datasource_uid(
+    uid: &database::types::data_sources::DataSourceFeedUid,
+) -> sentinel::config::DatasourceUid {
+    sentinel::config::DatasourceUid::parse(uid.as_str())
+        .unwrap_or_else(|error| unreachable!("DataSourceFeedUid is a valid DatasourceUid: {error}"))
 }
 
 async fn label_values(
@@ -241,6 +257,147 @@ impl features::data_sources::Connector for GrafanaConnector {
         query: features::data_sources::LabelQuery<'a>,
     ) -> features::data_sources::Answer<'a, Vec<String>> {
         Box::pin(self.label_values_of(target, query))
+    }
+}
+
+fn unread(error: &crate::sentinel::grafana::Error) -> features::signals::Unread {
+    match error {
+        crate::sentinel::grafana::Error::Http(crate::sentinel::http::Error::Status {
+            status,
+            excerpt,
+            ..
+        }) if matches!(
+            *status,
+            http::StatusCode::BAD_REQUEST
+                | http::StatusCode::URI_TOO_LONG
+                | http::StatusCode::UNPROCESSABLE_ENTITY
+        ) =>
+        {
+            let reason = if excerpt.is_empty() { status.to_string() } else { excerpt.clone() };
+            features::signals::Unread::Rejected(reason)
+        },
+        crate::sentinel::grafana::Error::Http(crate::sentinel::http::Error::Transport(
+            crate::github::client::TransportError::TooLarge { .. },
+        ))
+        | crate::sentinel::grafana::Error::Source(
+            sentinel::sources::SourceError::TooMany { .. }
+            | sentinel::sources::SourceError::TooLarge { .. },
+        ) => features::signals::Unread::TooLarge,
+        error => features::signals::Unread::Failed(token_failure(error)),
+    }
+}
+
+struct Feed {
+    grafana: crate::sentinel::grafana::Grafana,
+    uid: sentinel::config::DatasourceUid,
+    range: crate::sentinel::grafana::Range,
+}
+
+impl GrafanaConnector {
+    async fn feed(
+        &self,
+        place: features::signals::Place<'_>,
+    ) -> Result<Feed, features::signals::Unread> {
+        let grafana = self
+            .grafana(place.target, SIGNAL_LIMITS)
+            .map_err(|error| features::signals::Unread::Failed(unreachable_because(&error)))?;
+        check_health(&grafana).await.map_err(features::signals::Unread::Failed)?;
+        let range = crate::sentinel::grafana::Range {
+            start: place.window.start(),
+            end: place.window.end(),
+        };
+        Ok(Feed { grafana, uid: datasource_uid(place.uid), range })
+    }
+}
+
+impl features::signals::SignalReader for GrafanaConnector {
+    fn metric_names<'a>(
+        &'a self,
+        place: features::signals::Place<'a>,
+        scoped: &'a sentinel::scope::ScopedPromql,
+    ) -> features::signals::Reading<'a, Vec<String>> {
+        Box::pin(async move {
+            let Feed { grafana, uid, range } = self.feed(place).await?;
+            grafana.metric_names(&uid, scoped, range).await.map_err(|error| unread(&error))
+        })
+    }
+
+    fn described_series<'a>(
+        &'a self,
+        place: features::signals::Place<'a>,
+        scoped: &'a sentinel::scope::ScopedPromql,
+        limit: u32,
+    ) -> features::signals::Reading<'a, features::signals::DescribedSeries> {
+        Box::pin(async move {
+            let Feed { grafana, uid, range } = self.feed(place).await?;
+            let series = grafana
+                .metric_series(&uid, scoped, range, limit)
+                .await
+                .map_err(|error| unread(&error))?;
+            let types = match grafana.metric_types(&uid).await {
+                Ok(types) => types,
+                Err(error) => {
+                    tracing::warn!(%error, "a feed doesn't tell the types of its metrics");
+                    features::signals::MetricTypes::new()
+                },
+            };
+            Ok(features::signals::DescribedSeries { series, types })
+        })
+    }
+
+    fn metrics<'a>(
+        &'a self,
+        place: features::signals::Place<'a>,
+        scoped: &'a sentinel::scope::ScopedPromql,
+        step: std::num::NonZeroU32,
+        limit: u32,
+    ) -> features::signals::Reading<'a, Vec<sentinel::sources::Series>> {
+        Box::pin(async move {
+            let Feed { grafana, uid, range } = self.feed(place).await?;
+            grafana
+                .metrics_range(&uid, scoped, range, step, limit)
+                .await
+                .map_err(|error| unread(&error))
+        })
+    }
+
+    fn log_streams<'a>(
+        &'a self,
+        place: features::signals::Place<'a>,
+        scoped: &'a sentinel::scope::ScopedLogql,
+    ) -> features::signals::Reading<'a, Vec<features::signals::Labels>> {
+        Box::pin(async move {
+            let Feed { grafana, uid, range } = self.feed(place).await?;
+            grafana.log_streams(&uid, scoped, range).await.map_err(|error| unread(&error))
+        })
+    }
+
+    fn log_lines<'a>(
+        &'a self,
+        place: features::signals::Place<'a>,
+        scoped: &'a sentinel::scope::ScopedLogql,
+        limit: u32,
+    ) -> features::signals::Reading<'a, Vec<sentinel::sources::StreamLine>> {
+        Box::pin(async move {
+            let Feed { grafana, uid, range } = self.feed(place).await?;
+            grafana.log_lines(&uid, scoped, range, limit).await.map_err(|error| unread(&error))
+        })
+    }
+
+    fn spans<'a>(
+        &'a self,
+        place: features::signals::Place<'a>,
+        scoped: &'a sentinel::scope::ScopedTraceql,
+        traces: u32,
+        spans_per_trace: u32,
+    ) -> features::signals::Reading<'a, sentinel::sources::FoundSpans> {
+        Box::pin(async move {
+            let Feed { grafana, uid, range } = self.feed(place).await?;
+            grafana
+                .spans(&uid, scoped, range, traces, spans_per_trace)
+                .await
+                .map_err(|error| unread(&error))
+        })
     }
 }
 
