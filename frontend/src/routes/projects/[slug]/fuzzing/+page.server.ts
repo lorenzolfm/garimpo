@@ -1,4 +1,5 @@
 import { isValidProjectSlug, isValidUuid, parseCrashFilterTab } from "$lib/fuzz";
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import { grpcCode, grpcProblem } from "$lib/server/ci";
 import { acknowledgeCrashGroup, getCrashReport } from "$lib/server/fuzz";
 import { status as GrpcStatus } from "@grpc/grpc-js";
@@ -16,7 +17,8 @@ export const load: PageServerLoad = async ({ parent, url }) => {
 };
 
 export const actions: Actions = {
-  acknowledge: async ({ params, request }) => {
+  acknowledge: async ({ locals, params, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const slug = params.slug;
     if (!isValidProjectSlug(slug)) {
       return fail(404, { problem: "Project not found." });
@@ -28,11 +30,11 @@ export const actions: Actions = {
       return fail(400, { problem: "Invalid crash artifact ID." });
     }
     try {
-      const report = await getCrashReport(artifactPublicId);
+      const report = await getCrashReport(artifactPublicId, session.token);
       if (report.project.slug !== slug) {
         return fail(404, { problem: "Crash not found in this project." });
       }
-      await acknowledgeCrashGroup(artifactPublicId);
+      await acknowledgeCrashGroup(artifactPublicId, session.token);
       return { acknowledged: true, artifactPublicId };
     } catch (caught) {
       const code = grpcCode(caught);

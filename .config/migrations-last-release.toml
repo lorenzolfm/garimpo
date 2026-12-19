@@ -26,4 +26,5 @@ migrations = [
   "2026-12-18-120000-0000_lease_time_fuzz_budget",
   "2026-12-19-001500-0000_ci_insight_history",
   "2026-12-19-070500-0000_project_config_sync_error",
+  "2026-12-19-080000-0000_control_plane_admin_permissions",
 ]

@@ -31,7 +31,7 @@ import type {
 import { CrashKind } from "$lib/proto/garimpo/v1/runs";
 import { JobState, ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
-import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
+import { InvalidResponseError, authMetadata, runs, unary } from "$lib/server/grpc";
 
 const ARTIFACT_PAYLOAD_BYTES_MAX = 16_777_216;
 const ARTIFACT_CHUNKS_MAX = 4_096;
@@ -300,32 +300,64 @@ export function crashReportView(response: GetCrashReportResponse): CrashReportVi
   };
 }
 
-export async function getRunFuzzSummary(runId: bigint): Promise<FuzzJobSummaryView[]> {
+export async function getRunFuzzSummary(
+  runId: bigint,
+  sessionToken: string,
+): Promise<FuzzJobSummaryView[]> {
   const client = runs();
-  const response = await unary(client, client.getRunFuzzSummary, { runId });
+  const response = await unary(
+    client,
+    client.getRunFuzzSummary,
+    { runId },
+    { metadata: authMetadata(sessionToken) },
+  );
   return response.jobs.map(fuzzJobSummaryView);
 }
 
-export async function getProjectFuzzingBySlug(slug: string): Promise<ProjectFuzzingView> {
+export async function getProjectFuzzingBySlug(
+  slug: string,
+  sessionToken: string,
+): Promise<ProjectFuzzingView> {
   const client = runs();
-  const response = await unary(client, client.getProjectFuzzing, {
-    lookup: { oneofKind: "slug", slug },
-  });
+  const response = await unary(
+    client,
+    client.getProjectFuzzing,
+    {
+      lookup: { oneofKind: "slug", slug },
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   return projectFuzzingView(response);
 }
 
-export async function getCrashReport(artifactPublicId: string): Promise<CrashReportView> {
+export async function getCrashReport(
+  artifactPublicId: string,
+  sessionToken: string,
+): Promise<CrashReportView> {
   const client = runs();
-  const response = await unary(client, client.getCrashReport, { artifactPublicId });
+  const response = await unary(
+    client,
+    client.getCrashReport,
+    { artifactPublicId },
+    { metadata: authMetadata(sessionToken) },
+  );
   return crashReportView(response);
 }
 
-export async function acknowledgeCrashGroup(artifactPublicId: string): Promise<void> {
+export async function acknowledgeCrashGroup(
+  artifactPublicId: string,
+  sessionToken: string,
+): Promise<void> {
   const client = runs();
-  await unary(client, client.acknowledgeCrash, {
-    artifactPublicId,
-    acknowledgeMatchingSignature: true,
-  });
+  await unary(
+    client,
+    client.acknowledgeCrash,
+    {
+      artifactPublicId,
+      acknowledgeMatchingSignature: true,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
 }
 
 export type ArtifactPayloadDownload = {
@@ -333,12 +365,14 @@ export type ArtifactPayloadDownload = {
   content: Uint8Array<ArrayBuffer>;
 };
 
-export function fetchArtifactPayload(artifactPublicId: string): Promise<ArtifactPayloadDownload> {
+export function fetchArtifactPayload(
+  artifactPublicId: string,
+  sessionToken: string,
+): Promise<ArtifactPayloadDownload> {
   const client = runs();
-  const stream = client.getArtifactPayload(
-    { artifactPublicId },
-    { deadline: Date.now() + ARTIFACT_DOWNLOAD_TIMEOUT_MS },
-  );
+  const stream = client.getArtifactPayload({ artifactPublicId }, authMetadata(sessionToken), {
+    deadline: Date.now() + ARTIFACT_DOWNLOAD_TIMEOUT_MS,
+  });
   return new Promise((resolve, reject) => {
     let settled = false;
     let filename: string | null = null;

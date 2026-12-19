@@ -257,12 +257,20 @@ describe("projects form state preservation", () => {
   it("returns the raw run inputs together only for an identified project", async () => {
     const { actions } = await vite.ssrLoadModule("/src/routes/projects/+page.server.ts");
     const values = { branch: " feat//mobile ", sha: " not-a-sha " };
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
     for (const projectId of ["7", "invalid"]) {
       const request = new Request(origin + "/projects?/run", {
         method: "POST",
         body: new URLSearchParams({ projectId, ...values }),
       });
-      const result = await actions.run({ request });
+      const result = await actions.run({ locals, request });
       assert.equal(result.status, 400);
       assert.equal(result.data.action, "run");
       assert.equal(result.data.projectId, projectId === "7" ? "7" : null);

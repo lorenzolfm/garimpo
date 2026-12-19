@@ -38,15 +38,103 @@ pub enum PermissionMethod {
     ListPermissions,
     SetCronEnabled,
     ListCrons,
+    ControlCreatePairingToken,
+    ControlListWorkers,
+    ControlUpdateWorker,
+    ControlRevokeWorker,
+    ControlListProjects,
+    ControlListUndeclaredRepos,
+    ControlUpsertProject,
+    ControlUpsertProjectSecret,
+    ControlSaveProjectSecret,
+    ControlListProjectSecrets,
+    ControlDeleteProjectSecret,
+    ControlListRuns,
+    ControlGetRun,
+    ControlTriggerRun,
+    ControlCancelRun,
+    ControlRerunRun,
+    ControlRerunJob,
+    ControlWatchRun,
+    ControlGetJobTestTimings,
+    ControlStreamJobLogs,
+    ControlGetProjectPerformance,
+    ControlListInsights,
+    ControlCreateInsight,
+    ControlSweepInsights,
+    ControlHandoffInsight,
+    ControlDismissInsight,
+    ProjectsUpsertDomainProject,
+    ProjectsSyncProjectConfig,
+    ProjectsListDomainProjects,
+    ProjectsGetProject,
+    ProjectsSetProjectEnabled,
+    ProjectsSetTargetEnabled,
+    RunsTriggerRun,
+    RunsCancelRun,
+    RunsListRuns,
+    RunsGetRun,
+    RunsListArtifacts,
+    RunsAcknowledgeCrash,
+    RunsGetArtifactPayload,
+    RunsGetRunFuzzSummary,
+    RunsGetProjectFuzzing,
+    RunsGetCrashReport,
+    RunsListMutationJobs,
+    RunsGetMutationReport,
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 49] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
         Self::SetCronEnabled,
         Self::ListCrons,
+        Self::ControlCreatePairingToken,
+        Self::ControlListWorkers,
+        Self::ControlUpdateWorker,
+        Self::ControlRevokeWorker,
+        Self::ControlListProjects,
+        Self::ControlListUndeclaredRepos,
+        Self::ControlUpsertProject,
+        Self::ControlUpsertProjectSecret,
+        Self::ControlSaveProjectSecret,
+        Self::ControlListProjectSecrets,
+        Self::ControlDeleteProjectSecret,
+        Self::ControlListRuns,
+        Self::ControlGetRun,
+        Self::ControlTriggerRun,
+        Self::ControlCancelRun,
+        Self::ControlRerunRun,
+        Self::ControlRerunJob,
+        Self::ControlWatchRun,
+        Self::ControlGetJobTestTimings,
+        Self::ControlStreamJobLogs,
+        Self::ControlGetProjectPerformance,
+        Self::ControlListInsights,
+        Self::ControlCreateInsight,
+        Self::ControlSweepInsights,
+        Self::ControlHandoffInsight,
+        Self::ControlDismissInsight,
+        Self::ProjectsUpsertDomainProject,
+        Self::ProjectsSyncProjectConfig,
+        Self::ProjectsListDomainProjects,
+        Self::ProjectsGetProject,
+        Self::ProjectsSetProjectEnabled,
+        Self::ProjectsSetTargetEnabled,
+        Self::RunsTriggerRun,
+        Self::RunsCancelRun,
+        Self::RunsListRuns,
+        Self::RunsGetRun,
+        Self::RunsListArtifacts,
+        Self::RunsAcknowledgeCrash,
+        Self::RunsGetArtifactPayload,
+        Self::RunsGetRunFuzzSummary,
+        Self::RunsGetProjectFuzzing,
+        Self::RunsGetCrashReport,
+        Self::RunsListMutationJobs,
+        Self::RunsGetMutationReport,
     ];
 
     #[must_use]
@@ -57,6 +145,107 @@ impl PermissionMethod {
             Self::ListPermissions => "ListPermissions",
             Self::SetCronEnabled => "SetCronEnabled",
             Self::ListCrons => "ListCrons",
+            Self::ControlCreatePairingToken => "ControlService/CreatePairingToken",
+            Self::ControlListWorkers => "ControlService/ListWorkers",
+            Self::ControlUpdateWorker => "ControlService/UpdateWorker",
+            Self::ControlRevokeWorker => "ControlService/RevokeWorker",
+            Self::ControlListProjects => "ControlService/ListProjects",
+            Self::ControlListUndeclaredRepos => "ControlService/ListUndeclaredRepos",
+            Self::ControlUpsertProject => "ControlService/UpsertProject",
+            Self::ControlUpsertProjectSecret => "ControlService/UpsertProjectSecret",
+            Self::ControlSaveProjectSecret => "ControlService/SaveProjectSecret",
+            Self::ControlListProjectSecrets => "ControlService/ListProjectSecrets",
+            Self::ControlDeleteProjectSecret => "ControlService/DeleteProjectSecret",
+            Self::ControlListRuns => "ControlService/ListRuns",
+            Self::ControlGetRun => "ControlService/GetRun",
+            Self::ControlTriggerRun => "ControlService/TriggerRun",
+            Self::ControlCancelRun => "ControlService/CancelRun",
+            Self::ControlRerunRun => "ControlService/RerunRun",
+            Self::ControlRerunJob => "ControlService/RerunJob",
+            Self::ControlWatchRun => "ControlService/WatchRun",
+            Self::ControlGetJobTestTimings => "ControlService/GetJobTestTimings",
+            Self::ControlStreamJobLogs => "ControlService/StreamJobLogs",
+            Self::ControlGetProjectPerformance => "ControlService/GetProjectPerformance",
+            Self::ControlListInsights => "ControlService/ListInsights",
+            Self::ControlCreateInsight => "ControlService/CreateInsight",
+            Self::ControlSweepInsights => "ControlService/SweepInsights",
+            Self::ControlHandoffInsight => "ControlService/HandoffInsight",
+            Self::ControlDismissInsight => "ControlService/DismissInsight",
+            Self::ProjectsUpsertDomainProject => "ProjectsService/UpsertDomainProject",
+            Self::ProjectsSyncProjectConfig => "ProjectsService/SyncProjectConfig",
+            Self::ProjectsListDomainProjects => "ProjectsService/ListDomainProjects",
+            Self::ProjectsGetProject => "ProjectsService/GetProject",
+            Self::ProjectsSetProjectEnabled => "ProjectsService/SetProjectEnabled",
+            Self::ProjectsSetTargetEnabled => "ProjectsService/SetTargetEnabled",
+            Self::RunsTriggerRun => "RunsService/TriggerRun",
+            Self::RunsCancelRun => "RunsService/CancelRun",
+            Self::RunsListRuns => "RunsService/ListRuns",
+            Self::RunsGetRun => "RunsService/GetRun",
+            Self::RunsListArtifacts => "RunsService/ListArtifacts",
+            Self::RunsAcknowledgeCrash => "RunsService/AcknowledgeCrash",
+            Self::RunsGetArtifactPayload => "RunsService/GetArtifactPayload",
+            Self::RunsGetRunFuzzSummary => "RunsService/GetRunFuzzSummary",
+            Self::RunsGetProjectFuzzing => "RunsService/GetProjectFuzzing",
+            Self::RunsGetCrashReport => "RunsService/GetCrashReport",
+            Self::RunsListMutationJobs => "RunsService/ListMutationJobs",
+            Self::RunsGetMutationReport => "RunsService/GetMutationReport",
+        }
+    }
+
+    #[must_use]
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::GrantPermission => "/garimpo.admin.v1.AdminService/GrantPermission",
+            Self::RevokePermission => "/garimpo.admin.v1.AdminService/RevokePermission",
+            Self::ListPermissions => "/garimpo.admin.v1.AdminService/ListPermissions",
+            Self::SetCronEnabled => "/garimpo.admin.v1.AdminService/SetCronEnabled",
+            Self::ListCrons => "/garimpo.admin.v1.AdminService/ListCrons",
+            Self::ControlCreatePairingToken => "/garimpo.v1.ControlService/CreatePairingToken",
+            Self::ControlListWorkers => "/garimpo.v1.ControlService/ListWorkers",
+            Self::ControlUpdateWorker => "/garimpo.v1.ControlService/UpdateWorker",
+            Self::ControlRevokeWorker => "/garimpo.v1.ControlService/RevokeWorker",
+            Self::ControlListProjects => "/garimpo.v1.ControlService/ListProjects",
+            Self::ControlListUndeclaredRepos => "/garimpo.v1.ControlService/ListUndeclaredRepos",
+            Self::ControlUpsertProject => "/garimpo.v1.ControlService/UpsertProject",
+            Self::ControlUpsertProjectSecret => "/garimpo.v1.ControlService/UpsertProjectSecret",
+            Self::ControlSaveProjectSecret => "/garimpo.v1.ControlService/SaveProjectSecret",
+            Self::ControlListProjectSecrets => "/garimpo.v1.ControlService/ListProjectSecrets",
+            Self::ControlDeleteProjectSecret => "/garimpo.v1.ControlService/DeleteProjectSecret",
+            Self::ControlListRuns => "/garimpo.v1.ControlService/ListRuns",
+            Self::ControlGetRun => "/garimpo.v1.ControlService/GetRun",
+            Self::ControlTriggerRun => "/garimpo.v1.ControlService/TriggerRun",
+            Self::ControlCancelRun => "/garimpo.v1.ControlService/CancelRun",
+            Self::ControlRerunRun => "/garimpo.v1.ControlService/RerunRun",
+            Self::ControlRerunJob => "/garimpo.v1.ControlService/RerunJob",
+            Self::ControlWatchRun => "/garimpo.v1.ControlService/WatchRun",
+            Self::ControlGetJobTestTimings => "/garimpo.v1.ControlService/GetJobTestTimings",
+            Self::ControlStreamJobLogs => "/garimpo.v1.ControlService/StreamJobLogs",
+            Self::ControlGetProjectPerformance => {
+                "/garimpo.v1.ControlService/GetProjectPerformance"
+            },
+            Self::ControlListInsights => "/garimpo.v1.ControlService/ListInsights",
+            Self::ControlCreateInsight => "/garimpo.v1.ControlService/CreateInsight",
+            Self::ControlSweepInsights => "/garimpo.v1.ControlService/SweepInsights",
+            Self::ControlHandoffInsight => "/garimpo.v1.ControlService/HandoffInsight",
+            Self::ControlDismissInsight => "/garimpo.v1.ControlService/DismissInsight",
+            Self::ProjectsUpsertDomainProject => "/garimpo.v1.ProjectsService/UpsertDomainProject",
+            Self::ProjectsSyncProjectConfig => "/garimpo.v1.ProjectsService/SyncProjectConfig",
+            Self::ProjectsListDomainProjects => "/garimpo.v1.ProjectsService/ListDomainProjects",
+            Self::ProjectsGetProject => "/garimpo.v1.ProjectsService/GetProject",
+            Self::ProjectsSetProjectEnabled => "/garimpo.v1.ProjectsService/SetProjectEnabled",
+            Self::ProjectsSetTargetEnabled => "/garimpo.v1.ProjectsService/SetTargetEnabled",
+            Self::RunsTriggerRun => "/garimpo.v1.RunsService/TriggerRun",
+            Self::RunsCancelRun => "/garimpo.v1.RunsService/CancelRun",
+            Self::RunsListRuns => "/garimpo.v1.RunsService/ListRuns",
+            Self::RunsGetRun => "/garimpo.v1.RunsService/GetRun",
+            Self::RunsListArtifacts => "/garimpo.v1.RunsService/ListArtifacts",
+            Self::RunsAcknowledgeCrash => "/garimpo.v1.RunsService/AcknowledgeCrash",
+            Self::RunsGetArtifactPayload => "/garimpo.v1.RunsService/GetArtifactPayload",
+            Self::RunsGetRunFuzzSummary => "/garimpo.v1.RunsService/GetRunFuzzSummary",
+            Self::RunsGetProjectFuzzing => "/garimpo.v1.RunsService/GetProjectFuzzing",
+            Self::RunsGetCrashReport => "/garimpo.v1.RunsService/GetCrashReport",
+            Self::RunsListMutationJobs => "/garimpo.v1.RunsService/ListMutationJobs",
+            Self::RunsGetMutationReport => "/garimpo.v1.RunsService/GetMutationReport",
         }
     }
 
@@ -64,11 +253,16 @@ impl PermissionMethod {
     pub fn named(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|method| method.name() == name)
     }
+
+    #[must_use]
+    pub fn from_path(path: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|method| method.path() == path)
+    }
 }
 
 impl std::fmt::Display for PermissionMethod {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "/{}/{}", crate::queries::admin_logs::SERVICE, self.name())
+        formatter.write_str(self.path())
     }
 }
 
@@ -92,8 +286,7 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::AdminPermissionMetho
             diesel::deserialize::FromSql::<diesel::sql_types::Text, diesel::pg::Pg>::from_sql(
                 bytes,
             )?;
-        let name = crate::queries::admin_logs::Method::name_of_path(&path);
-        let found = name.and_then(Self::named);
+        let found = Self::from_path(&path);
         found.ok_or_else(|| format!("{path}: the path of a permissioned RPC").into())
     }
 }

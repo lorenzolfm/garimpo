@@ -399,8 +399,17 @@ describe("insight creation", () => {
       thresholdPercent: "0.01",
       githubIssueNumber: "#142",
     });
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
     const submit = () =>
       actions.createInsight({
+        locals,
         request: new Request("http://localhost/performance?/createInsight", {
           method: "POST",
           body: fields,
@@ -1063,11 +1072,19 @@ describe("project observability route and layout", () => {
       },
     );
 
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
     /** @type {string[]} */
     const deps = [];
     const result = await load({
       params: { slug: "garimpo" },
-      locals: { session: null },
+      locals,
       parent: async () => ({ project: { id: "42", slug: "garimpo" } }),
       url: new URL("http://localhost/projects/garimpo/observability?days=14&check=clippy"),
       depends: (/** @type {string} */ key) => deps.push(key),
@@ -1078,7 +1095,7 @@ describe("project observability route and layout", () => {
     assert.equal(capturedRequest.projectId, 42n);
     assert.equal(capturedRequest.windowDays, 14);
     assert.equal(result.pageTitle, "garimpo · Observability");
-    assert.equal(result.canManage, false);
+    assert.equal(result.canManage, true);
     assert.equal(result.observability, null);
     assert.deepEqual(result.probes, []);
     assert.equal(result.windowDays, 14);
@@ -1100,7 +1117,7 @@ describe("project observability route and layout", () => {
 
     const errResult = await load({
       params: { slug: "garimpo" },
-      locals: { session: null },
+      locals,
       parent: async () => ({ project: { id: "42", slug: "garimpo" } }),
       url: new URL("http://localhost/projects/garimpo/observability?days=7"),
       depends: () => {},
@@ -1129,13 +1146,23 @@ describe("project observability route and layout", () => {
       thresholdPercent: "0.01",
     });
 
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
     const perfInvalid = await perfServer.actions.createInsight({
+      locals,
       request: new Request("http://localhost/performance?/createInsight", {
         method: "POST",
         body: invalidFields,
       }),
     });
     const obsInvalid = await obsServer.actions.createInsight({
+      locals,
       params: { slug: "garimpo" },
       request: new Request("http://localhost/projects/garimpo/observability?/createInsight", {
         method: "POST",
@@ -1166,12 +1193,14 @@ describe("project observability route and layout", () => {
     });
 
     const perfErr = await perfServer.actions.createInsight({
+      locals,
       request: new Request("http://localhost/performance?/createInsight", {
         method: "POST",
         body: validFields,
       }),
     });
     const obsErr = await obsServer.actions.createInsight({
+      locals,
       params: { slug: "garimpo" },
       request: new Request("http://localhost/projects/garimpo/observability?/createInsight", {
         method: "POST",
@@ -1203,8 +1232,17 @@ describe("project observability route and layout", () => {
         reply({ code: 3, details: "invalid insight target" });
       },
     );
+    const locals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "01955555-5555-7555-8555-555555555555",
+        totpEnabled: false,
+      },
+    };
     const submit = (/** @type {Record<string, string>} */ project) =>
       actions.createInsight({
+        locals,
         params: { slug: "garimpo" },
         request: new Request("http://localhost/projects/garimpo/observability?/createInsight", {
           method: "POST",

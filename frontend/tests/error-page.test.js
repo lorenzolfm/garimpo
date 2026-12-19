@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer as createHttpServer } from "node:http";
 import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { createServer, isRunnableDevEnvironment } from "vite";
 
 // Every page sits behind admin sign-in, so the shell renders only for a session the admin
 // service accepts. A stand-in AdminService answers WhoAmI for this token and no other call.
@@ -116,7 +116,15 @@ describe("error page", () => {
     assert.doesNotMatch(body, /Error reference:/);
   });
 
-  it("renders an unhandled 500 with a logged errorId and hides internal details", async () => {
+  it("renders an unhandled 500 with a logged errorId and hides internal details", async (t) => {
+    const ssr = vite.environments.ssr;
+    assert.ok(isRunnableDevEnvironment(ssr));
+    const { EndpointConfigError, control } = await ssr.runner.import("/src/lib/server/grpc.ts");
+    t.mock.method(control(), "getRun", () => {
+      throw new EndpointConfigError(
+        "GARIMPO_ADMIN_GRPC_URL must be a gRPC target: http://invalid-grpc-target",
+      );
+    });
     /** @type {unknown[][]} */
     const logged = [];
     const originalConsoleError = console.error;
@@ -130,7 +138,7 @@ describe("error page", () => {
       assert.match(body, /<h1 id="error-heading"[^>]*>\s*Something went wrong\s*<\/h1>/);
       assert.match(body, /<a href="\/"[^>]*>\s*Back to Overview\s*<\/a>/);
       assert.match(body, /<button[^>]*type="button"[^>]*>\s*Try again\s*<\/button>/);
-      assert.doesNotMatch(body, /GARIMPO_GRPC_URL/);
+      assert.doesNotMatch(body, /GARIMPO_ADMIN_GRPC_URL/);
       assert.doesNotMatch(body, /invalid-grpc-target/);
 
       const referenceMatch = body.match(/Error reference:\s*<span[^>]*>([0-9a-f]{8})<\/span>/);

@@ -1,3 +1,4 @@
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
   MANUAL_JOB_NAME,
   PROJECTS_LIMIT,
@@ -24,7 +25,14 @@ import {
 } from "$lib/projects";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import type { RunView } from "$lib/runs";
-import { control, describeGrpcError, grpcStatusToHttp, invariant, unary } from "$lib/server/grpc";
+import {
+  authMetadata,
+  control,
+  describeGrpcError,
+  grpcStatusToHttp,
+  invariant,
+  unary,
+} from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
@@ -59,9 +67,9 @@ type UndeclaredState =
   | { kind: "listed"; repos: UndeclaredRepoView[] }
   | { kind: "error"; problem: string };
 
-async function loadUndeclaredState(): Promise<UndeclaredState> {
+async function loadUndeclaredState(sessionToken: string): Promise<UndeclaredState> {
   try {
-    const response = await listUndeclaredRepos();
+    const response = await listUndeclaredRepos(sessionToken);
     const outcome = response.outcome;
     switch (outcome.oneofKind) {
       case "notConfigured":
@@ -100,10 +108,15 @@ type RecentRunsResult =
   | { readonly ok: true; readonly runs: readonly RunView[] }
   | { readonly ok: false; readonly problem: string };
 
-async function loadRecentRuns(): Promise<RecentRunsResult> {
+async function loadRecentRuns(sessionToken: string): Promise<RecentRunsResult> {
   try {
     const client = control();
-    const response = await unary(client, client.listRuns, { limit: RUNS_FETCH_MAX });
+    const response = await unary(
+      client,
+      client.listRuns,
+      { limit: RUNS_FETCH_MAX },
+      { metadata: authMetadata(sessionToken) },
+    );
     invariant(
       response.runs.length <= RUNS_FETCH_MAX,
       `ListRuns returned ${response.runs.length} runs for limit ${RUNS_FETCH_MAX}`,
@@ -126,10 +139,11 @@ async function loadRecentRuns(): Promise<RecentRunsResult> {
   }
 }
 
-export const load: PageServerLoad = async ({ depends, url }) => {
+export const load: PageServerLoad = async ({ depends, locals, url }) => {
+  const session = requireAuthenticatedSession(locals);
   depends("garimpo:projects");
-  const undeclaredState = loadUndeclaredState();
-  const recentRunsPromise = loadRecentRuns();
+  const undeclaredState = loadUndeclaredState(session.token);
+  const recentRunsPromise = loadRecentRuns(session.token);
 
   let projects: {
     id: string;
@@ -151,7 +165,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   }[] = [];
   let problem: string | null = null;
   try {
-    const listed = await listProjects();
+    const listed = await listProjects(session.token);
     invariant(
       listed.length <= PROJECTS_LIMIT,
       `ListProjects returned ${listed.length} projects for limit ${PROJECTS_LIMIT}`,
@@ -251,7 +265,8 @@ function text(form: FormData, name: string): string {
 }
 
 export const actions: Actions = {
-  run: async ({ request }) => {
+  run: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const projectId = parseId(text(form, "projectId"));
     if (projectId === null) {
@@ -273,7 +288,7 @@ export const actions: Actions = {
     const pasted = submission.values.sha.trim();
     let projects;
     try {
-      projects = await listProjects();
+      projects = await listProjects(session.token);
     } catch (caught) {
       console.error("ListProjects before TriggerRun failed:", caught);
       return runFail(502, submission, grpcProblem(caught));
@@ -312,24 +327,29 @@ export const actions: Actions = {
     let runId: string;
     try {
       const client = control();
-      const response = await unary(client, client.triggerRun, {
-        projectId,
-        trigger: { oneofKind: "manual", manual: {} },
-        refName: `refs/heads/${branch}`,
-        headSha,
-        actor: runActor(),
-        jobs: [
-          {
-            name: MANUAL_JOB_NAME,
-            kind: { kind: { oneofKind: "nixEval", nixEval: {} } },
-            dependsOn: [],
-            requiredArch: { arch: { oneofKind: "x8664", x8664: {} } },
-            requiredLabels: project.defaultLabels,
-            specJson: "{}",
-            maxAttempts: 1,
-          },
-        ],
-      });
+      const response = await unary(
+        client,
+        client.triggerRun,
+        {
+          projectId,
+          trigger: { oneofKind: "manual", manual: {} },
+          refName: `refs/heads/${branch}`,
+          headSha,
+          actor: runActor(),
+          jobs: [
+            {
+              name: MANUAL_JOB_NAME,
+              kind: { kind: { oneofKind: "nixEval", nixEval: {} } },
+              dependsOn: [],
+              requiredArch: { arch: { oneofKind: "x8664", x8664: {} } },
+              requiredLabels: project.defaultLabels,
+              specJson: "{}",
+              maxAttempts: 1,
+            },
+          ],
+        },
+        { metadata: authMetadata(session.token) },
+      );
       if (response.run === undefined) {
         console.error("TriggerRun returned no run in response");
         return runFail(
@@ -347,7 +367,8 @@ export const actions: Actions = {
     redirect(303, `/runs/${runId}`);
   },
 
-  upsert: async ({ request }) => {
+  upsert: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const slug = text(form, "slug").trim();
     const owner = text(form, "owner").trim();
@@ -440,7 +461,7 @@ export const actions: Actions = {
       }
     } else {
       try {
-        const existing = await listProjects();
+        const existing = await listProjects(session.token);
         const ownerLower = owner.toLowerCase();
         const repoLower = repo.toLowerCase();
         const match = existing.find(
@@ -465,29 +486,34 @@ export const actions: Actions = {
     }
     try {
       const client = control();
-      await unary(client, client.upsertProject, {
-        slug,
-        githubOwner: owner,
-        githubRepo: repo,
-        githubRepoId: repoId,
-        installationId,
-        visibility: isPrivate
-          ? { oneofKind: "private", private: {} }
-          : { oneofKind: "public", public: {} },
-        trustPolicy: {
-          oneofKind: "trustedAuthorsOnly",
-          trustedAuthorsOnly: { trustedAuthors: [owner], allowForks: false },
+      await unary(
+        client,
+        client.upsertProject,
+        {
+          slug,
+          githubOwner: owner,
+          githubRepo: repo,
+          githubRepoId: repoId,
+          installationId,
+          visibility: isPrivate
+            ? { oneofKind: "private", private: {} }
+            : { oneofKind: "public", public: {} },
+          trustPolicy: {
+            oneofKind: "trustedAuthorsOnly",
+            trustedAuthorsOnly: { trustedAuthors: [owner], allowForks: false },
+          },
+          defaultLabels: [],
+          enabled: true,
+          createOnly: values.createOnly,
+          mode: form.has("mode")
+            ? mode === "shadow"
+              ? ProjectMode.SHADOW
+              : ProjectMode.GATE
+            : undefined,
+          defaultBranch,
         },
-        defaultLabels: [],
-        enabled: true,
-        createOnly: values.createOnly,
-        mode: form.has("mode")
-          ? mode === "shadow"
-            ? ProjectMode.SHADOW
-            : ProjectMode.GATE
-          : undefined,
-        defaultBranch,
-      });
+        { metadata: authMetadata(session.token) },
+      );
     } catch (caught) {
       const error = describeGrpcError(caught, { service: "control" });
       return upsertFail(grpcStatusToHttp(error.code), values, error.message);

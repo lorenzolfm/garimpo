@@ -93,7 +93,7 @@ pub(crate) async fn sign_in(
     client.sign_in(request).await.map(tonic::Response::into_inner)
 }
 
-fn shown<'text>(stdout: &'text str, label: &str) -> &'text str {
+pub(crate) fn shown<'text>(stdout: &'text str, label: &str) -> &'text str {
     let prefix = format!("{label}: ");
     let mut lines = stdout.lines().filter_map(|line| line.strip_prefix(&prefix));
     let value = lines.next().unwrap_or_else(|| panic!("no {label} in {stdout:?}"));
@@ -347,13 +347,17 @@ async fn admin_remove_passkeys_clears_the_admin_s_live_passkeys_on_this_host() {
     }
 }
 
-const CHANGED_PASSWORD: &str = "the-changed-password-of-an-admin";
+pub(crate) const CHANGED_PASSWORD: &str = "the-changed-password-of-an-admin";
 
 const SET_CRON_ENABLED: &str = "/garimpo.admin.v1.AdminService/SetCronEnabled";
 
 const ENROLMENTS: &str = "expire-totp-enrolments";
 
-async fn token_after_password_change(client: &mut AdminClient, email: &str, made: &str) -> String {
+pub(crate) async fn token_after_password_change(
+    client: &mut AdminClient,
+    email: &str,
+    made: &str,
+) -> String {
     let token = sign_in(client, email, shown(made, "password")).await.unwrap().session_token;
     let change = crate::admin_proto::ChangePasswordRequest {
         current_password: shown(made, "password").to_owned(),

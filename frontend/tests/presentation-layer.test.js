@@ -29,6 +29,7 @@ before(async () => {
   delete process.env.GARIMPO_RUN_ACTOR;
   process.env.GARIMPO_GITHUB_TOKEN = "test-token";
   process.env.GARIMPO_GRPC_URL = "127.0.0.1:50051";
+  process.env.GARIMPO_ADMIN_GRPC_URL = "127.0.0.1:50052";
   vite = await createServer({
     logLevel: "error",
     server: { middlewareMode: true, hmr: false },
@@ -216,6 +217,7 @@ describe("project installation selection", () => {
     });
     const submit = () =>
       actions.upsert({
+        locals: { session: { token: "test-session", username: "admin", userId: "1" } },
         request: new Request("http://localhost/projects", { method: "POST", body: fields }),
       });
     const transfer = await submit();

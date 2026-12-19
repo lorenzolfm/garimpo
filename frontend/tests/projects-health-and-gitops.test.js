@@ -249,7 +249,9 @@ describe("projects page server loader with ListRuns", () => {
   let loaderVite;
   /** @type {string | undefined} */
   let previousGrpcUrl;
-  /** @type {(event: { depends?: (dep: string) => void; url: URL }) => Promise<any>} */
+  /**
+   * @type {(event: { depends?: (dep: string) => void; locals: unknown; url: URL }) => Promise<any>}
+   */
   let loadProjectsPage;
   /** @type {(req: { limit: number }, cb: import("@grpc/grpc-js").sendUnaryData<Buffer>) => void} */
   let handleListRuns = (_req, cb) => cb({ code: grpcStatus.UNIMPLEMENTED, details: "unset" });
@@ -372,8 +374,8 @@ describe("projects page server loader with ListRuns", () => {
         error ? reject(error) : resolve(bound),
       ),
     );
-    previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
-    process.env.GARIMPO_GRPC_URL = `127.0.0.1:${port}`;
+    previousGrpcUrl = process.env.GARIMPO_ADMIN_GRPC_URL;
+    process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
 
     loaderVite = await createServer({
       logLevel: "error",
@@ -387,9 +389,9 @@ describe("projects page server loader with ListRuns", () => {
 
   after(async () => {
     if (previousGrpcUrl === undefined) {
-      delete process.env.GARIMPO_GRPC_URL;
+      delete process.env.GARIMPO_ADMIN_GRPC_URL;
     } else {
-      process.env.GARIMPO_GRPC_URL = previousGrpcUrl;
+      process.env.GARIMPO_ADMIN_GRPC_URL = previousGrpcUrl;
     }
     await loaderVite.close();
     controlService.forceShutdown();
@@ -457,10 +459,18 @@ describe("projects page server loader with ListRuns", () => {
       callback(null, Buffer.from(payload));
     };
 
+    const authLocals = {
+      session: {
+        status: "authenticated",
+        token: "test-session-token",
+        publicId: "admin-1",
+      },
+    };
     const data = await loadProjectsPage({
       depends: (dep) => {
         registeredDeps.push(dep);
       },
+      locals: authLocals,
       url: new URL("http://localhost/projects"),
     });
     await data.undeclaredState;
@@ -491,6 +501,13 @@ describe("projects page server loader with ListRuns", () => {
 
     const data = await loadProjectsPage({
       depends: () => {},
+      locals: {
+        session: {
+          status: "authenticated",
+          token: "test-session-token",
+          publicId: "admin-1",
+        },
+      },
       url: new URL("http://localhost/projects"),
     });
     await data.undeclaredState;
@@ -524,6 +541,13 @@ describe("projects page server loader with ListRuns", () => {
 
     const data = await loadProjectsPage({
       depends: () => {},
+      locals: {
+        session: {
+          status: "authenticated",
+          token: "test-session-token",
+          publicId: "admin-1",
+        },
+      },
       url: new URL("http://localhost/projects"),
     });
     await data.undeclaredState;

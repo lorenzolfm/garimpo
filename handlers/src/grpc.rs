@@ -48,24 +48,11 @@ fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
 
 #[must_use]
 pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
-    let timings = features::nextest::Reports::new(state.database.clone());
-    let worker = crate::grpc::ci::WorkerGrpc::new(state.clone(), timings.clone());
-    let control = crate::grpc::ci::ControlGrpc::new(state.clone(), timings);
-    let projects = crate::grpc::domain::Projects { state: state.clone() };
-    let runs = crate::grpc::domain::Runs { state: state.clone() };
+    let worker = crate::grpc::ci::WorkerGrpc::new(state.clone(), state.test_timings.clone());
     let schedules = crate::grpc::schedules::Schedules { state: state.clone() };
     let sentinel = crate::grpc::sentinel::Sentinel { state: state.clone() };
     let observability = crate::grpc::observability::Observability { state };
-    crate::grpc::whole::public::routes(
-        Ci,
-        control,
-        worker,
-        projects,
-        runs,
-        schedules,
-        sentinel,
-        observability,
-    )
+    crate::grpc::whole::public::routes(Ci, worker, schedules, sentinel, observability)
 }
 
 #[cfg(test)]

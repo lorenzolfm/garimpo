@@ -12,6 +12,7 @@ import {
   type StitchInsightView,
   type SweepInsightsResult,
 } from "$lib/insights";
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
   dismissInsight,
   grpcCode,
@@ -76,7 +77,8 @@ function grpcHttpStatus(caught: unknown): number {
   return 502;
 }
 
-export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPageData> => {
+export const load: PageServerLoad = async ({ locals, url, depends }): Promise<InsightsPageData> => {
+  const session = requireAuthenticatedSession(locals);
   depends("garimpo:insights");
   const selectedSignal = parseSignalFilter(url.searchParams.get("signal"));
   const selectedStage = parseStageFilter(url.searchParams.get("stage"));
@@ -85,7 +87,7 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
 
   let rawProjects;
   try {
-    rawProjects = await listProjects();
+    rawProjects = await listProjects(session.token);
   } catch (caught) {
     console.error("ListProjects failed on /insights:", caught);
     return {
@@ -127,7 +129,7 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
   }
 
   try {
-    const allInsights = await listInsights({
+    const allInsights = await listInsights(session.token, {
       projectId: selectedProject?.id,
       includeDismissed: showDismissed,
       focusId: parseId(url.searchParams.get("focus")) ?? undefined,
@@ -169,7 +171,8 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
 };
 
 export const actions: Actions = {
-  sweep: async ({ request }) => {
+  sweep: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const rawProjectId = fieldText(form, "projectId");
     const projectId = rawProjectId.length > 0 ? parseId(rawProjectId) : undefined;
@@ -177,7 +180,7 @@ export const actions: Actions = {
       return fail(400, { action: "sweep" as const, problem: "Invalid project id." });
     }
     try {
-      const summary = await sweepInsights({ projectId: projectId ?? undefined });
+      const summary = await sweepInsights(session.token, { projectId: projectId ?? undefined });
       return { action: "sweep" as const, summary };
     } catch (caught) {
       console.error("SweepInsights failed:", caught);
@@ -188,7 +191,8 @@ export const actions: Actions = {
     }
   },
 
-  handoff: async ({ request }) => {
+  handoff: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const rawInsightId = fieldText(form, "insightId");
     const insightId = parseId(rawInsightId);
@@ -208,7 +212,7 @@ export const actions: Actions = {
       optionIndex = parsed;
     }
     try {
-      const result = await handoffInsight({ insightId, optionIndex });
+      const result = await handoffInsight(session.token, { insightId, optionIndex });
       return {
         action: "handoff" as const,
         insightId: rawInsightId,
@@ -224,7 +228,8 @@ export const actions: Actions = {
     }
   },
 
-  dismiss: async ({ request }) => {
+  dismiss: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const form = await request.formData();
     const rawInsightId = fieldText(form, "insightId");
     const insightId = parseId(rawInsightId);
@@ -232,7 +237,7 @@ export const actions: Actions = {
       return fail(400, { action: "dismiss" as const, problem: "Invalid insight id." });
     }
     try {
-      await dismissInsight(insightId);
+      await dismissInsight(session.token, insightId);
       return { action: "dismiss" as const, insightId: rawInsightId };
     } catch (caught) {
       console.error("DismissInsight failed:", caught);

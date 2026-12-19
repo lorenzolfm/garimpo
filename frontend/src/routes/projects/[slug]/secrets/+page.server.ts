@@ -22,6 +22,7 @@ import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
 async function resolveProjectIdBySlug(
+  token: string,
   slug: string,
   expectedId: string,
 ): Promise<{ ok: true; projectId: bigint } | { ok: false; status: number; problem: string }> {
@@ -29,7 +30,7 @@ async function resolveProjectIdBySlug(
     return { ok: false, status: 404, problem: "Project not found." };
   }
   try {
-    const projectId = await getProjectIdBySlug(slug);
+    const projectId = await getProjectIdBySlug(token, slug);
     if (projectId.toString() !== expectedId) {
       return { ok: false, status: 409, problem: "Project changed. Reload before continuing." };
     }
@@ -113,7 +114,7 @@ export const actions: Actions = {
     if (!valueCheck.ok) {
       return fail(400, { ...draft, problem: valueCheck.error });
     }
-    const resolved = await resolveProjectIdBySlug(params.slug, projectId);
+    const resolved = await resolveProjectIdBySlug(session.token, params.slug, projectId);
     if (!resolved.ok) {
       return fail(resolved.status, { intent: "error" as const, problem: resolved.problem });
     }
@@ -170,7 +171,11 @@ export const actions: Actions = {
       });
     }
 
-    const resolved = await resolveProjectIdBySlug(params.slug, readFormString(form, "projectId"));
+    const resolved = await resolveProjectIdBySlug(
+      session.token,
+      params.slug,
+      readFormString(form, "projectId"),
+    );
     if (!resolved.ok) {
       return fail(resolved.status, {
         intent: "error" as const,

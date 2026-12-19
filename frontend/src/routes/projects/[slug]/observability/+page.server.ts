@@ -61,6 +61,7 @@ export type ProjectObservabilityState =
     };
 
 export const load: PageServerLoad = async ({ params, parent, locals, url, depends }) => {
+  const session = requireAuthenticatedSession(locals);
   const slug = params.slug;
   if (!isValidProjectSlug(slug)) {
     error(404, "No such project.");
@@ -72,6 +73,7 @@ export const load: PageServerLoad = async ({ params, parent, locals, url, depend
 
   const observabilityPromise = getProjectObservabilityBySlug(slug);
   const performancePromise: Promise<ProjectObservabilityState> = getProjectPerformance(
+    session.token,
     BigInt(project.id),
     windowDays,
   )
@@ -138,8 +140,10 @@ function parseSeverity(raw: string): ProjectProbeSeverityName | null {
 }
 
 export const actions: Actions = {
-  createInsight: async ({ request, params }) =>
-    handleCreateInsightAction(request, { pinnedProjectSlug: params.slug }),
+  createInsight: async ({ locals, request, params }) => {
+    const session = requireAuthenticatedSession(locals);
+    return handleCreateInsightAction(session.token, request, { pinnedProjectSlug: params.slug });
+  },
 
   saveScope: async (event) => {
     const session = requireAuthenticatedSession(event.locals);

@@ -1,7 +1,7 @@
 import type { ListMutationJobsRequest } from "$lib/proto/garimpo/v1/runs";
 import { JobState } from "$lib/proto/garimpo/v1/types";
 import { isValidMutationShardCount } from "$lib/schedule";
-import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
+import { authMetadata, InvalidResponseError, runs, unary } from "$lib/server/grpc";
 
 const REPORTS_PER_PAGE = 4;
 
@@ -26,9 +26,14 @@ function validateJobShard(
   return { shardIndex: index, shardCount: count };
 }
 
-export async function mutationReports(scope: ListMutationJobsRequest["scope"], url: URL) {
+export async function mutationReports(
+  scope: ListMutationJobsRequest["scope"],
+  url: URL,
+  sessionToken: string,
+) {
   const client = runs();
-  const { jobs } = await unary(client, client.listMutationJobs, { scope });
+  const metadata = authMetadata(sessionToken);
+  const { jobs } = await unary(client, client.listMutationJobs, { scope }, { metadata });
   const requested = Number(url.searchParams.get("offset"));
   const selected = url.searchParams.get("mutants");
   const index = jobs.findIndex((job) => job.jobId.toString() === selected);
@@ -54,10 +59,15 @@ export async function mutationReports(scope: ListMutationJobsRequest["scope"], u
       reports.push({ ...summary, details: undefined });
       continue;
     }
-    const details = await unary(client, client.getMutationReport, {
-      jobId: job.jobId,
-      offset,
-    }).catch((caught) => {
+    const details = await unary(
+      client,
+      client.getMutationReport,
+      {
+        jobId: job.jobId,
+        offset,
+      },
+      { metadata },
+    ).catch((caught) => {
       console.error("GetMutationReport failed", jobId, caught);
       return null;
     });

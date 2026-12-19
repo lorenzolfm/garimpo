@@ -60,17 +60,6 @@ impl ControlGrpc {
         Self { state, timings }
     }
 
-    async fn require_secret_admin(
-        &self,
-        metadata: &tonic::metadata::MetadataMap,
-    ) -> Result<(), tonic::Status> {
-        let bearer = extract_bearer_token(metadata)?;
-        let token = features::admin_sessions::Token::from_text(bearer)
-            .map_err(|_| tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))?;
-        crate::grpc::admin::full_session(&self.state.database, &token).await?;
-        Ok(())
-    }
-
     async fn write_project_secret(
         &self,
         request: crate::grpc::whole::public::UpsertProjectSecretRequest,
@@ -2340,9 +2329,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const LIST_UNDECLARED_REPOS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const UPSERT_PROJECT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const UPSERT_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const SAVE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const LIST_PROJECT_SECRETS_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const DELETE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const SAVE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_PROJECT_SECRETS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const DELETE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -2722,7 +2711,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::SaveProjectSecretRequest>,
     ) -> Result<tonic::Response<crate::proto::SaveProjectSecretResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let write = match request.mode {
             crate::grpc::whole::public::save_project_secret_request::Mode::Create(()) => {
@@ -2744,7 +2732,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::ListProjectSecretsRequest>,
     ) -> Result<tonic::Response<crate::proto::ListProjectSecretsResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
@@ -2773,7 +2760,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::DeleteProjectSecretRequest>,
     ) -> Result<tonic::Response<crate::proto::DeleteProjectSecretResponse>, tonic::Status> {
-        self.require_secret_admin(request.metadata()).await?;
         let request = request.into_inner();
         let project_id = database::types::ProjectId::try_from(request.project_id)
             .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;

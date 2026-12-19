@@ -118,11 +118,8 @@ async fn serves_on_each_socket_until_sigterm() {
     assert_eq!(
         services,
         [
-            "garimpo.v1.ControlService",
             "garimpo.v1.GarimpoService",
             "garimpo.v1.ObservabilityService",
-            "garimpo.v1.ProjectsService",
-            "garimpo.v1.RunsService",
             "garimpo.v1.SchedulesService",
             "garimpo.v1.SentinelService",
             "garimpo.v1.WorkerService",
@@ -153,6 +150,9 @@ async fn serves_on_each_socket_until_sigterm() {
         services,
         [
             "garimpo.admin.v1.AdminService",
+            "garimpo.v1.ControlService",
+            "garimpo.v1.ProjectsService",
+            "garimpo.v1.RunsService",
             "grpc.health.v1.Health",
             "grpc.reflection.v1.ServerReflection",
         ],

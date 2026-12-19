@@ -913,6 +913,23 @@ describe("Run stream recovery", () => {
     await Promise.all([first.close(), second.close()]);
   });
 
+  it("isolates brokers across distinct scope keys while multiplexing within a scope", async () => {
+    const registry = new brokerMod.RunBrokerRegistry({ pingMs: 0 });
+    const clientA = new MockControlClient();
+    const clientB = new MockControlClient();
+    const url = "http://localhost/runs/1/events";
+    const subA1 = new SseCollector(registry.openEventStream(1n, new Request(url), clientA, "a"));
+    const subA2 = new SseCollector(registry.openEventStream(1n, new Request(url), clientA, "a"));
+    const subB = new SseCollector(registry.openEventStream(1n, new Request(url), clientB, "b"));
+    assert.equal(registry.brokerCount, 2);
+    assert.equal(registry.subscriberCount(1n, "a"), 2);
+    assert.equal(registry.subscriberCount(1n, "b"), 1);
+    assert.equal(clientA.watchCalls.length, 1);
+    assert.equal(clientB.watchCalls.length, 1);
+    await Promise.all([subA1.close(), subA2.close(), subB.close()]);
+    assert.equal(registry.brokerCount, 0);
+  });
+
   it("falls back to lastEventId query param when Last-Event-ID header is absent", async () => {
     const { first, logs, registry, client } = setup();
     logs.pushData({ chunk: makeChunk(7, 0) });

@@ -158,7 +158,7 @@ fn no_session() -> tonic::Status {
     tonic::Status::unauthenticated(NO_SESSION)
 }
 
-pub(super) async fn full_session(
+async fn full_session(
     database: &database::Pool,
     token: &features::admin_sessions::Token,
 ) -> Result<features::admin_sessions::FullSession, tonic::Status> {
@@ -1518,6 +1518,46 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ControlGate {
+    database: database::Pool,
+    error_floor: crate::grpc::admin::floor::ErrorFloor,
+}
+
+impl ControlGate {
+    pub(crate) async fn authorize(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        permission: features::admin_permissions::Permission,
+    ) -> Result<(), tonic::Status> {
+        let checked = async {
+            let token = metadata
+                .get("authorization")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|text| text.strip_prefix(BEARER))
+                .and_then(|token| features::admin_sessions::Token::from_text(token).ok())
+                .ok_or_else(no_session)?;
+            let check = database::within(
+                database::Budget::of(1),
+                features::admin_permissions::check(&self.database, &token, permission),
+            )
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+            match check {
+                features::admin_permissions::Check::Permitted => Ok(()),
+                features::admin_permissions::Check::Forbidden => {
+                    Err(tonic::Status::permission_denied(FORBIDDEN))
+                },
+                features::admin_permissions::Check::NoSession => Err(no_session()),
+                features::admin_permissions::Check::MustChangePassword => {
+                    Err(tonic::Status::permission_denied(MUST_CHANGE))
+                },
+            }
+        };
+        self.error_floor.hold_errors(Box::pin(checked)).await
+    }
+}
+
 #[must_use = "serve the admin routes with serve_with so in-flight audit logs finish"]
 pub struct AdminRoutes {
     routes: tonic::service::Routes,
@@ -1537,12 +1577,27 @@ impl AdminRoutes {
     }
 }
 
-pub fn routes<S: features::cron::Schedule + 'static>(state: AdminState<S>) -> AdminRoutes {
+pub fn routes<S: features::cron::Schedule + 'static>(
+    state: AdminState<S>,
+    app_state: crate::state::AppState,
+) -> AdminRoutes {
     let calls = tokio_util::task::TaskTracker::new();
+    let gate = ControlGate { database: state.database.clone(), error_floor: state.error_floor };
     let logged = Logged::<S, Handlers>::new(Admin(state), calls.clone());
     let admin = crate::proto::admin::admin_service_server::AdminServiceServer::new(logged)
         .max_decoding_message_size(features::admin_logs::BODY_BYTES_MAX);
-    AdminRoutes { routes: tonic::service::Routes::new(admin), calls }
+    let control =
+        crate::grpc::ci::ControlGrpc::new(app_state.clone(), app_state.test_timings.clone());
+    let projects = crate::grpc::domain::Projects { state: app_state.clone() };
+    let runs = crate::grpc::domain::Runs { state: app_state };
+    let routes = crate::grpc::whole::public::add_control_routes(
+        tonic::service::Routes::new(admin),
+        &gate,
+        control,
+        projects,
+        runs,
+    );
+    AdminRoutes { routes, calls }
 }
 
 #[cfg(test)]

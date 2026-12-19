@@ -377,6 +377,7 @@ fn bearer_request<T>(message: T, token: &str) -> tonic::Request<T> {
 struct CacheGrpcHarness {
     test_database: database::testing::TestDatabase,
     control: ControlClient,
+    admin_token: String,
     worker: WorkerClient,
     cache_router: Option<axum::Router>,
     client: tokio_postgres::Client,
@@ -436,7 +437,20 @@ impl CacheGrpcHarness {
             (None, None, None)
         };
 
+        let schedule =
+            std::sync::Arc::new(garimpo::cron::Schedule::new(garimpo::crons::CRONS).unwrap());
+        let admin_state = handlers::grpc::admin::AdminState {
+            database: pool.clone(),
+            cipher: std::sync::Arc::clone(&cipher),
+            indexes: std::sync::Arc::clone(&indexes),
+            hasher: std::sync::Arc::new(password::Hasher::new(std::num::NonZeroU8::MIN)),
+            error_floor: "1".parse().unwrap(),
+            trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
+            relying_party: std::sync::Arc::new(crate::testing::relying_party()),
+            schedule,
+        };
         let state = handlers::state::AppState {
+            test_timings: features::nextest::Reports::new(pool.clone()),
             database: pool,
             cipher,
             indexes,
@@ -454,11 +468,31 @@ impl CacheGrpcHarness {
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let admin_address = admin_listener.local_addr().unwrap();
         let mut tasks = stop::Tasks::new();
         tasks.spawn("watch", |stop| garimpo::watch::run(watches, database, sessions, stop));
         let (draining, drain) = stop::Draining::within(&tasks);
+        let admin_app_state = state.clone();
+        let admin_draining = draining.clone();
         tokio::spawn(crate::serve::grpc(listener, state, draining, std::future::pending()));
+        tokio::spawn(crate::serve::admin_grpc(
+            admin_listener,
+            admin_state,
+            admin_app_state,
+            admin_draining,
+            std::future::pending(),
+        ));
 
+        let admin_url = format!("http://{admin_address}");
+        let admin_token = crate::testing::control_admin_token(
+            test_database.database_url(),
+            &admin_url,
+            &features::admin_permissions::Permission::CONTROL_PLANE,
+        )
+        .await;
+        let admin_channel =
+            tonic::transport::Endpoint::from_shared(admin_url).unwrap().connect().await.unwrap();
         let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
             .unwrap()
             .connect()
@@ -469,7 +503,8 @@ impl CacheGrpcHarness {
         tokio::spawn(connection);
         Self {
             test_database,
-            control: ControlClient::new(channel.clone()),
+            control: ControlClient::new(admin_channel),
+            admin_token,
             worker: WorkerClient::new(channel),
             cache_router,
             client,
@@ -482,11 +517,14 @@ impl CacheGrpcHarness {
     async fn pair_worker(&mut self, name: &str) -> String {
         let issued = self
             .control
-            .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-                labels: vec!["nix".to_owned()],
-                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-                machine_name: Some(name.to_owned()),
-            })
+            .create_pairing_token(bearer_request(
+                crate::proto::CreatePairingTokenRequest {
+                    labels: vec!["nix".to_owned()],
+                    ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                    machine_name: Some(name.to_owned()),
+                },
+                &self.admin_token,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -527,29 +565,32 @@ impl CacheGrpcHarness {
         cache_name: Option<&str>,
     ) -> crate::proto::Project {
         self.control
-            .upsert_project(crate::proto::UpsertProjectRequest {
-                slug: slug.to_owned(),
-                github_owner: "lorenzolfm".to_owned(),
-                github_repo: slug.to_owned(),
-                github_repo_id: repo_id,
-                installation_id: 2002,
-                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-                trust_policy: Some(
-                    crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
-                        crate::proto::TrustedAuthorsPolicyInput {
-                            trusted_authors: vec!["lorenzolfm".to_owned()],
-                            allow_forks: false,
-                        },
+            .upsert_project(bearer_request(
+                crate::proto::UpsertProjectRequest {
+                    slug: slug.to_owned(),
+                    github_owner: "lorenzolfm".to_owned(),
+                    github_repo: slug.to_owned(),
+                    github_repo_id: repo_id,
+                    installation_id: 2002,
+                    visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                    trust_policy: Some(
+                        crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                            crate::proto::TrustedAuthorsPolicyInput {
+                                trusted_authors: vec!["lorenzolfm".to_owned()],
+                                allow_forks: false,
+                            },
+                        ),
                     ),
-                ),
-                default_labels: vec!["nix".to_owned()],
-                config_override_toml: None,
-                enabled: true,
-                cache_name: cache_name.map(str::to_owned),
-                create_only: false,
-                mode: None,
-                default_branch: None,
-            })
+                    default_labels: vec!["nix".to_owned()],
+                    config_override_toml: None,
+                    enabled: true,
+                    cache_name: cache_name.map(str::to_owned),
+                    create_only: false,
+                    mode: None,
+                    default_branch: None,
+                },
+                &self.admin_token,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -566,26 +607,29 @@ impl CacheGrpcHarness {
     ) -> i64 {
         let run = self
             .control
-            .trigger_run(crate::proto::TriggerRunRequest {
-                project_id,
-                trigger: Some(trigger),
-                ref_name: ref_name.to_owned(),
-                head_sha: "a".repeat(40),
-                actor: actor.to_owned(),
-                jobs: vec![crate::proto::NewJobInput {
-                    name: "check".to_owned(),
-                    kind: Some(crate::proto::JobKindInput {
-                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-                    }),
-                    depends_on: Vec::new(),
-                    required_arch: Some(crate::proto::WorkerArchInput {
-                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
-                    }),
-                    required_labels: vec!["nix".to_owned()],
-                    spec_json: "{}".to_owned(),
-                    max_attempts: Some(1),
-                }],
-            })
+            .trigger_run(bearer_request(
+                crate::proto::TriggerRunRequest {
+                    project_id,
+                    trigger: Some(trigger),
+                    ref_name: ref_name.to_owned(),
+                    head_sha: "a".repeat(40),
+                    actor: actor.to_owned(),
+                    jobs: vec![crate::proto::NewJobInput {
+                        name: "check".to_owned(),
+                        kind: Some(crate::proto::JobKindInput {
+                            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                        }),
+                        depends_on: Vec::new(),
+                        required_arch: Some(crate::proto::WorkerArchInput {
+                            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                        }),
+                        required_labels: vec!["nix".to_owned()],
+                        spec_json: "{}".to_owned(),
+                        max_attempts: Some(1),
+                    }],
+                },
+                &self.admin_token,
+            ))
             .await
             .unwrap()
             .into_inner();
@@ -1600,7 +1644,7 @@ async fn cache_retention_preserves_the_last_success_across_a_failed_rerun() {
     let collect = async || {
         garimpo::cache::retention::collect(&pool, &store, retention_policy(14, 1, 0)).await.unwrap()
     };
-    harness.control.rerun_run(rerun).await.unwrap();
+    harness.control.rerun_run(bearer_request(rerun, &harness.admin_token)).await.unwrap();
     assert_eq!(collect().await, 0);
     let retry = harness.lease_job(&bearer).await;
     assert_eq!(retry.job.unwrap().id, job);

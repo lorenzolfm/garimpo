@@ -61,4 +61,9 @@ pub(crate) fn stream_request<Q: Whole>(
 
 struct Adapted<T>(T);
 
+struct ControlAdapted<T> {
+    service: T,
+    gate: crate::grpc::admin::ControlGate,
+}
+
 include!(concat!(env!("OUT_DIR"), "/whole.rs"));

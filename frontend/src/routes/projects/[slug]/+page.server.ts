@@ -1,11 +1,13 @@
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import { grpcProblem, parseId, runView } from "$lib/server/ci";
-import { control, unary } from "$lib/server/grpc";
+import { authMetadata, control, unary } from "$lib/server/grpc";
 import type { RunView } from "$lib/runs";
 import type { PageServerLoad } from "./$types";
 
 const RECENT_RUNS_LIMIT = 15;
 
-export const load: PageServerLoad = async ({ parent }) => {
+export const load: PageServerLoad = async ({ locals, parent }) => {
+  const session = requireAuthenticatedSession(locals);
   const { project } = await parent();
   const projectId = parseId(project.id);
   let recentRuns: RunView[] = [];
@@ -14,10 +16,15 @@ export const load: PageServerLoad = async ({ parent }) => {
   if (projectId !== null) {
     try {
       const client = control();
-      const response = await unary(client, client.listRuns, {
-        projectId,
-        limit: RECENT_RUNS_LIMIT,
-      });
+      const response = await unary(
+        client,
+        client.listRuns,
+        {
+          projectId,
+          limit: RECENT_RUNS_LIMIT,
+        },
+        { metadata: authMetadata(session.token) },
+      );
       recentRuns = response.runs.map(runView);
     } catch (caught) {
       console.error("ListRuns for project overview failed:", caught);

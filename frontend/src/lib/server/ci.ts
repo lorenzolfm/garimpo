@@ -376,20 +376,37 @@ export async function resolveGitHubRepoId(owner: string, repo: string): Promise<
   }
 }
 
-export async function listProjects(): Promise<Project[]> {
+export async function listProjects(sessionToken: string): Promise<Project[]> {
   const client = control();
-  const response = await unary(client, client.listProjects, { limit: PROJECTS_LIMIT });
+  const response = await unary(
+    client,
+    client.listProjects,
+    { limit: PROJECTS_LIMIT },
+    { metadata: authMetadata(sessionToken) },
+  );
   return response.projects;
 }
 
-export async function listUndeclaredRepos(): Promise<ListUndeclaredReposResponse> {
+export async function listUndeclaredRepos(
+  sessionToken: string,
+): Promise<ListUndeclaredReposResponse> {
   const client = control();
-  return unary(client, client.listUndeclaredRepos, {}, { timeoutMs: 10_000 });
+  return unary(
+    client,
+    client.listUndeclaredRepos,
+    {},
+    { metadata: authMetadata(sessionToken), timeoutMs: 10_000 },
+  );
 }
 
-export async function listWorkers(): Promise<Worker[]> {
+export async function listWorkers(sessionToken: string): Promise<Worker[]> {
   const client = control();
-  const response = await unary(client, client.listWorkers, { limit: WORKERS_LIMIT });
+  const response = await unary(
+    client,
+    client.listWorkers,
+    { limit: WORKERS_LIMIT },
+    { metadata: authMetadata(sessionToken) },
+  );
   return response.workers;
 }
 
@@ -400,14 +417,20 @@ export type CreatePairingTokenInput = {
 };
 
 export async function createPairingToken(
+  sessionToken: string,
   input: CreatePairingTokenInput,
 ): Promise<PairingTokenView> {
   const client = control();
-  const response = await unary(client, client.createPairingToken, {
-    labels: input.labels,
-    machineName: input.machineName,
-    ttl: { seconds: BigInt(input.ttlSeconds), nanos: 0 },
-  });
+  const response = await unary(
+    client,
+    client.createPairingToken,
+    {
+      labels: input.labels,
+      machineName: input.machineName,
+      ttl: { seconds: BigInt(input.ttlSeconds), nanos: 0 },
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   const expiresAt = iso(response.expiresAt);
   if (response.tokenId <= 0n || response.token.length === 0 || expiresAt === null) {
     throw new Error("CreatePairingToken returned an incomplete token.");
@@ -428,24 +451,37 @@ export type UpdateWorkerInput = {
   drain?: boolean;
 };
 
-export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
+export async function updateWorker(
+  sessionToken: string,
+  input: UpdateWorkerInput,
+): Promise<Worker> {
   const client = control();
-  const response = await unary(client, client.updateWorker, {
-    workerId: input.workerId,
-    paused: input.paused,
-    maxConcurrency: input.maxConcurrency,
-    labels: input.labels === undefined ? undefined : { labels: input.labels },
-    drain: input.drain,
-  });
+  const response = await unary(
+    client,
+    client.updateWorker,
+    {
+      workerId: input.workerId,
+      paused: input.paused,
+      maxConcurrency: input.maxConcurrency,
+      labels: input.labels === undefined ? undefined : { labels: input.labels },
+      drain: input.drain,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   if (response.worker === undefined) {
     throw new Error("UpdateWorker returned no worker.");
   }
   return response.worker;
 }
 
-export async function revokeWorker(workerId: bigint): Promise<Worker> {
+export async function revokeWorker(sessionToken: string, workerId: bigint): Promise<Worker> {
   const client = control();
-  const response = await unary(client, client.revokeWorker, { workerId });
+  const response = await unary(
+    client,
+    client.revokeWorker,
+    { workerId },
+    { metadata: authMetadata(sessionToken) },
+  );
   if (response.worker === undefined) {
     throw new Error("RevokeWorker returned no worker.");
   }
@@ -912,14 +948,20 @@ export function projectPerformanceView(
 }
 
 export async function getProjectPerformance(
+  sessionToken: string,
   projectId: bigint,
   windowDays: number,
 ): Promise<ProjectPerformanceView> {
   const client = control();
-  const response = await unary(client, client.getProjectPerformance, {
-    projectId,
-    windowDays,
-  });
+  const response = await unary(
+    client,
+    client.getProjectPerformance,
+    {
+      projectId,
+      windowDays,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   return projectPerformanceView(response);
 }
 
@@ -974,20 +1016,28 @@ export type CreateInsightParams = InsightTarget & {
   reflectMinRuns?: number;
 };
 
-export async function createInsight(params: CreateInsightParams): Promise<InsightView> {
+export async function createInsight(
+  sessionToken: string,
+  params: CreateInsightParams,
+): Promise<InsightView> {
   const client = control();
-  const response = await unary(client, client.createInsight, {
-    projectSlug: params.projectSlug,
-    metric: insightMetricInput(params.metric),
-    scope: insightScopeInput(params.scope),
-    title: params.title,
-    action: params.action,
-    githubIssueNumber: params.githubIssueNumber,
-    baselineDays: params.baselineDays,
-    thresholdRatio: params.thresholdRatio,
-    reflectWindowDays: params.reflectWindowDays,
-    reflectMinRuns: params.reflectMinRuns,
-  });
+  const response = await unary(
+    client,
+    client.createInsight,
+    {
+      projectSlug: params.projectSlug,
+      metric: insightMetricInput(params.metric),
+      scope: insightScopeInput(params.scope),
+      title: params.title,
+      action: params.action,
+      githubIssueNumber: params.githubIssueNumber,
+      baselineDays: params.baselineDays,
+      thresholdRatio: params.thresholdRatio,
+      reflectWindowDays: params.reflectWindowDays,
+      reflectMinRuns: params.reflectMinRuns,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   if (!response.insight) {
     throw new Error("CreateInsight response missing insight payload");
   }
@@ -1001,28 +1051,42 @@ export type ListInsightsParams = {
   limit?: number;
 };
 
-export async function listInsights(params: ListInsightsParams = {}): Promise<StitchInsightView[]> {
+export async function listInsights(
+  sessionToken: string,
+  params: ListInsightsParams = {},
+): Promise<StitchInsightView[]> {
   const client = control();
-  const response = await unary(client, client.listInsights, {
-    projectId: params.projectId,
-    includeDismissed: params.includeDismissed,
-    focusId: params.focusId,
-    limit: params.limit ?? 200,
-  });
+  const response = await unary(
+    client,
+    client.listInsights,
+    {
+      projectId: params.projectId,
+      includeDismissed: params.includeDismissed,
+      focusId: params.focusId,
+      limit: params.limit ?? 200,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   return response.insights.map(stitchInsightView);
 }
 
 export async function sweepInsights(
+  sessionToken: string,
   params: {
     projectId?: bigint;
     windowDays?: number;
   } = {},
 ): Promise<SweepInsightsResult> {
   const client = control();
-  const response = await unary(client, client.sweepInsights, {
-    projectId: params.projectId,
-    windowDays: params.windowDays,
-  });
+  const response = await unary(
+    client,
+    client.sweepInsights,
+    {
+      projectId: params.projectId,
+      windowDays: params.windowDays,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   return {
     projectsScanned: response.projectsScanned,
     suggestionsGenerated: response.suggestionsGenerated,
@@ -1032,15 +1096,23 @@ export async function sweepInsights(
   };
 }
 
-export async function handoffInsight(params: {
-  insightId: bigint;
-  optionIndex?: number;
-}): Promise<{ insight: StitchInsightView; githubIssueNumber: number; issueUrl: string }> {
+export async function handoffInsight(
+  sessionToken: string,
+  params: {
+    insightId: bigint;
+    optionIndex?: number;
+  },
+): Promise<{ insight: StitchInsightView; githubIssueNumber: number; issueUrl: string }> {
   const client = control();
-  const response = await unary(client, client.handoffInsight, {
-    insightId: params.insightId,
-    optionIndex: params.optionIndex,
-  });
+  const response = await unary(
+    client,
+    client.handoffInsight,
+    {
+      insightId: params.insightId,
+      optionIndex: params.optionIndex,
+    },
+    { metadata: authMetadata(sessionToken) },
+  );
   if (!response.insight) {
     throw new Error("HandoffInsight response missing insight payload");
   }
@@ -1051,9 +1123,17 @@ export async function handoffInsight(params: {
   };
 }
 
-export async function dismissInsight(insightId: bigint): Promise<StitchInsightView> {
+export async function dismissInsight(
+  sessionToken: string,
+  insightId: bigint,
+): Promise<StitchInsightView> {
   const client = control();
-  const response = await unary(client, client.dismissInsight, { insightId });
+  const response = await unary(
+    client,
+    client.dismissInsight,
+    { insightId },
+    { metadata: authMetadata(sessionToken) },
+  );
   if (!response.insight) {
     throw new Error("DismissInsight response missing insight payload");
   }
@@ -1102,12 +1182,17 @@ function projectSecretMetaView(secret: ProjectSecretMeta): ProjectSecretMetaView
   };
 }
 
-export async function getProjectIdBySlug(slug: string): Promise<bigint> {
+export async function getProjectIdBySlug(token: string, slug: string): Promise<bigint> {
   invariant(slug.trim().length > 0, "getProjectIdBySlug requires a non-empty slug");
   const client = projects();
-  const response = await unary(client, client.getProject, {
-    lookup: { oneofKind: "slug", slug },
-  });
+  const response = await unary(
+    client,
+    client.getProject,
+    {
+      lookup: { oneofKind: "slug", slug },
+    },
+    { metadata: authMetadata(token) },
+  );
   if (!response.project) {
     throw new InvalidResponseError("GetProject response missing project");
   }

@@ -170,7 +170,8 @@ before(async () => {
   });
 
   register(ProjectsService, {
-    GetProject: ({ request }) => {
+    GetProject: ({ metadata, request }) => {
+      assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
       getProjectCalls += 1;
       if (request.lookup.oneofKind !== "slug" || request.lookup.slug !== slug) {
         throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
@@ -183,7 +184,8 @@ before(async () => {
   });
 
   register(RunsService, {
-    GetProjectFuzzing: ({ request }) => {
+    GetProjectFuzzing: ({ metadata, request }) => {
+      assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
       getProjectFuzzingCalls += 1;
       if (request.lookup.oneofKind !== "slug" || request.lookup.slug !== slug) {
         throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });

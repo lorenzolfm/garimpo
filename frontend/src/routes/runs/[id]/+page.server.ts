@@ -1,4 +1,5 @@
 import type { FuzzJobSummaryView } from "$lib/fuzz";
+import { requireAuthenticatedSession } from "$lib/server/auth";
 import { RerunRunMode } from "$lib/proto/garimpo/v1/control";
 import {
   grpcCode,
@@ -13,12 +14,13 @@ import {
 } from "$lib/server/ci";
 import { mutationReports } from "$lib/server/mutants";
 import { getRunFuzzSummary } from "$lib/server/fuzz";
-import { control, invariant, unary } from "$lib/server/grpc";
+import { authMetadata, control, invariant, unary } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ params, url }) => {
+export const load: PageServerLoad = async ({ locals, params, url }) => {
+  const session = requireAuthenticatedSession(locals);
   const runId = parseId(params.id);
   if (runId === null) {
     error(404, "No such run.");
@@ -26,13 +28,13 @@ export const load: PageServerLoad = async ({ params, url }) => {
   try {
     const client = control();
     const [response, projects, workers, fuzzSummaryList] = await Promise.all([
-      unary(client, client.getRun, { runId }),
-      listProjects(),
-      listWorkers().catch((caught) => {
+      unary(client, client.getRun, { runId }, { metadata: authMetadata(session.token) }),
+      listProjects(session.token),
+      listWorkers(session.token).catch((caught) => {
         console.error("ListWorkers failed:", caught);
         return [];
       }),
-      getRunFuzzSummary(runId).catch((caught) => {
+      getRunFuzzSummary(runId, session.token).catch((caught) => {
         console.error("GetRunFuzzSummary failed:", caught);
         return [] as FuzzJobSummaryView[];
       }),
@@ -61,7 +63,7 @@ export const load: PageServerLoad = async ({ params, url }) => {
         ? requestedJobId.toString()
         : null;
     const mutations = jobs.some((job) => job.kind === "mutation")
-      ? await mutationReports({ oneofKind: "runId", runId }, url).catch((caught) => {
+      ? await mutationReports({ oneofKind: "runId", runId }, url, session.token).catch((caught) => {
           console.error("ListMutationJobs failed", caught);
           return [];
         })
@@ -101,24 +103,31 @@ export const load: PageServerLoad = async ({ params, url }) => {
 };
 
 export const actions: Actions = {
-  cancel: async ({ params }) => {
+  cancel: async ({ locals, params }) => {
+    const session = requireAuthenticatedSession(locals);
     const runId = parseId(params.id);
     if (runId === null) {
       return fail(404, { problem: "No such run." });
     }
     try {
       const client = control();
-      await unary(client, client.cancelRun, {
-        runId,
-        reason: { oneofKind: "userRequested", userRequested: {} },
-      });
+      await unary(
+        client,
+        client.cancelRun,
+        {
+          runId,
+          reason: { oneofKind: "userRequested", userRequested: {} },
+        },
+        { metadata: authMetadata(session.token) },
+      );
     } catch (caught) {
       console.error("CancelRun failed:", caught);
       return fail(502, { problem: grpcProblem(caught) });
     }
     return { cancelled: true };
   },
-  rerunRun: async ({ params, request }) => {
+  rerunRun: async ({ locals, params, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const runId = parseId(params.id);
     if (runId === null) {
       return fail(404, { problem: "No such run." });
@@ -131,10 +140,15 @@ export const actions: Actions = {
     }
     try {
       const client = control();
-      const response = await unary(client, client.rerunRun, {
-        runId,
-        mode: mode === "failed_only" ? RerunRunMode.FAILED_ONLY : RerunRunMode.ALL,
-      });
+      const response = await unary(
+        client,
+        client.rerunRun,
+        {
+          runId,
+          mode: mode === "failed_only" ? RerunRunMode.FAILED_ONLY : RerunRunMode.ALL,
+        },
+        { metadata: authMetadata(session.token) },
+      );
       invariant(response.run?.id === runId, `RerunRun did not return run #${runId}`);
       return { rerunRun: true, rerunMode: mode };
     } catch (caught) {
@@ -152,7 +166,8 @@ export const actions: Actions = {
       return fail(502, { problem: grpcProblem(caught) });
     }
   },
-  rerun: async ({ params, request }) => {
+  rerun: async ({ locals, params, request }) => {
+    const session = requireAuthenticatedSession(locals);
     const runId = parseId(params.id);
     if (runId === null) {
       return fail(404, { problem: "No such run." });
@@ -165,7 +180,8 @@ export const actions: Actions = {
     }
     try {
       const client = control();
-      const current = await unary(client, client.getRun, { runId });
+      const metadata = authMetadata(session.token);
+      const current = await unary(client, client.getRun, { runId }, { metadata });
       if (current.run === undefined) {
         console.error("GetRun returned no run in response");
         return fail(502, {
@@ -181,7 +197,7 @@ export const actions: Actions = {
           rerunJobId: jobId.toString(),
         });
       }
-      const response = await unary(client, client.rerunJob, { jobId });
+      const response = await unary(client, client.rerunJob, { jobId }, { metadata });
       if (response.run !== undefined) {
         invariant(
           response.run.id === runId,

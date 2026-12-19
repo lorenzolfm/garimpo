@@ -448,6 +448,7 @@ describe("run detail page", () => {
     /** @param {string} body */
     const submit = (body) =>
       actions.rerunRun({
+        locals: { session: { token: "session-token", publicId: "admin", totpEnabled: false } },
         params: { id: "142" },
         request: new Request("http://localhost/runs/142?/rerunRun", {
           method: "POST",
@@ -464,7 +465,9 @@ describe("run detail page", () => {
       runId: 142n,
       mode: RerunRunMode.FAILED_ONLY,
     });
+    assert.deepEqual(rpc.mock.calls[0].arguments[1].get("authorization"), ["Bearer session-token"]);
     assert.deepEqual(rpc.mock.calls[1].arguments[0], { runId: 142n, mode: RerunRunMode.ALL });
+    assert.deepEqual(rpc.mock.calls[1].arguments[1].get("authorization"), ["Bearer session-token"]);
     t.mock.method(console, "error", () => {});
     omitRun = true;
     assert.equal((await submit("mode=all")).status, 502);

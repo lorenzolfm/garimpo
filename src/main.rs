@@ -258,6 +258,7 @@ async fn serve(
         indexes,
         run_watch,
         job_logs_watch,
+        test_timings: features::nextest::Reports::new(databases.public.pool()),
         clone_token_minter,
         accessible_repo_lister,
         issue_opener,
@@ -452,9 +453,9 @@ async fn serve(
         let (draining, drain) = stop::Draining::within(&tasks);
         let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
         tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_state, grpc_draining, stop.closed()));
-        let admin_draining = draining.clone();
+        let (admin_app_state, admin_draining) = (state.clone(), draining.clone());
         tasks.spawn("admin gRPC", |stop| {
-            serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
+            serve::admin_grpc(admin_grpc, admin, admin_app_state, admin_draining, stop.closed())
         });
         let (leader_outbox, leader_reaper, leader_sessions, leader_draining) = (
             databases.outbox.clone(),

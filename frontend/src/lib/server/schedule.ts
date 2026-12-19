@@ -442,17 +442,22 @@ function slotJobView(job: DomainJob): SlotJobView {
   };
 }
 
-export async function listProjectOptions(): Promise<ProjectScheduleOption[]> {
+export async function listProjectOptions(token: string): Promise<ProjectScheduleOption[]> {
   const client = projects();
   const collected: ProjectScheduleOption[] = [];
   let after: bigint | undefined = undefined;
 
   for (let page = 0; page < PROJECTS_MAX_PAGES; page += 1) {
-    const response: ListDomainProjectsResponse = await unary(client, client.listDomainProjects, {
-      includeDisabled: false,
-      after,
-      limit: PROJECTS_PAGE_LIMIT,
-    });
+    const response: ListDomainProjectsResponse = await unary(
+      client,
+      client.listDomainProjects,
+      {
+        includeDisabled: false,
+        after,
+        limit: PROJECTS_PAGE_LIMIT,
+      },
+      { metadata: authMetadata(token) },
+    );
     if (response.projects.length > PROJECTS_PAGE_LIMIT) {
       throw new InvalidResponseError(
         `ListDomainProjects returned ${response.projects.length} projects for limit ` +
@@ -491,9 +496,14 @@ export async function listProjectOptions(): Promise<ProjectScheduleOption[]> {
   return collected.sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
-export async function listWorkerOptions(): Promise<WorkerOption[]> {
+export async function listWorkerOptions(token: string): Promise<WorkerOption[]> {
   const client = control();
-  const response = await unary(client, client.listWorkers, { limit: WORKERS_LIMIT });
+  const response = await unary(
+    client,
+    client.listWorkers,
+    { limit: WORKERS_LIMIT },
+    { metadata: authMetadata(token) },
+  );
   if (response.workers.length > WORKERS_LIMIT) {
     throw new InvalidResponseError(
       `ListWorkers returned ${response.workers.length} workers for limit ${WORKERS_LIMIT}`,

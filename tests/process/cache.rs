@@ -725,6 +725,12 @@ async fn nix_build_fetches_imported_closure_handles_404_and_rejects_tampering() 
     booted.terminate().await.well();
 }
 
+fn bearer_request<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    request.metadata_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request
+}
+
 async fn job_log(client: &tokio_postgres::Client, job_id: i64) -> String {
     let chunks = client
         .query("SELECT data::bytea FROM job_log_chunks WHERE job_id = $1 ORDER BY seq", &[&job_id])
@@ -749,6 +755,18 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
 
     let _root_nar_sha256 = seed_local_nix_store(&src_store, &env).await;
 
+    let name = "cache_worker_push_server";
+    let granter =
+        crate::admin::run(name, test_database.url(), crate::admin::KEYS, "granter@example.com\n")
+            .await;
+    let operator =
+        crate::admin::run(name, test_database.url(), crate::admin::KEYS, "operator@example.com\n")
+            .await;
+    assert!(granter.status.success(), "{granter:?}");
+    assert!(operator.status.success(), "{operator:?}");
+    let granter = String::from_utf8(granter.stdout).unwrap();
+    let operator = String::from_utf8(operator.stdout).unwrap();
+
     let flake = work.path().join("flake");
     std::fs::create_dir(&flake).unwrap();
     std::fs::write(
@@ -765,8 +783,8 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
 
     let key_path = work.path().join("cache-key");
     std::fs::write(&key_path, CACHE_SECRET_KEY).unwrap();
-    let mut booted = crate::booted::Booted::start(
-        "cache_worker_push_server",
+    let booted = crate::booted::Booted::start(
+        name,
         test_database.url(),
         &[
             ("CACHE_SOCKET", "127.0.0.1:0"),
@@ -783,14 +801,54 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     let head_sha = crate::worker::create_bare_repo(&git_root, "lorenzolfm", "demo");
     let state_dir = work.path().join("worker-state");
     std::fs::create_dir_all(&state_dir).unwrap();
+
+    let admin_channel =
+        tonic::transport::Endpoint::from_shared(format!("http://{}", booted.admin_address))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+    let mut admin =
+        crate::admin_proto::admin_service_client::AdminServiceClient::new(admin_channel.clone());
+    let granter_token =
+        crate::admin::token_after_password_change(&mut admin, "granter@example.com", &granter)
+            .await;
+    let admin_token =
+        crate::admin::token_after_password_change(&mut admin, "operator@example.com", &operator)
+            .await;
+    let operator_public_id = crate::admin::shown(&operator, "public id").to_owned();
+    for method in [
+        "/garimpo.v1.ControlService/CreatePairingToken",
+        "/garimpo.v1.ControlService/UpsertProject",
+        "/garimpo.v1.ControlService/TriggerRun",
+    ] {
+        let proof = crate::admin_proto::PasswordProof {
+            password: crate::admin::CHANGED_PASSWORD.to_owned(),
+            second_factor: Some(crate::admin_proto::password_proof::SecondFactor::None(())),
+        };
+        let grant = crate::admin_proto::GrantPermissionRequest {
+            public_id: operator_public_id.clone(),
+            method: method.to_owned(),
+            expiry: Some(crate::admin_proto::grant_permission_request::Expiry::Never(())),
+            proof: Some(crate::admin_proto::StepUpProof {
+                by: Some(crate::admin_proto::step_up_proof::By::Password(proof)),
+            }),
+        };
+        admin.grant_permission(bearer_request(grant, &granter_token)).await.unwrap();
+    }
+
     let mut control =
-        crate::proto::control_service_client::ControlServiceClient::new(booted.channel().await);
+        crate::proto::control_service_client::ControlServiceClient::new(admin_channel);
+
     let issued = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -798,29 +856,32 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     std::fs::write(&token_file, issued.token).unwrap();
 
     let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "demo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "demo".to_owned(),
-            github_repo_id: 7701,
-            installation_id: 7702,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-            trust_policy: Some(
-                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
-                    crate::proto::TrustedAuthorsPolicyInput {
-                        trusted_authors: vec!["lorenzolfm".to_owned()],
-                        allow_forks: false,
-                    },
+        .upsert_project(bearer_request(
+            crate::proto::UpsertProjectRequest {
+                slug: "demo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "demo".to_owned(),
+                github_repo_id: 7701,
+                installation_id: 7702,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                        crate::proto::TrustedAuthorsPolicyInput {
+                            trusted_authors: vec!["lorenzolfm".to_owned()],
+                            allow_forks: false,
+                        },
+                    ),
                 ),
-            ),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: Some("main".to_owned()),
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: Some("main".to_owned()),
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -849,7 +910,11 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
             max_attempts: Some(1),
         }],
     };
-    let triggered = control.trigger_run(request.clone()).await.unwrap().into_inner();
+    let triggered = control
+        .trigger_run(bearer_request(request.clone(), &admin_token))
+        .await
+        .unwrap()
+        .into_inner();
     let job_id = triggered.jobs[0].id;
 
     let (shutdown, mut worker) = crate::worker::spawn_worker(
@@ -981,11 +1046,14 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     let second_state = work.path().join("new-worker");
     std::fs::create_dir_all(&second_state).unwrap();
     let token = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-        })
+        .create_pairing_token(bearer_request(
+            crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+            },
+            &admin_token,
+        ))
         .await
         .unwrap()
         .into_inner();
@@ -993,7 +1061,13 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     std::fs::write(&file, token.token).unwrap();
     let mut read_only = request;
     read_only.ref_name = "refs/heads/review".to_owned();
-    let second_job = control.trigger_run(read_only).await.unwrap().into_inner().jobs[0].id;
+    let second_job = control
+        .trigger_run(bearer_request(read_only, &admin_token))
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs[0]
+        .id;
     let (shutdown, mut worker) = crate::worker::spawn_named_worker(
         "second-worker",
         &format!("http://{}", booted.grpc_address),
