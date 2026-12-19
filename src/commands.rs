@@ -1285,37 +1285,59 @@ fn read_bounded(path: &std::path::Path, max: usize) -> Result<String, ReadBounde
     String::from_utf8(bytes).map_err(ReadBoundedError::InvalidUtf8)
 }
 
+async fn with_command_database<F>(
+    database_url: crate::environment::Secret<database_runtime::Url>,
+    run: F,
+) -> Result<(), String>
+where
+    F: AsyncFnOnce(
+        &database_runtime::Database,
+        &database_runtime::Sessions,
+        &mut std::io::StdoutLock<'static>,
+    ) -> Result<(), String>,
+{
+    let (database, close_pool) =
+        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
+    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
+    drop(database_url);
+    let mut out = std::io::stdout().lock();
+    let result = run(&database, &sessions, &mut out).await;
+    close_pool.close();
+    close_sessions.close();
+    result
+}
+
+async fn ensure_no_pending_migrations(sessions: &database_runtime::Sessions) -> Result<(), String> {
+    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "the database has migrations to run, which the service's boot runs: {}",
+            pending.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn admin_create(settings: crate::environment::Settings) -> Result<(), String> {
     let email =
         read_email(std::io::stdin().lock()).map_err(|error| format!("admin create: {error}"))?;
     let crate::environment::Settings { database_url, cipher, indexes, .. } = settings;
     let host = kernel_host()?;
     let hasher = password::Hasher::new(std::num::NonZeroU8::MIN);
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let made =
-        create(&database, &sessions, &hasher, &cipher, &indexes, &email, &host, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    made
+    with_command_database(database_url, async |database, sessions, out| {
+        create(database, sessions, &hasher, &cipher, &indexes, &email, &host, out).await
+    })
+    .await
 }
 
 pub(crate) async fn admin_deactivate(settings: crate::environment::Settings) -> Result<(), String> {
     let email = read_email(std::io::stdin().lock())
         .map_err(|error| format!("admin deactivate: {error}"))?;
     let crate::environment::Settings { database_url, indexes, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let deactivated = deactivate(&database, &sessions, &indexes, &email, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    deactivated
+    with_command_database(database_url, async |database, sessions, out| {
+        deactivate(database, sessions, &indexes, &email, out).await
+    })
+    .await
 }
 
 async fn deactivate(
@@ -1325,13 +1347,7 @@ async fn deactivate(
     email: &features::admins::Email,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -1360,15 +1376,10 @@ pub(crate) async fn admin_remove_passkeys(
         .map_err(|error| format!("admin remove-passkeys: {error}"))?;
     let crate::environment::Settings { database_url, indexes, .. } = settings;
     let host = kernel_host()?;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let removed = remove_passkeys(&database, &sessions, &indexes, &email, &host, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    removed
+    with_command_database(database_url, async |database, sessions, out| {
+        remove_passkeys(database, sessions, &indexes, &email, &host, out).await
+    })
+    .await
 }
 
 async fn remove_passkeys(
@@ -1379,13 +1390,7 @@ async fn remove_passkeys(
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -1414,16 +1419,11 @@ pub(crate) async fn admin_pairing_token_create(
     args: PairingTokenCreateArgs,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let mut err = std::io::stderr().lock();
-    let created = pairing_token_create(&database, &sessions, &args, &mut out, &mut err).await;
-    close_pool.close();
-    close_sessions.close();
-    created
+    with_command_database(database_url, async |database, sessions, out| {
+        let mut err = std::io::stderr().lock();
+        pairing_token_create(database, sessions, &args, out, &mut err).await
+    })
+    .await
 }
 
 async fn pairing_token_create(
@@ -1433,13 +1433,7 @@ async fn pairing_token_create(
     out: &mut impl std::io::Write,
     err: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let issued = database::within(
         database::Budget::of(1),
@@ -1477,15 +1471,10 @@ pub(crate) async fn admin_worker_list(
     settings: crate::environment::Settings,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let listed = worker_list(&database, &sessions, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    listed
+    with_command_database(database_url, async |database, sessions, out| {
+        worker_list(database, sessions, out).await
+    })
+    .await
 }
 
 async fn worker_list(
@@ -1493,13 +1482,7 @@ async fn worker_list(
     sessions: &database_runtime::Sessions,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let limit = std::num::NonZeroU16::new(features::ci_workers::LIST_LIMIT_MAX)
         .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
@@ -1528,15 +1511,10 @@ pub(crate) async fn admin_worker_revoke(
     machine: database::types::WorkerName,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let revoked = worker_revoke(&database, &sessions, &machine, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    revoked
+    with_command_database(database_url, async |database, sessions, out| {
+        worker_revoke(database, sessions, &machine, out).await
+    })
+    .await
 }
 
 async fn worker_revoke(
@@ -1545,13 +1523,7 @@ async fn worker_revoke(
     machine: &database::types::WorkerName,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -1579,15 +1551,10 @@ pub(crate) async fn admin_worker_update(
     args: WorkerUpdateArgs,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let updated = worker_update(&database, &sessions, &args, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    updated
+    with_command_database(database_url, async |database, sessions, out| {
+        worker_update(database, sessions, &args, out).await
+    })
+    .await
 }
 
 async fn worker_update(
@@ -1596,13 +1563,7 @@ async fn worker_update(
     args: &WorkerUpdateArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let outcome = database::within(
         database::Budget::of(1),
@@ -1641,20 +1602,13 @@ pub(crate) async fn admin_insight(
     command: InsightCommand,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let outcome = match command {
-        InsightCommand::Create(args) => insight_create(&database, &sessions, &args, &mut out).await,
+    with_command_database(database_url, async move |database, sessions, out| match command {
+        InsightCommand::Create(args) => insight_create(database, sessions, &args, out).await,
         InsightCommand::List { project } => {
-            insight_list(&database, &sessions, project.as_ref(), &mut out).await
+            insight_list(database, sessions, project.as_ref(), out).await
         },
-    };
-    close_pool.close();
-    close_sessions.close();
-    outcome
+    })
+    .await
 }
 
 async fn insight_create(
@@ -1663,13 +1617,7 @@ async fn insight_create(
     args: &InsightCreateArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let input = features::insights::CreateInsightInput {
         project_slug: args.project.clone(),
@@ -1720,13 +1668,7 @@ async fn insight_list(
     project: Option<&database::types::ProjectSlug>,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     let limit = database::queries::insights::LIST_LIMIT_MAX_NZ;
     let insights = match project {
@@ -1819,13 +1761,7 @@ async fn create(
     host: &database::queries::admin_users::Host,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     crate::keys::check(database, cipher, indexes).await.map_err(|error| error.to_string())?;
     let pool = database.pool();
     let outcome = database::within(
@@ -1891,15 +1827,10 @@ pub(crate) async fn admin_mcp_token(
     command: McpTokenCommand,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let result = run_mcp_token(&database, &sessions, command, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    result
+    with_command_database(database_url, async move |database, sessions, out| {
+        run_mcp_token(database, sessions, command, out).await
+    })
+    .await
 }
 
 async fn run_mcp_token(
@@ -1908,13 +1839,7 @@ async fn run_mcp_token(
     command: McpTokenCommand,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     match command {
         McpTokenCommand::Create { name, grant } => {
@@ -2048,16 +1973,10 @@ pub(crate) async fn admin_cache(
     command: CacheCommand,
 ) -> Result<(), String> {
     let crate::environment::Settings { database_url, cipher, indexes, cache, .. } = settings;
-    let (database, close_pool) =
-        database_runtime::Database::build(database_url.expose(), crate::databases::COMMAND);
-    let (sessions, close_sessions) = database_runtime::Sessions::new(database_url.expose());
-    drop(database_url);
-    let mut out = std::io::stdout().lock();
-    let result =
-        run_admin_cache(&database, &sessions, &cipher, &indexes, cache, command, &mut out).await;
-    close_pool.close();
-    close_sessions.close();
-    result
+    with_command_database(database_url, async move |database, sessions, out| {
+        run_admin_cache(database, sessions, &cipher, &indexes, cache, command, out).await
+    })
+    .await
 }
 
 async fn run_admin_cache(
@@ -2069,13 +1988,7 @@ async fn run_admin_cache(
     command: CacheCommand,
     out: &mut impl std::io::Write,
 ) -> Result<(), String> {
-    let pending = sessions.pending_migrations().await.map_err(|error| error.to_string())?;
-    if !pending.is_empty() {
-        return Err(format!(
-            "the database has migrations to run, which the service's boot runs: {}",
-            pending.join(", ")
-        ));
-    }
+    ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
     match command {
         CacheCommand::Import { cache, paths } => {
@@ -2226,6 +2139,38 @@ mod tests {
     async fn deactivated(client: &tokio_postgres::Client) -> bool {
         let select = "SELECT deactivated_at IS NOT NULL FROM admin_users";
         client.query_one(select, &[]).await.unwrap().get(0)
+    }
+
+    #[tokio::test]
+    async fn ensure_no_pending_migrations_allows_clean_database_and_refuses_pending() {
+        let (_test_database, _database, sessions, client) = setup().await;
+
+        crate::commands::ensure_no_pending_migrations(&sessions).await.unwrap();
+
+        let delete_latest = "DELETE FROM __diesel_schema_migrations
+                             WHERE version = (SELECT max(version) FROM __diesel_schema_migrations)
+                             RETURNING version";
+        let newest: String = client.query_one(delete_latest, &[]).await.unwrap().get(0);
+        let single = crate::commands::ensure_no_pending_migrations(&sessions).await.unwrap_err();
+        assert_eq!(
+            single,
+            format!("the database has migrations to run, which the service's boot runs: {newest}")
+        );
+
+        let previous: String = client.query_one(delete_latest, &[]).await.unwrap().get(0);
+        let multiple = crate::commands::ensure_no_pending_migrations(&sessions).await.unwrap_err();
+        assert_eq!(
+            multiple,
+            format!(
+                "the database has migrations to run, which the service's boot runs: \
+                 {previous}, {newest}"
+            )
+        );
+
+        let restore = "INSERT INTO __diesel_schema_migrations (version) VALUES ($1)";
+        client.execute(restore, &[&previous]).await.unwrap();
+        client.execute(restore, &[&newest]).await.unwrap();
+        crate::commands::ensure_no_pending_migrations(&sessions).await.unwrap();
     }
 
     #[tokio::test]
