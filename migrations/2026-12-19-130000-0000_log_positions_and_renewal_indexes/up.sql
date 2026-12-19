@@ -9,7 +9,7 @@ ALTER TABLE job_log_chunks
   ADD COLUMN lease_id non_negative_bigint,
   ADD COLUMN lease_offset non_negative_bigint,
   ADD CONSTRAINT job_log_chunks_lease_position CHECK (
-    (lease_id IS NULL) = (lease_offset IS NULL)
+    (lease_id IS NULL) = (lease_offset IS NULL) AND lease_id > 0
   );
 
 CREATE UNIQUE INDEX job_log_chunks_lease_position_unique

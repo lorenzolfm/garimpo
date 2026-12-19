@@ -496,7 +496,7 @@ fn parse_log_position(
     database::queries::ci_runs::LogPosition::try_new(position.offset, position.lost_before)
         .ok_or_else(|| {
             tonic::Status::invalid_argument(
-                "position.lost_before must not exceed position.offset, which must fit in an int64",
+                "position.lost_before must not exceed position.offset, which must be below 2^62",
             )
         })
 }

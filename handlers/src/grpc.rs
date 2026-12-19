@@ -149,6 +149,7 @@ mod tests {
             }
         }
     }
+
     #[derive(Clone, Default)]
     struct Levels(std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>);
 

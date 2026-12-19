@@ -83,8 +83,13 @@ struct Chunk {
 }
 
 impl Chunk {
-    const fn begin(&self) -> u64 {
+    fn begin(&self) -> u64 {
+        assert!(self.lost_before <= self.offset, "{} > {}", self.lost_before, self.offset);
         self.offset - self.lost_before
+    }
+
+    fn end(&self) -> u64 {
+        self.offset + length(self.data.len())
     }
 }
 
@@ -173,10 +178,13 @@ impl Pending {
     }
 
     fn give_up(&mut self, batch: &[Chunk]) {
-        let Some(first) = batch.first() else { return };
-        match self.chunks.front_mut() {
-            Some(next) => next.lost_before = next.offset - first.begin(),
-            None => self.lost = self.next_offset - first.begin(),
+        let (Some(first), Some(last)) = (batch.first(), batch.last()) else { return };
+        if let Some(next) = self.chunks.front_mut() {
+            assert_eq!(next.begin(), last.end(), "a batch is given up before the next one");
+            next.lost_before = next.offset - first.begin();
+        } else {
+            assert_eq!(self.next_offset - self.lost, last.end(), "nothing follows the batch");
+            self.lost = self.next_offset - first.begin();
         }
     }
 }
@@ -336,9 +344,11 @@ impl<S: AsyncFnMut(Requests, std::time::Duration) -> Answer> Upload<S> {
         answer
     }
 
-    async fn deliver(&mut self, batch: &[Chunk], intake: &mut Intake) -> Answer {
-        let Delivery::Once(retries) = self.delivery else {
-            return self.attempt(batch, UPLOAD_TIMEOUT).await;
+    async fn deliver(&mut self, batch: &[Chunk], intake: &mut Intake, last_try: bool) -> Answer {
+        let retries = match self.delivery {
+            Delivery::Once(_) if last_try => Retries::AFTER_THE_END,
+            Delivery::Once(retries) => retries,
+            Delivery::Unpositioned => return self.attempt(batch, UPLOAD_TIMEOUT).await,
         };
         let deadline = tokio::time::Instant::now() + retries.window;
         let mut answer = self.attempt(batch, UPLOAD_TIMEOUT.min(retries.window)).await;
@@ -359,6 +369,7 @@ impl<S: AsyncFnMut(Requests, std::time::Duration) -> Answer> Upload<S> {
     }
 
     async fn flush(&mut self, intake: &mut Intake) {
+        let mut last_try = false;
         while let Some(batch) = intake.pending.take() {
             let bytes = data_bytes(&batch);
             if self.end != End::Uploaded {
@@ -366,7 +377,7 @@ impl<S: AsyncFnMut(Requests, std::time::Duration) -> Answer> Upload<S> {
                 continue;
             }
             let job_id = self.job_id;
-            match self.deliver(&batch, intake).await {
+            match self.deliver(&batch, intake, last_try).await {
                 Ok(response) => {
                     if response.truncated {
                         tracing::warn!(job_id, "the job's log reached garimpo's byte cap");
@@ -386,15 +397,13 @@ impl<S: AsyncFnMut(Requests, std::time::Duration) -> Answer> Upload<S> {
                     );
                     self.dropped_bytes = self.dropped_bytes.saturating_add(bytes);
                     intake.pending.give_up(&batch);
-                    if !intake.open {
-                        if self.delivery == Delivery::Once(Retries::AFTER_THE_END) {
+                    if !intake.open && matches!(self.delivery, Delivery::Once(_)) {
+                        if last_try {
                             let unsent = length(intake.pending.bytes());
                             self.dropped_bytes = self.dropped_bytes.saturating_add(unsent);
                             return;
                         }
-                        if matches!(self.delivery, Delivery::Once(_)) {
-                            self.delivery = Delivery::Once(Retries::AFTER_THE_END);
-                        }
+                        last_try = true;
                     }
                 },
             }
