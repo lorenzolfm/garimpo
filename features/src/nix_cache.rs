@@ -1361,6 +1361,8 @@ mod tests {
                 .map(|name| database::types::nix_cache::NixCacheName::parse(name).unwrap()),
             enabled: true,
             managed_in_git: false,
+            config_sync_error: None,
+            config_sync_error_at: None,
             created_at: now,
             updated_at: now,
         }
