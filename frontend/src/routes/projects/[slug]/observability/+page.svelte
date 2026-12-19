@@ -230,7 +230,7 @@
     });
     const nameInput = document.getElementById("probe-name");
     if (nameInput instanceof HTMLInputElement) {
-      nameInput.focus();
+      nameInput.focus({ preventScroll: true });
     }
   }
 
@@ -456,9 +456,14 @@
                     class="inline"
                     use:enhance={() => {
                       pendingAction = "toggle";
-                      return async ({ update }) => {
+                      const toggledId = probe.publicId;
+                      const nextEnabled = !probe.enabled;
+                      return async ({ result, update }) => {
                         try {
                           await update({ reset: false });
+                          if (result.type === "success" && editingProbeId === toggledId) {
+                            probeEnabled = nextEnabled;
+                          }
                         } finally {
                           pendingAction = null;
                         }
