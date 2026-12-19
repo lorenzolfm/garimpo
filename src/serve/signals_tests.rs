@@ -9,7 +9,7 @@ struct Seen {
     with_token: bool,
 }
 
-struct FakeGrafana {
+pub(super) struct FakeGrafana {
     url: String,
     seen: std::sync::Arc<std::sync::Mutex<Vec<Seen>>>,
     answers: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<&'static str, Answer>>>,
@@ -79,7 +79,7 @@ impl FakeGrafana {
         Self { url, seen, answers, task }
     }
 
-    fn answer(&self, end: &'static str, status: u16, body: &serde_json::Value) {
+    pub(super) fn answer(&self, end: &'static str, status: u16, body: &serde_json::Value) {
         self.answers.lock().unwrap().insert(end, (status, body.to_string()));
     }
 
@@ -102,14 +102,14 @@ fn standing(path: &str) -> Answer {
     (200, body.to_owned())
 }
 
-struct Harness {
-    _test_database: database::testing::TestDatabase,
-    pool: database::Pool,
-    closer: database_runtime::Closer,
-    client: tokio_postgres::Client,
-    grafana: FakeGrafana,
-    router: axum::Router,
-    elo: database::queries::projects::ProjectRow,
+pub(super) struct Harness {
+    _test_database: Option<database::testing::TestDatabase>,
+    pub(super) pool: database::Pool,
+    pub(super) closer: database_runtime::Closer,
+    pub(super) client: tokio_postgres::Client,
+    pub(super) grafana: FakeGrafana,
+    pub(super) router: axum::Router,
+    pub(super) elo: database::queries::projects::ProjectRow,
     hello: database::queries::projects::ProjectRow,
     analyst: String,
 }
@@ -117,7 +117,12 @@ struct Harness {
 impl Harness {
     async fn start() -> Self {
         let test_database = database::testing::test_database().await;
-        let (pool, closer, client) = crate::serve::mcp_tests::pool_of(&test_database).await;
+        let harness = Self::over(&test_database).await;
+        Self { _test_database: Some(test_database), ..harness }
+    }
+
+    pub(super) async fn over(test_database: &database::testing::TestDatabase) -> Self {
+        let (pool, closer, client) = crate::serve::mcp_tests::pool_of(test_database).await;
         let cipher = std::sync::Arc::new(seal::testing::cipher());
         let connector = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
             garimpo::github::client::SharedTls::default(),
@@ -157,17 +162,7 @@ impl Harness {
         let state = handlers::mcp::McpState::new(pool.clone(), cipher).with_signals(connector);
         let router = handlers::mcp::router(state);
         let analyst = mint_analyst(&pool, "analyst-1", "elo").await;
-        Self {
-            _test_database: test_database,
-            pool,
-            closer,
-            client,
-            grafana,
-            router,
-            elo,
-            hello,
-            analyst,
-        }
+        Self { _test_database: None, pool, closer, client, grafana, router, elo, hello, analyst }
     }
 
     async fn call(&self, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
@@ -184,7 +179,7 @@ impl Harness {
         response["result"]["content"][0]["text"].as_str().unwrap().to_owned()
     }
 
-    async fn count(&self, sql: &str) -> i64 {
+    pub(super) async fn count(&self, sql: &str) -> i64 {
         self.client.query_one(sql, &[]).await.unwrap().get(0)
     }
 
@@ -203,7 +198,7 @@ impl Harness {
     }
 }
 
-async fn mint_analyst(pool: &database::Pool, name: &str, project: &str) -> String {
+pub(super) async fn mint_analyst(pool: &database::Pool, name: &str, project: &str) -> String {
     let hours: database::types::mcp::McpTokenTtl = "4h".parse().unwrap();
     let grant = database::types::mcp::McpTokenGrant::Analyst {
         project: project.parse().unwrap(),
@@ -212,7 +207,7 @@ async fn mint_analyst(pool: &database::Pool, name: &str, project: &str) -> Strin
     crate::serve::mcp_tests::mint_token(pool, name, grant).await
 }
 
-fn streams(service: &str, lines: &[String]) -> serde_json::Value {
+pub(super) fn streams(service: &str, lines: &[String]) -> serde_json::Value {
     let values: Vec<_> = lines
         .iter()
         .enumerate()
@@ -223,7 +218,7 @@ fn streams(service: &str, lines: &[String]) -> serde_json::Value {
     ]}})
 }
 
-fn matrix(series: usize, points: usize) -> serde_json::Value {
+pub(super) fn matrix(series: usize, points: usize) -> serde_json::Value {
     let values: Vec<_> = (0..points).map(|at| serde_json::json!([at, "1.5"])).collect();
     let result: Vec<_> = (0..series)
         .map(|at| serde_json::json!({"metric": {"route": format!("/{at}")}, "values": values}))

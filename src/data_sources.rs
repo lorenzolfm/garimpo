@@ -384,6 +384,22 @@ impl features::signals::SignalReader for GrafanaConnector {
         })
     }
 
+    fn log_counts<'a>(
+        &'a self,
+        place: features::signals::Place<'a>,
+        scoped: &'a sentinel::scope::ScopedLogql,
+        counted: std::time::Duration,
+        step: std::num::NonZeroU32,
+    ) -> features::signals::Reading<'a, Vec<sentinel::sources::Series>> {
+        Box::pin(async move {
+            let Feed { grafana, uid, range } = self.feed(place).await?;
+            grafana
+                .log_counts(&uid, scoped, range, counted, step)
+                .await
+                .map_err(|error| unread(&error))
+        })
+    }
+
     fn spans<'a>(
         &'a self,
         place: features::signals::Place<'a>,

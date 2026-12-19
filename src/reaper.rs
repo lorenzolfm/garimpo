@@ -27,6 +27,13 @@ pub async fn run(database: database_runtime::Database, stop: stop::Stop) {
                 },
                 Err(error) => tracing::warn!(%error, "the leader's lease reaper failed"),
             }
+            let expired =
+                database::within(database::Budget::of(1), features::analyses::expire(&pool)).await;
+            match expired {
+                Ok(0) => {},
+                Ok(expired) => tracing::info!(expired, "ended the analysis leases past expiry"),
+                Err(error) => tracing::warn!(%error, "the leader's analysis reaper failed"),
+            }
         }
         .instrument(span);
         tokio::select! {

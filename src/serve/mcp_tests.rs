@@ -848,7 +848,7 @@ async fn per_token_rate_limit_caps_calls_per_minute_independently() {
 }
 
 #[tokio::test]
-async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradictory_args() {
+async fn job_log_pages_small_chunks_and_masks_secrets_from_an_analyst() {
     let test_database = database::testing::test_database().await;
     let (pool, closer, client) = pool_of(&test_database).await;
     let router = handlers::mcp::router(handlers::mcp::McpState::new(
@@ -984,6 +984,45 @@ async fn job_log_tail_handles_more_than_1024_small_chunks_and_rejects_contradict
     assert_eq!(tail["has_more_before"], serde_json::json!(true));
     assert_eq!(tail["start_byte"], serde_json::json!((1200 - 1024) * 10));
     assert!(tail["content"].as_str().unwrap().ends_with("FINAL-LINE"), "{tail}");
+
+    let secret = format!("ghp_{}", "0123456789abcdefghijABCDEFGHIJ012345");
+    let line = format!("\ncloning with {secret} now\n");
+    client
+        .execute(
+            "INSERT INTO job_log_chunks (job_id, seq, stream, data, byte_offset, created_at)
+             VALUES ($1, 1200, 'stdout', convert_to($2, 'UTF8')::job_log_chunk_data,
+                 12000::non_negative_integer, now())",
+            &[&*job.id, &line],
+        )
+        .await
+        .unwrap();
+    let hours: database::types::mcp::McpTokenTtl = "4h".parse().unwrap();
+    let grant = database::types::mcp::McpTokenGrant::Analyst {
+        project: "small-chunks".parse().unwrap(),
+        ttl: hours.try_into().unwrap(),
+    };
+    let analyst = mint_token(&pool, "log-analyst", grant).await;
+    let read = async |token: &str, start: usize, max_bytes: usize| {
+        let arguments = serde_json::json!({
+            "job_id": job.public_id.to_string(), "start_byte": start, "max_bytes": max_bytes
+        });
+        let page = tool_json(&call_tool(&router, token, "job_log", arguments).await);
+        page["content"].as_str().unwrap().to_owned()
+    };
+    let end = 12_000 + line.len();
+    assert!(read(&token, 12_000, 200).await.contains(&secret));
+    for page_bytes in [7, 20, 100] {
+        let mut whole = String::new();
+        for start in (11_990..end).step_by(page_bytes) {
+            whole.push_str(&read(&analyst, start, page_bytes).await);
+        }
+        assert_eq!(whole.len(), end - 11_990, "masking keeps every offset");
+        assert!(whole.contains("cloning with ") && whole.ends_with(" now\n"), "{whole}");
+        for piece in secret.as_bytes()[4..].windows(6) {
+            let piece = std::str::from_utf8(piece).unwrap();
+            assert!(!whole.contains(piece), "{page_bytes}: {piece} in {whole}");
+        }
+    }
 
     closer.close();
 }

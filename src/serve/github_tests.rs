@@ -627,6 +627,7 @@ impl WalkingHarness {
                     garimpo::github::client::SharedTls::default(),
                 ),
             ),
+            signal_reader: None,
             cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),

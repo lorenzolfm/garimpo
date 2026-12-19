@@ -179,6 +179,7 @@
 
           ciServerArgs = "--package garimpo --bin garimpo";
           ciWorkerArgs = "--package garimpo-worker --bin garimpo-worker";
+          ciAnalystArgs = "--package garimpo-analyst --bin garimpo-analyst";
 
           deps = craneLib.buildDepsOnly (
             common
@@ -186,6 +187,7 @@
               buildPhaseCargoCommand = ''
                 cargoWithProfile build --locked ${ciServerArgs}
                 cargoWithProfile build --locked ${ciWorkerArgs}
+                cargoWithProfile build --locked ${ciAnalystArgs}
               '';
               doCheck = false;
             }
@@ -304,6 +306,23 @@
                 description = "Standalone black-box worker agent for the garimpo compute platform";
                 homepage = "https://github.com/lorenzolfm/garimpo";
                 mainProgram = "garimpo-worker";
+                platforms = systems;
+              };
+            }
+          );
+
+          ciAnalyst = craneLib.buildPackage (
+            common
+            // {
+              pname = "garimpo-analyst";
+              cargoArtifacts = deps;
+              cargoExtraArgs = "--locked ${ciAnalystArgs}";
+              doCheck = false;
+
+              meta = {
+                description = "Pull-based runner that analyzes projects for garimpo";
+                homepage = "https://github.com/lorenzolfm/garimpo";
+                mainProgram = "garimpo-analyst";
                 platforms = systems;
               };
             }
@@ -1567,6 +1586,7 @@
             inherit dev serviceClosures web;
             garimpo = ciServer;
             garimpo-worker = ciWorker;
+            garimpo-analyst = ciAnalyst;
             default = ciServer;
             runnerEntrypoint = runnerEntrypointBundle.package;
           }

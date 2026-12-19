@@ -120,9 +120,11 @@ async fn serves_on_each_socket_until_sigterm() {
     assert_eq!(
         services,
         [
+            "garimpo.v1.AnalystService",
             "garimpo.v1.DataSourcesService",
             "garimpo.v1.GarimpoService",
             "garimpo.v1.ObservabilityService",
+            "garimpo.v1.ProjectAnalysisService",
             "garimpo.v1.SchedulesService",
             "garimpo.v1.SentinelService",
             "garimpo.v1.WorkerService",

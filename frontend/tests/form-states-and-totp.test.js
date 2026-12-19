@@ -34,22 +34,34 @@ let render;
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
 let totpPage;
+/** @type {import("svelte").Component<any>} */
+let passwordPage;
+/** @type {import("svelte").Component<any>} */
+let passkeysPage;
 /** @type {typeof import("../src/lib/qr").encodeQrSvg} */
 let encodeQrSvg;
+
+/** @param {string} path */
+function rawMethod(path) {
+  return {
+    path,
+    requestStream: false,
+    responseStream: false,
+    requestSerialize: (/** @type {Buffer} */ value) => value,
+    requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+    responseSerialize: (/** @type {Buffer} */ value) => value,
+    responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+  };
+}
 
 before(async () => {
   adminService = new Server();
   adminService.addService(
     {
-      whoAmI: {
-        path: "/garimpo.admin.v1.AdminService/WhoAmI",
-        requestStream: false,
-        responseStream: false,
-        requestSerialize: (/** @type {Buffer} */ value) => value,
-        requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
-        responseSerialize: (/** @type {Buffer} */ value) => value,
-        responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
-      },
+      whoAmI: rawMethod("/garimpo.admin.v1.AdminService/WhoAmI"),
+      listPasskeys: rawMethod("/garimpo.admin.v1.AdminService/ListPasskeys"),
+      listPermissions: rawMethod("/garimpo.admin.v1.AdminService/ListPermissions"),
+      listCrons: rawMethod("/garimpo.admin.v1.AdminService/ListCrons"),
     },
     {
       whoAmI: (
@@ -67,6 +79,24 @@ before(async () => {
         }
         callback({ code: 16, details: "no session" });
       },
+      listPasskeys: (
+        /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+        /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+      ) => {
+        callback(null, Buffer.alloc(0));
+      },
+      listPermissions: (
+        /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+        /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+      ) => {
+        callback(null, Buffer.alloc(0));
+      },
+      listCrons: (
+        /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+        /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+      ) => {
+        callback(null, Buffer.alloc(0));
+      },
     },
   );
   const adminPort = await new Promise((resolve, reject) =>
@@ -83,6 +113,8 @@ before(async () => {
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
   totpPage = (await vite.ssrLoadModule("/src/routes/admin/totp/+page.svelte")).default;
+  passwordPage = (await vite.ssrLoadModule("/src/routes/admin/password/+page.svelte")).default;
+  passkeysPage = (await vite.ssrLoadModule("/src/routes/admin/passkeys/+page.svelte")).default;
   ({ encodeQrSvg } = await vite.ssrLoadModule("/src/lib/qr.ts"));
 
   http = createHttpServer(vite.middlewares);
@@ -131,6 +163,8 @@ describe("TOTP status and QR rendering", () => {
     assert.equal(response.status, 200);
     const body = await response.text();
     assert.match(body, /TOTP not enabled/);
+    assert.match(body, /Start TOTP enrollment/);
+    assert.doesNotMatch(body, /action="\?\/remove"/);
   });
 
   it("shows TOTP enabled on load when WhoAmI reports totp_enabled=true", async () => {
@@ -140,6 +174,32 @@ describe("TOTP status and QR rendering", () => {
     assert.equal(response.status, 200);
     const body = await response.text();
     assert.match(body, /TOTP enabled/);
+    assert.match(body, /action="\?\/remove"/);
+    assert.doesNotMatch(body, /action="\?\/enrol"/);
+  });
+
+  it("keeps recovery codes visible and hides enroll form right after confirmation", () => {
+    const { body } = render(totpPage, {
+      props: {
+        data: { totpEnabled: false },
+        form: { recoveryCodes: ["ABCD-1234-EFGH-5678"] },
+      },
+    });
+    assert.match(body, /ABCD-1234-EFGH-5678/);
+    assert.match(body, /action="\?\/remove"/);
+    assert.doesNotMatch(body, /action="\?\/enrol"/);
+  });
+
+  it("keeps removal banner visible and restores enroll form right after removal", () => {
+    const { body } = render(totpPage, {
+      props: {
+        data: { totpEnabled: true },
+        form: { removed: true },
+      },
+    });
+    assert.match(body, /TOTP has been removed from your account\./);
+    assert.match(body, /action="\?\/enrol"/);
+    assert.doesNotMatch(body, /action="\?\/remove"/);
   });
 
   it("hides stale setup details when the session reports an enabled factor", () => {
@@ -196,6 +256,201 @@ describe("TOTP status and QR rendering", () => {
     assert.match(body, /aria-label="Authenticator app QR code"/);
     assert.match(body, /<svg[^>]*viewBox="0 0 \d+ \d+"/);
     assert.match(body, /JBSWY3DPEHPK3PXP/);
+  });
+});
+
+describe("TOTP state propagation across admin security routes", () => {
+  it("shows neutral TOTP status on /admin when TOTP is off without leaking token", async () => {
+    const response = await fetch(`${origin}/admin`, {
+      headers: { cookie: `garimpo_session=${SESSION_OFF}` },
+    });
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    const body = html.split("</head>")[1] ?? html;
+    assert.match(body, /Not enabled/);
+    assert.match(body, /Set up TOTP/);
+    assert.doesNotMatch(body, /text-status-ok-dot/);
+    assert.doesNotMatch(html, new RegExp(SESSION_OFF));
+  });
+
+  it("shows active TOTP status on /admin when TOTP is on without leaking token", async () => {
+    const response = await fetch(`${origin}/admin`, {
+      headers: { cookie: `garimpo_session=${SESSION_ON}` },
+    });
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    const body = html.split("</head>")[1] ?? html;
+    assert.match(body, /text-status-ok-dot/);
+    assert.match(body, /Manage TOTP/);
+    assert.doesNotMatch(body, /Set up TOTP/);
+    assert.doesNotMatch(html, new RegExp(SESSION_ON));
+  });
+
+  it("gates /admin/password second factor by totpEnabled and preserves recovery", async () => {
+    const offRes = await fetch(`${origin}/admin/password`, {
+      headers: { cookie: `garimpo_session=${SESSION_OFF}` },
+    });
+    assert.equal(offRes.status, 200);
+    const offBody = await offRes.text();
+    assert.doesNotMatch(offBody, /<select[^>]*id="secondFactorKind"/);
+    assert.match(offBody, /<input[^>]*type="hidden"[^>]*name="secondFactorKind"[^>]*value="none"/);
+
+    const onRes = await fetch(`${origin}/admin/password`, {
+      headers: { cookie: `garimpo_session=${SESSION_ON}` },
+    });
+    assert.equal(onRes.status, 200);
+    const onBody = await onRes.text();
+    assert.match(onBody, /<select[^>]*id="secondFactorKind"/);
+    assert.doesNotMatch(onBody, /<option[^>]*value="none"/);
+    assert.match(onBody, /id="secondFactorCode"/);
+    assert.match(onBody, /6-digit TOTP code/);
+
+    const failedRecovery = render(passwordPage, {
+      props: {
+        data: { pageTitle: "Change Password", mustChangePassword: false, totpEnabled: true },
+        form: { error: "Invalid recovery code.", secondFactorKind: "recovery" },
+      },
+    });
+    assert.match(failedRecovery.body, /Recovery code/);
+
+    const forced = render(passwordPage, {
+      props: {
+        data: { pageTitle: "Change Password", mustChangePassword: true },
+        form: null,
+      },
+    });
+    assert.doesNotMatch(forced.body, /<select[^>]*id="secondFactorKind"/);
+    assert.match(
+      forced.body,
+      /<input[^>]*type="hidden"[^>]*name="secondFactorKind"[^>]*value="none"/,
+    );
+  });
+
+  it("gates /admin/passkeys removal second factor by totpEnabled and preserves recovery", () => {
+    const passkeys = {
+      ok: true,
+      items: [{ credentialId: "cred-1", name: "YubiKey 5C", addedAt: "2026-01-01T00:00:00Z" }],
+    };
+
+    const off = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: false, passkeys },
+        form: { removeCredentialId: "cred-1", removeError: "Wrong password." },
+      },
+    });
+    assert.doesNotMatch(off.body, /id="rm-sf-kind-cred-1"/);
+    assert.match(off.body, /<input[^>]*type="hidden"[^>]*name="secondFactorKind"[^>]*value="none"/);
+    assert.match(off.body, /id="rm-trigger-cred-1"/);
+
+    const on = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: { removeCredentialId: "cred-1", removeError: "Invalid TOTP code." },
+      },
+    });
+    assert.match(on.body, /id="rm-sf-kind-cred-1"/);
+    assert.doesNotMatch(on.body, /<option[^>]*value="none"/);
+    assert.match(on.body, /id="rm-sf-code-cred-1"/);
+    assert.match(on.body, /TOTP code/);
+
+    const recovery = render(passkeysPage, {
+      props: {
+        data: { pageTitle: "Passkeys", totpEnabled: true, passkeys },
+        form: {
+          removeCredentialId: "cred-1",
+          removeSecondFactorKind: "recovery",
+          removeError: "Invalid recovery code.",
+        },
+      },
+    });
+    assert.match(recovery.body, /Recovery code/);
+  });
+});
+
+describe("step-up forms refuse what the backend would refuse", () => {
+  /**
+   * @param {string} path
+   * @param {string} session
+   * @param {Record<string, string>} fields
+   */
+  async function postAction(path, session, fields) {
+    const response = await fetch(`${origin}${path}`, {
+      method: "POST",
+      headers: { cookie: `garimpo_session=${session}`, origin, accept: "text/html" },
+      body: new URLSearchParams(fields),
+    });
+    return { status: response.status, body: await response.text() };
+  }
+
+  const passwordFields = {
+    currentPassword: "current password 1",
+    newPassword: "a new long password 1",
+    confirmPassword: "a new long password 1",
+  };
+
+  it("asks for a second factor on a stale /admin/password form when TOTP is on", async () => {
+    const { status, body } = await postAction("/admin/password", SESSION_ON, {
+      ...passwordFields,
+      secondFactorKind: "none",
+    });
+    assert.equal(status, 400);
+    assert.match(body, /Select a TOTP code or recovery code to confirm\./);
+    assert.match(body, /id="secondFactorCode"/);
+  });
+
+  it("does not offer None for a blank code on /admin/password when TOTP is on", async () => {
+    const { status, body } = await postAction("/admin/password", SESSION_ON, {
+      ...passwordFields,
+      secondFactorKind: "recovery",
+      secondFactorCode: "   ",
+    });
+    assert.equal(status, 400);
+    assert.match(body, /Enter a recovery code\./);
+    assert.doesNotMatch(body, /select None/);
+  });
+
+  it("asks for a second factor on a stale passkey removal when TOTP is on", async () => {
+    const { status, body } = await postAction("/admin/passkeys?/remove", SESSION_ON, {
+      credentialId: "AQID",
+      password: "current password 1",
+      secondFactorKind: "none",
+    });
+    assert.equal(status, 400);
+    assert.match(body, /Select a TOTP code or recovery code to confirm\./);
+  });
+
+  it("names only the add-passkey proofs that the backend accepts", () => {
+    const one = [{ credentialId: "cred-1", name: "Key", addedAt: "2026-01-01T00:00:00Z" }];
+    /**
+     * @param {boolean} totpEnabled
+     * @param {typeof one} items
+     */
+    const page = (totpEnabled, items) =>
+      render(passkeysPage, {
+        props: {
+          data: { pageTitle: "Passkeys", totpEnabled, passkeys: { ok: true, items } },
+          form: null,
+        },
+      }).body;
+
+    assert.match(page(false, []), /verification with your password\./);
+    assert.match(page(true, []), /verification with your password and TOTP\./);
+    assert.match(page(false, one), /verification with an existing passkey\./);
+    assert.match(page(true, one), /your password and TOTP or an existing passkey\./);
+  });
+
+  it("keeps a TOTP action error visible when the refreshed state flips the card", () => {
+    const removedElsewhere = render(totpPage, {
+      props: { data: { totpEnabled: false }, form: { removeError: "TOTP is off" } },
+    });
+    assert.match(removedElsewhere.body, /TOTP is off/);
+    assert.match(removedElsewhere.body, /action="\?\/enrol"/);
+
+    const confirmedElsewhere = render(totpPage, {
+      props: { data: { totpEnabled: true }, form: { confirmError: "no enrolment is pending" } },
+    });
+    assert.match(confirmedElsewhere.body, /no enrolment is pending/);
+    assert.match(confirmedElsewhere.body, /action="\?\/remove"/);
   });
 });
 

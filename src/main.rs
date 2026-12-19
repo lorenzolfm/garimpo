@@ -75,6 +75,10 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Analyst(command)) => {
+            crate::commands::admin_analyst(crate::environment::Settings::read()?, command).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
             crate::commands::PairingTokenCommand::Create(args),
         )) => {
@@ -280,6 +284,7 @@ async fn serve(
             .map(|secret| std::sync::Arc::new(secret.into_exposed())),
         sentinel_config,
         sentinel_sweeper: Some(sentinel_sweeper),
+        signal_reader: Some(grafana_connector.clone()),
         data_source_connector: grafana_connector,
         webhook_trusted_senders,
     };

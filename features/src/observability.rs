@@ -244,7 +244,7 @@ pub fn effective_loki_selector(
     build_loki_selector_preview(&scope.namespace, &services, scope.loki_selector.as_ref())
 }
 
-async fn resolve_project(
+pub(crate) async fn resolve_project(
     connection: &mut database::ReadConnection<'_>,
     lookup: &ProjectLookup,
 ) -> Result<Option<database::queries::projects::ProjectRow>, database::Error> {

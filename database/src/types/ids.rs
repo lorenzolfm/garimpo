@@ -96,6 +96,9 @@ diesel_ids!(
     ProjectProbeId(i64) as BigInt,
     DataSourceId(i64) as BigInt,
     DataSourceFeedId(i64) as BigInt,
+    AnalystId(i64) as BigInt,
+    AnalysisId(i64) as BigInt,
+    AnalystInsightId(i64) as BigInt,
 );
 
 diesel_ids!(
@@ -122,6 +125,9 @@ positive_ids!(
     ProjectProbeId,
     DataSourceId,
     DataSourceFeedId,
+    AnalystId,
+    AnalysisId,
+    AnalystInsightId,
     LeaseId,
 );
 

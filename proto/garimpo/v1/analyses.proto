@@ -1,0 +1,258 @@
+syntax = "proto3";
+package garimpo.v1;
+
+import "garimpo/v1/observability.proto";
+import "google/protobuf/timestamp.proto";
+
+service AnalystService {
+  rpc Pair(AnalystServicePairRequest) returns (AnalystServicePairResponse);
+  rpc Lease(AnalystServiceLeaseRequest) returns (AnalystServiceLeaseResponse);
+  rpc Renew(AnalystServiceRenewRequest) returns (AnalystServiceRenewResponse);
+  rpc Complete(AnalystServiceCompleteRequest) returns (AnalystServiceCompleteResponse);
+  rpc Fail(AnalystServiceFailRequest) returns (AnalystServiceFailResponse);
+  rpc Release(AnalystServiceReleaseRequest) returns (AnalystServiceReleaseResponse);
+}
+
+service ProjectAnalysisService {
+  rpc List(ProjectAnalysisServiceListRequest) returns (ProjectAnalysisServiceListResponse);
+  rpc SetAnalysisEnabled(SetAnalysisEnabledRequest) returns (SetAnalysisEnabledResponse);
+  rpc RequestAnalysis(RequestAnalysisRequest) returns (RequestAnalysisResponse);
+}
+
+enum AnalysisKind {
+  ANALYSIS_KIND_UNSPECIFIED = 0;
+  ANALYSIS_KIND_OBSERVE = 1;
+  ANALYSIS_KIND_INVESTIGATE = 2;
+}
+
+enum AnalysisTrigger {
+  ANALYSIS_TRIGGER_UNSPECIFIED = 0;
+  ANALYSIS_TRIGGER_MANUAL = 1;
+  ANALYSIS_TRIGGER_FINDING = 2;
+  ANALYSIS_TRIGGER_DAILY = 3;
+}
+
+enum AnalysisState {
+  ANALYSIS_STATE_UNSPECIFIED = 0;
+  ANALYSIS_STATE_QUEUED = 1;
+  ANALYSIS_STATE_LEASED = 2;
+  ANALYSIS_STATE_VERIFYING = 3;
+  ANALYSIS_STATE_COMPLETED = 4;
+  ANALYSIS_STATE_FAILED = 5;
+  ANALYSIS_STATE_CANCELLED = 6;
+}
+
+enum AnalysisFailure {
+  ANALYSIS_FAILURE_UNSPECIFIED = 0;
+  ANALYSIS_FAILURE_INVALID_RESULT = 1;
+  ANALYSIS_FAILURE_HARNESS_ERROR = 2;
+  ANALYSIS_FAILURE_TIMEOUT = 3;
+  ANALYSIS_FAILURE_LEASE_EXPIRED = 4;
+  ANALYSIS_FAILURE_VERIFICATION_UNAVAILABLE = 5;
+}
+
+enum AnalysisItem {
+  ANALYSIS_ITEM_UNSPECIFIED = 0;
+  ANALYSIS_ITEM_PROBE = 1;
+  ANALYSIS_ITEM_INSIGHT = 2;
+}
+
+enum AnalysisRejectionReason {
+  ANALYSIS_REJECTION_REASON_UNSPECIFIED = 0;
+  ANALYSIS_REJECTION_REASON_INVALID = 1;
+  ANALYSIS_REJECTION_REASON_CITES_NOTHING = 2;
+  ANALYSIS_REJECTION_REASON_UNKNOWN_RESULT = 3;
+  ANALYSIS_REJECTION_REASON_VALUE_NOT_REPRODUCED = 4;
+  ANALYSIS_REJECTION_REASON_DUPLICATE = 5;
+  ANALYSIS_REJECTION_REASON_OUT_OF_SCOPE = 6;
+  ANALYSIS_REJECTION_REASON_NO_DATA = 7;
+  ANALYSIS_REJECTION_REASON_ALWAYS_FIRING = 8;
+  ANALYSIS_REJECTION_REASON_TOO_MANY = 9;
+}
+
+enum AnalysisSpentBudget {
+  ANALYSIS_SPENT_BUDGET_UNSPECIFIED = 0;
+  ANALYSIS_SPENT_BUDGET_DAY = 1;
+  ANALYSIS_SPENT_BUDGET_PROJECT = 2;
+}
+
+message AnalysisClaim {
+  string analysis_id = 1;
+  uint32 attempt = 2;
+}
+
+message HarnessUsage {
+  string harness = 1;
+  optional string model = 2;
+  uint64 input_tokens = 3;
+  uint64 output_tokens = 4;
+}
+
+message AnalystServicePairRequest {
+  string pairing_token = 1;
+}
+
+message AnalystServicePairResponse {
+  string name = 1;
+  string bearer_token = 2;
+}
+
+message AnalystServiceLeaseRequest {}
+
+message AnalystServiceLeaseResponse {
+  AnalysisAssignment assignment = 1;
+}
+
+message AnalysisAssignment {
+  AnalysisClaim claim = 1;
+  AnalysisKind kind = 2;
+  string project_slug = 3;
+  string prompt = 4;
+  string result_schema_json = 5;
+  string mcp_token = 6;
+  uint32 turns_max = 7;
+  uint32 renew_every_seconds = 8;
+  uint32 run_seconds_max = 9;
+}
+
+message AnalystServiceRenewRequest {
+  AnalysisClaim claim = 1;
+}
+
+message AnalystServiceRenewResponse {
+  bool held = 1;
+}
+
+message AnalystServiceCompleteRequest {
+  AnalysisClaim claim = 1;
+  HarnessUsage usage = 2;
+  string result_json = 3;
+}
+
+message AnalystServiceCompleteResponse {
+  bool held = 1;
+  AnalysisState state = 2;
+}
+
+message AnalystServiceFailRequest {
+  AnalysisClaim claim = 1;
+  AnalysisFailure failure = 2;
+  optional HarnessUsage usage = 3;
+}
+
+message AnalystServiceFailResponse {
+  bool held = 1;
+  AnalysisState state = 2;
+}
+
+message AnalystServiceReleaseRequest {
+  AnalysisClaim claim = 1;
+}
+
+message AnalystServiceReleaseResponse {
+  bool held = 1;
+}
+
+message AnalysisBudgets {
+  uint32 used_today = 1;
+  uint32 per_day_max = 2;
+  uint32 used_today_by_project = 3;
+  uint32 per_project_per_day_max = 4;
+  google.protobuf.Timestamp resets_at = 5;
+  AnalysisSpentBudget spent = 6;
+}
+
+message ProposedProbe {
+  string public_id = 1;
+  string name = 2;
+  ProjectProbeKind kind = 3;
+  string query = 4;
+  ProbeThreshold threshold = 5;
+  uint32 window_seconds = 6;
+  ProjectProbeSeverity severity = 7;
+  string rationale = 8;
+  uint32 points_evaluated = 9;
+  uint32 points_fired = 10;
+  google.protobuf.Timestamp created_at = 11;
+}
+
+message AnalystEvidence {
+  string result_id = 1;
+  ProjectProbeKind kind = 2;
+  string query = 3;
+  google.protobuf.Timestamp window_start = 4;
+  google.protobuf.Timestamp window_end = 5;
+  string measure = 6;
+  optional string series = 7;
+  double cited_value = 8;
+  double observed_value = 9;
+}
+
+message AnalystInsight {
+  string public_id = 1;
+  ProjectProbeSeverity severity = 2;
+  string title = 3;
+  string summary = 4;
+  string action = 5;
+  repeated AnalystEvidence evidence = 6;
+  google.protobuf.Timestamp created_at = 7;
+}
+
+message AnalysisRejection {
+  AnalysisItem item = 1;
+  string title = 2;
+  AnalysisRejectionReason reason = 3;
+}
+
+message Analysis {
+  string public_id = 1;
+  AnalysisKind kind = 2;
+  AnalysisTrigger trigger = 3;
+  AnalysisState state = 4;
+  optional string finding_fingerprint = 5;
+  uint32 attempts = 6;
+  uint32 attempts_max = 7;
+  optional string harness = 8;
+  optional string model = 9;
+  uint64 input_tokens = 10;
+  uint64 output_tokens = 11;
+  AnalysisFailure last_failure = 12;
+  optional string summary = 13;
+  google.protobuf.Timestamp requested_at = 14;
+  google.protobuf.Timestamp finished_at = 15;
+  repeated ProposedProbe proposed_probes = 16;
+  repeated AnalystInsight insights = 17;
+  repeated AnalysisRejection rejections = 18;
+}
+
+message ProjectAnalysisServiceListRequest {
+  string project_public_id = 1;
+  optional uint32 limit = 2;
+}
+
+message ProjectAnalysisServiceListResponse {
+  bool enabled = 1;
+  AnalysisBudgets budgets = 2;
+  repeated Analysis analyses = 3;
+}
+
+message SetAnalysisEnabledRequest {
+  string project_public_id = 1;
+  bool enabled = 2;
+}
+
+message SetAnalysisEnabledResponse {
+  bool enabled = 1;
+  uint32 cancelled = 2;
+}
+
+message RequestAnalysisRequest {
+  string project_public_id = 1;
+  AnalysisKind kind = 2;
+  optional string finding_fingerprint = 3;
+}
+
+message RequestAnalysisResponse {
+  string analysis_public_id = 1;
+  bool already_open = 2;
+}

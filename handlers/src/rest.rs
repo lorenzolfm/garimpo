@@ -417,6 +417,7 @@ mod tests {
             accessible_repo_lister: None,
             issue_opener: None,
             data_source_connector: std::sync::Arc::new(Unconnected),
+            signal_reader: None,
             cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
