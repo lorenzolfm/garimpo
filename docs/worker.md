@@ -118,6 +118,14 @@ The cleanup log reports indexed compressed bytes after each pass and warns when
 they still exceed the high watermark. Check volume usage separately for temporary
 files and downloads awaiting cleanup.
 
+## Server restarts
+
+A lease lasts 180 seconds by default (`--lease-ttl-secs`) and the worker renews it every
+10 seconds. Jobs keep running while garimpo is unreachable, as long as a renewal succeeds
+before the lease expires. A job that ends meanwhile keeps reporting its outcome for up to
+120 seconds. If a worker dies without releasing its leases, garimpo needs up to the whole
+lease to notice, and only then requeues the jobs or ends them as `worker_lost`.
+
 ## Log uploads
 
 The worker sends each log chunk with its offset in the output of the current lease.

@@ -11,12 +11,11 @@ const DEFAULT_BATCH_CPU_MILLICORES: u32 = 1_000;
 const DEFAULT_BATCH_MEMORY_MIB: u32 = 1_024;
 const DEFAULT_BATCH_DURATION_SECONDS: u32 = 1_800;
 
-const COMPLETE_ATTEMPTS: u32 = 5;
-const COMPLETE_RPC_STEPS_MAX: u32 = COMPLETE_ATTEMPTS + 1;
-const COMPLETE_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
-const REPORT_EVAL_ATTEMPTS: u32 = 5;
-const REPORT_EVAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
-const INITIAL_RENEW_ATTEMPTS: u32 = 3;
+const REPORT_ATTEMPTS: u32 = 15;
+const REPORT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
+const REPORT_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_secs(10);
+const REPORT_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+const COMPLETE_RPC_STEPS_MAX: u32 = REPORT_ATTEMPTS + 1;
 const RENEW_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
 const RUN_JOBS_MAX: usize = 512;
 const JOB_DEPENDENCIES_MAX: usize = 64;
@@ -25,6 +24,7 @@ const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
 const LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 const SHUTDOWN_LOGS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const RENEWS_PER_TTL: u32 = 3;
+const RENEW_EVERY_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 const MIRROR_REF_PREFIX: &str = "refs/garimpo/commits";
 const MIRROR_COMMIT_REFS_MAX: usize = 64;
 const MIRROR_PRUNE_BATCH_MAX: usize = 256;
@@ -69,10 +69,11 @@ const fn fetch_total_backoff_secs(max_attempts: u32, initial_secs: u64, max_secs
     total
 }
 
-const _: () = assert!(COMPLETE_ATTEMPTS > 0);
-const _: () = assert!(COMPLETE_RPC_STEPS_MAX == COMPLETE_ATTEMPTS + 1);
-const _: () = assert!(REPORT_EVAL_ATTEMPTS > 0);
-const _: () = assert!(INITIAL_RENEW_ATTEMPTS > 0);
+const _: () = assert!(REPORT_ATTEMPTS > 0);
+const _: () = assert!(REPORT_BACKOFF.as_secs() <= REPORT_BACKOFF_MAX.as_secs());
+const _: () = assert!(REPORT_WINDOW.as_secs() < crate::options::LEASE_TTL_DEFAULT.as_secs());
+const _: () = assert!(COMPLETE_RPC_STEPS_MAX == REPORT_ATTEMPTS + 1);
+const _: () = assert!(!RENEW_EVERY_MAX.is_zero());
 const _: () = assert!(RUN_JOBS_MAX > 0);
 const _: () = assert!(MIRROR_COMMIT_REFS_MAX > 0);
 const _: () = assert!(MIRROR_PRUNE_BATCH_MAX > 0);
@@ -201,8 +202,19 @@ pub fn clone_url(base: &str, owner: &str, repo: &str) -> String {
     format!("{base}/{owner}/{repo}.git")
 }
 
+fn renew_every(ttl: std::time::Duration) -> std::time::Duration {
+    let every = (ttl / RENEWS_PER_TTL).min(RENEW_EVERY_MAX);
+    assert!(!every.is_zero());
+    every
+}
+
 async fn start_lease(
-    client: &mut crate::agent::Client,
+    mut renew: impl AsyncFnMut(
+        tonic::Request<crate::proto::RenewLeaseRequest>,
+    ) -> Result<
+        tonic::Response<crate::proto::RenewLeaseResponse>,
+        tonic::Status,
+    >,
     job_id: i64,
     lease_id: i64,
     ttl: std::time::Duration,
@@ -210,12 +222,17 @@ async fn start_lease(
 ) -> Result<(), crate::process::StopCause> {
     assert!(job_id > 0);
     assert!(lease_id > 0);
-    let every = ttl / RENEWS_PER_TTL;
-    assert!(!every.is_zero());
-    let timeout = every.min(crate::agent::RPC_TIMEOUT);
-    for attempt in 1..=INITIAL_RENEW_ATTEMPTS {
+    let every = renew_every(ttl);
+    let valid_until = tokio::time::Instant::now() + ttl;
+    let mut delay = RENEW_BACKOFF.min(every);
+    loop {
         if shutdown.is_cancelled() {
             return Err(crate::process::StopCause::Shutdown);
+        }
+        let asked = tokio::time::Instant::now();
+        if asked >= valid_until {
+            tracing::warn!("marking the lease running failed until it expired; giving up");
+            return Err(crate::process::StopCause::LeaseLost);
         }
         let mut request = tonic::Request::new(crate::proto::RenewLeaseRequest {
             job_id,
@@ -226,11 +243,11 @@ async fn start_lease(
             }),
             mark_running: true,
         });
-        request.set_timeout(timeout);
+        request.set_timeout(every.min(crate::agent::RPC_TIMEOUT).min(valid_until - asked));
         let outcome = tokio::select! {
             biased;
             () = shutdown.cancelled() => return Err(crate::process::StopCause::Shutdown),
-            response = client.renew_lease(request) => response,
+            response = renew(request) => response,
         };
         match outcome {
             Ok(response) if response.get_ref().cancel_requested => {
@@ -245,24 +262,18 @@ async fn start_lease(
                 tracing::warn!(%status, "garimpo no longer holds this lease");
                 return Err(crate::process::StopCause::LeaseLost);
             },
-            Err(status) if attempt < INITIAL_RENEW_ATTEMPTS => {
-                tracing::warn!(attempt, %status, "marking the lease running failed; retrying");
+            Err(status) => {
+                tracing::warn!(%status, "marking the lease running failed; retrying");
+                let retry_at = valid_until.min(tokio::time::Instant::now() + delay);
                 tokio::select! {
                     biased;
                     () = shutdown.cancelled() => return Err(crate::process::StopCause::Shutdown),
-                    () = tokio::time::sleep(RENEW_BACKOFF * attempt) => {},
+                    () = tokio::time::sleep_until(retry_at) => {},
                 }
-            },
-            Err(status) => {
-                tracing::warn!(attempt, %status, "marking the lease running failed; giving up");
-                if shutdown.is_cancelled() {
-                    return Err(crate::process::StopCause::Shutdown);
-                }
-                return Err(crate::process::StopCause::LeaseLost);
+                delay = (delay * 2).min(every);
             },
         }
     }
-    Err(crate::process::StopCause::LeaseLost)
 }
 
 async fn keep_lease(
@@ -278,8 +289,7 @@ async fn keep_lease(
 ) -> crate::process::StopCause {
     assert!(job_id > 0);
     assert!(lease_id > 0);
-    let every = ttl / RENEWS_PER_TTL;
-    assert!(!every.is_zero());
+    let every = renew_every(ttl);
     let mut delay = every;
     let mut valid_until = tokio::time::Instant::now() + ttl;
     loop {
@@ -1859,11 +1869,15 @@ fn build_batch_run_spec(
     parse_batch_job_spec(job, run, project, lease_id).map(|parsed| parsed.spec)
 }
 
-fn upload_artifact_retry_action(status: &tonic::Status, attempt: u32) -> CompleteRetryAction {
+fn upload_artifact_retry_action(
+    status: &tonic::Status,
+    attempt: u32,
+    elapsed: std::time::Duration,
+) -> CompleteRetryAction {
     if matches!(status.code(), tonic::Code::AlreadyExists | tonic::Code::ResourceExhausted) {
         return CompleteRetryAction::Stop;
     }
-    complete_retry_action(status, false, attempt)
+    complete_retry_action(status, false, attempt, elapsed)
 }
 
 async fn upload_job_artifact(
@@ -1878,7 +1892,8 @@ async fn upload_job_artifact(
         payload.is_some(),
         "upload_job_artifact has_payload must match payload presence",
     );
-    for attempt in 1..=COMPLETE_ATTEMPTS {
+    let started = tokio::time::Instant::now();
+    for attempt in 1..=REPORT_ATTEMPTS {
         let mut messages = Vec::new();
         messages.push(crate::proto::UploadJobArtifactRequest {
             payload: Some(crate::proto::upload_job_artifact_request::Payload::Metadata(
@@ -1898,18 +1913,20 @@ async fn upload_job_artifact(
         request.set_timeout(ARTIFACT_UPLOAD_TIMEOUT);
         match client.clone().upload_job_artifact(request).await {
             Ok(response) => return Ok(response.into_inner().artifact_public_id),
-            Err(status) => match upload_artifact_retry_action(&status, attempt) {
-                CompleteRetryAction::RetryAfterBackoff(delay) => {
-                    tracing::warn!(attempt, %status, "uploading job artifact failed; retrying");
-                    tokio::time::sleep(delay).await;
-                },
-                CompleteRetryAction::RetryWithoutStats | CompleteRetryAction::Stop => {
-                    return Err(status);
-                },
+            Err(status) => {
+                match upload_artifact_retry_action(&status, attempt, started.elapsed()) {
+                    CompleteRetryAction::RetryAfterBackoff(delay) => {
+                        tracing::warn!(attempt, %status, "uploading job artifact failed; retrying");
+                        tokio::time::sleep(delay).await;
+                    },
+                    CompleteRetryAction::RetryWithoutStats | CompleteRetryAction::Stop => {
+                        return Err(status);
+                    },
+                }
             },
         }
     }
-    unreachable!("upload_job_artifact loop terminates within COMPLETE_ATTEMPTS")
+    unreachable!("upload_job_artifact loop terminates within REPORT_ATTEMPTS")
 }
 
 fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
@@ -3104,7 +3121,7 @@ async fn report_eval_jobs_with_retry(
     assert!(lease_id > 0);
     assert_ne!(jobs.len(), 0);
     let payload = crate::proto::ReportEvalJobsRequest { eval_job_id, lease_id, jobs };
-    for attempt in 1..=REPORT_EVAL_ATTEMPTS {
+    for attempt in 1..=REPORT_ATTEMPTS {
         let mut request = tonic::Request::new(payload.clone());
         request.set_timeout(crate::agent::RPC_TIMEOUT);
         let mut client = context.client.clone();
@@ -3128,13 +3145,13 @@ async fn report_eval_jobs_with_retry(
                     format!("garimpo rejected evaluated jobs: {}", status.message()),
                 ));
             },
-            Err(status) if attempt < REPORT_EVAL_ATTEMPTS => {
+            Err(status) if attempt < REPORT_ATTEMPTS => {
                 tracing::warn!(attempt, %status, "ReportEvalJobs failed; retrying");
                 tokio::select! {
                     cause = stopper.wait() => {
                         return Err(stopped(cause, context.options.job_timeout));
                     },
-                    () = tokio::time::sleep(REPORT_EVAL_BACKOFF * attempt) => {},
+                    () = tokio::time::sleep(report_backoff(attempt)) => {},
                 }
             },
             Err(status) => {
@@ -4336,13 +4353,23 @@ enum CompleteRetryAction {
     Stop,
 }
 
+fn report_backoff(attempt: u32) -> std::time::Duration {
+    assert!(attempt >= 1, "attempt counter must be 1-based");
+    (REPORT_BACKOFF * attempt).min(REPORT_BACKOFF_MAX)
+}
+
+fn report_retry_delay(attempt: u32, elapsed: std::time::Duration) -> Option<std::time::Duration> {
+    assert!(attempt <= REPORT_ATTEMPTS, "attempt counter must stay within REPORT_ATTEMPTS");
+    let delay = report_backoff(attempt);
+    (attempt < REPORT_ATTEMPTS && elapsed + delay <= REPORT_WINDOW).then_some(delay)
+}
+
 fn complete_retry_action(
     status: &tonic::Status,
     has_stats: bool,
     attempt: u32,
+    elapsed: std::time::Duration,
 ) -> CompleteRetryAction {
-    assert!(attempt >= 1, "attempt counter must be 1-based");
-    assert!(attempt <= COMPLETE_ATTEMPTS, "attempt counter must stay within COMPLETE_ATTEMPTS");
     match status.code() {
         tonic::Code::InvalidArgument if has_stats => CompleteRetryAction::RetryWithoutStats,
         tonic::Code::FailedPrecondition
@@ -4350,10 +4377,10 @@ fn complete_retry_action(
         | tonic::Code::Unauthenticated
         | tonic::Code::PermissionDenied
         | tonic::Code::Unimplemented => CompleteRetryAction::Stop,
-        _ if attempt < COMPLETE_ATTEMPTS => {
-            CompleteRetryAction::RetryAfterBackoff(COMPLETE_BACKOFF * attempt)
+        _ => match report_retry_delay(attempt, elapsed) {
+            Some(delay) => CompleteRetryAction::RetryAfterBackoff(delay),
+            None => CompleteRetryAction::Stop,
         },
-        _ => CompleteRetryAction::Stop,
     }
 }
 
@@ -4403,7 +4430,14 @@ impl JobBackend for crate::agent::Client {
         shutdown: &tokio_util::sync::CancellationToken,
     ) -> Result<(), crate::process::StopCause> {
         let mut client = self.clone();
-        start_lease(&mut client, job_id, lease_id, ttl, shutdown).await
+        start_lease(
+            async move |request| client.renew_lease(request).await,
+            job_id,
+            lease_id,
+            ttl,
+            shutdown,
+        )
+        .await
     }
 
     fn start_logs(
@@ -4467,10 +4501,11 @@ async fn complete<B: JobBackend>(
         stats: execution_stats,
         summary_json,
     };
+    let started = tokio::time::Instant::now();
     let mut attempt: u32 = 1;
     let mut stripped_stats = false;
     for _ in 0..COMPLETE_RPC_STEPS_MAX {
-        assert!(attempt <= COMPLETE_ATTEMPTS);
+        assert!(attempt <= REPORT_ATTEMPTS);
         match backend.send_complete_job(message.clone()).await {
             Ok(response) => {
                 tracing::info!(
@@ -4480,7 +4515,12 @@ async fn complete<B: JobBackend>(
                 );
                 return true;
             },
-            Err(status) => match complete_retry_action(&status, message.stats.is_some(), attempt) {
+            Err(status) => match complete_retry_action(
+                &status,
+                message.stats.is_some(),
+                attempt,
+                started.elapsed(),
+            ) {
                 CompleteRetryAction::RetryWithoutStats => {
                     assert!(!stripped_stats, "stats can only be stripped once");
                     tracing::warn!(
@@ -4654,19 +4694,21 @@ enum ReleaseRetryAction {
     Stop,
 }
 
-fn release_retry_action(status: &tonic::Status, attempt: u32) -> ReleaseRetryAction {
-    assert!(attempt >= 1, "attempt counter must be 1-based");
-    assert!(attempt <= COMPLETE_ATTEMPTS, "attempt counter must stay within COMPLETE_ATTEMPTS");
+fn release_retry_action(
+    status: &tonic::Status,
+    attempt: u32,
+    elapsed: std::time::Duration,
+) -> ReleaseRetryAction {
     match status.code() {
         tonic::Code::FailedPrecondition
         | tonic::Code::InvalidArgument
         | tonic::Code::Unauthenticated
         | tonic::Code::PermissionDenied
         | tonic::Code::Unimplemented => ReleaseRetryAction::Stop,
-        _ if attempt < COMPLETE_ATTEMPTS => {
-            ReleaseRetryAction::RetryAfterBackoff(COMPLETE_BACKOFF * attempt)
+        _ => match report_retry_delay(attempt, elapsed) {
+            Some(delay) => ReleaseRetryAction::RetryAfterBackoff(delay),
+            None => ReleaseRetryAction::Stop,
         },
-        _ => ReleaseRetryAction::Stop,
     }
 }
 
@@ -4687,7 +4729,8 @@ async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i
     assert!(job_id > 0);
     assert!(lease_id > 0);
     let message = crate::proto::ReleaseLeaseRequest { job_id, lease_id };
-    for attempt in 1..=COMPLETE_ATTEMPTS {
+    let started = tokio::time::Instant::now();
+    for attempt in 1..=REPORT_ATTEMPTS {
         let mut request = tonic::Request::new(message);
         request.set_timeout(crate::agent::RPC_TIMEOUT);
         match context.client.clone().release_lease(request).await {
@@ -4710,7 +4753,7 @@ async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i
                 }
                 return;
             },
-            Err(status) => match release_retry_action(&status, attempt) {
+            Err(status) => match release_retry_action(&status, attempt, started.elapsed()) {
                 ReleaseRetryAction::RetryAfterBackoff(delay) => {
                     tracing::warn!(attempt, %status, "releasing the job's lease failed");
                     tokio::time::sleep(delay).await;
@@ -4746,7 +4789,7 @@ async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i
             },
         }
     }
-    unreachable!("release loop terminates within COMPLETE_ATTEMPTS iterations");
+    unreachable!("release loop terminates within REPORT_ATTEMPTS iterations");
 }
 
 fn cache_push_target(assignment: crate::proto::LeasedJobAssignment) -> Option<String> {
@@ -5053,10 +5096,87 @@ mod tests {
         assert_eq!(start.elapsed(), ttl);
     }
 
+    const SERVER_RESTART: std::time::Duration = std::time::Duration::from_secs(100);
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lease_starts_and_renews_through_a_server_restart() {
+        let ttl = crate::options::LEASE_TTL_DEFAULT;
+        let start = tokio::time::Instant::now();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let answer = |cancel_requested| {
+            if start.elapsed() < SERVER_RESTART {
+                return Err(tonic::Status::unavailable("connection refused"));
+            }
+            Ok(tonic::Response::new(crate::proto::RenewLeaseResponse {
+                lease_expires_at: None,
+                cancel_requested,
+            }))
+        };
+
+        let started = crate::job::start_lease(async |_| answer(false), 1, 1, ttl, &shutdown).await;
+        assert_eq!(started, Ok(()));
+        assert!(start.elapsed() <= SERVER_RESTART + crate::job::RENEW_EVERY_MAX);
+
+        let start = tokio::time::Instant::now();
+        let cause = crate::job::keep_lease(
+            async |_| {
+                if start.elapsed() < SERVER_RESTART {
+                    return Err(tonic::Status::unavailable("connection refused"));
+                }
+                answer(true)
+            },
+            1,
+            1,
+            ttl,
+        )
+        .await;
+        assert_eq!(cause, crate::process::StopCause::Cancelled);
+        assert!(start.elapsed() <= SERVER_RESTART + crate::job::RENEW_EVERY_MAX);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn starting_a_lease_gives_up_when_the_lease_expires() {
+        let ttl = crate::options::LEASE_TTL_DEFAULT;
+        let start = tokio::time::Instant::now();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let started = crate::job::start_lease(
+            async |_| Err(tonic::Status::unavailable("connection refused")),
+            1,
+            1,
+            ttl,
+            &shutdown,
+        )
+        .await;
+        assert_eq!(started, Err(crate::process::StopCause::LeaseLost));
+        assert_eq!(start.elapsed(), ttl);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_outcome_reaches_a_server_that_restarts_and_gives_up_within_the_window() {
+        let start = tokio::time::Instant::now();
+        let outcome = || {
+            crate::proto::complete_job_request::Outcome::Succeeded(
+                crate::proto::JobSucceededInput { summary_markdown: None },
+            )
+        };
+        let restarting =
+            MockJobBackend { down_until: Some(start + SERVER_RESTART), ..Default::default() };
+        assert!(crate::job::complete(&restarting, 1, 1, outcome(), None, None).await);
+        assert!(start.elapsed() <= SERVER_RESTART + crate::job::REPORT_BACKOFF_MAX);
+
+        let start = tokio::time::Instant::now();
+        let gone = MockJobBackend {
+            down_until: Some(start + crate::options::LEASE_TTL_DEFAULT),
+            ..Default::default()
+        };
+        assert!(!crate::job::complete(&gone, 1, 1, outcome(), None, None).await);
+        assert!(start.elapsed() <= crate::job::REPORT_WINDOW);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn lease_renewal_recovers_from_two_conflicts_before_expiry() {
         let ttl = crate::options::LEASE_TTL_DEFAULT;
-        let every = ttl / crate::job::RENEWS_PER_TTL;
+        let every = crate::job::renew_every(ttl);
         let start = tokio::time::Instant::now();
         let mut attempts = Vec::new();
         let cause = crate::job::keep_lease(
@@ -5607,27 +5727,36 @@ mod tests {
     fn complete_retry_action_strips_rejected_stats_once_and_stops_on_permanent_errors() {
         let invalid = tonic::Status::invalid_argument("stats.log_bytes_lost out of range");
         assert_eq!(
-            crate::job::complete_retry_action(&invalid, true, 1),
+            crate::job::complete_retry_action(&invalid, true, 1, std::time::Duration::ZERO),
             crate::job::CompleteRetryAction::RetryWithoutStats,
         );
         assert_eq!(
-            crate::job::complete_retry_action(&invalid, false, 1),
+            crate::job::complete_retry_action(&invalid, false, 1, std::time::Duration::ZERO),
             crate::job::CompleteRetryAction::Stop,
         );
 
         let stale = tonic::Status::failed_precondition("stale lease");
         assert_eq!(
-            crate::job::complete_retry_action(&stale, true, 1),
+            crate::job::complete_retry_action(&stale, true, 1, std::time::Duration::ZERO),
             crate::job::CompleteRetryAction::Stop,
         );
 
         let transient = tonic::Status::unavailable("server restarting");
         assert_eq!(
-            crate::job::complete_retry_action(&transient, true, 1),
-            crate::job::CompleteRetryAction::RetryAfterBackoff(crate::job::COMPLETE_BACKOFF),
+            crate::job::complete_retry_action(&transient, true, 1, std::time::Duration::ZERO),
+            crate::job::CompleteRetryAction::RetryAfterBackoff(crate::job::REPORT_BACKOFF),
         );
         assert_eq!(
-            crate::job::complete_retry_action(&transient, false, crate::job::COMPLETE_ATTEMPTS),
+            crate::job::complete_retry_action(
+                &transient,
+                false,
+                crate::job::REPORT_ATTEMPTS,
+                std::time::Duration::ZERO
+            ),
+            crate::job::CompleteRetryAction::Stop,
+        );
+        assert_eq!(
+            crate::job::complete_retry_action(&transient, false, 1, crate::job::REPORT_WINDOW),
             crate::job::CompleteRetryAction::Stop,
         );
     }
@@ -5819,6 +5948,7 @@ mod tests {
         completed: std::sync::Arc<std::sync::Mutex<Vec<crate::proto::CompleteJobRequest>>>,
         flake_reports:
             std::sync::Arc<std::sync::Mutex<Vec<crate::proto::ReportRunFlakeChecksRequest>>>,
+        down_until: Option<tokio::time::Instant>,
     }
 
     impl MockJobBackend {
@@ -5875,7 +6005,13 @@ mod tests {
             request: crate::proto::CompleteJobRequest,
         ) -> impl std::future::Future<Output = crate::job::CompleteResult> + Send {
             self.completed.lock().unwrap().push(request);
-            std::future::ready(Ok(crate::proto::CompleteJobResponse { job: None, run: None }))
+            std::future::ready(
+                if self.down_until.is_some_and(|up| tokio::time::Instant::now() < up) {
+                    Err(tonic::Status::unavailable("connection refused"))
+                } else {
+                    Ok(crate::proto::CompleteJobResponse { job: None, run: None })
+                },
+            )
         }
 
         fn send_report_run_flake_checks(
@@ -7151,19 +7287,28 @@ command = \"true\"
             tonic::Code::Unimplemented,
         ] {
             assert_eq!(
-                crate::job::release_retry_action(&tonic::Status::new(code, "permanent"), 1),
+                crate::job::release_retry_action(
+                    &tonic::Status::new(code, "permanent"),
+                    1,
+                    std::time::Duration::ZERO
+                ),
                 crate::job::ReleaseRetryAction::Stop,
                 "{code:?}"
             );
         }
         assert_eq!(
-            crate::job::release_retry_action(&tonic::Status::unavailable("restarting"), 1),
-            crate::job::ReleaseRetryAction::RetryAfterBackoff(crate::job::COMPLETE_BACKOFF)
+            crate::job::release_retry_action(
+                &tonic::Status::unavailable("restarting"),
+                1,
+                std::time::Duration::ZERO
+            ),
+            crate::job::ReleaseRetryAction::RetryAfterBackoff(crate::job::REPORT_BACKOFF)
         );
         assert_eq!(
             crate::job::release_retry_action(
                 &tonic::Status::unavailable("restarting"),
-                crate::job::COMPLETE_ATTEMPTS,
+                crate::job::REPORT_ATTEMPTS,
+                std::time::Duration::ZERO,
             ),
             crate::job::ReleaseRetryAction::Stop
         );
@@ -8388,18 +8533,27 @@ command = \"true\"
         assert!(!retry_id.is_nil());
 
         assert_eq!(
-            crate::job::upload_artifact_retry_action(&tonic::Status::already_exists("dup"), 1),
+            crate::job::upload_artifact_retry_action(
+                &tonic::Status::already_exists("dup"),
+                1,
+                std::time::Duration::ZERO
+            ),
             crate::job::CompleteRetryAction::Stop,
         );
         assert_eq!(
             crate::job::upload_artifact_retry_action(
                 &tonic::Status::resource_exhausted("too big"),
                 1,
+                std::time::Duration::ZERO
             ),
             crate::job::CompleteRetryAction::Stop,
         );
         assert!(matches!(
-            crate::job::upload_artifact_retry_action(&tonic::Status::unavailable("down"), 1),
+            crate::job::upload_artifact_retry_action(
+                &tonic::Status::unavailable("down"),
+                1,
+                std::time::Duration::ZERO
+            ),
             crate::job::CompleteRetryAction::RetryAfterBackoff(_),
         ));
     }
