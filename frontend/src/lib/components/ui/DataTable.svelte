@@ -26,6 +26,7 @@
     columns: DataTableColumns;
     density?: DataTableDensity;
     class?: string;
+    header?: Snippet;
     children: Snippet;
   }
 
@@ -37,6 +38,7 @@
     columns,
     density = "default",
     class: className = "",
+    header,
     children,
   }: Props = $props();
 
@@ -113,6 +115,9 @@
   padding="none"
   class={className ? `overflow-hidden ${className}` : "overflow-hidden"}
 >
+  {#if header}
+    {@render header()}
+  {/if}
   <div class="overflow-x-auto">
     <table class="w-full border-collapse text-left text-sm">
       <caption
