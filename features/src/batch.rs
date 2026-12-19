@@ -31,6 +31,11 @@ pub async fn tick_batch_scheduler(
                 crate::schedules::tick_schedules_in_tx(connection, grace_period).await?;
             let expired_summary =
                 database::queries::runs::tick_expired_batch_jobs(connection, grace).await?;
+            crate::notifications::enqueue_runs_notifications(
+                connection,
+                &expired_summary.concluded_run_ids,
+            )
+            .await?;
             let mut all_preempted = schedule_outcome.preempted_jobs;
             all_preempted.extend(expired_summary.preempted_jobs);
             let lookups: Vec<(database::types::RunId, crate::metrics::TerminalJobLookup)> =

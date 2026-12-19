@@ -392,6 +392,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         database: runtime_db.clone(),
         github: Some(github_client),
         sentinel: None,
+        notifications: None,
     };
     let msg_id = database::queries::outbox::MessageId::try_from(1).unwrap();
     let check_run_err = Box::pin(database::within(

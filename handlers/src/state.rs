@@ -16,5 +16,7 @@ pub struct AppState {
     pub grafana_webhook_secret: Option<std::sync::Arc<features::github::WebhookSecret>>,
     pub sentinel_config: Option<std::sync::Arc<sentinel::config::Config>>,
     pub sentinel_sweeper: Option<std::sync::Arc<dyn features::sentinel::SweepRunner>>,
+    pub notification_sender:
+        Option<std::sync::Arc<dyn features::notifications::NotificationSender>>,
     pub webhook_trusted_senders: std::sync::Arc<features::github::TrustedSenders>,
 }

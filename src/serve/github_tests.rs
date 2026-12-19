@@ -602,6 +602,7 @@ impl WalkingHarness {
             grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
+            notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
         let webhook_state = handlers::rest::webhook::WebhookState {
@@ -621,6 +622,7 @@ impl WalkingHarness {
         let outbox_context = garimpo::outbox::Context {
             database: outbox_db,
             github: Some(std::sync::Arc::clone(&github_client)),
+            notifications: None,
             sentinel: None,
         };
 
@@ -1191,6 +1193,7 @@ async fn deliver_from_another_reporter(
     let other = garimpo::outbox::Context {
         database: harness.public_db.clone(),
         github: Some(mock_client(harness.mock_addr)),
+        notifications: None,
         sentinel: None,
     };
     let id = garimpo::outbox::MessageId::try_from(1).unwrap();
@@ -6677,6 +6680,7 @@ async fn prepare_config_sync(
     let context = garimpo::outbox::Context {
         database: harness.public_db.clone(),
         github: Some(std::sync::Arc::clone(&harness.github_client)),
+        notifications: None,
         sentinel: None,
     };
     Box::pin(database::within(

@@ -887,6 +887,7 @@ pub struct BatchTickSummary {
     pub moved_to_stopping: usize,
     pub preempted: usize,
     pub preempted_jobs: Vec<PreemptedJob>,
+    pub concluded_run_ids: Vec<crate::types::RunId>,
 }
 
 pub async fn tick_expired_batch_jobs(
@@ -1004,6 +1005,7 @@ pub async fn tick_expired_batch_jobs(
         crate::types::JobState::Running,
         crate::types::JobState::Stopping,
     ];
+    let mut concluded_run_ids = Vec::new();
     for run_id in preempted_run_ids {
         let remaining: Option<crate::types::JobId> = crate::schema::jobs::table
             .filter(
@@ -1033,7 +1035,7 @@ pub async fn tick_expired_batch_jobs(
                 .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
             let next_version = crate::types::PositiveBigint::try_from(next_raw)
                 .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
-            diesel::update(
+            let updated = diesel::update(
                 crate::schema::runs::table.filter(
                     crate::schema::runs::id
                         .eq(run.id)
@@ -1049,11 +1051,14 @@ pub async fn tick_expired_batch_jobs(
             ))
             .execute_at_most(connection, 1)
             .await?;
+            if updated > 0 {
+                concluded_run_ids.push(run.id);
+            }
         }
     }
 
     assert_eq!(preempted, preempted_jobs.len());
-    Ok(BatchTickSummary { moved_to_stopping, preempted, preempted_jobs })
+    Ok(BatchTickSummary { moved_to_stopping, preempted, preempted_jobs, concluded_run_ids })
 }
 
 pub async fn list_retention_artifacts(
