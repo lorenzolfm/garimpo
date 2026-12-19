@@ -89,6 +89,32 @@ the latest attempt of the source step. The step fails if there is nothing to dow
 passed but its artifacts could not be stored. An attempt can store 64 artifacts of up to 16 MiB
 each, and an archive can hold 128 MiB before compression. Symbolic links and `.git` are left out.
 
+Add a `matrix` table to run one step for every combination of values:
+
+```toml
+[[steps]]
+name = "test"
+arch = "{matrix.arch}"
+command = ["cargo", "test", "--profile", "{matrix.profile}"]
+[steps.matrix]
+arch = ["x86_64-linux", "aarch64-darwin"]
+profile = ["dev", "release"]
+exclude = [{ arch = "aarch64-darwin", profile = "release" }]
+include = [{ arch = "x86_64-linux", profile = "bench" }]
+```
+
+This creates `test/x86_64-linux/dev`, `test/x86_64-linux/release`, `test/aarch64-darwin/dev` and
+`test/x86_64-linux/bench`. Names list the values in alphabetical order of their keys. To choose the
+names yourself, put placeholders in `name`. Placeholders also work in `needs`, `when.branch`,
+`arch`, `labels`, `env` values, commands, the container `image`, `junit_reports`, `artifacts` and
+`download_artifacts`. In `download_artifacts`, `from` must name one step, not a whole matrix.
+
+An `include` entry adds its extra keys to every combination that matches its dimension values. If
+none match, it adds a new combination. Use `needs = ["test"]` to wait for the whole matrix or
+`needs = ["test/x86_64-linux/dev"]` for one step. A matrix with placeholders in `name` has no group
+name to depend on. After expansion, `ci.toml` can hold 256 steps and each step can need up to 64
+jobs.
+
 By default, `when.status = "on_success"` requires successful dependencies. Use `"on_failure"`
 to run after at least one dependency fails, or `"always"` to run after all dependencies finish
 regardless of outcome. A skipped failure hook does not trigger another failure hook. Branch and

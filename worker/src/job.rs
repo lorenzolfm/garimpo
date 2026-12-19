@@ -3045,6 +3045,13 @@ fn plan_eval_jobs(
                 "ci.toml step `{step_name}` collides with a flake check or eval job name"
             ));
         }
+        if let Some(group) = &step.group
+            && seen_names.contains(group.as_str())
+        {
+            return Err(format!(
+                "ci.toml matrix step `{group}` collides with a flake check or eval job name"
+            ));
+        }
 
         let mut depends_on = Vec::with_capacity(step.needs.len());
         for dep in &step.needs {
@@ -7714,6 +7721,19 @@ command = \"true\"
         )
         .unwrap();
         assert!(crate::job::plan_eval_jobs(&eval_job, &[], &bad_label_cfg, &ctx).is_err());
+
+        let mut clippy_nix = reserved_nix;
+        clippy_nix[0].job_name = "clippy".to_owned();
+        let group_cfg = crate::config::CiConfig::parse_toml(
+            "[[steps]]\nname = \"clippy\"\ncommand = \"true\"\n[steps.matrix]\nos = [\"a\"]\n",
+        )
+        .unwrap();
+        assert!(crate::job::plan_eval_jobs(&eval_job, &[], &group_cfg, &ctx).is_ok());
+        let Err(error) = crate::job::plan_eval_jobs(&eval_job, &clippy_nix, &group_cfg, &ctx)
+        else {
+            panic!("expected matrix group collision");
+        };
+        assert!(error.contains("matrix step `clippy` collides"), "{error}");
     }
 
     #[tokio::test]
