@@ -310,6 +310,14 @@ pub mod sql_types {
     pub struct NonNegativeSmallint;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "notification_channel_kind"))]
+    pub struct NotificationChannelKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "notification_delivery_status"))]
+    pub struct NotificationDeliveryStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "observability_loki_selector"))]
     pub struct ObservabilityLokiSelector;
 
@@ -1241,6 +1249,39 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NotificationChannelKind;
+    use super::sql_types::SealedSensitive;
+    use super::sql_types::BranchPattern;
+    use super::sql_types::RunTriggerEvent;
+    use super::sql_types::NotificationDeliveryStatus;
+
+    project_notification_channels (id) {
+        id -> Int8,
+        project_id -> Int8,
+        name -> Text,
+        kind -> NotificationChannelKind,
+        target_ciphertext -> SealedSensitive,
+        target_preview -> Text,
+        telegram_chat_id -> Nullable<Text>,
+        secret_ciphertext -> Nullable<SealedSensitive>,
+        has_signing_secret -> Bool,
+        enabled -> Bool,
+        notify_on_failure -> Bool,
+        notify_on_recovery -> Bool,
+        notify_on_fuzz_crash -> Bool,
+        branch_pattern -> Nullable<BranchPattern>,
+        trigger_events -> Array<Nullable<RunTriggerEvent>>,
+        last_delivery_at -> Nullable<Timestamptz>,
+        last_delivery_status -> Nullable<NotificationDeliveryStatus>,
+        last_delivery_http_status -> Nullable<Int2>,
+        last_delivery_error -> Nullable<Text>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::KubernetesNamespace;
     use super::sql_types::ObservabilityLokiSelector;
     use super::sql_types::ObservabilityServiceName;
@@ -1632,6 +1673,7 @@ diesel::joinable!(nix_cache_pins -> jobs (job_id));
 diesel::joinable!(nix_cache_uploads -> jobs (job_id));
 diesel::joinable!(nix_cache_uploads -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_uploads -> nix_caches (cache_id));
+diesel::joinable!(project_notification_channels -> projects (project_id));
 diesel::joinable!(project_observability -> projects (project_id));
 diesel::joinable!(project_probes -> projects (project_id));
 diesel::joinable!(project_secrets -> projects (project_id));
