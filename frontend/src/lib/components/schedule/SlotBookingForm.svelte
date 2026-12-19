@@ -3,9 +3,14 @@
   import { untrack } from "svelte";
   import {
     AlertBanner,
+    Button,
+    ChoiceInput,
     DataTable,
+    HiddenInput,
+    SelectField,
     StatusBadge,
     SurfaceCard,
+    TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
   import {
@@ -226,7 +231,7 @@
   let userEditedTimeZone = $state(initial.userEditedTimeZone);
   let userEditedStartDate = $state(initial.userEditedStartDate);
 
-  const projectOptions = $derived.by(() => {
+  const projectOptions = $derived.by((): readonly ProjectScheduleOption[] => {
     if (mode.kind === "new") {
       return projects;
     }
@@ -237,7 +242,15 @@
     if (projects.some((project) => project.publicId === existingId)) {
       return projects;
     }
-    return [{ publicId: existingId, slug: existingSlug, enabled: false, targets: [] }, ...projects];
+    return [
+      {
+        publicId: existingId,
+        slug: existingSlug,
+        enabled: false,
+        config: { status: "not_synced" },
+      },
+      ...projects,
+    ];
   });
 
   const machineChoices = $derived.by(() =>
@@ -370,9 +383,7 @@
     durationMinutes = Math.max(0, Math.min(1440, total));
   }
 
-  const inputClass =
-    "w-full min-h-10 rounded-control border border-border-strong bg-surface-elevated px-3 " +
-    "py-2 text-sm text-fg-primary placeholder:text-fg-muted";
+  const controlClass = "min-h-10 border-border-strong bg-surface-elevated";
 </script>
 
 <SurfaceCard as="section" ariaLabelledby="booking-form-heading" class="space-y-5">
@@ -384,15 +395,14 @@
     >
       {headingTitle}
     </h2>
-    <button
-      type="button"
+    <Button
+      variant="secondary"
+      size="sm"
       onclick={onClose}
-      class="inline-flex min-h-9 items-center rounded-control border border-border-default
-             bg-surface-subtle px-3 text-xs font-medium text-fg-secondary transition-colors
-             hover:border-border-strong hover:text-fg-primary"
+      class="min-h-9 text-fg-secondary hover:text-fg-primary"
     >
       Cancel
-    </button>
+    </Button>
   </div>
 
   {#if serverProblem}
@@ -401,7 +411,14 @@
 
   {#if mode.kind === "new" && projects.length === 0}
     <AlertBanner tone="warning">
-      No enabled projects are available to schedule. Enable a project on the Projects page first.
+      No enabled projects are available to schedule. Enable a project on the
+      <a
+        href="/projects"
+        class="font-medium text-accent underline underline-offset-2 hover:text-accent-hover"
+      >
+        Projects
+      </a>
+      page first.
     </AlertBanner>
   {:else}
     <form
@@ -436,57 +453,45 @@
       }}
     >
       {#if mode.kind === "edit-schedule"}
-        <input type="hidden" name="schedulePublicId" value={mode.schedule.publicId} />
-        <input type="hidden" name="enabled" value={scheduleEnabled ? "true" : "false"} />
+        <HiddenInput name="schedulePublicId" value={mode.schedule.publicId} />
+        <HiddenInput name="enabled" value={scheduleEnabled ? "true" : "false"} />
       {:else if mode.kind === "edit-slot"}
-        <input type="hidden" name="slotPublicId" value={mode.slot.publicId} />
+        <HiddenInput name="slotPublicId" value={mode.slot.publicId} />
       {/if}
-      <input type="hidden" name="durationMinutes" value={String(durationMinutes)} />
+      <HiddenInput name="durationMinutes" value={String(durationMinutes)} />
       {#if mode.kind !== "new"}
-        <input type="hidden" name="projectPublicId" value={projectPublicId} />
+        <HiddenInput name="projectPublicId" value={projectPublicId} />
       {/if}
 
       <div class="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
         <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
           <span>Project</span>
-          <select
+          <SelectField
             name="projectPublicId"
             bind:value={projectPublicId}
             disabled={mode.kind !== "new"}
-            class={inputClass}
+            class={controlClass}
           >
             {#each projectOptions as project (project.publicId)}
               <option value={project.publicId}>{project.slug}</option>
             {/each}
-          </select>
+          </SelectField>
         </label>
 
         <fieldset class="space-y-1.5">
           <legend class="text-xs font-medium text-fg-secondary">Kind</legend>
           <div class="grid grid-cols-2 gap-2">
             {#each ["fuzz", "mutation"] as const as kindOption (kindOption)}
-              <label
-                class={[
-                  "flex min-h-10 cursor-pointer items-center justify-center gap-2 rounded-control ",
-                  "border px-3 text-sm font-medium transition-colors ",
-                  "focus-within:outline-2 focus-within:outline-offset-2",
-                  "focus-within:outline-accent",
-                  batchKind === kindOption
-                    ? "border-accent/60 bg-accent/15 text-accent-hover"
-                    : "border-border-default bg-surface-elevated text-fg-secondary " +
-                      "hover:border-border-strong hover:text-fg-primary",
-                ]}
+              <ChoiceInput
+                type="radio"
+                name="kind"
+                value={kindOption}
+                checked={batchKind === kindOption}
+                onchange={() => (batchKind = kindOption)}
+                class="flex text-sm"
               >
-                <input
-                  type="radio"
-                  name="kind"
-                  value={kindOption}
-                  checked={batchKind === kindOption}
-                  onchange={() => (batchKind = kindOption)}
-                  class="sr-only"
-                />
                 <span class="capitalize">{kindOption}</span>
-              </label>
+              </ChoiceInput>
             {/each}
           </div>
         </fieldset>
@@ -495,8 +500,8 @@
           <div class="flex items-center justify-between gap-2">
             <label for="schedule-machine">Machine</label>
             {#if machineChoices.length > 0}
-              <button
-                type="button"
+              <Button
+                variant="plain"
                 onclick={() => {
                   if (customMachineMode) {
                     capacityUnit = capacityUnit.trim();
@@ -506,30 +511,30 @@
                 class="text-[11px] text-accent underline underline-offset-2 hover:text-accent-hover"
               >
                 {customMachineMode ? "Pick paired" : "Type custom"}
-              </button>
+              </Button>
             {/if}
           </div>
           {#if customMachineMode || machineChoices.length === 0}
-            <input
+            <TextInput
               id="schedule-machine"
               type="text"
               name="capacityUnit"
               bind:value={capacityUnit}
               placeholder="worker-1"
               required
-              class={inputClass}
+              class={controlClass}
             />
           {:else}
-            <select
+            <SelectField
               id="schedule-machine"
               name="capacityUnit"
               bind:value={capacityUnit}
-              class={inputClass}
+              class={controlClass}
             >
               {#each machineChoices as choice (choice.name)}
                 <option value={choice.name}>{formatWorkerOptionLabel(choice)}</option>
               {/each}
-            </select>
+            </SelectField>
           {/if}
           {#if capacityUnit.trim().length > 0}
             <div class="flex flex-wrap items-center gap-1.5 pt-0.5" aria-label="Machine metadata">
@@ -550,131 +555,91 @@
           <legend class="text-xs font-medium text-fg-secondary">Repeat</legend>
           <div class="flex flex-wrap gap-2">
             {#if mode.kind === "new"}
-              <label
-                class={[
-                  "inline-flex min-h-10 cursor-pointer items-center rounded-control border px-3.5 ",
-                  "text-xs font-medium transition-colors ",
-                  "focus-within:outline-2 focus-within:outline-offset-2",
-                  "focus-within:outline-accent",
-                  repeat === "once"
-                    ? "border-accent/60 bg-accent/15 text-accent-hover"
-                    : "border-border-default bg-surface-elevated text-fg-secondary " +
-                      "hover:border-border-strong hover:text-fg-primary",
-                ]}
+              <ChoiceInput
+                type="radio"
+                name="repeat"
+                value="once"
+                checked={repeat === "once"}
+                onchange={() => (repeat = "once")}
+                class="px-3.5"
               >
-                <input
-                  type="radio"
-                  name="repeat"
-                  value="once"
-                  checked={repeat === "once"}
-                  onchange={() => (repeat = "once")}
-                  class="sr-only"
-                />
                 <span>Once</span>
-              </label>
+              </ChoiceInput>
             {/if}
-            <label
-              class={[
-                "inline-flex min-h-10 cursor-pointer items-center rounded-control border px-3.5 ",
-                "text-xs font-medium transition-colors ",
-                "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent",
-                repeat === "every_night"
-                  ? "border-accent/60 bg-accent/15 text-accent-hover"
-                  : "border-border-default bg-surface-elevated text-fg-secondary " +
-                    "hover:border-border-strong hover:text-fg-primary",
-              ]}
+            <ChoiceInput
+              type="radio"
+              name="repeat"
+              value="every_night"
+              checked={repeat === "every_night"}
+              onchange={() => {
+                repeat = "every_night";
+                daysOfWeek = everyNightDays();
+              }}
+              class="px-3.5"
             >
-              <input
-                type="radio"
-                name="repeat"
-                value="every_night"
-                checked={repeat === "every_night"}
-                onchange={() => {
-                  repeat = "every_night";
-                  daysOfWeek = everyNightDays();
-                }}
-                class="sr-only"
-              />
               <span>Every night</span>
-            </label>
-            <label
-              class={[
-                "inline-flex min-h-10 cursor-pointer items-center rounded-control border px-3.5 ",
-                "text-xs font-medium transition-colors ",
-                "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent",
-                repeat === "chosen_days"
-                  ? "border-accent/60 bg-accent/15 text-accent-hover"
-                  : "border-border-default bg-surface-elevated text-fg-secondary " +
-                    "hover:border-border-strong hover:text-fg-primary",
-              ]}
+            </ChoiceInput>
+            <ChoiceInput
+              type="radio"
+              name="repeat"
+              value="chosen_days"
+              checked={repeat === "chosen_days"}
+              onchange={() => (repeat = "chosen_days")}
+              class="px-3.5"
             >
-              <input
-                type="radio"
-                name="repeat"
-                value="chosen_days"
-                checked={repeat === "chosen_days"}
-                onchange={() => (repeat = "chosen_days")}
-                class="sr-only"
-              />
               <span>Chosen days</span>
-            </label>
+            </ChoiceInput>
           </div>
 
           {#if repeat === "chosen_days"}
             <div class="flex flex-wrap gap-2 pt-1" role="group" aria-label="Days of week">
               {#each WEEKDAY_KEYS as key (key)}
                 {@const label = WEEKDAY_LABELS[key]}
-                <label
-                  class={[
-                    "inline-flex min-h-10 min-w-12 cursor-pointer items-center justify-center ",
-                    "rounded-control border px-2.5 text-xs font-medium transition-colors ",
-                    "focus-within:outline-2 focus-within:outline-offset-2 " +
-                      "focus-within:outline-accent",
-                    daysOfWeek[key]
-                      ? "border-accent/60 bg-accent/15 text-accent-hover"
-                      : "border-border-default bg-surface-elevated text-fg-secondary " +
-                        "hover:border-border-strong hover:text-fg-primary",
-                  ]}
+                <ChoiceInput
+                  type="checkbox"
+                  name={`day_${key}`}
+                  checked={daysOfWeek[key]}
+                  onchange={(event) => {
+                    daysOfWeek = { ...daysOfWeek, [key]: event.currentTarget.checked };
+                  }}
+                  aria-label={label.full}
+                  class="min-w-12 px-2.5"
                 >
-                  <input
-                    type="checkbox"
-                    name={`day_${key}`}
-                    checked={daysOfWeek[key]}
-                    onchange={(event) => {
-                      daysOfWeek = { ...daysOfWeek, [key]: event.currentTarget.checked };
-                    }}
-                    class="sr-only"
-                    aria-label={label.full}
-                  />
                   <span>{label.short}</span>
-                </label>
+                </ChoiceInput>
               {/each}
             </div>
           {/if}
         </fieldset>
       {:else}
-        <input type="hidden" name="repeat" value="once" />
+        <HiddenInput name="repeat" value="once" />
       {/if}
 
       <div class="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
         {#if repeat === "once"}
           <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
             <span>Start date</span>
-            <input
+            <TextInput
               type="date"
               name="startDate"
               bind:value={startDate}
               oninput={() => (userEditedStartDate = true)}
               onchange={() => (userEditedStartDate = true)}
               required
-              class={inputClass}
+              class={controlClass}
             />
           </label>
         {/if}
 
         <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
           <span>Start time</span>
-          <input type="time" name="startTime" bind:value={startTime} required class={inputClass} />
+          <TextInput
+            type="time"
+            name="startTime"
+            bind:value={startTime}
+            required
+            class={controlClass}
+          />
         </label>
 
         <div class="grid gap-1.5 text-xs font-medium text-fg-secondary">
@@ -682,20 +647,20 @@
           <div class="flex items-center gap-2">
             <label class="flex flex-1 items-center gap-1.5">
               <span class="sr-only">Duration hours</span>
-              <input
+              <TextInput
                 type="number"
                 min="0"
                 max="24"
                 value={durationHours}
                 oninput={(event) =>
                   setDurationParts(Number(event.currentTarget.value), durationRemMinutes)}
-                class={inputClass}
+                class={controlClass}
               />
               <span class="font-mono text-xs text-fg-muted">h</span>
             </label>
             <label class="flex flex-1 items-center gap-1.5">
               <span class="sr-only">Duration minutes</span>
-              <input
+              <TextInput
                 type="number"
                 min="0"
                 max="59"
@@ -703,18 +668,18 @@
                 value={durationRemMinutes}
                 oninput={(event) =>
                   setDurationParts(durationHours, Number(event.currentTarget.value))}
-                class={inputClass}
+                class={controlClass}
               />
               <span class="font-mono text-xs text-fg-muted">m</span>
             </label>
           </div>
           <div class="flex flex-wrap gap-1.5 pt-0.5">
             {#each DURATION_PRESETS_MINUTES as preset (preset)}
-              <button
-                type="button"
+              <Button
+                variant="plain"
                 onclick={() => (durationMinutes = preset)}
                 class={[
-                  "rounded border px-2 py-0.5 font-mono text-[11px] transition-colors",
+                  "rounded border px-2 py-0.5 font-mono text-[11px]",
                   durationMinutes === preset
                     ? "border-accent/60 bg-accent/15 text-accent-hover"
                     : "border-border-default bg-surface-subtle text-fg-secondary " +
@@ -722,25 +687,25 @@
                 ]}
               >
                 {formatSliceDuration(preset * 60)}
-              </button>
+              </Button>
             {/each}
           </div>
         </div>
 
         <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
           <span>Time zone</span>
-          <select
+          <SelectField
             name="timeZone"
             bind:value={timeZone}
             onchange={() => (userEditedTimeZone = true)}
-            class={inputClass}
+            class={controlClass}
           >
             {#each timeZoneOptions as tz (tz)}
               <option value={tz}>
                 {tz === browserTimeZone ? `${tz} (browser)` : tz}
               </option>
             {/each}
-          </select>
+          </SelectField>
         </label>
       </div>
 
@@ -748,7 +713,7 @@
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div class="grid gap-1.5 text-xs font-medium text-fg-secondary">
             <label for="schedule-shard-count">Mutation shards (1–31)</label>
-            <input
+            <TextInput
               id="schedule-shard-count"
               type="number"
               name="shardCount"
@@ -757,15 +722,15 @@
               step="1"
               bind:value={shardCount}
               required
-              class={inputClass}
+              class={controlClass}
             />
             <div class="flex flex-wrap gap-1.5 pt-0.5">
               {#each MUTATION_SHARD_PRESETS as preset (preset)}
-                <button
-                  type="button"
+                <Button
+                  variant="plain"
                   onclick={() => (shardCount = preset)}
                   class={[
-                    "rounded border px-2 py-0.5 font-mono text-[11px] transition-colors",
+                    "rounded border px-2 py-0.5 font-mono text-[11px]",
                     shardCount === preset
                       ? "border-accent/60 bg-accent/15 text-accent-hover"
                       : "border-border-default bg-surface-subtle text-fg-secondary " +
@@ -774,7 +739,7 @@
                 >
                   {preset}
                   {preset === 1 ? "shard" : "shards"}
-                </button>
+                </Button>
               {/each}
             </div>
           </div>
@@ -835,7 +800,7 @@
       {#if !conflictCheck.ok}
         <AlertBanner tone="error">{conflictCheck.message}</AlertBanner>
       {:else if conflictCheck.occurrenceCount > 0}
-        <p class="font-mono text-xs text-emerald-300">
+        <p class="font-mono text-xs text-status-ok-text">
           No conflicts found across
           {conflictCheck.occurrenceCount === 1
             ? "this slot"
@@ -844,24 +809,23 @@
       {/if}
 
       <div class="flex flex-wrap items-center justify-end gap-3 pt-1">
-        <button
-          type="button"
+        <Button
+          variant="secondary"
+          size="sm"
           onclick={onClose}
-          class="inline-flex min-h-10 items-center rounded-control border border-border-default
-                 bg-surface-elevated px-4 text-xs font-medium text-fg-secondary transition-colors
-                 hover:border-border-strong hover:text-fg-primary"
+          class="min-h-10 bg-surface-elevated px-4 text-fg-secondary hover:text-fg-primary"
         >
           Cancel
-        </button>
-        <button
+        </Button>
+        <Button
           type="submit"
+          variant="primary"
+          size="sm"
           disabled={!canSubmit}
-          class="inline-flex min-h-10 items-center rounded-control bg-accent px-4 text-xs
-                 font-semibold text-canvas transition-colors hover:bg-accent-hover
-                 disabled:cursor-not-allowed disabled:opacity-50"
+          class="min-h-10 px-4"
         >
           {submitting ? "Saving…" : submitLabel}
-        </button>
+        </Button>
       </div>
     </form>
   {/if}

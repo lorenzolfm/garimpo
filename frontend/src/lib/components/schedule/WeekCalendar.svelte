@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { Button } from "$lib/components/ui";
   import {
     CALENDAR_HOURS,
     HOUR_MARKS,
@@ -161,8 +162,8 @@
           {#each CALENDAR_HOURS as hour, hourIndex (hour)}
             {@const startMinute = gridCellStartMinute(hour)}
             {@const isFocusedCell = dayIndex === focusedDayIndex && hourIndex === focusedHourIndex}
-            <button
-              type="button"
+            <Button
+              variant="plain"
               tabindex={isFocusedCell ? 0 : -1}
               data-date={dateKey}
               data-hour={hour}
@@ -171,15 +172,16 @@
                 focusedDayIndex = dayIndex;
                 focusedHourIndex = hourIndex;
               }}
-              onkeydown={(event) => handleCellKeydown(dayIndex, hourIndex, event)}
-              onclick={(event) => onSelectOpenSlot(dateKey, startMinute, event.currentTarget)}
+              onkeydown={(event: KeyboardEvent) => handleCellKeydown(dayIndex, hourIndex, event)}
+              onclick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
+                onSelectOpenSlot(dateKey, startMinute, event.currentTarget)}
               class={[
-                "absolute inset-x-0 z-10 cursor-pointer border-t text-left transition-colors ",
+                "absolute inset-x-0 z-10 cursor-pointer border-t text-left ",
                 "hover:bg-accent/10 focus-visible:z-30 focus-visible:bg-accent/12",
                 hour % 2 === 0 ? "border-border-subtle/70" : "border-border-subtle/25",
               ]}
               style={`top: ${hour * HOUR_HEIGHT_PX}px; height: ${HOUR_HEIGHT_PX}px;`}
-            ></button>
+            />
           {/each}
 
           {#if isToday}
@@ -310,17 +312,15 @@
               </span>
             {/if}
           </div>
-          <button
-            type="button"
+          <Button
+            variant="secondary"
+            size="sm"
             aria-label={`Book slot on ${header.fullLabel}`}
-            onclick={(event) =>
+            label="+ Book"
+            onclick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
               onSelectOpenSlot(dateKey, DEFAULT_MOBILE_BOOK_MINUTE, event.currentTarget)}
-            class="inline-flex min-h-9 items-center rounded-control border border-border-default
-                   bg-surface-elevated px-2.5 text-xs font-medium text-fg-primary transition-colors
-                   hover:border-accent/60 hover:text-accent-hover"
-          >
-            + Book
-          </button>
+            class="min-h-9 bg-surface-elevated px-2.5 hover:border-accent/60 hover:text-accent"
+          />
         </div>
 
         {#if daySegments.length === 0}
@@ -364,8 +364,8 @@
                       </span>
                       {#if mobileShardLabel}
                         <span
-                          class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2
-                                 py-0.5 font-mono text-[11px] text-violet-200"
+                          class="rounded-full border border-category-border bg-category-bg px-2
+                                 py-0.5 font-mono text-[11px] text-category-text"
                         >
                           {mobileShardLabel}
                         </span>

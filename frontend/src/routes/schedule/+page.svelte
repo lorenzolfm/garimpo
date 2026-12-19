@@ -12,10 +12,14 @@
   import WeekCalendar from "$lib/components/schedule/WeekCalendar.svelte";
   import {
     AlertBanner,
+    Button,
     DataTable,
+    HiddenInput,
     LiveRefreshControl,
     PageHeader,
     SectionHeading,
+    SegmentedToggle,
+    SelectField,
     StatusBadge,
     SurfaceCard,
     type DataTableColumns,
@@ -26,6 +30,9 @@
     batchKindLabel,
     buildGridBookingPrefill,
     buildMachineChoices,
+    buildProjectChoices,
+    filterSchedules,
+    filterSlots,
     findWorkerByName,
     formatCountdown,
     formatDateTimeInZone,
@@ -36,6 +43,7 @@
     formatSlotTimeRange,
     formatWeekRangeLabel,
     formatWorkerOptionLabel,
+    hasActiveScheduleFilters,
     isDifferentTimeZone,
     isValidIanaTimeZone,
     localDateKey,
@@ -150,6 +158,14 @@
     return null;
   }
 
+  const KIND_FILTER_OPTIONS = [
+    { value: "all", label: "All" },
+    { value: "fuzz", label: "Fuzz" },
+    { value: "mutation", label: "Mutation" },
+  ] as const;
+
+  let suppressNextQueryPrefill = false;
+
   let bookingDrawer = $state<BookingDrawerState | null>(untrack(initialBookingDrawer));
   let lastAppliedQueryPrefillKey = untrack(() =>
     data.selectedSlotId === null ? queryPrefillKey(data.queryPrefill) : null,
@@ -173,6 +189,10 @@
       return;
     }
     lastAppliedQueryPrefillKey = key;
+    if (suppressNextQueryPrefill) {
+      suppressNextQueryPrefill = false;
+      return;
+    }
     if (key !== null && data.queryPrefill.openBooking) {
       dismissedFeedback = true;
       bookingNotice = null;
@@ -348,28 +368,54 @@
     return () => clearInterval(timer);
   });
 
+  const activeFilters = $derived({
+    machine: data.machineFilter ?? null,
+    project: data.projectFilter ?? null,
+    kind: data.kindFilter ?? null,
+  });
+  const hasActiveFilters = $derived(hasActiveScheduleFilters(activeFilters));
+
+  const activeFilterSummary = $derived.by(() => {
+    const parts: string[] = [];
+    if (activeFilters.machine) {
+      parts.push(activeFilters.machine);
+    }
+    if (activeFilters.project) {
+      parts.push(activeFilters.project);
+    }
+    if (activeFilters.kind) {
+      parts.push(batchKindLabel(activeFilters.kind));
+    }
+    return parts.join(" · ");
+  });
+
   const machineChoices = $derived.by(() =>
     buildMachineChoices(
       data.workers,
       [
         ...data.slots.map((slot) => slot.capacityUnit),
         ...data.schedules.map((schedule) => schedule.capacityUnit),
-        ...(data.machineFilter ? [data.machineFilter] : []),
+        ...(activeFilters.machine ? [activeFilters.machine] : []),
       ],
       { sort: true },
     ),
   );
 
-  const selectedFilterWorker = $derived(findWorkerByName(data.workers, data.machineFilter));
-  const selectedFilterBadges = $derived(
-    data.machineFilter ? workerMetadataBadges(selectedFilterWorker) : [],
+  const projectChoices = $derived.by(() =>
+    buildProjectChoices(data.projects, [
+      ...data.slots.map((slot) => slot.projectSlug),
+      ...data.schedules.map((schedule) => schedule.projectSlug),
+      ...(activeFilters.project ? [activeFilters.project] : []),
+    ]),
   );
 
-  const filteredSlots = $derived(
-    data.machineFilter
-      ? data.slots.filter((slot) => slot.capacityUnit === data.machineFilter)
-      : data.slots,
+  const selectedFilterWorker = $derived(findWorkerByName(data.workers, activeFilters.machine));
+  const selectedFilterBadges = $derived(
+    activeFilters.machine ? workerMetadataBadges(selectedFilterWorker) : [],
   );
+
+  const filteredSlots = $derived(filterSlots(data.slots, activeFilters));
+  const filteredSchedules = $derived(filterSchedules(data.schedules, activeFilters));
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
   const todayWeekStart = $derived(startOfWeekDateKey(localDateKey(now, browserTimeZone)));
@@ -378,11 +424,15 @@
     week?: string;
     slot?: string | null;
     machine?: string | null;
+    project?: string | null;
+    kind?: BatchKindName | null;
   }): string {
     const params = new URLSearchParams();
     const week = next.week ?? data.weekStart;
     const slot = "slot" in next ? next.slot : data.selectedSlotId;
-    const machine = "machine" in next ? next.machine : data.machineFilter;
+    const machine = "machine" in next ? next.machine : activeFilters.machine;
+    const project = "project" in next ? next.project : activeFilters.project;
+    const kind = "kind" in next ? next.kind : activeFilters.kind;
     if (week) {
       params.set("week", week);
     }
@@ -392,8 +442,27 @@
     if (machine) {
       params.set("machine", machine);
     }
+    if (project) {
+      params.set("project", project);
+    }
+    if (kind) {
+      params.set("kind", kind);
+    }
     const query = params.toString();
     return query.length > 0 ? `/schedule?${query}` : "/schedule";
+  }
+
+  function applyFilterNavigation(next: {
+    machine?: string | null;
+    project?: string | null;
+    kind?: BatchKindName | null;
+  }) {
+    suppressNextQueryPrefill = true;
+    void goto(buildScheduleUrl(next), { reset: false });
+  }
+
+  function clearFilters() {
+    applyFilterNavigation({ machine: null, project: null, kind: null });
   }
 
   function slotHref(slotPublicId: string): string {
@@ -649,20 +718,20 @@
           onToggle={() => (paused = !paused)}
           onRefresh={() => void refreshNow()}
         />
-        <button
-          bind:this={newSlotButton}
-          type="button"
+        <Button
+          bind:element={newSlotButton}
+          variant="primary"
+          size="sm"
           aria-expanded={bookingDrawer?.kind === "new"}
           aria-haspopup="dialog"
-          onclick={(event) =>
+          onclick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
             bookingDrawer?.kind === "new"
               ? void closeBookingDrawer()
               : openNewBooking(event.currentTarget)}
-          class="inline-flex min-h-10 items-center rounded-control bg-accent px-4 text-xs
-                 font-semibold text-canvas transition-colors hover:bg-accent-hover"
+          class="min-h-10 px-4"
         >
           {bookingDrawer?.kind === "new" ? "Close form" : "New slot"}
-        </button>
+        </Button>
       </div>
     {/snippet}
   </PageHeader>
@@ -697,11 +766,20 @@
     </div>
 
     {#if nextUp.running.length === 0 && nextUp.next === null}
-      <p class="text-sm text-fg-secondary">
-        No active or upcoming slots booked. Use <span class="font-medium text-fg-primary"
-          >New slot</span
-        > to schedule a fuzzing or mutation window.
-      </p>
+      {#if hasActiveFilters}
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <p class="text-sm text-fg-secondary">
+            No active or upcoming slots match the current filters ({activeFilterSummary}).
+          </p>
+          <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
+        </div>
+      {:else}
+        <p class="text-sm text-fg-secondary">
+          No active or upcoming slots booked. Use <span class="font-medium text-fg-primary"
+            >New slot</span
+          > to schedule a fuzzing or mutation window.
+        </p>
+      {/if}
     {:else}
       <div class="grid grid-cols-1 gap-3 md:grid-cols-2">
         {#each nextUp.running as activeSlot (activeSlot.publicId)}
@@ -712,16 +790,17 @@
             data-sveltekit-reset="false"
             onclick={(event) => captureTrigger(event.currentTarget)}
             class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
-                   border-sky-400/50 bg-sky-500/12 p-3.5 transition-colors
-                   hover:border-sky-300/75 hover:bg-sky-500/18"
+                   border-status-info-border bg-status-info-bg p-3.5 transition-colors
+                   hover:border-status-info-dot/70"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span
-                class="inline-flex items-center gap-2 font-mono text-xs font-semibold text-sky-200"
+                class="inline-flex items-center gap-2 font-mono text-xs font-semibold
+                       text-status-info-text"
               >
                 <span
                   aria-hidden="true"
-                  class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-sky-400"
+                  class="h-2 w-2 shrink-0 animate-pulse rounded-full bg-status-info-dot"
                 ></span>
                 Running now
               </span>
@@ -731,8 +810,8 @@
               <span>{activeSlot.projectSlug} · {batchKindLabel(activeSlot.kind)}</span>
               {#if activeShardLabel}
                 <span
-                  class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2 py-0.5
-                         font-mono text-[11px] font-medium text-violet-200"
+                  class="rounded-full border border-category-border bg-category-bg px-2 py-0.5
+                         font-mono text-[11px] font-medium text-category-text"
                 >
                   {activeShardLabel}
                 </span>
@@ -765,8 +844,8 @@
             data-sveltekit-reset="false"
             onclick={(event) => captureTrigger(event.currentTarget)}
             class="flex min-h-11 flex-col justify-between gap-2 rounded-lg border
-                   border-amber-400/40 bg-amber-500/10 p-3.5 transition-colors
-                   hover:border-amber-300/70 hover:bg-amber-500/15"
+                   border-status-warning-border bg-status-warning-bg p-3.5 transition-colors
+                   hover:border-status-warning-dot/70"
           >
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-mono text-xs font-semibold text-accent-hover">
@@ -778,8 +857,8 @@
               <span>{upcoming.projectSlug} · {batchKindLabel(upcoming.kind)}</span>
               {#if upcomingShardLabel}
                 <span
-                  class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2 py-0.5
-                         font-mono text-[11px] font-medium text-violet-200"
+                  class="rounded-full border border-category-border bg-category-bg px-2 py-0.5
+                         font-mono text-[11px] font-medium text-category-text"
                 >
                   {upcomingShardLabel}
                 </span>
@@ -901,27 +980,25 @@
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
-        {#if machineChoices.length > 0 || data.machineFilter !== null}
+        {#if machineChoices.length > 0 || activeFilters.machine !== null}
           <div class="flex flex-wrap items-center gap-2">
             <label class="inline-flex items-center gap-2 text-xs text-fg-secondary">
               <span class="sr-only">Filter by machine</span>
-              <select
+              <SelectField
+                size="sm"
                 aria-label="Filter by machine"
-                value={data.machineFilter ?? ""}
+                value={activeFilters.machine ?? ""}
                 onchange={(event) => {
                   const value = event.currentTarget.value;
-                  void goto(buildScheduleUrl({ machine: value || null }), {
-                    reset: false,
-                  });
+                  applyFilterNavigation({ machine: value || null });
                 }}
-                class="min-h-9 rounded-control border border-border-default bg-surface-elevated
-                       px-2.5 text-xs text-fg-primary"
+                class="min-h-9 w-auto bg-surface-elevated font-mono"
               >
                 <option value="">All machines</option>
                 {#each machineChoices as choice (choice.name)}
                   <option value={choice.name}>{formatWorkerOptionLabel(choice)}</option>
                 {/each}
-              </select>
+              </SelectField>
             </label>
             {#if selectedFilterBadges.length > 0}
               <div class="flex flex-wrap items-center gap-1.5" aria-label="Selected machine status">
@@ -931,6 +1008,43 @@
               </div>
             {/if}
           </div>
+        {/if}
+
+        {#if projectChoices.length > 0 || activeFilters.project !== null}
+          <label class="inline-flex items-center gap-2 text-xs text-fg-secondary">
+            <span class="sr-only">Filter by project</span>
+            <SelectField
+              size="sm"
+              aria-label="Filter by project"
+              value={activeFilters.project ?? ""}
+              onchange={(event) => {
+                const value = event.currentTarget.value;
+                applyFilterNavigation({ project: value || null });
+              }}
+              class="min-h-9 w-auto bg-surface-elevated font-mono"
+            >
+              <option value="">All projects</option>
+              {#each projectChoices as slug (slug)}
+                <option value={slug}>{slug}</option>
+              {/each}
+            </SelectField>
+          </label>
+        {/if}
+
+        <SegmentedToggle
+          label="Filter by kind"
+          hideLabel
+          options={KIND_FILTER_OPTIONS}
+          value={activeFilters.kind ?? "all"}
+          onchange={(nextKind) => {
+            applyFilterNavigation({ kind: nextKind === "all" ? null : nextKind });
+          }}
+        />
+
+        {#if hasActiveFilters}
+          <Button variant="secondary" size="sm" onclick={clearFilters} class="min-h-9">
+            Clear filters
+          </Button>
         {/if}
 
         <nav aria-label="Week navigation" class="inline-flex items-center gap-1.5">
@@ -967,6 +1081,15 @@
       </div>
     </div>
 
+    {#if hasActiveFilters && filteredSlots.length === 0}
+      <AlertBanner tone="status">
+        No slots match the current filters ({activeFilterSummary}).
+        {#snippet action()}
+          <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
+        {/snippet}
+      </AlertBanner>
+    {/if}
+
     <WeekCalendar
       slots={filteredSlots}
       weekStart={data.weekStart}
@@ -980,8 +1103,23 @@
   </section>
 
   <section aria-labelledby="recurring-schedules-heading" class="space-y-3">
-    <div id="recurring-schedules-heading">
-      <SectionHeading title="Recurring schedules" />
+    <div
+      id="recurring-schedules-heading"
+      class="flex flex-wrap items-baseline justify-between gap-2"
+    >
+      <div class="flex flex-wrap items-baseline gap-3">
+        <SectionHeading title="Recurring schedules" />
+        {#if hasActiveFilters}
+          <span class="font-mono text-xs text-fg-secondary">
+            Filtered: {activeFilterSummary}
+          </span>
+        {/if}
+      </div>
+      {#if data.schedules.length > 0}
+        <span class="font-mono text-xs text-fg-muted">
+          {filteredSchedules.length} of {data.schedules.length}
+        </span>
+      {/if}
     </div>
 
     {#if data.schedules.length === 0}
@@ -991,13 +1129,27 @@
           > to book a nightly or weekly fuzzing or mutation schedule.
         </p>
       </SurfaceCard>
+    {:else if filteredSchedules.length === 0}
+      <SurfaceCard as="div" class="flex flex-wrap items-center justify-between gap-3">
+        <p class="text-sm text-fg-secondary">
+          No recurring schedules match the current filters ({activeFilterSummary}).
+        </p>
+        <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
+      </SurfaceCard>
     {:else}
       <DataTable caption="Recurring fuzzing and mutation schedules" columns={scheduleColumns}>
-        {#each data.schedules as schedule (schedule.publicId)}
+        {#each filteredSchedules as schedule (schedule.publicId)}
           {@const browserWindow = formatScheduleStartInBrowser(schedule)}
           {@const busy = togglingScheduleId === schedule.publicId}
           <tr>
-            <td class="px-4 py-3 font-medium text-fg-primary">{schedule.projectSlug}</td>
+            <td class="px-4 py-3 font-medium text-fg-primary">
+              <a
+                href={`/projects/${encodeURIComponent(schedule.projectSlug)}`}
+                class="font-mono text-accent underline underline-offset-4 hover:text-accent-hover"
+              >
+                {schedule.projectSlug}
+              </a>
+            </td>
             <td class="px-4 py-3 font-mono text-xs uppercase text-fg-secondary">
               {schedule.kind}
             </td>
@@ -1023,7 +1175,12 @@
               {formatSliceDuration(schedule.durationSeconds)}
             </td>
             <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
-              {schedule.capacityUnit}
+              <a
+                href="/machines"
+                class="text-accent underline underline-offset-4 hover:text-accent-hover"
+              >
+                {schedule.capacityUnit}
+              </a>
             </td>
             <td class="px-4 py-3">
               <StatusBadge
@@ -1035,16 +1192,16 @@
             </td>
             <td class="px-4 py-3 text-right">
               <div class="inline-flex flex-wrap items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onclick={(event) => openEditSchedule(schedule, event.currentTarget)}
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onclick={(event: MouseEvent & { currentTarget: HTMLButtonElement }) =>
+                    openEditSchedule(schedule, event.currentTarget)}
                   aria-label={`Edit schedule for ${schedule.projectSlug} ${schedule.kind}`}
-                  class="inline-flex min-h-9 items-center rounded-control border
-                         border-border-default bg-surface-elevated px-2.5 text-xs font-medium
-                         text-fg-primary transition-colors hover:border-border-strong"
+                  class="min-h-9 bg-surface-elevated px-2.5"
                 >
                   Edit
-                </button>
+                </Button>
                 <form
                   method="POST"
                   action="?/setScheduleEnabled"
@@ -1059,25 +1216,24 @@
                     };
                   }}
                 >
-                  <input type="hidden" name="schedulePublicId" value={schedule.publicId} />
-                  <input type="hidden" name="enabled" value={schedule.enabled ? "false" : "true"} />
-                  <button
+                  <HiddenInput name="schedulePublicId" value={schedule.publicId} />
+                  <HiddenInput name="enabled" value={schedule.enabled ? "false" : "true"} />
+                  <Button
                     type="submit"
+                    variant="secondary"
+                    size="sm"
                     disabled={busy}
                     aria-label={schedule.enabled
                       ? `Pause schedule for ${schedule.projectSlug} ${schedule.kind}`
                       : `Resume schedule for ${schedule.projectSlug} ${schedule.kind}`}
-                    class="inline-flex min-h-9 items-center rounded-control border
-                           border-border-default bg-surface-elevated px-2.5 text-xs font-medium
-                           text-fg-primary transition-colors hover:border-border-strong
-                           disabled:opacity-60"
+                    class="min-h-9 bg-surface-elevated px-2.5"
                   >
                     {#if busy}
                       {schedule.enabled ? "Pausing…" : "Resuming…"}
                     {:else}
                       {schedule.enabled ? "Pause" : "Resume"}
                     {/if}
-                  </button>
+                  </Button>
                 </form>
               </div>
             </td>

@@ -64,6 +64,7 @@ const DATE_KEY_YEAR_MAX = 9998;
 const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CAPACITY_UNIT_PATTERN = /^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$/;
+const PROJECT_SLUG_PATTERN = /^[a-z0-9]([a-z0-9._-]{0,62}[a-z0-9])?$/i;
 const IANA_TIME_ZONE_PATTERN = /^[A-Za-z0-9_+.-]+(\/[A-Za-z0-9_+.-]+)*$/;
 const IANA_TIME_ZONE_DOT_SEGMENT_PATTERN = /(^|\/)\.\.?(\/|$)/;
 const IANA_TIME_ZONE_BYTES_MAX = 64;
@@ -281,6 +282,87 @@ export function isValidCapacityUnit(value: string): boolean {
   return CAPACITY_UNIT_PATTERN.test(value.trim());
 }
 
+export function isValidProjectSlug(value: string): boolean {
+  return PROJECT_SLUG_PATTERN.test(value.trim());
+}
+
+export interface ScheduleFilters {
+  machine?: string | null;
+  project?: string | null;
+  kind?: BatchKindName | null;
+}
+
+export function hasActiveScheduleFilters(filters: ScheduleFilters): boolean {
+  return Boolean(filters.machine || filters.project || filters.kind);
+}
+
+export function filterSlots(slots: readonly SlotView[], filters: ScheduleFilters): SlotView[] {
+  const machine = filters.machine ?? null;
+  const projectLower = filters.project ? filters.project.toLowerCase() : null;
+  const kind = filters.kind ?? null;
+  if (machine === null && projectLower === null && kind === null) {
+    return [...slots];
+  }
+  return slots.filter((slot) => {
+    if (machine !== null && slot.capacityUnit !== machine) {
+      return false;
+    }
+    if (projectLower !== null && slot.projectSlug.toLowerCase() !== projectLower) {
+      return false;
+    }
+    if (kind !== null && slot.kind !== kind) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function filterSchedules(
+  schedules: readonly ScheduleView[],
+  filters: ScheduleFilters,
+): ScheduleView[] {
+  const machine = filters.machine ?? null;
+  const projectLower = filters.project ? filters.project.toLowerCase() : null;
+  const kind = filters.kind ?? null;
+  if (machine === null && projectLower === null && kind === null) {
+    return [...schedules];
+  }
+  return schedules.filter((schedule) => {
+    if (machine !== null && schedule.capacityUnit !== machine) {
+      return false;
+    }
+    if (projectLower !== null && schedule.projectSlug.toLowerCase() !== projectLower) {
+      return false;
+    }
+    if (kind !== null && schedule.kind !== kind) {
+      return false;
+    }
+    return true;
+  });
+}
+
+export function buildProjectChoices(
+  projects: readonly Pick<ProjectScheduleOption, "slug">[],
+  extraSlugs: readonly string[] = [],
+): string[] {
+  const seen = new Map<string, string>();
+  for (const project of projects) {
+    const trimmed = project.slug.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed.length > 0 && !seen.has(key)) {
+      seen.set(key, trimmed);
+    }
+  }
+  for (const rawSlug of extraSlugs) {
+    const trimmed = rawSlug.trim();
+    const key = trimmed.toLowerCase();
+    if (trimmed.length > 0 && !seen.has(key)) {
+      seen.set(key, trimmed);
+    }
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b));
+}
+
 export function isValidMutationShardCount(value: number): boolean {
   return (
     Number.isInteger(value) &&
@@ -377,71 +459,94 @@ export const SLOT_STATE_VISUALS: Record<SlotDisplayState, SlotStateVisual> = {
   booked: {
     label: "booked",
     blockClass:
-      "border-amber-400/45 bg-amber-500/12 text-amber-100 hover:border-amber-300/70 " +
-      "hover:bg-amber-500/18",
-    badgeClass: "border-amber-400/40 bg-amber-500/15 text-amber-200",
-    dotClass: "bg-amber-400",
+      "border-status-warning-border bg-status-warning-bg text-status-warning-text " +
+      "hover:border-status-warning-dot/70",
+    badgeClass: "border-status-warning-border bg-status-warning-bg text-status-warning-text",
+    dotClass: "bg-status-warning-dot",
   },
   running: {
     label: "running",
     blockClass:
-      "border-sky-400/60 bg-sky-500/18 text-sky-100 hover:border-sky-300/80 hover:bg-sky-500/24",
-    badgeClass: "border-sky-400/50 bg-sky-500/20 text-sky-200",
-    dotClass: "bg-sky-400",
+      "border-status-info-border bg-status-info-bg text-status-info-text " +
+      "hover:border-status-info-dot/75",
+    badgeClass: "border-status-info-border bg-status-info-bg text-status-info-text",
+    dotClass: "bg-status-info-dot",
   },
   done: {
     label: "done",
     blockClass:
-      "border-emerald-400/45 bg-emerald-500/12 text-emerald-100 hover:border-emerald-300/70 " +
-      "hover:bg-emerald-500/18",
-    badgeClass: "border-emerald-400/40 bg-emerald-500/15 text-emerald-200",
-    dotClass: "bg-emerald-400",
+      "border-status-ok-border bg-status-ok-bg text-status-ok-text " +
+      "hover:border-status-ok-dot/70",
+    badgeClass: "border-status-ok-border bg-status-ok-bg text-status-ok-text",
+    dotClass: "bg-status-ok-dot",
   },
   crashed: {
     label: "crashed",
     blockClass:
-      "border-rose-400/60 bg-rose-500/18 text-rose-100 hover:border-rose-300/80 " +
-      "hover:bg-rose-500/24",
-    badgeClass: "border-rose-400/50 bg-rose-500/20 text-rose-200",
-    dotClass: "bg-rose-400",
+      "border-status-error-border bg-status-error-bg text-status-error-text " +
+      "hover:border-status-error-dot/75",
+    badgeClass: "border-status-error-border bg-status-error-bg text-status-error-text",
+    dotClass: "bg-status-error-dot",
   },
   missed: {
     label: "missed",
     blockClass:
-      "border-orange-400/45 bg-orange-500/12 text-orange-100 hover:border-orange-300/70 " +
-      "hover:bg-orange-500/18",
-    badgeClass: "border-orange-400/40 bg-orange-500/15 text-orange-200",
-    dotClass: "bg-orange-400",
+      "border-status-missed-border bg-status-missed-bg text-status-missed-text " +
+      "hover:border-status-missed-dot/70",
+    badgeClass: "border-status-missed-border bg-status-missed-bg text-status-missed-text",
+    dotClass: "bg-status-missed-dot",
   },
   cancelled: {
     label: "cancelled",
     blockClass:
-      "border-zinc-600/60 bg-zinc-800/60 text-zinc-300 hover:border-zinc-500 hover:bg-zinc-800/80",
-    badgeClass: "border-zinc-600 bg-zinc-800 text-zinc-300",
-    dotClass: "bg-zinc-400",
+      "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text " +
+      "hover:border-border-strong",
+    badgeClass: "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text",
+    dotClass: "bg-status-neutral-dot",
   },
 };
 
 export function jobStateBadgeClass(state: string): string {
   switch (state) {
     case "succeeded":
-      return "border-emerald-500/40 bg-emerald-500/10 text-emerald-200";
+      return "border-status-ok-border bg-status-ok-bg text-status-ok-text";
     case "crashed":
     case "failed":
     case "timed_out":
     case "worker_lost":
-      return "border-rose-500/40 bg-rose-500/15 text-rose-200";
+      return "border-status-error-border bg-status-error-bg text-status-error-text";
     case "running":
     case "leased":
-      return "border-sky-500/40 bg-sky-500/15 text-sky-200";
+      return "border-status-info-border bg-status-info-bg text-status-info-text";
     case "stopping":
     case "preempted":
     case "incomplete":
-      return "border-amber-500/40 bg-amber-500/15 text-amber-200";
+      return "border-status-warning-border bg-status-warning-bg text-status-warning-text";
     case "cancelled":
-      return "border-zinc-600 bg-zinc-800 text-zinc-300";
     default:
-      return "border-zinc-600/80 bg-zinc-900 text-zinc-200";
+      return "border-status-neutral-border bg-status-neutral-bg text-status-neutral-text";
+  }
+}
+
+export function jobStateTone(state: string): StatusTone {
+  switch (state) {
+    case "succeeded":
+      return "ok";
+    case "crashed":
+    case "failed":
+    case "timed_out":
+    case "worker_lost":
+      return "error";
+    case "running":
+    case "leased":
+      return "info";
+    case "stopping":
+    case "preempted":
+    case "incomplete":
+      return "warning";
+    case "cancelled":
+    default:
+      return "neutral";
   }
 }
 
@@ -545,7 +650,7 @@ export function missingTargetsNotice(
       }
       return (
         `${project.slug}'s garimpo.toml has never been synced. ` +
-        `Push to its default branch or run SyncProjectConfig to import targets ` +
+        `Push garimpo.toml to its default branch or trigger a config sync from the project page ` +
         `before starting this ${noun}.`
       );
     }

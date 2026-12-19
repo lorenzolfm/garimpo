@@ -9,6 +9,7 @@ import {
   isValidCapacityUnit,
   isValidIanaTimeZone,
   isValidMutationShardCount,
+  isValidProjectSlug,
   isValidUuid,
   localDateKey,
   localDateTimeToUtcMs,
@@ -203,6 +204,9 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
   const selectedSlotId = isValidUuid(rawSlot) ? rawSlot.trim() : null;
   const rawMachine = url.searchParams.get("machine")?.trim() ?? "";
   const machineFilter = isValidCapacityUnit(rawMachine) ? rawMachine : null;
+  const rawProject = url.searchParams.get("project")?.trim() ?? "";
+  const rawKind = url.searchParams.get("kind")?.trim().toLowerCase() ?? "";
+  const kindFilter = parseBatchKind(rawKind);
 
   try {
     const [projects, workers, schedules, slots, selectedSlotState] = await Promise.all([
@@ -216,6 +220,27 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       loadSelectedSlotState(selectedSlotId),
     ]);
 
+    let projectFilter: string | null = null;
+    if (rawProject.length > 0) {
+      const lower = rawProject.toLowerCase();
+      if (isValidUuid(rawProject)) {
+        const matched =
+          projects.find((project) => project.publicId.toLowerCase() === lower)?.slug ??
+          schedules.find((schedule) => schedule.projectPublicId.toLowerCase() === lower)
+            ?.projectSlug ??
+          slots.find((slot) => slot.projectPublicId.toLowerCase() === lower)?.projectSlug ??
+          null;
+        projectFilter = matched;
+      } else if (isValidProjectSlug(rawProject)) {
+        const matched =
+          projects.find((project) => project.slug.toLowerCase() === lower)?.slug ??
+          schedules.find((schedule) => schedule.projectSlug.toLowerCase() === lower)?.projectSlug ??
+          slots.find((slot) => slot.projectSlug.toLowerCase() === lower)?.projectSlug ??
+          rawProject;
+        projectFilter = matched;
+      }
+    }
+
     const queryPrefill = parseScheduleQueryPrefill(url.searchParams, projects);
 
     return {
@@ -223,6 +248,8 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       loadedAt: now.toISOString(),
       weekStart,
       machineFilter,
+      projectFilter,
+      kindFilter,
       selectedSlotId,
       selectedSlotState,
       queryPrefill,
@@ -235,11 +262,17 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
     console.error("Loading schedule page failed:", caught);
     const { message } = scheduleProblem(caught);
     const emptyPrefill: ScheduleQueryPrefill = { openBooking: false };
+    const fallbackProjectFilter =
+      rawProject.length > 0 && !isValidUuid(rawProject) && isValidProjectSlug(rawProject)
+        ? rawProject
+        : null;
     return {
       problem: message,
       loadedAt: now.toISOString(),
       weekStart,
       machineFilter,
+      projectFilter: fallbackProjectFilter,
+      kindFilter,
       selectedSlotId,
       selectedSlotState: { kind: "none" } as SelectedSlotState,
       queryPrefill: emptyPrefill,

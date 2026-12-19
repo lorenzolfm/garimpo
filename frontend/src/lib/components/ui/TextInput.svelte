@@ -5,7 +5,16 @@
   type InputValue =
     | { type: "number"; value?: number; defaultValue?: number }
     | {
-        type?: "text" | "password" | "email" | "search" | "tel" | "url" | "datetime-local";
+        type?:
+          | "text"
+          | "password"
+          | "email"
+          | "search"
+          | "tel"
+          | "url"
+          | "datetime-local"
+          | "date"
+          | "time";
         value?: string;
         defaultValue?: string;
       };

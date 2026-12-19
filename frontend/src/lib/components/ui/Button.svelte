@@ -9,8 +9,9 @@
     variant?: ButtonVariant;
     size?: "sm" | "md";
     fullWidth?: boolean;
+    label?: string;
     class?: ClassValue;
-    children: Snippet;
+    children?: Snippet;
   }
 
   type Props = CommonProps &
@@ -30,6 +31,7 @@
     variant = "primary",
     size = "md",
     fullWidth = false,
+    label,
     element = $bindable(),
     class: className = "",
     children,
@@ -81,10 +83,14 @@
 
 {#if rest.href !== undefined}
   <a bind:this={element} {...rest} class={baseClasses}>
-    {@render children()}
+    {@render children?.()}
   </a>
+{:else if label !== undefined}
+  <button bind:this={element} type={rest.type ?? "button"} {...rest} class={baseClasses}
+    >{label}</button
+  >
 {:else}
-  <button bind:this={element} {...rest} type={rest.type ?? "button"} class={baseClasses}>
-    {@render children()}
+  <button bind:this={element} type={rest.type ?? "button"} {...rest} class={baseClasses}>
+    {@render children?.()}
   </button>
 {/if}
