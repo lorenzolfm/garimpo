@@ -208,6 +208,8 @@
           {@const state = stateBadge(finding.state)}
           {@const isMuting = Boolean(muting[finding.fingerprint])}
           {@const reasonDraft = muteReasons[finding.fingerprint] ?? ""}
+          {@const reasonLength = countCodePoints(reasonDraft.trim())}
+          {@const reasonTooLong = reasonLength > MUTE_REASON_MAX_LENGTH}
           <tr class="align-top">
             <td class="px-4 py-3">
               <StatusBadge tone={severity.tone} label={severity.label} size="sm" live={false} />
@@ -285,7 +287,8 @@
                       label="Mute reason"
                       size="sm"
                       required
-                      maxlength={MUTE_REASON_MAX_LENGTH}
+                      maxlength={MUTE_REASON_MAX_LENGTH * 2}
+                      aria-invalid={reasonTooLong}
                       disabled={isMuting}
                       placeholder="Enter reason..."
                       value={reasonDraft}
@@ -293,11 +296,21 @@
                         muteReasons[finding.fingerprint] = event.currentTarget.value;
                       }}
                     />
-                    <span class="font-mono text-[11px] text-fg-secondary">
-                      {countCodePoints(reasonDraft)} / {MUTE_REASON_MAX_LENGTH} characters
+                    <span
+                      class={[
+                        "font-mono text-[11px]",
+                        reasonTooLong ? "text-status-error-text" : "text-fg-secondary",
+                      ]}
+                    >
+                      {reasonLength} / {MUTE_REASON_MAX_LENGTH} characters
                     </span>
                     <div class="flex justify-end">
-                      <Button type="submit" variant="secondary" size="sm" disabled={isMuting}>
+                      <Button
+                        type="submit"
+                        variant="secondary"
+                        size="sm"
+                        disabled={isMuting || reasonTooLong}
+                      >
                         {isMuting ? "Muting…" : "Mute finding"}
                       </Button>
                     </div>

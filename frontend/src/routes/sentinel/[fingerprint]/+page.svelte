@@ -14,7 +14,7 @@
     SurfaceCard,
   } from "$lib/components/ui";
   import { formatTimestamp } from "$lib/format";
-  import { severityBadge, stateBadge } from "$lib/sentinel";
+  import { readFilingOutcome, severityBadge, stateBadge } from "$lib/sentinel";
   import type { PageProps } from "./$types";
 
   let { data, form }: PageProps = $props();
@@ -43,9 +43,9 @@
       }
     }
 
-    let response: Response;
+    let responseText: string;
     try {
-      response = await fetch(`/sentinel/${finding.fingerprint}`, {
+      const response = await fetch(`/sentinel/${finding.fingerprint}`, {
         method: "POST",
         headers: {
           accept: "application/json",
@@ -53,34 +53,23 @@
         },
         body,
       });
+      responseText = await response.text();
     } catch {
       throw new StepUpActionError("Could not reach the server. Please try again.");
     }
 
-    let result: ReturnType<typeof deserialize>;
+    let result: unknown;
     try {
-      result = deserialize(await response.text());
+      result = deserialize(responseText);
     } catch {
       throw new StepUpActionError("Unexpected server response. Please try again.");
     }
 
-    if (result.type === "redirect") {
-      fileIssueOpen = false;
-      await goto(result.location);
-      return;
+    const outcome = readFilingOutcome(result);
+    if (outcome.kind === "failed") {
+      throw new StepUpActionError(outcome.problem);
     }
-    if (result.type === "failure") {
-      const problem =
-        typeof result.data?.problem === "string"
-          ? result.data.problem
-          : "Could not file GitHub issue.";
-      throw new StepUpActionError(problem);
-    }
-    if (result.type === "error") {
-      throw new StepUpActionError(result.error?.message || "Could not file GitHub issue.");
-    }
-
-    await invalidate("garimpo:sentinel-finding");
+    await goto(outcome.location, { refreshAll: true });
   }
 
   $effect(() => {

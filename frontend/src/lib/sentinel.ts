@@ -82,3 +82,21 @@ export function buildSentinelUrl(params: SentinelQueryParams): string {
 export function countCodePoints(value: string): number {
   return [...value].length;
 }
+
+export type FilingOutcome =
+  | { readonly kind: "redirect"; readonly location: string }
+  | { readonly kind: "failed"; readonly problem: string };
+
+// The filing action answers success with a redirect. A response that the action did not write,
+// such as an error thrown by the auth hook, is a bare `App.Error` with no `type`.
+export function readFilingOutcome(result: unknown): FilingOutcome {
+  const { type, location, data, error, message } = Object(result);
+  if (type === "redirect" && typeof location === "string") {
+    return { kind: "redirect", location };
+  }
+  const problem = data?.problem ?? error?.message ?? message;
+  return {
+    kind: "failed",
+    problem: typeof problem === "string" && problem ? problem : "Could not file GitHub issue.",
+  };
+}
