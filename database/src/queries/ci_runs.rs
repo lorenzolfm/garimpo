@@ -319,11 +319,16 @@ pub enum JobLifecycle {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
     Failed {
-        leased_by: Option<(crate::types::WorkerId, crate::types::LeaseId)>,
+        worker_id: crate::types::WorkerId,
+        lease_id: crate::types::LeaseId,
         started_at: Option<time::OffsetDateTime>,
         finished_at: time::OffsetDateTime,
         exit_code: Option<std::num::NonZeroI32>,
         summary_markdown: Option<crate::types::SummaryMarkdown>,
+    },
+    Refused {
+        finished_at: time::OffsetDateTime,
+        summary_markdown: crate::types::SummaryMarkdown,
     },
     Skipped {
         reason: SkipReason,
@@ -402,7 +407,7 @@ impl JobLifecycle {
             Self::Running { .. } => crate::types::JobState::Running,
             Self::Stopping { .. } => crate::types::JobState::Stopping,
             Self::Succeeded { .. } => crate::types::JobState::Succeeded,
-            Self::Failed { .. } => crate::types::JobState::Failed,
+            Self::Failed { .. } | Self::Refused { .. } => crate::types::JobState::Failed,
             Self::Skipped { .. } | Self::Cancelled { .. } => crate::types::JobState::Cancelled,
             Self::TimedOut { .. } => crate::types::JobState::TimedOut,
             Self::WorkerLost { .. } => crate::types::JobState::WorkerLost,
@@ -426,6 +431,7 @@ impl JobLifecycle {
             Self::Queued { .. }
             | Self::Succeeded { .. }
             | Self::Failed { .. }
+            | Self::Refused { .. }
             | Self::Skipped { .. }
             | Self::Cancelled { .. }
             | Self::TimedOut { .. }
@@ -715,28 +721,29 @@ impl JobRecord {
                     summary_markdown,
                 }
             },
+            crate::types::JobState::Failed if worker_id.is_none() => {
+                let (
+                    crate::types::JobKind::Step,
+                    None,
+                    None,
+                    Some(finished_at),
+                    None,
+                    Some(summary_markdown),
+                ) = (kind, lease_expires_at, started_at, finished_at, exit_code, summary_markdown)
+                else {
+                    return Err(corrupt(format!("refused job {} has inconsistent fields", *id)));
+                };
+                JobLifecycle::Refused { finished_at, summary_markdown }
+            },
             crate::types::JobState::Failed => {
-                let (None, Some(finished_at)) = (lease_expires_at, finished_at) else {
+                let (Some(worker_id), Some(lease_id), None, Some(finished_at)) =
+                    (worker_id, positive_lease, lease_expires_at, finished_at)
+                else {
                     return Err(corrupt(format!("failed job {} has inconsistent fields", *id)));
                 };
-                let leased_by = match (worker_id, positive_lease) {
-                    (Some(worker_id), Some(lease_id)) if *attempt > 0 => {
-                        Some((worker_id, lease_id))
-                    },
-                    (None, _)
-                        if started_at.is_none()
-                            && exit_code.is_none()
-                            && summary_markdown.is_some() =>
-                    {
-                        None
-                    },
-                    _ => {
-                        return Err(corrupt(format!(
-                            "failed job {} has inconsistent worker/lease",
-                            *id,
-                        )));
-                    },
-                };
+                if *attempt == 0 {
+                    return Err(corrupt(format!("failed job {} has attempt 0", *id)));
+                }
                 let exit_code = match exit_code {
                     Some(0) => {
                         return Err(corrupt(format!("failed job {} has exit_code 0", *id)));
@@ -745,7 +752,8 @@ impl JobRecord {
                     None => None,
                 };
                 JobLifecycle::Failed {
-                    leased_by,
+                    worker_id,
+                    lease_id,
                     started_at,
                     finished_at,
                     exit_code,
@@ -2065,8 +2073,6 @@ async fn steps_waiting_for_deploy_worker(
 pub struct DeployWait {
     pub id: crate::types::JobId,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
-    #[diesel(select_expression = crate::schema::runs::trigger_event)]
-    pub trigger_event: crate::types::RunTriggerEvent,
     #[diesel(select_expression = crate::schema::runs::github_check_run_id)]
     pub run_github_check_run_id: Option<crate::types::PositiveBigint>,
 }

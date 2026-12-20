@@ -725,6 +725,7 @@ pub const fn conclusion_for(
         | database::queries::ci_runs::JobLifecycle::Stopping { .. } => return None,
         database::queries::ci_runs::JobLifecycle::Succeeded { .. } => CheckRunConclusion::Success,
         database::queries::ci_runs::JobLifecycle::Failed { .. }
+        | database::queries::ci_runs::JobLifecycle::Refused { .. }
         | database::queries::ci_runs::JobLifecycle::WorkerLost { .. }
         | database::queries::ci_runs::JobLifecycle::Crashed { .. }
         | database::queries::ci_runs::JobLifecycle::Incomplete { .. } => {
@@ -828,6 +829,7 @@ pub fn run_check_run_output(
             database::queries::ci_runs::JobLifecycle::Succeeded { .. } => succeeded += 1,
             database::queries::ci_runs::JobLifecycle::Incomplete { .. } => incomplete += 1,
             database::queries::ci_runs::JobLifecycle::Failed { .. }
+            | database::queries::ci_runs::JobLifecycle::Refused { .. }
             | database::queries::ci_runs::JobLifecycle::WorkerLost { .. }
             | database::queries::ci_runs::JobLifecycle::Crashed { .. } => failed += 1,
             database::queries::ci_runs::JobLifecycle::Cancelled { .. }
@@ -1003,6 +1005,11 @@ pub fn run_check_run_output(
                     let label =
                         if job.is_allowed_failure() { "failed (allowed)" } else { "failed" };
                     (label, summary_markdown.as_ref().map_or("", |text| text.as_str()))
+                },
+                database::queries::ci_runs::JobLifecycle::Refused { summary_markdown, .. } => {
+                    let label =
+                        if job.is_allowed_failure() { "failed (allowed)" } else { "failed" };
+                    (label, summary_markdown.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => {
                     ("skipped", reason.describe())
@@ -1232,6 +1239,19 @@ pub fn check_run_output_header(
                 Some(report) => format_junit_check_summary(report, &base_summary),
                 None => base_summary,
             };
+            (title, summary)
+        },
+        database::queries::ci_runs::JobLifecycle::Refused { summary_markdown, .. } => {
+            let title = match mode {
+                database::types::ProjectMode::Gate => format!("{name}: failed"),
+                database::types::ProjectMode::Shadow => format!("{name}: shadow failed"),
+            };
+            let summary = format_terminal_summary(
+                mode,
+                Some(summary_markdown),
+                || format!("Run #{run_id} failed on `{ref_name}`."),
+                || format!("Shadow run #{run_id} failed on `{ref_name}` (not gating)."),
+            );
             (title, summary)
         },
         database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => (
@@ -3492,7 +3512,8 @@ mod tests {
             ),
             (
                 database::queries::ci_runs::JobLifecycle::Failed {
-                    leased_by: Some((worker_id, lease_id)),
+                    worker_id,
+                    lease_id,
                     started_at: Some(now),
                     finished_at: now + time::Duration::seconds(5),
                     exit_code: std::num::NonZeroI32::new(1),
@@ -3653,7 +3674,8 @@ mod tests {
             ),
             (
                 database::queries::ci_runs::JobLifecycle::Failed {
-                    leased_by: Some((worker_id, lease_id)),
+                    worker_id,
+                    lease_id,
                     started_at: Some(now),
                     finished_at: now + time::Duration::seconds(5),
                     exit_code: std::num::NonZeroI32::new(2),
@@ -3747,7 +3769,8 @@ mod tests {
         let ansi_only =
             database::types::SummaryMarkdown::try_from("\x1b[31m\x1b[0m".to_owned()).unwrap();
         let ansi_only_lifecycle = database::queries::ci_runs::JobLifecycle::Failed {
-            leased_by: Some((worker_id, lease_id)),
+            worker_id,
+            lease_id,
             started_at: Some(now),
             finished_at: now + time::Duration::seconds(5),
             exit_code: std::num::NonZeroI32::new(1),
@@ -3773,7 +3796,8 @@ mod tests {
         let mut junit_ctx = make_context(
             database::types::ProjectMode::Gate,
             database::queries::ci_runs::JobLifecycle::Failed {
-                leased_by: Some((worker_id, lease_id)),
+                worker_id,
+                lease_id,
                 started_at: Some(now),
                 finished_at: now + time::Duration::seconds(5),
                 exit_code: std::num::NonZeroI32::new(1),
@@ -4043,7 +4067,8 @@ mod tests {
             summary_markdown: None,
         };
         let failed = database::queries::ci_runs::JobLifecycle::Failed {
-            leased_by: Some((worker_id, lease_id)),
+            worker_id,
+            lease_id,
             started_at: Some(now),
             finished_at: now,
             exit_code: std::num::NonZeroI32::new(2),

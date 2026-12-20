@@ -2492,32 +2492,41 @@ async fn check_runs_learn_when_a_step_waits_for_a_deploy_worker_or_gets_no_secre
             step("deploy", &["build"], r#"{"ci_toml_step":"deploy","secrets":["DEPLOY_TOKEN"]}"#),
         ]
     };
+    let push = || {
+        crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
+            base_sha: None,
+        })
+    };
     let mut runs = Vec::new();
-    for (trigger, ref_name) in [
-        (
-            crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
-                base_sha: None,
-            }),
-            "refs/heads/main",
-        ),
+    for (trigger, ref_name, sha) in [
+        (push(), "refs/heads/main", "a"),
         (
             crate::proto::trigger_run_request::Trigger::PullRequest(
                 crate::proto::PullRequestTriggerInput { pr_number: 7, base_sha: "b".repeat(40) },
             ),
             "refs/pull/7/head",
+            "a",
         ),
+        (push(), "refs/heads/main", "c"),
     ] {
         let request = crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(trigger),
             ref_name: ref_name.to_owned(),
-            head_sha: "a".repeat(40),
+            head_sha: sha.repeat(40),
             actor: "lorenzolfm".to_owned(),
             jobs: jobs(),
         };
         runs.push(harness.control.trigger_run(request).await.unwrap().into_inner());
     }
-    for _ in 0..2 {
+    let reported = runs[0].run.as_ref().unwrap().id;
+    for set_check_runs in [
+        "UPDATE runs SET github_check_run_id = id WHERE id = $1",
+        "UPDATE jobs SET github_check_run_id = id WHERE run_id = $1",
+    ] {
+        assert_ne!(harness.client.execute(set_check_runs, &[&reported]).await.unwrap(), 0);
+    }
+    for _ in 0..3 {
         let lease = harness.lease_job(&ordinary).await;
         let job = lease.job.unwrap();
         assert_eq!(job.name, "build");
@@ -2528,12 +2537,12 @@ async fn check_runs_learn_when_a_step_waits_for_a_deploy_worker_or_gets_no_secre
         let run = runs.iter().find(|run| run.jobs[0].id == job.id).unwrap();
         let deploy = database::types::JobId::try_from(run.jobs[1].id).unwrap();
         let run_id = database::types::RunId::try_from(job.run_id).unwrap();
-        let waits = job.run_id == runs[0].run.as_ref().unwrap().id;
+        let updates = job.run_id == reported;
         for report in [
             features::github::ReportCheckRun::queued(deploy),
             features::github::ReportCheckRun::run_in_progress(run_id),
         ] {
-            assert_eq!(reports.contains(&report), waits, "{reports:?}");
+            assert_eq!(reports.contains(&report), updates, "{reports:?}");
         }
     }
 

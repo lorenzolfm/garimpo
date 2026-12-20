@@ -8224,13 +8224,8 @@ async fn refuse_steps(
 }
 
 fn failure_summary(job: &database::queries::ci_runs::JobRecord) -> Option<&str> {
-    let database::queries::ci_runs::JobLifecycle::Failed {
-        leased_by: None,
-        started_at: None,
-        exit_code: None,
-        summary_markdown: Some(summary),
-        ..
-    } = &job.lifecycle
+    let database::queries::ci_runs::JobLifecycle::Refused { summary_markdown: summary, .. } =
+        &job.lifecycle
     else {
         return None;
     };

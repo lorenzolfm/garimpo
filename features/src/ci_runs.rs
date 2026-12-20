@@ -320,14 +320,13 @@ pub(crate) async fn report_deploy_waits(
         let Some(first) = waits.first() else {
             continue;
         };
-        let github_triggered = crate::github::is_github_triggered(first.trigger_event);
         let reports: Vec<_> = waits
             .iter()
-            .filter(|wait| github_triggered || wait.github_check_run_id.is_some())
+            .filter(|wait| wait.github_check_run_id.is_some())
             .map(|wait| (wait.id, crate::github::CheckRunStage::Queued))
             .collect();
         crate::github::enqueue_check_run_reports(connection, &reports).await?;
-        if github_triggered || first.run_github_check_run_id.is_some() {
+        if first.run_github_check_run_id.is_some() {
             crate::github::enqueue_run_check_run_report(
                 connection,
                 run_id,
@@ -354,9 +353,11 @@ pub async fn lease_job(
                     .await?;
             let outcome = match leased {
                 database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => {
-                    if (leased.run_started || leased.job.is_deploy())
-                        && (crate::github::is_github_triggered(leased.run.trigger.event())
-                            || leased.run.github_check_run_id.is_some())
+                    let has_check_run = leased.run.github_check_run_id.is_some();
+                    let starts_check_run = leased.run_started
+                        && crate::github::is_github_triggered(leased.run.trigger.event());
+                    if starts_check_run
+                        || (has_check_run && (leased.run_started || leased.job.is_deploy()))
                     {
                         crate::github::enqueue_run_check_run_report(
                             connection,
@@ -819,23 +820,18 @@ pub async fn complete_job_with_summary(
                         finished_at,
                     ),
                     database::queries::ci_runs::JobLifecycle::Failed {
-                        leased_by,
+                        worker_id,
                         started_at,
                         finished_at,
                         ..
-                    } => {
-                        let Some((worker_id, _)) = leased_by else {
-                            unreachable!("complete_job returns a job finished by a worker")
-                        };
-                        (
-                            database::types::TerminalJobState::Failed,
-                            Some(database::queries::ci_runs::TerminatedJobWorker {
-                                worker_id,
-                                started_at,
-                            }),
-                            finished_at,
-                        )
-                    },
+                    } => (
+                        database::types::TerminalJobState::Failed,
+                        Some(database::queries::ci_runs::TerminatedJobWorker {
+                            worker_id,
+                            started_at,
+                        }),
+                        finished_at,
+                    ),
                     database::queries::ci_runs::JobLifecycle::Cancelled {
                         leased_by,
                         started_at,
@@ -918,7 +914,8 @@ pub async fn complete_job_with_summary(
                         }),
                         finished_at,
                     ),
-                    database::queries::ci_runs::JobLifecycle::Skipped { .. }
+                    database::queries::ci_runs::JobLifecycle::Refused { .. }
+                    | database::queries::ci_runs::JobLifecycle::Skipped { .. }
                     | database::queries::ci_runs::JobLifecycle::Queued { .. }
                     | database::queries::ci_runs::JobLifecycle::Leased { .. }
                     | database::queries::ci_runs::JobLifecycle::Running { .. }

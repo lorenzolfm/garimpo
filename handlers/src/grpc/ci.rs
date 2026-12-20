@@ -1002,21 +1002,34 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 Some(0),
             ),
             database::queries::ci_runs::JobLifecycle::Failed {
-                leased_by,
+                worker_id,
+                lease_id,
                 started_at,
                 finished_at,
                 exit_code,
                 summary_markdown,
             } => (
                 crate::proto::JobState::Failed,
-                leased_by.map(|(worker_id, _)| *worker_id),
-                leased_by.map_or(0, |(_, lease_id)| lease_id.get()),
+                Some(**worker_id),
+                lease_id.get(),
                 None,
                 started_at.map(crate::grpc::timestamp),
                 Some(crate::grpc::timestamp(*finished_at)),
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 exit_code.map(std::num::NonZeroI32::get),
             ),
+            database::queries::ci_runs::JobLifecycle::Refused { finished_at, summary_markdown } => {
+                (
+                    crate::proto::JobState::Failed,
+                    None,
+                    0,
+                    None,
+                    None,
+                    Some(crate::grpc::timestamp(*finished_at)),
+                    Some(summary_markdown.as_str().to_owned()),
+                    None,
+                )
+            },
             database::queries::ci_runs::JobLifecycle::Skipped { reason, finished_at } => (
                 crate::proto::JobState::Skipped,
                 None,
