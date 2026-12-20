@@ -80,6 +80,15 @@
     }
     updateScrollFades();
   });
+  const tabLinkClass = [
+    "relative inline-flex min-h-10 shrink-0 snap-start items-center rounded-sm px-3.5",
+    "text-sm font-medium whitespace-nowrap text-fg-secondary transition-colors",
+    "hover:text-fg-primary focus-visible:-outline-offset-2",
+    "aria-[current=page]:text-fg-primary",
+    "aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0",
+    "aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5",
+    "aria-[current=page]:after:bg-accent",
+  ];
 </script>
 
 <div class="space-y-6">
@@ -154,29 +163,26 @@
       >
         {#each PROJECT_TABS as tab (tab.id)}
           {@const active = isProjectTabActive(tab.id, routeId)}
-          <a
-            href={projectTabHref(slug, tab)}
-            aria-current={active ? "page" : undefined}
-            class={[
-              "relative inline-flex min-h-10 shrink-0 snap-start items-center rounded-sm px-3.5",
-              "text-sm font-medium whitespace-nowrap text-fg-secondary transition-colors",
-              "hover:text-fg-primary focus-visible:-outline-offset-2",
-              "aria-[current=page]:text-fg-primary",
-              "aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0",
-              "aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5",
-              "aria-[current=page]:after:bg-accent",
-              tab.id === "fuzzing" && "gap-2",
-            ]}
-          >
-            {#if tab.id === "fuzzing"}
+          {#if tab.id === "fuzzing"}
+            <a
+              href={projectTabHref(slug, tab)}
+              aria-current={active ? "page" : undefined}
+              class={[...tabLinkClass, "gap-2"]}
+            >
               <span>{tab.label}</span>
               {#if unackedCount > 0}
                 <StatusBadge tone="error" label={String(unackedCount)} size="sm" live={false} />
               {/if}
-            {:else}
+            </a>
+          {:else}
+            <a
+              href={projectTabHref(slug, tab)}
+              aria-current={active ? "page" : undefined}
+              class={tabLinkClass}
+            >
               {tab.label}
-            {/if}
-          </a>
+            </a>
+          {/if}
         {/each}
       </div>
 
