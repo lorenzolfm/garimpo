@@ -342,7 +342,7 @@
 
   {#if panel.mode === "create" || panel.mode === "edit"}
     {#key panel.mode === "edit" ? `edit:${panel.channelId}` : panel.mode}
-      <SurfaceCard id="channel-editor" as="section" padding="md" class="space-y-4">
+      <SurfaceCard id="channel-editor" as="section" padding="md" class="scroll-mt-20 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <SectionHeading
             title={panel.mode === "edit"
@@ -594,7 +594,7 @@
     {/key}
   {/if}
 
-  {#if channels.length === 0 && !loadProblem}
+  {#if data.notificationsState.kind === "loaded" && channels.length === 0}
     <SurfaceCard as="section" padding="md" class="space-y-3 text-center">
       <p class="text-sm font-medium text-fg-primary">No notification channels configured</p>
       <p class="mx-auto max-w-md text-xs text-fg-secondary">
@@ -608,7 +608,7 @@
             type="button"
             variant="primary"
             size="sm"
-            disabled={pending !== null || channelCount === null || atLimit}
+            disabled={pending !== null}
             onclick={() => openCreateForm("empty")}
           >
             Add channel
@@ -730,7 +730,9 @@
                   type="submit"
                   variant="secondary"
                   size="sm"
-                  aria-label={`Send test notification to ${channel.name}`}
+                  aria-label={pending === `test:${channel.id}`
+                    ? `Testing notification to ${channel.name}`
+                    : `Send test notification to ${channel.name}`}
                   disabled={pending !== null}
                 >
                   {pending === `test:${channel.id}` ? "Testing…" : "Send test"}

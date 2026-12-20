@@ -117,6 +117,8 @@ describe("/projects/[slug]/notifications route", () => {
   let origin;
   /** @type {any[]} */
   let storedChannels = [];
+  /** @type {string | null} */
+  let listProblem = null;
 
   /**
    * @param {import("@protobuf-ts/runtime-rpc").ServiceType} service
@@ -228,6 +230,9 @@ describe("/projects/[slug]/notifications route", () => {
         if (request.projectId !== 7n) {
           throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
         }
+        if (listProblem !== null) {
+          throw Object.assign(new Error(listProblem), { code: status.UNAVAILABLE });
+        }
         return { channels: storedChannels };
       },
     });
@@ -240,6 +245,7 @@ describe("/projects/[slug]/notifications route", () => {
   });
 
   beforeEach(() => {
+    listProblem = null;
     storedChannels = [
       {
         id: 21n,
@@ -335,5 +341,42 @@ describe("/projects/[slug]/notifications route", () => {
     const addChannelButtons =
       html.match(/>\s*(?:<!--[^>]*-->\s*)*Add channel\s*(?:<!--[^>]*-->\s*)*<\/button>/g) ?? [];
     assert.equal(addChannelButtons.length, 2);
+  });
+
+  it("keeps a rejected create draft in an editor that clears the sticky header", async () => {
+    const botToken = "123456789:AAH1234567890_abcdef-12345";
+    const response = await fetch(`${origin}/projects/${slug}/notifications?/create`, {
+      method: "POST",
+      headers: { cookie: `garimpo_session=${token}`, origin, accept: "text/html" },
+      body: new URLSearchParams({
+        projectId: "7",
+        kind: "telegram",
+        name: "draft-alerts",
+        telegramBotToken: botToken,
+        telegramChatId: "-1001",
+        branchPattern: "main",
+        notifyOnFailure: "on",
+      }),
+    });
+    assert.equal(response.status, 400);
+    const html = await response.text();
+
+    const editor = html.match(/<section[^>]*\bid="channel-editor"[^>]*>/)?.[0] ?? "";
+    assert.match(editor, /class="[^"]*\bscroll-mt-20\b/);
+    assert.match(html, /Branch pattern must start with refs\/heads\/ or refs\/tags\//);
+    assert.match(html, /<input[^>]*id="notify-name"[^>]*value="draft-alerts"/);
+    assert.equal(html.includes(botToken), false);
+  });
+
+  it("does not offer the empty state when channels fail to load", async () => {
+    listProblem = "channel store offline";
+    const response = await fetch(`${origin}/projects/${slug}/notifications`, {
+      headers: { cookie: `garimpo_session=${token}` },
+    });
+    assert.equal(response.status, 200);
+    const html = await response.text();
+
+    assert.match(html, /role="alert"/);
+    assert.equal(html.includes("No notification channels configured"), false);
   });
 });
