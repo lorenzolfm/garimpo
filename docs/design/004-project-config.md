@@ -109,6 +109,17 @@ validated invariants cannot be broken after construction.
 
 When `on_push = true` and `branches` is empty, push triggers apply only to `project.default_branch`.
 
+### `[[triggers.schedules]]` (optional; at most 16)
+
+| Field | Type | Constraints |
+| --- | --- | --- |
+| `cron` | `string` | Required. 5-field POSIX cron, `<= 128` bytes, at least 5 minutes apart. |
+| `name` | `string` | Optional. Unique, non-blank, `<= 64` bytes, no control chars. |
+| `branch` | `string` | Optional, defaults to `project.default_branch`. `[A-Za-z0-9._/-]` only. |
+| `time_zone` | `string` | Optional, defaults to `UTC`. IANA name that PostgreSQL knows. |
+
+No two entries may share the same `cron`, resolved `branch` and `time_zone`.
+
 ### `[[fuzz_targets]]` (zero or more; total targets across fuzz + mutation must be `1..=128`)
 
 | Field | Type | Constraints |

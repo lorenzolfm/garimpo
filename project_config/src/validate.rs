@@ -12,6 +12,10 @@ pub const NIX_FLAKE_ATTR_MAX_LEN: usize = 256;
 pub const SCOPE_ARG_MAX_LEN: usize = 256;
 pub const SCOPE_ARGS_MAX: usize = 64;
 pub const TRIGGER_BRANCHES_MAX: usize = 32;
+pub const TRIGGER_SCHEDULES_MAX: usize = 16;
+pub const TRIGGER_SCHEDULE_NAME_MAX_LEN: usize = 64;
+pub const TRIGGER_SCHEDULE_TIME_ZONE_MAX_LEN: usize = 64;
+pub const TRIGGER_SCHEDULE_TIME_ZONE_DEFAULT: &str = "UTC";
 pub const PRIORITY_PATH_PREFIXES_MAX: usize = 32;
 pub const PRIORITY_PATH_PREFIX_MAX_LEN: usize = 128;
 
@@ -50,6 +54,9 @@ const _: () = assert!(NIX_FLAKE_ATTR_MAX_LEN > 0);
 const _: () = assert!(SCOPE_ARG_MAX_LEN > 0);
 const _: () = assert!(SCOPE_ARGS_MAX > 0);
 const _: () = assert!(TRIGGER_BRANCHES_MAX > 0);
+const _: () = assert!(TRIGGER_SCHEDULES_MAX > 0);
+const _: () = assert!(TRIGGER_SCHEDULE_NAME_MAX_LEN > 0);
+const _: () = assert!(TRIGGER_SCHEDULE_TIME_ZONE_MAX_LEN > 0);
 const _: () = assert!(PRIORITY_PATH_PREFIXES_MAX > 0);
 const _: () = assert!(PRIORITY_PATH_PREFIX_MAX_LEN > 0);
 const _: () = assert!(CPU_MILLICORES_MIN > 0);
@@ -75,7 +82,7 @@ pub(crate) fn validate(
     let mut errors = Vec::new();
 
     validate_project(&raw.project, &mut errors);
-    validate_triggers(&raw.triggers, &mut errors);
+    validate_triggers(&raw.triggers, &raw.project.default_branch, &mut errors);
 
     let total_targets = raw.fuzz_targets.len().saturating_add(raw.mutation_targets.len());
     if total_targets == 0 {
@@ -113,6 +120,7 @@ pub(crate) fn validate(
     assert_eq!(seen_names.len(), total_targets);
     assert!(raw.triggers.branches.len() <= TRIGGER_BRANCHES_MAX);
     assert!(raw.triggers.tags.len() <= TRIGGER_BRANCHES_MAX);
+    assert!(raw.triggers.schedules.len() <= TRIGGER_SCHEDULES_MAX);
     assert!(priority_path_prefixes.len() <= PRIORITY_PATH_PREFIXES_MAX);
     if let Some(diff) = &raw.mutation_diff {
         assert!(mutation_names.contains(diff.target.as_str()));
@@ -133,6 +141,17 @@ pub(crate) fn validate(
             on_tag: raw.triggers.on_tag,
             branches: raw.triggers.branches,
             tags: raw.triggers.tags,
+            schedules: raw
+                .triggers
+                .schedules
+                .into_iter()
+                .map(|schedule| crate::schema::TriggerSchedule {
+                    name: schedule.name,
+                    cron: schedule.cron,
+                    branch: schedule.branch,
+                    time_zone: schedule.time_zone,
+                })
+                .collect(),
         },
         fuzz_targets: raw
             .fuzz_targets
@@ -208,6 +227,7 @@ fn validate_project(
 
 fn validate_triggers(
     triggers: &crate::schema::RawTriggerPolicy,
+    default_branch: &str,
     errors: &mut Vec<crate::error::ValidationError>,
 ) {
     if triggers.branches.len() > TRIGGER_BRANCHES_MAX {
@@ -255,6 +275,95 @@ fn validate_triggers(
         }
     }
     assert!(seen_tags.len() <= TRIGGER_BRANCHES_MAX);
+
+    if triggers.schedules.len() > TRIGGER_SCHEDULES_MAX {
+        errors.push(crate::error::ValidationError::TooManyTriggerSchedules {
+            count: triggers.schedules.len(),
+            max: TRIGGER_SCHEDULES_MAX,
+        });
+    }
+    let mut seen_schedule_names = std::collections::BTreeSet::new();
+    let mut seen_schedule_keys = std::collections::BTreeSet::new();
+    for (index, schedule) in triggers.schedules.iter().enumerate().take(TRIGGER_SCHEDULES_MAX) {
+        assert!(index < TRIGGER_SCHEDULES_MAX);
+        let prefix = format!("triggers.schedules[{index}]");
+        if let Some(name) = &schedule.name {
+            if !is_valid_schedule_name(name) {
+                errors.push(crate::error::ValidationError::InvalidTriggerScheduleName {
+                    path: format!("{prefix}.name"),
+                    value: name.clone(),
+                });
+            } else if !seen_schedule_names.insert(name.as_str()) {
+                errors.push(crate::error::ValidationError::DuplicateTriggerScheduleName {
+                    path: format!("{prefix}.name"),
+                    name: name.clone(),
+                });
+            }
+        }
+        match crate::cron::CronExpression::parse(&schedule.cron) {
+            Ok(parsed) => {
+                if !parsed.has_min_interval(crate::cron::CRON_MIN_INTERVAL_MINUTES) {
+                    errors.push(crate::error::ValidationError::TriggerScheduleIntervalTooShort {
+                        path: format!("{prefix}.cron"),
+                        value: schedule.cron.clone(),
+                        min_minutes: crate::cron::CRON_MIN_INTERVAL_MINUTES,
+                    });
+                }
+            },
+            Err(error) => {
+                errors.push(crate::error::ValidationError::InvalidTriggerScheduleCron {
+                    path: format!("{prefix}.cron"),
+                    value: schedule.cron.clone(),
+                    reason: error.to_string(),
+                });
+            },
+        }
+        if let Some(branch) = &schedule.branch
+            && !is_valid_branch(branch)
+        {
+            errors.push(crate::error::ValidationError::InvalidTriggerScheduleBranch {
+                path: format!("{prefix}.branch"),
+                value: branch.clone(),
+            });
+        }
+        if !is_valid_iana_time_zone_syntax(&schedule.time_zone) {
+            errors.push(crate::error::ValidationError::InvalidTriggerScheduleTimeZone {
+                path: format!("{prefix}.time_zone"),
+                value: schedule.time_zone.clone(),
+            });
+        }
+        let resolved_branch = schedule.branch.as_deref().unwrap_or(default_branch);
+        if !seen_schedule_keys.insert((
+            schedule.cron.as_str(),
+            resolved_branch,
+            schedule.time_zone.as_str(),
+        )) {
+            errors.push(crate::error::ValidationError::DuplicateTriggerSchedule { path: prefix });
+        }
+    }
+    assert!(seen_schedule_names.len() <= TRIGGER_SCHEDULES_MAX);
+    assert!(seen_schedule_keys.len() <= TRIGGER_SCHEDULES_MAX);
+}
+
+fn is_valid_schedule_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= TRIGGER_SCHEDULE_NAME_MAX_LEN
+        && !value.trim().is_empty()
+        && !value.chars().any(char::is_control)
+}
+
+fn is_valid_iana_time_zone_syntax(value: &str) -> bool {
+    if value.is_empty() || value.len() > TRIGGER_SCHEDULE_TIME_ZONE_MAX_LEN {
+        return false;
+    }
+    value.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment != "."
+            && segment != ".."
+            && segment.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'.' | b'-')
+            })
+    })
 }
 
 fn validate_fuzz_target(

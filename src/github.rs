@@ -1020,19 +1020,40 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                     );
                     return Ok(());
                 }
-                let (project, targets) = features::projects::apply_prepared_config_in_tx(
+                match features::projects::apply_prepared_config_in_tx(
                     connection,
                     *project_id,
                     prepared,
                 )
-                .await?;
-                assert_ne!(targets.len(), 0);
-                tracing::info!(
-                    project_id = *project.id,
-                    slug = &*project.slug,
-                    target_count = targets.len(),
-                    "synced garimpo.toml from GitHub"
-                );
+                .await?
+                {
+                    features::projects::ApplyPreparedConfigOutcome::Applied {
+                        project,
+                        targets,
+                    } => {
+                        assert_ne!(targets.len(), 0);
+                        tracing::info!(
+                            project_id = *project.id,
+                            slug = &*project.slug,
+                            target_count = targets.len(),
+                            "synced garimpo.toml from GitHub"
+                        );
+                    },
+                    features::projects::ApplyPreparedConfigOutcome::InvalidConfig(reason) => {
+                        database::queries::projects::record_config_sync_error(
+                            connection,
+                            *project_id,
+                            &reason,
+                        )
+                        .await?;
+                        tracing::warn!(
+                            project_id = **project_id,
+                            slug = &*current.slug,
+                            reason = reason.as_str(),
+                            "rejected garimpo.toml from GitHub during database validation"
+                        );
+                    },
+                }
                 Ok(())
             },
         }
