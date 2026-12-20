@@ -148,11 +148,10 @@ describe("responsive header layout", () => {
           '<button[^>]*id="desktop-more-menu-button"',
           '[^>]*aria-haspopup="menu"',
           '[^>]*aria-expanded="false"',
-          '[^>]*aria-controls="desktop-more-menu"',
         ].join(""),
       ),
     );
-    assert.doesNotMatch(body, /id="desktop-more-menu"/);
+    assert.doesNotMatch(body, /(?:id|aria-controls)="desktop-more-menu"/);
 
     // Desktop utility cluster includes compact ? shortcut help trigger
     assert.match(

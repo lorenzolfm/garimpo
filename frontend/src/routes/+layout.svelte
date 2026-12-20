@@ -142,7 +142,7 @@
     return Array.from(moreMenuElement.querySelectorAll<HTMLElement>('[role="menuitem"]'));
   }
 
-  async function openMoreMenu(focusTarget: "first" | "last" = "first") {
+  async function openMoreMenu(focusTarget: "first" | "last") {
     if (!isAuthenticated) {
       return;
     }
@@ -191,11 +191,15 @@
     if (!isMoreMenuOpen) {
       return;
     }
+    event.stopPropagation();
+    if (event.isComposing || event.defaultPrevented) {
+      return;
+    }
     const items = getMoreMenuItems();
     if (items.length === 0) {
       return;
     }
-    const currentIndex = items.indexOf(document.activeElement as HTMLElement);
+    const currentIndex = items.findIndex((item) => item === document.activeElement);
     if (event.key === "ArrowDown") {
       event.preventDefault();
       const nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % items.length;
@@ -213,6 +217,11 @@
       items[items.length - 1]?.focus();
     } else if (event.key === "Tab") {
       closeMoreMenu(false);
+    } else if (event.key === " ") {
+      event.preventDefault();
+      items[currentIndex]?.click();
+    } else {
+      shortcutRouter.handleKeydown(event);
     }
   }
 
@@ -557,7 +566,7 @@
                 variant="plain"
                 aria-haspopup="menu"
                 aria-expanded={isMoreMenuOpen}
-                aria-controls="desktop-more-menu"
+                aria-controls={isMoreMenuOpen ? "desktop-more-menu" : undefined}
                 data-active={isMoreSectionActive ? "true" : undefined}
                 onclick={toggleMoreMenu}
                 onkeydown={handleMoreButtonKeydown}
@@ -595,8 +604,9 @@
                   aria-labelledby="desktop-more-menu-button"
                   tabindex="-1"
                   onkeydown={handleMoreMenuKeydown}
-                  class="absolute left-0 top-full z-40 mt-1 w-48 rounded-control border
-                         border-border-default bg-surface p-1 shadow-2xl"
+                  class="absolute left-0 top-full z-40 mt-1 max-h-[calc(100dvh-4.5rem)]
+                         w-48 overflow-y-auto rounded-control border border-border-default
+                         bg-surface p-1 shadow-2xl"
                 >
                   {#each SECONDARY_NAV_SECTIONS as section (section.href)}
                     {@const active = isSectionActive(section)}
@@ -855,8 +865,8 @@
 
   {#if isQuickJumpOpen && overlay.kind === "quick-jump"}
     <div
-      class="fixed inset-0 z-50 flex items-start justify-center bg-surface-overlay p-4 pt-20
-             backdrop-blur-xs"
+      class="fixed inset-0 z-50 flex items-start justify-center bg-surface-overlay p-4
+             backdrop-blur-xs [@media(min-height:36rem)]:pt-20"
       role="presentation"
       onclick={(event) => {
         if (event.target === event.currentTarget) {
@@ -871,7 +881,8 @@
         role="dialog"
         aria-modal="true"
         aria-labelledby="quick-jump-title"
-        class="w-full max-w-lg rounded-card border border-border-default bg-surface p-4 shadow-2xl"
+        class="flex max-h-full w-full max-w-lg flex-col overflow-y-auto rounded-card border
+               border-border-default bg-surface p-4 shadow-2xl"
       >
         <div class="flex items-center justify-between gap-3 border-b border-border-subtle pb-3">
           <h2 id="quick-jump-title" class="text-sm font-semibold text-fg-primary">Quick jump</h2>
@@ -906,7 +917,7 @@
           />
         </div>
 
-        <div class="mt-3 max-h-72 overflow-y-auto">
+        <div class="mt-3 max-h-72 min-h-12 overflow-y-auto">
           {#if filteredSections.length === 0}
             <p class="px-3 py-6 text-center text-sm text-fg-muted">No matching sections.</p>
           {:else}
