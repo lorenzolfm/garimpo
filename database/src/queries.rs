@@ -137,6 +137,14 @@ pub(crate) mod sql_functions {
 
     diesel::define_sql_function! {
         #[sql_name = "greatest"]
+        fn greatest_with_optional_timestamp(
+            left: diesel::sql_types::Timestamptz,
+            right: diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
+        ) -> diesel::sql_types::Timestamptz;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "greatest"]
         fn greatest_timestamptz(
             left: diesel::sql_types::Timestamptz,
             right: diesel::sql_types::Timestamptz,

@@ -1242,6 +1242,7 @@ diesel::table! {
         condition_skipped -> Nullable<Tautology>,
         aged_lease_priority -> Nullable<RunPriority>,
         replaced_by_run_id -> Nullable<Int8>,
+        retry_at -> Nullable<Timestamptz>,
     }
 }
 

@@ -1,8 +1,8 @@
 <script lang="ts">
   import { invalidateAll } from "$app/navigation";
+  import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
   import StepUpModal, {
     StepUpActionError,
-    type StepUpMethod,
     type StepUpPayload,
     type StepUpSummaryItem,
   } from "$lib/components/StepUpModal.svelte";
@@ -30,6 +30,13 @@
     type PermissionExpiryPayload,
     type PermissionedAdminMethod,
   } from "$lib/permissions";
+  import {
+    isMethodEnabled,
+    resolveStepUp,
+    stepUpMethodLabel,
+    type StepUpMethod,
+    type WebAuthnSupport,
+  } from "$lib/step-up";
   import { isWebAuthnSupported } from "$lib/webauthn";
   import { onMount } from "svelte";
   import type { PageData } from "./$types";
@@ -72,11 +79,6 @@
     { value: "custom", label: "Custom", title: "Custom date" },
   ];
 
-  const STEP_UP_OPTIONS: readonly SegmentedToggleOption<StepUpMethod>[] = [
-    { value: "passkey", label: "Passkey" },
-    { value: "password", label: "Password + 2FA" },
-  ];
-
   const PRESET_MS: Record<Exclude<ExpiryPreset, "never" | "custom">, number> = {
     "24h": 24 * 60 * 60 * 1_000,
     "7d": 7 * 24 * 60 * 60 * 1_000,
@@ -89,21 +91,28 @@
   let selectedMethod = $state<PermissionedAdminMethod>(LIST_PERMISSIONS_METHOD);
   let expiryPreset = $state<ExpiryPreset>("7d");
   let customExpiryLocal = $state("");
-  let preferredStepUp = $state<StepUpMethod>("password");
-  let webauthnSupported = $state(false);
+  let preferredStepUp = $state<StepUpMethod>("passkey");
+  let webauthnSupport = $state<WebAuthnSupport>("checking");
   let nowTick = $state(Date.now());
   let pendingAction = $state<PendingAction | null>(null);
   let statusMessage = $state<string | null>(null);
+
+  const totpEnabled = $derived(data.totpEnabled);
+  const stepUpResolution = $derived(
+    resolveStepUp(webauthnSupport, data.passkeyEnrollment, totpEnabled, preferredStepUp),
+  );
+  const stepUpLabel = $derived(
+    stepUpResolution.kind === "ready"
+      ? stepUpMethodLabel(stepUpResolution.method, totpEnabled)
+      : "Passkey",
+  );
 
   $effect(() => {
     lookupInput = data.targetPublicId;
   });
 
   onMount(() => {
-    webauthnSupported = isWebAuthnSupported();
-    if (webauthnSupported && data.hasPasskeys === true) {
-      preferredStepUp = "passkey";
-    }
+    webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
     nowTick = Date.now();
   });
 
@@ -166,7 +175,9 @@
 
   const targetValid = $derived(data.targetValid ?? isValidAdminPublicId(data.targetPublicId));
   const targetNotFound = $derived(data.permissions.status === "not_found");
-  const canOpenGrantModal = $derived(targetValid && !targetNotFound && expiryPreview.valid);
+  const canOpenGrantModal = $derived(
+    targetValid && !targetNotFound && expiryPreview.valid && stepUpResolution.kind === "ready",
+  );
 
   const modalSummary = $derived.by((): StepUpSummaryItem[] => {
     if (!pendingAction) {
@@ -210,7 +221,7 @@
   }
 
   function openGrantModal() {
-    if (!targetValid || targetNotFound) {
+    if (!targetValid || targetNotFound || stepUpResolution.kind !== "ready") {
       return;
     }
     const now = Date.now();
@@ -594,18 +605,26 @@
 
       <div class="border-t border-border-subtle pt-3">
         <div class="flex flex-col gap-2">
-          <SegmentedToggle
+          <StepUpMethodToggle
             id="grant-step-up"
-            label="Step-Up Verification"
-            options={STEP_UP_OPTIONS}
-            bind:value={preferredStepUp}
-            tone="neutral"
+            resolution={stepUpResolution}
+            onchange={(nextMethod) => {
+              if (isMethodEnabled(stepUpResolution, nextMethod)) {
+                preferredStepUp = nextMethod;
+              }
+            }}
           />
           <p class="text-xs text-fg-secondary">
-            {#if preferredStepUp === "passkey"}
+            {#if stepUpResolution.kind === "checking"}
+              Checking browser passkey support...
+            {:else if stepUpResolution.kind === "blocked"}
+              No step-up verification method is available in this browser.
+            {:else if stepUpResolution.method === "passkey"}
               Confirm with your registered security key or passkey.
+            {:else if totpEnabled}
+              Enter your current password and TOTP or recovery code.
             {:else}
-              Enter your current password and optional TOTP or recovery code.
+              Enter your current password to verify.
             {/if}
           </p>
         </div>
@@ -619,9 +638,7 @@
         onclick={openGrantModal}
         class="mt-1"
       >
-        {preferredStepUp === "passkey"
-          ? "Verify with Passkey & Grant"
-          : "Verify with Password + 2FA & Grant"}
+        Verify with {stepUpLabel} & Grant
       </Button>
     </SurfaceCard>
   </div>
@@ -638,7 +655,8 @@
   summaryItems={modalSummary}
   confirmLabel={pendingAction?.kind === "revoke" ? "Revoke permission" : "Grant permission"}
   confirmTone={pendingAction?.kind === "revoke" ? "danger" : "primary"}
-  hasPasskeys={data.hasPasskeys}
+  passkeyEnrollment={data.passkeyEnrollment}
+  {totpEnabled}
   initialMethod={preferredStepUp}
   onConfirm={handleConfirmStepUp}
   onClose={() => {

@@ -65,12 +65,12 @@
     return { activeClass, gridClass };
   });
 
-  function selectOption(nextValue: T) {
-    if (disabled) {
+  function selectOption(option: SegmentedToggleOption<T>) {
+    if (disabled || option.disabled) {
       return;
     }
-    value = nextValue;
-    onchange?.(nextValue);
+    value = option.value;
+    onchange?.(option.value);
   }
 </script>
 
@@ -92,13 +92,13 @@
     ]}
   >
     {#each options as option (option.value)}
-      {@const isSelected = value === option.value}
+      {@const isSelected = !option.disabled && value === option.value}
       <button
         type="button"
         title={option.title}
         aria-pressed={isSelected}
         disabled={disabled || option.disabled}
-        onclick={() => selectOption(option.value)}
+        onclick={() => selectOption(option)}
         class={[
           "rounded-sm px-2 py-1.5 text-xs transition-colors",
           "disabled:cursor-not-allowed disabled:opacity-50",

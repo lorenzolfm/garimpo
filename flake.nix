@@ -1716,7 +1716,7 @@
           // pkgs.lib.optionalAttrs deploys { deployScript = deployBundle.check; };
 
           deploys = system == "x86_64-linux";
-          deployWaitsForEveryGate = import ./nix/deploy-gates.nix {
+          deployGates = import ./nix/deploy-gates.nix {
             inherit
               ci
               system
@@ -1737,10 +1737,10 @@
             packages
             // pkgs.lib.optionalAttrs deploys {
               deploy =
-                assert deployWaitsForEveryGate;
+                assert deployGates.valid;
                 packages.deploy;
               publishBatchImages =
-                assert deployWaitsForEveryGate;
+                assert deployGates.valid;
                 packages.publishBatchImages;
             };
           rustCheck = rustBuildsIgnoreCommit;
@@ -1749,7 +1749,7 @@
             assert mutantTimeoutOutlastsNextest;
             assert mutantsRunDefaultProfile;
             assert mutantsPassNoNextestConfig;
-            assert !deploys || deployWaitsForEveryGate;
+            assert !deploys || deployGates.configuration;
             checks;
 
           eloMutantsImage = import ./nix/elo-mutants-image.nix {

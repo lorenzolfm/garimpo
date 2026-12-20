@@ -74,9 +74,20 @@ Until there is one, the schedule is skipped with a warning in the server log, so
 than the default usually needs `on_push = true` and an entry in `triggers.branches`. A minute
 missed while the server is down is not made up. Schedules come only from the synced `garimpo.toml`, not from `config_override_toml`.
 
-Each step gets one attempt by default. Set `max_attempts` from 1 to 100 to retry failures and
-timeouts. The limit includes the first attempt. With `allow_failure = true`, an exhausted failure
-or timeout stays visible and counts as success for dependencies and the run.
+Each step runs once by default. Set `retries` from 0 to 3 for extra attempts after a failure or
+timeout. With `retries = 2`, garimpo waits one minute before the second attempt and five minutes
+before the third. A fourth attempt also waits five minutes. The worker slot is free during each
+wait. Cancelling the run or replacing a queued deploy stops its retries. Each attempt starts with
+a numbered line in the job log. For local testing, `garimpo-worker run-local` uses the same
+attempt limit and retries immediately.
+
+Only retry steps that are safe to run twice, even after a partial failure. Garimpo's deploy
+checks what homelab already pins before changing it. Upgrade every worker, including the MacBook,
+before using `retries` in a repository. Older workers reject unknown keys in `ci.toml`.
+
+For immediate retries, `max_attempts` still accepts 1 to 100 including the first attempt.
+Choose either `retries` or `max_attempts`. With `allow_failure = true`, an exhausted failure or
+timeout stays visible and counts as success for dependencies and the run.
 
 To give a step project secrets, add them on the project's Secrets tab and list their names:
 

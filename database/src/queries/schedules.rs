@@ -1151,6 +1151,7 @@ pub async fn request_graceful_stop_for_run(
                 )
                 .set((
                     crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+                    crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                     crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
                     crate::schema::jobs::finished_at.eq(Some(now)),
                     crate::schema::jobs::updated_at.eq(now),
@@ -1242,6 +1243,7 @@ pub async fn force_kill_run_for_slot(
                 )
                 .set((
                     crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+                    crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                     crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
                     crate::schema::jobs::finished_at.eq(Some(now)),
                     crate::schema::jobs::updated_at.eq(now),
