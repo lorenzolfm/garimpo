@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import { tick, untrack } from "svelte";
   import {
     AlertBanner,
     Button,
@@ -42,6 +43,11 @@
     form: WebhookActionForm | null;
   }
 
+  type ReplayState =
+    | { phase: "idle" }
+    | { phase: "confirming"; deliveryId: string }
+    | { phase: "submitting"; deliveryId: string };
+
   let {
     mode,
     basePath,
@@ -55,14 +61,68 @@
   let statusFilter = $derived(selectedStatus ?? "");
   let eventFilter = $derived(selectedEvent ?? "");
   let inspectedDelivery = $derived(form?.intent === "inspect" ? (form.inspected ?? null) : null);
+  let dismissedInspection = $state.raw<WebhookDeliveryDetailView | null>(null);
+  let visibleInspectedDelivery = $derived(
+    inspectedDelivery === dismissedInspection ? null : inspectedDelivery,
+  );
   let inspectedPrettyJson = $derived(
-    inspectedDelivery ? formatWebhookPayload(inspectedDelivery.payloadJson) : null,
+    visibleInspectedDelivery ? formatWebhookPayload(visibleInspectedDelivery.payloadJson) : null,
   );
   let olderCursor = $derived(
     deliveriesState.kind === "loaded" ? deliveriesState.nextBeforeDeliveryId : null,
   );
-  let pendingDeliveryId = $state<string | null>(null);
-  let pendingAction = $state<"inspect" | "replay" | null>(null);
+  let listHref = $derived(pageHref(beforeDeliveryId));
+  let inspectingDeliveryId = $state<string | null>(null);
+  let replayState = $state.raw<ReplayState>({ phase: "idle" });
+
+  $effect(() => {
+    void listHref;
+    untrack(() => {
+      if (replayState.phase === "confirming") {
+        replayState = { phase: "idle" };
+      }
+    });
+  });
+
+  function inspectTriggerId(deliveryId: string): string {
+    return `inspect-webhook-${deliveryId}`;
+  }
+
+  function replayTriggerId(deliveryId: string): string {
+    return `replay-webhook-${deliveryId}`;
+  }
+
+  function replayCancelId(deliveryId: string): string {
+    return `cancel-replay-webhook-${deliveryId}`;
+  }
+
+  async function hidePayload(deliveryId: string) {
+    dismissedInspection = inspectedDelivery;
+    await tick();
+    document.getElementById(inspectTriggerId(deliveryId))?.focus();
+  }
+
+  async function openReplayConfirm(deliveryId: string) {
+    replayState = { phase: "confirming", deliveryId };
+    await tick();
+    document.getElementById(replayCancelId(deliveryId))?.focus();
+  }
+
+  async function cancelReplayConfirm(deliveryId: string) {
+    replayState = { phase: "idle" };
+    await tick();
+    document.getElementById(replayTriggerId(deliveryId))?.focus();
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (event.defaultPrevented || event.key !== "Escape") {
+      return;
+    }
+    if (replayState.phase === "confirming") {
+      event.preventDefault();
+      void cancelReplayConfirm(replayState.deliveryId);
+    }
+  }
 
   function formatTimestamp(iso: string | null): string {
     if (!iso) {
@@ -90,6 +150,8 @@
     return selectedStatus !== null || selectedEvent !== null;
   }
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="space-y-4">
   {#if form?.problem}
@@ -121,8 +183,8 @@
     </AlertBanner>
   {/if}
 
-  <SurfaceCard>
-    <form method="GET" action={basePath} class="flex flex-wrap items-end gap-3 p-4">
+  <SurfaceCard padding="sm">
+    <form method="GET" action={basePath} class="flex flex-wrap items-end gap-3">
       <div class="min-w-44 flex-1 space-y-1">
         <label for="webhook-status-filter" class="block text-xs font-medium text-fg-secondary">
           Outcome
@@ -161,8 +223,8 @@
       {deliveriesState.problem}
     </AlertBanner>
   {:else if deliveriesState.deliveries.length === 0}
-    <SurfaceCard>
-      <div class="p-8 text-center">
+    <SurfaceCard padding="lg">
+      <div class="text-center">
         <p class="text-sm font-medium text-fg-primary">No webhook deliveries recorded</p>
         <p class="mt-1 text-xs text-fg-secondary">
           {#if hasActiveFilters()}
@@ -183,13 +245,14 @@
         {@const runId = linkedRunId(delivery)}
         {@const disabledReason = replayDisabledReason(delivery)}
         {@const sha = shortSha(delivery.headSha)}
-        {@const isInspected = inspectedDelivery?.delivery.deliveryId === delivery.deliveryId}
-        {@const isInspecting =
-          pendingAction === "inspect" && pendingDeliveryId === delivery.deliveryId}
-        {@const isReplaying =
-          pendingAction === "replay" && pendingDeliveryId === delivery.deliveryId}
-        <SurfaceCard>
-          <div class="space-y-3 p-4">
+        {@const isInspected = visibleInspectedDelivery?.delivery.deliveryId === delivery.deliveryId}
+        {@const isInspecting = inspectingDeliveryId === delivery.deliveryId}
+        {@const rowReplayPhase =
+          replayState.phase !== "idle" && replayState.deliveryId === delivery.deliveryId
+            ? replayState.phase
+            : "idle"}
+        <SurfaceCard padding="sm">
+          <div class="space-y-3">
             <div class="flex flex-wrap items-start justify-between gap-3">
               <div class="min-w-0 flex-1 space-y-1.5">
                 <div class="flex flex-wrap items-center gap-2">
@@ -253,17 +316,26 @@
                   method="POST"
                   action="?/inspect"
                   use:enhance={() => {
-                    pendingDeliveryId = delivery.deliveryId;
-                    pendingAction = "inspect";
+                    inspectingDeliveryId = delivery.deliveryId;
                     return async ({ update }) => {
-                      await update({ reset: false });
-                      pendingDeliveryId = null;
-                      pendingAction = null;
+                      try {
+                        await update({ reset: false });
+                      } finally {
+                        if (inspectingDeliveryId === delivery.deliveryId) {
+                          inspectingDeliveryId = null;
+                        }
+                      }
                     };
                   }}
                 >
                   <HiddenInput name="deliveryId" value={delivery.deliveryId} />
-                  <Button type="submit" variant="secondary" size="sm" disabled={isInspecting}>
+                  <Button
+                    id={inspectTriggerId(delivery.deliveryId)}
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    disabled={isInspecting}
+                  >
                     {isInspecting
                       ? "Loading…"
                       : isInspected
@@ -272,30 +344,54 @@
                   </Button>
                 </form>
 
-                <form
-                  method="POST"
-                  action="?/replay"
-                  use:enhance={() => {
-                    pendingDeliveryId = delivery.deliveryId;
-                    pendingAction = "replay";
-                    return async ({ update }) => {
-                      await update({ reset: false });
-                      pendingDeliveryId = null;
-                      pendingAction = null;
-                    };
-                  }}
-                >
-                  <HiddenInput name="deliveryId" value={delivery.deliveryId} />
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    size="sm"
-                    disabled={disabledReason !== null || isReplaying}
-                    title={disabledReason ?? "Replay this webhook delivery"}
+                {#if rowReplayPhase !== "idle"}
+                  <form
+                    method="POST"
+                    action="?/replay"
+                    use:enhance={() => {
+                      replayState = { phase: "submitting", deliveryId: delivery.deliveryId };
+                      return async ({ update }) => {
+                        try {
+                          await update({ reset: false });
+                        } finally {
+                          replayState = { phase: "idle" };
+                        }
+                      };
+                    }}
                   >
-                    {isReplaying ? "Replaying…" : "Replay"}
+                    <HiddenInput name="deliveryId" value={delivery.deliveryId} />
+                    <Button
+                      type="submit"
+                      variant="primary"
+                      size="sm"
+                      disabled={disabledReason !== null || replayState.phase === "submitting"}
+                    >
+                      {rowReplayPhase === "submitting" ? "Replaying…" : "Confirm replay"}
+                    </Button>
+                  </form>
+                  <Button
+                    id={replayCancelId(delivery.deliveryId)}
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={replayState.phase === "submitting"}
+                    onclick={() => cancelReplayConfirm(delivery.deliveryId)}
+                  >
+                    Cancel
                   </Button>
-                </form>
+                {:else}
+                  <Button
+                    id={replayTriggerId(delivery.deliveryId)}
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    disabled={disabledReason !== null || replayState.phase === "submitting"}
+                    title={disabledReason ?? "Replay this webhook delivery"}
+                    onclick={() => openReplayConfirm(delivery.deliveryId)}
+                  >
+                    Replay
+                  </Button>
+                {/if}
               </div>
             </div>
 
@@ -322,14 +418,24 @@
                   <span class="font-mono text-xs font-medium text-fg-primary">
                     Raw webhook payload
                   </span>
-                  {#if inspectedPrettyJson}
-                    <CopyButton value={inspectedPrettyJson} label="Copy JSON" />
-                  {/if}
+                  <div class="flex flex-wrap items-center gap-2">
+                    {#if inspectedPrettyJson}
+                      <CopyButton value={inspectedPrettyJson} label="Copy JSON" />
+                    {/if}
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onclick={() => hidePayload(delivery.deliveryId)}
+                    >
+                      Hide payload
+                    </Button>
+                  </div>
                 </div>
                 {#if inspectedPrettyJson}
                   <pre
                     class="max-h-96 overflow-auto rounded border border-border-subtle
-                           bg-surface-card p-3 font-mono text-xs leading-relaxed
+                           bg-surface-elevated p-3 font-mono text-xs leading-relaxed
                            text-fg-primary">{inspectedPrettyJson}</pre>
                 {:else}
                   <p class="text-xs text-fg-secondary">

@@ -6,6 +6,16 @@ import { createServer } from "vite";
 let vite;
 /** @type {Record<string, any>} */
 let webhooks;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("svelte").createRawSnippet} */
+let createRawSnippet;
+/** @type {import("svelte").Component<any>} */
+let AdminLayout;
+/** @type {import("svelte").Component<any>} */
+let AdminWebhooksPage;
+/** @type {import("svelte").Component<any>} */
+let WebhookDeliveryTable;
 
 before(async () => {
   vite = await createServer({
@@ -14,6 +24,13 @@ before(async () => {
     logLevel: "error",
   });
   webhooks = await vite.ssrLoadModule("/src/lib/webhooks.ts");
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
+  AdminLayout = (await vite.ssrLoadModule("/src/routes/admin/+layout.svelte")).default;
+  AdminWebhooksPage = (await vite.ssrLoadModule("/src/routes/admin/webhooks/+page.svelte")).default;
+  WebhookDeliveryTable = (
+    await vite.ssrLoadModule("/src/lib/components/WebhookDeliveryTable.svelte")
+  ).default;
 });
 
 after(async () => {
@@ -134,5 +151,113 @@ describe("webhook delivery helpers", () => {
       /expired/,
     );
     assert.equal(webhooks.shortSha(base.headSha), "abcdef12");
+  });
+});
+
+describe("webhook admin shell and delivery table", () => {
+  const sampleDelivery = {
+    deliveryId: "del_9f4a2c18",
+    eventName: "push",
+    receivedAt: "2026-12-19T18:42:10Z",
+    status: "accepted",
+    reason: null,
+    httpStatus: 202,
+    projectId: "1",
+    githubRepoId: "100",
+    action: null,
+    refName: "refs/heads/main",
+    headSha: "c53ca1459876543210fedcba0987654321abcdef",
+    actor: "octocat",
+    runId: "1042",
+    deduplicatedRunId: null,
+    jobId: null,
+    replayedFromDeliveryId: null,
+    payloadAvailable: true,
+    payloadExpired: false,
+    payloadBytes: 256,
+    payloadExpiresAt: "2026-12-26T18:42:10Z",
+  };
+
+  it("renders one PageHeader and one AdminSubNav on /admin/webhooks", () => {
+    const pageHtml = render(AdminWebhooksPage, {
+      props: {
+        data: {
+          deliveriesState: { kind: "loaded", deliveries: [], nextBeforeDeliveryId: null },
+          selectedStatus: null,
+          selectedEvent: null,
+          beforeDeliveryId: null,
+        },
+        form: null,
+      },
+    }).body;
+
+    const children = createRawSnippet(() => ({ render: () => `<div>${pageHtml}</div>` }));
+    const { body } = render(AdminLayout, {
+      props: {
+        data: { admin: { status: "authenticated" } },
+        children,
+      },
+      context: new Map([["__request__", { page: { route: { id: "/admin/webhooks" } } }]]),
+    });
+
+    assert.equal((body.match(/<h1\b/g) ?? []).length, 1);
+    assert.equal((body.match(/\bid="page-title"/g) ?? []).length, 1);
+    assert.equal((body.match(/aria-label="Admin sections"/g) ?? []).length, 1);
+    assert.match(body, /Unverified request bodies are never persisted\./);
+  });
+
+  it("renders single-layer padding, elevated payload, Hide payload, and secondary Replay", () => {
+    const emptyHtml = render(WebhookDeliveryTable, {
+      props: {
+        mode: "unmatched",
+        basePath: "/admin/webhooks",
+        deliveriesState: { kind: "loaded", deliveries: [], nextBeforeDeliveryId: null },
+        selectedStatus: null,
+        selectedEvent: null,
+        beforeDeliveryId: null,
+        form: null,
+      },
+    }).body;
+
+    assert.match(emptyHtml, /px-5 py-4 sm:px-6 sm:py-5/);
+    assert.match(emptyHtml, /px-7 py-8 sm:px-9 sm:py-9/);
+    assert.doesNotMatch(emptyHtml, /\bp-4\b/);
+    assert.doesNotMatch(emptyHtml, /\bp-8\b/);
+
+    const inspectedHtml = render(WebhookDeliveryTable, {
+      props: {
+        mode: "project",
+        basePath: "/projects/demo/webhooks",
+        deliveriesState: {
+          kind: "loaded",
+          deliveries: [sampleDelivery],
+          nextBeforeDeliveryId: null,
+        },
+        selectedStatus: null,
+        selectedEvent: null,
+        beforeDeliveryId: null,
+        form: {
+          intent: "inspect",
+          inspected: {
+            delivery: sampleDelivery,
+            payloadJson: '{"ref":"refs/heads/main"}',
+          },
+        },
+      },
+    }).body;
+
+    assert.doesNotMatch(inspectedHtml, /\bp-4\b/);
+    assert.doesNotMatch(inspectedHtml, /bg-surface-card/);
+    assert.match(inspectedHtml, /<pre[^>]*bg-surface-elevated/);
+    assert.match(inspectedHtml, /Refresh payload/);
+    assert.match(inspectedHtml, /Hide payload/);
+    assert.match(inspectedHtml, /Copy ID/);
+    assert.match(inspectedHtml, /Copy JSON/);
+    assert.doesNotMatch(inspectedHtml, /action="\?\/replay"/);
+    const replayButtonPattern = new RegExp(
+      `<button[^>]*type="button"[^>]*id="replay-webhook-del_9f4a2c18"` +
+        `[^>]*bg-surface-subtle[^>]*>(?:<!---->|\\s)*Replay(?:<!---->|\\s)*</button>`,
+    );
+    assert.match(inspectedHtml, replayButtonPattern);
   });
 });
