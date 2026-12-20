@@ -542,7 +542,7 @@
                   {issued.token}
                 </code>
                 <span class="font-mono text-[11px] text-fg-secondary">
-                  {#if now}{formatExpiryCountdown(issued.expiresAt, now)} ·
+                  {#if now}{formatExpiryCountdown(issued.expiresAt, now)}{" · "}
                   {/if}<Timestamp iso={issued.expiresAt} />
                 </span>
               </div>

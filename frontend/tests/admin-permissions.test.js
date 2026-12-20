@@ -980,6 +980,33 @@ describe("step-up method availability", () => {
 });
 
 describe("StepUpModal SSR and focus trap", () => {
+  it("shows the reviewed expiry with or without a preset label", () => {
+    const timestamp = "2026-12-20T07:00:00.123Z";
+    for (const value of ["7d", undefined]) {
+      const { body } = render(stepUpModal, {
+        props: {
+          open: true,
+          title: "Confirm Permission Grant",
+          description: "Verify your identity to grant this permission.",
+          summaryItems: [{ label: "Expiry", value, timestamp }],
+          confirmLabel: "Grant permission",
+          confirmTone: "primary",
+          passkeyEnrollment: "registered",
+          totpEnabled: false,
+          initialMethod: "password",
+          onConfirm: async () => {},
+          onClose: () => {},
+        },
+      });
+      assert.ok(body.includes(`datetime="${timestamp}" title="2026-12-20 07:00:00.123 UTC"`));
+      const summary = body
+        .match(/<dd[^>]*>(.*?)<\/dd>/s)?.[1]
+        .replace(/<[^>]*>/g, "")
+        .trim();
+      assert.equal(summary, (value ? "7d · " : "") + "2026-12-20 07:00:00 UTC");
+    }
+  });
+
   it("renders semantic overlay, dialog ARIA attributes, and labeled toggle group", () => {
     const { body } = render(stepUpModal, {
       props: {

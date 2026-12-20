@@ -818,8 +818,8 @@ it("shows when and why a filed card was resolved, next to its follow-up result",
   assert.match(open.body, /Resolved/);
   assert.doesNotMatch(open.body, /Issue filed/);
   assert.match(
-    open.body,
-    /Resolved .*2026-12-20 07:00:00 UTC.*Recent runs no longer confirm this suggestion\./,
+    open.body.replace(/<[^>]*>/g, ""),
+    /Resolved 2026-12-20 07:00:00 UTC\. Recent runs no longer confirm this suggestion\./,
   );
 
   const tracking = { ...filed, state: "tracking", trackingStartedAt: "2026-12-20T06:00:00.000Z" };

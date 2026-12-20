@@ -162,7 +162,7 @@
       {/if}
       {#if insight.resolvedReason}
         <p class="text-sm text-fg-secondary">
-          {#if insight.resolvedAt}Resolved <Timestamp iso={insight.resolvedAt} />.
+          {#if insight.resolvedAt}Resolved <Timestamp iso={insight.resolvedAt} />{". "}
           {/if}{insight.resolvedReason}
         </p>
       {/if}

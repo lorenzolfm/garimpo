@@ -18,12 +18,9 @@
         assertion: PasskeyAssertionPayload;
       };
 
-  export interface StepUpSummaryItem {
-    label: string;
-    value: string;
-    mono?: boolean;
-    timestamp?: string | null;
-  }
+  export type StepUpSummaryItem = { label: string; mono?: boolean } & (
+    { value: string; timestamp?: never } | { value?: string; timestamp: string }
+  );
 
   export class StepUpActionError extends Error {
     requiredPermission?: string;
@@ -292,12 +289,10 @@
                   ? "break-all font-mono text-fg-primary"
                   : "font-medium text-fg-primary"}
               >
-                {item.value}
-                {#if item.timestamp}
-                  {#if item.value}
-                    ·
-                  {/if}
-                  <Timestamp iso={item.timestamp} />
+                {#if item.timestamp !== undefined}
+                  {#if item.value}{item.value}{" · "}{/if}<Timestamp iso={item.timestamp} />
+                {:else}
+                  {item.value}
                 {/if}
               </dd>
             </div>

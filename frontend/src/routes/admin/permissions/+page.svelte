@@ -79,7 +79,7 @@
     { value: "custom", label: "Custom", title: "Custom date" },
   ];
 
-  const PRESET_MS: Record<Exclude<ExpiryPreset, "never" | "custom">, number> = {
+  const PRESET_MS: Record<RelativeExpiryPreset, number> = {
     "24h": 24 * 60 * 60 * 1_000,
     "7d": 7 * 24 * 60 * 60 * 1_000,
     "30d": 30 * 24 * 60 * 60 * 1_000,
@@ -166,17 +166,14 @@
       return [
         { label: "Target Admin", value: pendingAction.publicId, mono: true },
         { label: "Permission", value: permissionLabel(pendingAction.method) },
-        {
-          label: "Expiry",
-          value:
-            pendingAction.expiry.kind === "never"
-              ? "Never (no expiry)"
-              : pendingAction.expiry.kind === "preset"
-                ? pendingAction.expiry.preset
-                : "",
-          timestamp:
-            pendingAction.expiry.kind === "never" ? null : pendingAction.expiry.expiresAtIso,
-        },
+        pendingAction.expiry.kind === "never"
+          ? { label: "Expiry", value: "Never (no expiry)" }
+          : {
+              label: "Expiry",
+              timestamp: pendingAction.expiry.expiresAtIso,
+              value:
+                pendingAction.expiry.kind === "preset" ? pendingAction.expiry.preset : undefined,
+            },
       ];
     }
     return [
@@ -216,11 +213,7 @@
     if (expiry.kind === "never") {
       return { kind: "never" };
     }
-    if (expiry.kind === "custom") {
-      return { kind: "expires_at", expiresAt: expiry.expiresAtIso };
-    }
-    const expiresAt = new Date(Date.now() + PRESET_MS[expiry.preset]).toISOString();
-    return { kind: "expires_at", expiresAt };
+    return { kind: "expires_at", expiresAt: expiry.expiresAtIso };
   }
 
   async function postPermissionAction(url: string, payload: Record<string, unknown>) {
