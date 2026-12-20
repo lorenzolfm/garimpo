@@ -42,6 +42,7 @@
     formatWorkerLabel,
     isRerunnableJob,
     isTerminalRun,
+    runPriorityLabel,
     shortSha,
     stateTone,
     deployWaitText,
@@ -854,7 +855,7 @@
         {shortSha(run.headSha)}
       {/if}
       · {runTriggerLabel(run.trigger)} by {run.actor}{#if run.priority}
-        · {run.priority} priority{/if}
+        · {runPriorityLabel(run)}{/if}
     </span>
     <span class="mt-1 block font-mono text-xs text-fg-muted">
       created {formatTime(run.createdAt)} · wait {formatDuration(

@@ -148,6 +148,7 @@ export function runView(run: Run): RunView {
     headSha: run.headSha,
     actor: run.actor,
     priority: runPriority(run.priority),
+    prSenderIsBot: run.prSenderIsBot,
     state: enumName(RunState, run.state),
     cancelReason:
       run.cancelReason === undefined ? null : enumName(RunCancelReason, run.cancelReason),

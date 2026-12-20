@@ -3713,6 +3713,9 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
     let first_run_id = accepted_run_id(&first);
     let first_job_id = first["job_id"].as_i64().unwrap();
     assert_deduplicated(&push_commit(&harness, "main", head_sha).await, first_run_id);
+    let shared = assert_run_queued(&mut control, first_run_id).await;
+    assert_eq!(shared.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(shared.pr_sender_is_bot, None);
     wait_for_check_event(
         &harness.mock_state,
         "POST",
@@ -4084,9 +4087,11 @@ default_labels = ["homelab-2"]
     }
 
     let push = push_payload(REPO_ID, bot, "main", &"1".repeat(40));
+    let mut bot_pr: serde_json::Value = serde_json::from_slice(&pr(REPO_ID)).unwrap();
+    bot_pr["sender"]["type"] = "Bot".into();
     for (event, body, priority) in [
         ("push", push, crate::proto::RunPriority::High),
-        ("pull_request", pr(REPO_ID), crate::proto::RunPriority::Low),
+        ("pull_request", serde_json::to_vec(&bot_pr).unwrap(), crate::proto::RunPriority::Low),
     ] {
         let run_id = accepted_run_id(&deliver_webhook(&harness, event, body).await);
         let run = assert_run_queued(&mut control, run_id).await;
@@ -4096,13 +4101,32 @@ default_labels = ["homelab-2"]
 
     let mut sync: serde_json::Value = serde_json::from_slice(&pr(REPO_ID)).unwrap();
     sync["action"] = serde_json::json!("synchronize");
-    sync["sender"]["login"] = serde_json::json!("lorenzolfm");
+    sync["sender"] = serde_json::json!({"login": "lorenzolfm", "type": "User"});
     sync["pull_request"]["head"]["sha"] = serde_json::json!("4".repeat(40));
     let body = serde_json::to_vec(&sync).unwrap();
     let run_id = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
     let run = assert_run_queued(&mut control, run_id).await;
     assert_eq!(run.actor, "lorenzolfm");
-    assert_eq!(run.priority(), crate::proto::RunPriority::High);
+    assert_eq!(run.priority(), crate::proto::RunPriority::Normal);
+    assert_eq!(run.pr_sender_is_bot, Some(false));
+
+    sync["sender"]["type"] = "Bot".into();
+    sync["pull_request"]["head"]["sha"] = "5".repeat(40).into();
+    sync["pull_request"]["head"]["ref"] = "main".into();
+    sync["pull_request"]["title"] = "high priority".into();
+    let body = serde_json::to_vec(&sync).unwrap();
+    let run_id = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
+    let run = assert_run_queued(&mut control, run_id).await;
+    assert_eq!(run.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(run.pr_sender_is_bot, Some(true));
+
+    sync["sender"] = serde_json::json!({"login": "lorenzolfm"});
+    sync["pull_request"]["head"]["sha"] = "6".repeat(40).into();
+    let body = serde_json::to_vec(&sync).unwrap();
+    let run_id = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
+    let run = assert_run_queued(&mut control, run_id).await;
+    assert_eq!(run.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(run.pr_sender_is_bot, None);
 }
 
 async fn deliver_webhook(

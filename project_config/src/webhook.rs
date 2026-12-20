@@ -543,6 +543,7 @@ pub struct PullRequestEvent {
     commit_sha: String,
     action: PullRequestAction,
     sender_login: Option<String>,
+    sender_is_bot: Option<bool>,
     author_login: Option<String>,
 }
 
@@ -613,6 +614,11 @@ impl PullRequestEvent {
     #[must_use]
     pub fn sender_login(&self) -> Option<&str> {
         self.sender_login.as_deref()
+    }
+
+    #[must_use]
+    pub const fn sender_is_bot(&self) -> Option<bool> {
+        self.sender_is_bot
     }
 
     #[must_use]
@@ -932,6 +938,8 @@ struct RawRepository {
 
 #[derive(serde::Deserialize)]
 struct RawSender {
+    #[serde(rename = "type")]
+    account_type: Option<String>,
     login: Option<String>,
 }
 
@@ -1182,6 +1190,11 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         commit_sha: head.sha,
         action,
         sender_login,
+        sender_is_bot: match raw.sender.and_then(|sender| sender.account_type).as_deref() {
+            Some("Bot") => Some(true),
+            Some("User") => Some(false),
+            _ => None,
+        },
         author_login,
     }))))
 }

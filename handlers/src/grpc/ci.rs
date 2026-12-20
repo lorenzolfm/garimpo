@@ -912,6 +912,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
             u32::try_from(*number).unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"))
         }),
         actor: run.actor.as_str().to_owned(),
+        pr_sender_is_bot: run.trigger.pr_sender_is_bot(),
         priority: match run.priority {
             database::types::ci::RunPriority::High => crate::proto::RunPriority::High,
             database::types::ci::RunPriority::Normal => crate::proto::RunPriority::Normal,
@@ -3492,7 +3493,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                         database::types::Commit::try_from(pr.base_sha).map_err(|error| {
                             tonic::Status::invalid_argument(format!("base_sha: {error}"))
                         })?;
-                    database::queries::ci_runs::RunTrigger::PullRequest { pr_number, base_sha }
+                    database::queries::ci_runs::RunTrigger::PullRequest {
+                        sender_is_bot: None,
+                        pr_number,
+                        base_sha,
+                    }
                 },
                 crate::grpc::whole::public::trigger_run_request::Trigger::Schedule(schedule) => {
                     database::queries::ci_runs::RunTrigger::Schedule {
