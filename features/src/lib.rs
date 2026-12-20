@@ -28,6 +28,7 @@ pub mod metrics;
 pub mod mutants;
 pub mod nextest;
 pub mod nix_cache;
+pub mod notifications;
 pub mod observability;
 pub mod outbox;
 pub mod performance;
@@ -38,6 +39,7 @@ pub mod schedules;
 pub mod sentinel;
 pub mod signals;
 pub mod watch;
+pub mod webhook_recovery;
 
 #[cfg(doctest)]
 mod doctests;

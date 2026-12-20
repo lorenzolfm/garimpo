@@ -154,6 +154,9 @@ async fn serve(
         telemetry,
         ca_cert_file,
     } = settings;
+    let notification_details_base_url =
+        github_app.as_ref().map(|app| app.details_base_url.to_string());
+    let notification_ca_cert_file = github_app.as_ref().and_then(|app| app.ca_cert_file.clone());
     let github_client = match github_app {
         Some(app) => Some(std::sync::Arc::new(
             garimpo::github::Client::new(
@@ -166,6 +169,16 @@ async fn serve(
             .map_err(|error| format!("github: {error}"))?,
         )),
         None => None,
+    };
+    let notification_client = match garimpo::notifications::Client::from_system_roots(
+        notification_ca_cert_file.as_deref(),
+        notification_details_base_url,
+    ) {
+        Ok(client) => Some(std::sync::Arc::new(client)),
+        Err(error) => {
+            tracing::warn!(%error, "notification delivery client disabled");
+            None
+        },
     };
     let configured_sentinel = match sentinel {
         Some(sentinel_settings) => Some(
@@ -262,11 +275,27 @@ async fn serve(
         .as_ref()
         .zip(cache_store.clone())
         .map(|(settings, store)| (store, settings.retention));
+    let notification_sender: Option<
+        std::sync::Arc<dyn features::notifications::NotificationSender>,
+    > = notification_client.as_ref().map(|client| {
+        let cloned = std::sync::Arc::clone(client);
+        let sender: std::sync::Arc<dyn features::notifications::NotificationSender> = cloned;
+        sender
+    });
+    let notification_delivery = notification_client.map(|client| {
+        garimpo::notifications::Delivery { client, cipher: std::sync::Arc::clone(&cipher) }
+    });
     let webhook_trusted_senders = std::sync::Arc::new(
         webhook.as_ref().map_or_else(features::github::TrustedSenders::default_owner, |settings| {
             settings.trusted_senders.clone()
         }),
     );
+    let webhook_recovery = github_client.clone().zip(webhook.as_ref()).map(|(github, _)| {
+        garimpo::webhook_recovery::Source {
+            github,
+            trusted_senders: std::sync::Arc::clone(&webhook_trusted_senders),
+        }
+    });
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -285,6 +314,7 @@ async fn serve(
         sentinel_sweeper: Some(sentinel_sweeper),
         signal_reader: Some(grafana_connector.clone()),
         data_source_connector: grafana_connector,
+        notification_sender,
         webhook_trusted_senders,
     };
     let ran = 'ran: {
@@ -404,6 +434,7 @@ async fn serve(
                     Some((
                         listener,
                         handlers::rest::webhook::WebhookState {
+                            badges: databases.badges.pool(),
                             database: databases.public.pool(),
                             secret: std::sync::Arc::new(secret.into_exposed()),
                             trusted_senders: std::sync::Arc::new(trusted_senders),
@@ -495,6 +526,7 @@ async fn serve(
         let outbox_context = garimpo::outbox::Context {
             database: databases.outbox.clone(),
             github: github_client.clone(),
+            notifications: notification_delivery,
             sentinel: Some(sentinel_runtime),
         };
         let outbox_sessions = databases.sessions.clone();
@@ -526,6 +558,7 @@ async fn serve(
             leader::lead(
                 leader_outbox,
                 leader_reaper,
+                webhook_recovery,
                 leader_sessions,
                 outbox_addresses,
                 leader_draining,

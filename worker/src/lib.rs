@@ -1,6 +1,8 @@
 pub mod annotations;
 pub mod batch;
+pub mod changed_files;
 pub mod config;
+pub mod init;
 pub mod junit;
 pub mod logging;
 pub mod logs;
@@ -51,6 +53,7 @@ usage: garimpo-worker <command> [options]
 
 commands:
   info                        show detected machine capabilities and nix system
+  init [dir] [options]        scaffold a starter ci.toml (and optional garimpo.toml)
   run [options]               pair with garimpo, then lease and run jobs until SIGTERM
   validate-config [path]      parse and validate a ci.toml or garimpo.toml file
   eval-nix <repo> [options]   stream ReportEvalJobs JSON for a flake repository
@@ -102,6 +105,11 @@ options (eval-nix / run-local):
   --env <KEY=VALUE>           set a step environment variable (repeatable, run-local)
   --secret-file <path>        load KEY=VALUE secrets from a file for masking/injection (run-local)
 
+options (init):
+  --template <preset>         template preset: nix|rust|node|minimal (default: auto-detect)
+  --project-config            also scaffold a starter garimpo.toml
+  --force                     overwrite existing ci.toml or garimpo.toml files
+
 options (run-batch):
   --backend <k8s|podman|local>  batch runner backend
   --spec <path>                 path to RunSpec JSON
@@ -151,6 +159,7 @@ pub struct RunLocalArgs {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Info,
+    Init(crate::init::InitArgs),
     ValidateConfig {
         path: std::path::PathBuf,
     },
@@ -220,6 +229,7 @@ impl Command {
                 reject_extra(iter)?;
                 Ok(Self::Info)
             },
+            "init" => parse_init(iter),
             "--version" | "-V" | "version" => {
                 reject_extra(iter)?;
                 Ok(Self::Version)
@@ -297,6 +307,57 @@ where
     };
     reject_extra(iter)?;
     Ok(Command::ValidateConfig { path })
+}
+
+fn parse_init<I, S>(mut iter: I) -> Result<Command, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut dir: Option<std::path::PathBuf> = None;
+    let mut template = None;
+    let mut project_config = false;
+    let mut force = false;
+
+    while let Some(arg) = iter.next() {
+        let Some(text) = arg.as_ref().to_str() else {
+            return Err(UsageError::NonUtf8Argument);
+        };
+        match text {
+            "--template" => {
+                let raw = next_utf8(&mut iter, "--template")?;
+                let Some(parsed) = crate::init::InitTemplate::parse(&raw) else {
+                    return Err(UsageError::InvalidOptionValue {
+                        option: "--template",
+                        value: raw,
+                    });
+                };
+                template = Some(parsed);
+            },
+            "--project-config" => {
+                project_config = true;
+            },
+            "--force" => {
+                force = true;
+            },
+            other if other.starts_with('-') => {
+                return Err(UsageError::InvalidOption(format!("unknown option: {other}")));
+            },
+            positional => {
+                if dir.is_some() {
+                    return Err(UsageError::UnexpectedArgument(positional.to_owned()));
+                }
+                dir = Some(std::path::PathBuf::from(positional));
+            },
+        }
+    }
+
+    Ok(Command::Init(crate::init::InitArgs {
+        dir: dir.unwrap_or_else(|| std::path::PathBuf::from(".")),
+        template,
+        project_config,
+        force,
+    }))
 }
 
 const fn default_ceiling_mib() -> std::num::NonZeroU32 {
@@ -819,6 +880,7 @@ impl HostInfo {
 #[derive(Debug)]
 pub enum RunError {
     Detect(DetectError),
+    Init(crate::init::InitError),
     Batch(crate::batch::BatchError),
     Serialize(serde_json::Error),
     Write(std::io::Error),
@@ -836,6 +898,7 @@ impl std::fmt::Display for RunError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Detect(error) => std::fmt::Display::fmt(error, f),
+            Self::Init(error) => std::fmt::Display::fmt(error, f),
             Self::Batch(error) => std::fmt::Display::fmt(error, f),
             Self::Serialize(error) => write!(f, "failed to serialize batch report: {error}"),
             Self::Write(error) => std::fmt::Display::fmt(error, f),
@@ -855,6 +918,7 @@ impl std::error::Error for RunError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Detect(error) => Some(error),
+            Self::Init(error) => Some(error),
             Self::Batch(error) => Some(error),
             Self::Serialize(error) => Some(error),
             Self::Write(error) | Self::Runtime(error) => Some(error),
@@ -877,6 +941,21 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             writeln!(out, "arch: {}", host.arch()).map_err(RunError::Write)?;
             writeln!(out, "nix_system: {}", host.nix_system()).map_err(RunError::Write)?;
             writeln!(out, "cpu_cores: {}", host.cpu_cores()).map_err(RunError::Write)?;
+        },
+        Command::Init(args) => {
+            let outcome = crate::init::run_init(args).map_err(RunError::Init)?;
+            writeln!(out, "template: {}", outcome.selection.template()).map_err(RunError::Write)?;
+            if outcome.selection == crate::init::TemplateSelection::DetectedNixOverCargo {
+                writeln!(
+                    out,
+                    "note: detected both flake.nix and Cargo.toml; selected nix template \
+                     (use --template rust to override)"
+                )
+                .map_err(RunError::Write)?;
+            }
+            for path in &outcome.written_paths {
+                writeln!(out, "wrote: {}", path.display()).map_err(RunError::Write)?;
+            }
         },
         Command::ValidateConfig { path } => {
             if path.file_name().and_then(std::ffi::OsStr::to_str)
@@ -1895,5 +1974,124 @@ command = "echo DEPLOY=$DEPLOY_TOKEN"
         let report = String::from_utf8(out).unwrap();
         assert!(report.contains("[PASS] step safe"));
         assert!(!report.contains("deploy"));
+    }
+
+    #[test]
+    fn validate_config_and_run_local_handle_matrix_groups_and_single_instances() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-matrix-cli").unwrap();
+        let ci_toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "test"
+env = { PROFILE = "{matrix.profile}" }
+command = "echo RUN={matrix.profile}"
+[steps.matrix]
+profile = ["debug", "release"]
+
+[[steps]]
+name = "publish"
+needs = ["test"]
+command = "echo PUBLISH"
+"#;
+        let config_path = temp.path().join("ci.toml");
+        std::fs::write(&config_path, ci_toml).unwrap();
+
+        let validate_cmd =
+            crate::Command::parse(["validate-config", config_path.to_str().unwrap()]).unwrap();
+        let mut validate_out = Vec::new();
+        crate::run(&validate_cmd, &mut validate_out).unwrap();
+        let validate_text = String::from_utf8(validate_out).unwrap();
+        assert!(validate_text.contains("steps: 3"), "{validate_text}");
+        assert!(validate_text.contains("  - test/debug"), "{validate_text}");
+        assert!(validate_text.contains("  - test/release"), "{validate_text}");
+        assert!(validate_text.contains("  - publish"), "{validate_text}");
+
+        let group_parsed =
+            crate::Command::parse(["run-local", temp.path().to_str().unwrap(), "--step", "test"])
+                .unwrap();
+        let crate::Command::RunLocal(group_args) = group_parsed else {
+            panic!("expected RunLocal");
+        };
+        let group_sink = crate::logs::TerminalLogSink::new(Vec::new());
+        let mut group_out = Vec::new();
+        crate::run_local_with_sink(&group_args, &mut group_out, &group_sink).unwrap();
+        let group_report = String::from_utf8(group_out).unwrap();
+        assert!(group_report.contains("[PASS] step test/debug"), "{group_report}");
+        assert!(group_report.contains("[PASS] step test/release"), "{group_report}");
+        assert!(!group_report.contains("publish"), "{group_report}");
+
+        let single_parsed = crate::Command::parse([
+            "run-local",
+            temp.path().to_str().unwrap(),
+            "--step",
+            "test/debug",
+        ])
+        .unwrap();
+        let crate::Command::RunLocal(single_args) = single_parsed else {
+            panic!("expected RunLocal");
+        };
+        let single_sink = crate::logs::TerminalLogSink::new(Vec::new());
+        let mut single_out = Vec::new();
+        crate::run_local_with_sink(&single_args, &mut single_out, &single_sink).unwrap();
+        let single_report = String::from_utf8(single_out).unwrap();
+        assert!(single_report.contains("[PASS] step test/debug"), "{single_report}");
+        assert!(!single_report.contains("test/release"), "{single_report}");
+        assert!(!single_report.contains("publish"), "{single_report}");
+    }
+
+    #[test]
+    fn parse_and_run_init_command() {
+        let default_cmd = crate::Command::parse(["init"]).unwrap();
+        assert_eq!(
+            default_cmd,
+            crate::Command::Init(crate::init::InitArgs {
+                dir: std::path::PathBuf::from("."),
+                template: None,
+                project_config: false,
+                force: false,
+            })
+        );
+
+        let full_cmd = crate::Command::parse([
+            "init",
+            "/tmp/example",
+            "--template",
+            "node",
+            "--project-config",
+            "--force",
+        ])
+        .unwrap();
+        assert_eq!(
+            full_cmd,
+            crate::Command::Init(crate::init::InitArgs {
+                dir: std::path::PathBuf::from("/tmp/example"),
+                template: Some(crate::init::InitTemplate::Node),
+                project_config: true,
+                force: true,
+            })
+        );
+
+        let bad_template = crate::Command::parse(["init", "--template", "python"]).unwrap_err();
+        assert!(matches!(
+            bad_template,
+            crate::UsageError::InvalidOptionValue { option: "--template", .. }
+        ));
+
+        let temp = crate::nix::TempDirGuard::create("garimpo-cli-init").unwrap();
+        std::fs::write(temp.path().join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        std::fs::write(temp.path().join("Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+
+        let cmd =
+            crate::Command::parse(["init", temp.path().to_str().unwrap(), "--project-config"])
+                .unwrap();
+        let mut out = Vec::new();
+        crate::run(&cmd, &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("template: nix"));
+        assert!(rendered.contains("--template rust"));
+        assert!(rendered.contains("ci.toml"));
+        assert!(rendered.contains("garimpo.toml"));
     }
 }

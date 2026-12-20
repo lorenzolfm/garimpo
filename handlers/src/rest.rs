@@ -1,5 +1,6 @@
 use axum::extract::FromRequest as _;
 
+pub(crate) mod badges;
 pub mod cache;
 mod grafana;
 pub mod webhook;
@@ -104,7 +105,8 @@ fn app_routes(
         axum::Router::new()
             .route("/healthz", axum::routing::get(healthz))
             .route("/readyz", axum::routing::get(readyz)),
-    );
+    )
+    .merge(badges::routes());
     match (&state.sentinel_config, &state.grafana_webhook_secret) {
         (Some(config), Some(secret)) => routes.merge(grafana::routes(
             state.database.clone(),
@@ -422,6 +424,7 @@ mod tests {
             grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
+            notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::new(
                 features::github::TrustedSenders::default_owner(),
             ),

@@ -98,11 +98,99 @@ as the user that runs the analyst.
    It exchanges the token for a credential, kept in `<state-dir>/credential` with mode 0600. Later
    starts don't need `--token-file`.
 
+With `--token-file` and no credential yet, the runner doesn't exit. It looks at the file every 5
+seconds, and logs what it waits for: the file, a token in it, a new token after garimpo refused one,
+or garimpo itself. `garimpo-analyst save-token --token-file <file>` writes the token on its stdin to
+that file, with mode 0600.
+
 `--server` is plain `http://`, so reach it inside the cluster or over the tailnet. Choose the model with
 `--claude-model`, and the binary with `--claude-binary`.
 
 `garimpo admin analyst list` shows the runners. `garimpo admin analyst revoke --name desktop` cuts one
 off.
+
+## Run It in a Cluster
+
+CI publishes the private image `ghcr.io/lorenzolfm/garimpo-analyst` from `main`. It holds
+`garimpo-analyst`, a `claude` pinned by `flake.lock`, and CA certificates. It has no shell and no
+login. Build it with `nix build .#analystImage`.
+
+Run one replica, replaced with `Recreate`, so that two runners never share a login. Keep it out of the
+garimpo server's pod, which holds the database password and the keys.
+
+The image runs as `65532:65532`, and works with a read-only root filesystem and no capabilities. It
+needs two volumes:
+
+| Mount | Holds |
+| --- | --- |
+| `/var/lib/garimpo-analyst` | `HOME`, with the Claude login, and the state directory. Persistent |
+| `/tmp` | An empty folder for each run. An `emptyDir` is enough |
+
+User 65532 must own the first volume, with mode 0700. If you use `fsGroup`, set
+`fsGroupChangePolicy: OnRootMismatch`, or each start makes the login readable by the group.
+
+An option and its value are separate arguments:
+
+```yaml
+args:
+  - run
+  - --server
+  - http://garimpo:50051
+  - --mcp-url
+  - http://garimpo:8082/mcp
+  - --state-dir
+  - /var/lib/garimpo-analyst/state
+  - --token-file
+  - /var/lib/garimpo-analyst/pairing-token
+```
+
+### Addresses
+
+| To | For |
+| --- | --- |
+| Cluster DNS | Names |
+| garimpo's gRPC port, 50051 | Pairing, leases and answers |
+| garimpo's MCP port, 8082 | What the agent reads |
+| The internet on 443 | Claude's login and API |
+
+Nothing connects to the runner. garimpo's `MCP_SOCKET` must listen on the pod's address, as
+`0.0.0.0:8082`: on `127.0.0.1` the runner pairs, but the agent can't read anything.
+
+### Set It Up
+
+The pod stays up without a token or a login, so do both inside it.
+
+1. Pair it. This doesn't print the token:
+
+   ```sh
+   kubectl exec deploy/garimpo -c garimpo -- /proc/1/exe admin analyst create --name homelab \
+     | sed -n 's/^pairing token: //p' \
+     | kubectl exec -i deploy/garimpo-analyst -- garimpo-analyst save-token \
+         --token-file /var/lib/garimpo-analyst/pairing-token
+   ```
+
+2. Log in. Open the URL it prints, and paste the code back:
+
+   ```sh
+   kubectl exec -it deploy/garimpo-analyst -- claude auth login
+   ```
+
+   The login is on the volume, so it survives a restart. A runner that found no login looks again
+   after 15 minutes. Restart the pod to make it look now.
+
+Anyone who can exec into the pod, or read its volume, can use the subscription.
+
+### Cut It Off
+
+1. Log out while the pod still runs: `kubectl exec deploy/garimpo-analyst -- claude auth logout`.
+2. Revoke its garimpo credential. The runner then exits with an error at each start, so scale it to
+   zero.
+
+   ```sh
+   kubectl exec deploy/garimpo -c garimpo -- /proc/1/exe admin analyst revoke --name homelab
+   ```
+
+3. Delete the volume. A new one needs a new token and a new login.
 
 ## Harnesses
 

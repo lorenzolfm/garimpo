@@ -3,6 +3,7 @@ usage: garimpo-analyst <command> [options]
 
 commands:
   run [options]           pair with garimpo, then lease and run analyses until SIGTERM
+  save-token [options]    save the pairing token on stdin to a file, 0600
   --version               print garimpo-analyst version
   --help                  show this help message
 
@@ -10,9 +11,13 @@ options (run):
   --server <url>          garimpo's gRPC endpoint, as http://garimpo:50051 (required)
   --mcp-url <url>         garimpo's MCP endpoint, as https://garimpo.example/mcp (required)
   --state-dir <dir>       holds this analyst's garimpo credential, 0600 (required)
-  --token-file <file>     a pairing token, exchanged once for the credential
+  --token-file <file>     a pairing token, exchanged once for the credential; while the
+                          file is missing, garimpo-analyst waits for it
   --claude-binary <path>  path or name of the claude binary (default: claude)
-  --claude-model <model>  the model claude runs (default: claude's own)";
+  --claude-model <model>  the model claude runs (default: claude's own)
+
+options (save-token):
+  --token-file <file>     where to save the token, as for run (required)";
 
 const ARGUMENTS_MAX: usize = 32;
 const CLAUDE_BINARY_DEFAULT: &str = "claude";
@@ -21,6 +26,7 @@ const MODEL_BYTES_MAX: usize = 64;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Run(Box<RunOptions>),
+    SaveToken { token_file: std::path::PathBuf },
     Version,
     Help,
 }
@@ -55,10 +61,10 @@ impl std::fmt::Display for UsageError {
             Self::UnknownCommand(command) => write!(formatter, "unknown command: {command}")?,
             Self::NonUtf8Argument => formatter.write_str("argument is not valid UTF-8")?,
             Self::TooManyArguments => formatter.write_str("too many arguments")?,
-            Self::UnknownOption(flag) => write!(formatter, "unknown option for run: {flag}")?,
+            Self::UnknownOption(flag) => write!(formatter, "unknown option: {flag}")?,
             Self::MissingValue(flag) => write!(formatter, "{flag} needs a value")?,
             Self::Repeated(flag) => write!(formatter, "{flag} given more than once")?,
-            Self::Missing(flag) => write!(formatter, "run needs {flag}")?,
+            Self::Missing(flag) => write!(formatter, "missing {flag}")?,
             Self::Invalid { flag, reason } => write!(formatter, "{flag}: {reason}")?,
         }
         write!(formatter, "\n\n{USAGE}")
@@ -82,6 +88,7 @@ impl Command {
             Some("--version") => Ok(Self::Version),
             Some("--help") => Ok(Self::Help),
             Some("run") => Ok(Self::Run(Box::new(RunOptions::parse(words)?))),
+            Some("save-token") => save_token(words),
             Some(other) => Err(UsageError::UnknownCommand(other.to_owned())),
         }
     }
@@ -105,6 +112,18 @@ fn absolute(flag: &'static str, raw: String) -> Result<std::path::PathBuf, Usage
         return Err(UsageError::Invalid { flag, reason: "must be an absolute path" });
     }
     Ok(path)
+}
+
+fn save_token(mut words: impl Iterator<Item = String>) -> Result<Command, UsageError> {
+    let mut token_file = None;
+    while let Some(flag) = words.next() {
+        match flag.as_str() {
+            "--token-file" => set_once(&mut token_file, "--token-file", words.next())?,
+            _ => return Err(UsageError::UnknownOption(flag)),
+        }
+    }
+    let token_file = token_file.ok_or(UsageError::Missing("--token-file"))?;
+    Ok(Command::SaveToken { token_file: absolute("--token-file", token_file)? })
 }
 
 fn is_url(raw: &str, schemes: &[&str]) -> bool {
@@ -217,6 +236,22 @@ mod tests {
         let model = run(&["--claude-model", "sonnet", "--token-file", "/run/pair"]).unwrap();
         assert_eq!(model.claude_model.as_deref(), Some("sonnet"));
         assert_eq!(model.token_file.as_deref(), Some(std::path::Path::new("/run/pair")));
+    }
+
+    #[test]
+    fn save_token_needs_an_absolute_file() {
+        let token_file = std::path::PathBuf::from("/s/token");
+        assert_eq!(
+            parse(&["save-token", "--token-file", "/s/token"]),
+            Ok(crate::options::Command::SaveToken { token_file })
+        );
+        assert_eq!(
+            parse(&["save-token"]),
+            Err(crate::options::UsageError::Missing("--token-file"))
+        );
+        for refused in [&["--token-file", "relative"][..], &["--server", "http://g"]] {
+            assert!(parse(&[&["save-token"], refused].concat()).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

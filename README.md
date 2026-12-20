@@ -89,10 +89,63 @@ the latest attempt of the source step. The step fails if there is nothing to dow
 passed but its artifacts could not be stored. An attempt can store 64 artifacts of up to 16 MiB
 each, and an archive can hold 128 MiB before compression. Symbolic links and `.git` are left out.
 
+Add a `matrix` table to run one step for every combination of values:
+
+```toml
+[[steps]]
+name = "test"
+arch = "{matrix.arch}"
+command = ["cargo", "test", "--profile", "{matrix.profile}"]
+[steps.matrix]
+arch = ["x86_64-linux", "aarch64-darwin"]
+profile = ["dev", "release"]
+exclude = [{ arch = "aarch64-darwin", profile = "release" }]
+include = [{ arch = "x86_64-linux", profile = "bench" }]
+```
+
+This creates `test/x86_64-linux/dev`, `test/x86_64-linux/release`, `test/aarch64-darwin/dev` and
+`test/x86_64-linux/bench`. Names list the values in alphabetical order of their keys. To choose the
+names yourself, put placeholders in `name`. Placeholders also work in `needs`, `when.branch`,
+`when.paths`, `arch`, `labels`, `env` values, commands, the container `image`, `junit_reports`,
+`artifacts` and `download_artifacts`. In `download_artifacts`, `from` must name one step, not a
+whole matrix.
+
+An `include` entry adds its extra keys to every combination that matches its dimension values. If
+none match, it adds a new combination. Use `needs = ["test"]` to wait for the whole matrix or
+`needs = ["test/x86_64-linux/dev"]` for one step. A matrix with placeholders in `name` has no group
+name to depend on. After expansion, `ci.toml` can hold 256 steps and each step can need up to 64
+jobs.
+
 By default, `when.status = "on_success"` requires successful dependencies. Use `"on_failure"`
 to run after at least one dependency fails, or `"always"` to run after all dependencies finish
 regardless of outcome. A skipped failure hook does not trigger another failure hook. Branch and
 event filters still apply to the step and its dependencies.
+
+Set `when.paths` to run a step only when certain files change:
+
+```toml
+[[steps]]
+name = "ios"
+labels = ["macbook"]
+command = "./scripts/ios.sh"
+when.paths = ["ios/**", "core/**/*.rs", "!**/*.md"]
+```
+
+The step runs if at least one changed file matches. Patterns are relative to the repository root and
+use the same wildcards as `junit_reports`, so write `ios/**` for everything in a directory and
+`**/*.rs` for every Rust file. Garimpo rejects braces and patterns such as `**.rs`. An entry that
+starts with `!` leaves files out, wherever it is in the list, and at least one entry must not
+start with `!`. Deleted files count, and a renamed file counts under its old and its new path.
+
+A pull request is compared with the merge base of its head and target branch, so changes made only
+on the target don't count. A push is compared with the previous tip. The step runs if there is
+nothing to compare with: a new branch or tag, a manual or scheduled run, a base commit that can't be
+fetched, or a run on your own machine with `garimpo-worker run-local`.
+
+Garimpo checks the paths while it plans the run, so a step that doesn't match never waits for a
+worker. It shows as skipped on the run page and in its GitHub check, and `garimpo / all` can still
+pass. Steps that need it are left out of the run, as they are for a step that `when.event` or
+`when.branch` filters out.
 
 Pushes and pull requests share one run and one set of GitHub checks per project and head commit.
 Use `garimpo / all` for the aggregate check. If a run fails, use the rerun button to retry it.
@@ -110,17 +163,47 @@ commit and ignore a delayed update to the current tip's immediate predecessor. W
 history, new runs follow delivery order. A repeated delivery for a ref already associated with
 a run can then cancel only runs with lower IDs.
 
+GitHub does not resend a failed delivery. Every minute, starting when it boots, Garimpo asks GitHub
+for the App deliveries that got no answer or a 5xx, and processes the ones it has no record of. The
+same trust, ordering and deduplication rules apply. GitHub keeps deliveries for three days, so a
+longer outage needs a new push. The App needs no extra permission.
+
 The first eligible delivery determines the ref, event filters and comparison base. History steps
 receive the PR target SHA or the push's previous tip in `GARIMPO_BASE_SHA`. A new branch or tag
 has no previous tip. If a push runs first, a later PR at that commit skips PR-only steps and
-keeps the push's base. This also applies to tags. A tag pushed after a PR at the same commit
-won't run tag-only steps. Put required checks in steps that run for every eligible event.
+keeps the push's base, so `when.paths` compares with the push's previous tip. This also applies to
+tags. A tag pushed after a PR at the same commit won't run tag-only steps. Put required checks in
+steps that run for every eligible event.
 
 If your integrations watch `garimpo (push) / all`, switch them to `garimpo / all`. Completed
 checks from older versions keep their original names. Push a new commit if a PR reuses an old
 push run and the required check is missing.
 
 See the [GitOps Runbook](docs/gitops-runbook.md) for the full `projects.toml` reference and machine enrollment commands.
+
+## Build status badges
+
+`GET /badges/{slug}.svg` on `WEBHOOK_SOCKET` (port 8081) returns an SVG for a public
+project's latest run on its default branch. The badge shows `unknown` until that branch
+has a run. Pull requests and other refs do not count. Send no request body or query string.
+The listener ignores all query parameters, including `branch` and `token`. Private projects,
+unknown projects and invalid slugs all return the same 404.
+
+The public listener reserves one separate database connection per pod for badge reads.
+Before upgrading, check that PostgreSQL allows at least 89 usable connections across
+two pods and a command. The server previously required 87.
+
+Set the web app's optional `GARIMPO_PUBLIC_BADGE_URL` to the public HTTP(S) origin
+(`https://garimpo-hooks.lorenzo.sh` in production), without credentials, a path, query or
+fragment. The project page uses that origin for the preview and copyable Markdown. The
+badge links to the default branch's commit history on GitHub. Without a valid origin the
+page hides the public badge.
+
+For installations where the web app can reach `REST_SOCKET` (port 8080), set
+`GARIMPO_REST_URL` to its HTTP(S) origin to enable private badges through the web app.
+The REST endpoint accepts an optional `branch` and requires the project's scoped `token`
+for private projects. Anyone with the token and access to the proxy can read that status.
+Keep private snippets private. Leave this variable unset to hide private badges.
 
 ## MCP access
 
@@ -162,7 +245,7 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Product rename checklist](docs/rename-checklist.md)
 - [ADR-003: This repo becomes `garimpo` and takes over the standalone `garimpo` project](docs/adr-003-garimpo-takeover.md) — naming, mapping of old `garimpo` concepts to this repo's issues, crate-by-crate port plan, schema merge, and what happens to each open old `garimpo` issue.
 - [GitOps Runbook: Projects and Machine Enrollment](docs/gitops-runbook.md) — adding/removing repos in `projects.toml`, minting CLI pairing tokens, enrolling homelab/NixOS/darwin workers, re-pairing after state-dir loss, and revoking machines.
-- [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst`.
+- [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst` on a machine or in a cluster.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.
 - [`garimpo-worker` container image and Kubernetes deployment](docs/worker.md) — self-contained OCI image layout outside `/nix/store`, homelab-2 pod manifest over `github-runner-nix-daemon`, and local verification runbook.
 

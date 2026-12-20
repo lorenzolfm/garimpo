@@ -1,3 +1,4 @@
+const PROJECT_LIMIT: u32 = 500;
 const DEFAULT_EVAL_JOB_NAME: &str = "eval";
 const DEFAULT_ACTOR: &str = "garimpo-cli";
 
@@ -13,7 +14,7 @@ pub enum CliError {
     Config(crate::config::ConfigError),
     Client(crate::client::ClientError),
     Rpc { rpc: &'static str, status: tonic::Status },
-    ProjectNotFound(String),
+    ProjectNotFound(crate::args::ProjectSelector),
     ReadJobsFile(std::path::PathBuf, std::io::Error),
     ParseJobsFile(std::path::PathBuf, String),
     StreamEndedBeforeTerminal(i64),
@@ -29,7 +30,7 @@ impl std::fmt::Display for CliError {
                 write!(f, "{rpc} failed ({}): {}", status.code(), status.message())
             },
             Self::ProjectNotFound(slug) => {
-                write!(f, "project {slug:?} not found on server")
+                write!(f, "project {slug:?} absent from first {PROJECT_LIMIT} projects")
             },
             Self::ReadJobsFile(path, error) => {
                 write!(f, "failed to read jobs file {}: {error}", path.display())
@@ -119,17 +120,37 @@ where
     F: std::future::Future<Output = ()>,
 {
     let connection = crate::config::resolve_connection(global, env)?;
-    let mut client = crate::client::connect(&connection).await?;
+    let execution = execute(&connection, global, command, env, stdout, stderr);
+    if matches!(command, crate::args::RunCommand::Watch(_) | crate::args::RunCommand::Logs(_)) {
+        tokio::select! {
+            biased;
+            () = shutdown => Ok(RunOutcome::Interrupted),
+            result = execution => result,
+        }
+    } else {
+        execution.await
+    }
+}
+
+async fn execute(
+    connection: &crate::config::ResolvedConnection,
+    global: &crate::args::GlobalOptions,
+    command: &crate::args::RunCommand,
+    env: &crate::config::EnvVars,
+    stdout: &mut dyn std::io::Write,
+    stderr: &mut dyn std::io::Write,
+) -> Result<RunOutcome, CliError> {
+    let mut client = crate::client::connect(connection).await?;
     let json = global.json;
 
     match command {
         crate::args::RunCommand::List(args) => execute_list(&mut client, args, json, stdout).await,
         crate::args::RunCommand::View(args) => execute_view(&mut client, args, json, stdout).await,
         crate::args::RunCommand::Watch(args) => {
-            execute_watch(&mut client, args, json, stdout, shutdown).await
+            execute_watch(&mut client, args, json, stdout).await
         },
         crate::args::RunCommand::Logs(args) => {
-            execute_logs(&mut client, args, json, stdout, stderr, shutdown).await
+            execute_logs(&mut client, args, json, stdout, stderr).await
         },
         crate::args::RunCommand::Trigger(args) => {
             execute_trigger(&mut client, args, env, json, stdout).await
@@ -146,20 +167,23 @@ where
     }
 }
 
-async fn resolve_project_by_slug(
+async fn resolve_project(
     client: &mut crate::client::ControlClient,
-    slug: &str,
+    selector: &crate::args::ProjectSelector,
 ) -> Result<crate::proto::Project, CliError> {
     let response = client
-        .list_projects(crate::proto::ListProjectsRequest { limit: None })
+        .list_projects(crate::proto::ListProjectsRequest { limit: Some(PROJECT_LIMIT) })
         .await
         .map_err(|status| CliError::Rpc { rpc: "ListProjects", status })?
         .into_inner();
     response
         .projects
         .into_iter()
-        .find(|project| project.slug == slug)
-        .ok_or_else(|| CliError::ProjectNotFound(slug.to_owned()))
+        .find(|project| match selector {
+            crate::args::ProjectSelector::Slug(slug) => project.slug == *slug,
+            crate::args::ProjectSelector::Id(id) => project.id == *id,
+        })
+        .ok_or_else(|| CliError::ProjectNotFound(selector.clone()))
 }
 
 async fn execute_list(
@@ -170,9 +194,7 @@ async fn execute_list(
 ) -> Result<RunOutcome, CliError> {
     let project_id = match args.project.as_ref() {
         Some(crate::args::ProjectSelector::Id(id)) => Some(*id),
-        Some(crate::args::ProjectSelector::Slug(slug)) => {
-            Some(resolve_project_by_slug(client, slug).await?.id)
-        },
+        Some(selector) => Some(resolve_project(client, selector).await?.id),
         None => None,
     };
     let request = crate::proto::ListRunsRequest {
@@ -209,73 +231,40 @@ async fn execute_view(
     Ok(RunOutcome::Success)
 }
 
-async fn execute_watch<F>(
+async fn execute_watch(
     client: &mut crate::client::ControlClient,
     args: &crate::args::WatchRunArgs,
     json: bool,
     stdout: &mut dyn std::io::Write,
-    shutdown: F,
-) -> Result<RunOutcome, CliError>
-where
-    F: std::future::Future<Output = ()>,
-{
+) -> Result<RunOutcome, CliError> {
     let mut stream = client
         .watch_run(crate::proto::WatchRunRequest { run_id: args.run_id })
         .await
         .map_err(|status| CliError::Rpc { rpc: "WatchRun", status })?
         .into_inner();
 
-    let mut shutdown = std::pin::pin!(shutdown);
-    let mut last_state = None;
-
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = &mut shutdown => return Ok(RunOutcome::Interrupted),
-            message = stream.message() => message,
-        };
-        match next {
-            Ok(Some(event)) => {
-                if let Some(run) = event.run.as_ref() {
-                    last_state = crate::proto::RunState::try_from(run.state).ok();
-                }
-                crate::output::write_watch_event(stdout, &event, json)?;
-                if matches!(
-                    last_state,
-                    Some(
-                        crate::proto::RunState::Succeeded
-                            | crate::proto::RunState::Failed
-                            | crate::proto::RunState::Cancelled
-                    )
-                ) {
-                    break;
-                }
+    while let Some(event) =
+        stream.message().await.map_err(|status| CliError::Rpc { rpc: "WatchRun", status })?
+    {
+        crate::output::write_watch_event(stdout, &event, json)?;
+        match event.run.as_ref().map(crate::proto::Run::state) {
+            Some(crate::proto::RunState::Succeeded) => return Ok(RunOutcome::Success),
+            Some(crate::proto::RunState::Failed | crate::proto::RunState::Cancelled) => {
+                return Ok(RunOutcome::RunFailed);
             },
-            Ok(None) => break,
-            Err(status) => return Err(CliError::Rpc { rpc: "WatchRun", status }),
+            _ => {},
         }
     }
-
-    match last_state {
-        Some(crate::proto::RunState::Succeeded) => Ok(RunOutcome::Success),
-        Some(crate::proto::RunState::Failed | crate::proto::RunState::Cancelled) => {
-            Ok(RunOutcome::RunFailed)
-        },
-        _ => Err(CliError::StreamEndedBeforeTerminal(args.run_id)),
-    }
+    Err(CliError::StreamEndedBeforeTerminal(args.run_id))
 }
 
-async fn execute_logs<F>(
+async fn execute_logs(
     client: &mut crate::client::ControlClient,
     args: &crate::args::LogsArgs,
     json: bool,
     stdout: &mut dyn std::io::Write,
     stderr: &mut dyn std::io::Write,
-    shutdown: F,
-) -> Result<RunOutcome, CliError>
-where
-    F: std::future::Future<Output = ()>,
-{
+) -> Result<RunOutcome, CliError> {
     let mut stream = client
         .stream_job_logs(crate::proto::StreamJobLogsRequest {
             job_id: args.job_id,
@@ -286,22 +275,11 @@ where
         .map_err(|status| CliError::Rpc { rpc: "StreamJobLogs", status })?
         .into_inner();
 
-    let mut shutdown = std::pin::pin!(shutdown);
-
-    loop {
-        let next = tokio::select! {
-            biased;
-            () = &mut shutdown => return Ok(RunOutcome::Interrupted),
-            message = stream.message() => message,
-        };
-        match next {
-            Ok(Some(event)) => {
-                if let Some(chunk) = event.chunk.as_ref() {
-                    crate::output::write_log_chunk(stdout, stderr, chunk, json)?;
-                }
-            },
-            Ok(None) => break,
-            Err(status) => return Err(CliError::Rpc { rpc: "StreamJobLogs", status }),
+    while let Some(event) =
+        stream.message().await.map_err(|status| CliError::Rpc { rpc: "StreamJobLogs", status })?
+    {
+        if let Some(chunk) = event.chunk.as_ref() {
+            crate::output::write_log_chunk(stdout, stderr, chunk, json)?;
         }
     }
 
@@ -315,36 +293,12 @@ async fn execute_trigger(
     json: bool,
     stdout: &mut dyn std::io::Write,
 ) -> Result<RunOutcome, CliError> {
-    let (project_id, default_labels) = match &args.project {
-        crate::args::ProjectSelector::Id(id) => (*id, Vec::new()),
-        crate::args::ProjectSelector::Slug(slug) => {
-            let project = resolve_project_by_slug(client, slug).await?;
+    let (project_id, default_labels) = match (&args.project, &args.jobs_file) {
+        (crate::args::ProjectSelector::Id(id), Some(_)) => (*id, Vec::new()),
+        (selector, _) => {
+            let project = resolve_project(client, selector).await?;
             (project.id, project.default_labels)
         },
-    };
-
-    let trigger = match args.event {
-        crate::args::TriggerKind::Manual => {
-            crate::proto::trigger_run_request::Trigger::Manual(crate::proto::ManualTriggerInput {
-                base_sha: args.base_sha.clone(),
-            })
-        },
-        crate::args::TriggerKind::Push => {
-            crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
-                base_sha: args.base_sha.clone(),
-            })
-        },
-        crate::args::TriggerKind::PullRequest => {
-            crate::proto::trigger_run_request::Trigger::PullRequest(
-                crate::proto::PullRequestTriggerInput {
-                    pr_number: args.pr_number.unwrap_or(0),
-                    base_sha: args.base_sha.clone().unwrap_or_default(),
-                },
-            )
-        },
-        crate::args::TriggerKind::Schedule => crate::proto::trigger_run_request::Trigger::Schedule(
-            crate::proto::ScheduleTriggerInput { base_sha: args.base_sha.clone() },
-        ),
     };
 
     let jobs = match args.jobs_file.as_deref() {
@@ -370,7 +324,7 @@ async fn execute_trigger(
     let response = client
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id,
-            trigger: Some(trigger),
+            trigger: Some(args.trigger.clone()),
             ref_name: args.ref_name.clone(),
             head_sha: args.head_sha.clone(),
             actor,
@@ -391,11 +345,17 @@ async fn execute_trigger(
 }
 
 fn parse_jobs_file(path: &std::path::Path) -> Result<Vec<crate::proto::NewJobInput>, CliError> {
-    let raw = std::fs::read_to_string(path)
+    let raw = crate::config::read_text(path, 4 * 1024 * 1024)
         .map_err(|error| CliError::ReadJobsFile(path.to_path_buf(), error))?;
     let parsed: Vec<JobInputJson> = serde_json::from_str(&raw)
         .map_err(|error| CliError::ParseJobsFile(path.to_path_buf(), error.to_string()))?;
 
+    if !(1..=512).contains(&parsed.len()) {
+        return Err(CliError::ParseJobsFile(
+            path.to_path_buf(),
+            "expected 1..=512 jobs".to_owned(),
+        ));
+    }
     let mut jobs = Vec::with_capacity(parsed.len());
     for item in parsed {
         let kind = match item.kind.as_str() {

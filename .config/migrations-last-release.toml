@@ -33,4 +33,7 @@ migrations = [
   "2026-12-19-130000-0000_log_positions_and_renewal_indexes",
   "2026-12-19-140000-0000_step_artifacts",
   "2026-12-19-143000-0000_analyst_runner",
+  "2026-12-19-230000-0000_job_paths_skip",
+  "2026-12-19-233000-0000_insight_resolution",
+  "2026-12-20-010000-0000_nix_cache_upstreams",
 ]

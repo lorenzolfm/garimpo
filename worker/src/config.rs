@@ -6,6 +6,9 @@ pub const MAX_STEP_TIMEOUT_SECS: u32 = 14_400;
 pub const DEFAULT_STEP_MAX_ATTEMPTS: u32 = 1;
 pub const MAX_STEP_MAX_ATTEMPTS: u32 = 100;
 pub const MAX_STEPS: usize = 256;
+const MAX_MATRIX_COMBINATIONS: usize = 4_096;
+const MAX_MATRIX_DIMENSIONS: usize = 16;
+const MATRIX_PLACEHOLDER_PREFIX: &str = "{matrix.";
 pub const MAX_IDENTIFIER_LEN: usize = 128;
 pub const MAX_LABEL_LEN: usize = 64;
 pub const MAX_ATTR_LEN: usize = 256;
@@ -15,6 +18,7 @@ pub const MAX_STEP_ARTIFACTS: usize = 64;
 pub const MAX_ARTIFACT_PATHS: usize = 64;
 pub const MAX_STEP_ARTIFACT_DOWNLOADS: usize = 64;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 255;
+pub const MAX_WHEN_PATHS: usize = 64;
 
 const _: () = assert!(MAX_CONFIG_BYTES > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
@@ -22,6 +26,9 @@ const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS <= MAX_STEP_TIMEOUT_SECS);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS > 0);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS <= MAX_STEP_MAX_ATTEMPTS);
 const _: () = assert!(MAX_STEPS > 0);
+const _: () = assert!(MAX_WHEN_PATHS > 0);
+const _: () = assert!(MAX_STEPS <= MAX_MATRIX_COMBINATIONS);
+const _: () = assert!(MAX_MATRIX_DIMENSIONS > 0);
 const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
 const _: () = assert!(MAX_LABEL_LEN > 0);
 const _: () = assert!(MAX_ATTR_LEN > 0);
@@ -82,11 +89,15 @@ pub enum ConfigError {
     InvalidFlakeAttr { value: String, reason: &'static str },
     InvalidInstallable { value: String, reason: &'static str },
     InvalidBranchPattern { value: String, reason: &'static str },
+    InvalidWhenPaths { step: String, reason: &'static str },
+    InvalidWhenPath { step: String, value: String, reason: &'static str },
     InvalidArch(String),
     InvalidTimeout { step: String, secs: u32, max_secs: u32 },
     InvalidMaxAttempts { step: String, attempts: u32, max_attempts: u32 },
     InvalidAction { step: String, reason: &'static str },
     InvalidSandbox { step: String, reason: &'static str },
+    InvalidMatrix { step: String, reason: &'static str },
+    UnknownMatrixPlaceholder { step: String, placeholder: String },
     InvalidJunitReport { step: String, value: String, reason: &'static str },
     TooManyJunitReports { step: String, count: usize, max: usize },
     DuplicateJunitReport { step: String, pattern: String },
@@ -145,6 +156,12 @@ impl std::fmt::Display for ConfigError {
             Self::InvalidBranchPattern { value, reason } => {
                 write!(f, "invalid branch pattern {value:?}: {reason}")
             },
+            Self::InvalidWhenPaths { step, reason } => {
+                write!(f, "step {step:?} has invalid when.paths: {reason}")
+            },
+            Self::InvalidWhenPath { step, value, reason } => {
+                write!(f, "step {step:?} has invalid when.paths pattern {value:?}: {reason}")
+            },
             Self::InvalidArch(value) => write!(f, "unsupported arch or system: {value:?}"),
             Self::InvalidTimeout { step, secs, max_secs } => {
                 write!(f, "step {step:?} timeout_secs={secs} must be within 1..={max_secs}")
@@ -157,6 +174,12 @@ impl std::fmt::Display for ConfigError {
             },
             Self::InvalidSandbox { step, reason } => {
                 write!(f, "step {step:?} has invalid sandbox: {reason}")
+            },
+            Self::InvalidMatrix { step, reason } => {
+                write!(f, "step {step:?} has invalid matrix: {reason}")
+            },
+            Self::UnknownMatrixPlaceholder { step, placeholder } => {
+                write!(f, "step {step:?} references unknown matrix placeholder {placeholder:?}")
             },
             Self::InvalidJunitReport { step, value, reason } => {
                 write!(f, "step {step:?} has invalid junit_reports pattern {value:?}: {reason}")
@@ -506,6 +529,61 @@ impl std::fmt::Display for BranchPattern {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathFilter {
+    include: Vec<String>,
+    exclude: Vec<String>,
+}
+
+impl PathFilter {
+    pub fn parse(step: &str, raw: &[String]) -> Result<Self, ConfigError> {
+        let invalid = |reason| ConfigError::InvalidWhenPaths { step: step.to_owned(), reason };
+        if raw.is_empty() || raw.len() > MAX_WHEN_PATHS {
+            return Err(invalid("must list 1..=64 patterns"));
+        }
+        let mut include = Vec::new();
+        let mut exclude = Vec::new();
+        for entry in raw {
+            let (pattern, patterns) = match entry.strip_prefix('!') {
+                Some(pattern) => (pattern, &mut exclude),
+                None => (entry.as_str(), &mut include),
+            };
+            let invalid_pattern = |reason| ConfigError::InvalidWhenPath {
+                step: step.to_owned(),
+                value: entry.clone(),
+                reason,
+            };
+            if pattern.trim() != pattern {
+                return Err(invalid_pattern("must not start or end with whitespace"));
+            }
+            if pattern.ends_with('/') {
+                return Err(invalid_pattern("must match files, so end a directory with '/**'"));
+            }
+            if pattern.contains(['{', '}']) {
+                return Err(invalid_pattern("must not contain braces, so list each alternative"));
+            }
+            if pattern.split('/').any(|segment| segment.contains("**") && segment != "**") {
+                return Err(invalid_pattern("must use '**' only as a whole path segment"));
+            }
+            crate::step_artifacts::check_relative_path(pattern).map_err(invalid_pattern)?;
+            patterns.push(pattern.to_owned());
+        }
+        if include.is_empty() {
+            return Err(invalid("must list at least one pattern without '!'"));
+        }
+        assert_eq!(include.len() + exclude.len(), raw.len());
+        Ok(Self { include, exclude })
+    }
+
+    #[must_use]
+    pub fn matches_any(&self, files: &[String]) -> bool {
+        let any = |patterns: &[String], file: &str| {
+            patterns.iter().any(|pattern| crate::path_glob::matches(pattern, file))
+        };
+        files.iter().any(|file| any(&self.include, file) && !any(&self.exclude, file))
+    }
+}
+
 pub use project_config::glob_matches;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
@@ -715,6 +793,7 @@ pub struct StepCondition {
     pub branch: Vec<BranchPattern>,
     pub event: Vec<TriggerEvent>,
     pub status: StepWhenStatus,
+    pub paths: Option<PathFilter>,
 }
 
 impl StepCondition {
@@ -963,6 +1042,7 @@ pub struct ArtifactDownloadSpec {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepConfig {
     pub name: StepName,
+    pub group: Option<StepName>,
     pub needs: Vec<StepName>,
     pub when: StepCondition,
     pub arch: Option<StepArch>,
@@ -1180,6 +1260,12 @@ impl CiConfig {
     fn validate_artifact_downloads(&self) -> Result<(), ConfigError> {
         for step in &self.steps {
             for download in &step.download_artifacts {
+                if !step.needs.contains(&download.from) {
+                    return Err(ConfigError::InvalidArtifact {
+                        step: step.name.as_str().to_owned(),
+                        reason: "download_artifacts.from must reference a step listed in needs",
+                    });
+                }
                 let uploads = self
                     .steps
                     .iter()
@@ -1226,14 +1312,66 @@ impl CiConfig {
         };
 
         let mut seen_steps = std::collections::BTreeSet::new();
+        let mut group_members: std::collections::BTreeMap<StepName, Vec<StepName>> =
+            std::collections::BTreeMap::new();
         let mut steps = Vec::with_capacity(raw.steps.len());
 
         for raw_step in raw.steps {
-            let step = parse_step_config(raw_step)?;
-            if !seen_steps.insert(step.name.clone()) {
-                return Err(ConfigError::DuplicateStepName(step.name.as_str().to_owned()));
+            let expanded = expand_raw_step(raw_step, steps.len())?;
+            if let Some(group) = expanded.group {
+                if group_members.contains_key(&group) {
+                    return Err(ConfigError::DuplicateStepName(group.as_str().to_owned()));
+                }
+                let mut members = Vec::with_capacity(expanded.steps.len());
+                for step in expanded.steps {
+                    if !seen_steps.insert(step.name.clone()) {
+                        return Err(ConfigError::DuplicateStepName(step.name.as_str().to_owned()));
+                    }
+                    members.push(step.name.clone());
+                    steps.push(step);
+                }
+                group_members.insert(group, members);
+            } else {
+                for step in expanded.steps {
+                    if !seen_steps.insert(step.name.clone()) {
+                        return Err(ConfigError::DuplicateStepName(step.name.as_str().to_owned()));
+                    }
+                    steps.push(step);
+                }
             }
-            steps.push(step);
+            if steps.len() > MAX_STEPS {
+                return Err(ConfigError::TooManySteps { count: steps.len(), max: MAX_STEPS });
+            }
+        }
+
+        for group in group_members.keys() {
+            if seen_steps.contains(group) {
+                return Err(ConfigError::DuplicateStepName(group.as_str().to_owned()));
+            }
+        }
+
+        for step in &mut steps {
+            let raw_needs = std::mem::take(&mut step.needs);
+            let mut resolved_needs = Vec::with_capacity(raw_needs.len());
+            let mut seen_resolved = std::collections::BTreeSet::new();
+            for dep in raw_needs {
+                if let Some(members) = group_members.get(&dep) {
+                    for member in members {
+                        if *member == step.name {
+                            return Err(ConfigError::SelfDependency(step.name.as_str().to_owned()));
+                        }
+                        if seen_resolved.insert(member.clone()) {
+                            resolved_needs.push(member.clone());
+                        }
+                    }
+                } else {
+                    assert_ne!(dep, step.name, "parse_step_config rejects self dependencies");
+                    if seen_resolved.insert(dep.clone()) {
+                        resolved_needs.push(dep);
+                    }
+                }
+            }
+            step.needs = resolved_needs;
         }
 
         let config = Self { nix, steps };
@@ -1296,7 +1434,254 @@ fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
     })
 }
 
-fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
+struct ExpandedRawStep {
+    group: Option<StepName>,
+    steps: Vec<StepConfig>,
+}
+
+type MatrixCombination<'a> = std::collections::BTreeMap<&'a str, &'a str>;
+
+fn invalid_matrix(step: &str, reason: &'static str) -> ConfigError {
+    ConfigError::InvalidMatrix { step: step.to_owned(), reason }
+}
+
+fn validate_matrix_key(step: &str, key: &str) -> Result<(), ConfigError> {
+    if key.is_empty() || key.len() > MAX_IDENTIFIER_LEN {
+        return Err(invalid_matrix(step, "matrix key must be 1..=128 characters"));
+    }
+    if matches!(key, "include" | "exclude") {
+        return Err(invalid_matrix(
+            step,
+            "matrix key must not be reserved name 'include' or 'exclude'",
+        ));
+    }
+    if !key.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_') {
+        return Err(invalid_matrix(step, "matrix key must start with an ASCII letter or '_'"));
+    }
+    if !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) {
+        return Err(invalid_matrix(
+            step,
+            "matrix key must contain only ASCII alphanumeric, '_', or '-' characters",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_matrix(step: &str, matrix: &RawStepMatrix) -> Result<(), ConfigError> {
+    if matrix.dimensions.is_empty() && matrix.include.is_empty() {
+        return Err(invalid_matrix(
+            step,
+            "matrix must define at least one dimension or include entry",
+        ));
+    }
+    if matrix.dimensions.len() > MAX_MATRIX_DIMENSIONS {
+        return Err(invalid_matrix(step, "matrix must define at most 16 dimensions"));
+    }
+    if matrix.include.len() > MAX_STEPS || matrix.exclude.len() > MAX_STEPS {
+        return Err(invalid_matrix(
+            step,
+            "matrix include and exclude must each have at most 256 entries",
+        ));
+    }
+
+    let mut combination_count: usize = 1;
+    for (key, values) in &matrix.dimensions {
+        validate_matrix_key(step, key)?;
+        if values.is_empty() {
+            return Err(invalid_matrix(step, "matrix dimension array must not be empty"));
+        }
+        combination_count = combination_count.saturating_mul(values.len());
+    }
+    if combination_count > MAX_MATRIX_COMBINATIONS {
+        return Err(invalid_matrix(
+            step,
+            "matrix must have at most 4096 combinations before exclude is applied",
+        ));
+    }
+
+    for rule in &matrix.exclude {
+        if rule.is_empty() {
+            return Err(invalid_matrix(step, "matrix exclude entry must not be empty"));
+        }
+        for (key, value) in rule {
+            let Some(values) = matrix.dimensions.get(key) else {
+                return Err(invalid_matrix(
+                    step,
+                    "matrix exclude key must reference a declared dimension",
+                ));
+            };
+            if !values.contains(value) {
+                return Err(invalid_matrix(
+                    step,
+                    "matrix exclude value must be listed in its dimension",
+                ));
+            }
+        }
+    }
+    for entry in &matrix.include {
+        if entry.is_empty() {
+            return Err(invalid_matrix(step, "matrix include entry must not be empty"));
+        }
+        for key in entry.keys() {
+            validate_matrix_key(step, key)?;
+        }
+    }
+    Ok(())
+}
+
+fn expand_matrix_combinations<'a>(
+    step: &str,
+    matrix: &'a RawStepMatrix,
+    existing_steps: usize,
+) -> Result<Vec<MatrixCombination<'a>>, ConfigError> {
+    assert!(existing_steps <= MAX_STEPS);
+    validate_matrix(step, matrix)?;
+
+    let mut combinations = Vec::new();
+    if !matrix.dimensions.is_empty() {
+        combinations.push(MatrixCombination::new());
+    }
+    for (key, values) in &matrix.dimensions {
+        let mut next = Vec::with_capacity(combinations.len() * values.len());
+        for combination in &combinations {
+            for value in values {
+                let mut candidate = combination.clone();
+                candidate.insert(key.as_str(), value.as_str());
+                next.push(candidate);
+            }
+        }
+        combinations = next;
+    }
+    assert!(combinations.len() <= MAX_MATRIX_COMBINATIONS);
+
+    combinations.retain(|combination| {
+        !matrix.exclude.iter().any(|rule| {
+            rule.iter().all(|(key, value)| combination.get(key.as_str()) == Some(&value.as_str()))
+        })
+    });
+    let check_step_count = |combination_count: usize| {
+        let count = existing_steps + combination_count;
+        if count > MAX_STEPS {
+            return Err(ConfigError::TooManySteps { count, max: MAX_STEPS });
+        }
+        Ok(())
+    };
+    check_step_count(combinations.len())?;
+
+    let base_len = combinations.len();
+    for entry in &matrix.include {
+        let mut matched_any = false;
+        for combination in &mut combinations[..base_len] {
+            let matches_dimensions = entry
+                .iter()
+                .filter(|(key, _)| matrix.dimensions.contains_key(*key))
+                .all(|(key, value)| combination.get(key.as_str()) == Some(&value.as_str()));
+            if matches_dimensions {
+                matched_any = true;
+                combination.extend(entry.iter().map(|(key, value)| (key.as_str(), value.as_str())));
+            }
+        }
+        if !matched_any {
+            combinations
+                .push(entry.iter().map(|(key, value)| (key.as_str(), value.as_str())).collect());
+            check_step_count(combinations.len())?;
+        }
+    }
+
+    if combinations.is_empty() {
+        return Err(invalid_matrix(step, "matrix expansion produced zero combinations"));
+    }
+    Ok(combinations)
+}
+
+fn interpolate_matrix_str(
+    step: &str,
+    input: &str,
+    values: &MatrixCombination<'_>,
+    bytes_remaining: &mut usize,
+) -> Result<String, ConfigError> {
+    let mut out = String::with_capacity(input.len());
+    let mut append = |text: &str| {
+        *bytes_remaining = bytes_remaining
+            .checked_sub(text.len())
+            .ok_or_else(|| invalid_matrix(step, "expanded step must be at most 256 KiB"))?;
+        out.push_str(text);
+        Ok::<(), ConfigError>(())
+    };
+    let mut rest = input;
+    while let Some((literal, after_prefix)) = rest.split_once(MATRIX_PLACEHOLDER_PREFIX) {
+        append(literal)?;
+        let Some((key, after_placeholder)) = after_prefix.split_once('}') else {
+            return Err(invalid_matrix(step, "unterminated {matrix.<key>} placeholder"));
+        };
+        let Some(value) = values.get(key) else {
+            return Err(ConfigError::UnknownMatrixPlaceholder {
+                step: step.to_owned(),
+                placeholder: key.to_owned(),
+            });
+        };
+        append(value)?;
+        rest = after_placeholder;
+    }
+    append(rest)?;
+    Ok(out)
+}
+
+fn matrix_step_name(
+    group: &StepName,
+    matrix: &RawStepMatrix,
+    combination: &MatrixCombination<'_>,
+) -> String {
+    let mut segments = vec![group.as_str()];
+    segments
+        .extend(matrix.dimensions.keys().filter_map(|key| combination.get(key.as_str()).copied()));
+    if segments.len() == 1 {
+        segments.extend(combination.values().copied());
+    }
+    assert!(segments.len() > 1, "a matrix combination always has a value");
+    segments.join("/")
+}
+
+fn expand_raw_step(
+    mut raw: RawStepConfig,
+    existing_steps: usize,
+) -> Result<ExpandedRawStep, ConfigError> {
+    let Some(matrix) = raw.matrix.take() else {
+        let step = parse_step_config(raw, None)?;
+        return Ok(ExpandedRawStep { group: None, steps: vec![step] });
+    };
+
+    let group = if raw.name.contains(MATRIX_PLACEHOLDER_PREFIX) {
+        None
+    } else {
+        Some(StepName::parse(&raw.name)?)
+    };
+    let combinations = expand_matrix_combinations(&raw.name, &matrix, existing_steps)?;
+    let mut steps = Vec::with_capacity(combinations.len());
+    for combination in &combinations {
+        let mut bytes_remaining = MAX_CONFIG_BYTES;
+        let name = match &group {
+            Some(group) => matrix_step_name(group, &matrix, combination),
+            None => {
+                interpolate_matrix_str(&raw.name, &raw.name, combination, &mut bytes_remaining)?
+            },
+        };
+        let mut step = raw.clone();
+        for template in step.templates_mut() {
+            *template = interpolate_matrix_str(&name, template, combination, &mut bytes_remaining)?;
+        }
+        step.name = name;
+        steps.push(parse_step_config(step, group.clone())?);
+    }
+    assert_eq!(steps.len(), combinations.len());
+
+    Ok(ExpandedRawStep { group, steps })
+}
+
+fn parse_step_config(
+    raw: RawStepConfig,
+    group: Option<StepName>,
+) -> Result<StepConfig, ConfigError> {
     let name = StepName::parse(&raw.name)?;
 
     let mut needs = Vec::with_capacity(raw.needs.len());
@@ -1321,7 +1706,11 @@ fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
             for pattern in raw_when.branch {
                 branch.push(BranchPattern::parse(&pattern)?);
             }
-            StepCondition { branch, event: raw_when.event, status: raw_when.status }
+            let paths = match raw_when.paths {
+                Some(paths) => Some(PathFilter::parse(name.as_str(), &paths)?),
+                None => None,
+            };
+            StepCondition { branch, event: raw_when.event, status: raw_when.status, paths }
         },
         None => StepCondition::default(),
     };
@@ -1406,11 +1795,11 @@ fn parse_step_config(raw: RawStepConfig) -> Result<StepConfig, ConfigError> {
         junit_reports.push(pattern);
     }
     let artifacts = parse_step_artifacts(name.as_str(), raw.artifacts)?;
-    let download_artifacts =
-        parse_step_download_artifacts(name.as_str(), &needs, raw.download_artifacts)?;
+    let download_artifacts = parse_step_download_artifacts(name.as_str(), raw.download_artifacts)?;
 
     Ok(StepConfig {
         name,
+        group,
         needs,
         when,
         arch,
@@ -1496,7 +1885,6 @@ fn parse_step_artifacts(
 
 fn parse_step_download_artifacts(
     step: &str,
-    needs: &[StepName],
     raw: Vec<RawArtifactDownload>,
 ) -> Result<Vec<ArtifactDownloadSpec>, ConfigError> {
     if raw.len() > MAX_STEP_ARTIFACT_DOWNLOADS {
@@ -1508,12 +1896,6 @@ fn parse_step_download_artifacts(
     let mut parsed = Vec::with_capacity(raw.len());
     for item in raw {
         let from = StepName::parse(&item.from)?;
-        if !needs.contains(&from) {
-            return Err(ConfigError::InvalidArtifact {
-                step: step.to_owned(),
-                reason: "download_artifacts.from must reference a step listed in needs",
-            });
-        }
         let name = match item.name {
             Some(raw_name) => Some(ArtifactName::parse(step, &raw_name)?),
             None => None,
@@ -1717,7 +2099,7 @@ struct RawNixConfig {
     max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawStepConfig {
     name: String,
@@ -1739,20 +2121,118 @@ struct RawStepConfig {
     nix_run: Option<RawNixRun>,
     nix_shell: Option<RawNixShell>,
     sandbox: Option<RawSandbox>,
+    matrix: Option<RawStepMatrix>,
     junit_reports: Option<RawJunitReports>,
     artifacts: Option<RawStepArtifacts>,
     #[serde(default)]
     download_artifacts: Vec<RawArtifactDownload>,
 }
 
-#[derive(serde::Deserialize)]
+impl RawStepConfig {
+    fn templates_mut(&mut self) -> Vec<&mut String> {
+        let Self {
+            name: _,
+            needs,
+            when,
+            arch,
+            labels,
+            timeout_secs: _,
+            max_attempts: _,
+            allow_failure: _,
+            env,
+            secrets: _,
+            command,
+            nix_run,
+            nix_shell,
+            sandbox,
+            matrix: _,
+            junit_reports,
+            artifacts,
+            download_artifacts,
+        } = self;
+
+        let mut templates = Vec::new();
+        templates.extend(needs);
+        if let Some(RawStepCondition { branch, event: _, status: _, paths }) = when {
+            templates.extend(branch);
+            templates.extend(paths.iter_mut().flatten());
+        }
+        templates.extend(arch);
+        templates.extend(labels);
+        templates.extend(env.values_mut());
+        if let Some(command) = command {
+            templates.extend(command.templates_mut());
+        }
+        match nix_run {
+            Some(RawNixRun::Inline(inline)) => templates.push(inline),
+            Some(RawNixRun::Structured(RawNixRunTable { installable, args })) => {
+                templates.push(installable);
+                templates.extend(args);
+            },
+            None => {},
+        }
+        match nix_shell {
+            Some(RawNixShell::Command(script)) => templates.push(script),
+            Some(RawNixShell::Structured(RawNixShellTable { packages, dev_shell, command })) => {
+                templates.extend(packages);
+                templates.extend(dev_shell);
+                templates.extend(command.templates_mut());
+            },
+            None => {},
+        }
+        if let Some(RawSandbox::Container(RawContainerSandbox {
+            mode: _,
+            image,
+            network: _,
+            read_only_workspace: _,
+        })) = sandbox
+        {
+            templates.push(image);
+        }
+        match junit_reports {
+            Some(RawJunitReports::Single(pattern)) => templates.push(pattern),
+            Some(RawJunitReports::Multiple(patterns)) => templates.extend(patterns),
+            None => {},
+        }
+        let uploads = match artifacts {
+            Some(RawStepArtifacts::Paths(paths)) => {
+                templates.extend(paths);
+                &mut []
+            },
+            Some(RawStepArtifacts::Single(upload)) => std::slice::from_mut(upload),
+            Some(RawStepArtifacts::Multiple(uploads)) => uploads.as_mut_slice(),
+            None => &mut [],
+        };
+        for RawArtifactUpload { name, paths, when: _ } in uploads {
+            templates.extend(name);
+            templates.extend(paths);
+        }
+        for RawArtifactDownload { from, name, path } in download_artifacts {
+            templates.push(from);
+            templates.extend(name);
+            templates.extend(path);
+        }
+        templates
+    }
+}
+
+impl RawCommand {
+    fn templates_mut(&mut self) -> &mut [String] {
+        match self {
+            Self::Shell(script) => std::slice::from_mut(script),
+            Self::Argv(argv) => argv,
+        }
+    }
+}
+
+#[derive(Clone, serde::Deserialize)]
 #[serde(untagged)]
 enum RawJunitReports {
     Single(String),
     Multiple(Vec<String>),
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(untagged)]
 enum RawStepArtifacts {
     Paths(Vec<String>),
@@ -1760,7 +2240,7 @@ enum RawStepArtifacts {
     Multiple(Vec<RawArtifactUpload>),
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawArtifactUpload {
     name: Option<String>,
@@ -1769,7 +2249,7 @@ struct RawArtifactUpload {
     when: StepWhenStatus,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawArtifactDownload {
     from: String,
@@ -1777,7 +2257,74 @@ struct RawArtifactDownload {
     path: Option<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone)]
+struct RawStepMatrix {
+    dimensions: std::collections::BTreeMap<String, Vec<String>>,
+    include: Vec<std::collections::BTreeMap<String, String>>,
+    exclude: Vec<std::collections::BTreeMap<String, String>>,
+}
+
+impl<'de> serde::Deserialize<'de> for RawStepMatrix {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct MatrixVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for MatrixVisitor {
+            type Value = RawStepMatrix;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a matrix table of dimension arrays, include, and exclude")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut dimensions = std::collections::BTreeMap::new();
+                let mut include: Option<Vec<std::collections::BTreeMap<String, String>>> = None;
+                let mut exclude: Option<Vec<std::collections::BTreeMap<String, String>>> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "include" => {
+                            if include.is_some() {
+                                return Err(serde::de::Error::duplicate_field("include"));
+                            }
+                            include = Some(map.next_value()?);
+                        },
+                        "exclude" => {
+                            if exclude.is_some() {
+                                return Err(serde::de::Error::duplicate_field("exclude"));
+                            }
+                            exclude = Some(map.next_value()?);
+                        },
+                        _ => {
+                            if dimensions.contains_key(&key) {
+                                return Err(serde::de::Error::custom(format!(
+                                    "duplicate matrix dimension `{key}`"
+                                )));
+                            }
+                            let values: Vec<String> = map.next_value()?;
+                            dimensions.insert(key, values);
+                        },
+                    }
+                }
+
+                Ok(RawStepMatrix {
+                    dimensions,
+                    include: include.unwrap_or_default(),
+                    exclude: exclude.unwrap_or_default(),
+                })
+            }
+        }
+
+        deserializer.deserialize_map(MatrixVisitor)
+    }
+}
+
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawStepCondition {
     #[serde(default)]
@@ -1786,23 +2333,24 @@ struct RawStepCondition {
     event: Vec<TriggerEvent>,
     #[serde(default)]
     status: StepWhenStatus,
+    paths: Option<Vec<String>>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(untagged)]
 enum RawCommand {
     Shell(String),
     Argv(Vec<String>),
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(untagged)]
 enum RawNixRun {
     Inline(String),
     Structured(RawNixRunTable),
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNixRunTable {
     installable: String,
@@ -1810,14 +2358,14 @@ struct RawNixRunTable {
     args: Vec<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(untagged)]
 enum RawNixShell {
     Command(String),
     Structured(RawNixShellTable),
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawNixShellTable {
     #[serde(default)]
@@ -1826,14 +2374,14 @@ struct RawNixShellTable {
     command: RawCommand,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(untagged)]
 enum RawSandbox {
     Mode(String),
     Container(RawContainerSandbox),
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawContainerSandbox {
     mode: String,
@@ -2422,5 +2970,653 @@ junit_reports = ["reports/junit-*.xml", "packages/**/junit.xml"]
             crate::config::CiConfig::parse_toml(duplicate),
             Err(crate::config::ConfigError::DuplicateJunitReport { .. })
         ));
+    }
+
+    #[test]
+    fn interpolates_matrix_junit_reports() {
+        let toml = r#"
+[[steps]]
+name = "unit"
+command = "cargo nextest run"
+junit_reports = ["reports/{matrix.arch}/junit.xml", "reports/common.xml"]
+[steps.matrix]
+arch = ["x86_64", "aarch64"]
+"#;
+        let cfg = crate::config::CiConfig::parse_toml(toml).unwrap();
+        assert_eq!(cfg.steps.len(), 2);
+        assert_eq!(cfg.steps[0].name.as_str(), "unit/x86_64");
+        assert_eq!(
+            cfg.steps[0]
+                .junit_reports
+                .iter()
+                .map(crate::config::JunitReportPattern::as_str)
+                .collect::<Vec<_>>(),
+            vec!["reports/x86_64/junit.xml", "reports/common.xml"]
+        );
+        assert_eq!(cfg.steps[1].name.as_str(), "unit/aarch64");
+        assert_eq!(
+            cfg.steps[1]
+                .junit_reports
+                .iter()
+                .map(crate::config::JunitReportPattern::as_str)
+                .collect::<Vec<_>>(),
+            vec!["reports/aarch64/junit.xml", "reports/common.xml"]
+        );
+    }
+
+    #[test]
+    fn downloads_from_one_combination_of_a_needed_matrix() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "build"
+command = "true"
+artifacts = { name = "dist-{matrix.arch}", paths = ["target/{matrix.arch}/app"] }
+[steps.matrix]
+arch = ["x86_64", "aarch64"]
+
+[[steps]]
+name = "smoke"
+needs = ["build/{matrix.arch}"]
+command = "true"
+download_artifacts = [
+  { from = "build/{matrix.arch}", name = "dist-{matrix.arch}", path = "in/{matrix.arch}" },
+]
+[steps.matrix]
+arch = ["x86_64", "aarch64"]
+
+[[steps]]
+name = "bundle"
+needs = ["build"]
+command = "true"
+download_artifacts = [
+  { from = "build/x86_64", name = "dist-x86_64", path = "bundle/x86_64" },
+]
+"#;
+        let cfg = crate::config::CiConfig::parse_toml(toml).unwrap();
+        assert_eq!(cfg.steps.len(), 5);
+        assert_eq!(
+            cfg.steps[0].artifacts[0].name.as_ref().map(crate::config::ArtifactName::as_str),
+            Some("dist-x86_64")
+        );
+        assert_eq!(cfg.steps[0].artifacts[0].paths[0].as_str(), "target/x86_64/app");
+        assert_eq!(cfg.steps[2].download_artifacts[0].from.as_str(), "build/x86_64");
+        assert_eq!(
+            cfg.steps[2].download_artifacts[0]
+                .name
+                .as_ref()
+                .map(crate::config::ArtifactName::as_str),
+            Some("dist-x86_64")
+        );
+        assert_eq!(
+            cfg.steps[2].download_artifacts[0]
+                .path
+                .as_ref()
+                .map(crate::config::ArtifactTargetPath::as_str),
+            Some("in/x86_64")
+        );
+        assert_eq!(cfg.steps[4].download_artifacts[0].from.as_str(), "build/x86_64");
+    }
+
+    #[test]
+    fn interpolates_matrix_artifact_uploads_and_downloads() {
+        let toml = r#"
+[[steps]]
+name = "build"
+command = "true"
+artifacts = [{ name = "dist-{matrix.arch}", paths = ["out/{matrix.arch}/app"] }]
+[steps.matrix]
+arch = ["x86_64", "aarch64"]
+
+[[steps]]
+name = "smoke"
+needs = ["build/{matrix.arch}"]
+command = "true"
+artifacts = ["logs/{matrix.arch}.log"]
+[[steps.download_artifacts]]
+from = "build/{matrix.arch}"
+name = "dist-{matrix.arch}"
+path = "in/{matrix.arch}"
+[steps.matrix]
+arch = ["x86_64", "aarch64"]
+
+[[steps]]
+name = "report"
+needs = ["smoke/x86_64"]
+command = "true"
+artifacts = { paths = ["{matrix.kind}.html"] }
+[steps.matrix]
+kind = ["summary"]
+"#;
+        let cfg = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let step = |name: &str| cfg.steps.iter().find(|s| s.name.as_str() == name).unwrap();
+        for arch in ["x86_64", "aarch64"] {
+            let source = format!("build/{arch}");
+            let artifact = format!("dist-{arch}");
+            let upload = &step(&source).artifacts[0];
+            assert_eq!(upload.name.as_ref().unwrap().as_str(), artifact);
+            assert_eq!(upload.paths[0].as_str(), format!("out/{arch}/app"));
+
+            let smoke = step(&format!("smoke/{arch}"));
+            assert_eq!(smoke.artifacts[0].paths[0].as_str(), format!("logs/{arch}.log"));
+            let download = &smoke.download_artifacts[0];
+            assert_eq!(download.from.as_str(), source);
+            assert_eq!(download.name.as_ref().unwrap().as_str(), artifact);
+            assert_eq!(download.path.as_ref().unwrap().as_str(), format!("in/{arch}"));
+        }
+        assert_eq!(step("report/summary").artifacts[0].paths[0].as_str(), "summary.html");
+    }
+
+    #[test]
+    fn expands_matrix_cartesian_product_with_exclude_include_and_interpolation() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "prepare"
+command = "echo prepare"
+
+[[steps]]
+name = "test"
+needs = ["prepare"]
+arch = "{matrix.arch}"
+labels = ["runner-{matrix.profile}"]
+env = { TARGET_ARCH = "{matrix.arch}", PROFILE = "{matrix.profile}", EXTRA = "{matrix.extra}" }
+command = ["cargo", "test", "--profile", "{matrix.profile}", "{matrix.extra}"]
+
+[steps.matrix]
+profile = ["debug", "release"]
+arch = ["x86_64-linux", "aarch64-linux", "aarch64-darwin"]
+exclude = [
+  { arch = "aarch64-darwin", profile = "release" },
+]
+include = [
+  { extra = "--locked" },
+  { arch = "x86_64-linux", profile = "bench", extra = "--benches" },
+]
+
+[[steps]]
+name = "publish"
+needs = ["test"]
+command = "echo publish"
+
+[[steps]]
+name = "smoke"
+needs = ["test/x86_64-linux/debug"]
+command = "echo smoke"
+"#;
+        let cfg = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let names: Vec<&str> = cfg.steps.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "prepare",
+                "test/x86_64-linux/debug",
+                "test/x86_64-linux/release",
+                "test/aarch64-linux/debug",
+                "test/aarch64-linux/release",
+                "test/aarch64-darwin/debug",
+                "test/x86_64-linux/bench",
+                "publish",
+                "smoke",
+            ]
+        );
+
+        let darwin_debug =
+            cfg.steps.iter().find(|s| s.name.as_str() == "test/aarch64-darwin/debug").unwrap();
+        assert_eq!(darwin_debug.group.as_ref().map(crate::config::StepName::as_str), Some("test"));
+        assert_eq!(
+            darwin_debug.arch,
+            Some(crate::config::StepArch::System(crate::NixSystem::Aarch64Darwin))
+        );
+        assert_eq!(
+            darwin_debug.labels.iter().map(crate::config::Label::as_str).collect::<Vec<_>>(),
+            vec!["runner-debug"]
+        );
+        assert_eq!(
+            darwin_debug
+                .env
+                .get(&crate::config::EnvKey::parse("EXTRA").unwrap())
+                .map(String::as_str),
+            Some("--locked")
+        );
+        assert_eq!(
+            darwin_debug.action,
+            crate::config::StepAction::Command(crate::config::CommandSpec::Argv {
+                program: "cargo".to_owned(),
+                args: vec![
+                    "test".to_owned(),
+                    "--profile".to_owned(),
+                    "debug".to_owned(),
+                    "--locked".to_owned(),
+                ],
+            })
+        );
+
+        let bench =
+            cfg.steps.iter().find(|s| s.name.as_str() == "test/x86_64-linux/bench").unwrap();
+        assert_eq!(
+            bench.env.get(&crate::config::EnvKey::parse("EXTRA").unwrap()).map(String::as_str),
+            Some("--benches")
+        );
+
+        let publish = cfg.steps.iter().find(|s| s.name.as_str() == "publish").unwrap();
+        let publish_needs: Vec<&str> =
+            publish.needs.iter().map(crate::config::StepName::as_str).collect();
+        assert_eq!(
+            publish_needs,
+            vec![
+                "test/x86_64-linux/debug",
+                "test/x86_64-linux/release",
+                "test/aarch64-linux/debug",
+                "test/aarch64-linux/release",
+                "test/aarch64-darwin/debug",
+                "test/x86_64-linux/bench",
+            ]
+        );
+
+        let smoke = cfg.steps.iter().find(|s| s.name.as_str() == "smoke").unwrap();
+        let smoke_needs: Vec<&str> =
+            smoke.needs.iter().map(crate::config::StepName::as_str).collect();
+        assert_eq!(smoke_needs, vec!["test/x86_64-linux/debug"]);
+    }
+
+    #[test]
+    fn interpolates_matrix_placeholders_across_all_action_and_sandbox_fields() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "run-{matrix.tool}"
+nix_run = { installable = ".#{matrix.tool}", args = ["--target", "{matrix.target}"] }
+[steps.matrix]
+tool = ["clippy"]
+target = ["x86_64"]
+
+[[steps]]
+name = "shell-inline"
+nix_shell = "echo {matrix.msg}"
+[steps.matrix]
+msg = ["hello"]
+
+[[steps]]
+name = "shell-structured"
+[steps.nix_shell]
+packages = ["nixpkgs#{matrix.pkg}"]
+command = ["{matrix.pkg}", "--version"]
+[steps.matrix]
+pkg = ["jq"]
+
+[[steps]]
+name = "container-step"
+command = "python --version"
+[steps.sandbox]
+mode = "container"
+image = "python:{matrix.py}-slim"
+[steps.matrix]
+py = ["3.12", "3.13"]
+
+[[steps]]
+name = "include-only"
+command = "echo {matrix.variant}"
+[steps.matrix]
+include = [
+  { variant = "alpha" },
+  { variant = "beta" },
+]
+"#;
+        let cfg = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let run_step = cfg.steps.iter().find(|s| s.name.as_str() == "run-clippy").unwrap();
+        assert_eq!(run_step.group, None);
+        assert_eq!(
+            run_step.action,
+            crate::config::StepAction::NixRun(crate::config::NixRunSpec {
+                installable: crate::config::FlakeInstallable::parse(".#clippy").unwrap(),
+                args: vec!["--target".to_owned(), "x86_64".to_owned()],
+            })
+        );
+
+        let shell_step =
+            cfg.steps.iter().find(|s| s.name.as_str() == "shell-structured/jq").unwrap();
+        assert_eq!(
+            shell_step.action,
+            crate::config::StepAction::NixShell(crate::config::NixShellSpec {
+                environment: crate::config::NixShellEnvironment::Packages {
+                    first: crate::config::FlakeInstallable::parse("nixpkgs#jq").unwrap(),
+                    rest: Vec::new(),
+                },
+                command: crate::config::CommandSpec::Argv {
+                    program: "jq".to_owned(),
+                    args: vec!["--version".to_owned()],
+                },
+            })
+        );
+
+        let container_step =
+            cfg.steps.iter().find(|s| s.name.as_str() == "container-step/3.13").unwrap();
+        assert_eq!(
+            container_step.sandbox,
+            crate::config::SandboxMode::Container(crate::config::ContainerSandbox {
+                image: "python:3.13-slim".to_owned(),
+                network: crate::config::ContainerNetwork::None,
+                read_only_workspace: false,
+            })
+        );
+
+        let include_names: Vec<&str> = cfg
+            .steps
+            .iter()
+            .filter(|s| {
+                s.group.as_ref().map(crate::config::StepName::as_str) == Some("include-only")
+            })
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(include_names, vec!["include-only/alpha", "include-only/beta"]);
+    }
+
+    #[test]
+    fn rejects_malformed_matrices_cycles_reserved_env_and_max_steps_overflow() {
+        let empty_matrix = "[[steps]]\nname = 'a'\ncommand = 'true'\n[steps.matrix]\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(empty_matrix),
+            Err(crate::config::ConfigError::InvalidMatrix { .. })
+        ));
+
+        let empty_dim = "[[steps]]\nname = 'a'\ncommand = 'true'\n[steps.matrix]\narch = []\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(empty_dim),
+            Err(crate::config::ConfigError::InvalidMatrix { .. })
+        ));
+
+        let unknown_matrix_field = concat!(
+            "[[steps]]\nname = 'a'\ncommand = 'true'\n",
+            "[steps.matrix]\narch = ['x86_64-linux']\nfail_fast = true\n",
+        );
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(unknown_matrix_field),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let bad_exclude_key = r#"
+[[steps]]
+name = "a"
+command = "true"
+[steps.matrix]
+arch = ["x86_64-linux"]
+exclude = [{ typo = "x86_64-linux" }]
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(bad_exclude_key),
+            Err(crate::config::ConfigError::InvalidMatrix { .. })
+        ));
+
+        let empty_post_exclude = r#"
+[[steps]]
+name = "a"
+command = "true"
+[steps.matrix]
+arch = ["x86_64-linux"]
+exclude = [{ arch = "x86_64-linux" }]
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(empty_post_exclude),
+            Err(crate::config::ConfigError::InvalidMatrix { .. })
+        ));
+
+        let unknown_placeholder = r#"
+[[steps]]
+name = "a"
+command = "echo {matrix.missing}"
+[steps.matrix]
+arch = ["x86_64-linux"]
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(unknown_placeholder),
+            Err(crate::config::ConfigError::UnknownMatrixPlaceholder { placeholder, .. })
+                if placeholder == "missing"
+        ));
+
+        let unterminated_placeholder = r#"
+[[steps]]
+name = "a"
+command = "echo {matrix.arch"
+[steps.matrix]
+arch = ["x86_64-linux"]
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(unterminated_placeholder),
+            Err(crate::config::ConfigError::InvalidMatrix { .. })
+        ));
+
+        let reserved_env = r#"
+[[steps]]
+name = "a"
+command = "true"
+env = { PATH = "{matrix.arch}" }
+[steps.matrix]
+arch = ["x86_64-linux"]
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(reserved_env),
+            Err(crate::config::ConfigError::InvalidEnvKey { .. })
+        ));
+
+        let dup_expanded = r#"
+[[steps]]
+name = "same-{matrix.a}"
+command = "true"
+[steps.matrix]
+a = ["x", "x"]
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(dup_expanded),
+            Err(crate::config::ConfigError::DuplicateStepName(name)) if name == "same-x"
+        ));
+
+        let group_collision = r#"
+[[steps]]
+name = "test"
+command = "true"
+[steps.matrix]
+arch = ["x86_64-linux"]
+
+[[steps]]
+name = "test"
+command = "true"
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(group_collision),
+            Err(crate::config::ConfigError::DuplicateStepName(name)) if name == "test"
+        ));
+
+        let matrix_cycle = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "build"
+needs = ["verify"]
+command = "true"
+[steps.matrix]
+arch = ["x86_64-linux", "aarch64-linux"]
+
+[[steps]]
+name = "verify"
+needs = ["build"]
+command = "true"
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(matrix_cycle),
+            Err(crate::config::ConfigError::DependencyCycle(_))
+        ));
+
+        let too_many = r#"
+[[steps]]
+name = "big"
+command = "true"
+[steps.matrix]
+a = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f", "g"]
+b = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(too_many),
+            Err(crate::config::ConfigError::TooManySteps { max, .. })
+                if max == crate::config::MAX_STEPS
+        ));
+    }
+
+    #[test]
+    fn bounds_matrix_expansion_work_and_output() {
+        fn quoted(count: usize) -> String {
+            (0..count).map(|i| format!("\"{i}\"")).collect::<Vec<_>>().join(", ")
+        }
+        fn matrix_error(step: &str, matrix: &str) -> String {
+            let toml = format!("[[steps]]\n{step}\n[steps.matrix]\n{matrix}\n");
+            assert!(toml.len() <= crate::config::MAX_CONFIG_BYTES);
+            match crate::config::CiConfig::parse_toml(&toml) {
+                Err(crate::config::ConfigError::InvalidMatrix { reason, .. }) => reason.to_owned(),
+                other => panic!("expected InvalidMatrix, got {other:?}"),
+            }
+        }
+
+        let step = "name = \"a\"\ncommand = \"true\"";
+        let wide = format!(
+            "a = [{0}]\nb = [{0}]\nc = [\"x\", \"y\"]\nexclude = [{{ c = \"x\" }}]",
+            quoted(64)
+        );
+        assert!(matrix_error(step, &wide).contains("at most 4096 combinations"));
+
+        let dimensions = (0..=crate::config::MAX_MATRIX_DIMENSIONS)
+            .map(|i| format!("d{i} = [\"x\"]"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(matrix_error(step, &dimensions).contains("at most 16 dimensions"));
+
+        let rules = vec!["{ a = \"x\" }"; crate::config::MAX_STEPS + 1].join(", ");
+        for field in ["include", "exclude"] {
+            let matrix = format!("a = [\"x\"]\n{field} = [{rules}]");
+            assert!(matrix_error(step, &matrix).contains("at most 256 entries"));
+        }
+
+        let amplified =
+            format!("name = \"a-{{matrix.i}}\"\ncommand = \"{}\"", "{matrix.v}".repeat(1_000));
+        let matrix = format!("i = [\"0\", \"1\"]\nv = [\"{}\"]", "x".repeat(1_000));
+        assert!(matrix_error(&amplified, &matrix).contains("at most 256 KiB"));
+
+        let at_limit =
+            format!("[[steps]]\n{step}\n[steps.matrix]\na = [{0}]\nb = [{0}]\n", quoted(16));
+        let config = crate::config::CiConfig::parse_toml(&at_limit).unwrap();
+        assert_eq!(config.steps.len(), crate::config::MAX_STEPS);
+    }
+
+    #[test]
+    fn rejects_matrix_exclude_value_missing_from_its_dimension() {
+        let toml = r#"
+[[steps]]
+name = "a"
+command = "true"
+[steps.matrix]
+arch = ["x86_64-linux", "aarch64-darwin"]
+exclude = [{ arch = "aarch64-darwim" }]
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(toml),
+            Err(crate::config::ConfigError::InvalidMatrix { reason, .. })
+                if reason.contains("must be listed in its dimension")
+        ));
+    }
+
+    #[test]
+    fn interpolates_matrix_when_branch() {
+        let toml = r#"
+[[steps]]
+name = "release"
+command = "true"
+when.branch = ["release/{matrix.channel}"]
+[steps.matrix]
+channel = ["stable", "beta"]
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let context = crate::config::RunContext::push("release/beta");
+        let matching: Vec<&str> =
+            config.matching_steps(&context).iter().map(|step| step.name.as_str()).collect();
+        assert_eq!(matching, vec!["release/beta"]);
+    }
+
+    #[test]
+    fn parses_when_paths_and_rejects_invalid_ones() {
+        let parse = |paths: &str| {
+            crate::config::CiConfig::parse_toml(&format!(
+                "[[steps]]\nname = \"ios\"\ncommand = \"true\"\nwhen.paths = {paths}\n"
+            ))
+        };
+        let config = parse(r#"["ios/**", "flake.*", "!**/*.md"]"#).unwrap();
+        let filter = config.steps[0].when.paths.as_ref().unwrap();
+        let matches = |path: &str| filter.matches_any(&[path.to_owned()]);
+        assert!(matches("ios/App/View.swift"));
+        assert!(matches("flake.lock"));
+        assert!(!matches("ios/README.md"));
+        assert!(!matches("core/flake.nix"));
+
+        for paths in ["[]", r#"["!docs/**"]"#] {
+            assert!(
+                matches!(parse(paths), Err(crate::config::ConfigError::InvalidWhenPaths { .. })),
+                "{paths}"
+            );
+        }
+        let too_many = vec!["\"a\""; crate::config::MAX_WHEN_PATHS + 1].join(", ");
+        assert!(matches!(
+            parse(&format!("[{too_many}]")),
+            Err(crate::config::ConfigError::InvalidWhenPaths { .. })
+        ));
+        for path in [
+            "",
+            "!",
+            "/ios/**",
+            "../ios/**",
+            "ios//x",
+            "./ios",
+            "ios/",
+            "! docs/**",
+            "**.rs",
+            "!ios**",
+            "ios/*.{swift,h}",
+        ] {
+            assert!(
+                matches!(
+                    parse(&format!("[\"ios/**\", \"{path}\"]")),
+                    Err(crate::config::ConfigError::InvalidWhenPath { .. })
+                ),
+                "{path}"
+            );
+        }
+        assert!(matches!(parse("\"ios/**\""), Err(crate::config::ConfigError::InvalidToml(_))));
+    }
+
+    #[test]
+    fn interpolates_matrix_when_paths() {
+        let config = crate::config::CiConfig::parse_toml(
+            r#"
+[[steps]]
+name = "app"
+command = "true"
+when.paths = ["apps/{matrix.app}/**"]
+[steps.matrix]
+app = ["ios", "web"]
+"#,
+        )
+        .unwrap();
+        let changed = ["apps/web/index.ts".to_owned()];
+        let selected: Vec<&str> = config
+            .steps
+            .iter()
+            .filter(|step| step.when.paths.as_ref().unwrap().matches_any(&changed))
+            .map(|step| step.name.as_str())
+            .collect();
+        assert_eq!(selected, ["app/web"]);
     }
 }

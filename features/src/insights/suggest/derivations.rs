@@ -275,8 +275,10 @@ impl SharedDerivation {
     pub(super) fn saving(
         &self,
         runs: &[crate::insights::suggest::holds::CompletedRun],
+        since: Option<time::OffsetDateTime>,
     ) -> Option<SharedSaving> {
         let checks = self.held_checks.iter().map(String::as_str).collect();
+        let mut built = std::collections::BTreeMap::new();
         let mut uncached_runs = 0_u32;
         let mut sampled_runs = 0_u32;
         let mut seconds = 0.0;
@@ -289,22 +291,25 @@ impl SharedDerivation {
                 continue;
             }
             uncached_runs = uncached_runs.saturating_add(1);
-            if self.sampled_runs.contains(&run.run_id) {
+            if self.sampled_runs.contains(&run.run_id) && run.is_since(&checks, since) {
                 sampled_runs = sampled_runs.saturating_add(1);
-                let built = self.seconds_by_run.get(&run.run_id).copied().unwrap_or(0.0);
-                seconds += run.held_by(&checks).min(built);
+                if let Some(build) = self.seconds_by_run.get(&run.run_id) {
+                    built.insert(run.run_id, *build);
+                    seconds += run.held_by(&checks).min(*build);
+                }
             }
         }
         if sampled_runs == 0 {
             return None;
         }
-        let built: Vec<f64> = self.seconds_by_run.values().copied().collect();
+        let latest_run = *built.keys().next_back()?;
+        let built: Vec<f64> = built.into_values().collect();
         Some(SharedSaving {
             seconds: seconds * f64::from(uncached_runs) / f64::from(sampled_runs),
             median_build: crate::performance::percentile(&built, 0.5)?,
             sampled_runs,
             uncached_runs,
-            latest_run: *self.seconds_by_run.keys().next_back()?,
+            latest_run,
         })
     }
 

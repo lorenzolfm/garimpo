@@ -1,6 +1,8 @@
 use base64::Engine as _;
 use http_body_util::BodyExt as _;
 
+mod webhook_recovery;
+
 type ControlClient =
     crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
 type ProjectsClient =
@@ -77,6 +79,17 @@ async fn send_http(
     headers: &[(&str, &str)],
     body: Vec<u8>,
 ) -> (http::StatusCode, Vec<u8>) {
+    let (status, _, bytes) = send_with_headers(addr, method, path, headers, body).await;
+    (status, bytes)
+}
+
+async fn send_with_headers(
+    addr: std::net::SocketAddr,
+    method: http::Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (http::StatusCode, http::HeaderMap, Vec<u8>) {
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let io = hyper_util::rt::TokioIo::new(tcp);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
@@ -94,9 +107,10 @@ async fn send_http(
     let request = builder.body(http_body_util::Full::new(bytes::Bytes::from(body))).unwrap();
     let response = sender.send_request(request).await.unwrap();
     let status = response.status();
+    let headers = response.headers().clone();
     let bytes = response.into_body().collect().await.unwrap().to_bytes().to_vec();
     driver.abort();
-    (status, bytes)
+    (status, headers, bytes)
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +150,7 @@ struct MockGithubState {
     fail_first_in_progress: std::sync::atomic::AtomicBool,
     reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
+    hook: webhook_recovery::MockHook,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
 }
 
@@ -164,6 +179,7 @@ impl MockGithubState {
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
+            hook: webhook_recovery::MockHook::default(),
             verifier,
         })
     }
@@ -255,6 +271,12 @@ async fn mock_github_handler(
             return axum::Json(serde_json::json!({ "sha":sha })).into_response();
         }
         return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    if method == axum::http::Method::GET
+        && let Some(rest) = path.strip_prefix("/app/hook/deliveries")
+    {
+        state.verify_jwt(&auth);
+        return state.hook.respond(rest, uri.query().unwrap_or(""));
     }
     if method == axum::http::Method::GET && path == "/app/installations" {
         state.verify_jwt(&auth);
@@ -602,9 +624,15 @@ impl WalkingHarness {
             grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
+            notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
+        let (badges, _close_badges) = database_runtime::Database::build(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new("test-badges", std::num::NonZeroU16::MIN, wait),
+        );
         let webhook_state = handlers::rest::webhook::WebhookState {
+            badges: badges.pool(),
             database: public_db.pool(),
             secret: std::sync::Arc::new(WEBHOOK_SECRET.parse().unwrap()),
             trusted_senders,
@@ -621,6 +649,7 @@ impl WalkingHarness {
         let outbox_context = garimpo::outbox::Context {
             database: outbox_db,
             github: Some(std::sync::Arc::clone(&github_client)),
+            notifications: None,
             sentinel: None,
         };
 
@@ -751,6 +780,82 @@ fn pr_payload(
         }
     }))
     .unwrap()
+}
+
+#[tokio::test]
+async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
+    let harness = WalkingHarness::start(false).await;
+    let addr = harness.webhook_addr;
+    let public =
+        super::rest_tests::upsert_badge_project(&harness.grpc_url, "demo", 91001, false, "stable")
+            .await;
+    let private =
+        super::rest_tests::upsert_badge_project(&harness.grpc_url, "secret", 91002, true, "main")
+            .await;
+    let token = private.badge_token.unwrap();
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    for (id, branch, state) in
+        [(1, "stable", "failed"), (2, "stable", "succeeded"), (3, "other", "failed")]
+    {
+        super::rest_tests::insert_run(
+            &db,
+            public.id,
+            &format!("018f0000-0000-7000-8000-{id:012}"),
+            &format!("refs/heads/{branch}"),
+            state,
+        )
+        .await;
+    }
+    db.execute(
+        "INSERT INTO runs \
+         (public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, \
+          actor, state, version, created_at, updated_at) \
+         VALUES ('018f0000-0000-7000-8000-000000000004', $1, 'pull_request', \
+                 'refs/pull/42/head', repeat('a', 40), repeat('b', 40), 42, \
+                 'alice', 'pending', 1, now(), now())",
+        &[&public.id],
+    )
+    .await
+    .unwrap();
+
+    for path in [
+        "/badges/demo.svg",
+        "/badges/demo.svg?branch=other",
+        "/badges/demo.svg?branch=other&branch=other&token=%FF",
+    ] {
+        let (status, headers, body) =
+            send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/svg+xml; charset=utf-8");
+        assert_eq!(headers["cache-control"], "no-cache");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        let svg = String::from_utf8(body).unwrap();
+        assert!(svg.contains("<title>build: passing</title>"), "{svg}");
+    }
+
+    let missing = send_http(addr, http::Method::GET, "/badges/missing.svg", &[], Vec::new()).await;
+    assert_eq!(missing.0, http::StatusCode::NOT_FOUND);
+    for path in [
+        "/badges/secret.svg",
+        &format!("/badges/secret.svg?token={token}"),
+        "/badges/demo",
+        "/badges/%FF.svg",
+        "/badges/!.svg",
+        "/badges/demo/extra.svg",
+    ] {
+        assert_eq!(send_http(addr, http::Method::GET, path, &[], Vec::new()).await, missing);
+    }
+    for method in [http::Method::POST, http::Method::HEAD] {
+        let (status, _) = send_http(addr, method, "/badges/demo.svg", &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let (status, _) = send_http(addr, http::Method::GET, "/badges/demo.svg", &[], vec![1]).await;
+    assert_eq!(status, http::StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _) =
+        send_http(addr, http::Method::POST, "/webhooks/grafana", &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -1191,6 +1296,7 @@ async fn deliver_from_another_reporter(
     let other = garimpo::outbox::Context {
         database: harness.public_db.clone(),
         github: Some(mock_client(harness.mock_addr)),
+        notifications: None,
         sentinel: None,
     };
     let id = garimpo::outbox::MessageId::try_from(1).unwrap();
@@ -4956,6 +5062,156 @@ event = ["pull_request"]
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn when_paths_queues_a_step_only_for_pull_requests_that_change_matching_files() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+    let temp = temp_e2e_dir("paths");
+    let git_root = temp.join("git");
+    let author = temp.join("author");
+    let owner = git_root.join("lorenzolfm");
+    std::fs::create_dir_all(author.join("ios")).unwrap();
+    std::fs::create_dir_all(&owner).unwrap();
+    run_git_test_cmd(&author, &["init", "-q", "--initial-branch=main"]);
+    std::fs::write(author.join("ios/App.swift"), "let app = 1\n").unwrap();
+    std::fs::write(
+        author.join("ci.toml"),
+        r#"
+[[steps]]
+name = "lint"
+command = "true"
+
+[[steps]]
+name = "ios"
+labels = ["macbook"]
+command = "true"
+when.paths = ["ios/**", "!**/*.md"]
+
+[[steps]]
+name = "ios-upload"
+needs = ["ios"]
+command = "true"
+when.status = "always"
+"#,
+    )
+    .unwrap();
+    run_git_test_cmd(&author, &["add", "."]);
+    run_git_test_cmd(&author, &["commit", "-qm", "base"]);
+
+    run_git_test_cmd(&author, &["checkout", "-qb", "docs"]);
+    std::fs::write(author.join("ios/README.md"), "docs\n").unwrap();
+    run_git_test_cmd(&author, &["add", "."]);
+    run_git_test_cmd(&author, &["commit", "-qm", "docs"]);
+    let docs = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    run_git_test_cmd(&author, &["commit", "--allow-empty", "-qm", "unknown base"]);
+    let unknown_base = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    run_git_test_cmd(&author, &["checkout", "-q", "-b", "move", "main"]);
+    run_git_test_cmd(&author, &["mv", "ios/App.swift", "App.swift"]);
+    run_git_test_cmd(&author, &["commit", "-qm", "move out of ios"]);
+    let moved = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    run_git_test_cmd(&author, &["checkout", "-q", "main"]);
+    std::fs::write(author.join("ios/App.swift"), "let app = 2\n").unwrap();
+    run_git_test_cmd(&author, &["commit", "-qam", "ios change on main"]);
+    let target = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    run_git_test_cmd(&owner, &["clone", "-q", "--bare", author.to_str().unwrap(), "garimpo.git"]);
+
+    let socket = temp.join("s");
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&socket);
+    let eval = temp.join("eval");
+    write_nix_eval_jobs_script(&eval, "exit 0\n");
+    let (worker_stop, worker_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "paths-worker",
+        &temp.join("worker"),
+        &git_root,
+        &eval,
+        &socket,
+    )
+    .await;
+
+    let missing = "1".repeat(40);
+    for (number, branch, head, base, selected) in [
+        (1, "docs", &docs, &target, false),
+        (2, "move", &moved, &target, true),
+        (3, "unknown-base", &unknown_base, &missing, true),
+    ] {
+        let repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
+        let body = pr_payload(REPO_ID, &repo, "lorenzolfm", "lorenzolfm", number, head, base);
+        let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        body["pull_request"]["head"]["ref"] = serde_json::json!(branch);
+        let response =
+            deliver_webhook(&harness, "pull_request", serde_json::to_vec(&body).unwrap()).await;
+        let run_id = accepted_run_id(&response);
+        let result = tokio::time::timeout(WAIT_MAX, async {
+            loop {
+                let run = control
+                    .get_run(crate::proto::GetRunRequest { run_id })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let lint_done =
+                    run.jobs.iter().any(|job| job.name == "lint" && job.finished_at.is_some());
+                if lint_done {
+                    return run;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{branch}: the lint step did not finish"));
+        let run = result.run.unwrap();
+        let ios = result.jobs.iter().find(|job| job.name == "ios").unwrap();
+        assert_eq!(result.jobs.iter().any(|job| job.name == "ios-upload"), selected, "{branch}");
+        if selected {
+            assert_eq!(ios.state(), crate::proto::JobState::Queued, "{branch}");
+            assert_eq!(run.state(), crate::proto::RunState::Running, "{branch}");
+            continue;
+        }
+        assert_eq!(ios.state(), crate::proto::JobState::Skipped);
+        assert_eq!(ios.summary_markdown.as_deref(), Some("No changed file matches when.paths."));
+        assert_eq!(run.state(), crate::proto::RunState::Succeeded);
+        let (pool, closer, _client) =
+            crate::serve::mcp_tests::pool_of(&harness.test_database).await;
+        let grant = database::types::mcp::McpTokenGrant::Read { ttl: "1d".parse().unwrap() };
+        let token = crate::serve::mcp_tests::mint_token(&pool, "paths", grant).await;
+        let router = handlers::mcp::router(handlers::mcp::McpState::new(
+            pool,
+            std::sync::Arc::new(seal::testing::cipher()),
+        ));
+        let arguments = serde_json::json!({ "run_id": run_id.to_string() });
+        let response =
+            crate::serve::mcp_tests::call_tool(&router, &token, "get_run", arguments).await;
+        let shown = crate::serve::mcp_tests::tool_json(&response);
+        let shown = shown["jobs"].as_array().unwrap().iter().find(|job| job["name"] == "ios");
+        assert_eq!(shown.unwrap()["state"], "skipped");
+        assert_eq!(shown.unwrap()["summary_markdown"], "No changed file matches when.paths.");
+        closer.close();
+        for (name, conclusion) in [("garimpo / ios", "neutral"), ("garimpo / all", "success")] {
+            tokio::time::timeout(WAIT_MAX, async {
+                loop {
+                    let recorded = harness.mock_state.recorded().await;
+                    if recorded.iter().any(|request| {
+                        request.body["name"] == name && request.body["conclusion"] == conclusion
+                    }) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name} never finished as {conclusion}"));
+        }
+    }
+
+    worker_stop.cancel();
+    worker_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn nix_daemon_socket_refuses_then_recovers_without_failing_waiting_job() {
     let harness = WalkingHarness::start(false).await;
     let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
@@ -6677,6 +6933,7 @@ async fn prepare_config_sync(
     let context = garimpo::outbox::Context {
         database: harness.public_db.clone(),
         github: Some(std::sync::Arc::clone(&harness.github_client)),
+        notifications: None,
         sentinel: None,
     };
     Box::pin(database::within(

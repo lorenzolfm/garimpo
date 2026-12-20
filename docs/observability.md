@@ -18,7 +18,8 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `garimpo.jobs.completed` | `garimpo_jobs_completed` | Counter (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state`, `worker.name` *(optional)* | Whenever a job transitions into a terminal state (`complete_job`, `cancel_run`, `ingest_github_webhook` when a newer commit supersedes a queued run, `reap_stale`, `release_unstarted_lease`, `revoke_worker`, `tick_batch_scheduler`). |
 | `garimpo.job.queue.wait` | `garimpo_job_queue_wait_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `check.name`, `worker.name` | When a worker leases a queued job (`lease_job`), measuring `leased_at - queued_at`. |
 | `garimpo.job.run.duration` | `garimpo_job_run_duration_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `check.name`, `job.state`, `worker.name` *(optional)* | Whenever a job that reached `running` (`started_at IS NOT NULL`) transitions to a terminal state, measuring `finished_at - started_at`. |
-| `garimpo.github.webhooks` | `garimpo_github_webhooks` | Counter (`u64`) | `{delivery}` | `webhook.result`, `project.slug` *(optional)* | On every GitHub webhook delivery handled by `/webhooks/github` (`ingest_github_webhook` and header validation). |
+| `garimpo.github.webhooks` | `garimpo_github_webhooks` | Counter (`u64`) | `{delivery}` | `webhook.result`, `project.slug` *(optional)* | On every GitHub webhook delivery handled by `/webhooks/github` (`ingest_github_webhook` and header validation), replayed from the delivery log, or recovered from GitHub. A missed delivery whose payload GitHub cannot return counts as `bad_request`. |
+| `garimpo.github.webhooks.recovered` | `garimpo_github_webhooks_recovered` | Counter (`u64`) | `{delivery}` | `webhook.result`, `project.slug` *(optional)* | When the leader recovers a delivery that garimpo missed or answered with a 5xx. It also counts in `garimpo.github.webhooks`. |
 | `garimpo.github.check_run.failures` | `garimpo_github_check_run_failures` | Counter (`u64`) | `{failure}` | `check_run.stage`, `project.slug` *(optional)*, `check.name` *(optional)* | When the outbox `ReportCheckRun` handler fails to load job context, call GitHub Checks API, or persist the Check Run ID. |
 | `garimpo.worker.nix.builds` | `garimpo_worker_nix_builds` | Counter (`u64`) | `{build}` | `worker.name`, `project.slug`, `nix.build.result` | When a worker completes a job (`CompleteJob`) and includes `stats.nix_builds` (built fresh vs served from cache). |
 | `garimpo.worker.eval.cache` | `garimpo_worker_eval_cache` | Counter (`u64`) | `{derivation}` | `worker.name`, `project.slug`, `eval.cache.status` | When a worker completes a job (`CompleteJob`) and includes `stats.eval_cache_status`. |
@@ -31,12 +32,12 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 
 | Label | Bounded Values / Source | Present On |
 | --- | --- | --- |
-| `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.check_run.failures`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
+| `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.webhooks.recovered`, `garimpo.github.check_run.failures`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
 | `check.name` | Job / check name (`jobs.name`, e.g. `nix-flake-check`, `clippy`). Omitted on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.check_run.failures` |
 | `worker.name` | Enrolled worker name (`workers.name`, e.g. `homelab-2`). Omitted on `garimpo.jobs.completed` and `garimpo.job.run.duration` when no worker was assigned (for example, a job cancelled while queued or cascade-cancelled). | `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
 | `job.state` | Job state enum (`jobs.state`): non-terminal (`queued`, `leased`, `running`, `stopping`) and terminal (`succeeded`, `failed`, `cancelled`, `timed_out`, `worker_lost`, `crashed`, `incomplete`, `preempted`). `garimpo.jobs.completed` and `garimpo.job.run.duration` only emit terminal states. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.run.duration` |
 | `worker.status` | Worker status enum (`workers.status`): `online`, `offline`, `draining`, `revoked`. | `garimpo.workers` |
-| `webhook.result` | Delivery disposition: `accepted`, `deduplicated`, `duplicate`, `ignored`, `rejected`, `invalid_signature`, `bad_request`, `error`. | `garimpo.github.webhooks` |
+| `webhook.result` | Delivery disposition: `accepted`, `deduplicated`, `duplicate`, `ignored`, `rejected`, `invalid_signature`, `bad_request`, `error`. | `garimpo.github.webhooks`, `garimpo.github.webhooks.recovered` |
 | `check_run.stage` | Check Run report stage: `queued`, `in_progress`, `completed`. | `garimpo.github.check_run.failures` |
 | `nix.build.result` | Nix build cache outcome: `built` (executed on worker) or `cached` (served from cache). | `garimpo.worker.nix.builds` |
 | `eval.cache.status` | `nix-eval-jobs` derivation cache status: `local`, `cached`, `not_built`, `unknown`. | `garimpo.worker.eval.cache` |
@@ -66,6 +67,68 @@ For completeness, the server also exports these infrastructure instruments:
 | `db.client.operation.duration` | `database` | Histogram (`f64`) | `s` | `db.system.name`, `db.operation.name`, `error.type` *(optional)* |
 | `db.transaction.serialization_failures` | `database` | Counter (`u64`) | `{attempt}` | `db.transaction.mode` |
 | `db.transaction.exhausted` | `database` | Counter (`u64`) | `{transaction}` | `db.transaction.mode` |
+
+### UploadNar
+
+The existing `rpc.server.call.duration` histogram keeps its labels and finite buckets through
+10 seconds and adds 15, 30, 60 and 120 seconds. The HTTP histogram is unchanged.
+
+The queries below use the local `dev lgtm` names. For the Grafana dashboard backed by
+the Prometheus exporter with unit suffixes enabled, use these series instead and add
+`job="garimpo/garimpo"` to each selector to isolate the server.
+
+| Measurement | Series with unit suffixes |
+| --- | --- |
+| RPC latency | `rpc_server_call_duration_seconds_bucket` |
+| Upload phases | `garimpo_nar_upload_duration_seconds_bucket` |
+| Effective throughput | `garimpo_nar_upload_throughput_bytes_per_second_bucket` |
+
+For p99 RPC latency in seconds, including setup, authorization and publication, use
+
+```promql
+histogram_quantile(0.99, sum by (le) (
+  rate(rpc_server_call_duration_bucket{rpc_method="garimpo.v1.WorkerService/UploadNar"}[6h])
+))
+```
+
+The `garimpo` meter records two histograms once the server successfully records the narinfo.
+An upload that transfers bytes and loses a publication race counts, even if its response says
+`AlreadyPresent`. A cache hit before transfer and any failed upload produce no upload samples.
+Use the RPC histogram grouped by `rpc_response_status_code` to investigate failures.
+
+`garimpo.nar.upload.duration` measures seconds per upload with a single label, `upload.phase`
+(`upload_phase` in Mimir). Each phase gets one observation per upload.
+
+| Phase | Measured work |
+| --- | --- |
+| `transfer` | Wall time from the chunk loop's start through sending the finish marker. |
+| `receive` | Total time awaiting and decoding stream messages, including end of stream. |
+| `backpressure` | Total time sending chunks and finish to the bounded writer channel. |
+| `storage` | Temp file setup, writes, compressed SHA-256, `sync_all` and close. |
+| `verify` | Reopen and read the file, decode zstd, check size and uncompressed SHA-256. |
+
+Do not add the phases. Transfer includes receive, backpressure and handler validation.
+Backpressure includes send overhead and scheduling delays even when the channel has room.
+Storage excludes waits for chunks and overlaps transfer. Verification follows file sync.
+Store locking, final placement and database work appear only in the overall RPC time.
+To compare p99 seconds by phase, use
+
+```promql
+histogram_quantile(0.99, sum by (le, upload_phase) (
+  rate(garimpo_nar_upload_duration_bucket[6h])
+))
+```
+
+`garimpo.nar.upload.throughput` has no labels. It divides actual compressed bytes by transfer
+seconds (`By/s`), skipping the rate if the clock reports zero elapsed time. A slow writer can
+reduce this rate by blocking sends. The buckets double from 64 KiB/s to 4 GiB/s.
+For median effective throughput in MiB/s, use
+
+```promql
+histogram_quantile(0.5, sum by (le) (
+  rate(garimpo_nar_upload_throughput_bucket[6h])
+)) / 1048576
+```
 
 ## Viewing Locally with `dev lgtm`
 

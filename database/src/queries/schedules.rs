@@ -204,6 +204,7 @@ pub struct GracefulStopOutcome {
     pub moved_to_stopping: usize,
     pub cancelled: usize,
     pub any_stopping: bool,
+    pub run_concluded: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -211,6 +212,7 @@ pub struct ForceKillOutcome {
     pub cancelled: usize,
     pub preempted_count: usize,
     pub preempted_jobs: Vec<crate::queries::runs::PreemptedJob>,
+    pub run_concluded: bool,
 }
 
 #[must_use]
@@ -1199,13 +1201,16 @@ pub async fn request_graceful_stop_for_run(
         }
     }
 
-    if !any_stopping {
-        reconcile_terminal_run(connection, run_id, crate::types::RunCancelReason::Timeout).await?;
-    } else if moved_to_stopping > 0 || cancelled > 0 {
-        notify_run_changed(connection, run_id).await?;
-    }
+    let run_concluded = if any_stopping {
+        if moved_to_stopping > 0 || cancelled > 0 {
+            notify_run_changed(connection, run_id).await?;
+        }
+        false
+    } else {
+        reconcile_terminal_run(connection, run_id, crate::types::RunCancelReason::Timeout).await?
+    };
 
-    Ok(GracefulStopOutcome { moved_to_stopping, cancelled, any_stopping })
+    Ok(GracefulStopOutcome { moved_to_stopping, cancelled, any_stopping, run_concluded })
 }
 
 pub async fn force_kill_run_for_slot(
@@ -1288,15 +1293,16 @@ pub async fn force_kill_run_for_slot(
         }
     }
 
-    reconcile_terminal_run(connection, run_id, crate::types::RunCancelReason::Timeout).await?;
-    Ok(ForceKillOutcome { cancelled, preempted_count, preempted_jobs })
+    let run_concluded =
+        reconcile_terminal_run(connection, run_id, crate::types::RunCancelReason::Timeout).await?;
+    Ok(ForceKillOutcome { cancelled, preempted_count, preempted_jobs, run_concluded })
 }
 
 async fn reconcile_terminal_run(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
     pending_cancel_reason: crate::types::RunCancelReason,
-) -> Result<(), crate::Error> {
+) -> Result<bool, crate::Error> {
     let now = connection.now();
     let Some(run) = crate::schema::runs::table
         .find(run_id)
@@ -1304,7 +1310,7 @@ async fn reconcile_terminal_run(
         .load_at_most_one(connection)
         .await?
     else {
-        return Ok(());
+        return Ok(false);
     };
     let next_raw = (*run.version)
         .checked_add(1)
@@ -1334,6 +1340,7 @@ async fn reconcile_terminal_run(
             if updated > 0 {
                 notify_run_changed(connection, run.id).await?;
             }
+            Ok(updated > 0)
         },
         crate::types::RunState::Running => {
             let jobs = crate::schema::jobs::table
@@ -1344,7 +1351,7 @@ async fn reconcile_terminal_run(
             let Some(final_state) =
                 crate::queries::ci_runs::terminal_run_state(run.trigger_event, &jobs)
             else {
-                return Ok(());
+                return Ok(false);
             };
             let updated = diesel::update(
                 crate::schema::runs::table.filter(
@@ -1365,10 +1372,10 @@ async fn reconcile_terminal_run(
             if updated > 0 {
                 notify_run_changed(connection, run.id).await?;
             }
+            Ok(updated > 0)
         },
         crate::types::RunState::Succeeded
         | crate::types::RunState::Failed
-        | crate::types::RunState::Cancelled => {},
+        | crate::types::RunState::Cancelled => Ok(false),
     }
-    Ok(())
 }

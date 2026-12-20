@@ -79,6 +79,7 @@ pub fn job_state_label(raw: i32) -> &'static str {
         Ok(crate::proto::JobState::Crashed) => "crashed",
         Ok(crate::proto::JobState::Incomplete) => "incomplete",
         Ok(crate::proto::JobState::Preempted) => "preempted",
+        Ok(crate::proto::JobState::Skipped) => "skipped",
         Ok(crate::proto::JobState::Unspecified) | Err(_) => "unspecified",
     }
 }
@@ -236,13 +237,15 @@ struct RerunJobJson {
 }
 
 #[derive(Debug, serde::Serialize)]
-struct LogChunkJson {
+struct LogChunkJson<'a> {
     job_id: i64,
     seq: i64,
     stream: &'static str,
     byte_offset: u32,
     created_at: Option<String>,
-    data: String,
+    data: std::borrow::Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_bytes: Option<&'a [u8]>,
 }
 
 fn short_sha(sha: &str) -> &str {
@@ -378,13 +381,15 @@ pub fn write_log_chunk(
     json: bool,
 ) -> std::io::Result<()> {
     if json {
+        let data = String::from_utf8_lossy(&chunk.data);
         let payload = LogChunkJson {
             job_id: chunk.job_id,
             seq: chunk.seq,
             stream: log_stream_label(chunk.stream),
             byte_offset: chunk.byte_offset,
             created_at: format_timestamp(chunk.created_at.as_ref()),
-            data: String::from_utf8_lossy(&chunk.data).into_owned(),
+            data_bytes: matches!(data, std::borrow::Cow::Owned(_)).then_some(&chunk.data),
+            data,
         };
         return write_json_line(stdout, &payload);
     }
@@ -521,4 +526,23 @@ fn write_jobs_table(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn json_preserves_the_bytes_of_split_utf8_sequences() {
+        for data in [vec![0xe2], vec![0x82, 0xac], b"hello".to_vec()] {
+            let chunk = crate::proto::JobLogChunk { data, ..Default::default() };
+            let mut output = Vec::new();
+            super::write_log_chunk(&mut output, &mut Vec::new(), &chunk, true).unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            if chunk.data == b"hello" {
+                assert!(json.get("data_bytes").is_none());
+                assert_eq!(json["data"], "hello");
+            } else {
+                assert_eq!(json["data_bytes"], serde_json::json!(chunk.data));
+            }
+        }
+    }
 }

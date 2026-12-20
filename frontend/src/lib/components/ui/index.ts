@@ -1,6 +1,7 @@
 export { default as AdminSubNav } from "./AdminSubNav.svelte";
 export { default as AlertBanner } from "./AlertBanner.svelte";
 export { default as Button } from "./Button.svelte";
+export { default as CheckboxInput } from "./CheckboxInput.svelte";
 export { default as ChoiceInput } from "./ChoiceInput.svelte";
 export { default as CopyButton } from "./CopyButton.svelte";
 export { default as DataTable } from "./DataTable.svelte";

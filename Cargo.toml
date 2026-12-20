@@ -20,6 +20,7 @@ database_runtime = { workspace = true }
 features = { workspace = true }
 getrandom = { workspace = true }
 handlers = { workspace = true }
+hmac = { workspace = true }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true }
@@ -67,6 +68,7 @@ database_runtime = { workspace = true, features = ["testing"] }
 deadpool = { workspace = true, features = ["managed"] }
 diesel = { workspace = true }
 doctest_macros = { workspace = true }
+ed25519-dalek = { workspace = true }
 flate2 = { workspace = true }
 garimpo = { path = ".", features = ["testing"] }
 garimpo-analyst = { path = "analyst" }

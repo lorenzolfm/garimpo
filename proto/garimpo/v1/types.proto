@@ -93,6 +93,7 @@ enum JobState {
   JOB_STATE_CRASHED = 10;
   JOB_STATE_INCOMPLETE = 11;
   JOB_STATE_PREEMPTED = 12;
+  JOB_STATE_SKIPPED = 13;
 }
 
 enum JobLogStream {
@@ -423,6 +424,8 @@ message Insight {
   optional string expiry_reason = 31;
   optional int64 previous_insight_id = 32;
   optional string recheck_note = 33;
+  google.protobuf.Timestamp resolved_at = 34;
+  optional string resolved_reason = 35;
 }
 
 message DailyDurationPoint {
@@ -499,6 +502,40 @@ message PerformanceSummary {
   uint32 flaky_pairs = 11;
   uint32 evaluated_pairs = 12;
   double flaky_rate = 13;
+}
+
+enum NotificationChannelKind {
+  NOTIFICATION_CHANNEL_KIND_UNSPECIFIED = 0;
+  NOTIFICATION_CHANNEL_KIND_TELEGRAM = 1;
+  NOTIFICATION_CHANNEL_KIND_WEBHOOK = 2;
+}
+
+enum NotificationDeliveryStatus {
+  NOTIFICATION_DELIVERY_STATUS_UNSPECIFIED = 0;
+  NOTIFICATION_DELIVERY_STATUS_SUCCEEDED = 1;
+  NOTIFICATION_DELIVERY_STATUS_FAILED = 2;
+}
+
+message ProjectNotificationChannelMeta {
+  int64 id = 1;
+  int64 project_id = 2;
+  string name = 3;
+  NotificationChannelKind kind = 4;
+  string target_preview = 5;
+  optional string telegram_chat_id = 6;
+  bool has_signing_secret = 7;
+  bool enabled = 8;
+  bool notify_on_failure = 9;
+  bool notify_on_recovery = 10;
+  bool notify_on_fuzz_crash = 11;
+  optional string branch_pattern = 12;
+  repeated RunTriggerEvent trigger_events = 13;
+  optional google.protobuf.Timestamp last_delivery_at = 14;
+  optional NotificationDeliveryStatus last_delivery_status = 15;
+  optional uint32 last_delivery_http_status = 16;
+  optional string last_delivery_error = 17;
+  google.protobuf.Timestamp created_at = 18;
+  google.protobuf.Timestamp updated_at = 19;
 }
 
 enum WebhookDeliveryStatus {

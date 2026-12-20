@@ -46,6 +46,46 @@ fn test_private_key() -> garimpo::github::AppPrivateKey {
     garimpo::github::AppPrivateKey::from_pem(&pem).unwrap()
 }
 
+struct OneMissed {
+    delivered_at: time::OffsetDateTime,
+    payload: Vec<u8>,
+}
+
+impl features::webhook_recovery::HookDeliveries for OneMissed {
+    fn list_hook_deliveries<'a>(
+        &'a self,
+        cursor: Option<&'a str>,
+    ) -> features::webhook_recovery::HookAnswer<'a, features::webhook_recovery::HookDeliveryPage>
+    {
+        assert_eq!(cursor, None);
+        let missed = features::webhook_recovery::HookDelivery {
+            id: 1,
+            guid: database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+                "delivery-metrics-missed",
+            )
+            .unwrap(),
+            event: database::queries::github_webhook_deliveries::WebhookEventName::parse(
+                "pull_request",
+            )
+            .unwrap(),
+            action: Some("opened".to_owned()),
+            delivered_at: self.delivered_at,
+            status_code: Some(503),
+        };
+        Box::pin(async move {
+            Ok(features::webhook_recovery::HookDeliveryPage {
+                deliveries: vec![missed],
+                next_cursor: None,
+            })
+        })
+    }
+
+    fn fetch_hook_payload(&self, id: u64) -> features::webhook_recovery::HookAnswer<'_, Vec<u8>> {
+        assert_eq!(id, 1);
+        Box::pin(async move { Ok(self.payload.clone()) })
+    }
+}
+
 fn sign_webhook(secret: &str, body: &[u8]) -> String {
     let mut mac =
         <hmac::Hmac<sha2::Sha256> as hmac::KeyInit>::new_from_slice(secret.as_bytes()).unwrap();
@@ -361,6 +401,19 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     .unwrap();
     assert!(matches!(bad_sig, features::github::IngestWebhookOutcome::InvalidSignature(_)));
 
+    let github = std::sync::Arc::new(OneMissed {
+        delivered_at: pool.now().get(),
+        payload: pr_bytes.clone(),
+    });
+    let mut sweeper = features::webhook_recovery::Sweeper::new(
+        pool.clone(),
+        github,
+        std::sync::Arc::new(trusted.clone()),
+    );
+    for recovered in [1, 0] {
+        assert_eq!(sweeper.sweep().await.unwrap().recovered, recovered);
+    }
+
     let mut gauges = features::metrics::DomainGauges::new();
     features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
     let while_queued = latest_resource_metrics(&meters, &exporter);
@@ -392,6 +445,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         database: runtime_db.clone(),
         github: Some(github_client),
         sentinel: None,
+        notifications: None,
     };
     let msg_id = database::queries::outbox::MessageId::try_from(1).unwrap();
     let check_run_err = Box::pin(database::within(
@@ -586,7 +640,17 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
             (features::metrics::ATTR_WEBHOOK_RESULT, "deduplicated"),
             (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
         ])),
-        Some(&1)
+        Some(&2)
+    );
+    assert_eq!(
+        u64_counter_points(&snapshot, features::metrics::GITHUB_WEBHOOKS_RECOVERED),
+        [(
+            bt(&[
+                (features::metrics::ATTR_WEBHOOK_RESULT, "deduplicated"),
+                (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            ]),
+            1
+        )]
     );
     assert_eq!(
         webhook_counts.get(&bt(&[(features::metrics::ATTR_WEBHOOK_RESULT, "duplicate")])),
@@ -630,6 +694,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         features::metrics::JOB_QUEUE_WAIT,
         features::metrics::JOB_RUN_DURATION,
         features::metrics::GITHUB_WEBHOOKS,
+        features::metrics::GITHUB_WEBHOOKS_RECOVERED,
         features::metrics::GITHUB_CHECK_RUN_FAILURES,
     ]);
     let mut seen_names = std::collections::BTreeSet::new();

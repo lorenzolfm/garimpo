@@ -292,6 +292,7 @@ export function stateTone(state: string): StatusTone {
       return "error";
     case "cancelled":
     case "preempted":
+    case "skipped":
       return "neutral";
     case "running":
     case "leased":

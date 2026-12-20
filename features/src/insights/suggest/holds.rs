@@ -4,6 +4,7 @@ pub struct FinishedJob {
     pub started_at: time::OffsetDateTime,
     pub finished_at: time::OffsetDateTime,
     pub cached: bool,
+    pub passed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,15 +15,36 @@ pub struct CompletedRun {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct HoldSummary {
+    all_runs: u32,
     pub(super) runs: u32,
     pub(super) finished_last: u32,
-    pub(super) total_seconds: f64,
+    total_seconds: f64,
     pub(super) median_seconds: f64,
 }
 
 pub(super) type Checks<'a> = std::collections::BTreeSet<&'a str>;
 
+impl FinishedJob {
+    pub(super) fn seconds(&self) -> f64 {
+        let seconds = (self.finished_at - self.started_at).as_seconds_f64().max(0.0);
+        assert!(seconds.is_finite());
+        seconds
+    }
+}
+
 impl CompletedRun {
+    pub(super) fn is_since(
+        &self,
+        checks: &Checks<'_>,
+        since: Option<time::OffsetDateTime>,
+    ) -> bool {
+        since.is_none_or(|since| {
+            self.jobs
+                .iter()
+                .any(|job| checks.contains(job.check_name.as_str()) && job.started_at >= since)
+        })
+    }
+
     pub(super) fn includes(&self, checks: &Checks<'_>) -> bool {
         self.jobs.iter().any(|job| checks.contains(job.check_name.as_str()))
     }
@@ -45,20 +67,51 @@ impl CompletedRun {
 }
 
 impl HoldSummary {
-    pub(super) fn of(runs: &[CompletedRun], checks: &Checks<'_>) -> Option<Self> {
-        let held: Vec<f64> =
-            runs.iter().filter(|run| run.includes(checks)).map(|run| run.held_by(checks)).collect();
+    pub(super) fn of(
+        runs: &[CompletedRun],
+        checks: &Checks<'_>,
+        since: Option<time::OffsetDateTime>,
+    ) -> Option<Self> {
+        let all_runs = runs.iter().filter(|run| run.includes(checks)).count();
+        let held: Vec<f64> = runs
+            .iter()
+            .filter(|run| run.includes(checks) && run.is_since(checks, since))
+            .map(|run| run.held_by(checks))
+            .collect();
+        assert!(held.len() <= all_runs);
         if held.is_empty() {
             return None;
         }
         let last: Vec<f64> = held.iter().copied().filter(|seconds| *seconds > 0.0).collect();
         assert!(last.len() <= held.len());
         Some(Self {
+            all_runs: u32::try_from(all_runs).unwrap_or(u32::MAX),
             runs: u32::try_from(held.len()).unwrap_or(u32::MAX),
             finished_last: u32::try_from(last.len()).unwrap_or(u32::MAX),
             total_seconds: last.iter().sum(),
             median_seconds: crate::performance::percentile(&last, 0.5).unwrap_or(0.0),
         })
+    }
+
+    pub(super) fn weekly_seconds(&self) -> f64 {
+        assert!(self.runs > 0);
+        self.total_seconds * f64::from(self.all_runs) / f64::from(self.runs)
+    }
+
+    pub(super) fn describe_estimate(&self, days: crate::insights::BaselineDays) -> String {
+        let delay = crate::insights::suggest::format_duration_brief(self.total_seconds);
+        let days = days.days();
+        if self.runs == self.all_runs {
+            return format!(
+                "The estimate adds up the {delay} by which this check alone delayed the runs of \
+                 the last {days} days."
+            );
+        }
+        format!(
+            "This check alone delayed the {} most recent runs by {delay}. The estimate projects \
+             that to all {} runs of the last {days} days.",
+            self.runs, self.all_runs
+        )
     }
 
     pub(super) fn describe(&self) -> String {
@@ -118,6 +171,7 @@ pub(super) fn completed_runs(
                         started_at,
                         finished_at,
                         cached: crate::performance::is_cached(job),
+                        passed: job.state == database::types::JobState::Succeeded,
                     })
                 })
                 .collect(),
@@ -129,8 +183,14 @@ pub(super) fn completed_runs(
 pub(super) fn queue_delays(
     jobs: &[database::queries::performance::PerformanceJob],
     since: time::OffsetDateTime,
-) -> Vec<f64> {
-    finished_runs(jobs, since).values().filter_map(|jobs| queue_delay_seconds(jobs)).collect()
+) -> Vec<crate::insights::suggest::shifts::Sample> {
+    finished_runs(jobs, since)
+        .values()
+        .filter_map(|jobs| {
+            let created_at = jobs.iter().map(|job| job.created_at).min()?;
+            Some((created_at, queue_delay_seconds(jobs)?))
+        })
+        .collect()
 }
 
 struct ReplayedJob<'a> {
@@ -231,6 +291,10 @@ mod tests {
         }
     }
 
+    fn delays(jobs: &[database::queries::performance::PerformanceJob]) -> Vec<f64> {
+        super::queue_delays(jobs, at(0)).into_iter().map(|(_, seconds)| seconds).collect()
+    }
+
     fn held(jobs: &[database::queries::performance::PerformanceJob], checks: &[&str]) -> f64 {
         let runs = super::completed_runs(jobs, at(0));
         assert_eq!(runs.len(), 1);
@@ -266,7 +330,7 @@ mod tests {
         cancelled.run_state = database::types::RunState::Cancelled;
         for jobs in [[running], [cancelled], [job(1, "image", &[], (-5, 10, 640))]] {
             assert_eq!(super::completed_runs(&jobs, at(0)), Vec::new());
-            assert_eq!(super::queue_delays(&jobs, at(0)), Vec::<f64>::new());
+            assert_eq!(delays(&jobs), Vec::<f64>::new());
         }
     }
 
@@ -275,15 +339,15 @@ mod tests {
         let jobs: Vec<_> = (1..=14)
             .map(|id| job(id, &format!("check-{id}"), &[], (0, 600, 600 + 10 * id)))
             .collect();
-        assert_eq!(super::queue_delays(&jobs, at(0)), [600.0]);
+        assert_eq!(delays(&jobs), [600.0]);
     }
 
     #[test]
     fn a_wait_that_another_job_hides_does_not_delay_the_run() {
         let hidden = [job(1, "lint", &[], (0, 100, 110)), job(2, "tests", &[], (0, 0, 600))];
-        assert_eq!(super::queue_delays(&hidden, at(0)), [0.0]);
+        assert_eq!(delays(&hidden), [0.0]);
         let partly = [job(1, "lint", &[], (0, 580, 620)), job(2, "tests", &[], (0, 0, 600))];
-        assert_eq!(super::queue_delays(&partly, at(0)), [20.0]);
+        assert_eq!(delays(&partly), [20.0]);
     }
 
     #[test]
@@ -294,15 +358,15 @@ mod tests {
             job(3, "deploy", &["build"], (99, 349, 359)),
             job(4, "lint", &[], (99, 99, 109)),
         ];
-        assert_eq!(super::queue_delays(&chain, at(0)), [60.0 + 120.0 + 30.0]);
+        assert_eq!(delays(&chain), [60.0 + 120.0 + 30.0]);
     }
 
     #[test]
     fn retries_and_unknown_dependencies_add_no_queue_delay() {
         let mut retried = job(1, "build", &[], (0, 500, 600));
         retried.attempt = database::types::NonNegativeSmallint::try_from(2).unwrap();
-        assert_eq!(super::queue_delays(&[retried], at(0)), [0.0]);
+        assert_eq!(delays(&[retried]), [0.0]);
         let orphan = job(1, "deploy", &["build"], (0, 500, 600));
-        assert_eq!(super::queue_delays(&[orphan], at(0)), [0.0]);
+        assert_eq!(delays(&[orphan]), [0.0]);
     }
 }

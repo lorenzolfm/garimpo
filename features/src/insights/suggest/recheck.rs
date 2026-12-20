@@ -1,5 +1,7 @@
 const REMOVED: &str = "The project's latest complete runs no longer include this check.";
 const UNCONFIRMED: &str = "Recent runs no longer confirm this suggestion.";
+const FASTER: &str =
+    "The check got clearly faster, and its recent runs no longer confirm this suggestion.";
 const SHARED_REPLACED: &str = "The insight about a shared derivation now covers this check.";
 const FLEET_REPLACED: &str = "The fleet queue insight now covers shared worker capacity.";
 
@@ -10,8 +12,13 @@ pub(super) fn recent_period(
     end: time::OffsetDateTime,
     days: crate::insights::BaselineDays,
 ) -> String {
-    let start = end - time::Duration::days(i64::from(days.days()));
-    format!("{} to {}", start.date(), end.date())
+    period_between(end - time::Duration::days(i64::from(days.days())), end)
+}
+
+pub(super) fn period_between(start: time::OffsetDateTime, end: time::OffsetDateTime) -> String {
+    assert!(start <= end);
+    let utc = time::UtcOffset::UTC;
+    format!("{} to {}", start.to_offset(utc).date(), end.to_offset(utc).date())
 }
 
 fn unless_too_few(
@@ -32,7 +39,7 @@ fn unless_too_few(
              to check this card."
         ));
     }
-    database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED)
+    database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED.into())
 }
 
 pub(super) fn judge_check(
@@ -51,17 +58,17 @@ pub(super) fn judge_check(
         return database::queries::insights::RecheckVerdict::Confirmed;
     }
     let Some(check) = card.scope_value.as_deref() else {
-        return database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED);
+        return database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED.into());
     };
     if inputs.is_removed(check) {
-        return database::queries::insights::RecheckVerdict::Expire(REMOVED);
+        return database::queries::insights::RecheckVerdict::Expire(REMOVED.into());
     }
     if kind == crate::insights::suggest::CheckCard::SlowestCheck
         && let Some((name, _)) = findings.shared_by(check)
         && confirmed
             .contains(&crate::insights::suggest::CheckCard::SharedDerivation.fingerprint(name))
     {
-        return database::queries::insights::RecheckVerdict::Expire(SHARED_REPLACED);
+        return database::queries::insights::RecheckVerdict::Expire(SHARED_REPLACED.into());
     }
     let (samples, noun, from_logs) = match kind {
         crate::insights::suggest::CheckCard::SlowestCheck
@@ -79,6 +86,19 @@ pub(super) fn judge_check(
             (inputs.successful_runs.get(check).copied(), "uncached successful runs", true)
         },
     };
+    let settled =
+        inputs.flaky_checks.iter().find(|flaky| flaky.check_name == check && flaky.has_settled());
+    if kind == crate::insights::suggest::CheckCard::FlakyCheck
+        && let Some(flaky) = settled
+    {
+        return database::queries::insights::RecheckVerdict::Expire(
+            format!(
+                "The check passed on {} commits since it last flaked, too many for luck.",
+                flaky.passes_since_flake
+            )
+            .into(),
+        );
+    }
     let verdict = unless_too_few(samples.unwrap_or(0), noun, inputs.recent_days);
     let expires = matches!(verdict, database::queries::insights::RecheckVerdict::Expire(_));
     if from_logs && expires && !inputs.scanned_checks.contains(check) {
@@ -87,6 +107,13 @@ pub(super) fn judge_check(
              reads up to {} checks per project.",
             crate::insights::suggest::CARGO_SCAN_CHECKS_MAX
         ));
+    }
+    if expires
+        && kind != crate::insights::suggest::CheckCard::FlakyCheck
+        && crate::insights::suggest::shifts::Shift::of_check(inputs, check)
+            .is_some_and(|shift| shift.is_faster())
+    {
+        return database::queries::insights::RecheckVerdict::Expire(FASTER.into());
     }
     verdict
 }
@@ -101,7 +128,7 @@ pub(super) fn judge_queue(
         return database::queries::insights::RecheckVerdict::Confirmed;
     }
     if !confirmed.is_empty() {
-        return database::queries::insights::RecheckVerdict::Expire(FLEET_REPLACED);
+        return database::queries::insights::RecheckVerdict::Expire(FLEET_REPLACED.into());
     }
     unless_too_few(runs, "runs", days)
 }

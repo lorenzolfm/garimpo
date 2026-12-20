@@ -10,6 +10,9 @@ can overstate savings.
 The queue, slow-check, shared-derivation and cache cards all count how much later runs finished,
 so their order compares the same thing. See [Time that a check costs](#time-that-a-check-costs).
 
+When the duration of a check or the queue delay changed clearly within those 7 days, the estimate
+uses only the runs since the change. See [Recent changes](#recent-changes).
+
 The evidence names the dates that its numbers cover. The metric beside it is the value that
 the card was raised on, with its own dates, and follow-up compares against it.
 
@@ -32,7 +35,8 @@ the card was raised on, with its own dates, and follow-up compares against it.
   at least 5%. The estimate charges one median uncached duration per flaky commit, the time of one
   rerun. The failure and the pass must share the check, head commit, event and base commit,
   because a run with another event or base can do different work. Earlier attempts of a run
-  count too, from the release that began keeping their outcomes.
+  count too, from the release that began keeping their outcomes. The card goes away before the
+  flakes leave the 7 days when the check [stopped flaking](#checks-that-stopped-flaking).
 - **Cargo cache misses** require five distinct runs whose commands together rebuilt at least
   five external crates after restoring artifacts. See [Cargo cache misses](#cargo-cache-misses).
   Follow-up compares whole-job p95 with the original whole-job p95.
@@ -51,6 +55,46 @@ another check finished at the same time or later. Only runs that passed or faile
 A job counts as cached when its Nix output existed at evaluation, or when a successful Nix build
 ended within one second because another job had already built the output. The typical duration
 leaves cached jobs out. The follow-up metric is still the p95 over all jobs of the check.
+
+## Recent changes
+
+A fix or a regression makes the earlier runs of the period misleading. For each check, the sweep
+orders the durations of its passed, uncached runs by start time and looks for the point that best
+separates slower runs from faster ones. The point counts as a change when all of these hold:
+
+- At least five runs came before it and at least eight after it. Two or three fast runs among slow
+  ones change nothing.
+- The medians before and after it differ by at least 30 seconds, and the higher one is at least
+  1.5 times the lower one.
+- Comparing every earlier run with every later run, the pairs that moved in the same direction
+  outnumber the others by at least 70% of all pairs. A few slow runs from branches without the fix
+  do not hide it.
+
+After a change, the sweep looks for another one in the runs that followed, and uses the latest.
+When it finds none, it looks again in the newer half of the runs, so a check that was slow for a
+while and is fast again counts as changed.
+
+The slow-check, shared-derivation and cache cards then take their typical duration and p95 from the
+runs since the change. The estimate averages the cost of those runs and projects it over all the
+runs of the period. The card shows both medians and when the change happened, and its baseline
+starts there. A shared derivation card follows the slowest of its checks. The sampled logs are
+always newer than the change, because the sweep reads at most eight per check.
+
+A check that got faster loses its card when the recent estimate is under ten minutes per week, and
+a check that just became slow gets one without waiting for its median over 7 days to rise.
+
+The queue card applies the same rules to the delay of each run across the fleet, and needs the
+change to be at least one day old, so a quiet or busy evening does not count.
+
+## Checks that stopped flaking
+
+After a fix, the sweep counts the commits on which the check ran and passed since its last flake.
+Cached passes do not count, because nothing ran. When the check would have passed that often by
+luck with less than 5% probability, it raises no card, and an open card expires with that number.
+
+The probability allows for how few commits the earlier rate comes from. A check that flaked on 4 of
+20 commits needs 16 passes in a row, and one that flaked on 10 of 200 needs 62. A single flake among
+20 commits says little about the rate, so it needs 72. A new flake starts the count again.
 
 ## Shared derivations
 
@@ -144,7 +188,8 @@ while GitHub creates the issue. A failed request releases the reservation.
 
 Each applicable sweep checks every unfiled CI suggestion again:
 
-- It expires when at least five recent samples no longer confirm it.
+- It expires when at least five recent samples no longer confirm it. The reason says so when the
+  check got clearly faster.
 - It stays open with a note when the last 7 days have fewer than five samples. Its evidence
   keeps the numbers and dates from the last sweep that confirmed it. No new card is raised
   from so few samples. A Cargo cache or shared derivation card also stays open when the sweep did
@@ -157,6 +202,20 @@ Crash-rate and no-work cards for fuzz targets follow their own rules. They expir
 finished runs no longer confirm them, and stay open with a note when fewer than three finished runs
 remain to check. A crash-rate card also expires when none of the remaining runs crashed.
 
+A card that was filed as a GitHub issue follows the same rules, but it is **resolved** instead of
+expired. It leaves the list when recent runs no longer confirm the problem, and records when and
+why. The state of the issue does not matter, because a fix often merges without closing it. Garimpo
+does not close the issue or comment on it.
+
+Resolving does not end follow-up. After the issue closes, a resolved card still moves through
+tracking to improved, no change or worse, and the result still counts for the ranking. When the
+problem comes back before that result, the card returns to the list. After it, a new card links to
+the old one.
+
+A card without a sweep rule, such as a manual or mutation card, is resolved when follow-up finds
+that its metric improved. It returns when the weekly check finds that the metric got worse. The
+performance page keeps showing resolved cards, so its charts still mark the changes.
+
 A complete run passed or failed after its evaluation succeeded, so it lists every check. The
 sweep looks back at least 30 days. For each trigger event it takes the latest complete run on
 the default branch and on the three other refs that ran most recently. A check counts as
@@ -164,6 +223,6 @@ removed only when none of those runs has it, so one pull request that deletes a 
 hide it while other refs still run it. Without a complete run, no check counts as removed. Fuzz
 and mutation batch jobs never count as removed because their runs list only scheduled targets.
 
-**Show dismissed and expired** includes the reason and the original evidence. A recurrence
+**Show resolved, expired and dismissed** includes the reason and the original evidence. A recurrence
 links to the previous occurrence. Explicit dismissal keeps suppressing the same problem.
-Manual insights and suggestions linked to GitHub issues retain their existing lifecycle.
+Manual insights and suggestions linked to GitHub issues never expire, but they can be resolved.

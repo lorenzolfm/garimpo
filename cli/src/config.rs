@@ -1,12 +1,13 @@
 const TOKEN_BYTES_MAX: usize = 4096;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct EnvVars {
     pub server: Option<String>,
     pub token: Option<String>,
     pub profile: Option<String>,
     pub config: Option<std::path::PathBuf>,
     pub xdg_config_home: Option<std::path::PathBuf>,
+    pub ca_file: Option<std::path::PathBuf>,
     pub home: Option<std::path::PathBuf>,
     pub user: Option<String>,
 }
@@ -20,6 +21,7 @@ impl EnvVars {
             profile: read_env_non_empty("GARIMPO_PROFILE"),
             config: read_env_path("GARIMPO_CONFIG"),
             xdg_config_home: read_env_path("XDG_CONFIG_HOME"),
+            ca_file: read_env_path("SSL_CERT_FILE"),
             home: read_env_path("HOME"),
             user: read_env_non_empty("USER"),
         }
@@ -45,7 +47,7 @@ fn read_env_path(name: &str) -> Option<std::path::PathBuf> {
     if value.is_empty() { None } else { Some(std::path::PathBuf::from(value)) }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConfigFile {
     pub default_profile: Option<String>,
@@ -56,7 +58,7 @@ pub struct ConfigFile {
     pub profiles: std::collections::BTreeMap<String, ProfileConfig>,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileConfig {
     pub server: Option<String>,
@@ -66,7 +68,8 @@ pub struct ProfileConfig {
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedConnection {
-    pub server: String,
+    pub server: tonic::codegen::http::Uri,
+    pub ca_file: Option<std::path::PathBuf>,
     pub bearer_token: Option<String>,
 }
 
@@ -74,6 +77,7 @@ impl std::fmt::Debug for ResolvedConnection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedConnection")
             .field("server", &self.server)
+            .field("ca_file", &self.ca_file)
             .field("has_bearer_token", &self.bearer_token.is_some())
             .finish()
     }
@@ -82,11 +86,11 @@ impl std::fmt::Debug for ResolvedConnection {
 #[derive(Debug)]
 pub enum ConfigError {
     ReadConfig(std::path::PathBuf, std::io::Error),
-    ParseConfig(std::path::PathBuf, toml::de::Error),
+    ParseConfig(std::path::PathBuf),
     UnknownProfile { profile: String, path: std::path::PathBuf },
     ProfileWithoutConfig(String),
     MissingServer,
-    InvalidServerUrl(String),
+    InvalidServerUrl,
     ReadTokenFile(std::path::PathBuf, std::io::Error),
     InvalidToken(String),
 }
@@ -97,8 +101,8 @@ impl std::fmt::Display for ConfigError {
             Self::ReadConfig(path, error) => {
                 write!(f, "failed to read config file {}: {error}", path.display())
             },
-            Self::ParseConfig(path, error) => {
-                write!(f, "failed to parse config file {}: {error}", path.display())
+            Self::ParseConfig(path) => {
+                write!(f, "failed to parse config file {}", path.display())
             },
             Self::UnknownProfile { profile, path } => {
                 write!(f, "profile {profile:?} not found in {}", path.display())
@@ -114,8 +118,8 @@ impl std::fmt::Display for ConfigError {
                 "missing remote server URL; pass --server <url>, set GARIMPO_SERVER, \
                  or configure a server in ~/.config/garimpo/cli.toml",
             ),
-            Self::InvalidServerUrl(url) => {
-                write!(f, "invalid server URL {url:?}; expected http:// or https:// URL")
+            Self::InvalidServerUrl => {
+                write!(f, "expected an HTTP or HTTPS origin without credentials, path or query")
             },
             Self::ReadTokenFile(path, error) => {
                 write!(f, "failed to read token file {}: {error}", path.display())
@@ -135,10 +139,13 @@ impl std::error::Error for ConfigError {}
 
 #[must_use]
 pub fn default_config_path(env: &EnvVars) -> Option<std::path::PathBuf> {
-    if let Some(xdg) = env.xdg_config_home.as_ref() {
+    if let Some(xdg) = env.xdg_config_home.as_ref().filter(|path| path.is_absolute()) {
         return Some(xdg.join("garimpo").join("cli.toml"));
     }
-    env.home.as_ref().map(|home| home.join(".config").join("garimpo").join("cli.toml"))
+    env.home
+        .as_ref()
+        .filter(|path| path.is_absolute())
+        .map(|home| home.join(".config").join("garimpo").join("cli.toml"))
 }
 
 pub fn resolve_connection(
@@ -152,8 +159,16 @@ pub fn resolve_connection(
             Some((path, parsed))
         },
         None => match default_config_path(env) {
-            Some(path) if path.exists() => Some((path.clone(), load_config_file(&path)?)),
-            _ => None,
+            Some(path) => match load_config_file(&path) {
+                Ok(config) => Some((path, config)),
+                Err(ConfigError::ReadConfig(_, error))
+                    if error.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    None
+                },
+                Err(error) => return Err(error),
+            },
+            None => None,
         },
     };
 
@@ -192,24 +207,44 @@ pub fn resolve_connection(
         .ok_or(ConfigError::MissingServer)?;
 
     let server = validate_server_url(&server)?;
-    let bearer_token = resolve_token(global, env, selected_profile, config_ref)?;
+    let bearer_token = resolve_token(global, env, selected_profile, config_ref, &server)?;
 
-    Ok(ResolvedConnection { server, bearer_token })
+    Ok(ResolvedConnection { server, bearer_token, ca_file: env.ca_file.clone() })
 }
 
 fn load_config_file(path: &std::path::Path) -> Result<ConfigFile, ConfigError> {
-    let content = std::fs::read_to_string(path)
+    let content = read_text(path, 1024 * 1024)
         .map_err(|error| ConfigError::ReadConfig(path.to_path_buf(), error))?;
-    toml::from_str(&content).map_err(|error| ConfigError::ParseConfig(path.to_path_buf(), error))
+    toml::from_str(&content).map_err(|_| ConfigError::ParseConfig(path.to_path_buf()))
 }
 
-fn validate_server_url(raw: &str) -> Result<String, ConfigError> {
-    let trimmed = raw.trim();
-    let has_scheme = trimmed.starts_with("http://") || trimmed.starts_with("https://");
-    if !has_scheme || trimmed.len() <= "http://".len() {
-        return Err(ConfigError::InvalidServerUrl(raw.to_owned()));
+fn validate_server_url(raw: &str) -> Result<tonic::codegen::http::Uri, ConfigError> {
+    let raw = raw.trim();
+    let uri =
+        raw.parse::<tonic::codegen::http::Uri>().map_err(|_| ConfigError::InvalidServerUrl)?;
+    if !matches!(uri.scheme_str(), Some("http" | "https"))
+        || uri.host().is_none_or(str::is_empty)
+        || raw.contains(['@', '#'])
+        || uri.path() != "/"
+        || uri.query().is_some()
+    {
+        return Err(ConfigError::InvalidServerUrl);
     }
-    Ok(trimmed.to_owned())
+    Ok(uri)
+}
+
+pub(crate) fn read_text(path: &std::path::Path, limit: u32) -> std::io::Result<String> {
+    use std::io::Read as _;
+
+    let mut text = String::new();
+    std::fs::File::open(path)?.take(u64::from(limit) + 1).read_to_string(&mut text)?;
+    if text.len() > usize::try_from(limit).unwrap_or(usize::MAX) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {limit} bytes"),
+        ));
+    }
+    Ok(text)
 }
 
 fn resolve_token(
@@ -217,14 +252,21 @@ fn resolve_token(
     env: &EnvVars,
     profile: Option<&ProfileConfig>,
     config: Option<&ConfigFile>,
+    server: &tonic::codegen::http::Uri,
 ) -> Result<Option<String>, ConfigError> {
     if let Some(path) = global.token_file.as_ref() {
         return read_token_file(path).map(Some);
     }
-    if let Some(raw) = env.token.as_ref() {
+    let matches_server = |url: &str| validate_server_url(url).as_ref().ok() == Some(server);
+    if let Some(raw) = env.token.as_ref()
+        && env.server.as_deref().is_none_or(matches_server)
+    {
         return validate_token(raw, "GARIMPO_TOKEN").map(Some);
     }
-    if let Some(profile) = profile {
+    let root_server = config.and_then(|root| root.server.as_deref());
+    if let Some(profile) = profile
+        && profile.server.as_deref().or(root_server).is_some_and(matches_server)
+    {
         if let Some(path) = profile.token_file.as_ref() {
             return read_token_file(path).map(Some);
         }
@@ -232,7 +274,9 @@ fn resolve_token(
             return validate_token(raw, "profile token").map(Some);
         }
     }
-    if let Some(config) = config {
+    if let Some(config) = config
+        && root_server.is_some_and(matches_server)
+    {
         if let Some(path) = config.token_file.as_ref() {
             return read_token_file(path).map(Some);
         }
@@ -244,7 +288,7 @@ fn resolve_token(
 }
 
 fn read_token_file(path: &std::path::Path) -> Result<String, ConfigError> {
-    let content = std::fs::read_to_string(path)
+    let content = read_text(path, 4096 + 2)
         .map_err(|error| ConfigError::ReadTokenFile(path.to_path_buf(), error))?;
     validate_token(&content, &path.display().to_string())
 }
@@ -297,6 +341,21 @@ mod tests {
         assert_eq!(resolved.server, "http://prod:50051");
         assert_eq!(resolved.bearer_token.as_deref(), Some("prod-token"));
 
+        let staging = crate::args::GlobalOptions {
+            profile: Some("staging".to_owned()),
+            ..crate::args::GlobalOptions::default()
+        };
+        let resolved = crate::config::resolve_connection(&staging, &env).unwrap();
+        assert_eq!(resolved.server, "http://staging:50051");
+        assert!(resolved.bearer_token.is_none());
+
+        let other = crate::args::GlobalOptions {
+            server: Some("http://other:50051".to_owned()),
+            ..crate::args::GlobalOptions::default()
+        };
+        let resolved = crate::config::resolve_connection(&other, &env).unwrap();
+        assert!(resolved.bearer_token.is_none());
+
         let env_override = crate::config::EnvVars {
             server: Some("http://env:50051".to_owned()),
             token: Some("env-token".to_owned()),
@@ -311,6 +370,9 @@ mod tests {
         .unwrap();
         assert_eq!(resolved_env.server, "http://env:50051");
         assert_eq!(resolved_env.bearer_token.as_deref(), Some("env-token"));
+
+        let resolved = crate::config::resolve_connection(&other, &env_override).unwrap();
+        assert!(resolved.bearer_token.is_none());
 
         let cli_override = crate::args::GlobalOptions {
             server: Some("http://cli:50051".to_owned()),
@@ -338,5 +400,30 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, crate::config::ConfigError::UnknownProfile { .. }));
         drop(std::fs::remove_file(&config_path));
+    }
+
+    #[test]
+    fn only_accepts_server_origins_and_keeps_secrets_out_of_errors() {
+        for raw in ["https://", "http://user:secret@host", "https://host/path", "http://host?q"] {
+            let error = super::validate_server_url(raw).unwrap_err();
+            assert!(!error.to_string().contains("secret"));
+        }
+        assert!(super::validate_server_url("https://host:443/").is_ok());
+        let path = temp_path("invalid.toml");
+        std::fs::write(&path, "token = 'secret' invalid").unwrap();
+        let error = super::load_config_file(&path).err().unwrap();
+        assert!(!error.to_string().contains("secret"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn token_file_has_a_hard_limit_including_line_ending() {
+        let path = temp_path("bounded-token");
+        let token = "x".repeat(super::TOKEN_BYTES_MAX);
+        std::fs::write(&path, format!("{token}\r\n")).unwrap();
+        assert_eq!(super::read_token_file(&path).unwrap(), token);
+        std::fs::write(&path, format!("{token}   ")).unwrap();
+        assert!(super::read_token_file(&path).is_err());
+        std::fs::remove_file(path).unwrap();
     }
 }

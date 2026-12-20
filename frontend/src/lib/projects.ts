@@ -4,6 +4,85 @@ export const GITHUB_APP_SETTINGS_URL = "https://github.com/settings/installation
 export const DEFAULT_BRANCH_PROJECTS_MAX = 200;
 export const DEFAULT_BRANCH_RUNS_MAX = 250;
 
+export type StarterCiTemplateId = "nix" | "rust" | "node" | "minimal";
+
+export type StarterCiTemplate = {
+  readonly id: StarterCiTemplateId;
+  readonly label: string;
+  readonly summary: string;
+  readonly ciToml: string;
+  readonly initCommand: string;
+};
+
+export const STARTER_CI_TEMPLATES: readonly StarterCiTemplate[] = [
+  {
+    id: "nix",
+    label: "Nix",
+    summary: "Evaluate flake checks on x86_64-linux.",
+    ciToml: '[nix]\nenabled = true\nsystems = ["x86_64-linux"]\n',
+    initCommand: "garimpo-worker init --template nix",
+  },
+  {
+    id: "rust",
+    label: "Rust",
+    summary: "Run cargo check and cargo test without a Nix flake.",
+    ciToml:
+      "[nix]\n" +
+      "enabled = false\n\n" +
+      "[[steps]]\n" +
+      'name = "check"\n' +
+      'command = ["cargo", "check", "--workspace", "--all-targets"]\n\n' +
+      "[[steps]]\n" +
+      'name = "test"\n' +
+      'needs = ["check"]\n' +
+      'command = ["cargo", "test", "--workspace"]\n',
+    initCommand: "garimpo-worker init --template rust",
+  },
+  {
+    id: "node",
+    label: "Node",
+    summary: "Install dependencies and run npm test without a Nix flake.",
+    ciToml:
+      "[nix]\n" +
+      "enabled = false\n\n" +
+      "[[steps]]\n" +
+      'name = "test"\n' +
+      'command = "npm ci && npm test"\n',
+    initCommand: "garimpo-worker init --template node",
+  },
+  {
+    id: "minimal",
+    label: "Minimal",
+    summary: "Start with one placeholder step and customize commands.",
+    ciToml:
+      "[nix]\n" +
+      "enabled = false\n\n" +
+      "[[steps]]\n" +
+      'name = "check"\n' +
+      'command = ["echo", "replace with your CI check command"]\n',
+    initCommand: "garimpo-worker init --template minimal",
+  },
+];
+
+const STARTER_CI_COPY_PREFIX = "starter-ci:";
+const STARTER_INIT_CMD_COPY_PREFIX = "starter-init-cmd:";
+
+export function starterCiTemplate(id: StarterCiTemplateId): StarterCiTemplate {
+  const found = STARTER_CI_TEMPLATES.find((template) => template.id === id);
+  if (found === undefined) {
+    throw new Error(`Invariant violation: unknown starter CI template ${String(id)}`);
+  }
+  return found;
+}
+
+export function starterCiCopyKey(id: StarterCiTemplateId): string {
+  return `${STARTER_CI_COPY_PREFIX}${starterCiTemplate(id).id}`;
+}
+
+export function starterInitCommandCopyKey(id: StarterCiTemplateId): string {
+  return `${STARTER_INIT_CMD_COPY_PREFIX}${starterCiTemplate(id).id}`;
+}
+
 export type DefaultBranchRunSummary = {
   readonly id: string;
   readonly state: string;
@@ -452,37 +531,46 @@ export function createCopyController(options: CopyControllerOptions = {}): CopyC
   };
 }
 
-export function copyButtonLabel(state: CopyFeedback, repository: string): string {
+export function copyButtonLabel(
+  state: CopyFeedback,
+  repository: string,
+  idleLabel = "Copy TOML",
+): string {
   assertNonEmptyString(repository, "repository");
+  assertNonEmptyString(idleLabel, "idleLabel");
   switch (state.kind) {
     case "idle":
-      return "Copy TOML";
+      return idleLabel;
     case "copied":
       assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? "Copied" : "Copy TOML";
+      return state.repository === repository ? "Copied" : idleLabel;
     case "failed":
       assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository ? "Copy failed" : "Copy TOML";
+      return state.repository === repository ? "Copy failed" : idleLabel;
     default:
       return assertNever(state);
   }
 }
 
-export function copyButtonAriaLabel(state: CopyFeedback, repository: string): string {
+export function copyButtonAriaLabel(
+  state: CopyFeedback,
+  repository: string,
+  subject?: string,
+): string {
   assertNonEmptyString(repository, "repository");
+  const target = subject ?? `TOML snippet for ${repository}`;
+  assertNonEmptyString(target, "subject");
   switch (state.kind) {
     case "idle":
-      return `Copy TOML snippet for ${repository}`;
+      return `Copy ${target}`;
     case "copied":
       assertNonEmptyString(state.repository, "state.repository");
-      return state.repository === repository
-        ? `Copied TOML snippet for ${repository}`
-        : `Copy TOML snippet for ${repository}`;
+      return state.repository === repository ? `Copied ${target}` : `Copy ${target}`;
     case "failed":
       assertNonEmptyString(state.repository, "state.repository");
       return state.repository === repository
-        ? `Copy failed for ${repository}`
-        : `Copy TOML snippet for ${repository}`;
+        ? `Copy failed for ${subject ?? repository}`
+        : `Copy ${target}`;
     default:
       return assertNever(state);
   }
@@ -514,16 +602,28 @@ export function copyButtonVariant(
   }
 }
 
+function copyAnnouncementSubject(repository: string): string {
+  if (repository.startsWith(STARTER_CI_COPY_PREFIX)) {
+    const preset = repository.slice(STARTER_CI_COPY_PREFIX.length);
+    return `starter ci.toml (${preset})`;
+  }
+  if (repository.startsWith(STARTER_INIT_CMD_COPY_PREFIX)) {
+    const preset = repository.slice(STARTER_INIT_CMD_COPY_PREFIX.length);
+    return `garimpo-worker init command (${preset})`;
+  }
+  return `projects.toml snippet for ${repository}`;
+}
+
 export function copyAnnouncement(state: CopyFeedback): string {
   switch (state.kind) {
     case "idle":
       return "";
     case "copied":
       assertNonEmptyString(state.repository, "state.repository");
-      return `Copied projects.toml snippet for ${state.repository}.`;
+      return `Copied ${copyAnnouncementSubject(state.repository)}.`;
     case "failed":
       assertNonEmptyString(state.repository, "state.repository");
-      return `Unable to copy projects.toml snippet for ${state.repository}.`;
+      return `Unable to copy ${copyAnnouncementSubject(state.repository)}.`;
     default:
       return assertNever(state);
   }

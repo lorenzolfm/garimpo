@@ -261,6 +261,7 @@ describe("display-label and permission-label catalog", () => {
     assert.equal(labels.jobStateLabel("timed_out"), "Timed out");
     assert.equal(labels.jobStateLabel("worker_lost"), "Worker lost");
     assert.equal(labels.jobStateLabel("preempted"), "Preempted");
+    assert.equal(labels.jobStateLabel("skipped"), "Skipped");
     assert.equal(labels.runTriggerLabel("pull_request"), "Pull request");
     assert.equal(labels.runCancelReasonLabel("user_requested"), "User requested");
     assert.equal(labels.workerOsLabel("darwin"), "macOS");

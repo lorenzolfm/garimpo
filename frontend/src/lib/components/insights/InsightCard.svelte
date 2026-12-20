@@ -3,6 +3,8 @@
   import { Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import {
     canDismissStage,
+    formatResolution,
+    insightStatus,
     canHandoffStage,
     defaultOptionIndex,
     effortLabel,
@@ -15,8 +17,6 @@
     signalKindLabel,
     signalKindTone,
     stitchStage,
-    stitchStageLabel,
-    stitchStageTone,
     type InsightsProjectOption,
     type StitchInsightView,
   } from "$lib/insights";
@@ -63,6 +63,8 @@
   const affected = $derived(insight.evidence.affectedProjects ?? []);
   const fleet = $derived(affected.length > 0);
   const stage = $derived(stitchStage(insight));
+  const status = $derived(insightStatus(insight));
+  const resolution = $derived(formatResolution(insight));
   const baselinePeriod = $derived(formatBaselinePeriod(insight));
   const reflectSummary = $derived(formatReflectSummary(insight));
   const evidenceLink = $derived(
@@ -124,12 +126,7 @@
           size="sm"
           live={false}
         />
-        <StatusBadge
-          tone={stitchStageTone(stage)}
-          label={insight.expiryReason ? "Expired" : stitchStageLabel(stage)}
-          size="sm"
-          live={false}
-        />
+        <StatusBadge tone={status.tone} label={status.label} size="sm" live={false} />
         {#if insight.recheckNote}
           <StatusBadge tone="neutral" label="Not rechecked" size="sm" live={false} />
         {/if}
@@ -162,6 +159,9 @@
 
       {#if insight.expiryReason}
         <p class="text-sm text-fg-secondary">{insight.expiryReason}</p>
+      {/if}
+      {#if resolution}
+        <p class="text-sm text-fg-secondary">{resolution}</p>
       {/if}
       {#if insight.recheckNote}
         <p class="text-sm text-fg-secondary">{insight.recheckNote}</p>

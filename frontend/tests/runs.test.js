@@ -91,7 +91,7 @@ describe("runs helpers", () => {
     for (const state of ["failed", "cancelled", "timed_out", "worker_lost"]) {
       assert.equal(runsLib.isRerunnableJob(state), true, `${state} should be rerunnable`);
     }
-    for (const state of ["queued", "leased", "running", "succeeded"]) {
+    for (const state of ["queued", "leased", "running", "succeeded", "skipped"]) {
       assert.equal(runsLib.isRerunnableJob(state), false, `${state} should not be rerunnable`);
     }
   });

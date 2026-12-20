@@ -164,7 +164,7 @@ impl TriggerEventFilter {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerKind {
+enum TriggerKind {
     Manual,
     Push,
     PullRequest,
@@ -266,9 +266,7 @@ pub struct TriggerRunArgs {
     pub ref_name: String,
     pub head_sha: String,
     pub actor: Option<String>,
-    pub event: TriggerKind,
-    pub base_sha: Option<String>,
-    pub pr_number: Option<u32>,
+    pub trigger: crate::proto::trigger_run_request::Trigger,
     pub jobs_file: Option<std::path::PathBuf>,
 }
 
@@ -412,7 +410,7 @@ fn take_value(
         return Ok(value.to_owned());
     }
     match iter.next() {
-        Some(value) if !value.is_empty() => Ok(value),
+        Some(value) if !value.is_empty() && !value.starts_with('-') => Ok(value),
         _ => Err(UsageError::MissingOptionValue(option)),
     }
 }
@@ -728,7 +726,14 @@ fn parse_run_trigger(
             },
             "--pr-number" => {
                 let val = take_value("--pr-number", inline, iter)?;
-                pr_number = Some(parse_positive_u32("--pr-number", &val)?);
+                let number = parse_positive_u32("--pr-number", &val)?;
+                if i32::try_from(number).is_err() {
+                    return Err(UsageError::InvalidOptionValue {
+                        option: "--pr-number",
+                        value: val,
+                    });
+                }
+                pr_number = Some(number);
             },
             "--jobs-file" => {
                 jobs_file =
@@ -747,14 +752,29 @@ fn parse_run_trigger(
     let Some(head_sha) = head_sha else {
         return Err(UsageError::MissingOption("--sha"));
     };
-    if event == TriggerKind::PullRequest {
-        if pr_number.is_none() {
-            return Err(UsageError::MissingOption("--pr-number"));
-        }
-        if base_sha.is_none() {
-            return Err(UsageError::MissingOption("--base-sha"));
-        }
+    if event != TriggerKind::PullRequest && pr_number.is_some() {
+        return Err(UsageError::ConflictingOptions("--pr-number requires --event pull_request"));
     }
+    let trigger =
+        match event {
+            TriggerKind::Manual => crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha },
+            ),
+            TriggerKind::Push => {
+                crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
+                    base_sha,
+                })
+            },
+            TriggerKind::Schedule => crate::proto::trigger_run_request::Trigger::Schedule(
+                crate::proto::ScheduleTriggerInput { base_sha },
+            ),
+            TriggerKind::PullRequest => crate::proto::trigger_run_request::Trigger::PullRequest(
+                crate::proto::PullRequestTriggerInput {
+                    pr_number: pr_number.ok_or(UsageError::MissingOption("--pr-number"))?,
+                    base_sha: base_sha.ok_or(UsageError::MissingOption("--base-sha"))?,
+                },
+            ),
+        };
 
     Ok(Command::Run {
         global,
@@ -763,9 +783,7 @@ fn parse_run_trigger(
             ref_name,
             head_sha,
             actor,
-            event,
-            base_sha,
-            pr_number,
+            trigger,
             jobs_file,
         })),
     })
@@ -941,5 +959,30 @@ mod tests {
         ])
         .unwrap_err();
         assert!(matches!(err, crate::args::UsageError::MissingOption("--pr-number")));
+    }
+
+    #[test]
+    fn rejects_misplaced_pr_numbers_and_missing_flag_values() {
+        let trigger = [
+            "run",
+            "trigger",
+            "--project-id",
+            "7",
+            "--ref",
+            "main",
+            "--sha",
+            "0123456789abcdef0123456789abcdef01234567",
+        ];
+        assert!(super::Command::parse(trigger.into_iter().chain(["--pr-number", "7"])).is_err());
+        assert!(super::Command::parse(["run", "list", "--actor", "--json"]).is_err());
+        let pr = trigger.into_iter().chain([
+            "--event",
+            "pull_request",
+            "--base-sha",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--pr-number",
+        ]);
+        assert!(super::Command::parse(pr.clone().chain(["2147483648"])).is_err());
+        assert!(super::Command::parse(pr.chain(["2147483647"])).is_ok());
     }
 }

@@ -135,6 +135,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
         request: tonic::Request<garimpo_cli::proto::ListProjectsRequest>,
     ) -> Result<tonic::Response<garimpo_cli::proto::ListProjectsResponse>, tonic::Status> {
         self.record_auth(&request);
+        assert_eq!(request.get_ref().limit, Some(500));
         Ok(tonic::Response::new(garimpo_cli::proto::ListProjectsResponse {
             projects: vec![garimpo_cli::proto::Project {
                 id: 7,
@@ -204,6 +205,45 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
         _request: tonic::Request<garimpo_cli::proto::DeleteProjectSecretRequest>,
     ) -> Result<tonic::Response<garimpo_cli::proto::DeleteProjectSecretResponse>, tonic::Status>
     {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn list_notify_channels(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::ListNotifyChannelsRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::ListNotifyChannelsResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn create_notify_channel(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::CreateNotifyChannelRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::CreateNotifyChannelResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn update_notify_channel(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::UpdateNotifyChannelRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::UpdateNotifyChannelResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn delete_notify_channel(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::DeleteNotifyChannelRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::DeleteNotifyChannelResponse>, tonic::Status>
+    {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn test_notify_channel(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::TestNotifyChannelRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::TestNotifyChannelResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
 
@@ -809,8 +849,8 @@ async fn mutations_trigger_cancel_rerun_and_rerun_job_work_with_json() {
         "trigger",
         "--server",
         &server,
-        "--project",
-        "garimpo",
+        "--project-id",
+        "7",
         "--ref",
         "refs/heads/main",
         "--sha",
@@ -930,6 +970,7 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
     let bin = env!("CARGO_BIN_EXE_garimpo-cli");
 
     let ok_watch = tokio::process::Command::new(bin)
+        .env_clear()
         .args(["run", "watch", "100", "--server", &server])
         .output()
         .await
@@ -937,6 +978,7 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
     assert_eq!(ok_watch.status.code(), Some(0));
 
     let failed_watch = tokio::process::Command::new(bin)
+        .env_clear()
         .args(["run", "watch", "101", "--server", &server])
         .output()
         .await
@@ -944,6 +986,7 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
     assert_eq!(failed_watch.status.code(), Some(1));
 
     let not_found = tokio::process::Command::new(bin)
+        .env_clear()
         .args(["run", "view", "404", "--server", &server])
         .output()
         .await
@@ -952,11 +995,16 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
     let stderr_text = String::from_utf8(not_found.stderr).unwrap();
     assert!(stderr_text.contains("GetRun failed"));
 
-    let bad_args =
-        tokio::process::Command::new(bin).args(["run", "unknown"]).output().await.unwrap();
+    let bad_args = tokio::process::Command::new(bin)
+        .env_clear()
+        .args(["run", "unknown"])
+        .output()
+        .await
+        .unwrap();
     assert_eq!(bad_args.status.code(), Some(2));
 
     let unreachable = tokio::process::Command::new(bin)
+        .env_clear()
         .args(["run", "list", "--server", "http://127.0.0.1:1"])
         .output()
         .await
@@ -966,4 +1014,28 @@ async fn binary_exit_codes_for_watch_errors_and_invalid_arguments() {
     assert!(unreachable_err.contains("failed to connect to ControlService"));
 
     handle.abort();
+}
+
+#[tokio::test]
+async fn shutdown_preempts_stream_setup() {
+    for command in ["watch", "logs"] {
+        let args = garimpo_cli::args::Command::parse([
+            "--server",
+            "http://127.0.0.1:1",
+            "run",
+            command,
+            "1",
+        ])
+        .unwrap();
+        let outcome = garimpo_cli::run_with_shutdown(
+            &args,
+            &garimpo_cli::config::EnvVars::default(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+            std::future::ready(()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, garimpo_cli::commands::RunOutcome::Interrupted);
+    }
 }

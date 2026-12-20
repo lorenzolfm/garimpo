@@ -18,6 +18,8 @@ mod mcp;
 mod shutdown;
 #[path = "process/telemetry.rs"]
 mod telemetry;
+#[path = "process/webhook_recovery.rs"]
+mod webhook_recovery;
 #[path = "process/worker.rs"]
 mod worker;
 

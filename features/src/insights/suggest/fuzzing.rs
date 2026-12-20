@@ -247,7 +247,7 @@ pub(super) fn judge(
         ),
     };
     Some(if holds_evidence {
-        database::queries::insights::RecheckVerdict::Expire(reason)
+        database::queries::insights::RecheckVerdict::Expire(reason.into())
     } else {
         database::queries::insights::RecheckVerdict::Unverified(
             "Too few finished fuzz runs to check this card against.".to_owned(),
@@ -371,6 +371,7 @@ pub(super) fn suggest_no_work(
         baseline_value: database::types::insights::MetricValue::try_new(metric, share)
             .unwrap_or_else(|_| unreachable!("clamped ratio is valid")),
         baseline_days: inputs.window_days,
+        baseline_since: None,
         baseline_sample_count: crate::insights::suggest::make_sample_count(sampled),
     });
 }

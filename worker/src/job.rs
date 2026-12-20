@@ -2968,6 +2968,7 @@ struct PlannedEvalJobs {
     nix_count: usize,
     step_count: usize,
     skipped_steps: Vec<String>,
+    path_skipped_steps: Vec<String>,
 }
 
 fn plan_eval_jobs(
@@ -2975,6 +2976,7 @@ fn plan_eval_jobs(
     discovered: &[crate::nix::DiscoveredNixJob],
     config: &crate::config::CiConfig,
     run_context: &crate::config::RunContext,
+    changed_files: &crate::changed_files::ChangedFiles,
 ) -> Result<PlannedEvalJobs, String> {
     let mut external_names = std::collections::BTreeSet::new();
     let mut nix_aliases: std::collections::BTreeMap<String, String> =
@@ -3024,6 +3026,7 @@ fn plan_eval_jobs(
     let mut included_steps = std::collections::BTreeSet::new();
     let mut skipped_steps = std::collections::BTreeSet::new();
     let mut skipped_list = Vec::new();
+    let mut path_skipped_steps = Vec::new();
     let mut step_count = 0_usize;
 
     for index in order {
@@ -3034,7 +3037,9 @@ fn plan_eval_jobs(
             skipped_list.push(step_name.to_owned());
             continue;
         }
-        if step.needs.iter().any(|dep| skipped_steps.contains(dep.as_str())) {
+        let path_skipped =
+            step.when.paths.as_ref().is_some_and(|filter| !changed_files.select(filter));
+        if !path_skipped && step.needs.iter().any(|dep| skipped_steps.contains(dep.as_str())) {
             skipped_steps.insert(step_name.to_owned());
             skipped_list.push(step_name.to_owned());
             continue;
@@ -3044,6 +3049,35 @@ fn plan_eval_jobs(
             return Err(format!(
                 "ci.toml step `{step_name}` collides with a flake check or eval job name"
             ));
+        }
+        if let Some(group) = &step.group
+            && seen_names.contains(group.as_str())
+        {
+            return Err(format!(
+                "ci.toml matrix step `{group}` collides with a flake check or eval job name"
+            ));
+        }
+
+        let required_arch = proto_worker_arch_from_step_arch(step.arch, eval_job.required_arch)?;
+        let required_labels = merge_labels(&eval_job.required_labels, &step.labels)?;
+        let mut spec = serde_json::Map::new();
+        spec.insert("ci_toml_step".to_owned(), serde_json::Value::String(step_name.to_owned()));
+        if path_skipped {
+            spec.insert("skip_reason".to_owned(), serde_json::Value::String("paths".to_owned()));
+            planned.push(crate::proto::NewJobInput {
+                name: step_name.to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(required_arch),
+                required_labels,
+                spec_json: serde_json::Value::Object(spec).to_string(),
+                max_attempts: Some(step.max_attempts.get()),
+            });
+            skipped_steps.insert(step_name.to_owned());
+            path_skipped_steps.push(step_name.to_owned());
+            continue;
         }
 
         let mut depends_on = Vec::with_capacity(step.needs.len());
@@ -3070,10 +3104,6 @@ fn plan_eval_jobs(
             ));
         }
 
-        let required_arch = proto_worker_arch_from_step_arch(step.arch, eval_job.required_arch)?;
-        let required_labels = merge_labels(&eval_job.required_labels, &step.labels)?;
-        let mut spec = serde_json::Map::new();
-        spec.insert("ci_toml_step".to_owned(), serde_json::Value::String(step_name.to_owned()));
         if step.allow_failure {
             spec.insert("allow_failure".to_owned(), serde_json::Value::Bool(true));
         }
@@ -3105,7 +3135,7 @@ fn plan_eval_jobs(
             planned.len() + 1,
         ));
     }
-    assert_eq!(planned.len(), discovered.len() + step_count);
+    assert_eq!(planned.len(), discovered.len() + step_count + path_skipped_steps.len());
     assert!(planned.len() < RUN_JOBS_MAX);
 
     Ok(PlannedEvalJobs {
@@ -3113,6 +3143,7 @@ fn plan_eval_jobs(
         nix_count: discovered.len(),
         step_count,
         skipped_steps: skipped_list,
+        path_skipped_steps,
     })
 }
 
@@ -3182,6 +3213,144 @@ fn prepare_scratch(scratch: &std::path::Path) -> Result<(), Ending> {
     Ok(())
 }
 
+fn run_checkout<'a>(
+    context: &'a crate::agent::Context,
+    run: &'a crate::proto::Run,
+    project: &crate::proto::Project,
+    base_sha: Option<&'a str>,
+    source: &'a std::path::Path,
+    env: &'a [(String, String)],
+    auth: Option<&'a crate::secrets::GitCloneAuth>,
+) -> Checkout<'a> {
+    let url = clone_url(&context.options.git_base_url, &project.github_owner, &project.github_repo);
+    let key = mirror_key(&url);
+    let mirror = MirrorCheckout {
+        dir: context.git_cache_dir.join(format!("{}.git", key.as_str())),
+        lock: context.git_mirrors.for_key(&key),
+    };
+    Checkout {
+        url,
+        sha: &run.head_sha,
+        base_sha,
+        parent: &context.jobs_dir,
+        dir: source,
+        mirror,
+        env,
+        auth,
+        fetch_retry: FetchRetryPolicy::DEFAULT,
+    }
+}
+
+async fn fetch_base_into_checkout(
+    checkout: &Checkout<'_>,
+    base_sha: &str,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+    job_timeout: std::time::Duration,
+) -> Result<(), Ending> {
+    assert!(is_commit(base_sha), "base_sha must be a full 40-char commit SHA");
+    let masker = match checkout.auth {
+        Some(auth) => crate::secrets::SecretMasker::from_secrets(auth.mask_secrets().iter()),
+        None => Ok(crate::secrets::SecretMasker::empty()),
+    };
+    let masker = std::sync::Arc::new(
+        masker
+            .map_err(|error| failed(None, format!("Could not mask the clone token: {error}.")))?,
+    );
+    let auth_env = git_env(checkout.env, checkout.auth);
+    let local_env = git_env(checkout.env, None);
+    let base_ref = format!("{MIRROR_REF_PREFIX}/{base_sha}");
+    let guard = tokio::select! {
+        biased;
+        cause = stopper.wait() => return Err(stopped(cause, job_timeout)),
+        guard = checkout.mirror.lock.lock() => guard,
+    };
+    let (guard, _) = ensure_mirror_commit(
+        checkout,
+        FetchTarget::BaseCommit,
+        base_sha,
+        &base_ref,
+        guard,
+        &checkout.mirror.lock,
+        &local_env,
+        &auth_env,
+        &masker,
+        logs,
+        stopper,
+        job_timeout,
+    )
+    .await?;
+    let fetch_local = [
+        "git".to_owned(),
+        "fetch".to_owned(),
+        "--no-tags".to_owned(),
+        "--quiet".to_owned(),
+        checkout.mirror.dir.to_string_lossy().into_owned(),
+        base_ref,
+    ];
+    let ending =
+        run_git_step(&fetch_local, checkout.dir, &local_env, &masker, logs, stopper, job_timeout)
+            .await;
+    drop(guard);
+    ending.map_or(Ok(()), Err)
+}
+
+async fn find_changed_files(
+    context: &crate::agent::Context,
+    clone_token: Option<crate::secrets::SecretValue>,
+    run: &crate::proto::Run,
+    project: &crate::proto::Project,
+    source: &std::path::Path,
+    env: &[(String, String)],
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+) -> Result<crate::changed_files::ChangedFiles, Ending> {
+    let job_timeout = context.options.job_timeout;
+    let Some(comparison) = crate::changed_files::Comparison::for_run(run) else {
+        logs.system("no earlier commit to compare with, so when.paths selects every step").await;
+        return Ok(crate::changed_files::ChangedFiles::Unknown);
+    };
+    let base_sha = comparison.base_sha();
+    let auth = clone_auth(
+        &context.options.git_base_url,
+        clone_token,
+        context.github_token.as_ref().map(crate::agent::Token::as_str),
+    )
+    .map_err(|reason| {
+        failed(None, format!("Could not set up git's clone credential: {reason}."))
+    })?;
+    let git_auth = auth.as_ref().map(|auth| &auth.git);
+    let checkout = run_checkout(context, run, project, Some(base_sha), source, env, git_auth);
+    let fetched = fetch_base_into_checkout(&checkout, base_sha, logs, stopper, job_timeout).await;
+    let reason = match fetched {
+        Ok(()) => {
+            match crate::changed_files::list(source, comparison, &run.head_sha, env, stopper).await
+            {
+                Ok(files) => {
+                    let count = files.len();
+                    logs.system(&format!("found {count} changed file(s) since {base_sha}")).await;
+                    return Ok(crate::changed_files::ChangedFiles::Known(files));
+                },
+                Err(crate::mutation_diff::DiffCommandError::Stopped(cause)) => {
+                    return Err(stopped(cause, job_timeout));
+                },
+                Err(crate::mutation_diff::DiffCommandError::Failed(reason)) => reason,
+            }
+        },
+        Err(ending) => {
+            if stopper.check_stopped().await.is_some() {
+                return Err(ending);
+            }
+            "the base commit could not be fetched".to_owned()
+        },
+    };
+    logs.system(&format!(
+        "could not compare with {base_sha}, so when.paths selects every step: {reason}"
+    ))
+    .await;
+    Ok(crate::changed_files::ChangedFiles::Unknown)
+}
+
 async fn checkout_repo(
     context: &crate::agent::Context,
     clone_token: Option<crate::secrets::SecretValue>,
@@ -3206,23 +3375,8 @@ async fn checkout_repo(
             );
         },
     };
-    let url = clone_url(&context.options.git_base_url, &project.github_owner, &project.github_repo);
-    let key = mirror_key(&url);
-    let mirror = MirrorCheckout {
-        dir: context.git_cache_dir.join(format!("{}.git", key.as_str())),
-        lock: context.git_mirrors.for_key(&key),
-    };
-    let checkout = Checkout {
-        url,
-        sha: &run.head_sha,
-        base_sha,
-        parent: &context.jobs_dir,
-        dir: source,
-        mirror,
-        env,
-        auth: auth.as_ref().map(|auth| &auth.git),
-        fetch_retry: FetchRetryPolicy::DEFAULT,
-    };
+    let git_auth = auth.as_ref().map(|auth| &auth.git);
+    let checkout = run_checkout(context, run, project, base_sha, source, env, git_auth);
     let with = auth.as_ref().map_or("no credential", |auth| auth.credential.describe());
     logs.system(&format!("fetching {} at {} with {with}", checkout.url, checkout.sha)).await;
     let checkout_started = tokio::time::Instant::now();
@@ -3254,8 +3408,18 @@ async fn execute_nix_eval(
     }
     let env = job_env(runtime_env, &context.options.state_dir, scratch);
     let source = scratch.join("src");
-    let (fetched, checkout_elapsed) =
-        checkout_repo(context, clone_token, run, project, None, &source, &env, logs, stopper).await;
+    let (fetched, checkout_elapsed) = checkout_repo(
+        context,
+        clone_token.clone(),
+        run,
+        project,
+        None,
+        &source,
+        &env,
+        logs,
+        stopper,
+    )
+    .await;
     stats.checkout_duration = Some(checkout_elapsed);
     if let Some(ending) = fetched {
         return (ending, stats);
@@ -3276,6 +3440,27 @@ async fn execute_nix_eval(
         Err(error) => {
             return (failed(None, format!("Could not load CI configuration: {error}.")), stats);
         },
+    };
+
+    let run_context = match run_context_from_proto(run) {
+        Ok(context) => context,
+        Err(reason) => return (failed(None, reason), stats),
+    };
+    let changed_files = if config
+        .steps
+        .iter()
+        .any(|step| step.when.paths.is_some() && step.matches_context(&run_context))
+    {
+        let found =
+            find_changed_files(context, clone_token, run, project, &source, &env, logs, stopper)
+                .await;
+        match found {
+            Ok(changed_files) => changed_files,
+            Err(ending) => return (ending, stats),
+        }
+    } else {
+        drop(clone_token);
+        crate::changed_files::ChangedFiles::Unknown
     };
 
     let mut gc_roots = None;
@@ -3417,11 +3602,8 @@ async fn execute_nix_eval(
         );
     }
 
-    let run_context = match run_context_from_proto(run) {
-        Ok(context) => context,
-        Err(reason) => return (failed(None, reason), stats),
-    };
-    let mut planned = match plan_eval_jobs(job, &discovered, &config, &run_context) {
+    let mut planned = match plan_eval_jobs(job, &discovered, &config, &run_context, &changed_files)
+    {
         Ok(planned) => planned,
         Err(reason) => return (failed(None, reason), stats),
     };
@@ -3472,6 +3654,13 @@ async fn execute_nix_eval(
             .await;
     }
 
+    for skipped in &planned.path_skipped_steps {
+        logs.system(&format!(
+            "skipping ci.toml step `{skipped}` (no changed file matches when.paths)"
+        ))
+        .await;
+    }
+
     if planned.jobs.is_empty() {
         logs.system("no flake checks or matching ci.toml steps discovered").await;
     } else {
@@ -3498,9 +3687,10 @@ async fn execute_nix_eval(
         if let Some(roots) = retained {
             context.nix_roots.lock().await.retain(run.id, roots);
         }
+        let queued_count = reported_count.saturating_sub(planned.path_skipped_steps.len());
         let mutation_suffix = if mutation_diff_planned { " and 1 mutation-diff job" } else { "" };
         logs.system(&format!(
-            "queued {reported_count} job(s): {} flake check(s), \
+            "queued {queued_count} job(s): {} flake check(s), \
              {} ci.toml step(s){mutation_suffix}",
             planned.nix_count, planned.step_count
         ))
@@ -5230,10 +5420,57 @@ async fn run_with_backend<B: JobBackend>(
         let (raw_ending, exec_stats) =
             execute(context, &assignment, clone_token, &job, &scratch, &logs, &mut stopper).await;
         let ending = resolve_ending_for_shutdown(raw_ending, context.shutdown.is_cancelled());
+        let upstream_keys =
+            crate::cache_push::UpstreamKeys::parse(&assignment.cache_upstream_public_keys);
         let cache_push_name = cache_push_target(assignment);
         let line = ending_line(&ending);
         tracing::info!(ending = line, "the job ended");
         logs.system(&line).await;
+        let succeeded = matches!(
+            ending,
+            Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
+        );
+        if succeeded
+            && !context.shutdown.is_cancelled()
+            && let Some(cache_name) = cache_push_name
+            && let Some(executed) = exec_stats.executed
+        {
+            let tmp_dir = scratch.join("tmp");
+            let shutdown = context.shutdown.child_token();
+            let push = crate::cache_push::push_job_outputs(
+                &context.client,
+                &cache_name,
+                job.id,
+                lease_id,
+                &executed.cwd,
+                &tmp_dir,
+                &executed.argv,
+                &executed.env,
+                context.host.nix_system(),
+                upstream_keys,
+                &logs,
+                &shutdown,
+            );
+            tokio::pin!(push);
+            let result = tokio::select! {
+                result = &mut push => result,
+                cause = stopper.wait() => {
+                    shutdown.cancel();
+                    let grace = std::time::Duration::from_secs(10);
+                    if tokio::time::timeout(grace, push).await.is_err() {
+                        tracing::warn!("timed out stopping Nix cache upload");
+                    }
+                    Err(format!("upload stopped: {cause:?}"))
+                }
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    cache = cache_name,
+                    %error,
+                    "pushing build outputs to garimpo cache failed"
+                );
+            }
+        }
         drop(logs);
         let logs_wait = if ending == Ending::Abandon(crate::process::StopCause::Shutdown) {
             SHUTDOWN_LOGS_WAIT
@@ -5264,49 +5501,6 @@ async fn run_with_backend<B: JobBackend>(
             && let Some(value) = context.flake_checks.get(key)
         {
             flake = FlakeObservation::Known(value);
-        }
-        let succeeded = matches!(
-            ending,
-            Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
-        );
-        if succeeded
-            && !context.shutdown.is_cancelled()
-            && let Some(cache_name) = cache_push_name
-            && let Some(executed) = exec_stats.executed
-        {
-            let tmp_dir = scratch.join("tmp");
-            let shutdown = context.shutdown.child_token();
-            let push = crate::cache_push::push_job_outputs(
-                &context.client,
-                &cache_name,
-                job.id,
-                lease_id,
-                &executed.cwd,
-                &tmp_dir,
-                &executed.argv,
-                &executed.env,
-                context.host.nix_system(),
-                &shutdown,
-            );
-            tokio::pin!(push);
-            let result = tokio::select! {
-                result = &mut push => result,
-                cause = stopper.wait() => {
-                    shutdown.cancel();
-                    let grace = std::time::Duration::from_secs(10);
-                    if tokio::time::timeout(grace, push).await.is_err() {
-                        tracing::warn!("timed out stopping Nix cache upload");
-                    }
-                    Err(format!("upload stopped: {cause:?}"))
-                }
-            };
-            if let Err(error) = result {
-                tracing::warn!(
-                    cache = cache_name,
-                    %error,
-                    "pushing build outputs to garimpo cache failed"
-                );
-            }
         }
         drop(exec_stats.build_roots);
         let reported = match ending {
@@ -6697,6 +6891,7 @@ mod tests {
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
         }
@@ -7128,6 +7323,7 @@ mod tests {
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
         };
@@ -7279,7 +7475,14 @@ mod tests {
             ref_name: "refs/pull/74/head".to_owned(),
             event: crate::config::TriggerEvent::PullRequest,
         };
-        let planned = crate::job::plan_eval_jobs(&eval_job, &discovered, &config, &pr_ctx).unwrap();
+        let planned = crate::job::plan_eval_jobs(
+            &eval_job,
+            &discovered,
+            &config,
+            &pr_ctx,
+            &crate::changed_files::ChangedFiles::Unknown,
+        )
+        .unwrap();
         assert_eq!(planned.nix_count, 2);
         assert_eq!(planned.step_count, 2);
         assert_eq!(planned.skipped_steps, vec!["release".to_owned()]);
@@ -7291,6 +7494,55 @@ mod tests {
         let post_gate = planned.jobs.iter().find(|job| job.name == "post-gate").unwrap();
         assert_eq!(post_gate.depends_on, vec!["clippy".to_owned(), "lint".to_owned()]);
         assert_eq!(post_gate.max_attempts, Some(1));
+
+        let paths_cfg = crate::config::CiConfig::parse_toml(
+            r#"
+[[steps]]
+name = "ios"
+command = "true"
+max_attempts = 3
+allow_failure = true
+needs = ["tag-only"]
+when.paths = ["ios/**"]
+[[steps]]
+name = "tag-only"
+command = "true"
+when.event = ["tag"]
+[[steps]]
+name = "tag-only-ios"
+command = "true"
+when = { event = ["tag"], paths = ["ios/**"] }
+[[steps]]
+name = "after-ios"
+command = "true"
+needs = ["ios"]
+when.status = "always"
+[[steps]]
+name = "docs"
+command = "true"
+when.paths = ["docs/**"]
+"#,
+        )
+        .unwrap();
+        let changed = crate::changed_files::ChangedFiles::Known(vec!["docs/a.md".to_owned()]);
+        let paths_planned =
+            crate::job::plan_eval_jobs(&eval_job, &[], &paths_cfg, &pr_ctx, &changed).unwrap();
+        assert_eq!(paths_planned.path_skipped_steps, ["ios"]);
+        assert_eq!(paths_planned.skipped_steps, ["tag-only", "after-ios", "tag-only-ios"]);
+        assert_eq!(paths_planned.step_count, 1);
+        let specs: Vec<(&str, &str)> = paths_planned
+            .jobs
+            .iter()
+            .map(|job| (job.name.as_str(), job.spec_json.as_str()))
+            .collect();
+        assert_eq!(
+            specs,
+            [
+                ("docs", r#"{"ci_toml_step":"docs"}"#),
+                ("ios", r#"{"ci_toml_step":"ios","skip_reason":"paths"}"#),
+            ]
+        );
+        assert_eq!(paths_planned.jobs[1].depends_on, Vec::<String>::new());
 
         let recovery_cfg = crate::config::CiConfig::parse_toml(concat!(
             "[nix]\n",
@@ -7316,8 +7568,14 @@ mod tests {
             "command = \"echo cleanup\"\n",
         ))
         .unwrap();
-        let recovery_planned =
-            crate::job::plan_eval_jobs(&eval_job, &[], &recovery_cfg, &pr_ctx).unwrap();
+        let recovery_planned = crate::job::plan_eval_jobs(
+            &eval_job,
+            &[],
+            &recovery_cfg,
+            &pr_ctx,
+            &crate::changed_files::ChangedFiles::Unknown,
+        )
+        .unwrap();
         assert_eq!(recovery_planned.skipped_steps, ["no-deps"]);
         let flaky = recovery_planned.jobs.iter().find(|job| job.name == "flaky").unwrap();
         assert_eq!(flaky.max_attempts, Some(3));
@@ -7485,6 +7743,7 @@ mod tests {
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
         };
@@ -7695,25 +7954,88 @@ command = \"true\"
         }];
         let empty_cfg = crate::config::CiConfig::zero_config_flake(host);
         let ctx = crate::config::RunContext::push("refs/heads/main");
-        assert!(crate::job::plan_eval_jobs(&eval_job, &reserved_nix, &empty_cfg, &ctx).is_err());
+        assert!(
+            crate::job::plan_eval_jobs(
+                &eval_job,
+                &reserved_nix,
+                &empty_cfg,
+                &ctx,
+                &crate::changed_files::ChangedFiles::Unknown
+            )
+            .is_err()
+        );
 
         let reserved_step_cfg = crate::config::CiConfig::parse_toml(
             "[[steps]]\nname = \"all\"\ncommand = \"echo hi\"\n",
         )
         .unwrap();
-        assert!(crate::job::plan_eval_jobs(&eval_job, &[], &reserved_step_cfg, &ctx).is_err());
+        assert!(
+            crate::job::plan_eval_jobs(
+                &eval_job,
+                &[],
+                &reserved_step_cfg,
+                &ctx,
+                &crate::changed_files::ChangedFiles::Unknown
+            )
+            .is_err()
+        );
 
         let leading_underscore_cfg = crate::config::CiConfig::parse_toml(
             "[[steps]]\nname = \"_internal\"\ncommand = \"echo hi\"\n",
         )
         .unwrap();
-        assert!(crate::job::plan_eval_jobs(&eval_job, &[], &leading_underscore_cfg, &ctx).is_err());
+        assert!(
+            crate::job::plan_eval_jobs(
+                &eval_job,
+                &[],
+                &leading_underscore_cfg,
+                &ctx,
+                &crate::changed_files::ChangedFiles::Unknown
+            )
+            .is_err()
+        );
 
         let bad_label_cfg = crate::config::CiConfig::parse_toml(
             "[[steps]]\nname = \"lint\"\nlabels = [\"-bad\"]\ncommand = \"echo hi\"\n",
         )
         .unwrap();
-        assert!(crate::job::plan_eval_jobs(&eval_job, &[], &bad_label_cfg, &ctx).is_err());
+        assert!(
+            crate::job::plan_eval_jobs(
+                &eval_job,
+                &[],
+                &bad_label_cfg,
+                &ctx,
+                &crate::changed_files::ChangedFiles::Unknown
+            )
+            .is_err()
+        );
+
+        let mut clippy_nix = reserved_nix;
+        clippy_nix[0].job_name = "clippy".to_owned();
+        let group_cfg = crate::config::CiConfig::parse_toml(
+            "[[steps]]\nname = \"clippy\"\ncommand = \"true\"\n[steps.matrix]\nos = [\"a\"]\n",
+        )
+        .unwrap();
+        assert!(
+            crate::job::plan_eval_jobs(
+                &eval_job,
+                &[],
+                &group_cfg,
+                &ctx,
+                &crate::changed_files::ChangedFiles::Unknown
+            )
+            .is_ok()
+        );
+        let Err(error) = crate::job::plan_eval_jobs(
+            &eval_job,
+            &clippy_nix,
+            &group_cfg,
+            &ctx,
+            &crate::changed_files::ChangedFiles::Unknown,
+        ) else {
+            panic!("expected matrix group collision");
+        };
+        assert!(error.contains("matrix step `clippy` collides"), "{error}");
     }
 
     #[tokio::test]
@@ -8197,6 +8519,7 @@ command = \"true\"
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
         };
@@ -9376,5 +9699,264 @@ command = \"true\"
         let items = parsed["annotations"].as_array().unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["path"], "src/whole.rs");
+    }
+
+    #[test]
+    fn plans_eval_jobs_for_matrix_steps_with_arch_routing_and_fan_in_limits() {
+        let eval_job = crate::proto::Job {
+            id: 1,
+            run_id: 1,
+            name: "nix-eval".to_owned(),
+            kind: i32::from(crate::proto::JobKind::NixEval),
+            depends_on: Vec::new(),
+            required_arch: i32::from(crate::proto::WorkerArch::X8664),
+            required_labels: vec!["homelab-2".to_owned()],
+            spec_json: "{}".to_owned(),
+            state: i32::from(crate::proto::JobState::Running),
+            attempt: 1,
+            max_attempts: 1,
+            worker_id: Some(1),
+            lease_id: 1,
+            lease_expires_at: None,
+            github_check_run_id: None,
+            summary_markdown: None,
+            exit_code: None,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            public_id: None,
+        };
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "test"
+arch = "{matrix.arch}"
+labels = ["tier-{matrix.profile}"]
+command = "echo {matrix.arch}-{matrix.profile}"
+[steps.matrix]
+arch = ["x86_64-linux", "aarch64-linux", "aarch64-darwin"]
+profile = ["debug", "release"]
+exclude = [{ arch = "aarch64-darwin", profile = "release" }]
+
+[[steps]]
+name = "publish"
+needs = ["test"]
+command = "echo publish"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let planned = crate::job::plan_eval_jobs(
+            &eval_job,
+            &[],
+            &config,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &crate::changed_files::ChangedFiles::Unknown,
+        )
+        .unwrap();
+        assert_eq!(planned.step_count, 6);
+        assert_eq!(planned.jobs.len(), 6);
+
+        let x86_debug = planned.jobs.iter().find(|j| j.name == "test/x86_64-linux/debug").unwrap();
+        assert_eq!(
+            x86_debug.required_arch,
+            Some(crate::proto::WorkerArchInput {
+                arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+            })
+        );
+        assert_eq!(x86_debug.required_labels, vec!["homelab-2", "tier-debug"]);
+
+        let darwin_debug =
+            planned.jobs.iter().find(|j| j.name == "test/aarch64-darwin/debug").unwrap();
+        assert_eq!(
+            darwin_debug.required_arch,
+            Some(crate::proto::WorkerArchInput {
+                arch: Some(crate::proto::worker_arch_input::Arch::Aarch64(())),
+            })
+        );
+
+        let publish = planned.jobs.iter().find(|j| j.name == "publish").unwrap();
+        assert_eq!(
+            publish.depends_on,
+            vec![
+                "test/x86_64-linux/debug",
+                "test/x86_64-linux/release",
+                "test/aarch64-linux/debug",
+                "test/aarch64-linux/release",
+                "test/aarch64-darwin/debug",
+            ]
+        );
+
+        let mut wide_values = Vec::with_capacity(crate::job::JOB_DEPENDENCIES_MAX + 1);
+        for i in 0..=crate::job::JOB_DEPENDENCIES_MAX {
+            wide_values.push(format!("\"v{i}\""));
+        }
+        let wide_toml = format!(
+            "[nix]\nenabled = false\n\n[[steps]]\nname = \"fan\"\ncommand = \"true\"\n\
+             [steps.matrix]\nid = [{}]\n\n[[steps]]\nname = \"join\"\nneeds = [\"fan\"]\n\
+             command = \"true\"\n",
+            wide_values.join(", "),
+        );
+        let wide_cfg = crate::config::CiConfig::parse_toml(&wide_toml).unwrap();
+        let Err(err) = crate::job::plan_eval_jobs(
+            &eval_job,
+            &[],
+            &wide_cfg,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &crate::changed_files::ChangedFiles::Unknown,
+        ) else {
+            panic!("expected fan-in limit error");
+        };
+        assert!(err.contains("exceeding maximum"), "{err}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn executes_expanded_matrix_ci_toml_step_with_interpolated_env_and_command() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-matrix-step-{}", uuid::Uuid::new_v4()));
+        let root = scratch.join("origin");
+        let author = scratch.join("author");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(root.join("lorenzolfm")).unwrap();
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        git(&author, &["config", "user.email", "test@example.com"]);
+        git(&author, &["config", "user.name", "Test"]);
+
+        let host = crate::HostInfo::detect().unwrap().nix_system();
+        let ci_toml = format!(
+            "[nix]\nenabled = false\n\n[[steps]]\nname = \"matrix-echo\"\n\
+             arch = \"{{matrix.arch}}\"\n\
+             env = {{ PROFILE = \"{{matrix.profile}}\" }}\n\
+             command = \"printf 'RUN=%s:%s\\n' \\\"{{matrix.arch}}\\\" \\\"$PROFILE\\\"\"\n\
+             [steps.matrix]\narch = [\"{host}\"]\nprofile = [\"debug\", \"release\"]\n"
+        );
+        std::fs::write(author.join("ci.toml"), ci_toml).unwrap();
+        git(&author, &["add", "ci.toml"]);
+        git(&author, &["commit", "--quiet", "-m", "add matrix ci.toml"]);
+        let head_sha = git(&author, &["rev-parse", "HEAD"]);
+
+        let bare = root.join("lorenzolfm/garimpo.git");
+        git(
+            &scratch,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+        );
+        git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+        let context = test_context(
+            &scratch,
+            format!("file://{}", root.display()),
+            "nix".to_owned(),
+            "nix-eval-jobs".to_owned(),
+        );
+        let project = crate::proto::Project {
+            id: 1,
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: Some(100),
+            installation_id: Some(200),
+            visibility: i32::from(crate::proto::ProjectVisibility::Private),
+            mode: i32::from(crate::proto::ProjectMode::Gate),
+            trust_policy: None,
+            default_labels: vec!["homelab-2".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            created_at: None,
+            updated_at: None,
+            managed_in_git: true,
+            last_run_has_x86_64_linux_checks: None,
+            cache_name: None,
+            default_branch: "main".to_owned(),
+            config_sync_error: None,
+            config_sync_error_at: None,
+        };
+        let run = crate::proto::Run {
+            id: 10,
+            project_id: 1,
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha,
+            base_sha: None,
+            pr_number: None,
+            actor: "lorenzolfm".to_owned(),
+            state: i32::from(crate::proto::RunState::Running),
+            cancel_reason: None,
+            superseded_by_run_id: None,
+            version: 1,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            priority: i32::from(crate::proto::RunPriority::High),
+            root_flake_has_x86_64_linux_checks: None,
+            public_id: None,
+        };
+        let expanded_step = format!("matrix-echo/{host}/release");
+        let job = crate::proto::Job {
+            id: 21,
+            run_id: 10,
+            name: expanded_step.clone(),
+            kind: i32::from(crate::proto::JobKind::Step),
+            depends_on: Vec::new(),
+            required_arch: i32::from(crate::proto::WorkerArch::X8664),
+            required_labels: vec!["homelab-2".to_owned()],
+            spec_json: serde_json::json!({ "ci_toml_step": expanded_step }).to_string(),
+            state: i32::from(crate::proto::JobState::Running),
+            attempt: 1,
+            max_attempts: 1,
+            worker_id: Some(1),
+            lease_id: 1,
+            lease_expires_at: None,
+            github_check_run_id: None,
+            summary_markdown: None,
+            exit_code: None,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            public_id: None,
+        };
+        let assignment = crate::proto::LeasedJobAssignment {
+            job: Some(job.clone()),
+            run: Some(run),
+            project: Some(project),
+            lease_id: 1,
+            lease_expires_at: None,
+            secrets: Vec::new(),
+            clone_token: None,
+            cache_push_name: None,
+            cache_substituter: None,
+            cache_upstream_public_keys: Vec::new(),
+            cache_push_branches: Vec::new(),
+            log_positions: true,
+        };
+
+        let job_scratch = context.jobs_dir.join("matrix-release");
+        let (logs, mut receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let (ending, _stats) = crate::job::execute(
+            &context,
+            &assignment,
+            None,
+            &job,
+            &job_scratch,
+            &logs,
+            &mut stopper,
+        )
+        .await;
+        drop(logs);
+        let mut log_bytes = Vec::new();
+        while let Some((_, bytes)) = receiver.recv().await {
+            log_bytes.extend_from_slice(&bytes);
+        }
+        let log_text = String::from_utf8(log_bytes).unwrap();
+        assert_eq!(summary(&ending).0, "succeeded", "{log_text}");
+        assert!(log_text.contains(&format!("RUN={host}:release")), "{log_text}");
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 }

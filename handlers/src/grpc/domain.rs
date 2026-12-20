@@ -123,7 +123,16 @@ fn proto_artifact_kind(value: database::types::ArtifactKind) -> i32 {
     }
 }
 
-fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto::DomainProject {
+fn proto_project(
+    row: &database::queries::projects::ProjectRow,
+    indexes: &blind_index::Indexes,
+) -> crate::proto::DomainProject {
+    let badge_token = match row.visibility {
+        database::types::ProjectVisibility::Public => None,
+        database::types::ProjectVisibility::Private => {
+            Some(crate::rest::badges::badge_token(indexes, row.public_id))
+        },
+    };
     crate::proto::DomainProject {
         id: *row.id,
         public_id: row.public_id.to_string(),
@@ -147,6 +156,7 @@ fn proto_project(row: &database::queries::projects::ProjectRow) -> crate::proto:
         mode: proto_mode(row.effective_mode()),
         config_sync_error: row.config_sync_error.clone(),
         config_sync_error_at: row.config_sync_error_at.map(crate::grpc::timestamp),
+        badge_token,
     }
 }
 
@@ -205,7 +215,10 @@ pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::
         required_arch: proto_worker_arch(row.required_arch),
         required_labels: row.required_labels.iter().flatten().cloned().collect(),
         spec_json: row.spec_json.to_string(),
-        state: proto_job_state(row.state),
+        state: match row.skip_reason() {
+            Some(_) => crate::proto::JobState::Skipped.into(),
+            None => proto_job_state(row.state),
+        },
         attempt: u32::try_from(*row.attempt)
             .unwrap_or_else(|_| unreachable!("NonNegativeSmallint fits in u32")),
         max_attempts: u32::try_from(*row.max_attempts)
@@ -401,7 +414,7 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
         {
             features::projects::UpsertProjectOutcome::Upserted(row) => {
                 Ok(tonic::Response::new(crate::proto::UpsertDomainProjectResponse {
-                    project: Some(proto_project(&row)),
+                    project: Some(proto_project(&row, &self.state.indexes)),
                 }))
             },
             features::projects::UpsertProjectOutcome::ManagedInGit => {
@@ -428,7 +441,7 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
             features::projects::SyncProjectConfigOutcome::Synced { project, targets } => {
                 let project_public_id = project.public_id;
                 Ok(tonic::Response::new(crate::proto::SyncProjectConfigResponse {
-                    project: Some(proto_project(&project)),
+                    project: Some(proto_project(&project, &self.state.indexes)),
                     targets: targets
                         .iter()
                         .map(|target| proto_target(project_public_id, target))
@@ -466,7 +479,7 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
             .map(|item| {
                 let project_public_id = item.project.public_id;
                 crate::proto::ProjectWithTargets {
-                    project: Some(proto_project(&item.project)),
+                    project: Some(proto_project(&item.project, &self.state.indexes)),
                     targets: item
                         .targets
                         .iter()
@@ -500,7 +513,7 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
             features::projects::GetProjectOutcome::Found { project, targets } => {
                 let project_public_id = project.public_id;
                 Ok(tonic::Response::new(crate::proto::GetProjectResponse {
-                    project: Some(proto_project(&project)),
+                    project: Some(proto_project(&project, &self.state.indexes)),
                     targets: targets
                         .iter()
                         .map(|target| proto_target(project_public_id, target))
@@ -530,7 +543,7 @@ impl crate::grpc::whole::public::ProjectsService for Projects {
         match outcome {
             features::projects::SetProjectEnabledOutcome::Updated(project) => {
                 Ok(tonic::Response::new(crate::proto::SetProjectEnabledResponse {
-                    project: Some(proto_project(&project)),
+                    project: Some(proto_project(&project, &self.state.indexes)),
                 }))
             },
             features::projects::SetProjectEnabledOutcome::NotFound => {
@@ -1392,7 +1405,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
             } => {
                 let project_public_id = project.public_id;
                 Ok(tonic::Response::new(crate::proto::GetProjectFuzzingResponse {
-                    project: Some(proto_project(&project)),
+                    project: Some(proto_project(&project, &self.state.indexes)),
                     targets: targets
                         .iter()
                         .map(|summary| crate::proto::FuzzTargetSummary {
@@ -1450,7 +1463,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
                     }
                 });
                 Ok(tonic::Response::new(crate::proto::GetCrashReportResponse {
-                    project: Some(proto_project(&report.project)),
+                    project: Some(proto_project(&report.project, &self.state.indexes)),
                     artifact: Some(proto_artifact(&job_public_id, &report.artifact)),
                     run_id: *report.run_id,
                     run_public_id: report.run_public_id.to_string(),

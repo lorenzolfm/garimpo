@@ -18,6 +18,7 @@ const HTTPS_DEFAULT_PORT: &str = "443";
 const SIGNATURE_PREFIX: &str = "sha256=";
 const HEADS_REF_PREFIX: &str = "refs/heads/";
 const TAGS_REF_PREFIX: &str = "refs/tags/";
+const CHECK_RERUN_ACTION: &str = "rerequested";
 const ZERO_COMMIT_SHA: &str = "0000000000000000000000000000000000000000";
 
 const _: () = assert!(WEBHOOK_PAYLOAD_BYTES_MAX > 0);
@@ -1079,16 +1080,32 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
     })))
 }
 
+fn parse_pull_request_action(action: &str) -> Option<PullRequestAction> {
+    match action {
+        "opened" => Some(PullRequestAction::Opened),
+        "synchronize" => Some(PullRequestAction::Synchronize),
+        "reopened" => Some(PullRequestAction::Reopened),
+        "ready_for_review" => Some(PullRequestAction::ReadyForReview),
+        _ => None,
+    }
+}
+
+#[must_use]
+pub fn github_event_may_start_ci(event_name: &str, action: Option<&str>) -> bool {
+    match event_name {
+        "push" => true,
+        "pull_request" => action.and_then(parse_pull_request_action).is_some(),
+        "check_run" | "check_suite" => action == Some(CHECK_RERUN_ACTION),
+        _ => false,
+    }
+}
+
 fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParseError> {
     assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
     let raw: RawPullRequestPayload = serde_json::from_slice(payload)
         .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
-    let action = match raw.action.as_str() {
-        "opened" => PullRequestAction::Opened,
-        "synchronize" => PullRequestAction::Synchronize,
-        "reopened" => PullRequestAction::Reopened,
-        "ready_for_review" => PullRequestAction::ReadyForReview,
-        _ => return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestActionIgnored)),
+    let Some(action) = parse_pull_request_action(raw.action.as_str()) else {
+        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestActionIgnored));
     };
     let pull_request = raw.pull_request.ok_or(WebhookParseError::MissingPullRequest)?;
     if pull_request.draft {
@@ -1201,7 +1218,7 @@ fn parse_check_run_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webhook
     assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
     let raw: RawCheckRunPayload = serde_json::from_slice(payload)
         .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
-    if raw.action.as_str() != "rerequested" {
+    if raw.action.as_str() != CHECK_RERUN_ACTION {
         return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::CheckActionIgnored));
     }
     let check_run = raw.check_run.ok_or(WebhookParseError::MissingCheckRun)?;
@@ -1220,7 +1237,7 @@ fn parse_check_suite_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webho
     assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
     let raw: RawCheckSuitePayload = serde_json::from_slice(payload)
         .map_err(|error| WebhookParseError::InvalidJson { message: error.to_string() })?;
-    if raw.action.as_str() != "rerequested" {
+    if raw.action.as_str() != CHECK_RERUN_ACTION {
         return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::CheckActionIgnored));
     }
     let check_suite = raw.check_suite.ok_or(WebhookParseError::MissingCheckSuite)?;

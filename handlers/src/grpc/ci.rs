@@ -565,7 +565,7 @@ fn parse_new_jobs(
         };
         if !job.valid_step_policy() {
             return Err(tonic::Status::invalid_argument(
-                "invalid jobs.spec_json allow_failure or when_status for this CI step",
+                "invalid jobs.spec_json allow_failure, when_status or skip_reason for this CI step",
             ));
         }
         parsed.push(job);
@@ -718,6 +718,113 @@ fn proto_secret_meta(
         branch_pattern: meta.branch_pattern.as_str().to_owned(),
         created_at: Some(crate::grpc::timestamp(meta.created_at)),
         updated_at: Some(crate::grpc::timestamp(meta.updated_at)),
+    }
+}
+
+fn proto_trigger_event(event: database::types::RunTriggerEvent) -> i32 {
+    match event {
+        database::types::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push.into(),
+        database::types::RunTriggerEvent::PullRequest => {
+            crate::proto::RunTriggerEvent::PullRequest.into()
+        },
+        database::types::RunTriggerEvent::Manual => crate::proto::RunTriggerEvent::Manual.into(),
+        database::types::RunTriggerEvent::Schedule => {
+            crate::proto::RunTriggerEvent::Schedule.into()
+        },
+        database::types::RunTriggerEvent::Idle => crate::proto::RunTriggerEvent::Idle.into(),
+    }
+}
+
+fn proto_notification_channel_meta(
+    meta: &database::queries::notifications::NotificationChannelMeta,
+) -> crate::proto::ProjectNotificationChannelMeta {
+    let (kind, telegram_chat_id, has_signing_secret) = match &meta.target {
+        database::queries::notifications::ChannelTargetMeta::Telegram { chat_id } => (
+            crate::proto::NotificationChannelKind::Telegram,
+            Some(chat_id.as_str().to_owned()),
+            false,
+        ),
+        database::queries::notifications::ChannelTargetMeta::Webhook { has_signing_secret } => {
+            (crate::proto::NotificationChannelKind::Webhook, None, *has_signing_secret)
+        },
+    };
+    let last_delivery = meta.last_delivery.as_ref();
+    let last_delivery_status = last_delivery.map(|delivery| match delivery.outcome.status() {
+        database::types::notifications::NotificationDeliveryStatus::Succeeded => {
+            crate::proto::NotificationDeliveryStatus::Succeeded.into()
+        },
+        database::types::notifications::NotificationDeliveryStatus::Failed => {
+            crate::proto::NotificationDeliveryStatus::Failed.into()
+        },
+    });
+    crate::proto::ProjectNotificationChannelMeta {
+        id: *meta.id,
+        project_id: *meta.project_id,
+        name: meta.name.as_str().to_owned(),
+        kind: kind.into(),
+        target_preview: meta.target_preview.as_str().to_owned(),
+        telegram_chat_id,
+        has_signing_secret,
+        enabled: meta.enabled,
+        notify_on_failure: meta.notify_on_failure,
+        notify_on_recovery: meta.notify_on_recovery,
+        notify_on_fuzz_crash: meta.notify_on_fuzz_crash,
+        branch_pattern: meta.branch_pattern.as_ref().map(|p| p.as_str().to_owned()),
+        trigger_events: meta.trigger_events.iter().copied().map(proto_trigger_event).collect(),
+        last_delivery_at: last_delivery.map(|delivery| crate::grpc::timestamp(delivery.at)),
+        last_delivery_status,
+        last_delivery_http_status: last_delivery
+            .and_then(|delivery| delivery.outcome.http_status())
+            .map(|http_status| u32::from(http_status.get())),
+        last_delivery_error: last_delivery
+            .and_then(|delivery| delivery.outcome.error())
+            .map(str::to_owned),
+        created_at: Some(crate::grpc::timestamp(meta.created_at)),
+        updated_at: Some(crate::grpc::timestamp(meta.updated_at)),
+    }
+}
+
+fn parse_notify_trigger_events(
+    raw: &[crate::proto::RunTriggerEvent],
+) -> Result<Vec<database::types::RunTriggerEvent>, tonic::Status> {
+    let mut parsed = Vec::with_capacity(raw.len());
+    for &item in raw {
+        let event = match item {
+            crate::proto::RunTriggerEvent::Push => database::types::RunTriggerEvent::Push,
+            crate::proto::RunTriggerEvent::PullRequest => {
+                database::types::RunTriggerEvent::PullRequest
+            },
+            crate::proto::RunTriggerEvent::Manual => database::types::RunTriggerEvent::Manual,
+            crate::proto::RunTriggerEvent::Schedule => database::types::RunTriggerEvent::Schedule,
+            crate::proto::RunTriggerEvent::Idle => database::types::RunTriggerEvent::Idle,
+            crate::proto::RunTriggerEvent::Unspecified => {
+                return Err(tonic::Status::invalid_argument("trigger_events must be specified"));
+            },
+        };
+        if !parsed.contains(&event) {
+            parsed.push(event);
+        }
+    }
+    Ok(parsed)
+}
+
+fn notification_feature_status(
+    error: &features::notifications::NotificationError,
+) -> tonic::Status {
+    match error {
+        features::notifications::NotificationError::Validation(validation) => {
+            tonic::Status::invalid_argument(validation.to_string())
+        },
+        features::notifications::NotificationError::SenderNotConfigured => {
+            tonic::Status::failed_precondition("notification delivery is not configured")
+        },
+        features::notifications::NotificationError::Seal(_)
+        | features::notifications::NotificationError::Open(_) => {
+            tonic::Status::internal("notification encryption error")
+        },
+        features::notifications::NotificationError::Database(db) => {
+            crate::grpc::database_status(db)
+        },
     }
 }
 
@@ -907,14 +1014,14 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 exit_code.map(std::num::NonZeroI32::get),
             ),
-            database::queries::ci_runs::JobLifecycle::Skipped { finished_at } => (
-                crate::proto::JobState::Cancelled,
+            database::queries::ci_runs::JobLifecycle::Skipped { reason, finished_at } => (
+                crate::proto::JobState::Skipped,
                 None,
                 0,
                 None,
                 None,
                 Some(crate::grpc::timestamp(*finished_at)),
-                Some("Skipped because the step condition did not match.".to_owned()),
+                Some(reason.describe().to_owned()),
                 None,
             ),
             database::queries::ci_runs::JobLifecycle::Cancelled {
@@ -1388,8 +1495,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         } else {
                             None
                         };
-                    let cache_substituter = if let (Some(origin), Some(name)) =
-                        (&self.state.cache_url, &project.cache_name)
+                    let cache = if let Some(name) = &project.cache_name
+                        && (self.state.cache_url.is_some() || cache_push_name.is_some())
                     {
                         match features::nix_cache::ensure_cache(
                             &self.state.database,
@@ -1398,23 +1505,37 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         )
                         .await
                         {
-                            Ok(cache) => Some(crate::proto::CacheSubstituter {
-                                url: format!("{origin}/cache/{name}"),
-                                public_key: features::nix_cache::format_public_key(
-                                    name,
-                                    &cache.signing_public_key,
-                                ),
-                            }),
+                            Ok(cache) => Some(cache),
                             Err(error) => {
-                                tracing::warn!(%error, "could not prepare the Nix substituter");
+                                tracing::warn!(%error, "could not prepare the Nix cache");
                                 None
                             },
                         }
                     } else {
                         None
                     };
+                    let cache_substituter =
+                        self.state.cache_url.as_ref().zip(cache.as_ref()).map(|(origin, cache)| {
+                            crate::proto::CacheSubstituter {
+                                url: format!("{origin}/cache/{}", cache.name),
+                                public_key: features::nix_cache::format_public_key(
+                                    &cache.name,
+                                    &cache.signing_public_key,
+                                ),
+                            }
+                        });
+                    let cache_upstream_public_keys =
+                        cache.filter(|_| cache_push_name.is_some()).map_or_default(|cache| {
+                            cache
+                                .upstream_keys()
+                                .as_slice()
+                                .iter()
+                                .map(|key| key.as_str().to_owned())
+                                .collect()
+                        });
                     Some(crate::proto::LeasedJobAssignment {
                         cache_substituter,
+                        cache_upstream_public_keys,
                         cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
                         log_positions: true,
                         job: Some(proto_job(&leased.job)),
@@ -2109,6 +2230,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let mut chunks_received: u32 = 0;
         let mut bytes_received: u64 = 0;
         let mut writer_closed_early = false;
+        let mut receive = std::time::Duration::ZERO;
+        let mut backpressure = std::time::Duration::ZERO;
+        let transfer_start = std::time::Instant::now();
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -2118,12 +2242,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             let wait = deadline
                 .saturating_duration_since(now)
                 .min(features::nix_cache::UPLOAD_NAR_CHUNK_TIMEOUT);
+            let read = std::time::Instant::now();
             let Ok(result) = tokio::time::timeout(wait, stream.message()).await else {
                 abort_nar_writer_task(chunk_tx, writer_task).await;
                 return Err(tonic::Status::deadline_exceeded(
                     "timed out waiting for next NAR upload chunk",
                 ));
             };
+            receive += read.elapsed();
             let next = match result {
                 Ok(next) => next,
                 Err(status) => {
@@ -2165,13 +2291,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 ));
             }
             chunks_received += 1;
+            let send_start = std::time::Instant::now();
             match tokio::time::timeout_at(
                 deadline,
                 chunk_tx.send(features::nix_cache::NarUploadChunk::Data(chunk)),
             )
             .await
             {
-                Ok(Ok(())) => {},
+                Ok(Ok(())) => backpressure += send_start.elapsed(),
                 Ok(Err(_)) => {
                     writer_closed_early = true;
                     break;
@@ -2191,6 +2318,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     meta.file_size
                 )));
             }
+            let send_start = std::time::Instant::now();
             let Ok(sent) = tokio::time::timeout_at(
                 deadline,
                 chunk_tx.send(features::nix_cache::NarUploadChunk::Finish),
@@ -2200,8 +2328,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 abort_nar_writer_task(chunk_tx, writer_task).await;
                 return Err(tonic::Status::deadline_exceeded("NAR upload transfer timed out"));
             };
+            backpressure += send_start.elapsed();
             drop(sent);
         }
+        let transfer = transfer_start.elapsed();
         drop(chunk_tx);
 
         let staged = match tokio::time::timeout_at(deadline, writer_task).await {
@@ -2242,7 +2372,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             signatures,
             ca,
         };
-        match features::nix_cache::record_uploaded_narinfo(
+        let response = match features::nix_cache::record_uploaded_narinfo(
             &self.state.database,
             self.state.cipher.as_ref(),
             record_input,
@@ -2280,7 +2410,15 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 tracing::error!(%error, "failed to record uploaded narinfo");
                 Err(tonic::Status::internal("failed to record uploaded narinfo"))
             },
-        }
+        }?;
+        features::metrics::record_nar_upload(
+            bytes_received,
+            transfer,
+            receive,
+            backpressure,
+            &staged.timings,
+        );
+        Ok(response)
     }
 
     async fn upload_job_artifact(
@@ -2650,6 +2788,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const SAVE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const LIST_PROJECT_SECRETS_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const DELETE_PROJECT_SECRET_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const LIST_NOTIFY_CHANNELS_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const CREATE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const UPDATE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
+    const DELETE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const TEST_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -3097,6 +3240,242 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             },
             database::queries::ci_projects::DeleteProjectSecretOutcome::NotFound => {
                 Err(tonic::Status::not_found("project secret not found"))
+            },
+        }
+    }
+
+    async fn list_notify_channels(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListNotifyChannelsRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListNotifyChannelsResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let outcome = features::notifications::list_project_notification_channels(
+            &self.state.database,
+            project_id,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            database::queries::notifications::ListNotificationChannelsOutcome::Listed(channels) => {
+                Ok(tonic::Response::new(crate::proto::ListNotifyChannelsResponse {
+                    channels: channels.iter().map(proto_notification_channel_meta).collect(),
+                }))
+            },
+            database::queries::notifications::ListNotificationChannelsOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn create_notify_channel(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::CreateNotifyChannelRequest>,
+    ) -> Result<tonic::Response<crate::proto::CreateNotifyChannelResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let name = database::types::notifications::NotificationChannelName::parse(&request.name)
+            .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
+        let branch_pattern = request
+            .branch_pattern
+            .filter(|raw| !raw.trim().is_empty())
+            .map(database::types::ci::BranchPattern::parse)
+            .transpose()
+            .map_err(|error| tonic::Status::invalid_argument(format!("branch_pattern: {error}")))?;
+        let trigger_events = parse_notify_trigger_events(&request.trigger_events)?;
+        let target = match request.target {
+            crate::grpc::whole::public::create_notify_channel_request::Target::Telegram(tg) => {
+                let chat_id = database::types::notifications::TelegramChatId::parse(&tg.chat_id)
+                    .map_err(|error| {
+                        tonic::Status::invalid_argument(format!("chat_id: {error}"))
+                    })?;
+                features::notifications::CreateChannelTarget::Telegram {
+                    bot_token: zeroize::Zeroizing::new(tg.bot_token),
+                    chat_id,
+                }
+            },
+            crate::grpc::whole::public::create_notify_channel_request::Target::Webhook(wh) => {
+                features::notifications::CreateChannelTarget::Webhook {
+                    url: zeroize::Zeroizing::new(wh.url),
+                    signing_secret: wh.signing_secret.map(zeroize::Zeroizing::new),
+                }
+            },
+        };
+        let outcome = features::notifications::create_project_notification_channel(
+            &self.state.database,
+            &self.state.cipher,
+            self.state.notification_sender.as_deref(),
+            features::notifications::CreateChannelRequest {
+                project_id,
+                name,
+                target,
+                enabled: request.enabled,
+                notify_on_failure: request.notify_on_failure,
+                notify_on_recovery: request.notify_on_recovery,
+                notify_on_fuzz_crash: request.notify_on_fuzz_crash,
+                branch_pattern,
+                trigger_events,
+            },
+        )
+        .await
+        .map_err(|error| notification_feature_status(&error))?;
+        match outcome {
+            database::queries::notifications::CreateNotificationChannelOutcome::Created(meta) => {
+                Ok(tonic::Response::new(crate::proto::CreateNotifyChannelResponse {
+                    channel: Some(proto_notification_channel_meta(&meta)),
+                }))
+            },
+            database::queries::notifications::CreateNotificationChannelOutcome::AlreadyExists => {
+                Err(tonic::Status::already_exists("notification channel name already exists"))
+            },
+            database::queries::notifications::CreateNotificationChannelOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+            database::queries::notifications::CreateNotificationChannelOutcome::LimitReached => {
+                Err(tonic::Status::resource_exhausted(
+                    "project reached maximum notification channel count",
+                ))
+            },
+        }
+    }
+
+    async fn update_notify_channel(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::UpdateNotifyChannelRequest>,
+    ) -> Result<tonic::Response<crate::proto::UpdateNotifyChannelResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let channel_id = database::types::NotificationChannelId::try_from(request.channel_id)
+            .map_err(|_| tonic::Status::invalid_argument("channel_id must be positive"))?;
+        let name = database::types::notifications::NotificationChannelName::parse(&request.name)
+            .map_err(|error| tonic::Status::invalid_argument(format!("name: {error}")))?;
+        let branch_pattern = request
+            .branch_pattern
+            .filter(|raw| !raw.trim().is_empty())
+            .map(database::types::ci::BranchPattern::parse)
+            .transpose()
+            .map_err(|error| tonic::Status::invalid_argument(format!("branch_pattern: {error}")))?;
+        let telegram_chat_id = request
+            .telegram_chat_id
+            .filter(|raw| !raw.trim().is_empty())
+            .map(|raw| database::types::notifications::TelegramChatId::parse(&raw))
+            .transpose()
+            .map_err(|error| {
+                tonic::Status::invalid_argument(format!("telegram_chat_id: {error}"))
+            })?;
+        let trigger_events = parse_notify_trigger_events(&request.trigger_events)?;
+        let signing_secret = match (request.clear_signing_secret, request.replace_signing_secret) {
+            (false, None) => features::notifications::SigningSecretChange::Keep,
+            (true, None) => features::notifications::SigningSecretChange::Clear,
+            (false, Some(secret)) => features::notifications::SigningSecretChange::Replace(
+                zeroize::Zeroizing::new(secret),
+            ),
+            (true, Some(secret)) => {
+                drop(zeroize::Zeroizing::new(secret));
+                return Err(tonic::Status::invalid_argument(
+                    "clear_signing_secret and replace_signing_secret exclude each other",
+                ));
+            },
+        };
+        let outcome = features::notifications::update_project_notification_channel(
+            &self.state.database,
+            &self.state.cipher,
+            self.state.notification_sender.as_deref(),
+            features::notifications::UpdateChannelRequest {
+                project_id,
+                channel_id,
+                name,
+                rotate_target: request.rotate_target.map(zeroize::Zeroizing::new),
+                telegram_chat_id,
+                signing_secret,
+                enabled: request.enabled,
+                notify_on_failure: request.notify_on_failure,
+                notify_on_recovery: request.notify_on_recovery,
+                notify_on_fuzz_crash: request.notify_on_fuzz_crash,
+                branch_pattern,
+                trigger_events,
+            },
+        )
+        .await
+        .map_err(|error| notification_feature_status(&error))?;
+        match outcome {
+            database::queries::notifications::UpdateNotificationChannelOutcome::Updated(meta) => {
+                Ok(tonic::Response::new(crate::proto::UpdateNotifyChannelResponse {
+                    channel: Some(proto_notification_channel_meta(&meta)),
+                }))
+            },
+            database::queries::notifications::UpdateNotificationChannelOutcome::AlreadyExists => {
+                Err(tonic::Status::already_exists("notification channel name already exists"))
+            },
+            database::queries::notifications::UpdateNotificationChannelOutcome::NotFound => {
+                Err(tonic::Status::not_found("notification channel not found"))
+            },
+        }
+    }
+
+    async fn delete_notify_channel(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::DeleteNotifyChannelRequest>,
+    ) -> Result<tonic::Response<crate::proto::DeleteNotifyChannelResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let channel_id = database::types::NotificationChannelId::try_from(request.channel_id)
+            .map_err(|_| tonic::Status::invalid_argument("channel_id must be positive"))?;
+        let outcome = features::notifications::delete_project_notification_channel(
+            &self.state.database,
+            project_id,
+            channel_id,
+        )
+        .await
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            database::queries::notifications::DeleteNotificationChannelOutcome::Deleted => {
+                Ok(tonic::Response::new(crate::proto::DeleteNotifyChannelResponse {}))
+            },
+            database::queries::notifications::DeleteNotificationChannelOutcome::NotFound => {
+                Err(tonic::Status::not_found("notification channel not found"))
+            },
+        }
+    }
+
+    async fn test_notify_channel(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::TestNotifyChannelRequest>,
+    ) -> Result<tonic::Response<crate::proto::TestNotifyChannelResponse>, tonic::Status> {
+        self.require_secret_admin(request.metadata()).await?;
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let channel_id = database::types::NotificationChannelId::try_from(request.channel_id)
+            .map_err(|_| tonic::Status::invalid_argument("channel_id must be positive"))?;
+        let outcome = features::notifications::test_project_notification_channel(
+            &self.state.database,
+            &self.state.cipher,
+            self.state.notification_sender.as_deref(),
+            project_id,
+            channel_id,
+        )
+        .await
+        .map_err(|error| notification_feature_status(&error))?;
+        match outcome {
+            features::notifications::TestNotificationChannelOutcome::Tested(delivery) => {
+                Ok(tonic::Response::new(crate::proto::TestNotifyChannelResponse {
+                    delivered: delivery.status()
+                        == database::types::notifications::NotificationDeliveryStatus::Succeeded,
+                    http_status: delivery.http_status().map(|status| u32::from(status.get())),
+                    error: delivery.error().map(str::to_owned),
+                }))
+            },
+            features::notifications::TestNotificationChannelOutcome::NotFound => {
+                Err(tonic::Status::not_found("notification channel not found"))
             },
         }
     }
@@ -4446,6 +4825,8 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         expiry_reason: insight.expiry_reason.as_deref().map(str::to_owned),
         previous_insight_id: insight.previous_insight_id.map(|id| *id),
         recheck_note: insight.recheck_note.as_deref().map(str::to_owned),
+        resolved_at: insight.resolution.as_ref().map(|done| crate::grpc::timestamp(done.at)),
+        resolved_reason: insight.resolution.as_ref().map(|done| (*done.reason).to_owned()),
         chosen_option: insight.chosen_option.as_ref().map(|c| c.as_str().to_owned()),
     }
 }
@@ -5048,5 +5429,45 @@ mod tests {
         assert_eq!(mapped_clean, super::proto_project(&listed.project, Some(true)));
         assert_eq!(mapped_clean.config_sync_error, None);
         assert_eq!(mapped_clean.config_sync_error_at, None);
+    }
+
+    #[test]
+    fn proto_job_maps_skipped_lifecycle_to_skipped_state() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let finished_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_042).unwrap();
+        let name = database::types::JobName::try_from("integration-tests".to_owned()).unwrap();
+        let depends_on =
+            database::types::ci::JobDependencies::parse(vec!["build".to_owned()], &name).unwrap();
+        let job = database::queries::ci_runs::JobRecord {
+            id: database::types::JobId::try_from(11).unwrap(),
+            public_id: "01900000-0000-7000-8000-000000000011"
+                .parse::<database::types::Uuidv7>()
+                .unwrap(),
+            run_id: database::types::RunId::try_from(7).unwrap(),
+            name,
+            kind: database::types::JobKind::Step,
+            depends_on,
+            required_arch: database::types::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({})).unwrap(),
+            lifecycle: database::queries::ci_runs::JobLifecycle::Skipped {
+                reason: database::queries::ci_runs::SkipReason::Condition,
+                finished_at,
+            },
+            attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: finished_at,
+        };
+
+        let mapped = super::proto_job(&job);
+        assert_eq!(mapped.state, i32::from(crate::proto::JobState::Skipped));
+        assert_eq!(mapped.finished_at, Some(crate::grpc::timestamp(finished_at)));
+        assert_eq!(mapped.started_at, None);
+        assert_eq!(mapped.worker_id, None);
+        assert_eq!(mapped.exit_code, None);
+        assert_eq!(mapped.depends_on, ["build"]);
+        assert_eq!(mapped.summary_markdown.as_deref(), Some("The step condition did not match."));
     }
 }
