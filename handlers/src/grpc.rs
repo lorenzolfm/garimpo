@@ -63,6 +63,35 @@ fn failure_status(failure: crate::failure::DatabaseFailure) -> tonic::Status {
     }
 }
 
+const NANOS_PER_SECOND: i32 = 1_000_000_000;
+const NANOS_PER_MICROSECOND: i32 = 1_000;
+const PROTO_TIMESTAMP_SECONDS_MIN: i64 = -62_135_596_800;
+const PROTO_TIMESTAMP_SECONDS_MAX: i64 = 253_402_300_799;
+
+const _: () = assert!(NANOS_PER_SECOND % NANOS_PER_MICROSECOND == 0);
+const _: () = assert!(PROTO_TIMESTAMP_SECONDS_MIN < PROTO_TIMESTAMP_SECONDS_MAX);
+
+fn parse_timestamp(
+    field: &'static str,
+    timestamp: prost_types::Timestamp,
+) -> Result<time::OffsetDateTime, tonic::Status> {
+    if timestamp.seconds < PROTO_TIMESTAMP_SECONDS_MIN
+        || timestamp.seconds > PROTO_TIMESTAMP_SECONDS_MAX
+    {
+        return Err(tonic::Status::invalid_argument(format!("{field}: timestamp out of range")));
+    }
+    if timestamp.nanos < 0 || timestamp.nanos >= NANOS_PER_SECOND {
+        return Err(tonic::Status::invalid_argument(format!("{field}: nanoseconds out of range")));
+    }
+    let truncated_nanos = timestamp.nanos - (timestamp.nanos % NANOS_PER_MICROSECOND);
+    let total_nanos = i128::from(timestamp.seconds)
+        .checked_mul(i128::from(NANOS_PER_SECOND))
+        .and_then(|seconds| seconds.checked_add(i128::from(truncated_nanos)))
+        .ok_or_else(|| tonic::Status::invalid_argument(format!("{field}: timestamp overflow")))?;
+    time::OffsetDateTime::from_unix_timestamp_nanos(total_nanos)
+        .map_err(|_| tonic::Status::invalid_argument(format!("{field}: timestamp out of range")))
+}
+
 fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
     let nanos = i32::try_from(at.nanosecond())
         .unwrap_or_else(|_| unreachable!("nanosecond is strictly below 1_000_000_000"));

@@ -21,6 +21,7 @@
     formatLineFragment,
     hasJobLogOutput,
     joinJobLogText,
+    logTimeLabel,
     parsePageAnsiRuns,
     segmentStreamBadge,
     type JobLog,
@@ -89,6 +90,7 @@
   let overrideJobId = $state<string | null>(null);
   let groupOverrides = $state<Partial<Record<string, boolean>>>({});
 
+  let showTimes = $state(false);
   const pages = $derived(new LogPages(log?.segments ?? []));
   const summary = $derived.by(() => {
     const index = pages;
@@ -511,6 +513,13 @@
     return `${base} border-transparent hover:bg-surface-subtle`;
   }
 
+  function lineLabel(line: LogLine): string {
+    const label = `Line ${line.number} of ${job.name}`;
+    return showTimes && line.receivedAt
+      ? `${label}, ${logTimeLabel(line.receivedAt, job.startedAt)}`
+      : label;
+  }
+
   function gutterClass(isActive: boolean): string {
     const base =
       "min-w-[3.5ch] select-none rounded-xs text-right tabular-nums transition-colors " +
@@ -608,6 +617,18 @@
     </span>
   </div>
   <div class="flex flex-wrap items-center gap-2">
+    {#if log?.segments.some((segment) => segment.receivedAt)}
+      <Button
+        type="button"
+        variant="secondary"
+        size="sm"
+        class="min-h-9"
+        aria-pressed={showTimes}
+        onclick={() => (showTimes = !showTimes)}
+      >
+        {showTimes ? "Hide times" : "Show times"}
+      </Button>
+    {/if}
     {#if hasGroups}
       <Button
         type="button"
@@ -656,6 +677,17 @@
   </div>
 </div>
 
+{#snippet lineTime(line: LogLine)}
+  {#if showTimes && line.receivedAt}
+    <time
+      datetime={line.receivedAt}
+      title={line.receivedAt}
+      class="mr-3 inline-block min-w-[25ch] text-left text-fg-muted whitespace-nowrap"
+      >{logTimeLabel(line.receivedAt, job.startedAt)}</time
+    >
+  {/if}
+{/snippet}
+
 {#snippet lineRuns(runs: readonly StyledRun[], matches: readonly LineMatch[] | undefined)}
   {#if matches === undefined || matches.length === 0}
     {#each runs as run, i (i)}
@@ -702,12 +734,12 @@
         ><a
           href={formatLineFragment(job.id, line.number)}
           onclick={(event) => onLineAnchorClick(event, line.number)}
-          aria-label={`Line ${line.number} of ${job.name}`}
+          aria-label={lineLabel(line)}
           aria-current={isActive ? "location" : undefined}
           tabindex={tabLine === line.number ? 0 : -1}
           data-log-nav="true"
           onkeydown={onLineKeydown}
-          class={gutterClass(isActive)}>{line.number}</a
+          class={gutterClass(isActive)}>{@render lineTime(line)}{line.number}</a
         ><span
           style={groupDepthStyle(node.depth > 1 ? node.depth - 1 : 0)}
           class={node.depth > 0
@@ -734,11 +766,12 @@
         >{#if node.headerIndex !== null}<a
             href={formatLineFragment(job.id, group.startLine)}
             onclick={(event) => onLineAnchorClick(event, group.startLine)}
-            aria-label={`Line ${group.startLine} of ${job.name}`}
+            aria-label={lineLabel(lines[node.headerIndex])}
             aria-current={isActive ? "location" : undefined}
             tabindex={tabLine === group.startLine ? 0 : -1}
             onkeydown={onLineKeydown}
-            class={gutterClass(isActive)}>{group.startLine}</a
+            class={gutterClass(isActive)}
+            >{@render lineTime(lines[node.headerIndex])}{group.startLine}</a
           >{:else}<span
             aria-hidden="true"
             class="min-w-[3.5ch] select-none text-right text-fg-muted tabular-nums">…</span

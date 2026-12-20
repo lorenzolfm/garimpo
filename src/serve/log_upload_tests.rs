@@ -17,7 +17,7 @@ enum Fault {
 }
 
 struct Server {
-    _served: crate::testing::Served,
+    served: crate::testing::Served,
     control: ControlClient,
     worker: WorkerClient,
     bearer: String,
@@ -109,7 +109,7 @@ impl Server {
             .ok_or("no project")?;
         let look = served.look().await?;
         let (bearer, project_id) = (paired.bearer_token, project.id);
-        Ok(Self { _served: served, control, worker, bearer, project_id, look })
+        Ok(Self { served, control, worker, bearer, project_id, look })
     }
 
     fn authorized<T>(&self, message: T) -> tonic::Request<T> {
@@ -248,6 +248,68 @@ async fn queued(pieces: &[&str]) -> garimpo_worker::upload::Receiver {
 }
 
 #[tokio::test]
+async fn log_receipt_times_survive_queueing_and_retry_in_the_stream_and_mcp()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut server = Server::start().await?;
+    let lease = server.lease().await?;
+    let (sender, receiver) = garimpo_worker::upload::channel();
+    let stream = garimpo_worker::upload::Stream::Stdout;
+    sender.send(stream, b"first\n".to_vec()).await;
+    tokio::time::sleep(garimpo_worker::upload::FLUSH_EVERY * 2).await;
+    sender.send(stream, b"last\n".to_vec()).await;
+    drop(sender);
+    let (uploaded, _) = server.upload(&lease, &[Fault::AfterStore], receiver).await;
+    assert_eq!(uploaded.dropped_bytes, 0);
+    server.complete(&lease).await?;
+
+    let mut logs = server
+        .control
+        .stream_job_logs(crate::proto::StreamJobLogsRequest {
+            job_id: lease.job_id,
+            after_seq: None,
+            follow: false,
+        })
+        .await?
+        .into_inner();
+    let mut times = Vec::new();
+    while let Some(message) = logs.message().await? {
+        let at = message.chunk.unwrap().received_at.unwrap();
+        times.push(
+            time::OffsetDateTime::from_unix_timestamp(at.seconds)?
+                .replace_nanosecond(u32::try_from(at.nanos)?)?,
+        );
+    }
+    assert_eq!(times.len(), 2);
+    assert!(times[1] - times[0] >= time::Duration::milliseconds(500));
+
+    let (pool, closer, _client) = super::mcp_tests::pool_of(&server.served.test_database).await;
+    let token = super::mcp_tests::mint_writer(&pool, "log-times").await;
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(
+        pool,
+        std::sync::Arc::new(seal::testing::cipher()),
+    ));
+    let page = super::mcp_tests::tool_json(
+        &super::mcp_tests::call_tool(
+            &router,
+            &token,
+            "job_log",
+            serde_json::json!({"job_id": lease.job_id.to_string(), "timestamps": true}),
+        )
+        .await,
+    );
+    assert_eq!(page["content"], "first\nlast\n");
+    assert_eq!(page["timestamps"].as_array().unwrap().len(), 2);
+    for (index, at) in times.iter().enumerate() {
+        assert_eq!(
+            page["timestamps"][index]["received_at"],
+            at.format(&time::format_description::well_known::Rfc3339)?
+        );
+    }
+    closer.close();
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_chunk_is_stored_once_when_postgres_cancels_the_commit()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut server = Server::start().await?;
@@ -352,6 +414,7 @@ async fn an_undeclared_gap_and_a_different_overlap_are_refused()
             }),
             data: data.as_bytes().to_vec(),
             position: Some(garimpo_worker::proto::LogPosition { offset, lost_before }),
+            received_at: None,
         }]
     };
     server.store(chunk("stored", 0, 0)).await?;

@@ -1060,6 +1060,7 @@ mod tests {
             (
                 "job_log",
                 serde_json::to_value(crate::mcp::tools::JobLogOutput {
+                    timestamps: Vec::new(),
                     job_id: 10,
                     job_public_id: "01900000-0000-7000-8000-000000000010".to_owned(),
                     content: "ok".to_owned(),

@@ -485,6 +485,11 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "type": "string",
                     "description": "Job public_id (UUIDv7) or numeric job id."
                 },
+                "timestamps": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Include worker receipt times for byte ranges in this page."
+                },
                 "start_byte": {
                     "type": "integer",
                     "minimum": 0,
@@ -781,6 +786,8 @@ struct DeleteProjectProbeArgs {
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobLogArgs {
+    #[serde(default)]
+    timestamps: bool,
     job_id: String,
     start_byte: Option<u64>,
     max_bytes: Option<u64>,
@@ -985,7 +992,16 @@ pub(crate) struct JobLogPrevRangeOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct LogTimestampOutput {
+    pub(crate) start_byte: u64,
+    pub(crate) end_byte: u64,
+    pub(crate) received_at: String,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct JobLogOutput {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) timestamps: Vec<LogTimestampOutput>,
     pub(crate) job_id: i64,
     pub(crate) job_public_id: String,
     pub(crate) content: String,
@@ -1746,6 +1762,15 @@ pub(crate) fn map_job_log_output(
         max_bytes: prev.max_bytes.get(),
     });
     JobLogOutput {
+        timestamps: page
+            .timestamps
+            .into_iter()
+            .map(|stamp| LogTimestampOutput {
+                start_byte: stamp.start_byte,
+                end_byte: stamp.end_byte,
+                received_at: format_timestamp(stamp.received_at),
+            })
+            .collect(),
         job_id,
         job_public_id,
         content: page.content,
@@ -1986,7 +2011,7 @@ pub(crate) async fn execute(
             })?;
             let lookup = parse_job_lookup(&args.job_id)?;
             let request = parse_job_log_request(&args)?;
-            match features::mcp::job_log(pool, token.reach(), lookup, request)
+            match features::mcp::job_log(pool, token.reach(), lookup, request, args.timestamps)
                 .await
                 .map_err(ToolCallError::Database)?
             {

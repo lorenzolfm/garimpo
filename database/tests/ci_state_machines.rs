@@ -841,6 +841,7 @@ async fn fenced_lease_transitions_block_stale_worker_after_expiry_and_reassignme
     assert_eq!(stale_renew, database::queries::ci_runs::RenewLeaseOutcome::StaleLease);
 
     let chunk_input = [database::queries::ci_runs::LogChunkInput {
+        received_at: None,
         stream: database::types::JobLogStream::Stdout,
         data: database::types::ci::JobLogChunkData::try_new(b"stale log".to_vec()).unwrap(),
         position: None,
@@ -1135,6 +1136,7 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
 
     let append = async |lease, data: &[u8]| {
         let chunk = database::queries::ci_runs::LogChunkInput {
+            received_at: None,
             stream: database::types::JobLogStream::Stderr,
             data: database::types::ci::JobLogChunkData::try_new(data.to_vec()).unwrap(),
             position: None,
@@ -1908,21 +1910,47 @@ async fn append_log_chunks_and_batched_cursors_match_offsets() {
 
     let batch_one = vec![
         database::queries::ci_runs::LogChunkInput {
+            received_at: None,
             stream: database::types::JobLogStream::Stdout,
             data: database::types::ci::JobLogChunkData::try_new(b"alpha\n".to_vec()).unwrap(),
             position: None,
         },
         database::queries::ci_runs::LogChunkInput {
+            received_at: None,
             stream: database::types::JobLogStream::Stderr,
             data: database::types::ci::JobLogChunkData::try_new(b"beta-line\n".to_vec()).unwrap(),
             position: None,
         },
         database::queries::ci_runs::LogChunkInput {
+            received_at: None,
             stream: database::types::JobLogStream::System,
             data: database::types::ci::JobLogChunkData::try_new(b"ok".to_vec()).unwrap(),
             position: None,
         },
     ];
+    let mut invalid = batch_one[0].clone();
+    invalid.received_at = Some(time::OffsetDateTime::from_unix_timestamp(-62_135_596_801).unwrap());
+    let rejected = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::append_log_chunks(
+                connection,
+                worker.id,
+                logged_job_id,
+                leased.lease_id,
+                std::slice::from_ref(&invalid),
+            )
+            .await
+        })
+        .await;
+    assert!(matches!(
+        rejected,
+        Err(database::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::CheckViolation,
+            ref info,
+        ))) if info.constraint_name() == Some("job_log_chunks_received_at_range")
+    ));
+
     let first = setup
         .database
         .write(async |connection| {
@@ -1950,6 +1978,7 @@ async fn append_log_chunks_and_batched_cursors_match_offsets() {
     );
 
     let batch_two = vec![database::queries::ci_runs::LogChunkInput {
+        received_at: None,
         stream: database::types::JobLogStream::Stdout,
         data: database::types::ci::JobLogChunkData::try_new(b"tail!".to_vec()).unwrap(),
         position: None,
@@ -8052,6 +8081,7 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
     let ttl =
         database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
     let chunk = |data: &str, offset, lost_before| database::queries::ci_runs::LogChunkInput {
+        received_at: None,
         stream: database::types::JobLogStream::Stdout,
         data: database::types::ci::JobLogChunkData::try_new(data.as_bytes().to_vec()).unwrap(),
         position: Some(

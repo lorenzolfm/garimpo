@@ -1600,7 +1600,7 @@ mod tests {
         let (tx, mut rx) = crate::upload::channel();
         let drain_rx = tokio::spawn(async move {
             let mut received = Vec::new();
-            while let Some((_stream, chunk)) = rx.recv().await {
+            while let Some((_stream, chunk, _)) = rx.recv().await {
                 received.extend_from_slice(&chunk);
             }
             received
@@ -1830,7 +1830,7 @@ mod tests {
         let (logs, mut rx) = crate::upload::channel();
         let drained = tokio::spawn(async move {
             let mut received = Vec::new();
-            while let Some((_stream, chunk)) = rx.recv().await {
+            while let Some((_stream, chunk, _)) = rx.recv().await {
                 received.extend_from_slice(&chunk);
             }
             String::from_utf8(received).unwrap()
@@ -2061,7 +2061,7 @@ mod tests {
         let (logs, mut rx) = crate::upload::channel();
         let drain_rx = tokio::spawn(async move {
             let mut received = Vec::new();
-            while let Some((_stream, chunk)) = rx.recv().await {
+            while let Some((_stream, chunk, _)) = rx.recv().await {
                 received.extend_from_slice(&chunk);
             }
             received

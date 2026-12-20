@@ -109,6 +109,7 @@ export function streamBadgeClass(stream: BadgedLogStreamName): string {
 }
 
 export type LogChunkView = {
+  receivedAt?: string;
   jobId: string;
   seq: string;
   stream: LogStreamName;

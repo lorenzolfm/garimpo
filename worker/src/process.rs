@@ -206,6 +206,76 @@ fn push_bounded_tail(tail: &mut Vec<u8>, bytes: &[u8], cap: std::num::NonZeroUsi
     assert!(tail.len() <= limit, "tail buffer exceeded its bound after push");
 }
 
+#[derive(Default)]
+struct ReadTimes {
+    pending: std::collections::VecDeque<(usize, std::time::SystemTime)>,
+    masked: Vec<(usize, std::time::SystemTime)>,
+}
+
+impl ReadTimes {
+    fn output_len(&self) -> usize {
+        self.masked.last().map_or(0, |&(end, _)| end)
+    }
+
+    fn consume(&mut self, mut bytes: usize, redacted: bool) {
+        while bytes > 0 {
+            let (remaining, at) = self
+                .pending
+                .front_mut()
+                .unwrap_or_else(|| unreachable!("output comes from a read"));
+            let take = bytes.min(*remaining);
+            assert!(take > 0);
+            let at = *at;
+            *remaining -= take;
+            if *remaining == 0 {
+                self.pending.pop_front();
+            }
+            if !redacted {
+                self.extend(take, at);
+            }
+            bytes -= take;
+        }
+    }
+
+    fn extend(&mut self, len: usize, at: std::time::SystemTime) {
+        assert!(len > 0);
+        let end = self.output_len() + len;
+        match self.masked.last_mut() {
+            Some((last, time)) if *time == at => *last = end,
+            _ => self.masked.push((end, at)),
+        }
+    }
+
+    fn replaced(&mut self, offset: usize, raw_len: usize) {
+        assert!(offset >= self.output_len());
+        assert!(raw_len > 0);
+        self.consume(offset - self.output_len(), false);
+        self.extend(crate::secrets::REDACTED_BYTES.len(), self.pending[0].1);
+        self.consume(raw_len, true);
+    }
+
+    async fn send(
+        &mut self,
+        logs: &crate::upload::Sender,
+        stream: crate::upload::Stream,
+        data: Vec<u8>,
+    ) {
+        assert!(data.len() >= self.output_len());
+        self.consume(data.len() - self.output_len(), false);
+        assert_eq!(self.output_len(), data.len());
+        if let [(_, at)] = self.masked[..] {
+            self.masked.clear();
+            logs.send_at(stream, data, at).await;
+            return;
+        }
+        let mut start = 0;
+        for (end, at) in self.masked.drain(..) {
+            logs.send_at(stream, data[start..end].to_vec(), at).await;
+            start = end;
+        }
+    }
+}
+
 async fn read_into(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     stream: crate::upload::Stream,
@@ -214,6 +284,7 @@ async fn read_into(
     tail_cap: Option<std::num::NonZeroUsize>,
 ) -> Vec<u8> {
     let mut stream_masker = masker.new_stream();
+    let mut times = ReadTimes::default();
     let mut buffer = zeroize::Zeroizing::new(vec![0_u8; READ_BYTES]);
     let mut tail =
         tail_cap.map_or_else(Vec::new, |cap| Vec::with_capacity(cap.get().min(READ_BYTES)));
@@ -221,11 +292,13 @@ async fn read_into(
         match reader.read(&mut buffer).await {
             Ok(0) => break,
             Ok(read) => {
-                let redacted = stream_masker.push(&buffer[..read]);
+                times.pending.push_back((read, crate::upload::receipt_time()));
+                let redacted = stream_masker
+                    .push_tracking(&buffer[..read], |offset, len| times.replaced(offset, len));
                 if let Some(cap) = tail_cap {
                     push_bounded_tail(&mut tail, &redacted, cap);
                 }
-                logs.send(stream, redacted).await;
+                times.send(&logs, stream, redacted).await;
             },
             Err(error) => {
                 tracing::warn!(%error, "failed to read a job's output");
@@ -233,11 +306,12 @@ async fn read_into(
             },
         }
     }
-    let final_bytes = stream_masker.finish();
+    let final_bytes = stream_masker.finish_tracking(|offset, len| times.replaced(offset, len));
     if let Some(cap) = tail_cap {
         push_bounded_tail(&mut tail, &final_bytes, cap);
     }
-    logs.send(stream, final_bytes).await;
+    times.send(&logs, stream, final_bytes).await;
+    assert!(times.pending.is_empty());
     assert!(tail.len() <= tail_cap.map_or(0, std::num::NonZeroUsize::get));
     tail
 }
@@ -467,14 +541,14 @@ where
 #[cfg(test)]
 mod tests {
     #[tokio::test]
-    async fn masks_a_secret_split_across_reads_of_a_step_output() {
+    async fn step_log_preserves_read_times_while_masking_a_split_secret() {
         let secret = crate::secrets::SecretValue::new("ghs_SplitAcrossReads0123456789");
         let masker =
             std::sync::Arc::new(crate::secrets::SecretMasker::from_secrets([&secret]).unwrap());
         let argv = [
             "sh".to_owned(),
             "-c".to_owned(),
-            "printf 'token ghs_SplitAcross'; sleep 0.2; printf 'Reads0123456789 done\\n'"
+            "printf 'first\\ntoken ghs_SplitAcross'; sleep 0.6; printf 'Reads0123456789\\nlast\\n'"
                 .to_owned(),
         ];
         let step = crate::process::Step {
@@ -495,11 +569,15 @@ mod tests {
         assert!(matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success()));
         drop(logs);
         let mut log = Vec::new();
-        while let Some((stream, bytes)) = receiver.recv().await {
+        let mut times = Vec::new();
+        while let Some((stream, bytes, at)) = receiver.recv().await {
             assert_eq!(stream, crate::upload::Stream::Stdout);
+            times.push(at);
             log.extend_from_slice(&bytes);
         }
-        assert_eq!(String::from_utf8(log).unwrap(), "token [REDACTED] done\n");
+        assert_eq!(String::from_utf8(log).unwrap(), "first\ntoken [REDACTED]\nlast\n");
+        let delay = times.last().unwrap().duration_since(times[0]).unwrap();
+        assert!(delay >= std::time::Duration::from_millis(500));
     }
 
     #[tokio::test]

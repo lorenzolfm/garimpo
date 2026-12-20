@@ -250,6 +250,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
             }),
             data: b"evaluating flake\n".to_vec(),
             position: None,
+            received_at: None,
         },
         crate::proto::StreamLogsRequest {
             job_id: eval_job.id,
@@ -259,6 +260,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
             }),
             data: baseline.as_bytes().to_vec(),
             position: None,
+            received_at: None,
         },
         crate::proto::StreamLogsRequest {
             job_id: eval_job.id,
@@ -268,6 +270,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
             }),
             data: b"done\n".to_vec(),
             position: None,
+            received_at: None,
         },
     ]);
     let streamed =
@@ -397,6 +400,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 }),
                 data: output.as_bytes().to_vec(),
                 position: None,
+                received_at: None,
             }]),
             &bearer,
         ))

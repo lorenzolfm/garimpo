@@ -35,6 +35,7 @@ options (run list):
 
 options (run logs):
   --follow, -f                keep streaming until the job finishes
+  --timestamps                show worker receipt times in UTC
   --after-seq <seq>           resume streaming after log sequence number
 
 options (run trigger):
@@ -258,6 +259,7 @@ pub struct LogsArgs {
     pub job_id: i64,
     pub follow: bool,
     pub after_seq: Option<i64>,
+    pub timestamps: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -637,6 +639,7 @@ fn parse_run_logs(
     let mut job_id = None;
     let mut follow = false;
     let mut after_seq = None;
+    let mut timestamps = false;
 
     while let Some(raw) = iter.next() {
         if is_help_flag(&raw) {
@@ -653,6 +656,7 @@ fn parse_run_logs(
                 }
                 follow = true;
             },
+            "--timestamps" if inline.is_none() => timestamps = true,
             "--after-seq" => {
                 let val = take_value("--after-seq", inline, iter)?;
                 after_seq = Some(parse_non_negative_i64("--after-seq", &val)?);
@@ -672,7 +676,7 @@ fn parse_run_logs(
     };
     Ok(Command::Run {
         global,
-        command: Box::new(RunCommand::Logs(LogsArgs { job_id, follow, after_seq })),
+        command: Box::new(RunCommand::Logs(LogsArgs { job_id, follow, after_seq, timestamps })),
     })
 }
 
@@ -930,8 +934,16 @@ mod tests {
 
     #[test]
     fn parses_logs_follow_and_after_seq() {
-        let cmd = crate::args::Command::parse(["run", "logs", "7", "--follow", "--after-seq", "0"])
-            .unwrap();
+        let cmd = crate::args::Command::parse([
+            "run",
+            "logs",
+            "7",
+            "--timestamps",
+            "--follow",
+            "--after-seq",
+            "0",
+        ])
+        .unwrap();
         let crate::args::Command::Run { command, .. } = cmd else {
             panic!("expected Logs command");
         };
@@ -940,6 +952,7 @@ mod tests {
         };
         assert_eq!(logs.job_id, 7);
         assert!(logs.follow);
+        assert!(logs.timestamps);
         assert_eq!(logs.after_seq, Some(0));
     }
 

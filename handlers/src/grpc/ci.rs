@@ -1202,6 +1202,7 @@ fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::pr
         byte_offset: u32::try_from(*chunk.byte_offset)
             .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32")),
         created_at: Some(crate::grpc::timestamp(chunk.created_at)),
+        received_at: chunk.received_at.map(crate::grpc::timestamp),
     }
 }
 
@@ -1798,7 +1799,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 let data = database::types::ci::JobLogChunkData::try_new(chunk.data)
                     .map_err(|error| tonic::Status::invalid_argument(format!("data: {error}")))?;
                 let position = chunk.position.as_ref().map(parse_log_position).transpose()?;
+                let received_at = chunk
+                    .received_at
+                    .map(|at| crate::grpc::parse_timestamp("received_at", at))
+                    .transpose()?;
                 batch.push(database::queries::ci_runs::LogChunkInput {
+                    received_at,
                     stream: log_stream,
                     data,
                     position,

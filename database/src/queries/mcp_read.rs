@@ -115,6 +115,7 @@ pub struct RunPublicIdRow {
 )]
 #[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
 pub struct LogChunkRow {
+    pub received_at: Option<time::OffsetDateTime>,
     pub seq: crate::types::NonNegativeBigint,
     pub stream: crate::types::JobLogStream,
     pub byte_offset: crate::types::NonNegativeInteger,

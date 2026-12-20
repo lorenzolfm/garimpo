@@ -128,11 +128,18 @@ Read a job's log in tail mode (default) or byte-range mode, strictly capped at `
 | Argument | Type | Required | Description |
 | --- | --- | --- | --- |
 | `job_id` | string | yes | Job `public_id` (UUIDv7) or numeric job `id`. |
+| `timestamps` | boolean | no | Include worker receipt times. Defaults to `false`. |
 | `start_byte` | integer (`>= 0`) | no | Zero-based byte offset for range mode. Omit for tail mode. |
 | `max_bytes` | integer (`1..=65536`) | no | Maximum bytes to return (capped at 65536). Cannot be combined with `tail_bytes`. |
 | `tail_bytes` | integer (`1..=65536`) | no | Bytes from the end of the log in tail mode. Cannot be combined with `start_byte` or `max_bytes`. |
 
 **Returns:** `{ job_id, job_public_id, content, start_byte, end_byte, total_bytes, returned_bytes, truncated, has_more_before, has_more_after, next_offset, prev_range, paging_hint }`.
+
+For example, `{"job_id":"101","timestamps":true}` includes a `timestamps` array when the
+page contains timed chunks. Each entry has an RFC 3339 UTC `received_at` and absolute
+`start_byte` (inclusive) and `end_byte` (exclusive) clipped to the page. Lines starting in
+the same chunk share a time. Older chunks have no entry. The log text and byte offsets
+stay the same. Pass `timestamps` again on each page.
 
 ### `list_workers`
 

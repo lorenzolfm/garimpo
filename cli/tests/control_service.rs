@@ -471,6 +471,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 data: block.clone(),
                                 byte_offset: offset,
                                 created_at: Some(ts(1_766_000_020 + i64::from(index))),
+                                received_at: None,
                             }),
                         }))
                         .await,
@@ -489,6 +490,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                             data: b"waiting...\n".to_vec(),
                             byte_offset: 0,
                             created_at: Some(ts(1_766_000_020)),
+                            received_at: None,
                         }),
                     }))
                     .await,
@@ -512,6 +514,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                             data: data.to_vec(),
                             byte_offset: 0,
                             created_at: Some(ts(1_766_000_020 + seq)),
+                            received_at: (seq != 3).then_some(ts(seq)),
                         }),
                     }))
                     .await,
@@ -770,6 +773,42 @@ async fn run_watch_streams_updates_and_maps_terminal_states_and_shutdown() {
         .await
         .unwrap();
     assert_eq!(interrupted, garimpo_cli::commands::RunOutcome::Interrupted);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn run_logs_json_timestamps_leave_legacy_chunks_and_text_alone() {
+    let (server, _, handle) = start_mock_server().await.unwrap();
+    let cmd = garimpo_cli::args::Command::parse([
+        "run",
+        "logs",
+        "10",
+        "--server",
+        &server,
+        "--timestamps",
+        "--json",
+    ])
+    .unwrap();
+    let mut stdout = Vec::new();
+    let outcome = garimpo_cli::run_with_shutdown(
+        &cmd,
+        &garimpo_cli::config::EnvVars::default(),
+        &mut stdout,
+        &mut Vec::new(),
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, garimpo_cli::commands::RunOutcome::Success);
+    let lines: Vec<serde_json::Value> = String::from_utf8(stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines[0]["data"], "hello stdout\n");
+    assert_eq!(lines[0]["received_at"], "1970-01-01T00:00:01Z");
+    assert_eq!(lines[1]["received_at"], "1970-01-01T00:00:02Z");
+    assert!(lines[2].get("received_at").is_none());
     handle.abort();
 }
 
