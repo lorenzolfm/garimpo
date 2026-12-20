@@ -112,6 +112,10 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
 - CI `dev npm-audit`: `dev npm-audit` (npm advisories for `frontend/package-lock.json`)
+- CI `rust-builds-ignore-commit`: `nix build .#lib.rustBuildsIgnoreCommit.<sys>` (the Rust
+  derivations are the same in another commit that has no `frontend/`). It is a step and not a
+  flake check because it evaluates the flake from a second tree that it writes to the store, which
+  `nix flake check --no-build` can't do
 - CI runs `dev lint` for `statix`, `deadnix`, `shellcheck`, `actionlint`, `buf`,
   `ast-grep`, comments and layers. It runs
   `dev lint --against "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"`. The base is a PR's target or
@@ -125,7 +129,8 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   Some tests double the base count, so twice that count must fit in a `u32`.
 
 Garimpo checks pull requests. The required `garimpo / all` includes the flake checks,
-the default package, the five OCI image packages, and the deny, npm-audit, and lint steps.
+the default package, the five OCI image packages, and the deny, npm-audit, lint, and
+rust-builds-ignore-commit steps.
 On `main`, garimpo's `deploy` step and GitHub Actions both publish and deploy the images, until
 the repository variable `DEPLOY_FROM_GITHUB` is `off`. A newer push replaces a queued workflow run
 and allows an active run to finish.
@@ -161,6 +166,10 @@ is broken.
 - Each of the two steps waits only for what its `needs` lists. Add each new flake check, package and
   step to both lists, and each package to `extra_outputs` too. The flake's checks, `.#deploy` and
   `.#publishBatchImages` fail to evaluate until you do (`nix/deploy-gates.nix`).
+- A Rust derivation must not change with the commit or with files outside its sources, or each
+  deploy compiles it again. The server reads its commit from `GARIMPO_COMMIT` when it starts. Add
+  each new Rust build to `rustBuilds` in `flake.nix`, so that the `rust-builds-ignore-commit` step
+  covers it.
 - No step can have `allow_failure`, and only these two steps can have `when`. garimpo counts an
   allowed failure as passed, and skips a step when it skips one that the step needs.
 - `publish-batch-images` must never run on a push, and gets only the GHCR secrets. Both steps need

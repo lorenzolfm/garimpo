@@ -1594,6 +1594,23 @@
             };
           };
 
+          rustBuilds = {
+            garimpo = ciServer;
+            garimpo-analyst = ciAnalyst;
+            garimpo-worker = ciWorker;
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            garimpo-fuzz = fuzzImageBundle.fuzzBuilt;
+            garimpo-mutants-workspace = mutantsImageBundle.workspace;
+            garimpo-worker-static = workerImageBundle.staticWorker;
+          };
+
+          rustBuildsIgnoreCommit = import ./nix/rust-builds-ignore-commit.nix {
+            inherit pkgs system rustBuilds;
+            root = ./.;
+            inputs = { inherit nixpkgs rust-overlay crane; };
+          };
+
           formatter = pkgs.writeShellApplication {
             name = "garimpo-fmt";
             text = ''
@@ -1699,7 +1716,8 @@
           };
         in
         {
-          inherit packages;
+          inherit packages rustBuilds;
+          rustCheck = rustBuildsIgnoreCommit;
 
           checks =
             assert mutantTimeoutOutlastsNextest;
@@ -1720,7 +1738,11 @@
     {
       devShells = nixpkgs.lib.mapAttrs (_: built: { default = built.shell; }) bySystem;
 
-      lib.eloMutantsImage = nixpkgs.lib.mapAttrs (_: built: built.eloMutantsImage) bySystem;
+      lib = {
+        eloMutantsImage = nixpkgs.lib.mapAttrs (_: built: built.eloMutantsImage) bySystem;
+        rustBuilds = nixpkgs.lib.mapAttrs (_: built: built.rustBuilds) bySystem;
+        rustBuildsIgnoreCommit = nixpkgs.lib.mapAttrs (_: built: built.rustCheck) bySystem;
+      };
 
       packages = nixpkgs.lib.mapAttrs (_: built: built.packages) bySystem;
 

@@ -35,6 +35,14 @@ command = [
 ]
 
 [[steps]]
+name = "rust-builds-ignore-commit"
+arch = "x86_64-linux"
+command = [
+  "nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs",
+  ".#lib.rustBuildsIgnoreCommit.x86_64-linux",
+]
+
+[[steps]]
 name = "deploy"
 when.event = ["push"]
 when.branch = ["main"]
@@ -44,6 +52,7 @@ needs = [
   "deny",
   "npm-audit",
   "lint",
+  "rust-builds-ignore-commit",
   "actionlint",
   "analystImage",
   "clippy",
@@ -107,6 +116,7 @@ needs = [
   "deny",
   "npm-audit",
   "lint",
+  "rust-builds-ignore-commit",
   "actionlint",
   "analystImage",
   "clippy",

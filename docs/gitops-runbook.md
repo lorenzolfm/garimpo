@@ -391,6 +391,24 @@ The step links the images under `/nix/var/nix/gcroots/deploy` before it opens th
 after the merge, because it may not get that far. The links keep the build, so the next deploy
 doesn't start from nothing.
 
+### What a deploy builds
+
+The deploy worker has its own Nix store and no shared cache, and builds with `--cores 1`. So a
+deploy takes as long as what the push changed takes to build:
+
+| The push changes | The deploy builds |
+| --- | --- |
+| Only `frontend/` | The web app, then the four image archives. It compiles no Rust |
+| Rust sources, migrations, `proto/` or `.env` | The server, the analyst and the static worker, then the image archives. Also the web app if `proto/` changed |
+| `Cargo.toml` or `Cargo.lock` | The dependencies too, before the three binaries |
+| Only docs, `ci.toml` or workflows | The four image archives |
+
+The image archives change with each commit, because each image names its commit in a label and in
+its environment. The binaries don't: the server reads its commit from `GARIMPO_COMMIT` when it
+starts, and the `rust-builds-ignore-commit` step fails if a Rust derivation changes with the commit
+or with `frontend/`. A released image whose `GARIMPO_COMMIT` is missing or isn't a commit doesn't
+start. A build of no commit, like a local one, sets `none`, as `.env` does.
+
 ### The fuzz and mutants images
 
 The `publish-batch-images` step (`ci.toml`, `nix/publish-batch-images.sh`) builds and pushes
