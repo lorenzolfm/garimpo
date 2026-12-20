@@ -143,7 +143,14 @@
         >
           Runs
         </Button>
-        <Button href="/schedule" variant="secondary" size="sm" class="min-h-9">Schedule</Button>
+        <Button
+          href={`/schedule?project=${encodeURIComponent(slug)}`}
+          variant="secondary"
+          size="sm"
+          class="min-h-9"
+        >
+          Schedule
+        </Button>
         <Button
           href={`/insights?project=${encodeURIComponent(slug)}`}
           variant="secondary"

@@ -21,9 +21,15 @@
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
   import { reportHasContent } from "$lib/junit-report";
   import MutationReport from "$lib/components/MutationReport.svelte";
+  import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
+  import {
+    buildClusterInsightDraft,
+    type MutantClusterView,
+    type MutationClusterInsightDraft,
+  } from "$lib/mutants";
   import {
     AlertBanner,
     Button,
@@ -157,6 +163,27 @@
   let jobFilter = $state<JobListFilter>("all");
   let mobileJobsOpen = $state(false);
   let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
+  let insightDraft = $state<MutationClusterInsightDraft | null>(null);
+
+  const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
+  const createdInsightHref = $derived.by(() => {
+    if (!data.project) {
+      return null;
+    }
+    const encoded = encodeURIComponent(data.project.slug);
+    return createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
+      ? `/insights?project=${encoded}`
+      : `/insights?project=${encoded}&signal=mutation`;
+  });
+  const createdInsightLinkLabel = $derived(
+    createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
+      ? "Open project insights →"
+      : "Open mutation insights →",
+  );
+
+  function openInsightDrawer(cluster: MutantClusterView, target: string): void {
+    insightDraft = buildClusterInsightDraft(cluster, target);
+  }
 
   const deployWait = $derived(deployWaitText(jobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
@@ -756,6 +783,9 @@
   }
 
   afterNavigate(({ from, to, type, shallow }) => {
+    if (from?.params?.id !== to?.params?.id) {
+      insightDraft = null;
+    }
     if (type === "enter" || (type === "goto" && shallow) || to === null) {
       return;
     }
@@ -1124,6 +1154,22 @@
 
   {#if form?.problem}
     <AlertBanner tone="error">{form.problem}</AlertBanner>
+  {/if}
+  {#if createdInsight}
+    <AlertBanner tone="ok" title="Insight added to Stitch-Loop">
+      {#snippet action()}
+        {#if createdInsightHref}
+          <Button href={createdInsightHref} variant="secondary" size="sm">
+            {createdInsightLinkLabel}
+          </Button>
+        {/if}
+      {/snippet}
+      <p class="text-xs text-fg-secondary">
+        Created <span class="font-mono text-fg-primary">{createdInsight.title}</span
+        >{#if data.project}
+          {" "}for <span class="font-mono text-fg-primary">{data.project.slug}</span>{/if}.
+      </p>
+    </AlertBanner>
   {/if}
   {#if streamProblem}
     <AlertBanner tone="error">{streamProblem}</AlertBanner>
@@ -1552,7 +1598,10 @@
             <MarkdownSummary content={selectedJob.summary} />
           {/if}
           {#if mutation}
-            <MutationReport report={mutation} />
+            <MutationReport
+              report={mutation}
+              onCreateInsight={data.project ? openInsightDrawer : undefined}
+            />
           {/if}
           {#if fuzzSummary}
             <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
@@ -1596,5 +1645,20 @@
         </SurfaceCard>
       </div>
     </div>
+  {/if}
+
+  {#if insightDraft && data.project}
+    <CreateInsightDrawer
+      projectSlug={data.project.slug}
+      checkNames={[]}
+      machineNames={[]}
+      allowedMetrics={["mutation_cluster_survivors"]}
+      initialMetric={insightDraft.metric}
+      initialScope={insightDraft.scope}
+      initialTitle={insightDraft.title}
+      initialAction={insightDraft.action}
+      formAction="?/createInsight"
+      onclose={() => (insightDraft = null)}
+    />
   {/if}
 </div>

@@ -1,4 +1,5 @@
 import type { FuzzJobSummaryView } from "$lib/fuzz";
+import type { CreateInsightFieldErrors } from "$lib/performance";
 import type { StepArtifactView } from "$lib/runs";
 import { RerunRunMode } from "$lib/proto/garimpo/v1/control";
 import {
@@ -15,6 +16,7 @@ import {
   runJobViews,
   runView,
 } from "$lib/server/ci";
+import { handleCreateInsightAction } from "$lib/server/insights";
 import { mutationReports } from "$lib/server/mutants";
 import { getRunFuzzSummary } from "$lib/server/fuzz";
 import { control, invariant, unary } from "$lib/server/grpc";
@@ -235,6 +237,57 @@ export const actions: Actions = {
       }
       console.error("RerunJob failed:", caught);
       return fail(502, { problem: grpcProblem(caught), rerunJobId: jobId.toString() });
+    }
+  },
+  createInsight: async ({ params, request }) => {
+    const runId = parseId(params.id);
+    if (runId === null) {
+      return fail(404, {
+        action: "createInsight" as const,
+        fieldErrors: {} as CreateInsightFieldErrors,
+        problem: "No such run.",
+      });
+    }
+    try {
+      const client = control();
+      const [response, projects] = await Promise.all([
+        unary(client, client.getRun, { runId }),
+        listProjects(),
+      ]);
+      if (response.run === undefined) {
+        console.error("GetRun returned no run in response");
+        return fail(502, {
+          action: "createInsight" as const,
+          fieldErrors: {} as CreateInsightFieldErrors,
+          problem:
+            "Could not load this run because the control plane returned " +
+            "an incomplete response. Please try again.",
+        });
+      }
+      const project = projects.find((candidate) => candidate.id === response.run?.projectId);
+      if (project === undefined) {
+        return fail(404, {
+          action: "createInsight" as const,
+          fieldErrors: {} as CreateInsightFieldErrors,
+          problem: "Project not found for this run.",
+        });
+      }
+      return handleCreateInsightAction(request, { pinnedProjectSlug: project.slug });
+    } catch (caught) {
+      const code = grpcCode(caught);
+      if (code === GrpcStatus.NOT_FOUND) {
+        return fail(404, {
+          action: "createInsight" as const,
+          fieldErrors: {} as CreateInsightFieldErrors,
+          problem: "No such run.",
+        });
+      }
+      console.error("GetRun failed during createInsight:", caught);
+      return fail(502, {
+        action: "createInsight" as const,
+        fieldErrors: {} as CreateInsightFieldErrors,
+        problem: grpcProblem(caught),
+      });
     }
   },
 };

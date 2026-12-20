@@ -207,7 +207,7 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
 
     for (const [href, label] of [
       ["/runs?project=garimpo", "Runs"],
-      ["/schedule", "Schedule"],
+      ["/schedule?project=garimpo", "Schedule"],
       ["/insights?project=garimpo", "Insights"],
     ]) {
       const escapedHref = href.replaceAll("/", "\\/").replaceAll("?", "\\?");
