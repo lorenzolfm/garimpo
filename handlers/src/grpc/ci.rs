@@ -1495,8 +1495,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         } else {
                             None
                         };
-                    let cache_substituter = if let (Some(origin), Some(name)) =
-                        (&self.state.cache_url, &project.cache_name)
+                    let cache = if let Some(name) = &project.cache_name
+                        && (self.state.cache_url.is_some() || cache_push_name.is_some())
                     {
                         match features::nix_cache::ensure_cache(
                             &self.state.database,
@@ -1505,23 +1505,37 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         )
                         .await
                         {
-                            Ok(cache) => Some(crate::proto::CacheSubstituter {
-                                url: format!("{origin}/cache/{name}"),
-                                public_key: features::nix_cache::format_public_key(
-                                    name,
-                                    &cache.signing_public_key,
-                                ),
-                            }),
+                            Ok(cache) => Some(cache),
                             Err(error) => {
-                                tracing::warn!(%error, "could not prepare the Nix substituter");
+                                tracing::warn!(%error, "could not prepare the Nix cache");
                                 None
                             },
                         }
                     } else {
                         None
                     };
+                    let cache_substituter =
+                        self.state.cache_url.as_ref().zip(cache.as_ref()).map(|(origin, cache)| {
+                            crate::proto::CacheSubstituter {
+                                url: format!("{origin}/cache/{}", cache.name),
+                                public_key: features::nix_cache::format_public_key(
+                                    &cache.name,
+                                    &cache.signing_public_key,
+                                ),
+                            }
+                        });
+                    let cache_upstream_public_keys =
+                        cache.filter(|_| cache_push_name.is_some()).map_or_default(|cache| {
+                            cache
+                                .upstream_keys()
+                                .as_slice()
+                                .iter()
+                                .map(|key| key.as_str().to_owned())
+                                .collect()
+                        });
                     Some(crate::proto::LeasedJobAssignment {
                         cache_substituter,
+                        cache_upstream_public_keys,
                         cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
                         log_positions: true,
                         job: Some(proto_job(&leased.job)),

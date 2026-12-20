@@ -81,6 +81,7 @@ message LeasedJobAssignment {
   CacheSubstituter cache_substituter = 9;
   repeated string cache_push_branches = 10;
   bool log_positions = 11;
+  repeated string cache_upstream_public_keys = 12;
 }
 
 message LeaseJobResponse {

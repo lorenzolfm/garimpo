@@ -25,6 +25,8 @@ const NIX_REFERENCES_COUNT_MAX: usize = 4_096;
 const NIX_SIGNATURES_COUNT_MAX: usize = 64;
 const NIX_SIGNATURE_SIZE_MAX: usize = 512;
 const NIX_CA_SIZE_MAX: usize = 256;
+const NIX_BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
+const UPSTREAM_KEYS_MAX: usize = 8;
 const SHA256_BYTES: usize = 32;
 const PATH_INFO_ROOT_BATCH_MAX: usize = 256;
 const PATH_INFO_JSON_BYTES_MAX: usize = 64 * 1024 * 1024;
@@ -85,6 +87,8 @@ pub struct LocalPathInfo {
 pub struct PushSummary {
     pub root_paths: usize,
     pub closure_paths: usize,
+    pub upstream_paths: usize,
+    pub upstream_bytes: u64,
     pub missing_paths: usize,
     pub uploaded: usize,
     pub already_present: usize,
@@ -174,6 +178,108 @@ fn decode_nixbase32_sha256(text: &str) -> Result<[u8; SHA256_BYTES], String> {
         }
     }
     Ok(out)
+}
+
+fn encode_nixbase32_sha256(digest: &[u8; SHA256_BYTES]) -> String {
+    (0..NIX_BASE32_SHA256_LEN)
+        .rev()
+        .map(|n| {
+            let bit = n * 5;
+            let (i, j) = (bit / 8, bit % 8);
+            let next = digest.get(i + 1).copied().unwrap_or(0);
+            let digit = (u16::from_le_bytes([digest[i], next]) >> j) & 0x1f;
+            char::from(NIX_BASE32_ALPHABET[usize::from(digit)])
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UpstreamKey {
+    name: String,
+    key: ed25519_dalek::VerifyingKey,
+}
+
+impl UpstreamKey {
+    fn parse(text: &str) -> Option<Self> {
+        let (name, encoded) = text.split_once(':')?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes.try_into().ok()?).ok()?;
+        (!name.is_empty()).then(|| Self { name: name.to_owned(), key })
+    }
+
+    fn signed(&self, fingerprint: &str, signature: &str) -> bool {
+        let Some((name, encoded)) = signature.split_once(':') else {
+            return false;
+        };
+        name == self.name
+            && base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()
+                .and_then(|bytes| ed25519_dalek::Signature::from_slice(&bytes).ok())
+                .is_some_and(|signature| {
+                    self.key.verify_strict(fingerprint.as_bytes(), &signature).is_ok()
+                })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpstreamKeys(Vec<UpstreamKey>);
+
+impl UpstreamKeys {
+    #[must_use]
+    pub fn parse(texts: &[String]) -> Self {
+        let mut keys = Vec::new();
+        for text in texts.iter().take(UPSTREAM_KEYS_MAX) {
+            if let Some(key) = UpstreamKey::parse(text) {
+                keys.push(key);
+            } else {
+                tracing::warn!(key = text, "ignoring an invalid upstream cache key");
+            }
+        }
+        Self(keys)
+    }
+
+    fn signed(&self, info: &LocalPathInfo) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        let fingerprint = fingerprint(info);
+        info.signatures
+            .iter()
+            .any(|signature| self.0.iter().any(|key| key.signed(&fingerprint, signature)))
+    }
+}
+
+fn fingerprint(info: &LocalPathInfo) -> String {
+    assert!(info.references.is_sorted());
+    let references: Vec<String> =
+        info.references.iter().map(|name| format!("{NIX_STORE_PREFIX}{name}")).collect();
+    format!(
+        "1;{};sha256:{};{};{}",
+        info.store_path,
+        encode_nixbase32_sha256(&info.nar_sha256),
+        info.nar_size,
+        references.join(",")
+    )
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Upstream {
+    paths: std::collections::BTreeSet<String>,
+    bytes: u64,
+}
+
+impl Upstream {
+    #[must_use]
+    pub fn of(closure: &[LocalPathInfo], keys: &UpstreamKeys) -> Self {
+        let mut upstream = Self::default();
+        for info in closure.iter().filter(|info| keys.signed(info)) {
+            upstream.paths.insert(info.store_path.clone());
+            upstream.bytes = upstream.bytes.saturating_add(info.nar_size);
+        }
+        assert!(upstream.paths.len() <= closure.len());
+        upstream
+    }
 }
 
 fn decode_hex_sha256(text: &str) -> Result<[u8; SHA256_BYTES], String> {
@@ -1446,12 +1552,15 @@ pub async fn push_closure(
     env: &[(String, String)],
     tmp_dir: &std::path::Path,
     closure: &[LocalPathInfo],
+    upstream: &Upstream,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<PushSummary, String> {
     assert!(closure.len() <= CACHE_PUSH_CLOSURE_PATHS_MAX);
     let mut summary = PushSummary {
         root_paths: 0,
         closure_paths: closure.len(),
+        upstream_paths: upstream.paths.len(),
+        upstream_bytes: upstream.bytes,
         missing_paths: 0,
         uploaded: 0,
         already_present: 0,
@@ -1463,7 +1572,9 @@ pub async fn push_closure(
 
     let deadline = tokio::time::Instant::now() + CACHE_PUSH_TOTAL_TIMEOUT;
     let mut missing_set = std::collections::BTreeSet::new();
-    for batch in closure.chunks(QUERY_MISSING_PATHS_BATCH_MAX) {
+    let ours: Vec<&LocalPathInfo> =
+        closure.iter().filter(|entry| !upstream.paths.contains(&entry.store_path)).collect();
+    for batch in ours.chunks(QUERY_MISSING_PATHS_BATCH_MAX) {
         if shutdown.is_cancelled() {
             return Err("cancelled by worker shutdown".to_owned());
         }
@@ -1585,6 +1696,8 @@ pub async fn push_job_outputs(
     command: &[String],
     env: &[(String, String)],
     nix_system: crate::NixSystem,
+    upstream_keys: UpstreamKeys,
+    logs: &crate::upload::Sender,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<PushSummary, String> {
     let started = tokio::time::Instant::now();
@@ -1599,6 +1712,21 @@ pub async fn push_job_outputs(
         return Ok(PushSummary::default());
     }
     let closure = query_closure_info(&invocation, source, env, &root_paths, shutdown).await?;
+    let (closure, upstream) = tokio::task::spawn_blocking(move || {
+        let upstream = Upstream::of(&closure, &upstream_keys);
+        (closure, upstream)
+    })
+    .await
+    .map_err(|error| format!("checking upstream signatures: {error}"))?;
+    if !upstream.paths.is_empty() {
+        logs.system(&format!(
+            "left {} of {} closure paths ({} bytes unpacked) to the upstream caches that sign them",
+            upstream.paths.len(),
+            closure.len(),
+            upstream.bytes
+        ))
+        .await;
+    }
     let mut summary = push_closure(
         client,
         cache_name,
@@ -1608,6 +1736,7 @@ pub async fn push_job_outputs(
         env,
         tmp_dir,
         &closure,
+        &upstream,
         shutdown,
     )
     .await?;
@@ -1617,6 +1746,8 @@ pub async fn push_job_outputs(
         job_id,
         root_paths = summary.root_paths,
         closure_paths = summary.closure_paths,
+        upstream_paths = summary.upstream_paths,
+        upstream_bytes = summary.upstream_bytes,
         missing_paths = summary.missing_paths,
         uploaded = summary.uploaded,
         already_present = summary.already_present,
@@ -1740,6 +1871,52 @@ mod tests {
             parsed[0].references,
             ["2al3w435kf5zd3b46yspkwg0vbkabcyb-dep-a", "qyfvmac9czhy8iw3iwyx12525y1xyck3-dep-b",]
         );
+    }
+
+    #[test]
+    fn leaves_only_paths_with_a_valid_upstream_signature() {
+        let json = r#"{
+          "/nix/store/4r0d1hm8458zz59xrh22ga2p0nkwvbpy-libunistring-1.4.2": {
+            "narHash": "sha256-wJI1qF5J46evpvQfpHHWCFJwGkjIRaQL3/u8n93rX6I=",
+            "narSize": 2083096,
+            "references": ["/nix/store/4r0d1hm8458zz59xrh22ga2p0nkwvbpy-libunistring-1.4.2"],
+            "signatures": ["SIGNATURE"]
+          }
+        }"#;
+        let signature = concat!(
+            "cache.nixos.org-1:8+gSZ1D1G6LWik2PTPsdY9KH2rtddjxrxLpCXmJoiT9VTRclqm8uOflp",
+            "JZasmjau8aD/nK47YONrcyuPpXWOAA==",
+        );
+        let keys = |texts: &[&str]| {
+            let texts: Vec<String> = texts.iter().map(|text| (*text).to_owned()).collect();
+            crate::cache_push::UpstreamKeys::parse(&texts)
+        };
+        let nixos = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
+        let closure = |signature: &str| {
+            let json = json.replace("SIGNATURE", signature);
+            crate::cache_push::parse_path_info_json(json.as_bytes()).unwrap()
+        };
+        let left = |closure: &[crate::cache_push::LocalPathInfo], keys| {
+            let upstream = crate::cache_push::Upstream::of(closure, &keys);
+            (upstream.paths.len(), upstream.bytes)
+        };
+        let signed = closure(signature);
+        assert_eq!(left(&signed, keys(&[nixos])), (1, 2_083_096));
+        assert_eq!(left(&signed, keys(&["broken", nixos])), (1, 2_083_096));
+        assert_eq!(left(&signed, keys(&[])), (0, 0));
+        assert_eq!(left(&signed, keys(&[&nixos.replace("org-1", "org-2")])), (0, 0));
+        assert_eq!(left(&closure(&signature.replace("8+gS", "8+gT")), keys(&[nixos])), (0, 0));
+        assert_eq!(left(&closure("cache.nixos.org-1:forged"), keys(&[nixos])), (0, 0));
+
+        let tampered = |change: fn(&mut crate::cache_push::LocalPathInfo)| {
+            let mut closure = signed.clone();
+            change(&mut closure[0]);
+            left(&closure, keys(&[nixos]))
+        };
+        assert_eq!(tampered(|info| info.nar_sha256[0] ^= 1), (0, 0));
+        assert_eq!(tampered(|info| info.nar_size += 1), (0, 0));
+        assert_eq!(tampered(|info| info.references.clear()), (0, 0));
+        assert_eq!(tampered(|info| info.store_path.push('3')), (0, 0));
     }
 
     fn make_writable(path: &std::path::Path) {

@@ -95,6 +95,44 @@ async fn nix_cache_tables_enforce_domain_uniqueness_immutability_and_path_invari
         .unwrap_err();
     assert_eq!(constraint(&rename_cache), Some("nix_caches_immutable"));
 
+    let key = |name: &str, body: &str| format!("{name}:{}=", body.repeat(43));
+    let last = |name: &str, byte: &str| format!("{name}:{}{byte}=", "A".repeat(42));
+    let padded = format!("{}=", key("long", "A"));
+    let nine: Vec<String> = (0..9).map(|index| key(&format!("up-{index}"), "A")).collect();
+    for bad in [
+        vec![key("main", "A")],
+        vec![key("", "A")],
+        vec![key("up", "A"), last("up", "E")],
+        vec![last("up", "B")],
+        vec![key("up 1", "A")],
+        vec![padded],
+        nine.clone(),
+    ] {
+        assert!(
+            database::types::nix_cache::NixUpstreamKeys::parse(bad.clone()).is_err()
+                || bad == [key("main", "A")]
+        );
+        let rejected = client
+            .execute(
+                "UPDATE nix_caches SET upstream_public_keys = $1 WHERE id = $2",
+                &[&bad, &cache_id],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(constraint(&rejected), Some("nix_caches_upstream_public_keys_valid"));
+    }
+    for good in [Vec::new(), vec![last("up", "8")], nine[..8].to_vec()] {
+        let parsed = database::types::nix_cache::NixUpstreamKeys::parse(good.clone()).unwrap();
+        assert_eq!(parsed.as_slice().len(), good.len());
+        client
+            .execute(
+                "UPDATE nix_caches SET upstream_public_keys = $1 WHERE id = $2",
+                &[&good, &cache_id],
+            )
+            .await
+            .unwrap();
+    }
+
     let nar_id: i64 = client
         .query_one(
             "INSERT INTO nix_cache_nars (

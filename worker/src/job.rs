@@ -5420,10 +5420,57 @@ async fn run_with_backend<B: JobBackend>(
         let (raw_ending, exec_stats) =
             execute(context, &assignment, clone_token, &job, &scratch, &logs, &mut stopper).await;
         let ending = resolve_ending_for_shutdown(raw_ending, context.shutdown.is_cancelled());
+        let upstream_keys =
+            crate::cache_push::UpstreamKeys::parse(&assignment.cache_upstream_public_keys);
         let cache_push_name = cache_push_target(assignment);
         let line = ending_line(&ending);
         tracing::info!(ending = line, "the job ended");
         logs.system(&line).await;
+        let succeeded = matches!(
+            ending,
+            Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
+        );
+        if succeeded
+            && !context.shutdown.is_cancelled()
+            && let Some(cache_name) = cache_push_name
+            && let Some(executed) = exec_stats.executed
+        {
+            let tmp_dir = scratch.join("tmp");
+            let shutdown = context.shutdown.child_token();
+            let push = crate::cache_push::push_job_outputs(
+                &context.client,
+                &cache_name,
+                job.id,
+                lease_id,
+                &executed.cwd,
+                &tmp_dir,
+                &executed.argv,
+                &executed.env,
+                context.host.nix_system(),
+                upstream_keys,
+                &logs,
+                &shutdown,
+            );
+            tokio::pin!(push);
+            let result = tokio::select! {
+                result = &mut push => result,
+                cause = stopper.wait() => {
+                    shutdown.cancel();
+                    let grace = std::time::Duration::from_secs(10);
+                    if tokio::time::timeout(grace, push).await.is_err() {
+                        tracing::warn!("timed out stopping Nix cache upload");
+                    }
+                    Err(format!("upload stopped: {cause:?}"))
+                }
+            };
+            if let Err(error) = result {
+                tracing::warn!(
+                    cache = cache_name,
+                    %error,
+                    "pushing build outputs to garimpo cache failed"
+                );
+            }
+        }
         drop(logs);
         let logs_wait = if ending == Ending::Abandon(crate::process::StopCause::Shutdown) {
             SHUTDOWN_LOGS_WAIT
@@ -5454,49 +5501,6 @@ async fn run_with_backend<B: JobBackend>(
             && let Some(value) = context.flake_checks.get(key)
         {
             flake = FlakeObservation::Known(value);
-        }
-        let succeeded = matches!(
-            ending,
-            Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_))
-        );
-        if succeeded
-            && !context.shutdown.is_cancelled()
-            && let Some(cache_name) = cache_push_name
-            && let Some(executed) = exec_stats.executed
-        {
-            let tmp_dir = scratch.join("tmp");
-            let shutdown = context.shutdown.child_token();
-            let push = crate::cache_push::push_job_outputs(
-                &context.client,
-                &cache_name,
-                job.id,
-                lease_id,
-                &executed.cwd,
-                &tmp_dir,
-                &executed.argv,
-                &executed.env,
-                context.host.nix_system(),
-                &shutdown,
-            );
-            tokio::pin!(push);
-            let result = tokio::select! {
-                result = &mut push => result,
-                cause = stopper.wait() => {
-                    shutdown.cancel();
-                    let grace = std::time::Duration::from_secs(10);
-                    if tokio::time::timeout(grace, push).await.is_err() {
-                        tracing::warn!("timed out stopping Nix cache upload");
-                    }
-                    Err(format!("upload stopped: {cause:?}"))
-                }
-            };
-            if let Err(error) = result {
-                tracing::warn!(
-                    cache = cache_name,
-                    %error,
-                    "pushing build outputs to garimpo cache failed"
-                );
-            }
         }
         drop(exec_stats.build_roots);
         let reported = match ending {
@@ -6887,6 +6891,7 @@ mod tests {
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
         }
@@ -7318,6 +7323,7 @@ mod tests {
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
         };
@@ -7737,6 +7743,7 @@ when.paths = ["docs/**"]
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
         };
@@ -8512,6 +8519,7 @@ command = \"true\"
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
         };
@@ -9919,6 +9927,7 @@ command = "echo publish"
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
         };
