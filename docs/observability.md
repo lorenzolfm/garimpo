@@ -105,11 +105,12 @@ Use the RPC histogram grouped by `rpc_response_status_code` to investigate failu
 | `receive` | Total time awaiting and decoding stream messages, including end of stream. |
 | `backpressure` | Total time sending chunks and finish to the bounded writer channel. |
 | `storage` | Temp file setup, writes, compressed SHA-256, `sync_all` and close. |
-| `verify` | Reopen and read the file, decode zstd, check size and uncompressed SHA-256. |
+| `verify` | Inline zstd decode during chunk writes, frame completion, size and uncompressed SHA-256. |
 
 Do not add the phases. Transfer includes receive, backpressure and handler validation.
 Backpressure includes send overhead and scheduling delays even when the channel has room.
-Storage excludes waits for chunks and overlaps transfer. Verification follows file sync.
+Storage and verify exclude waits for chunks and overlap transfer during chunk ingestion;
+final hash checks complete before `sync_all`.
 Store locking, final placement and database work appear only in the overall RPC time.
 To compare p99 seconds by phase, use
 
