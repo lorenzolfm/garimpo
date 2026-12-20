@@ -159,7 +159,8 @@ jobs:
     needs: [nix]
     if: >-
       ${{ github.ref == 'refs/heads/main'
-      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
+      && (github.event_name == 'workflow_dispatch'
+          || (github.event_name == 'push' && vars.DEPLOY_FROM_GITHUB != 'off')) }}
     runs-on: >-
       ${{
         (vars.SELF_HOSTED_RUNNER != ''

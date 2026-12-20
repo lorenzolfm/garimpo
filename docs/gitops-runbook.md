@@ -328,3 +328,96 @@ Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
   fingerprint permanently (until reopened manually). Close as **completed** when fixed; if the
   signal returns, Sentinel reopens it as a regression. For standing noise, add a `[[mute]]` entry
   to `sentinel.toml`.
+
+---
+
+## 7. Deploy garimpo
+
+On a push to `main`, once every check, package and step passes, garimpo's own `deploy` step
+(`ci.toml`, `nix/deploy.sh`) pushes the six images to GHCR and moves homelab's pins in one pull
+request, with homelab's `image_deploy.py`. The `publish` and `deploy` jobs of
+`.github/workflows/ci.yml` do the same from GitHub. They run on each push to `main` until the
+repository variable `DEPLOY_FROM_GITHUB` is `off`, and after that only when started by hand.
+
+### What the step does
+
+1. Reads the pins in homelab's `main` and decides what to move. The server and the web app always
+   move, together. The worker and the analyst move only when their inputs changed since the commit
+   homelab pins for them. All of the worker's pins move together.
+2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The `lint`
+   step compares with the push before, so it passes on the push after one that broke the rule.
+3. Pushes all six images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
+4. Reads homelab again, opens the pull request and waits for its merge.
+5. Reads homelab once more. If an older deploy landed on top, it deploys once more.
+
+| homelab pins | The step |
+| --- | --- |
+| This commit | Passes and changes nothing, unless the worker or the analyst still has to move |
+| A newer commit of `main` | Passes and changes nothing |
+| An older commit in this commit's history | Deploys |
+| Anything else: an unrelated commit, pins that disagree, a missing pin or one without a digest | Fails and changes nothing |
+
+If the pins disagree, make them agree in homelab, then rerun the step. It also fails before the pull
+request if a secret is missing or an upload fails.
+
+The secrets are `GHCR_USERNAME`, `GHCR_TOKEN` (`write:packages` only) and `HOMELAB_REPO_TOKEN`
+(Contents and Pull requests on homelab), on the project's Secrets tab, for `refs/heads/main`.
+
+### The deploy restarts garimpo
+
+Once the pull request merges, Argo CD replaces the server and, if its pins moved, the worker that
+runs the step. The step can then end as failed or lost although the deploy worked. After the merge
+it only checks homelab again, so nothing is lost:
+
+- **Did it deploy?** Homelab's pins say so. The deploy worked if `garimpo` and `garimpo-web` name the
+  commit, or a newer one:
+
+  ```bash
+  git -C <homelab> fetch origin
+  git -C <homelab> grep -nE 'ghcr.io/lorenzolfm/garimpo(-web|-worker|-analyst)?:' origin/main -- apps
+  ```
+
+- **Rerun the step** to turn the run green. If homelab pins this commit or a newer one, it passes
+  without pushing or changing anything.
+- If it was cut off before the merge, homelab's pull request may still be open with auto-merge on,
+  and can merge without the step. A rerun or the next push replaces it.
+
+The step links the images under `/nix/var/nix/gcroots/deploy` before it opens the pull request, not
+after the merge, because it may not get that far. The links keep the build, so the next deploy
+doesn't start from nothing.
+
+### When garimpo is broken
+
+Neither way out needs garimpo. Start with the revert, which is the fastest.
+
+| Situation | Way out |
+| --- | --- |
+| The new version is broken and the one before worked | **Revert in homelab** |
+| The fix is on `main`, but garimpo can't run the `deploy` step | **Deploy from GitHub** |
+| There is no version to go back to, or the database can't go back | **Deploy from GitHub**, with the fix on `main` |
+| garimpo can't report `garimpo / all`, so the fix can't merge | Revert in homelab. If that isn't possible, [disable the rule](https://github.com/lorenzolfm/homelab/blob/main/apps/garimpo/README.md#recover-when-garimpo-cannot-check-its-own-fix) for the merge |
+
+**Revert in homelab**
+
+1. Cancel garimpo's runs on `main` that haven't deployed yet, and close an open homelab pull request
+   from `deploy/garimpo`. Either could bring the broken version back.
+2. Check the migrations of the version you leave. Each one must work with the release before it, so
+   going back one deploy is safe. Check each migration before going back further.
+3. Revert the deploy's pull request in homelab and merge it. GitHub Actions runs its checks.
+4. Fix or revert the change on garimpo's `main`. Until then, a rerun of the broken commit's `deploy`
+   step, or the next push, deploys it again.
+
+**Deploy from GitHub**
+
+1. Cancel garimpo's running `deploy` step, if there is one, so only one side deploys.
+2. Start the workflow. It runs every check, pushes the images and opens the homelab pull request:
+
+   ```bash
+   gh workflow run ci.yml --repo lorenzolfm/garimpo --ref main
+   ```
+
+3. It runs on homelab-2's GitHub runner. If that is down too, run `gh variable delete
+   SELF_HOSTED_RUNNER --repo lorenzolfm/garimpo` first, and it runs on GitHub's machines. Set the
+   variable again afterwards.
+
+This needs `HOMELAB_REPO_TOKEN` in the repository's GitHub secrets, so keep it there after the switch.

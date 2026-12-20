@@ -1551,6 +1551,19 @@
             '';
           };
 
+          deployBundle = import ./nix/deploy.nix {
+            inherit pkgs revision;
+            root = ./.;
+            images = {
+              garimpo = image;
+              garimpo-analyst = analystImageBundle.image;
+              garimpo-fuzz = fuzzImageBundle.image;
+              garimpo-mutants = mutantsImageBundle.image;
+              garimpo-web = webImage;
+              garimpo-worker = workerImageBundle.image;
+            };
+          };
+
           formatter = pkgs.writeShellApplication {
             name = "garimpo-fmt";
             text = ''
@@ -1588,8 +1601,7 @@
               echo "garimpo: rust $rust; run 'dev help' for the command set" >&2
             '';
           };
-        in
-        {
+
           packages = {
             inherit dev serviceClosures web;
             garimpo = ciServer;
@@ -1604,40 +1616,59 @@
             analystImage = analystImageBundle.image;
             fuzzImage = fuzzImageBundle.image;
             mutantsImage = mutantsImageBundle.image;
+          }
+          // pkgs.lib.optionalAttrs deploys {
+            deploy =
+              assert deployWaitsForEveryGate;
+              deployBundle.deploy;
           };
+
+          checks = {
+            inherit
+              actionlint
+              clippy
+              fmtRust
+              fmtNix
+              fmtProto
+              migrations
+              shellcheck
+              webCheck
+              workerDeploy
+              ;
+            lineWidth = lineWidthCheck;
+            inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
+            runnerEntrypoint = runnerEntrypointBundle.check;
+            test = tested;
+            testPostgres = testPostgresCheck;
+            devShell = shell.inputDerivation;
+            inherit formatter installGitHooks preCommitHook;
+          }
+          // moduleChecks
+          // sharedCiChecks
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            workerImage = workerImageBundle.check;
+            analystImage = analystImageBundle.check;
+            fuzzImage = fuzzImageBundle.check;
+            mutantsImage = mutantsImageBundle.check;
+          }
+          // pkgs.lib.optionalAttrs deploys { deployScript = deployBundle.check; };
+
+          deploys = system == "x86_64-linux";
+          deployWaitsForEveryGate = import ./nix/deploy-gates.nix {
+            inherit system checks packages;
+            inherit (pkgs) lib;
+            ci = builtins.fromTOML (builtins.readFile ./ci.toml);
+          };
+        in
+        {
+          inherit packages;
 
           checks =
             assert mutantTimeoutOutlastsNextest;
             assert mutantsRunDefaultProfile;
             assert mutantsPassNoNextestConfig;
-            {
-              inherit
-                actionlint
-                clippy
-                fmtRust
-                fmtNix
-                fmtProto
-                migrations
-                shellcheck
-                webCheck
-                workerDeploy
-                ;
-              lineWidth = lineWidthCheck;
-              inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
-              runnerEntrypoint = runnerEntrypointBundle.check;
-              test = tested;
-              testPostgres = testPostgresCheck;
-              devShell = shell.inputDerivation;
-              inherit formatter installGitHooks preCommitHook;
-            }
-            // moduleChecks
-            // sharedCiChecks
-            // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-              workerImage = workerImageBundle.check;
-              analystImage = analystImageBundle.check;
-              fuzzImage = fuzzImageBundle.check;
-              mutantsImage = mutantsImageBundle.check;
-            };
+            assert !deploys || deployWaitsForEveryGate;
+            checks;
 
           eloMutantsImage = import ./nix/elo-mutants-image.nix {
             inherit pkgs craneLib;
