@@ -92,23 +92,10 @@ pub(crate) async fn tick_ci_schedules_at_in_tx(
             continue;
         }
 
-        let raw_ref = format!("refs/heads/{}", &*schedule.branch);
-        let Ok(ref_name) = database::types::GitRefName::try_from(raw_ref) else {
-            tracing::warn!(
-                schedule_id = *schedule.id,
-                project_id = *project.id,
-                project = project.slug.as_str(),
-                branch = &*schedule.branch,
-                "skipping due CI schedule with invalid branch ref"
-            );
-            summary.skipped_invalid += 1;
-            continue;
-        };
-
-        let Some(head_sha) = database::queries::schedules::resolve_project_head_sha(
-            connection, project.id, &ref_name,
-        )
-        .await?
+        let ref_name = schedule.ref_name;
+        let Some(head_sha) =
+            database::queries::ci_schedules::find_branch_head(connection, project.id, &ref_name)
+                .await?
         else {
             tracing::warn!(
                 schedule_id = *schedule.id,
@@ -245,10 +232,19 @@ memory_mib = 256
 
     async fn seed_branch_head(
         pool: &database::Pool,
+        client: &tokio_postgres::Client,
         project_id: database::types::ProjectId,
         ref_name: &str,
         head_sha: &str,
     ) {
+        client
+            .batch_execute(&format!(
+                "INSERT INTO github_ref_heads (project_id, ref_name, source_ref, head_sha)
+                 VALUES ({}, '{ref_name}', '{ref_name}', '{head_sha}')",
+                *project_id,
+            ))
+            .await
+            .unwrap();
         let ref_name = database::types::GitRefName::try_from(ref_name.to_owned()).unwrap();
         let head_sha = head_sha.parse::<database::types::Commit>().unwrap();
         let actor = database::types::GithubActor::try_from("lorenzolfm".to_owned()).unwrap();
@@ -277,7 +273,7 @@ memory_mib = 256
     }
 
     #[tokio::test]
-    async fn sync_config_persists_updates_deletes_and_rejects_unknown_time_zones() {
+    async fn sync_config_persists_updates_deletes_and_rejects_unusable_zones_and_branches() {
         let test_db = database::testing::test_database().await;
         let pool = test_pool(&test_db);
         database::within(database::Budget::of(32), async {
@@ -310,10 +306,10 @@ time_zone = "America/New_York"
             assert_eq!(stored.len(), 2);
             assert_eq!(stored[0].name.as_deref(), Some("weekly-audit"));
             assert_eq!(&*stored[0].cron_expression, "0 6 * * 1");
-            assert_eq!(&*stored[0].branch, "main");
+            assert_eq!(stored[0].ref_name.as_str(), "refs/heads/main");
             assert_eq!(stored[0].time_zone.as_str(), "UTC");
             assert_eq!(stored[1].name.as_deref(), Some("nightly-release"));
-            assert_eq!(&*stored[1].branch, "release/1.0");
+            assert_eq!(stored[1].ref_name.as_str(), "refs/heads/release/1.0");
             assert_eq!(stored[1].time_zone.as_str(), "America/New_York");
 
             let bad_tz = sample_config(
@@ -331,6 +327,26 @@ time_zone = "Mars/Olympus_Mons"
                     rejected,
                     crate::projects::SyncProjectConfigOutcome::InvalidConfig(ref msg)
                         if msg.contains("Mars/Olympus_Mons")
+                ),
+                "{rejected:?}",
+            );
+
+            let bad_branch = sample_config(
+                "cron-sync",
+                r#"
+[[triggers.schedules]]
+cron = "0 6 * * 1"
+branch = "fix+1"
+"#,
+            );
+            let rejected = crate::projects::sync_config(&pool, project.slug.clone(), &bad_branch)
+                .await
+                .unwrap();
+            assert!(
+                matches!(
+                    rejected,
+                    crate::projects::SyncProjectConfigOutcome::InvalidConfig(ref msg)
+                        if msg.contains("triggers.schedules[0].branch \"fix+1\"")
                 ),
                 "{rejected:?}",
             );
@@ -393,9 +409,17 @@ cron = "0 6 * * 1"
 
             let main_sha = "1111111111111111111111111111111111111111";
             let release_sha = "2222222222222222222222222222222222222222";
-            seed_branch_head(&pool, active.id, "refs/heads/main", main_sha).await;
-            seed_branch_head(&pool, active.id, "refs/heads/release/1.0", release_sha).await;
-            seed_branch_head(&pool, disabled.id, "refs/heads/main", main_sha).await;
+            let (client, connection) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            for (project_id, ref_name, head_sha) in [
+                (active.id, "refs/heads/main", main_sha),
+                (active.id, "refs/heads/release/1.0", release_sha),
+                (disabled.id, "refs/heads/main", main_sha),
+                (headless.id, "refs/heads/topic", release_sha),
+            ] {
+                seed_branch_head(&pool, &client, project_id, ref_name, head_sha).await;
+            }
             let disabled = insert_project(&pool, "cron-disabled", 9102, false).await;
 
             let active_cfg = sample_config(

@@ -97,7 +97,7 @@ struct PreparedTarget {
 struct PreparedCiSchedule {
     name: Option<database::types::NonEmptyText>,
     cron_expression: database::types::NonEmptyText,
-    branch: database::types::NonEmptyText,
+    ref_name: database::types::GitRefName,
     time_zone: database::types::IanaTimeZone,
 }
 
@@ -188,7 +188,7 @@ fn prepare_config_sync(raw_toml: &str) -> Result<PreparedProjectConfig, String> 
     }
 
     let mut ci_schedules = Vec::with_capacity(parsed.triggers().schedules().len());
-    for schedule in parsed.triggers().schedules() {
+    for (index, schedule) in parsed.triggers().schedules().iter().enumerate() {
         let name = match schedule.name() {
             Some(raw_name) => Some(
                 database::types::NonEmptyText::try_from(raw_name.to_owned())
@@ -200,11 +200,14 @@ fn prepare_config_sync(raw_toml: &str) -> Result<PreparedProjectConfig, String> 
             .map_err(|error| error.to_string())?;
         let resolved_branch =
             schedule.branch().unwrap_or_else(|| parsed.project().default_branch());
-        let branch = database::types::NonEmptyText::try_from(resolved_branch.to_owned())
-            .map_err(|error| error.to_string())?;
+        let ref_name =
+            database::types::GitRefName::try_from(format!("refs/heads/{resolved_branch}"))
+                .map_err(|error| {
+                    format!("triggers.schedules[{index}].branch {resolved_branch:?}: {error}")
+                })?;
         let time_zone = database::types::IanaTimeZone::try_from(schedule.time_zone().to_owned())
             .map_err(|error| error.to_string())?;
-        ci_schedules.push(PreparedCiSchedule { name, cron_expression, branch, time_zone });
+        ci_schedules.push(PreparedCiSchedule { name, cron_expression, ref_name, time_zone });
     }
 
     assert_eq!(targets.len(), total_targets);
@@ -329,7 +332,7 @@ async fn write_synced_config(
             project_id: project.id,
             name: schedule.name.clone(),
             cron_expression: schedule.cron_expression.clone(),
-            branch: schedule.branch.clone(),
+            ref_name: schedule.ref_name.clone(),
             time_zone: schedule.time_zone.clone(),
         };
         let upserted =

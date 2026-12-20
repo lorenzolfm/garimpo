@@ -190,12 +190,13 @@ impl CronExpression {
     }
 
     fn has_any_valid_calendar_date(&self) -> bool {
-        if self.dow_restricted && !self.dom_restricted {
+        if self.dow_restricted {
             return self.months != 0 && self.days_of_week != 0;
         }
-        if self.dow_restricted && self.dom_restricted {
-            return self.months != 0 && self.days_of_week != 0;
-        }
+        self.has_any_valid_day_of_month()
+    }
+
+    fn has_any_valid_day_of_month(&self) -> bool {
         for (index, &max_day) in DAYS_IN_MONTH_LEAP.iter().enumerate() {
             let month =
                 u8::try_from(index + 1).unwrap_or_else(|_| unreachable!("1..=12 fits in u8"));
@@ -213,6 +214,9 @@ impl CronExpression {
 
     fn can_match_consecutive_days(&self) -> bool {
         if !self.dom_restricted && !self.dow_restricted {
+            return true;
+        }
+        if self.dom_restricted && self.dow_restricted && self.has_any_valid_day_of_month() {
             return true;
         }
         if self.dow_restricted {
@@ -244,6 +248,13 @@ impl CronExpression {
             let jan1 =
                 (self.months & (1_u16 << 1)) != 0 && (self.days_of_month & (1_u32 << 1)) != 0;
             if dec31 && jan1 {
+                return true;
+            }
+            let feb28 =
+                (self.months & (1_u16 << 2)) != 0 && (self.days_of_month & (1_u32 << 28)) != 0;
+            let mar1 =
+                (self.months & (1_u16 << 3)) != 0 && (self.days_of_month & (1_u32 << 1)) != 0;
+            if feb28 && mar1 {
                 return true;
             }
         }
@@ -419,6 +430,24 @@ mod tests {
             !crate::cron::CronExpression::parse("1,58 0,23 * * *").unwrap().has_min_interval(5)
         );
         assert!(crate::cron::CronExpression::parse("1,58 0,23 * * 1").unwrap().has_min_interval(5));
+    }
+
+    #[test]
+    fn enforces_the_minimum_interval_across_midnight_on_adjacent_dates() {
+        for adjacent in [
+            "1,58 0,23 15 * 1",
+            "1,58 0,23 29 2 1",
+            "1,58 0,23 1,28 2,3 *",
+            "1,58 0,23 1,31 1,12 *",
+            "1,58 0,23 * * 0,6",
+        ] {
+            let expr = crate::cron::CronExpression::parse(adjacent).unwrap();
+            assert!(!expr.has_min_interval(5), "{adjacent}");
+        }
+        for apart in ["1,58 0,23 15 * *", "1,58 0,23 1,28 3 *", "1,58 0,23 31 2 1"] {
+            let expr = crate::cron::CronExpression::parse(apart).unwrap();
+            assert!(expr.has_min_interval(5), "{apart}");
+        }
     }
 
     #[test]

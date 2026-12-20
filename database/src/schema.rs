@@ -900,6 +900,7 @@ diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::NonEmptyText;
+    use super::sql_types::GitRefName;
     use super::sql_types::IanaTimeZone;
 
     ci_schedules (id) {
@@ -908,7 +909,7 @@ diesel::table! {
         project_id -> Int8,
         name -> Nullable<NonEmptyText>,
         cron_expression -> NonEmptyText,
-        branch -> NonEmptyText,
+        ref_name -> GitRefName,
         time_zone -> IanaTimeZone,
         last_fired_minute -> Nullable<Timestamptz>,
         created_at -> Timestamptz,

@@ -11,21 +11,21 @@ CREATE TABLE ci_schedules (
   project_id BIGINT NOT NULL REFERENCES projects (id) ON DELETE RESTRICT,
   name non_empty_text,
   cron_expression non_empty_text NOT NULL,
-  branch non_empty_text NOT NULL,
+  ref_name git_ref_name NOT NULL,
   time_zone iana_time_zone NOT NULL,
   last_fired_minute TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL,
   CONSTRAINT ci_schedules_unique_spec
-    UNIQUE (project_id, cron_expression, branch, time_zone),
+    UNIQUE (project_id, cron_expression, ref_name, time_zone),
   CONSTRAINT ci_schedules_name_bounded CHECK (
     name IS NULL OR octet_length(name::text) <= 64
   ),
   CONSTRAINT ci_schedules_cron_bounded CHECK (
     octet_length(cron_expression::text) <= 128
   ),
-  CONSTRAINT ci_schedules_branch_bounded CHECK (
-    octet_length(branch::text) <= 255
+  CONSTRAINT ci_schedules_ref_name_is_branch CHECK (
+    ref_name::text LIKE 'refs/heads/_%'
   ),
   CONSTRAINT ci_schedules_last_fired_minute_truncated CHECK (
     last_fired_minute IS NULL

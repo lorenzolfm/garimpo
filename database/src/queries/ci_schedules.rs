@@ -5,7 +5,8 @@ use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pub const CI_SCHEDULES_PER_PROJECT_MAX: u16 = 16;
-pub const CI_SCHEDULES_SCAN_MAX: u16 = 1024;
+pub const CI_SCHEDULES_SCAN_MAX: u16 =
+    crate::queries::ci_projects::DECLARED_PROJECTS_MAX * CI_SCHEDULES_PER_PROJECT_MAX;
 
 const _: () = assert!(CI_SCHEDULES_PER_PROJECT_MAX > 0);
 const _: () = assert!(CI_SCHEDULES_SCAN_MAX >= CI_SCHEDULES_PER_PROJECT_MAX);
@@ -20,7 +21,7 @@ pub struct CiScheduleRow {
     pub project_id: crate::types::ProjectId,
     pub name: Option<crate::types::NonEmptyText>,
     pub cron_expression: crate::types::NonEmptyText,
-    pub branch: crate::types::NonEmptyText,
+    pub ref_name: crate::types::GitRefName,
     pub time_zone: crate::types::IanaTimeZone,
     pub last_fired_minute: Option<time::OffsetDateTime>,
     pub created_at: time::OffsetDateTime,
@@ -32,7 +33,7 @@ pub struct UpsertCiSchedule {
     pub project_id: crate::types::ProjectId,
     pub name: Option<crate::types::NonEmptyText>,
     pub cron_expression: crate::types::NonEmptyText,
-    pub branch: crate::types::NonEmptyText,
+    pub ref_name: crate::types::GitRefName,
     pub time_zone: crate::types::IanaTimeZone,
 }
 
@@ -48,7 +49,7 @@ pub async fn upsert_ci_schedule(
             crate::schema::ci_schedules::project_id.eq(input.project_id),
             crate::schema::ci_schedules::name.eq(&input.name),
             crate::schema::ci_schedules::cron_expression.eq(&input.cron_expression),
-            crate::schema::ci_schedules::branch.eq(&input.branch),
+            crate::schema::ci_schedules::ref_name.eq(&input.ref_name),
             crate::schema::ci_schedules::time_zone.eq(&input.time_zone),
             crate::schema::ci_schedules::last_fired_minute.eq(Option::<time::OffsetDateTime>::None),
             crate::schema::ci_schedules::created_at.eq(now),
@@ -57,7 +58,7 @@ pub async fn upsert_ci_schedule(
         .on_conflict((
             crate::schema::ci_schedules::project_id,
             crate::schema::ci_schedules::cron_expression,
-            crate::schema::ci_schedules::branch,
+            crate::schema::ci_schedules::ref_name,
             crate::schema::ci_schedules::time_zone,
         ))
         .do_update()
@@ -105,6 +106,20 @@ pub async fn list_for_project(
         .select(CiScheduleRow::as_select())
         .load_at_most(connection, CI_SCHEDULES_PER_PROJECT_MAX)
         .await
+}
+
+pub async fn find_branch_head(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    ref_name: &crate::types::GitRefName,
+) -> Result<Option<crate::types::Commit>, crate::Error> {
+    assert!(ref_name.as_str().starts_with("refs/heads/"));
+    let head: Option<Option<crate::types::Commit>> = crate::schema::github_ref_heads::table
+        .find((project_id, ref_name.as_str()))
+        .select(crate::schema::github_ref_heads::head_sha)
+        .load_at_most_one(connection)
+        .await?;
+    Ok(head.flatten())
 }
 
 pub async fn local_timestamp_in_time_zone(

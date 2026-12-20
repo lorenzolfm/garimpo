@@ -53,6 +53,25 @@ Default-branch pushes still run CI and sync the manifest. A tag with the same na
 In `ci.toml`, use `when.event = ["tag"]` for tag steps and `when.event = ["push"]` for branch
 steps. To limit a step to particular tags, use a full ref such as `when.branch = ["refs/tags/v*"]`.
 
+To run CI on a schedule, add up to 16 `[[triggers.schedules]]` entries to `garimpo.toml`:
+
+```toml
+[[triggers.schedules]]
+name = "weekly-audit"
+cron = "0 6 * * 1"
+branch = "main"
+time_zone = "America/New_York"
+```
+
+Only `cron` is required. It takes five fields and must leave at least 5 minutes between runs.
+`branch` defaults to the project's default branch and `time_zone` to `UTC`. A local time that a
+clock change skips does not run, and one that it repeats runs twice.
+
+The run uses the branch's last commit that garimpo accepted from a push or a same-repository PR.
+Until there is one, the schedule is skipped with a warning in the server log, so a branch other
+than the default usually needs `on_push = true` and an entry in `triggers.branches`. A minute
+missed while the server is down is not made up. Schedules come only from the synced `garimpo.toml`, not from `config_override_toml`.
+
 Each step gets one attempt by default. Set `max_attempts` from 1 to 100 to retry failures and
 timeouts. The limit includes the first attempt. With `allow_failure = true`, an exhausted failure
 or timeout stays visible and counts as success for dependencies and the run.
@@ -190,8 +209,8 @@ The listener ignores all query parameters, including `branch` and `token`. Priva
 unknown projects and invalid slugs all return the same 404.
 
 The public listener reserves one separate database connection per pod for badge reads.
-Before upgrading, check that PostgreSQL allows at least 89 usable connections across
-two pods and a command. The server previously required 87.
+Before upgrading, check that PostgreSQL allows at least 91 usable connections across
+two pods and a command. The server previously required 89.
 
 Set the web app's optional `GARIMPO_PUBLIC_BADGE_URL` to the public HTTP(S) origin
 (`https://garimpo-hooks.lorenzo.sh` in production), without credentials, a path, query or

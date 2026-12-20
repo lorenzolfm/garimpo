@@ -38,6 +38,18 @@ pub fn run(data: &[u8]) {
                 }
             }
 
+            let schedules = triggers.schedules();
+            assert!(schedules.len() <= project_config::TRIGGER_SCHEDULES_MAX);
+            let mut seen_schedules = std::collections::BTreeSet::new();
+            for schedule in schedules {
+                let cron = project_config::CronExpression::parse(schedule.cron())
+                    .unwrap_or_else(|error| unreachable!("a parsed config's cron: {error}"));
+                assert!(cron.has_min_interval(project_config::CRON_MIN_INTERVAL_MINUTES));
+                let branch = schedule.branch().unwrap_or_else(|| project.default_branch());
+                assert!(branch.len() <= project_config::BRANCH_MAX_LEN);
+                assert!(seen_schedules.insert((schedule.cron(), branch, schedule.time_zone())));
+            }
+
             let mut seen_names = std::collections::BTreeSet::new();
             for target in config.fuzz_targets() {
                 assert_ne!(target.name(), "");
