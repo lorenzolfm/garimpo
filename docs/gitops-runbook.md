@@ -420,7 +420,9 @@ the fuzz slot at 03:00.
   only on a push. So a scheduled run doesn't deploy, and a deploy doesn't build these two images.
 - Its only secrets are `GHCR_USERNAME` and `GHCR_TOKEN`. It can't change homelab.
 - It runs on the deploy worker, which takes one job at a time. A scheduled run has low priority, so
-  a deploy that already waits goes first. A deploy pushed while the step runs waits for it to end.
+  a deploy that already waits goes first, unless this step has been ready for
+  [over an hour](design/002-slots-and-runs.md#lease-order). A deploy pushed while the step runs waits
+  for it to end.
 - It links its two images under `/nix/var/nix/gcroots/deploy` too, so the next run builds only what
   changed. The deploy's links and its own don't replace each other.
 - To run it by hand, start a manual run of the `main` branch: **Run now** on the Projects page, or
