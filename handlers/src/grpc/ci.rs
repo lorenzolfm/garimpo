@@ -569,7 +569,7 @@ fn parse_new_jobs(
         };
         if !job.valid_step_policy() {
             return Err(tonic::Status::invalid_argument(
-                "invalid jobs.spec_json allow_failure, when_status or skip_reason for this CI step",
+                "invalid jobs.spec_json step policy, skip_reason or skip_if_newer_ready",
             ));
         }
         parsed.push(job);
@@ -1042,7 +1042,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 None,
                 None,
                 Some(crate::grpc::timestamp(*finished_at)),
-                Some(reason.describe().to_owned()),
+                Some(reason.describe()),
                 None,
             ),
             database::queries::ci_runs::JobLifecycle::Cancelled {
@@ -1160,6 +1160,13 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         lease_id,
         lease_expires_at: expires_at,
         github_check_run_id: job.github_check_run_id.map(|id| *id),
+        replaced_by_run_id: match job.lifecycle {
+            database::queries::ci_runs::JobLifecycle::Skipped {
+                reason: database::queries::ci_runs::SkipReason::Replaced(id),
+                ..
+            } => Some(*id),
+            _ => None,
+        },
         summary_markdown: summary,
         exit_code,
         created_at: Some(crate::grpc::timestamp(job.created_at)),
@@ -1184,6 +1191,7 @@ fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::pr
         byte_offset: u32::try_from(*chunk.byte_offset)
             .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32")),
         created_at: Some(crate::grpc::timestamp(chunk.created_at)),
+        received_at: chunk.received_at.map(crate::grpc::timestamp),
     }
 }
 
@@ -1780,7 +1788,12 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 let data = database::types::ci::JobLogChunkData::try_new(chunk.data)
                     .map_err(|error| tonic::Status::invalid_argument(format!("data: {error}")))?;
                 let position = chunk.position.as_ref().map(parse_log_position).transpose()?;
+                let received_at = chunk
+                    .received_at
+                    .map(|at| crate::grpc::parse_timestamp("received_at", at))
+                    .transpose()?;
                 batch.push(database::queries::ci_runs::LogChunkInput {
+                    received_at,
                     stream: log_stream,
                     data,
                     position,
@@ -5355,5 +5368,15 @@ mod tests {
         assert_eq!(mapped.exit_code, None);
         assert_eq!(mapped.depends_on, ["build"]);
         assert_eq!(mapped.summary_markdown.as_deref(), Some("The step condition did not match."));
+        let mut replaced = job;
+        replaced.lifecycle = database::queries::ci_runs::JobLifecycle::Skipped {
+            reason: database::queries::ci_runs::SkipReason::Replaced(
+                database::types::RunId::try_from(42).unwrap(),
+            ),
+            finished_at,
+        };
+        let mapped = super::proto_job(&replaced);
+        assert_eq!(mapped.replaced_by_run_id, Some(42));
+        assert_eq!(mapped.summary_markdown.as_deref(), Some("Replaced by run #42."));
     }
 }

@@ -39,5 +39,7 @@ migrations = [
   "2026-12-20-120000-0000_deploy_worker",
   "2026-12-20-160000-0000_machine_cache_uploads",
   "2026-12-20-191500-0000_pr_sender_priority",
+  "2026-12-20-193000-0000_skip_waiting_deploy",
+  "2026-12-20-194500-0000_log_receipt_time",
   "2026-12-20-200000-0000_control_plane_admin_permissions",
 ]

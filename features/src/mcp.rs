@@ -91,7 +91,15 @@ pub struct JobLogPrevRange {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogTimestamp {
+    pub start_byte: u64,
+    pub end_byte: u64,
+    pub received_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobLogPage {
+    pub timestamps: Vec<LogTimestamp>,
     pub content: String,
     pub start_byte: u64,
     pub end_byte: u64,
@@ -390,6 +398,7 @@ pub fn build_job_log_page(total_bytes: u64, window: JobLogWindow, raw_slice: &[u
     let paging_hint =
         format_paging_hint(effective_start, end_byte, total_bytes, prev_range, next_offset);
     JobLogPage {
+        timestamps: Vec::new(),
         content,
         start_byte: effective_start,
         end_byte,
@@ -652,6 +661,7 @@ pub async fn job_log(
     reach: database::types::mcp::McpTokenReach,
     lookup: JobLookup,
     request: JobLogRequest,
+    timestamps: bool,
 ) -> Result<JobLogOutcome, database::Error> {
     pool.read(async move |connection| {
         let identity = match lookup {
@@ -706,7 +716,21 @@ pub async fn job_log(
                 raw_slice = sentinel::redact::mask_between(&before, &raw_slice, &after).bytes;
             },
         }
-        let page = build_job_log_page(total_bytes, window, &raw_slice);
+        let mut page = build_job_log_page(total_bytes, window, &raw_slice);
+        if timestamps {
+            for chunk in chunks {
+                let Some(received_at) = chunk.received_at else { continue };
+                let offset = u64::try_from(*chunk.byte_offset)
+                    .unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u64"));
+                let len = u64::try_from(chunk.data.as_bytes().len())
+                    .unwrap_or_else(|_| unreachable!("chunk length fits in u64"));
+                let start_byte = offset.max(page.start_byte);
+                let end_byte = (offset + len).min(page.end_byte);
+                if start_byte < end_byte {
+                    page.timestamps.push(LogTimestamp { start_byte, end_byte, received_at });
+                }
+            }
+        }
         Ok(JobLogOutcome::Found { job_id: identity.id, job_public_id: identity.public_id, page })
     })
     .await

@@ -514,7 +514,9 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
     let chunk_c = b"TAIL-MARKER-END\n".to_vec();
     let chunks: Vec<database::queries::ci_runs::LogChunkInput> = [&chunk_a, &chunk_b, &chunk_c]
         .into_iter()
-        .map(|data| database::queries::ci_runs::LogChunkInput {
+        .zip([Some(0), Some(2), None])
+        .map(|(data, seconds)| database::queries::ci_runs::LogChunkInput {
+            received_at: seconds.map(|s| time::OffsetDateTime::from_unix_timestamp(s).unwrap()),
             stream: database::types::JobLogStream::Stdout,
             data: database::types::ci::JobLogChunkData::try_new(data.clone()).unwrap(),
             position: None,
@@ -651,6 +653,29 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
     assert!(log_tail["content"].as_str().unwrap().ends_with("TAIL-MARKER-END\n"));
     assert!(log_tail["paging_hint"].as_str().unwrap().contains("start_byte="));
 
+    assert!(log_tail.get("timestamps").is_none());
+    let timed = tool_json(
+        &call_tool(
+            &router,
+            &token,
+            "job_log",
+            serde_json::json!({
+                "job_id": check_job.public_id.to_string(),
+                "start_byte": 65534, "max_bytes": 4, "timestamps": true
+            }),
+        )
+        .await,
+    );
+    assert_eq!(timed["content"], "AABB");
+    assert_eq!(timed["next_offset"], 65538);
+    assert_eq!(
+        timed["timestamps"],
+        serde_json::json!([
+            {"start_byte":65534, "end_byte":65536, "received_at":"1970-01-01T00:00:00Z"},
+            {"start_byte":65536, "end_byte":65538, "received_at":"1970-01-01T00:00:02Z"}
+        ])
+    );
+
     let mut reconstructed = String::new();
     let mut offset = Some(0_u64);
     while let Some(start) = offset {
@@ -663,6 +688,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
                     "job_id": check_job.public_id.to_string(),
                     "start_byte": start,
                     "max_bytes": 52_428_800,
+                    "timestamps": true,
                 }),
             )
             .await,

@@ -86,6 +86,7 @@ pub struct JobRow {
     pub required_labels: Vec<Option<String>>,
     pub spec_json: serde_json::Value,
     pub state: crate::types::JobState,
+    pub replaced_by_run_id: Option<crate::types::RunId>,
     pub condition_skipped: Option<crate::types::Tautology>,
     pub attempt: crate::types::NonNegativeSmallint,
     pub max_attempts: crate::types::PositiveSmallint,
@@ -108,7 +109,11 @@ impl JobRow {
     pub fn skip_reason(&self) -> Option<crate::queries::ci_runs::SkipReason> {
         self.condition_skipped?;
         assert_eq!(self.state, crate::types::JobState::Cancelled);
-        Some(crate::queries::ci_runs::SkipReason::of(self.kind, &self.spec_json))
+        Some(crate::queries::ci_runs::SkipReason::of(
+            self.kind,
+            &self.spec_json,
+            self.replaced_by_run_id,
+        ))
     }
 }
 

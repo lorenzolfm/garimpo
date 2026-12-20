@@ -314,6 +314,26 @@ cargo check -p worker -pshared
     assert.match(body, /Jump to first error in build-and-test \(line 2\)/);
   });
 
+  it("offers times only for timed logs and leaves them hidden by default", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+    for (const receivedAt of [undefined, "2026-12-13T19:05:06.000Z"]) {
+      const { body } = render(viewer, {
+        props: {
+          runId: "42",
+          job: baseJob,
+          log: { segments: [{ stream: "stdout", text: "ok\n", receivedAt }], bytes: 3 },
+          connection: "ended",
+          pinnedPage: null,
+          onPinnedPageChange: () => {},
+        },
+      });
+      assert.equal(body.includes("Show times"), receivedAt !== undefined);
+      assert.doesNotMatch(body, /19:05:06/);
+      assert.match(body, /href="#job-101-L1"/);
+    }
+  });
+
   it("omits Jump to first error when no error lines are present", async () => {
     assert.ok(vite);
     const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;

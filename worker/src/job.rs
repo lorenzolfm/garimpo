@@ -3124,6 +3124,11 @@ fn plan_eval_jobs(
             spec.insert("allow_failure".to_owned(), serde_json::Value::Bool(true));
         }
         if !step.secrets.is_empty() {
+            if step.env.iter().any(|(key, value)| {
+                key.as_str() == "GARIMPO_SKIP_IF_NEWER_READY" && value == "true"
+            }) {
+                spec.insert("skip_if_newer_ready".to_owned(), serde_json::Value::Bool(true));
+            }
             let names = step.secrets.iter().map(|name| name.as_str().into()).collect();
             spec.insert("secrets".to_owned(), serde_json::Value::Array(names));
         }
@@ -6544,7 +6549,7 @@ mod tests {
         let ending = run(&logs, &mut stopper).await;
         drop(logs);
         let mut log = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log.extend_from_slice(&bytes);
         }
         (ending, String::from_utf8(log).unwrap())
@@ -7186,6 +7191,7 @@ mod tests {
                 lease_id,
                 lease_expires_at: None,
                 exit_code: None,
+                replaced_by_run_id: None,
                 summary_markdown: None,
                 created_at: None,
                 started_at: None,
@@ -7579,7 +7585,7 @@ mod tests {
         let masked = crate::job::mask_ending(ending, &logs.masker());
         drop(logs);
         let mut log = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log.extend_from_slice(&bytes);
         }
         (masked, stats, String::from_utf8(log).unwrap())
@@ -8111,6 +8117,7 @@ command = "touch {dir}/late-started"
             lease_id: 1,
             lease_expires_at: None,
             github_check_run_id: None,
+            replaced_by_run_id: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -8158,7 +8165,7 @@ command = "touch {dir}/late-started"
         .await;
         drop(logs);
         let mut log_bytes = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log_bytes.extend_from_slice(&bytes);
         }
         let log_text = String::from_utf8(log_bytes).unwrap();
@@ -8229,6 +8236,7 @@ command = "touch {dir}/late-started"
             lease_id: 1,
             lease_expires_at: None,
             github_check_run_id: None,
+            replaced_by_run_id: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -8284,6 +8292,7 @@ command = "touch {dir}/late-started"
             "[[steps]]\n",
             "name = \"post-gate\"\n",
             "needs = [\"clippy\", \"lint\"]\n",
+            "env = { GARIMPO_SKIP_IF_NEWER_READY = \"true\" }\n",
             "secrets = [\"DEPLOY_TOKEN\", \"API_KEY\"]\n",
             "command = \"echo ok\"\n",
         ))
@@ -8312,8 +8321,12 @@ command = "touch {dir}/late-started"
         assert_eq!(post_gate.depends_on, vec!["clippy".to_owned(), "lint".to_owned()]);
         assert_eq!(post_gate.max_attempts, Some(1));
         assert_eq!(
-            post_gate.spec_json,
-            r#"{"ci_toml_step":"post-gate","secrets":["DEPLOY_TOKEN","API_KEY"]}"#
+            serde_json::from_str::<serde_json::Value>(&post_gate.spec_json).unwrap(),
+            serde_json::json!({
+                "ci_toml_step": "post-gate",
+                "secrets": ["DEPLOY_TOKEN", "API_KEY"],
+                "skip_if_newer_ready": true,
+            })
         );
 
         let paths_cfg = crate::config::CiConfig::parse_toml(
@@ -8547,6 +8560,7 @@ when.paths = ["docs/**"]
             lease_id: 1,
             lease_expires_at: None,
             github_check_run_id: None,
+            replaced_by_run_id: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -8590,7 +8604,7 @@ when.paths = ["docs/**"]
         .await;
         drop(logs);
         let mut log_bytes = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log_bytes.extend_from_slice(&bytes);
         }
         let log_text = String::from_utf8(log_bytes).unwrap();
@@ -8763,6 +8777,7 @@ command = \"true\"
             lease_id: 1,
             lease_expires_at: None,
             github_check_run_id: None,
+            replaced_by_run_id: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9334,6 +9349,7 @@ command = \"true\"
             lease_id: 1,
             lease_expires_at: None,
             github_check_run_id: None,
+            replaced_by_run_id: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9385,7 +9401,7 @@ command = \"true\"
         .await;
         drop(logs);
         let mut log_bytes = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log_bytes.extend_from_slice(&bytes);
         }
         let log_text = String::from_utf8(log_bytes).unwrap();
@@ -9739,7 +9755,7 @@ command = \"true\"
         };
         let cancel_trigger = tokio::spawn(async move {
             let mut seen = String::new();
-            while let Some((_, bytes)) = receiver.recv().await {
+            while let Some((_, bytes, _)) = receiver.recv().await {
                 seen.push_str(&String::from_utf8_lossy(&bytes));
                 if seen.contains("try 2 starts in 30s") {
                     cancel_tx.send(crate::process::StopCause::Cancelled).unwrap();
@@ -9791,7 +9807,7 @@ command = \"true\"
         };
         let shutdown_trigger = tokio::spawn(async move {
             let mut seen = String::new();
-            while let Some((_, bytes)) = receiver.recv().await {
+            while let Some((_, bytes, _)) = receiver.recv().await {
                 seen.push_str(&String::from_utf8_lossy(&bytes));
                 if seen.contains("try 2 starts in 30s") {
                     shutdown_clone.cancel();
@@ -9900,7 +9916,7 @@ command = \"true\"
         let waiter_task = tokio::spawn(async move {
             let mut seen = String::new();
             let mut waiting_tx = Some(waiting_tx);
-            while let Some((_, bytes)) = receiver_a.recv().await {
+            while let Some((_, bytes, _)) = receiver_a.recv().await {
                 seen.push_str(&String::from_utf8_lossy(&bytes));
                 if seen.contains("try 2 starts in 30s")
                     && let Some(tx) = waiting_tx.take()
@@ -10554,6 +10570,7 @@ command = \"true\"
             lease_id: 1,
             lease_expires_at: None,
             github_check_run_id: None,
+            replaced_by_run_id: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -10745,6 +10762,7 @@ command = "echo publish"
             lease_id: 1,
             lease_expires_at: None,
             github_check_run_id: None,
+            replaced_by_run_id: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -10789,7 +10807,7 @@ command = "echo publish"
         .await;
         drop(logs);
         let mut log_bytes = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log_bytes.extend_from_slice(&bytes);
         }
         let log_text = String::from_utf8(log_bytes).unwrap();

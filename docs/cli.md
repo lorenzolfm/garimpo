@@ -57,6 +57,11 @@ garimpo-cli run rerun 42 --failed-only
 garimpo-cli run rerun-job 101
 ```
 
+Use `garimpo-cli run logs 101 --timestamps` to prefix lines with UTC worker receipt times.
+This works with `--follow` and `--after-seq`. Lines in one chunk share a timestamp. With
+`--json --timestamps`, each timed chunk has an RFC 3339 `received_at` field alongside the
+server's `created_at`. Older logs have neither a prefix nor a `received_at` field.
+
 Project lookup uses the first 500 entries from `ListProjects`. The default eval job
 uses the project’s worker labels with either selector. For projects outside that
 range, use `--project-id` and supply explicit jobs for triggers.

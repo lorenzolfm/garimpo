@@ -308,6 +308,7 @@ message Job {
   optional google.protobuf.Timestamp finished_at = 20;
   google.protobuf.Timestamp updated_at = 21;
   optional string public_id = 22;
+  optional int64 replaced_by_run_id = 23;
 }
 
 message JobLogChunk {
@@ -317,6 +318,7 @@ message JobLogChunk {
   bytes data = 4;
   uint32 byte_offset = 5;
   google.protobuf.Timestamp created_at = 6;
+  optional google.protobuf.Timestamp received_at = 7;
 }
 
 message InsightMetricInput {
