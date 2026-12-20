@@ -10,8 +10,23 @@ const _: () = assert!(LISTED_PATHS_MAX > 0);
 struct Machine {
     name: String,
     key: crate::cache_push::SigningKey,
-    url: Option<String>,
-    revoked: bool,
+    access: Access,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Access {
+    Served { url: String },
+    Unserved,
+    Revoked,
+}
+
+impl Machine {
+    fn served_url(&self) -> Option<&str> {
+        match &self.access {
+            Access::Served { url } => Some(url),
+            Access::Unserved | Access::Revoked => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -44,14 +59,15 @@ pub fn served<'lease>(
     machines
         .iter()
         .take(MACHINES_MAX)
-        .filter(|machine| !machine.revoked)
         .filter_map(|machine| {
-            let url = machine.url.as_deref()?;
+            let Some(crate::proto::cache_machine::Access::ServedUrl(url)) = &machine.access else {
+                return None;
+            };
             let key = crate::cache_push::SigningKey::parse(&machine.public_key)?;
             (is_key_text(&machine.public_key)
                 && key.name() != cache_key
                 && crate::job::is_valid_server_name(&machine.name, KEY_NAME_BYTES_MAX)
-                && url == format!("{}/machines/{}", cache.url, machine.name))
+                && *url == format!("{}/machines/{}", cache.url, machine.name))
             .then_some(Served { name: &machine.name, url, public_key: &machine.public_key })
         })
         .collect()
@@ -68,8 +84,15 @@ impl Machines {
             Some(Machine {
                 name: machine.name.clone(),
                 key: key?,
-                url: machine.url.clone().filter(|_| !machine.revoked),
-                revoked: machine.revoked,
+                access: match &machine.access {
+                    Some(crate::proto::cache_machine::Access::ServedUrl(url)) => {
+                        Access::Served { url: url.clone() }
+                    },
+                    Some(crate::proto::cache_machine::Access::Revoked(())) => Access::Revoked,
+                    Some(crate::proto::cache_machine::Access::Unserved(())) | None => {
+                        Access::Unserved
+                    },
+                },
             })
         });
         Self(parsed.collect())
@@ -97,6 +120,7 @@ pub struct Origins {
     built: PathsByMachine,
     revoked: PathsByMachine,
     published: PathsByMachine,
+    unasked: Option<String>,
 }
 
 impl Origins {
@@ -104,7 +128,10 @@ impl Origins {
         let mut origins = Self::default();
         for info in closure {
             let Some(machine) = machines.signer(info) else { continue };
-            let paths = if machine.revoked { &mut origins.revoked } else { &mut origins.built };
+            let paths = match machine.access {
+                Access::Revoked => &mut origins.revoked,
+                Access::Served { .. } | Access::Unserved => &mut origins.built,
+            };
             paths.entry(machine.name.clone()).or_default().push(info.store_path.clone());
         }
         origins
@@ -127,7 +154,10 @@ impl Origins {
                 listed(paths)
             )
         });
-        built.chain(published).collect()
+        let unasked = self.unasked.iter().map(|error| {
+            format!("could not ask every cache which of this job's outputs it has: {error}")
+        });
+        built.chain(published).chain(unasked).collect()
     }
 
     #[must_use]
@@ -138,12 +168,19 @@ impl Origins {
         let machines: Vec<String> =
             self.revoked.keys().map(|machine| format!("`{machine}`")).collect();
         let paths: Vec<&str> = self.revoked.values().flatten().map(String::as_str).collect();
+        let shown = &paths[..paths.len().min(LISTED_PATHS_MAX)];
+        let scope = if shown.len() < paths.len() {
+            format!(" This command covers {} of {} paths.", shown.len(), paths.len())
+        } else {
+            String::new()
+        };
         Some(format!(
             "this job's outputs contain Nix builds of a machine that was revoked ({}). Delete \
              them and what was built with them from this worker's Nix store, then run the job \
-             again:\n\nnix-store --delete $(nix-store --query --referrers-closure {})",
+             again.{scope} Garimpo's docs/worker.md has a command that deletes everything the \
+             machine built.\n\nnix-store --delete $(nix-store --query --referrers-closure {})",
             machines.join(", "),
-            paths.join(" ")
+            shown.join(" ")
         ))
     }
 }
@@ -169,14 +206,35 @@ pub async fn find_origins(
     let mut origins = tokio::task::spawn_blocking(move || Origins::of(&keys, &closure))
         .await
         .map_err(|error| format!("checking the signatures of the closure: {error}"))?;
+    if let Some(cache_url) = cache_url
+        && let Err(error) =
+            find_published(machines, cache_url, built, cwd, env, shutdown, &mut origins.published)
+                .await
+    {
+        origins.unasked = Some(error);
+    }
+    Ok(origins)
+}
+
+async fn find_published(
+    machines: &Machines,
+    cache_url: &str,
+    built: &crate::cache_push::Built,
+    cwd: &std::path::Path,
+    env: &[(String, String)],
+    shutdown: &tokio_util::sync::CancellationToken,
+    published: &mut PathsByMachine,
+) -> Result<(), String> {
+    let mut caches = vec![(None, cache_url)];
+    for machine in &machines.0 {
+        if let Some(url) = machine.served_url() {
+            caches.push((Some(machine.name.as_str()), url));
+        }
+    }
+    if caches.len() == 1 {
+        return Ok(());
+    }
     let mut absent = built.outputs.absent.clone();
-    let Some(cache_url) = cache_url.filter(|_| machines.0.iter().any(|one| one.url.is_some()))
-    else {
-        return Ok(origins);
-    };
-    let caches = std::iter::once((None, cache_url)).chain(
-        machines.0.iter().filter_map(|one| Some((Some(one.name.as_str()), one.url.as_deref()?))),
-    );
     for (machine, url) in caches {
         if absent.is_empty() {
             break;
@@ -195,10 +253,10 @@ pub async fn find_origins(
         if let Some(machine) = machine
             && !available.is_empty()
         {
-            origins.published.insert(machine.to_owned(), available);
+            published.insert(machine.to_owned(), available);
         }
     }
-    Ok(origins)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -232,8 +290,11 @@ mod tests {
         crate::proto::CacheMachine {
             name: name.to_owned(),
             public_key: format!("{name}-1:{encoded}"),
-            url: None,
-            revoked,
+            access: Some(if revoked {
+                crate::proto::cache_machine::Access::Revoked(())
+            } else {
+                crate::proto::cache_machine::Access::Unserved(())
+            }),
         }
     }
 
@@ -266,6 +327,56 @@ mod tests {
         let refusal = revoked.refusal().unwrap();
         assert!(refusal.contains("`laptop`") && refusal.contains(&path("laptop")), "{refusal}");
         assert!(!refusal.contains("desktop"), "{refusal}");
+    }
+
+    #[test]
+    fn the_refusal_of_many_revoked_builds_stays_short() {
+        let paths: Vec<String> = (0..crate::cache_push::CACHE_PUSH_CLOSURE_PATHS_MAX)
+            .map(|index| format!("/nix/store/{index:032}-built"))
+            .collect();
+        let refusal = |count: usize| {
+            let revoked = [("laptop".to_owned(), paths[..count].to_vec())].into();
+            crate::machines::Origins { revoked, ..Default::default() }.refusal().unwrap()
+        };
+        let all = refusal(paths.len());
+        assert!(all.len() < 4_096, "{}", all.len());
+        assert!(all.contains("covers 20 of 65536 paths"), "{all}");
+        assert!(all.ends_with(&format!("{})", paths[19])), "{all}");
+        assert!(!refusal(20).contains("covers"));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_cache_does_not_hide_the_builds_of_a_revoked_machine() {
+        let path = |name: &str| format!("/nix/store/{}-{name}", "1".repeat(32));
+        let mut desktop = machine("desktop", 1, false);
+        desktop.access = Some(crate::proto::cache_machine::Access::ServedUrl(
+            "http://cache.test/cache/main/machines/desktop".to_owned(),
+        ));
+        let machines = crate::machines::Machines::parse(&[desktop, machine("laptop", 2, true)]);
+        let mut invocation = crate::cache_push::extract_nix_invocation(&[]);
+        invocation.nix_binary = "/nonexistent/nix".to_owned();
+        let built = crate::cache_push::Built {
+            outputs: crate::cache_push::Outputs {
+                invocation,
+                roots: vec![path("laptop")],
+                absent: vec![path("absent")],
+            },
+            closure: vec![info(&path("laptop"), Some(("laptop-1", 2)))],
+        };
+        let origins = crate::machines::find_origins(
+            &machines,
+            Some("http://cache.test/cache/main"),
+            &built,
+            &std::env::temp_dir(),
+            &[],
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(origins.refusal().unwrap().contains(&path("laptop")));
+        let lines = origins.lines();
+        assert!(lines[0].starts_with("could not ask every cache"), "{lines:?}");
+        assert_eq!(lines.len(), 1);
     }
 
     #[test]

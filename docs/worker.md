@@ -279,7 +279,8 @@ next cleanup deletes them. A revoked key can't be registered again: make a new o
 key name.
 
 Nix keeps what it already downloaded. A job whose outputs contain a path of a revoked machine
-fails, with the command that deletes it. To remove everything the machine built, and what was
+fails, with a command that deletes it, or the first 20 if there are more. If the worker can't
+read the outputs' signatures, the job log says so and the job keeps its result. To remove everything the machine built, and what was
 built with it, run this on each worker's host, as root:
 
 ```sh

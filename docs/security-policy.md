@@ -125,7 +125,8 @@ What Garimpo enforces:
 Registration applies to every cache and project on the server, because the workers' Nix store is
 shared between them. Revoking stops uploads and downloads at once. Paths that a worker already
 downloaded stay in its store until you
-[delete them](worker.md#revoke-a-machine); until then, jobs with such an output fail.
+[delete them](worker.md#revoke-a-machine); until then, jobs with such an output fail. If a
+worker can't check a job's outputs, the job log says so, but the job doesn't fail.
 
 ---
 

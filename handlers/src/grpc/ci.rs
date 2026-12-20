@@ -314,17 +314,22 @@ fn proto_cache_machines(
 ) -> Vec<crate::proto::CacheMachine> {
     machines
         .iter()
-        .map(|machine| crate::proto::CacheMachine {
-            name: machine.name.as_str().to_owned(),
-            public_key: machine.public_key.as_str().to_owned(),
-            url: cache
-                .zip(cache_url)
-                .filter(|(cache, _)| {
-                    machine.is_active()
-                        && features::nix_cache_machines::has_usable_key(cache, machine)
-                })
-                .map(|(_, url)| format!("{url}/machines/{}", machine.name.as_str())),
-            revoked: !machine.is_active(),
+        .map(|machine| {
+            let name = machine.name.as_str();
+            let access = if !machine.is_active() {
+                crate::proto::cache_machine::Access::Revoked(())
+            } else if let Some((cache, url)) = cache.zip(cache_url)
+                && features::nix_cache_machines::has_usable_key(cache, machine)
+            {
+                crate::proto::cache_machine::Access::ServedUrl(format!("{url}/machines/{name}"))
+            } else {
+                crate::proto::cache_machine::Access::Unserved(())
+            };
+            crate::proto::CacheMachine {
+                name: name.to_owned(),
+                public_key: machine.public_key.as_str().to_owned(),
+                access: Some(access),
+            }
         })
         .collect()
 }

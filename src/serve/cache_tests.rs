@@ -3087,19 +3087,26 @@ async fn leases_name_the_machines_and_workers_cannot_pass_their_builds_off_as_ci
     let lease = harness.lease_job(&bearer).await;
     let mut machines = lease.cache_machines.clone();
     machines.sort_by(|left, right| left.name.cmp(&right.name));
-    let machine =
-        |name: &str, public_key: &str, served: bool, revoked: bool| crate::proto::CacheMachine {
-            name: name.to_owned(),
-            public_key: public_key.to_owned(),
-            url: served.then(|| format!("http://cache.test/cache/main/machines/{name}")),
-            revoked,
-        };
+    let machine = |name: &str, public_key: &str, access| crate::proto::CacheMachine {
+        name: name.to_owned(),
+        public_key: public_key.to_owned(),
+        access: Some(access),
+    };
+    let desktop_url = "http://cache.test/cache/main/machines/desktop".to_owned();
     assert_eq!(
         machines,
         [
-            machine("clash", &machine_key("main", 13).1, false, false),
-            machine("desktop", &desktop_public, true, false),
-            machine("laptop", &laptop_public, false, true),
+            machine(
+                "clash",
+                &machine_key("main", 13).1,
+                crate::proto::cache_machine::Access::Unserved(()),
+            ),
+            machine(
+                "desktop",
+                &desktop_public,
+                crate::proto::cache_machine::Access::ServedUrl(desktop_url),
+            ),
+            machine("laptop", &laptop_public, crate::proto::cache_machine::Access::Revoked(()),),
         ]
     );
 

@@ -362,20 +362,32 @@ pub async fn publish(
         .await
         .map_err(failed)?;
         total.closure_paths += summary.closure_paths;
+        total.missing_paths += summary.missing_paths;
         total.uploaded += summary.uploaded;
+        total.already_present += summary.already_present;
         total.bytes_uploaded = total.bytes_uploaded.saturating_add(summary.bytes_uploaded);
     }
     drop(std::fs::remove_dir_all(&tmp));
     drop(lock);
-    writeln!(
-        out,
+    writeln!(out, "{}", result_line(&total, roots, machine)).map_err(io_error("writing the result"))
+}
+
+fn result_line(total: &crate::cache_push::PushSummary, roots: usize, machine: &str) -> String {
+    let sent = total.uploaded + total.already_present;
+    assert!(sent <= total.missing_paths);
+    assert!(total.missing_paths <= total.closure_paths);
+    let left = total.missing_paths - sent;
+    let known = total.closure_paths - total.missing_paths + total.already_present;
+    let stopped = if left > 0 {
+        format!("; stopped at the size limit of one upload with {left} left, so publish again")
+    } else {
+        String::new()
+    };
+    format!(
         "published {} new store paths ({} bytes) of {roots} outputs as machine `{machine}`; \
-         garimpo already had {}",
-        total.uploaded,
-        total.bytes_uploaded,
-        total.closure_paths.saturating_sub(total.uploaded)
+         garimpo already had {known}{stopped}",
+        total.uploaded, total.bytes_uploaded
     )
-    .map_err(io_error("writing the result"))
 }
 
 fn report_unsigned(
@@ -486,6 +498,27 @@ mod tests {
         assert_eq!(args.mode, crate::publish::Mode::Detach);
         assert_eq!(args.machine.as_deref(), Some("desk"));
         assert_eq!(args.cache, "main");
+    }
+
+    #[test]
+    fn the_result_tells_paths_left_at_the_size_limit_from_paths_garimpo_had() {
+        let mut total = crate::cache_push::PushSummary {
+            closure_paths: 10,
+            missing_paths: 6,
+            uploaded: 5,
+            already_present: 1,
+            bytes_uploaded: 700,
+            ..Default::default()
+        };
+        let done = "published 5 new store paths (700 bytes) of 2 outputs as machine `desk`; \
+                    garimpo already had 5";
+        assert_eq!(crate::publish::result_line(&total, 2, "desk"), done);
+        total.missing_paths = 9;
+        assert_eq!(
+            crate::publish::result_line(&total, 2, "desk"),
+            "published 5 new store paths (700 bytes) of 2 outputs as machine `desk`; garimpo \
+             already had 2; stopped at the size limit of one upload with 3 left, so publish again"
+        );
     }
 
     #[test]

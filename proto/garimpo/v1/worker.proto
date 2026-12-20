@@ -72,8 +72,11 @@ message CacheSubstituter {
 message CacheMachine {
   string name = 1;
   string public_key = 2;
-  optional string url = 3;
-  bool revoked = 4;
+  oneof access {
+    string served_url = 3;
+    google.protobuf.Empty unserved = 4;
+    google.protobuf.Empty revoked = 5;
+  }
 }
 
 message LeasedJobAssignment {

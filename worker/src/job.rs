@@ -7303,11 +7303,12 @@ mod tests {
             public_key: key("main", 1),
         });
         let plain = crate::job::substituter_config(&lease).unwrap();
+        let served =
+            |url: &str| Some(crate::proto::cache_machine::Access::ServedUrl(url.to_owned()));
         let machine = crate::proto::CacheMachine {
             name: "desktop".to_owned(),
             public_key: key("desktop-1", 2),
-            url: Some(format!("{url}/machines/desktop")),
-            revoked: false,
+            access: served(&format!("{url}/machines/desktop")),
         };
         lease.cache_machines = vec![machine.clone()];
         let config = crate::job::substituter_config(&lease).unwrap();
@@ -7319,12 +7320,18 @@ mod tests {
         );
         assert!(config.starts_with(&format!("{substituters}{keys}")), "{config}");
 
-        let refused: [fn(&mut crate::proto::CacheMachine); 8] = [
-            |machine| machine.revoked = true,
-            |machine| machine.url = None,
-            |machine| machine.url = Some("https://nix.example/cache/main".to_owned()),
-            |machine| machine.url = Some("https://evil.example/machines/desktop".to_owned()),
-            |machine| machine.url.as_mut().unwrap().push_str(" https://evil.example"),
+        for access in [
+            None,
+            Some(crate::proto::cache_machine::Access::Unserved(())),
+            Some(crate::proto::cache_machine::Access::Revoked(())),
+            served(url),
+            served("https://evil.example/machines/desktop"),
+            served(&format!("{url}/machines/desktop https://evil.example")),
+        ] {
+            lease.cache_machines = vec![crate::proto::CacheMachine { access, ..machine.clone() }];
+            assert_eq!(crate::job::substituter_config(&lease).as_ref(), Some(&plain));
+        }
+        let refused: [fn(&mut crate::proto::CacheMachine); 3] = [
             |machine| machine.name.push_str("\nrequire-sigs = false"),
             |machine| machine.public_key = machine.public_key.replace("desktop-1:", "main:"),
             |machine| machine.public_key = machine.public_key.replace("desktop-1:", "a b:"),
@@ -7519,8 +7526,9 @@ mod tests {
         assignment.cache_machines = vec![crate::proto::CacheMachine {
             name: "desktop".to_owned(),
             public_key: format!("desktop-1:{}=", "A".repeat(43)),
-            url: Some("http://cache.test/cache/main/machines/desktop".to_owned()),
-            revoked: false,
+            access: Some(crate::proto::cache_machine::Access::ServedUrl(
+                "http://cache.test/cache/main/machines/desktop".to_owned(),
+            )),
         }];
         let (ending, _, logs) = execute_assignment(&context, &assignment).await;
         assert!(
