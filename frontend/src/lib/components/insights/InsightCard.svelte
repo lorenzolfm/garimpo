@@ -1,9 +1,9 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import {
     canDismissStage,
-    formatResolution,
     insightStatus,
     canHandoffStage,
     defaultOptionIndex,
@@ -64,7 +64,7 @@
   const fleet = $derived(affected.length > 0);
   const stage = $derived(stitchStage(insight));
   const status = $derived(insightStatus(insight));
-  const resolution = $derived(formatResolution(insight));
+
   const baselinePeriod = $derived(formatBaselinePeriod(insight));
   const reflectSummary = $derived(formatReflectSummary(insight));
   const evidenceLink = $derived(
@@ -160,8 +160,11 @@
       {#if insight.expiryReason}
         <p class="text-sm text-fg-secondary">{insight.expiryReason}</p>
       {/if}
-      {#if resolution}
-        <p class="text-sm text-fg-secondary">{resolution}</p>
+      {#if insight.resolvedReason}
+        <p class="text-sm text-fg-secondary">
+          {#if insight.resolvedAt}Resolved <Timestamp iso={insight.resolvedAt} />.
+          {/if}{insight.resolvedReason}
+        </p>
       {/if}
       {#if insight.recheckNote}
         <p class="text-sm text-fg-secondary">{insight.recheckNote}</p>

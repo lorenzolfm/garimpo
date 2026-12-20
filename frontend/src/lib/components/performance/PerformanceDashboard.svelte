@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { afterNavigate } from "$app/navigation";
   import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import TrendChart, { type ChartSeries } from "$lib/components/performance/TrendChart.svelte";
@@ -27,7 +28,6 @@
     type InsightView,
     type ProjectPerformanceView,
   } from "$lib/performance";
-  import { formatTime } from "$lib/runs";
 
   type Props = {
     performance: ProjectPerformanceView;
@@ -664,10 +664,10 @@
             <div class="flex flex-wrap items-center justify-between gap-2 pt-1">
               <div class="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-fg-muted">
                 {#if insight.state !== "open"}
-                  <span>tracking since {formatTime(insight.trackingStartedAt)}</span>
+                  <span>tracking since <Timestamp iso={insight.trackingStartedAt} /></span>
                 {/if}
                 {#if evaluation !== null}
-                  <span>evaluated {formatTime(evaluation.evaluatedAt)}</span>
+                  <span>evaluated <Timestamp iso={evaluation.evaluatedAt} /></span>
                 {/if}
               </div>
               <a

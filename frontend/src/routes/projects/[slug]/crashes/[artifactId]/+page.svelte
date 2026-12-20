@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
   import {
@@ -18,7 +19,6 @@
     sanitizeDownloadFilename,
     shortCommit,
   } from "$lib/fuzz";
-  import { formatTime } from "$lib/runs";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -252,7 +252,7 @@
           {formatBytes(report.sizeBytes)}
           {#if report.groupAcknowledgedAt}
             <span class="block text-[11px] text-status-ok-text">
-              ack {formatTime(report.groupAcknowledgedAt)}
+              ack <Timestamp iso={report.groupAcknowledgedAt} />
             </span>
           {/if}
         </dd>
@@ -476,7 +476,7 @@
             {/if}
           </td>
           <td class="px-4 py-2.5 text-right font-mono text-xs text-fg-muted">
-            {formatTime(occurrence.createdAt)}
+            <Timestamp iso={occurrence.createdAt} />
           </td>
         </tr>
       {/each}

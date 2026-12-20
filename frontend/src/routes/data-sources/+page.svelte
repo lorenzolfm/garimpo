@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import {
     AlertBanner,
@@ -18,7 +19,6 @@
     FEED_TYPE_LABELS,
     type ConnectFormValues,
   } from "$lib/data-sources";
-  import { formatTimestamp } from "$lib/format";
   import type { PageProps, SubmitFunction } from "./$types";
 
   let { data, form }: PageProps = $props();
@@ -104,7 +104,7 @@
           <SectionHeading id={headingId} title={source.name} />
           <p class="font-mono text-xs break-all text-fg-secondary">{source.baseUrl}</p>
           <p class="text-xs text-fg-secondary">
-            Last check: {formatTimestamp(source.lastCheckedAt)}
+            Last check: <Timestamp iso={source.lastCheckedAt} />
           </p>
         </div>
         <div class="flex flex-wrap items-center gap-2">

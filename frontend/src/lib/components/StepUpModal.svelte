@@ -22,6 +22,7 @@
     label: string;
     value: string;
     mono?: boolean;
+    timestamp?: string | null;
   }
 
   export class StepUpActionError extends Error {
@@ -36,6 +37,7 @@
 </script>
 
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
   import { AlertBanner, Button, SelectInput, TextInput } from "$lib/components/ui";
   import { trapDialogTabKey } from "$lib/focus-trap";
@@ -291,6 +293,12 @@
                   : "font-medium text-fg-primary"}
               >
                 {item.value}
+                {#if item.timestamp}
+                  {#if item.value}
+                    ·
+                  {/if}
+                  <Timestamp iso={item.timestamp} />
+                {/if}
               </dd>
             </div>
           {/each}

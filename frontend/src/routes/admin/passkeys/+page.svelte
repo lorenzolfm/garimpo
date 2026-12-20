@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { invalidateAll } from "$app/navigation";
   import {
@@ -11,7 +12,7 @@
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
-  import { formatTimestamp, shortId } from "$lib/format";
+  import { shortId } from "$lib/format";
   import {
     createPasskeyCredential,
     getPasskeyAssertion,
@@ -205,7 +206,7 @@
                   <p class="text-sm font-medium text-fg-primary">{passkey.name}</p>
                   <p class="mt-0.5 font-mono text-xs text-fg-muted">
                     ID: {shortId(passkey.credentialId)} &middot; added
-                    {formatTimestamp(passkey.addedAt)}
+                    <Timestamp iso={passkey.addedAt} />
                   </p>
                 </div>
                 <Button

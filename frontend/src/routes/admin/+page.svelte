@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import {
     AlertBanner,
@@ -10,7 +11,7 @@
     type DataTableColumns,
     type StatusTone,
   } from "$lib/components/ui";
-  import { formatDuration, formatTimestamp, shortId } from "$lib/format";
+  import { formatDuration, shortId } from "$lib/format";
   import { permissionLabel } from "$lib/labels";
   import type { ActionData, PageData } from "./$types";
 
@@ -265,7 +266,7 @@
               {#if cron.state.kind === "never_changed"}
                 <span class="text-fg-muted">Never changed</span>
               {:else}
-                <div>{formatTimestamp(cron.state.at)}</div>
+                <div><Timestamp iso={cron.state.at} /></div>
                 <div class="text-[11px] text-fg-muted" title={cron.state.by}>
                   by {shortId(cron.state.by)}
                 </div>
@@ -381,7 +382,7 @@
               {/if}
             </td>
             <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
-              {formatTimestamp(perm.grantedAt)}
+              <Timestamp iso={perm.grantedAt} />
             </td>
             <td class="px-4 py-3.5 font-mono text-xs text-fg-secondary">
               {#if perm.granter.kind === "at_creation"}
@@ -389,7 +390,7 @@
               {:else}
                 <span title={perm.granter.by}>By {shortId(perm.granter.by)}</span>
                 {#if perm.granter.expiresAt}
-                  &middot; expires {formatTimestamp(perm.granter.expiresAt)}
+                  &middot; expires <Timestamp iso={perm.granter.expiresAt} />
                 {:else}
                   &middot; no expiry
                 {/if}

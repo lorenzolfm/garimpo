@@ -1,9 +1,9 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { invalidate } from "$app/navigation";
   import {
     type BackendStatus,
     deriveOverviewState,
-    formatCheckedAt,
     makeBackendErrorStatus,
   } from "$lib/backend-status";
   import {
@@ -189,9 +189,7 @@
     </div>
     <p class="shrink-0 font-mono text-xs text-fg-secondary">
       Last checked
-      <time datetime={overview.status.checkedAt}>
-        {formatCheckedAt(overview.status.checkedAt)}
-      </time>
+      <Timestamp iso={overview.status.checkedAt} />
     </p>
   </AlertBanner>
 {/if}

@@ -135,8 +135,11 @@ describe("log times", () => {
     pages.update();
     assert.equal(pages.read(0).at(-1)?.receivedAt, first);
     assert.equal(pages.read(1)[0].receivedAt, next);
-    assert.equal(runLog.logTimeLabel(next, first), "00:00:01.600Z +2.500s");
-    assert.equal(runLog.logTimeLabel(next, null), "00:00:01.600Z");
+    assert.equal(
+      runLog.logTimeLabel(next, first, "America/Sao_Paulo"),
+      "21:00:01.600 GMT-3 +2.500s",
+    );
+    assert.equal(runLog.logTimeLabel(next, null, "America/Sao_Paulo"), "21:00:01.600 GMT-3");
     assert.ok(runLog.joinJobLogText(log).endsWith("ab\nc\n"));
   });
 });

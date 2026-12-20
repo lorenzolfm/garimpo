@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { untrack, tick } from "svelte";
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
@@ -42,7 +43,6 @@
     type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
-  import { formatTime } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -541,11 +541,9 @@
                 <code class="break-all font-mono text-xs font-medium text-status-ok-text">
                   {issued.token}
                 </code>
-                <span
-                  class="font-mono text-[11px] text-fg-secondary"
-                  title={formatTime(issued.expiresAt)}
-                >
-                  {now ? formatExpiryCountdown(issued.expiresAt, now) : issued.expiresAt}
+                <span class="font-mono text-[11px] text-fg-secondary">
+                  {#if now}{formatExpiryCountdown(issued.expiresAt, now)} ·
+                  {/if}<Timestamp iso={issued.expiresAt} />
                 </span>
               </div>
               <div class="flex flex-wrap items-center gap-2">
@@ -1076,11 +1074,11 @@
             {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
           </td>
 
-          <td
-            class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary"
-            title={formatTime(worker.lastHeartbeatAt)}
-          >
+          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
             {formatRelativeTime(worker.lastHeartbeatAt)}
+            {#if worker.lastHeartbeatAt}
+              <div><Timestamp iso={worker.lastHeartbeatAt} /></div>
+            {/if}
           </td>
 
           <td class="whitespace-nowrap px-3 py-3 text-right">

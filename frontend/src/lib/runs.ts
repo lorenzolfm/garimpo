@@ -1,5 +1,5 @@
 import type { StatusTone } from "$lib/components/ui";
-import { formatDuration as formatDurationSeconds, formatTimestamp } from "$lib/format";
+import { formatDuration as formatDurationSeconds } from "$lib/format";
 
 export type RunView = {
   id: string;
@@ -327,10 +327,6 @@ export function stateTone(state: string): StatusTone {
 
 export function shortSha(sha: string): string {
   return sha.slice(0, 12);
-}
-
-export function formatTime(iso: string | null): string {
-  return formatTimestamp(iso);
 }
 
 export function formatDuration(startIso: string | null, endIso: string | null, now: Date): string {

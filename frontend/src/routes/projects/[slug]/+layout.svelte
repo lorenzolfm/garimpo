@@ -1,7 +1,7 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { page } from "$app/state";
   import { AlertBanner, StatusBadge } from "$lib/components/ui";
-  import { formatTimestamp } from "$lib/format";
   import type { LayoutProps } from "./$types";
 
   let { data, children }: LayoutProps = $props();
@@ -186,7 +186,7 @@
       </p>
       {#if data.project.configSyncErrorAt}
         <p class="mt-1 text-xs text-fg-secondary">
-          Last failed {formatTimestamp(data.project.configSyncErrorAt)}
+          Last failed <Timestamp iso={data.project.configSyncErrorAt} />
         </p>
       {/if}
     </AlertBanner>

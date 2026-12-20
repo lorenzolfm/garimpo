@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
   import {
     AlertBanner,
@@ -19,7 +20,6 @@
     spentBudgetText,
     type ProjectAnalysesView,
   } from "$lib/analyses";
-  import { formatTimestamp } from "$lib/format";
   import { formatProbeThreshold, formatWindowSeconds, severityTone } from "$lib/observability";
 
   interface Props {
@@ -134,7 +134,7 @@
               <StatusBadge tone={badge.tone} label={badge.label} live={false} size="sm" />
             </div>
             <p class="font-mono text-xs text-fg-secondary">
-              {formatTimestamp(item.finishedAt ?? item.requestedAt)}
+              <Timestamp iso={item.finishedAt ?? item.requestedAt} />
               {#if item.harness}
                 · {item.harness}{item.model ? ` ${item.model}` : ""} ·
                 {counted.format(item.inputTokens)} in, {counted.format(item.outputTokens)} out
@@ -200,7 +200,7 @@
                       {cited.measure}{cited.series && cited.series !== "{}" ? cited.series : ""} =
                       {measured.format(cited.observedValue)}, cited as
                       {measured.format(cited.citedValue)}: {cited.query || "every line"}
-                      ({formatTimestamp(cited.windowStart)} to {formatTimestamp(cited.windowEnd)})
+                      (<Timestamp iso={cited.windowStart} /> to <Timestamp iso={cited.windowEnd} />)
                     </li>
                   {/each}
                 </ul>

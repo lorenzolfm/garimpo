@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { deserialize } from "$app/forms";
   import { goto, invalidate } from "$app/navigation";
   import StepUpModal, {
@@ -13,7 +14,6 @@
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
-  import { formatTimestamp } from "$lib/format";
   import { readFilingOutcome, severityBadge, stateBadge } from "$lib/sentinel";
   import type { PageProps } from "./$types";
 
@@ -141,7 +141,7 @@
                hover:border-border-strong hover:bg-surface-elevated"
       />
     </div>
-    <p class="text-sm text-fg-secondary">Last seen {formatTimestamp(finding.lastSeen)}</p>
+    <p class="text-sm text-fg-secondary">Last seen <Timestamp iso={finding.lastSeen} /></p>
     <pre class="rounded-control bg-canvas p-4 text-sm whitespace-pre-wrap wrap-anywhere">
       {finding.evidence}</pre>
     {#each finding.links as item}
