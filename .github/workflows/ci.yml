@@ -89,6 +89,7 @@ jobs:
             --extra-output packages.x86_64-linux.default
             --extra-output packages.x86_64-linux.image
             --extra-output packages.x86_64-linux.workerImage
+            --extra-output packages.x86_64-linux.analystImage
             --extra-output packages.x86_64-linux.webImage
             --extra-output packages.x86_64-linux.fuzzImage
             --extra-output packages.x86_64-linux.mutantsImage
@@ -176,6 +177,7 @@ jobs:
       garimpo: ${{ steps.publish.outputs.garimpo }}
       garimpo-web: ${{ steps.publish.outputs.garimpo-web }}
       garimpo-worker: ${{ steps.publish.outputs.garimpo-worker }}
+      garimpo-analyst: ${{ steps.publish.outputs.garimpo-analyst }}
     concurrency:
       group: publish-${{ github.repository }}
       cancel-in-progress: false
@@ -260,6 +262,7 @@ jobs:
               {"attr": "packages.x86_64-linux.image", "suffix": ""},
               {"attr": "packages.x86_64-linux.webImage", "suffix": "-web"},
               {"attr": "packages.x86_64-linux.workerImage", "suffix": "-worker"},
+              {"attr": "packages.x86_64-linux.analystImage", "suffix": "-analyst"},
               {"attr": "packages.x86_64-linux.fuzzImage", "suffix": "-fuzz"},
               {"attr": "packages.x86_64-linux.mutantsImage", "suffix": "-mutants"}
             ]
@@ -298,6 +301,7 @@ jobs:
             packages.x86_64-linux.image:garimpo \
             packages.x86_64-linux.webImage:garimpo-web \
             packages.x86_64-linux.workerImage:garimpo-worker \
+            packages.x86_64-linux.analystImage:garimpo-analyst \
             packages.x86_64-linux.fuzzImage:garimpo-fuzz \
             packages.x86_64-linux.mutantsImage:garimpo-mutants
           do
@@ -312,7 +316,7 @@ jobs:
               exit 1
             fi
             case "$name" in
-              garimpo | garimpo-web | garimpo-worker)
+              garimpo | garimpo-web | garimpo-worker | garimpo-analyst)
                 echo "$name=$pinned" >> "$GITHUB_OUTPUT"
                 ;;
             esac
@@ -408,104 +412,112 @@ jobs:
             *) exit 1 ;;
           esac
 
-          deploy_worker=false
-          if [[ "$status" != "behind" ]]; then
-            worker_field='^[[:space:]]*(-[[:space:]]+)?(image|reference):[[:space:]]+'
-            worker_repo='ghcr\.io/lorenzolfm/garimpo-worker:'
-            worker_ref='(sha-)?([0-9a-f]{40})@(sha256:[0-9a-f]{64})[[:space:]]*$'
-            worker_pin="${worker_field}${worker_repo}${worker_ref}"
-            mapfile -t worker_lines < <(
-              grep -E "${worker_field}${worker_repo}" apps/garimpo/worker.yaml || true
-            )
-            if [[ "${#worker_lines[@]}" -eq 0 ]]; then
-              echo "apps/garimpo/worker.yaml does not pin garimpo-worker" >&2
+          needs_deploy() {
+            local name="$1" manifest="$2" inputs="$3"
+            local field repo ref pin deployed url compare_json compare_status uncertain path
+            local lines pins unique_pins changed_files
+            field='^[[:space:]]*(-[[:space:]]+)?(image|reference):[[:space:]]+'
+            repo="ghcr\.io/lorenzolfm/$name:"
+            ref='(sha-)?([0-9a-f]{40})@(sha256:[0-9a-f]{64})[[:space:]]*$'
+            pin="${field}${repo}${ref}"
+            mapfile -t lines < <(grep -E "${field}${repo}" "$manifest" || true)
+            if [[ "${#lines[@]}" -eq 0 ]]; then
+              echo "$manifest does not pin $name" >&2
               exit 1
             fi
-            mapfile -t worker_pins < <(
-              printf '%s\n' "${worker_lines[@]}" | sed -nE "s#$worker_pin#\4@\5#p"
-            )
-            if [[ "${#worker_pins[@]}" -ne "${#worker_lines[@]}" ]]; then
-              echo "garimpo-worker: worker.yaml uses a non-commit tag; deploying"
-              deploy_worker=true
-            else
-              mapfile -t unique_worker_pins < <(
-                printf '%s\n' "${worker_pins[@]}" | sort -u
+            mapfile -t pins < <(printf '%s\n' "${lines[@]}" | sed -nE "s#$pin#\4@\5#p")
+            if [[ "${#pins[@]}" -ne "${#lines[@]}" ]]; then
+              echo "$name: $manifest uses a non-commit tag; deploying"
+              return 0
+            fi
+            mapfile -t unique_pins < <(printf '%s\n' "${pins[@]}" | sort -u)
+            if [[ "${#unique_pins[@]}" -ne 1 ]]; then
+              echo "$name: $manifest pins differ; deploying to align them"
+              return 0
+            fi
+            deployed="${unique_pins[0]%%@*}"
+            url="repos/$GITHUB_REPOSITORY/compare/$deployed...$GITHUB_SHA"
+            if ! compare_json="$(gh api "$url")"; then
+              echo "$name: compare API failed for $deployed...$GITHUB_SHA;" \
+                "deploying to be safe" >&2
+              return 0
+            fi
+            if ! compare_status="$(jq -r '.status // ""' <<< "$compare_json")"; then
+              echo "$name: compare API returned invalid JSON; deploying to be safe" >&2
+              return 0
+            fi
+            echo "$name: $GITHUB_SHA is $compare_status compared with the deployed $deployed"
+            case "$compare_status" in
+              identical | behind) return 1 ;;
+              ahead) ;;
+              *)
+                echo "$name: unexpected compare status '$compare_status'; deploying"
+                return 0
+                ;;
+            esac
+            if ! uncertain="$(jq -r '
+              (.files | type) != "array"
+              or (.files | length) >= 300
+              or any(
+                .files[];
+                (.filename | type) != "string" or (.filename | length) == 0
               )
-              if [[ "${#unique_worker_pins[@]}" -ne 1 ]]; then
-                echo "garimpo-worker: worker.yaml pins differ; deploying to align them"
-                deploy_worker=true
-              else
-                worker_deployed="${unique_worker_pins[0]%%@*}"
-                worker_url="repos/$GITHUB_REPOSITORY/compare/$worker_deployed...$GITHUB_SHA"
-                if ! compare_json="$(gh api "$worker_url")"; then
-                  echo "garimpo-worker: compare API failed for $worker_deployed...$GITHUB_SHA;" \
-                    "deploying to be safe" >&2
-                  deploy_worker=true
-                elif ! worker_status="$(jq -r '.status // ""' <<< "$compare_json")"; then
-                  echo "garimpo-worker: compare API returned invalid JSON; deploying to be safe" >&2
-                  deploy_worker=true
-                else
-                  echo "garimpo-worker: $GITHUB_SHA is $worker_status compared with" \
-                    "the deployed $worker_deployed"
-                  case "$worker_status" in
-                    identical | behind) deploy_worker=false ;;
-                    ahead)
-                      uncertain="$(jq -r '
-                        (.files | type) != "array"
-                        or (.files | length) >= 300
-                        or any(
-                          .files[];
-                          (.filename | type) != "string" or (.filename | length) == 0
-                        )
-                        or (.total_commits | type) != "number"
-                        or (.total_commits > 250)
-                      ' <<< "$compare_json")"
-                      if [[ "$uncertain" == "true" ]]; then
-                        echo "garimpo-worker: compare diff is truncated or incomplete; deploying"
-                        deploy_worker=true
-                      else
-                        mapfile -t changed_files < <(
-                          jq -r '.files[] | .filename, (.previous_filename // empty)' \
-                            <<< "$compare_json"
-                        )
-                        for path in "${changed_files[@]}"; do
-                          case "$path" in
-                            worker/* | runner/* | artifacts/* | project_config/* | \
-                            proto_build/* | proto/* | \
-                            Cargo.toml | Cargo.lock | rust-toolchain.toml | \
-                            flake.nix | flake.lock | nix/worker-image.nix | \
-                            .cargo/config.toml)
-                              echo "garimpo-worker: build input changed ($path); deploying"
-                              deploy_worker=true
-                              break
-                              ;;
-                          esac
-                        done
-                      fi
-                      ;;
-                    *)
-                      echo "garimpo-worker: unexpected compare status '$worker_status'; deploying"
-                      deploy_worker=true
-                      ;;
-                  esac
-                fi
+              or (.total_commits | type) != "number"
+              or (.total_commits > 250)
+            ' <<< "$compare_json")" || [[ "$uncertain" != "false" ]]; then
+              echo "$name: compare diff is truncated or incomplete; deploying"
+              return 0
+            fi
+            mapfile -t changed_files < <(
+              jq -r '.files[] | .filename, (.previous_filename // empty)' <<< "$compare_json"
+            )
+            for path in "${changed_files[@]}"; do
+              if [[ "$path" =~ $inputs ]]; then
+                echo "$name: build input changed ($path); deploying"
+                return 0
               fi
+            done
+            return 1
+          }
+
+          build_files='Cargo\.toml|Cargo\.lock|rust-toolchain\.toml|flake\.nix|flake\.lock'
+          build_files+='|\.cargo/config\.toml'
+          deploy_worker=false
+          deploy_analyst=false
+          if [[ "$status" != "behind" ]]; then
+            worker_inputs='^(worker|runner|artifacts|project_config|proto_build|proto)/'
+            worker_inputs+="|^($build_files|nix/worker-image\.nix)\$"
+            if needs_deploy garimpo-worker apps/garimpo/worker.yaml "$worker_inputs"; then
+              deploy_worker=true
+            fi
+            analyst_inputs='^(analyst|proto_build|proto)/'
+            analyst_inputs+="|^($build_files|nix/analyst-image\.nix)\$"
+            if [[ ! -e apps/garimpo/analyst.yaml ]]; then
+              echo "garimpo-analyst: homelab has no apps/garimpo/analyst.yaml yet; skipping"
+            elif needs_deploy garimpo-analyst apps/garimpo/analyst.yaml "$analyst_inputs"; then
+              deploy_analyst=true
             fi
           fi
-          echo "deploy_app=$deploy_app" >> "$GITHUB_OUTPUT"
-          echo "deploy_worker=$deploy_worker" >> "$GITHUB_OUTPUT"
+          {
+            echo "deploy_app=$deploy_app"
+            echo "deploy_worker=$deploy_worker"
+            echo "deploy_analyst=$deploy_analyst"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Deploy through a homelab pull request
         if: >-
           ${{ steps.compare.outputs.deploy_app == 'true'
-          || steps.compare.outputs.deploy_worker == 'true' }}
+          || steps.compare.outputs.deploy_worker == 'true'
+          || steps.compare.outputs.deploy_analyst == 'true' }}
         env:
           GH_TOKEN: ${{ secrets.HOMELAB_REPO_TOKEN }}
           DEPLOY_APP: ${{ steps.compare.outputs.deploy_app }}
           DEPLOY_WORKER: ${{ steps.compare.outputs.deploy_worker }}
+          DEPLOY_ANALYST: ${{ steps.compare.outputs.deploy_analyst }}
           GARIMPO: ${{ needs.publish.outputs.garimpo }}
           GARIMPO_WEB: ${{ needs.publish.outputs.garimpo-web }}
           GARIMPO_WORKER: ${{ needs.publish.outputs.garimpo-worker }}
+          GARIMPO_ANALYST: ${{ needs.publish.outputs.garimpo-analyst }}
         run: |
           set -euo pipefail
           pins=()
@@ -517,6 +529,9 @@ jobs:
           fi
           if [[ "$DEPLOY_WORKER" == "true" ]]; then
             pins+=(--pin "apps/garimpo/worker.yaml=$GARIMPO_WORKER")
+          fi
+          if [[ "$DEPLOY_ANALYST" == "true" ]]; then
+            pins+=(--pin "apps/garimpo/analyst.yaml=$GARIMPO_ANALYST")
           fi
           python3 .github/scripts/image_deploy.py \
             --app garimpo --source lorenzolfm/garimpo --sha "$GITHUB_SHA" \

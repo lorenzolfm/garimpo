@@ -17,6 +17,7 @@ pub mod proto {
 
 const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(20);
+const LOOK_FOR_TOKEN_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum Error {
@@ -66,13 +67,16 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
     runtime.block_on(async move {
         let stop = stop_on_signals()?;
         let channel = channel(&options.server)?;
-        let bearer = crate::credential::load_or_pair(
+        let paired = crate::credential::load_or_pair(
             &options.state_dir,
             options.token_file.as_deref(),
             &channel,
-        )
-        .await
-        .map_err(Error::Credential)?;
+            LOOK_FOR_TOKEN_EVERY,
+            &stop,
+        );
+        let Some(bearer) = paired.await.map_err(Error::Credential)? else {
+            return Ok(());
+        };
         let harnesses: Vec<Box<dyn crate::harness::Harness>> = vec![Box::new(
             crate::claude::Claude::new(options.claude_binary, options.claude_model, environment),
         )];
