@@ -116,9 +116,23 @@ export type LogChunkView = {
   data: string;
 };
 
+export type AnnotationStyle = "info" | "success" | "warning" | "error";
+
+export type RunAnnotationView = {
+  id: string;
+  runId: string;
+  jobId: string;
+  context: string;
+  style: AnnotationStyle;
+  markdown: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+};
+
 export type RunSnapshot = {
   run: RunView;
   jobs: JobView[];
+  annotations?: RunAnnotationView[];
 };
 
 const TERMINAL_RUN_STATES = new Set(["succeeded", "failed", "cancelled"]);

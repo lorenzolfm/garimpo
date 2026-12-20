@@ -1,5 +1,7 @@
 pub const CONFIG_TOML_BYTES_MAX: usize = 262_144;
 pub const SUMMARY_MARKDOWN_BYTES_MAX: usize = 65_535;
+pub const ANNOTATION_CONTEXT_MAX_LEN: usize = 128;
+pub const ANNOTATION_MARKDOWN_BYTES_MAX: usize = 1_048_576;
 pub const GITHUB_LOGIN_MAX_LEN: usize = 39;
 pub const GITHUB_REPO_NAME_MAX_LEN: usize = 100;
 pub const GIT_REF_NAME_MAX_LEN: usize = 255;
@@ -212,6 +214,28 @@ fn check_summary_markdown(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn check_annotation_context(value: &str) -> Result<(), &'static str> {
+    if value.is_empty() || value.len() > ANNOTATION_CONTEXT_MAX_LEN {
+        return Err("must be 1..=128 bytes");
+    }
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-')
+    }) {
+        return Err("contains invalid characters");
+    }
+    Ok(())
+}
+
+fn check_annotation_markdown(value: &str) -> Result<(), &'static str> {
+    if value.is_empty() || value.len() > ANNOTATION_MARKDOWN_BYTES_MAX {
+        return Err("must be 1..=1048576 bytes");
+    }
+    if value.contains('\0') {
+        return Err("must not contain NUL bytes");
+    }
+    Ok(())
+}
+
 validated_text_domain!(GithubLogin as "github_login" over GithubLogin, check: check_github_login);
 validated_text_domain!(GithubActor as "github_actor" over GithubActor, check: check_github_actor);
 validated_text_domain!(
@@ -224,6 +248,14 @@ validated_text_domain!(ConfigToml as "config_toml" over CiConfigToml, check: che
 validated_text_domain!(
     SummaryMarkdown as "summary_markdown" over CiSummaryMarkdown,
     check: check_summary_markdown
+);
+validated_text_domain!(
+    AnnotationContext as "annotation_context" over AnnotationContext,
+    check: check_annotation_context
+);
+validated_text_domain!(
+    AnnotationMarkdown as "annotation_markdown" over AnnotationMarkdown,
+    check: check_annotation_markdown
 );
 
 #[cfg(test)]

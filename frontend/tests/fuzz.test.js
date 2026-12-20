@@ -206,6 +206,7 @@ before(async () => {
         mcpActions: [
           { tool: "rerun_job", tokenName: "repair", at: { seconds: 1_700_086_405n, nanos: 0 } },
         ],
+        annotations: [],
         jobs: [
           {
             id: request.runId === 43n ? 103n : 102n,

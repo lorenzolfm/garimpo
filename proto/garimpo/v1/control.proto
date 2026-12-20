@@ -222,6 +222,7 @@ message GetRunResponse {
   repeated Job jobs = 2;
   repeated McpRunAction mcp_actions = 3;
   repeated int64 job_ids_waiting_for_deploy_worker = 4;
+  repeated RunAnnotation annotations = 5;
 }
 
 message ManualTriggerInput {
@@ -308,6 +309,7 @@ message WatchRunResponse {
   Run run = 1;
   repeated Job jobs = 2;
   repeated int64 job_ids_waiting_for_deploy_worker = 3;
+  repeated RunAnnotation annotations = 4;
 }
 
 message StreamJobLogsRequest {

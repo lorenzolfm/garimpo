@@ -574,3 +574,22 @@ message WebhookDelivery {
   optional int32 payload_bytes = 19;
   optional google.protobuf.Timestamp payload_expires_at = 20;
 }
+
+enum AnnotationStyle {
+  ANNOTATION_STYLE_UNSPECIFIED = 0;
+  ANNOTATION_STYLE_INFO = 1;
+  ANNOTATION_STYLE_SUCCESS = 2;
+  ANNOTATION_STYLE_WARNING = 3;
+  ANNOTATION_STYLE_ERROR = 4;
+}
+
+message RunAnnotation {
+  int64 id = 1;
+  int64 run_id = 2;
+  int64 job_id = 3;
+  string context = 4;
+  AnnotationStyle style = 5;
+  string markdown = 6;
+  google.protobuf.Timestamp created_at = 7;
+  google.protobuf.Timestamp updated_at = 8;
+}

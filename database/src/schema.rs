@@ -94,6 +94,18 @@ pub mod sql_types {
     pub struct AnalystSeries;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "annotation_context"))]
+    pub struct AnnotationContext;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "annotation_markdown"))]
+    pub struct AnnotationMarkdown;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "annotation_style"))]
+    pub struct AnnotationStyle;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "argon2id_hash"))]
     pub struct Argon2idHash;
 
@@ -1704,6 +1716,23 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::AnnotationContext;
+    use super::sql_types::AnnotationStyle;
+    use super::sql_types::AnnotationMarkdown;
+
+    run_annotations (id) {
+        id -> Int8,
+        job_id -> Int8,
+        context -> AnnotationContext,
+        style -> AnnotationStyle,
+        markdown -> AnnotationMarkdown,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::RunTriggerEvent;
     use super::sql_types::GitRefName;
@@ -2030,6 +2059,7 @@ diesel::joinable!(project_notification_channels -> projects (project_id));
 diesel::joinable!(project_observability -> projects (project_id));
 diesel::joinable!(project_probes -> projects (project_id));
 diesel::joinable!(project_secrets -> projects (project_id));
+diesel::joinable!(run_annotations -> jobs (job_id));
 diesel::joinable!(runs -> projects (project_id));
 diesel::joinable!(schedules -> projects (project_id));
 diesel::joinable!(sentinel_actions -> sentinel_findings (fingerprint));

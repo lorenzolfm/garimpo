@@ -14,6 +14,7 @@
   import CargoTimings from "$lib/components/CargoTimings.svelte";
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
   import RunPipelineGraph from "$lib/components/RunPipelineGraph.svelte";
+  import RunSummaryPanel from "$lib/components/RunSummaryPanel.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
   import TestReport from "$lib/components/TestReport.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
@@ -48,9 +49,11 @@
     deployWaitText,
     type JobView,
     type LogChunkView,
+    type RunAnnotationView,
     type RunSnapshot,
     type RunView,
   } from "$lib/runs";
+  import { buildRunSummaryItems } from "$lib/run-summary";
   import { stripAnsi } from "$lib/ansi";
   import { formatJobLineHash, type JobLineSelection } from "$lib/log-line-links";
   import {
@@ -102,6 +105,8 @@
   let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
+  const annotations = $derived<RunAnnotationView[]>(live?.annotations ?? data.annotations ?? []);
+  const runSummaryItems = $derived(buildRunSummaryItems(jobs, annotations));
   const incomplete = $derived(
     run.state === "succeeded" && jobs.some((job) => job.state === "incomplete"),
   );
@@ -580,14 +585,16 @@
     }
   }
 
-  async function jumpToJob(job: JobView, reason: "failure" | "pipeline" | "cache") {
+  async function jumpToJob(job: JobView, reason: "failure" | "pipeline" | "cache" | "summary") {
     selectJob(job, { syncUrl: true, closeMobile: true, announce: false });
     statusAnnouncement =
       reason === "failure"
         ? `Jumped to first failed job ${job.name}.`
         : reason === "cache"
           ? `Jumped to job ${job.name} with Cargo cache rebuilds.`
-          : `Jumped to job ${job.name}.`;
+          : reason === "summary"
+            ? `Jumped to job ${job.name} from Run Summary.`
+            : `Jumped to job ${job.name}.`;
     await tick();
     if (destroyed || typeof document === "undefined") {
       return;
@@ -1173,6 +1180,14 @@
         />
       {/if}
     </SurfaceCard>
+  {/if}
+
+  {#if runSummaryItems.length > 0}
+    <RunSummaryPanel
+      items={runSummaryItems}
+      selectedJobId={selectedJobEntry?.job.id ?? null}
+      onSelectJob={(job) => void jumpToJob(job, "summary")}
+    />
   {/if}
 
   {#if (data.stepArtifacts?.length ?? 0) > 0}

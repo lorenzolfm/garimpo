@@ -1,0 +1,301 @@
+import assert from "node:assert/strict";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {typeof import("svelte/server").render} */
+let render;
+/** @type {typeof import("../src/lib/markdown")} */
+let markdownLib;
+/** @type {typeof import("../src/lib/run-summary")} */
+let runSummaryLib;
+/** @type {typeof import("../src/lib/server/ci")} */
+let ciServerLib;
+/** @type {typeof import("../src/lib/server/grpc")} */
+let grpcLib;
+/** @type {typeof import("../src/lib/proto/garimpo/v1/types")} */
+let protoTypes;
+/** @type {import("svelte").Component<any>} */
+let MarkdownSummary;
+/** @type {import("svelte").Component<any>} */
+let RunSummaryPanel;
+
+before(async () => {
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+  });
+  ({ render } = await vite.ssrLoadModule("svelte/server"));
+  markdownLib = /** @type {typeof markdownLib} */ (
+    await vite.ssrLoadModule("/src/lib/markdown.ts")
+  );
+  runSummaryLib = /** @type {typeof runSummaryLib} */ (
+    await vite.ssrLoadModule("/src/lib/run-summary.ts")
+  );
+  ciServerLib = /** @type {typeof ciServerLib} */ (
+    await vite.ssrLoadModule("/src/lib/server/ci.ts")
+  );
+  grpcLib = /** @type {typeof grpcLib} */ (await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
+  protoTypes = /** @type {typeof protoTypes} */ (
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts")
+  );
+  MarkdownSummary = (await vite.ssrLoadModule("/src/lib/components/MarkdownSummary.svelte"))
+    .default;
+  RunSummaryPanel = (await vite.ssrLoadModule("/src/lib/components/RunSummaryPanel.svelte"))
+    .default;
+});
+
+after(async () => {
+  await vite.close();
+});
+
+describe("markdown GFM tables and safe links", () => {
+  it("parses http and https links and rejects unsafe URI schemes", () => {
+    assert.equal(
+      markdownLib.parseSafeHref("https://preview.example.com/pr/42"),
+      "https://preview.example.com/pr/42",
+    );
+    assert.equal(
+      markdownLib.parseSafeHref("http://localhost:8080/report"),
+      "http://localhost:8080/report",
+    );
+    assert.equal(markdownLib.parseSafeHref("javascript:alert(1)"), null);
+    assert.equal(markdownLib.parseSafeHref("data:text/html,<script>alert(1)</script>"), null);
+    assert.equal(markdownLib.parseSafeHref("vbscript:msgbox(1)"), null);
+    assert.equal(markdownLib.parseSafeHref("https://example.com/\nfoo"), null);
+
+    const nodes = markdownLib.parseInline(
+      "Visit [staging](https://staging.example.com) and ignore " +
+        "[xss](javascript:alert(1)) or [data](data:text/html,hi)",
+    );
+    const links = nodes.filter((node) => node.type === "link");
+    assert.equal(links.length, 1);
+    assert.equal(links[0].href, "https://staging.example.com/");
+    assert.deepEqual(links[0].children, [{ type: "text", text: "staging" }]);
+  });
+
+  it("parses GFM pipe tables with column alignments, inline code, and escaped pipes", () => {
+    const source = [
+      "| Crate | Lines | Delta | Link |",
+      "| :--- | ---: | :---: | --- |",
+      "| `worker` | 88.4% | +1.2% | [report](https://cov.example.com/worker) |",
+      "| `a \\| b` | 92.1% | `0.0%` | [bad](javascript:alert(1)) |",
+    ].join("\n");
+
+    const blocks = markdownLib.parseMarkdown(source);
+    assert.equal(blocks.length, 1);
+    assert.equal(blocks[0].type, "table");
+    assert.deepEqual(blocks[0].alignments, ["left", "right", "center", null]);
+    assert.equal(blocks[0].headers.length, 4);
+    assert.equal(blocks[0].rows.length, 2);
+    assert.deepEqual(blocks[0].rows[0][0], [{ type: "code", text: "worker" }]);
+    assert.equal(blocks[0].rows[0][3][0].type, "link");
+    assert.deepEqual(blocks[0].rows[1][0], [{ type: "code", text: "a | b" }]);
+    assert.equal(blocks[0].rows[1][3][0].type, "text");
+  });
+
+  it("keeps sparse rows proportional to their input and bounds dense markup", () => {
+    const [table] = markdownLib.parseMarkdown("a|b|c\n---|---|---\n|short|");
+    assert.equal(table.type, "table");
+    assert.equal(table.rows[0].length, 1);
+    const dense = "[".repeat(100_000);
+    assert.deepEqual(markdownLib.parseMarkdown(dense), [
+      { type: "code_block", language: "", code: dense },
+    ]);
+    assert.deepEqual(markdownLib.parseInline(dense), [{ type: "text", text: dense }]);
+  });
+
+  it("renders GFM tables and safe links without raw HTML in MarkdownSummary", () => {
+    const { body } = render(MarkdownSummary, {
+      props: {
+        content: [
+          "| Suite | Pass |",
+          "| --- | ---: |",
+          "| `unit` | 100% |",
+          "",
+          "Open [preview](https://preview.example.com) and " +
+            "<script>alert(1)</script> [evil](data:text/html,1).",
+        ].join("\n"),
+        embedded: true,
+      },
+    });
+    assert.match(body, /<table/);
+    assert.match(body, /<th[^>]*>[\s\S]*Suite/);
+    assert.match(body, /text-right tabular-nums/);
+    assert.match(body, /href="https:\/\/preview\.example\.com\/"/);
+    assert.match(body, /rel="noopener noreferrer"/);
+    assert.ok(!body.includes("<script>alert(1)</script>"));
+    assert.ok(!body.includes('href="data:'));
+  });
+});
+
+describe("run summary rollup and panel", () => {
+  const sampleJobs = [
+    {
+      id: "101",
+      name: "test:unit",
+      kind: "step",
+      state: "succeeded",
+      attempt: 1,
+      maxAttempts: 1,
+      workerId: "1",
+      exitCode: 0,
+      summary: "`step test:unit` passed in 12.4s.",
+      leaseExpiresAt: null,
+      createdAt: null,
+      updatedAt: null,
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+    },
+    {
+      id: "102",
+      name: "deploy:staging",
+      kind: "step",
+      state: "succeeded",
+      attempt: 1,
+      maxAttempts: 1,
+      workerId: "1",
+      exitCode: 0,
+      summary: "### Preview ready\n\nDeployed to [staging](https://staging.example.com).",
+      leaseExpiresAt: null,
+      createdAt: null,
+      updatedAt: null,
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: ["test:unit"],
+    },
+    {
+      id: "103",
+      name: "db:migrate-check",
+      kind: "step",
+      state: "failed",
+      attempt: 1,
+      maxAttempts: 1,
+      workerId: "1",
+      exitCode: 1,
+      summary: "`step db:migrate-check` exited with code 1 after 3.1s.",
+      leaseExpiresAt: null,
+      createdAt: null,
+      updatedAt: null,
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+    },
+  ];
+
+  /** @type {import("../src/lib/runs").RunAnnotationView[]} */
+  const sampleAnnotations = [
+    {
+      id: "1",
+      runId: "55",
+      jobId: "101",
+      context: "coverage-report",
+      style: "success",
+      markdown: "| Crate | Line % |\n| --- | ---: |\n| `worker` | 88.4% |",
+      createdAt: null,
+      updatedAt: null,
+    },
+    {
+      id: "2",
+      runId: "55",
+      jobId: "103",
+      context: "migration-drift",
+      style: "warning",
+      markdown: "Detected **1 unapplied migration** in `migrations/`.",
+      createdAt: null,
+      updatedAt: null,
+    },
+  ];
+
+  it("prioritizes error/warning banners ahead of cards and skips boilerplate", () => {
+    const items = runSummaryLib.buildRunSummaryItems(sampleJobs, sampleAnnotations);
+    assert.equal(items.length, 3);
+    assert.equal(items[0].style, "warning");
+    assert.equal(items[0].layout, "banner");
+    assert.equal(items[0].context, "migration-drift");
+    assert.equal(items[1].style, "success");
+    assert.equal(items[1].layout, "card");
+    assert.equal(items[1].context, "coverage-report");
+    assert.equal(items[2].style, "info");
+    assert.equal(items[2].layout, "card");
+    assert.equal(items[2].jobId, "102");
+
+    const partitioned = runSummaryLib.partitionRunSummaryItems(items);
+    assert.equal(partitioned.banners.length, 1);
+    assert.equal(partitioned.cards.length, 2);
+    assert.equal(partitioned.total, 3);
+  });
+
+  it("does not repeat a distilled annotation as a separate job summary", () => {
+    const job = { ...sampleJobs[0], summary: "passed\n\n#### [SUCCESS] coverage-report" };
+    const items = runSummaryLib.buildRunSummaryItems([job], [sampleAnnotations[0]]);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].context, "coverage-report");
+  });
+
+  it("renders RunSummaryPanel with collapse control, job badges, and jump links", () => {
+    const items = runSummaryLib.buildRunSummaryItems(sampleJobs, sampleAnnotations);
+    const { body } = render(RunSummaryPanel, {
+      props: {
+        items,
+        selectedJobId: "101",
+        onSelectJob: () => {},
+      },
+    });
+    assert.match(body, /Run Summary/);
+    assert.match(body, /3\s+annotations/);
+    assert.match(body, /Collapse/);
+    assert.match(body, /Migration Drift/);
+    assert.match(body, /Coverage Report/);
+    assert.match(body, /Select job db:migrate-check/);
+    assert.match(body, /Jump to job test:unit/);
+    assert.match(body, /https:\/\/staging\.example\.com\//);
+  });
+
+  it("validates RunAnnotation gRPC boundary values strictly", () => {
+    const valid = {
+      id: 7n,
+      runId: 55n,
+      jobId: 101n,
+      context: "coverage",
+      style: protoTypes.AnnotationStyle.INFO,
+      markdown: "90% covered",
+    };
+    assert.equal(ciServerLib.runAnnotationView(valid).style, "info");
+    assert.equal(
+      ciServerLib.runAnnotationView({ ...valid, style: protoTypes.AnnotationStyle.ERROR }).style,
+      "error",
+    );
+    assert.throws(
+      () =>
+        ciServerLib.runAnnotationView({
+          ...valid,
+          style: protoTypes.AnnotationStyle.UNSPECIFIED,
+        }),
+      grpcLib.InvalidResponseError,
+    );
+    assert.throws(
+      () =>
+        ciServerLib.runAnnotationView({
+          ...valid,
+          style: /** @type {any} */ (99),
+        }),
+      grpcLib.InvalidResponseError,
+    );
+    assert.throws(
+      () => ciServerLib.runAnnotationView({ ...valid, id: 0n }),
+      grpcLib.InvalidResponseError,
+    );
+    assert.throws(
+      () => ciServerLib.runAnnotationView({ ...valid, context: "" }),
+      grpcLib.InvalidResponseError,
+    );
+    assert.throws(
+      () => ciServerLib.runAnnotationView({ ...valid, markdown: "" }),
+      grpcLib.InvalidResponseError,
+    );
+  });
+});
