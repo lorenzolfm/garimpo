@@ -1,5 +1,7 @@
 const REMOVED: &str = "The project's latest complete runs no longer include this check.";
 const UNCONFIRMED: &str = "Recent runs no longer confirm this suggestion.";
+const FASTER: &str =
+    "The check got clearly faster, and its recent runs no longer confirm this suggestion.";
 const SHARED_REPLACED: &str = "The insight about a shared derivation now covers this check.";
 const FLEET_REPLACED: &str = "The fleet queue insight now covers shared worker capacity.";
 
@@ -10,8 +12,13 @@ pub(super) fn recent_period(
     end: time::OffsetDateTime,
     days: crate::insights::BaselineDays,
 ) -> String {
-    let start = end - time::Duration::days(i64::from(days.days()));
-    format!("{} to {}", start.date(), end.date())
+    period_between(end - time::Duration::days(i64::from(days.days())), end)
+}
+
+pub(super) fn period_between(start: time::OffsetDateTime, end: time::OffsetDateTime) -> String {
+    assert!(start <= end);
+    let utc = time::UtcOffset::UTC;
+    format!("{} to {}", start.to_offset(utc).date(), end.to_offset(utc).date())
 }
 
 fn unless_too_few(
@@ -87,6 +94,13 @@ pub(super) fn judge_check(
              reads up to {} checks per project.",
             crate::insights::suggest::CARGO_SCAN_CHECKS_MAX
         ));
+    }
+    if expires
+        && kind != crate::insights::suggest::CheckCard::FlakyCheck
+        && crate::insights::suggest::shifts::Shift::of_check(inputs, check)
+            .is_some_and(|shift| shift.is_faster())
+    {
+        return database::queries::insights::RecheckVerdict::Expire(FASTER);
     }
     verdict
 }

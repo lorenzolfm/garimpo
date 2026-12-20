@@ -10,6 +10,9 @@ can overstate savings.
 The queue, slow-check, shared-derivation and cache cards all count how much later runs finished,
 so their order compares the same thing. See [Time that a check costs](#time-that-a-check-costs).
 
+When the duration of a check or the queue delay changed clearly within those 7 days, the estimate
+uses only the runs since the change. See [Recent changes](#recent-changes).
+
 The evidence names the dates that its numbers cover. The metric beside it is the value that
 the card was raised on, with its own dates, and follow-up compares against it.
 
@@ -51,6 +54,36 @@ another check finished at the same time or later. Only runs that passed or faile
 A job counts as cached when its Nix output existed at evaluation, or when a successful Nix build
 ended within one second because another job had already built the output. The typical duration
 leaves cached jobs out. The follow-up metric is still the p95 over all jobs of the check.
+
+## Recent changes
+
+A fix or a regression makes the earlier runs of the period misleading. For each check, the sweep
+orders the durations of its passed, uncached runs by start time and looks for the point that best
+separates slower runs from faster ones. The point counts as a change when all of these hold:
+
+- At least five runs came before it and at least eight after it. Two or three fast runs among slow
+  ones change nothing.
+- The medians before and after it differ by at least 30 seconds, and the higher one is at least
+  1.5 times the lower one.
+- Comparing every earlier run with every later run, the pairs that moved in the same direction
+  outnumber the others by at least 70% of all pairs. A few slow runs from branches without the fix
+  do not hide it.
+
+After a change, the sweep looks for another one in the runs that followed, and uses the latest.
+When it finds none, it looks again in the newer half of the runs, so a check that was slow for a
+while and is fast again counts as changed.
+
+The slow-check, shared-derivation and cache cards then take their typical duration and p95 from the
+runs since the change. The estimate averages the cost of those runs and projects it over all the
+runs of the period. The card shows both medians and when the change happened, and its baseline
+starts there. A shared derivation card follows the slowest of its checks. The sampled logs are
+always newer than the change, because the sweep reads at most eight per check.
+
+A check that got faster loses its card when the recent estimate is under ten minutes per week, and
+a check that just became slow gets one without waiting for its median over 7 days to rise.
+
+The queue card applies the same rules to the delay of each run across the fleet, and needs the
+change to be at least one day old, so a quiet or busy evening does not count.
 
 ## Shared derivations
 
@@ -144,7 +177,8 @@ while GitHub creates the issue. A failed request releases the reservation.
 
 Each applicable sweep checks every unfiled CI suggestion again:
 
-- It expires when at least five recent samples no longer confirm it.
+- It expires when at least five recent samples no longer confirm it. The reason says so when the
+  check got clearly faster.
 - It stays open with a note when the last 7 days have fewer than five samples. Its evidence
   keeps the numbers and dates from the last sweep that confirmed it. No new card is raised
   from so few samples. A Cargo cache or shared derivation card also stays open when the sweep did

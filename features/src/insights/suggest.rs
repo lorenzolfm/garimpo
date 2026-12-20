@@ -4,6 +4,7 @@ mod fleet;
 pub(crate) mod fuzzing;
 mod holds;
 mod recheck;
+mod shifts;
 
 pub use derivations::BuildLog;
 pub use derivations::BuildScan;
@@ -173,6 +174,13 @@ impl SuggestionInputs {
     fn recent_period(&self) -> String {
         recheck::recent_period(self.window_end, self.recent_days)
     }
+
+    fn period_since(&self, since: Option<time::OffsetDateTime>) -> String {
+        since.map_or_else(
+            || self.recent_period(),
+            |since| recheck::period_between(since, self.window_end),
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -190,6 +198,7 @@ pub struct SuggestedInsight {
     pub rank_score: database::types::insights::InsightRankScore,
     pub baseline_value: database::types::insights::MetricValue,
     pub baseline_days: crate::insights::BaselineDays,
+    pub baseline_since: Option<time::OffsetDateTime>,
     pub baseline_sample_count: database::types::NonNegativeInteger,
 }
 
@@ -592,6 +601,7 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
             rank_score,
             baseline_value,
             baseline_days: inputs.window_days,
+            baseline_since: None,
             baseline_sample_count: make_sample_count(crash.occurrence_count.max(1)),
         });
     }
@@ -687,6 +697,7 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                     rank_score,
                     baseline_value,
                     baseline_days: inputs.window_days,
+                    baseline_since: None,
                     baseline_sample_count: make_sample_count(target_stats.total_runs),
                 });
             }
@@ -782,6 +793,7 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                     rank_score,
                     baseline_value,
                     baseline_days: inputs.window_days,
+                    baseline_since: None,
                     baseline_sample_count: make_sample_count(target_stats.total_runs.max(2)),
                 });
             }
@@ -868,6 +880,7 @@ fn suggest_fuzzing(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
                 rank_score,
                 baseline_value,
                 baseline_days: inputs.window_days,
+                baseline_since: None,
                 baseline_sample_count: make_sample_count(target_stats.stagnant_runs),
             });
         }
@@ -1051,6 +1064,7 @@ fn suggest_mutation(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) 
             rank_score,
             baseline_value,
             baseline_days: inputs.window_days,
+            baseline_since: None,
             baseline_sample_count: make_sample_count(cluster.surviving_count),
         });
     }
@@ -1112,28 +1126,27 @@ fn describe_durations(
 
 fn suggest_shared_derivation(
     inputs: &SuggestionInputs,
+    current: &[shifts::CurrentCheck],
     name: &str,
     shared: &derivations::SharedDerivation,
 ) -> Option<SuggestedInsight> {
-    let members = || {
-        inputs
-            .check_duration_series
-            .iter()
-            .filter(|series| shared.held_checks.contains(&series.check_name))
-    };
+    let members =
+        || current.iter().filter(|check| shared.held_checks.contains(&check.series.check_name));
     let (slowest, typical) = members()
-        .filter_map(|series| Some((series, over_budget_seconds(series)?)))
+        .filter_map(|check| Some((check, over_budget_seconds(&check.series)?)))
         .max_by(|(_, left), (_, right)| left.total_cmp(right))?;
+    let since = slowest.shift.map(|shift| shift.since);
     let checks = shared.held_checks.iter().map(String::as_str).collect();
-    let hold = holds::HoldSummary::of(&inputs.completed_runs, &checks)?;
-    let saving = shared.saving(&inputs.completed_runs)?;
+    let hold = holds::HoldSummary::of(&inputs.completed_runs, &checks, since)?;
+    let saving = shared.saving(&inputs.completed_runs, since)?;
     let rank_score = weekly_rank(hold.runs, saving.seconds, inputs.recent_days)?;
     let metric = database::types::insights::InsightMetric::JobDurationP95;
     let baseline_value =
-        database::types::insights::MetricValue::try_new(metric, slowest.p95_seconds?).ok()?;
+        database::types::insights::MetricValue::try_new(metric, slowest.series.p95_seconds?)
+            .ok()?;
     let target = database::types::insights::InsightTarget::try_new(
         metric,
-        check_or_project_scope(&slowest.check_name),
+        check_or_project_scope(&slowest.series.check_name),
     )
     .unwrap_or_else(|_| unreachable!("JobDurationP95 accepts check/project"));
     let jobs = shared.jobs_label();
@@ -1143,7 +1156,7 @@ fn suggest_shared_derivation(
         &format!(
             "{name} took a median of {median_build} in the sampled runs from {}. It takes most of \
              the time of {held_jobs}.",
-            inputs.recent_period()
+            inputs.period_since(since)
         ),
         Some("shared_derivation_build"),
         Some(&format!("project=\"{}\" derivation=\"{name}\"", inputs.project_slug)),
@@ -1155,12 +1168,14 @@ fn suggest_shared_derivation(
              spent on {name}.",
             saving.sampled_runs, saving.uncached_runs
         ))
-        .chain(members().filter(|series| series.cached_count < series.sample_count).filter_map(
-            |series| {
-                let durations = describe_durations(series, series.uncached_p50_seconds?);
-                Some(format!("{}: {durations}", series.check_name))
-            },
-        ))
+        .chain(slowest.describe_shift())
+        .chain(members().map(|check| &check.series).filter_map(|series| {
+            if series.cached_count >= series.sample_count {
+                return None;
+            }
+            let durations = describe_durations(series, series.uncached_p50_seconds?);
+            Some(format!("{}: {durations}", series.check_name))
+        }))
         .collect(),
     );
     Some(SuggestedInsight {
@@ -1197,7 +1212,8 @@ fn suggest_shared_derivation(
         rank_score,
         baseline_value,
         baseline_days: inputs.recent_days,
-        baseline_sample_count: make_sample_count(slowest.sample_count),
+        baseline_since: since,
+        baseline_sample_count: make_sample_count(slowest.series.sample_count),
     })
 }
 
@@ -1208,16 +1224,19 @@ fn suggest_metrics_and_ci(
 ) {
     let kind = database::types::insights::InsightSignalKind::Metrics;
     let period = inputs.recent_period();
+    let current = shifts::CurrentCheck::all(inputs);
 
     let mut held_by_shared_builds = std::collections::BTreeSet::new();
     for (name, shared) in &findings.shared {
-        if let Some(suggestion) = suggest_shared_derivation(inputs, name, shared) {
+        if let Some(suggestion) = suggest_shared_derivation(inputs, &current, name, shared) {
             held_by_shared_builds.extend(shared.held_checks.iter().map(String::as_str));
             out.push(suggestion);
         }
     }
 
-    for slowest in &inputs.check_duration_series {
+    for check in &current {
+        let slowest = &check.series;
+        let since = check.shift.map(|shift| shift.since);
         if inputs.is_removed(&slowest.check_name)
             || held_by_shared_builds.contains(slowest.check_name.as_str())
         {
@@ -1225,11 +1244,11 @@ fn suggest_metrics_and_ci(
         }
         let Some(typical) = over_budget_seconds(slowest) else { continue };
         let checks = std::iter::once(slowest.check_name.as_str()).collect();
-        let Some(hold) = holds::HoldSummary::of(&inputs.completed_runs, &checks) else {
+        let Some(hold) = holds::HoldSummary::of(&inputs.completed_runs, &checks, since) else {
             continue;
         };
         let Some(rank_score) =
-            weekly_rank(slowest.sample_count, hold.total_seconds, inputs.recent_days)
+            weekly_rank(slowest.sample_count, hold.weekly_seconds(), inputs.recent_days)
         else {
             continue;
         };
@@ -1256,8 +1275,9 @@ fn suggest_metrics_and_ci(
             format!("/performance?project={}&check={}", inputs.project_slug, slowest.check_name);
         let evidence = make_evidence(
             &format!(
-                "Check {} from {period}: {durations} The p95 over all runs is {}.",
+                "Check {} from {}: {durations} The p95 over all runs is {}.",
                 slowest.check_name,
+                inputs.period_since(since),
                 format_duration_brief(p95)
             ),
             Some("job_duration_p95"),
@@ -1265,17 +1285,16 @@ fn suggest_metrics_and_ci(
             Some(&link),
             Some("View check duration trend"),
             slowest.sample_count,
-            vec![
-                format!(
-                    "The estimate adds up the {} by which this check alone delayed the runs of \
-                     the last {} days.",
-                    format_duration_brief(hold.total_seconds),
-                    inputs.recent_days.days()
-                ),
-                trend.clone(),
-                cause.to_owned(),
-                findings.describe(&slowest.check_name),
-            ],
+            check
+                .describe_shift()
+                .into_iter()
+                .chain([
+                    hold.describe_estimate(inputs.recent_days),
+                    trend.clone(),
+                    cause.to_owned(),
+                    findings.describe(&slowest.check_name),
+                ])
+                .collect(),
         );
         let options = make_options(vec![
             make_option(
@@ -1300,7 +1319,11 @@ fn suggest_metrics_and_ci(
                 slowest.check_name,
                 format_duration_brief(typical)
             )),
-            summary: make_summary(&format!("{} {durations} {trend}", hold.describe())),
+            summary: make_summary(&format!(
+                "{} {durations} {}",
+                hold.describe(),
+                check.describe_shift().as_deref().unwrap_or(&trend)
+            )),
             action: make_action(cause),
             evidence,
             options,
@@ -1309,6 +1332,7 @@ fn suggest_metrics_and_ci(
             rank_score,
             baseline_value,
             baseline_days: inputs.recent_days,
+            baseline_since: since,
             baseline_sample_count: make_sample_count(slowest.sample_count),
         });
     }
@@ -1403,11 +1427,12 @@ fn suggest_metrics_and_ci(
             rank_score,
             baseline_value,
             baseline_days: inputs.recent_days,
+            baseline_since: None,
             baseline_sample_count: make_sample_count(flaky.evaluated_commits),
         });
     }
 
-    cargo::suggest_cache_misses(inputs, findings, out);
+    cargo::suggest_cache_misses(inputs, findings, &current, out);
 }
 
 fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedInsight>) {
@@ -1495,6 +1520,7 @@ fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIn
                 rank_score,
                 baseline_value,
                 baseline_days: inputs.window_days,
+                baseline_since: None,
                 baseline_sample_count: make_sample_count(finding.sighting_count.max(1)),
             });
             continue;
@@ -1605,6 +1631,7 @@ fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIn
                     rank_score,
                     baseline_value,
                     baseline_days: inputs.window_days,
+                    baseline_since: None,
                     baseline_sample_count: make_sample_count(sampled.max(1)),
                 });
             },
@@ -1699,6 +1726,7 @@ fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIn
                     rank_score,
                     baseline_value,
                     baseline_days: inputs.window_days,
+                    baseline_since: None,
                     baseline_sample_count: make_sample_count(finding.sighting_count.max(1)),
                 });
             },
@@ -1809,6 +1837,7 @@ fn suggest_trace_anomalies(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIns
             rank_score,
             baseline_value,
             baseline_days: inputs.window_days,
+            baseline_since: None,
             baseline_sample_count: make_sample_count(anomaly.sample_count.max(1)),
         });
     }
@@ -2595,8 +2624,10 @@ async fn save_suggestions(
 ) -> Result<(), database::Error> {
     let window_end = connection.now().get();
     for suggestion in suggestions {
-        let window_start =
-            window_end - time::Duration::days(i64::from(suggestion.baseline_days.days()));
+        let window_start = suggestion.baseline_since.unwrap_or_else(|| {
+            window_end - time::Duration::days(i64::from(suggestion.baseline_days.days()))
+        });
+        assert!(window_start < window_end);
         summary.suggestions_generated += 1;
         let (reflect_window_days, reflect_min_runs) = if suggestion.target.metric()
             == database::types::insights::InsightMetric::MutationClusterSurvivors
@@ -2760,6 +2791,7 @@ mod tests {
                     started_at: at(*started),
                     finished_at: at(*finished),
                     cached: *cached,
+                    passed: true,
                 })
                 .collect(),
         }

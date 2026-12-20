@@ -2007,6 +2007,69 @@ async fn seed_run_with_jobs(
 }
 
 #[tokio::test]
+async fn sweep_follows_a_check_that_became_slow_and_expires_it_once_it_is_fast_again() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, _) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let cards = async || {
+        database::within(
+            database::Budget::of(1),
+            features::insights::suggest::sweep_all_projects(
+                &pool,
+                features::insights::BaselineDays::DEFAULT,
+            ),
+        )
+        .await
+        .unwrap();
+        database::within(
+            database::Budget::of(1),
+            features::insights::list_insights_filtered(
+                &pool,
+                None,
+                None,
+                true,
+                None,
+                database::queries::insights::LIST_LIMIT_MAX_NZ,
+            ),
+        )
+        .await
+        .unwrap()
+    };
+    let record = async |since: time::OffsetDateTime, runs: i64, seconds: i32| {
+        for run in 0..runs {
+            let jobs = [("image", "not_built", 0, seconds), ("lint", "not_built", 0, 10)];
+            let at = since + time::Duration::hours(run);
+            seed_run_with_jobs(&client, project_id, at, &jobs).await;
+        }
+    };
+
+    let slow_since = now - time::Duration::hours(12);
+    record(now - time::Duration::days(3), 20, 90).await;
+    record(slow_since, 10, 600).await;
+    let slow = cards().await;
+    assert_eq!(slow.len(), 1);
+    assert_eq!(slow[0].expiry_reason, None);
+    assert_eq!(slow[0].baseline_window_start, slow_since);
+    assert_eq!(slow[0].baseline_window_end, now);
+    let details = slow[0].evidence.details();
+    assert!(details[0].contains("from a median of 1.5m to 10.0m on 2026-12-13"), "{details:?}");
+
+    record(now, 10, 90).await;
+    *clock.lock().unwrap() = now + time::Duration::hours(10);
+    let fast = cards().await;
+    assert_eq!(fast.len(), 1);
+    assert_eq!(fast[0].id, slow[0].id);
+    assert!(fast[0].expiry_reason.as_deref().unwrap().contains("clearly faster"));
+    close.close();
+}
+
+#[tokio::test]
 async fn sweep_ranks_queues_checks_and_shared_builds_by_how_much_later_runs_finish() {
     const APP: &str = "/nix/store/r7j1fasksn9h27h1gjzhma8q4sxnmkhv-app-tested-0.1.0.drv";
     let test_db = database::testing::test_database().await;

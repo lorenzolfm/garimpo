@@ -513,6 +513,7 @@ fn describe_job(
 pub(super) fn suggest_cache_misses(
     inputs: &crate::insights::suggest::SuggestionInputs,
     findings: &crate::insights::suggest::derivations::BuildFindings,
+    current: &[crate::insights::suggest::shifts::CurrentCheck],
     out: &mut Vec<crate::insights::suggest::SuggestedInsight>,
 ) {
     let clean_times = CleanTimes::collect(&inputs.cargo_scans);
@@ -527,7 +528,7 @@ pub(super) fn suggest_cache_misses(
     for (check, jobs) in by_check {
         let Some(latest) = jobs.values().next_back() else { continue };
         if let Some(suggestion) =
-            suggest_for_check(inputs, findings, &clean_times, check, &jobs, latest)
+            suggest_for_check(inputs, findings, current, &clean_times, check, &jobs, latest)
         {
             out.push(suggestion);
         }
@@ -537,6 +538,7 @@ pub(super) fn suggest_cache_misses(
 fn suggest_for_check(
     inputs: &crate::insights::suggest::SuggestionInputs,
     findings: &crate::insights::suggest::derivations::BuildFindings,
+    current: &[crate::insights::suggest::shifts::CurrentCheck],
     clean_times: &CleanTimes,
     check: &str,
     jobs: &std::collections::BTreeMap<
@@ -577,10 +579,10 @@ fn suggest_for_check(
         crate::insights::suggest::check_or_project_scope(check),
     )
     .unwrap_or_else(|_| unreachable!("JobDurationP95 accepts check/project"));
-    let series = inputs
-        .check_duration_series
+    let now = current
         .iter()
-        .find(|series| series.check_name == check && series.sample_count >= count)?;
+        .find(|now| now.series.check_name == check && now.series.sample_count >= count)?;
+    let series = &now.series;
     let baseline_value =
         database::types::insights::MetricValue::try_new(metric, series.p95_seconds?).ok()?;
 
@@ -598,6 +600,7 @@ fn suggest_for_check(
             crate::insights::suggest::format_duration_brief(held_costs.total() / f64::from(count))
         ),
     ];
+    details.extend(now.describe_shift());
     for miss in misses.iter().take(LISTED_COMMANDS_MAX) {
         details.push(format!(
             "{} external and {} workspace crates in {}: {}",
@@ -638,6 +641,7 @@ fn suggest_for_check(
         rank_score: weekly.rank,
         baseline_value,
         baseline_days: inputs.recent_days,
+        baseline_since: now.shift.map(|shift| shift.since),
         baseline_sample_count: crate::insights::suggest::make_sample_count(series.sample_count),
     })
 }
