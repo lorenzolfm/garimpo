@@ -1410,16 +1410,17 @@
             [ "${webRuntime}/bin/node" ] ++ nodeLibraryPrograms
           );
 
+          services = [
+            ciServer
+            ciWorker
+            ciAnalyst
+            analystImageBundle.claude
+            web
+            webRuntime
+            pkgs.cacert
+          ];
           serviceClosures = pkgs.writeText "garimpo-service-closures" (
-            pkgs.lib.concatMapStrings (path: "${path}\n") [
-              ciServer
-              ciWorker
-              ciAnalyst
-              analystImageBundle.claude
-              web
-              webRuntime
-              pkgs.cacert
-            ]
+            pkgs.lib.concatMapStrings (path: "${path}\n") services
           );
 
           testPostgresCheck = import ./nix/test-postgres-check.nix {
@@ -1579,22 +1580,39 @@
             '';
           };
 
+          deployImages = {
+            garimpo = image;
+            garimpo-analyst = analystImageBundle.image;
+            garimpo-web = webImage;
+            garimpo-worker = workerImageBundle.image;
+          };
+          batchImages = {
+            garimpo-fuzz = fuzzImageBundle.image;
+            garimpo-mutants = mutantsImageBundle.image;
+          };
+
           deployBundle = import ./nix/deploy.nix {
-            inherit pkgs revision ci;
+            inherit
+              pkgs
+              revision
+              ci
+              batchImages
+              ;
             root = ./.;
-            images = {
-              garimpo = image;
-              garimpo-analyst = analystImageBundle.image;
-              garimpo-web = webImage;
-              garimpo-worker = workerImageBundle.image;
-            };
-            batchImages = {
-              garimpo-fuzz = fuzzImageBundle.image;
-              garimpo-mutants = mutantsImageBundle.image;
-            };
+            images = deployImages;
+            batchChecks = [
+              fuzzImageBundle.check
+              mutantsImageBundle.check
+            ];
+          };
+          lintChecks = import ./nix/lint-checks.nix {
+            inherit pkgs;
+            root = ./.;
           };
 
           rustBuilds = {
+            inherit clippy;
+            inherit (lintChecks) lint;
             garimpo = ciServer;
             garimpo-analyst = ciAnalyst;
             garimpo-worker = ciWorker;
@@ -1665,12 +1683,7 @@
             mutantsImage = mutantsImageBundle.image;
           }
           // pkgs.lib.optionalAttrs deploys {
-            deploy =
-              assert deployWaitsForEveryGate;
-              deployBundle.deploy;
-            publishBatchImages =
-              assert deployWaitsForEveryGate;
-              deployBundle.publishBatchImages;
+            inherit (deployBundle) deploy publishBatchImages;
           };
 
           checks = {
@@ -1693,13 +1706,12 @@
             devShell = shell.inputDerivation;
             inherit formatter installGitHooks preCommitHook;
           }
+          // lintChecks
           // moduleChecks
           // sharedCiChecks
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             workerImage = workerImageBundle.check;
             analystImage = analystImageBundle.check;
-            fuzzImage = fuzzImageBundle.check;
-            mutantsImage = mutantsImageBundle.check;
           }
           // pkgs.lib.optionalAttrs deploys { deployScript = deployBundle.check; };
 
@@ -1710,13 +1722,27 @@
               system
               checks
               packages
+              services
+              deployImages
+              batchImages
+              dev
               ;
             inherit (pkgs) lib;
             project = builtins.fromTOML (builtins.readFile ./garimpo.toml);
           };
         in
         {
-          inherit packages rustBuilds;
+          inherit rustBuilds;
+          packages =
+            packages
+            // pkgs.lib.optionalAttrs deploys {
+              deploy =
+                assert deployWaitsForEveryGate;
+                packages.deploy;
+              publishBatchImages =
+                assert deployWaitsForEveryGate;
+                packages.publishBatchImages;
+            };
           rustCheck = rustBuildsIgnoreCommit;
 
           checks =

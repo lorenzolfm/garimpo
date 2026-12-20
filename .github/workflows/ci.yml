@@ -91,8 +91,6 @@ jobs:
             --extra-output packages.x86_64-linux.workerImage
             --extra-output packages.x86_64-linux.analystImage
             --extra-output packages.x86_64-linux.webImage
-            --extra-output packages.x86_64-linux.fuzzImage
-            --extra-output packages.x86_64-linux.mutantsImage
           )
           nix run --no-update-lock-file path:./prototypes/shared-ci#nix-ci-run -- "${args[@]}"
 
@@ -263,9 +261,7 @@ jobs:
               {"attr": "packages.x86_64-linux.image", "suffix": ""},
               {"attr": "packages.x86_64-linux.webImage", "suffix": "-web"},
               {"attr": "packages.x86_64-linux.workerImage", "suffix": "-worker"},
-              {"attr": "packages.x86_64-linux.analystImage", "suffix": "-analyst"},
-              {"attr": "packages.x86_64-linux.fuzzImage", "suffix": "-fuzz"},
-              {"attr": "packages.x86_64-linux.mutantsImage", "suffix": "-mutants"}
+              {"attr": "packages.x86_64-linux.analystImage", "suffix": "-analyst"}
             ]
         run: |
           set -euo pipefail
@@ -302,9 +298,7 @@ jobs:
             packages.x86_64-linux.image:garimpo \
             packages.x86_64-linux.webImage:garimpo-web \
             packages.x86_64-linux.workerImage:garimpo-worker \
-            packages.x86_64-linux.analystImage:garimpo-analyst \
-            packages.x86_64-linux.fuzzImage:garimpo-fuzz \
-            packages.x86_64-linux.mutantsImage:garimpo-mutants
+            packages.x86_64-linux.analystImage:garimpo-analyst
           do
             attr="${pair%%:*}"
             name="${pair#*:}"

@@ -4,6 +4,7 @@
   revision,
   images,
   batchImages,
+  batchChecks,
   ci,
 }:
 let
@@ -64,6 +65,7 @@ in
       pkgs.skopeo
     ];
     runtimeEnv = pushes "garimpo-batch-images" batchImages;
+    derivationArgs.batchChecks = batchChecks;
     text = scripts.publish-batch-images;
   };
 

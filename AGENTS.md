@@ -116,12 +116,11 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   derivations are the same in another commit that has no `frontend/`). It is a step and not a
   flake check because it evaluates the flake from a second tree that it writes to the store, which
   `nix flake check --no-build` can't do
-- CI runs `dev lint` for `statix`, `deadnix`, `shellcheck`, `actionlint`, `buf`,
-  `ast-grep`, comments and layers. It runs
-  `dev lint --against "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"`. The base is a PR's target or
-  the previous tip on a push, and the merge base leaves out changes made only on a PR's target.
-  When no base exists, as on a first push, `dev lint --without-base` runs the rules that need
-  only the checkout.
+- `lint` and `lintFrontend` together run `dev lint --without-base`. The frontend has its own
+  comment and file type check so that changing it leaves the Rust lint cached.
+- The `lint-base` step runs only the protocol and migration comparisons, with
+  `dev lint --compare-only "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"`. The base is a PR's
+  target or the previous tip on a push. Without a base, the step exits successfully.
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
 - The weekly `properties` sweep uses 2048 base cases. To replay a failure in the dev shell,
   copy the logged `PROPTEST_RNG_SEED=… PROPTEST_CASES=… dev test --profile sweep` command.
@@ -129,7 +128,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   Some tests double the base count, so twice that count must fit in a `u32`.
 
 Garimpo checks pull requests. The required `garimpo / all` includes the flake checks,
-the default package, the five OCI image packages, and the deny, npm-audit, lint, and
+`deploy`, `serviceClosures`, `runnerEntrypoint`, and the deny, npm-audit, lint-base and
 rust-builds-ignore-commit steps.
 On `main`, garimpo's `deploy` step and GitHub Actions both publish and deploy the images, until
 the repository variable `DEPLOY_FROM_GITHUB` is `off`. A newer push replaces a queued workflow run
@@ -146,7 +145,7 @@ Additional `dev` commands (`dev help` lists all):
   clean `HEAD` to GHCR, tagged with the commit. `HEAD` must match `origin/main` unless you pass
   `--allow-unpushed`. It is an emergency fallback and creates no provenance attestations
 
-On `main`, once `nix` passes, GitHub Actions publishes those images and `garimpo-mutants` with
+On `main`, once `nix` passes, GitHub Actions publishes the four homelab images with
 `nix-ci-publish` from `prototypes/shared-ci`, tagged `<commit>` and `sha-<commit>`, plus `main`
 when the commit is still the branch tip. The `attest` job signs their provenance. The `deploy`
 job deploys `garimpo` and `garimpo-web` through an auto-merged homelab pull request, also
@@ -163,9 +162,12 @@ homelab pins and moves the pins in one pull request. Once a day, and in a manual
 decides, what it builds, what happens when garimpo restarts itself, and how to deploy when garimpo
 is broken.
 
-- Each of the two steps waits only for what its `needs` lists. Add each new flake check, package and
-  step to both lists, and each package to `extra_outputs` too. The flake's checks, `.#deploy` and
-  `.#publishBatchImages` fail to evaluate until you do (`nix/deploy-gates.nix`).
+- Add each new check, extra output and ordinary step to both `needs` lists. Add a package to
+  `extra_outputs` if no gate builds it or its runtime closure needs a separate cache upload.
+  `deploy` references all four service images, `serviceClosures` references the service binaries
+  and web app, and `formatter` references `dev`. The entrypoint check writes an empty file, so
+  `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks coverage by derivation path
+  and rejects duplicate jobs. Only `publishBatchImages` builds and tests the two batch images.
 - A Rust derivation must not change with the commit or with files outside its sources, or each
   deploy compiles it again. The server reads its commit from `GARIMPO_COMMIT` when it starts. Add
   each new Rust build to `rustBuilds` in `flake.nix`, so that the `rust-builds-ignore-commit` step
