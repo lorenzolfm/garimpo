@@ -420,4 +420,19 @@ describe("keyboard shortcut router", () => {
     );
     assert.deepEqual(selectorsQueried, ["input, textarea, select"]);
   });
+
+  it("partitions NAV_SECTIONS into six primary and four secondary links", () => {
+    assert.deepEqual(
+      shortcuts.PRIMARY_NAV_SECTIONS.map((s) => s.href),
+      ["/", "/projects", "/machines", "/runs", "/schedule", "/insights"],
+    );
+    assert.deepEqual(
+      shortcuts.SECONDARY_NAV_SECTIONS.map((s) => s.href),
+      ["/performance", "/sentinel", "/data-sources", "/admin"],
+    );
+    assert.equal(
+      shortcuts.PRIMARY_NAV_SECTIONS.length + shortcuts.SECONDARY_NAV_SECTIONS.length,
+      shortcuts.NAV_SECTIONS.length,
+    );
+  });
 });

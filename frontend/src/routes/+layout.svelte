@@ -7,6 +7,8 @@
     filterQuickJumpSections,
     hasExternalOpenDialog,
     NAV_SECTIONS,
+    PRIMARY_NAV_SECTIONS,
+    SECONDARY_NAV_SECTIONS,
     trapFocusInContainer,
     type NavSection,
     type NavSectionHref,
@@ -24,6 +26,7 @@
   type ShellOverlay =
     | { kind: "closed" }
     | { kind: "mobile-menu" }
+    | { kind: "more-menu" }
     | {
         kind: "quick-jump";
         query: string;
@@ -65,14 +68,21 @@
   let headerElement = $state<HTMLElement | undefined>(undefined);
   let menuButton = $state<HTMLButtonElement | undefined>(undefined);
   let mobileNavElement = $state<HTMLElement | undefined>(undefined);
+  let moreMenuContainer = $state<HTMLDivElement | undefined>(undefined);
+  let moreMenuButton = $state<HTMLButtonElement | undefined>(undefined);
+  let moreMenuElement = $state<HTMLDivElement | undefined>(undefined);
   let dialogElement = $state<HTMLDivElement | undefined>(undefined);
   let overlay = $state<ShellOverlay>({ kind: "closed" });
   let destroyed = false;
 
   const isMobileMenuOpen = $derived(isAuthenticated && overlay.kind === "mobile-menu");
+  const isMoreMenuOpen = $derived(isAuthenticated && overlay.kind === "more-menu");
   const isQuickJumpOpen = $derived(isAuthenticated && overlay.kind === "quick-jump");
   const isShortcutHelpOpen = $derived(isAuthenticated && overlay.kind === "shortcut-help");
   const isDialogOpen = $derived(isQuickJumpOpen || isShortcutHelpOpen);
+  const isMoreSectionActive = $derived(
+    SECONDARY_NAV_SECTIONS.some((section) => isSectionActive(section)),
+  );
   const quickJumpQuery = $derived(overlay.kind === "quick-jump" ? overlay.query : "");
   const filteredSections = $derived(filterQuickJumpSections(sections, quickJumpQuery));
   const clampedQuickJumpIndex = $derived(
@@ -125,6 +135,87 @@
     }
   }
 
+  function getMoreMenuItems(): HTMLElement[] {
+    if (!moreMenuElement) {
+      return [];
+    }
+    return Array.from(moreMenuElement.querySelectorAll<HTMLElement>('[role="menuitem"]'));
+  }
+
+  async function openMoreMenu(focusTarget: "first" | "last" = "first") {
+    if (!isAuthenticated) {
+      return;
+    }
+    overlay = { kind: "more-menu" };
+    await tick();
+    if (destroyed || !isMoreMenuOpen) {
+      return;
+    }
+    const items = getMoreMenuItems();
+    const target = focusTarget === "last" ? items[items.length - 1] : items[0];
+    target?.focus();
+  }
+
+  function closeMoreMenu(restoreFocus: boolean) {
+    if (overlay.kind !== "more-menu") {
+      return;
+    }
+    overlay = { kind: "closed" };
+    if (restoreFocus && moreMenuButton?.isConnected) {
+      moreMenuButton.focus();
+    }
+  }
+
+  function toggleMoreMenu() {
+    if (overlay.kind === "more-menu") {
+      closeMoreMenu(true);
+    } else {
+      void openMoreMenu("first");
+    }
+  }
+
+  function handleMoreButtonKeydown(event: KeyboardEvent) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      void openMoreMenu("first");
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      void openMoreMenu("last");
+    } else if (event.key === "Escape" && isMoreMenuOpen) {
+      event.preventDefault();
+      closeMoreMenu(true);
+    }
+  }
+
+  function handleMoreMenuKeydown(event: KeyboardEvent) {
+    if (!isMoreMenuOpen) {
+      return;
+    }
+    const items = getMoreMenuItems();
+    if (items.length === 0) {
+      return;
+    }
+    const currentIndex = items.indexOf(document.activeElement as HTMLElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      const nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % items.length;
+      items[nextIndex]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      const prevIndex =
+        currentIndex < 0 ? items.length - 1 : (currentIndex - 1 + items.length) % items.length;
+      items[prevIndex]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    } else if (event.key === "Tab") {
+      closeMoreMenu(false);
+    }
+  }
+
   async function openDialog(kind: ShellDialogKind) {
     if (!isAuthenticated) {
       return;
@@ -134,6 +225,8 @@
       previousFocus = overlay.previousFocus;
     } else if (overlay.kind === "mobile-menu") {
       previousFocus = menuButton ?? null;
+    } else if (overlay.kind === "more-menu") {
+      previousFocus = moreMenuButton ?? null;
     } else if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement) {
       previousFocus = document.activeElement;
     }
@@ -223,6 +316,10 @@
         closeDialog(true);
         return true;
       }
+      if (isMoreMenuOpen) {
+        closeMoreMenu(true);
+        return true;
+      }
       if (isMobileMenuOpen) {
         closeMobileMenu(true);
         return true;
@@ -250,9 +347,13 @@
     const mediaQuery = window.matchMedia(DESKTOP_MEDIA_QUERY);
     if (mediaQuery.matches && overlay.kind === "mobile-menu") {
       overlay = { kind: "closed" };
+    } else if (!mediaQuery.matches && overlay.kind === "more-menu") {
+      overlay = { kind: "closed" };
     }
     const handleViewportChange = (event: MediaQueryListEvent) => {
       if (event.matches && overlay.kind === "mobile-menu") {
+        overlay = { kind: "closed" };
+      } else if (!event.matches && overlay.kind === "more-menu") {
         overlay = { kind: "closed" };
       }
     };
@@ -284,6 +385,12 @@
   }
 
   function handleWindowClick(event: MouseEvent) {
+    if (isMoreMenuOpen && moreMenuContainer) {
+      if (!event.composedPath().includes(moreMenuContainer)) {
+        closeMoreMenu(false);
+      }
+      return;
+    }
     if (!isMobileMenuOpen || !headerElement) {
       return;
     }
@@ -422,9 +529,12 @@
       </div>
 
       {#if data.admin?.status === "authenticated"}
-        <div class="hidden items-center gap-3 lg:flex xl:gap-5">
-          <nav aria-label="Primary" class="flex items-center gap-3 text-sm font-medium xl:gap-5">
-            {#each sections as section (section.href)}
+        <div class="hidden min-w-0 items-center gap-3 lg:flex xl:gap-5">
+          <nav
+            aria-label="Primary"
+            class="flex min-w-0 items-center gap-4 text-sm font-medium xl:gap-5"
+          >
+            {#each PRIMARY_NAV_SECTIONS as section (section.href)}
               <a
                 href={section.href}
                 aria-current={isSectionActive(section) ? "page" : undefined}
@@ -439,7 +549,123 @@
                 {section.label}
               </a>
             {/each}
+
+            <div bind:this={moreMenuContainer} class="relative">
+              <Button
+                bind:element={moreMenuButton}
+                id="desktop-more-menu-button"
+                variant="plain"
+                aria-haspopup="menu"
+                aria-expanded={isMoreMenuOpen}
+                aria-controls="desktop-more-menu"
+                data-active={isMoreSectionActive ? "true" : undefined}
+                onclick={toggleMoreMenu}
+                onkeydown={handleMoreButtonKeydown}
+                class="relative -mx-2 inline-flex h-16 items-center gap-1 rounded-sm px-2
+                       whitespace-nowrap text-fg-secondary hover:text-fg-primary
+                       focus-visible:-outline-offset-2 data-[active=true]:text-fg-primary
+                       data-[active=true]:after:absolute data-[active=true]:after:inset-x-1.5
+                       data-[active=true]:after:bottom-0 data-[active=true]:after:h-0.5
+                       data-[active=true]:after:rounded-full data-[active=true]:after:bg-accent
+                       xl:-mx-2.5 xl:px-2.5"
+              >
+                <span>More</span>
+                <svg
+                  class={[
+                    "h-3.5 w-3.5 shrink-0 transition-transform",
+                    isMoreMenuOpen && "rotate-180",
+                  ]}
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </Button>
+
+              {#if isMoreMenuOpen}
+                <div
+                  bind:this={moreMenuElement}
+                  id="desktop-more-menu"
+                  role="menu"
+                  aria-labelledby="desktop-more-menu-button"
+                  tabindex="-1"
+                  onkeydown={handleMoreMenuKeydown}
+                  class="absolute left-0 top-full z-40 mt-1 w-48 rounded-control border
+                         border-border-default bg-surface p-1 shadow-2xl"
+                >
+                  {#each SECONDARY_NAV_SECTIONS as section (section.href)}
+                    {@const active = isSectionActive(section)}
+                    <a
+                      href={section.href}
+                      role="menuitem"
+                      aria-current={active ? "page" : undefined}
+                      onclick={() => closeMoreMenu(false)}
+                      class="flex min-h-9 items-center gap-2.5 rounded-control px-3 py-2 text-sm
+                             font-medium text-fg-secondary transition-colors
+                             hover:bg-surface-elevated hover:text-fg-primary
+                             aria-[current=page]:bg-surface-elevated
+                             aria-[current=page]:text-fg-primary"
+                    >
+                      {@render sectionIcon(section.icon, active)}
+                      <span>{section.label}</span>
+                    </a>
+                  {/each}
+                </div>
+              {/if}
+            </div>
           </nav>
+
+          <div class="flex shrink-0 items-center gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label="Quick jump to section"
+              aria-keyshortcuts="Control+K Meta+K"
+              aria-haspopup="dialog"
+              aria-expanded={isQuickJumpOpen}
+              onclick={() => void openDialog("quick-jump")}
+              class="min-h-9 gap-1.5 px-2.5 whitespace-nowrap text-fg-secondary
+                     hover:text-fg-primary"
+            >
+              <svg
+                class="h-3.5 w-3.5 shrink-0"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
+                <circle cx="11" cy="11" r="8" />
+                <line x1="21" x2="16.65" y1="21" y2="16.65" />
+              </svg>
+              <span class="hidden xl:inline">Quick Jump</span>
+              <kbd class="font-mono text-[11px] text-fg-muted">⌘K</kbd>
+            </Button>
+            <Button
+              variant="secondary"
+              size="sm"
+              aria-label="Keyboard shortcuts"
+              aria-keyshortcuts="?"
+              aria-haspopup="dialog"
+              aria-expanded={isShortcutHelpOpen}
+              title="Keyboard shortcuts (?)"
+              onclick={() => void openDialog("shortcut-help")}
+              class="min-h-9 min-w-9 px-2 font-mono text-xs text-fg-secondary hover:text-fg-primary"
+            >
+              ?
+            </Button>
+            {@render signOut("desktop")}
+          </div>
+        </div>
+
+        <div class="flex items-center gap-2 lg:hidden">
           <Button
             variant="secondary"
             size="sm"
@@ -448,10 +674,10 @@
             aria-haspopup="dialog"
             aria-expanded={isQuickJumpOpen}
             onclick={() => void openDialog("quick-jump")}
-            class="min-h-9 gap-1.5 px-2.5 whitespace-nowrap text-fg-secondary hover:text-fg-primary"
+            class="min-h-11 min-w-11 shrink-0 px-0 text-fg-secondary hover:text-fg-primary"
           >
             <svg
-              class="h-3.5 w-3.5 shrink-0"
+              class="h-4 w-4 shrink-0"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -463,42 +689,39 @@
               <circle cx="11" cy="11" r="8" />
               <line x1="21" x2="16.65" y1="21" y2="16.65" />
             </svg>
-            <kbd class="font-mono text-[11px] text-fg-muted">⌘K</kbd>
           </Button>
-          {@render signOut("desktop")}
-        </div>
-
-        <button
-          bind:this={menuButton}
-          type="button"
-          aria-expanded={isMobileMenuOpen}
-          aria-controls="mobile-primary-nav"
-          aria-label={isMobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
-          onclick={toggleMobileMenu}
-          class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-control border
-                 border-border-default bg-surface-subtle text-fg-primary transition-colors
-                 hover:border-border-strong hover:bg-surface-elevated lg:hidden"
-        >
-          <svg
-            class="h-5 w-5"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-width="1.75"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
+          <button
+            bind:this={menuButton}
+            type="button"
+            aria-expanded={isMobileMenuOpen}
+            aria-controls="mobile-primary-nav"
+            aria-label={isMobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
+            onclick={toggleMobileMenu}
+            class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-control border
+                   border-border-default bg-surface-subtle text-fg-primary transition-colors
+                   hover:border-border-strong hover:bg-surface-elevated lg:hidden"
           >
-            {#if isMobileMenuOpen}
-              <line x1="18" x2="6" y1="6" y2="18" />
-              <line x1="6" x2="18" y1="6" y2="18" />
-            {:else}
-              <line x1="4" x2="20" y1="6" y2="6" />
-              <line x1="4" x2="20" y1="12" y2="12" />
-              <line x1="4" x2="20" y1="18" y2="18" />
-            {/if}
-          </svg>
-        </button>
+            <svg
+              class="h-5 w-5"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.75"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              {#if isMobileMenuOpen}
+                <line x1="18" x2="6" y1="6" y2="18" />
+                <line x1="6" x2="18" y1="6" y2="18" />
+              {:else}
+                <line x1="4" x2="20" y1="6" y2="6" />
+                <line x1="4" x2="20" y1="12" y2="12" />
+                <line x1="4" x2="20" y1="18" y2="18" />
+              {/if}
+            </svg>
+          </button>
+        </div>
       {:else if data.admin?.status === "must_change_password"}
         <div class="flex items-center gap-4">
           <span
@@ -521,7 +744,7 @@
           id="mobile-primary-nav"
           aria-label="Mobile primary"
           class="max-h-[calc(100dvh-4rem)] overflow-y-auto border-t border-border-subtle bg-surface
-                 px-4 py-3 lg:hidden"
+                 px-4 py-3 sm:px-6 lg:hidden"
         >
           <div class="flex flex-col gap-1">
             {#each sections as section (section.href)}
@@ -542,6 +765,74 @@
             {/each}
           </div>
           <div class="my-2.5 border-t border-border-subtle"></div>
+          <div class="flex flex-col gap-1">
+            <Button
+              variant="plain"
+              fullWidth
+              aria-haspopup="dialog"
+              aria-expanded={isQuickJumpOpen}
+              onclick={() => void openDialog("quick-jump")}
+              class="flex min-h-12 items-center justify-between gap-3 rounded-control px-3 text-sm
+                     font-medium text-fg-secondary hover:bg-surface-subtle hover:text-fg-primary"
+            >
+              <span class="flex items-center gap-3">
+                <svg
+                  class="h-4 w-4 shrink-0"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="11" cy="11" r="8" />
+                  <line x1="21" x2="16.65" y1="21" y2="16.65" />
+                </svg>
+                <span>Quick jump</span>
+              </span>
+              <kbd
+                class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5
+                       font-mono text-[11px] text-fg-muted"
+              >
+                ⌘K
+              </kbd>
+            </Button>
+            <Button
+              variant="plain"
+              fullWidth
+              aria-haspopup="dialog"
+              aria-expanded={isShortcutHelpOpen}
+              onclick={() => void openDialog("shortcut-help")}
+              class="flex min-h-12 items-center justify-between gap-3 rounded-control px-3 text-sm
+                     font-medium text-fg-secondary hover:bg-surface-subtle hover:text-fg-primary"
+            >
+              <span class="flex items-center gap-3">
+                <svg
+                  class="h-4 w-4 shrink-0"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="10" />
+                  <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+                  <line x1="12" x2="12.01" y1="17" y2="17" />
+                </svg>
+                <span>Keyboard shortcuts</span>
+              </span>
+              <kbd
+                class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5
+                       font-mono text-[11px] text-fg-muted"
+              >
+                ?
+              </kbd>
+            </Button>
+          </div>
+          <div class="my-2.5 border-t border-border-subtle"></div>
           {@render signOut("mobile-drawer")}
         </nav>
       {/if}
@@ -557,7 +848,7 @@
   <main
     id="main-content"
     tabindex="-1"
-    class="mx-auto max-w-6xl scroll-mt-16 px-6 py-10 lg:px-8 lg:py-12"
+    class="mx-auto max-w-6xl scroll-mt-16 px-4 py-10 sm:px-6 lg:px-8 lg:py-12"
   >
     {@render children()}
   </main>
