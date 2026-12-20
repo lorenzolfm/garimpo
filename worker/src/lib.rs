@@ -28,9 +28,11 @@ pub mod proto {
 pub mod agent;
 pub mod cache_push;
 mod job;
+pub mod machines;
 pub mod nix_daemon;
 pub mod options;
 mod process;
+pub mod publish;
 pub mod slots;
 pub mod upload;
 
@@ -59,6 +61,8 @@ commands:
   validate-config [path]      parse and validate a ci.toml or garimpo.toml file
   eval-nix <repo> [options]   stream ReportEvalJobs JSON for a flake repository
   run-local <repo> [options]  execute Nix checks and ci.toml steps locally
+  publish [options] [<installable>...]
+                              upload Nix builds this machine's daemon signed, for CI to use
   run-batch [options]         execute a batch RunSpec via k8s, podman (--network=none), or local
   --version                   print garimpo-worker version
   --help                      show this help message
@@ -105,6 +109,16 @@ options (eval-nix / run-local):
   --step <name>               run only the named step and its dependencies (repeatable, run-local)
   --env <KEY=VALUE>           set a step environment variable (repeatable, run-local)
   --secret-file <path>        load KEY=VALUE secrets from a file for masking/injection (run-local)
+
+options (publish):
+  --server <url>              garimpo's gRPC endpoint, as http://garimpo:50051 (required)
+  --cache <name>              the cache of the projects that use the builds (default: main)
+  --machine <name>            the name this machine is registered under (default: hostname)
+  --flake-checks <ref>        publish the checks of a flake that are already built; the
+                              default, with `.`, when no installable is given
+  --nix-binary <bin>          path or name of nix binary (default: nix)
+  --detach                    return at once, upload in the background and log to
+                              $XDG_STATE_HOME/garimpo/publish.log
 
 options (init):
   --template <preset>         template preset: nix|rust|node|minimal (default: auto-detect)
@@ -170,6 +184,10 @@ pub enum Command {
         backend: crate::batch::BatchBackend,
         spec_path: std::path::PathBuf,
         data_dir: std::path::PathBuf,
+    },
+    Publish {
+        args: crate::publish::PublishArgs,
+        words: Vec<String>,
     },
     Version,
     Help,
@@ -243,6 +261,11 @@ impl Command {
             "eval-nix" => parse_eval_nix(iter),
             "run-local" => parse_run_local(iter),
             "run-batch" => parse_run_batch(iter),
+            "publish" => {
+                let words = utf8_words(iter)?;
+                let args = crate::publish::PublishArgs::parse(&words)?;
+                Ok(Self::Publish { args, words })
+            },
             other => Err(UsageError::UnknownCommand(other.to_owned())),
         }
     }
@@ -262,19 +285,21 @@ where
     Ok(())
 }
 
+fn utf8_words<I, S>(iter: I) -> Result<Vec<String>, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    iter.map(|word| word.as_ref().to_str().map(str::to_owned).ok_or(UsageError::NonUtf8Argument))
+        .collect()
+}
+
 fn parse_run<I, S>(iter: I) -> Result<Command, UsageError>
 where
     I: Iterator<Item = S>,
     S: AsRef<std::ffi::OsStr>,
 {
-    let mut rest = Vec::new();
-    for argument in iter {
-        let Some(argument) = argument.as_ref().to_str() else {
-            return Err(UsageError::NonUtf8Argument);
-        };
-        rest.push(argument.to_owned());
-    }
-    let options = crate::options::RunOptions::parse(rest).map_err(UsageError::Run)?;
+    let options = crate::options::RunOptions::parse(utf8_words(iter)?).map_err(UsageError::Run)?;
     Ok(Command::Run(Box::new(options)))
 }
 
@@ -883,6 +908,7 @@ pub enum RunError {
     Detect(DetectError),
     Init(crate::init::InitError),
     Batch(crate::batch::BatchError),
+    Publish(crate::publish::PublishError),
     Serialize(serde_json::Error),
     Write(std::io::Error),
     Config(crate::config::ConfigError),
@@ -901,6 +927,7 @@ impl std::fmt::Display for RunError {
             Self::Detect(error) => std::fmt::Display::fmt(error, f),
             Self::Init(error) => std::fmt::Display::fmt(error, f),
             Self::Batch(error) => std::fmt::Display::fmt(error, f),
+            Self::Publish(error) => std::fmt::Display::fmt(error, f),
             Self::Serialize(error) => write!(f, "failed to serialize batch report: {error}"),
             Self::Write(error) => std::fmt::Display::fmt(error, f),
             Self::Config(error) => std::fmt::Display::fmt(error, f),
@@ -921,6 +948,7 @@ impl std::error::Error for RunError {
             Self::Detect(error) => Some(error),
             Self::Init(error) => Some(error),
             Self::Batch(error) => Some(error),
+            Self::Publish(error) => Some(error),
             Self::Serialize(error) => Some(error),
             Self::Write(error) | Self::Runtime(error) => Some(error),
             Self::Config(error) => Some(error),
@@ -1044,6 +1072,9 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
                 .map_err(RunError::Batch)?;
             let encoded = serde_json::to_string_pretty(&report).map_err(RunError::Serialize)?;
             writeln!(out, "{encoded}").map_err(RunError::Write)?;
+        },
+        Command::Publish { args, words } => {
+            crate::publish::run(args, words, out).map_err(RunError::Publish)?;
         },
         Command::Version => {
             writeln!(out, "garimpo-worker {VERSION}").map_err(RunError::Write)?;

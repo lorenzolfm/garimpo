@@ -2,17 +2,9 @@
 set -euo pipefail
 
 base=""
-case "$1" in
-  pull_request)
-    base="$(git merge-base HEAD "${GARIMPO_BASE_SHA:?missing pull request target}")"
-    ;;
-  branch)
-    if [[ -v GARIMPO_BASE_SHA ]]; then
-      base="$(git rev-parse --verify "${GARIMPO_BASE_SHA:?empty comparison base}^{commit}")"
-    fi
-    ;;
-  *) exit 2 ;;
-esac
+if [[ -v GARIMPO_BASE_SHA ]]; then
+  base="$(git merge-base HEAD "${GARIMPO_BASE_SHA:?empty comparison base}")"
+fi
 
 head="$(git rev-parse HEAD)"
 pack="$(mktemp)"

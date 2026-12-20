@@ -138,7 +138,7 @@ pub enum RecordNarinfoOutcome {
     NarMetadataMismatch,
 }
 
-fn map_unique_to_retry(constraint: &'static str, error: crate::Error) -> crate::Error {
+pub(super) fn map_unique_to_retry(constraint: &'static str, error: crate::Error) -> crate::Error {
     match error {
         crate::Error::Query(diesel::result::Error::DatabaseError(
             diesel::result::DatabaseErrorKind::UniqueViolation,
@@ -440,6 +440,53 @@ pub async fn stage_upload(
     Ok(outcome)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NarInput {
+    pub nar_sha256: crate::types::Sha256Digest,
+    pub nar_size: crate::types::PositiveBigint,
+    pub file_sha256: crate::types::Sha256Digest,
+    pub file_size: crate::types::PositiveBigint,
+    pub compression: crate::types::nix_cache::NixNarCompression,
+}
+
+pub(super) async fn ensure_nar(
+    connection: &mut crate::WriteConnection<'_>,
+    nar: &NarInput,
+) -> Result<Option<crate::types::NixCacheNarId>, crate::Error> {
+    let now = connection.now();
+    let existing_nar: Option<NixCacheNarRow> = crate::schema::nix_cache_nars::table
+        .filter(crate::schema::nix_cache_nars::nar_sha256.eq(nar.nar_sha256))
+        .select(NixCacheNarRow::as_select())
+        .load_at_most_one(connection)
+        .await?;
+    let nar_id = match existing_nar {
+        Some(existing) => {
+            if existing.nar_size != nar.nar_size
+                || existing.file_sha256 != nar.file_sha256
+                || existing.file_size != nar.file_size
+                || existing.compression != nar.compression
+            {
+                return Ok(None);
+            }
+            existing.id
+        },
+        None => diesel::insert_into(crate::schema::nix_cache_nars::table)
+            .values((
+                crate::schema::nix_cache_nars::nar_sha256.eq(nar.nar_sha256),
+                crate::schema::nix_cache_nars::nar_size.eq(nar.nar_size),
+                crate::schema::nix_cache_nars::file_sha256.eq(nar.file_sha256),
+                crate::schema::nix_cache_nars::file_size.eq(nar.file_size),
+                crate::schema::nix_cache_nars::compression.eq(nar.compression),
+                crate::schema::nix_cache_nars::created_at.eq(now),
+            ))
+            .returning(crate::schema::nix_cache_nars::id)
+            .get_one(connection)
+            .await
+            .map_err(|error| map_unique_to_retry("nix_cache_nars_nar_sha256_unique", error))?,
+    };
+    Ok(Some(nar_id))
+}
+
 async fn record_path(
     connection: &mut crate::WriteConnection<'_>,
     input: &RecordNarinfoInput,
@@ -457,35 +504,19 @@ async fn record_path(
         return Ok(RecordNarinfoOutcome::AlreadyPresent);
     }
     let now = connection.now();
-    let existing_nar: Option<NixCacheNarRow> = crate::schema::nix_cache_nars::table
-        .filter(crate::schema::nix_cache_nars::nar_sha256.eq(input.nar_sha256))
-        .select(NixCacheNarRow::as_select())
-        .load_at_most_one(connection)
-        .await?;
-    let nar_id = match existing_nar {
-        Some(existing) => {
-            if existing.nar_size != input.nar_size
-                || existing.file_sha256 != input.file_sha256
-                || existing.file_size != input.file_size
-                || existing.compression != input.compression
-            {
-                return Ok(RecordNarinfoOutcome::NarMetadataMismatch);
-            }
-            existing.id
+    let Some(nar_id) = ensure_nar(
+        connection,
+        &NarInput {
+            nar_sha256: input.nar_sha256,
+            nar_size: input.nar_size,
+            file_sha256: input.file_sha256,
+            file_size: input.file_size,
+            compression: input.compression,
         },
-        None => diesel::insert_into(crate::schema::nix_cache_nars::table)
-            .values((
-                crate::schema::nix_cache_nars::nar_sha256.eq(input.nar_sha256),
-                crate::schema::nix_cache_nars::nar_size.eq(input.nar_size),
-                crate::schema::nix_cache_nars::file_sha256.eq(input.file_sha256),
-                crate::schema::nix_cache_nars::file_size.eq(input.file_size),
-                crate::schema::nix_cache_nars::compression.eq(input.compression),
-                crate::schema::nix_cache_nars::created_at.eq(now),
-            ))
-            .returning(crate::schema::nix_cache_nars::id)
-            .get_one(connection)
-            .await
-            .map_err(|error| map_unique_to_retry("nix_cache_nars_nar_sha256_unique", error))?,
+    )
+    .await?
+    else {
+        return Ok(RecordNarinfoOutcome::NarMetadataMismatch);
     };
     if let Some((job_id, lease_id)) = stage {
         let inserted = diesel::insert_into(crate::schema::nix_cache_uploads::table)
@@ -630,6 +661,13 @@ mod sql {
             finished: diesel::sql_types::Timestamptz,
         ) -> Void;
 
+        fn nix_cache_machine_bytes() -> diesel::sql_types::BigInt;
+
+        fn prune_nix_cache_machine_paths(
+            cutoff: diesel::sql_types::Timestamptz,
+            max_bytes: diesel::sql_types::BigInt,
+        ) -> diesel::sql_types::BigInt;
+
         fn nix_cache_bytes(at_time: diesel::sql_types::Timestamptz) -> diesel::sql_types::BigInt;
 
         fn prune_nix_cache(
@@ -655,6 +693,28 @@ pub async fn cache_bytes(connection: &mut crate::ReadConnection<'_>) -> Result<i
     let bytes = diesel::select(sql::nix_cache_bytes(connection.now())).load_one(connection).await?;
     assert!(bytes >= 0);
     Ok(bytes)
+}
+
+pub async fn machine_bytes(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<i64, crate::Error> {
+    let bytes = diesel::select(sql::nix_cache_machine_bytes()).load_one(connection).await?;
+    assert!(bytes >= 0);
+    Ok(bytes)
+}
+
+pub async fn prune_machine_paths(
+    connection: &mut crate::WriteConnection<'_>,
+    max_age: time::Duration,
+    max_bytes: i64,
+) -> Result<i64, crate::Error> {
+    assert!(max_bytes >= 0);
+    let cutoff = connection.now().get().saturating_sub(max_age);
+    let removed = diesel::select(sql::prune_nix_cache_machine_paths(cutoff, max_bytes))
+        .load_one(connection)
+        .await?;
+    assert!(removed >= 0);
+    Ok(removed)
 }
 
 pub const PRUNE_BATCH: u16 = 1024;

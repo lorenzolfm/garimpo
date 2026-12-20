@@ -770,7 +770,18 @@ impl
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::Text)]
 pub struct NixSignature(String);
 
 impl NixSignature {
@@ -874,6 +885,79 @@ impl
             parsed.push(sig);
         }
         Ok(Self(parsed))
+    }
+}
+
+macro_rules! plain_text {
+    ($type:ident) => {
+        impl diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg> for $type {
+            fn to_sql<'bytes>(
+                &'bytes self,
+                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+            ) -> diesel::serialize::Result {
+                diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
+                    self.as_str(),
+                    &mut out.reborrow(),
+                )
+            }
+        }
+
+        impl diesel::deserialize::FromSql<diesel::sql_types::Text, diesel::pg::Pg> for $type {
+            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+                let text: String = diesel::deserialize::FromSql::<
+                    diesel::sql_types::Text,
+                    diesel::pg::Pg,
+                >::from_sql(bytes)?;
+                Ok(Self::parse(text)?)
+            }
+        }
+    };
+}
+
+plain_text!(NixSignature);
+plain_text!(NixMachineKey);
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::Text)]
+pub struct NixMachineKey(NixPublicKey);
+
+impl NixMachineKey {
+    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+        let key = NixPublicKey::parse(text)?;
+        if !key
+            .name()
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        {
+            return Err(NixCacheValueError(
+                "the name of a machine's key holds only letters, digits, '.', '_' and '-'",
+            ));
+        }
+        Ok(Self(key))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    #[must_use]
+    pub fn is_same_key(&self, other: &Self) -> bool {
+        let material = |key: &Self| key.as_str()[key.name().len()..].to_owned();
+        material(self) == material(other)
+    }
+}
+
+impl std::fmt::Display for NixMachineKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, formatter)
     }
 }
 

@@ -3,8 +3,6 @@ use tracing::Instrument as _;
 const STREAM_LOGS_CHUNKS_MAX: u16 = 4096;
 const WATCH_BUFFER: usize = 32;
 const JOB_LOG_PAGES_MAX: u32 = 65_537;
-const UPLOAD_NAR_CHANNEL_BUFFER: usize = 4;
-const UPLOAD_NAR_CLEANUP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 const UPLOAD_ARTIFACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const UPLOAD_ARTIFACT_CHUNKS_MAX: usize = 4_096;
 
@@ -13,16 +11,6 @@ const _: () = assert!(
     UPLOAD_ARTIFACT_CHUNKS_MAX * features::runs::ARTIFACT_CHUNK_BYTES_MAX
         >= features::runs::ARTIFACT_PAYLOAD_BYTES_MAX
 );
-
-async fn abort_nar_writer_task(
-    chunk_tx: tokio::sync::mpsc::Sender<features::nix_cache::NarUploadChunk>,
-    writer_task: tokio::task::JoinHandle<
-        Result<features::nix_cache::StagedNar, features::nix_cache::NarWriteError>,
-    >,
-) {
-    drop(chunk_tx);
-    drop(tokio::time::timeout(UPLOAD_NAR_CLEANUP_WAIT, writer_task).await);
-}
 
 #[expect(
     clippy::as_conversions,
@@ -306,6 +294,33 @@ pub(super) fn extract_bearer_token(
         return Err(tonic::Status::unauthenticated("invalid bearer token length"));
     }
     Ok(token)
+}
+
+fn proto_cache_machines(
+    machines: &[database::queries::nix_cache_machines::Machine],
+    cache: Option<&database::queries::nix_cache::NixCacheRow>,
+    cache_url: Option<&str>,
+) -> Vec<crate::proto::CacheMachine> {
+    machines
+        .iter()
+        .map(|machine| {
+            let name = machine.name.as_str();
+            let access = if !machine.is_active() {
+                crate::proto::cache_machine::Access::Revoked(())
+            } else if let Some((cache, url)) = cache.zip(cache_url)
+                && features::nix_cache_machines::has_usable_key(cache, machine)
+            {
+                crate::proto::cache_machine::Access::ServedUrl(format!("{url}/machines/{name}"))
+            } else {
+                crate::proto::cache_machine::Access::Unserved(())
+            };
+            crate::proto::CacheMachine {
+                name: name.to_owned(),
+                public_key: machine.public_key.as_str().to_owned(),
+                access: Some(access),
+            }
+        })
+        .collect()
 }
 
 async fn authenticate_worker(
@@ -1219,7 +1234,7 @@ async fn persist_project_installation_id(
 impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const PAIR_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const HEARTBEAT_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const LEASE_JOB_TRANSACTIONS: database::Budget = database::Budget::of(6);
     const RENEW_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const RELEASE_LEASE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const STREAM_LOGS_TRANSACTIONS: database::Budget = database::Budget::of(
@@ -1533,6 +1548,36 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                                 ),
                             }
                         });
+                    let cache_machines = if deploys {
+                        Vec::new()
+                    } else {
+                        match features::nix_cache_machines::list(&self.state.database).await {
+                            Ok(machines) => proto_cache_machines(
+                                &machines,
+                                cache.as_ref(),
+                                cache_substituter.as_ref().map(|substituter| &*substituter.url),
+                            ),
+                            Err(error) => {
+                                if let Err(release_error) =
+                                    features::ci_runs::release_unstarted_lease(
+                                        &self.state.database,
+                                        worker.id,
+                                        leased.job.id,
+                                        leased.lease_id,
+                                    )
+                                    .await
+                                {
+                                    tracing::error!(
+                                        job_id = *leased.job.id,
+                                        lease_id = leased.lease_id.get(),
+                                        error = %release_error,
+                                        "failed to release lease without its cache machines"
+                                    );
+                                }
+                                return Err(crate::grpc::retried_database_status(&error));
+                            },
+                        }
+                    };
                     let cache_upstream_public_keys =
                         cache.filter(|_| cache_push_name.is_some()).map_or_default(|cache| {
                             cache
@@ -1544,6 +1589,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         });
                     Some(crate::proto::LeasedJobAssignment {
                         cache_substituter,
+                        cache_machines,
                         cache_upstream_public_keys,
                         cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
                         log_positions: true,
@@ -2138,42 +2184,15 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .map_err(|error| tonic::Status::invalid_argument(format!("cache: {error}")))?;
         let job_id = database::types::JobId::try_from(meta.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
-        let store_path = database::types::nix_cache::NixStorePath::parse(meta.store_path)
-            .map_err(|error| tonic::Status::invalid_argument(format!("store_path: {error}")))?;
-        let nar_sha256 = database::types::Sha256Digest::try_from(meta.nar_sha256)
-            .map_err(|_| tonic::Status::invalid_argument("nar_sha256 must be exactly 32 bytes"))?;
-        if meta.nar_size == 0
-            || meta.nar_size > features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX
-        {
-            return Err(tonic::Status::invalid_argument(format!(
-                "nar_size must be in 1..={}",
-                features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX
-            )));
-        }
-        let nar_size_i64 = i64::try_from(meta.nar_size)
-            .map_err(|_| tonic::Status::invalid_argument("nar_size overflows i64"))?;
-        let nar_size = database::types::PositiveBigint::try_from(nar_size_i64)
-            .map_err(|_| tonic::Status::invalid_argument("nar_size must be positive"))?;
-        let file_sha256 = database::types::Sha256Digest::try_from(meta.file_sha256)
-            .map_err(|_| tonic::Status::invalid_argument("file_sha256 must be exactly 32 bytes"))?;
-        if meta.file_size == 0 || meta.file_size > features::nix_cache::CACHE_NAR_BYTES_MAX {
-            return Err(tonic::Status::invalid_argument(format!(
-                "file_size must be in 1..={}",
-                features::nix_cache::CACHE_NAR_BYTES_MAX
-            )));
-        }
-        let file_size_i64 = i64::try_from(meta.file_size)
-            .map_err(|_| tonic::Status::invalid_argument("file_size overflows i64"))?;
-        let file_size = database::types::PositiveBigint::try_from(file_size_i64)
-            .map_err(|_| tonic::Status::invalid_argument("file_size must be positive"))?;
-        let compression = match meta.compression.compression {
-            crate::grpc::whole::public::nar_compression_input::Compression::Zstd(()) => {
-                database::types::nix_cache::NixNarCompression::Zstd
-            },
-        };
-        let references_basenames =
-            database::types::nix_cache::NixReferences::parse_and_sort(meta.references)
-                .map_err(|error| tonic::Status::invalid_argument(format!("references: {error}")))?;
+        let declared = crate::grpc::nar_upload::declared_nar(
+            meta.store_path,
+            meta.nar_sha256,
+            meta.nar_size,
+            meta.file_sha256,
+            meta.file_size,
+            &meta.compression,
+            meta.references,
+        )?;
         let deriver = meta
             .deriver
             .as_deref()
@@ -2196,7 +2215,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             job_id,
             lease_id,
             &cache_name,
-            &store_path.store_hash(),
+            &declared.store_path.store_hash(),
         )
         .await
         .map_err(|error| crate::grpc::database_status(&error))?
@@ -2224,145 +2243,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let reservation = self
             .state
             .cache_upload_limiter
-            .reserve_upload(run_id, meta.file_size)
+            .reserve_upload(run_id, declared.file_bytes)
             .map_err(|error| tonic::Status::resource_exhausted(error.to_string()))?;
 
-        let (chunk_tx, chunk_rx) = tokio::sync::mpsc::channel(UPLOAD_NAR_CHANNEL_BUFFER);
-        let writer_task = tokio::spawn(async move {
-            nar_writer
-                .receive_and_store_nar(nar_sha256, nar_size, file_sha256, file_size, chunk_rx)
-                .await
-        });
-
-        let deadline =
-            tokio::time::Instant::now() + features::nix_cache::CACHE_NAR_TRANSFER_TIMEOUT;
-        let mut chunks_received: u32 = 0;
-        let mut bytes_received: u64 = 0;
-        let mut writer_closed_early = false;
-        let mut receive = std::time::Duration::ZERO;
-        let mut backpressure = std::time::Duration::ZERO;
-        let transfer_start = std::time::Instant::now();
-        loop {
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                abort_nar_writer_task(chunk_tx, writer_task).await;
-                return Err(tonic::Status::deadline_exceeded("NAR upload transfer timed out"));
-            }
-            let wait = deadline
-                .saturating_duration_since(now)
-                .min(features::nix_cache::UPLOAD_NAR_CHUNK_TIMEOUT);
-            let read = std::time::Instant::now();
-            let Ok(result) = tokio::time::timeout(wait, stream.message()).await else {
-                abort_nar_writer_task(chunk_tx, writer_task).await;
-                return Err(tonic::Status::deadline_exceeded(
-                    "timed out waiting for next NAR upload chunk",
-                ));
-            };
-            receive += read.elapsed();
-            let next = match result {
-                Ok(next) => next,
-                Err(status) => {
-                    abort_nar_writer_task(chunk_tx, writer_task).await;
-                    return Err(status);
-                },
-            };
-            let Some(message) = next else {
-                break;
-            };
-            let chunk = match message.payload {
-                crate::grpc::whole::public::upload_nar_request::Payload::Chunk(bytes) => bytes,
-                crate::grpc::whole::public::upload_nar_request::Payload::Metadata(_) => {
-                    abort_nar_writer_task(chunk_tx, writer_task).await;
-                    return Err(tonic::Status::invalid_argument(
-                        "upload_nar stream must contain metadata only in the first message",
-                    ));
-                },
-            };
-            if chunks_received >= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX {
-                abort_nar_writer_task(chunk_tx, writer_task).await;
-                return Err(tonic::Status::resource_exhausted(
-                    "upload_nar exceeded maximum chunk count",
-                ));
-            }
-            if chunk.is_empty() || chunk.len() > features::nix_cache::UPLOAD_NAR_CHUNK_BYTES_MAX {
-                abort_nar_writer_task(chunk_tx, writer_task).await;
-                return Err(tonic::Status::invalid_argument(format!(
-                    "chunk size must be in 1..={}",
-                    features::nix_cache::UPLOAD_NAR_CHUNK_BYTES_MAX
-                )));
-            }
-            let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
-            bytes_received = bytes_received.saturating_add(chunk_len);
-            if bytes_received > meta.file_size {
-                abort_nar_writer_task(chunk_tx, writer_task).await;
-                return Err(tonic::Status::invalid_argument(
-                    "uploaded NAR bytes exceed declared file_size",
-                ));
-            }
-            chunks_received += 1;
-            let send_start = std::time::Instant::now();
-            match tokio::time::timeout_at(
-                deadline,
-                chunk_tx.send(features::nix_cache::NarUploadChunk::Data(chunk)),
-            )
-            .await
-            {
-                Ok(Ok(())) => backpressure += send_start.elapsed(),
-                Ok(Err(_)) => {
-                    writer_closed_early = true;
-                    break;
-                },
-                Err(_) => {
-                    abort_nar_writer_task(chunk_tx, writer_task).await;
-                    return Err(tonic::Status::deadline_exceeded("NAR upload transfer timed out"));
-                },
-            }
-        }
-
-        if !writer_closed_early {
-            if bytes_received != meta.file_size {
-                abort_nar_writer_task(chunk_tx, writer_task).await;
-                return Err(tonic::Status::invalid_argument(format!(
-                    "uploaded {bytes_received} bytes, expected file_size {}",
-                    meta.file_size
-                )));
-            }
-            let send_start = std::time::Instant::now();
-            let Ok(sent) = tokio::time::timeout_at(
-                deadline,
-                chunk_tx.send(features::nix_cache::NarUploadChunk::Finish),
-            )
-            .await
-            else {
-                abort_nar_writer_task(chunk_tx, writer_task).await;
-                return Err(tonic::Status::deadline_exceeded("NAR upload transfer timed out"));
-            };
-            backpressure += send_start.elapsed();
-            drop(sent);
-        }
-        let transfer = transfer_start.elapsed();
-        drop(chunk_tx);
-
-        let staged = match tokio::time::timeout_at(deadline, writer_task).await {
-            Ok(Ok(Ok(staged))) => staged,
-            Ok(Ok(Err(features::nix_cache::NarWriteError::InvalidData(message)))) => {
-                return Err(tonic::Status::invalid_argument(message));
-            },
-            Ok(Ok(Err(error @ features::nix_cache::NarWriteError::TooLarge { .. }))) => {
-                return Err(tonic::Status::resource_exhausted(error.to_string()));
-            },
-            Ok(Ok(Err(features::nix_cache::NarWriteError::Io(message)))) => {
-                tracing::error!(%message, "NAR store write error during upload");
-                return Err(tonic::Status::internal("failed to store uploaded NAR"));
-            },
-            Ok(Err(error)) => {
-                tracing::error!(%error, "NAR upload writer task failed");
-                return Err(tonic::Status::internal("failed to store uploaded NAR"));
-            },
-            Err(_) => {
-                return Err(tonic::Status::deadline_exceeded("NAR upload finalization timed out"));
-            },
-        };
+        let received = crate::grpc::nar_upload::receive(&mut stream, nar_writer, &declared).await?;
 
         let record_input = features::nix_cache::RecordUploadedNarinfoInput {
             worker_id: worker.id,
@@ -2370,14 +2254,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             lease_id,
             cache_name,
             existing_cache_id,
-            store_path,
-            nar_sha256,
-            nar_size,
-            file_sha256: staged.file_sha256,
-            file_size: staged.file_size,
-            compression,
+            store_path: declared.store_path,
+            nar_sha256: declared.nar.nar_sha256,
+            nar_size: declared.nar.nar_size,
+            file_sha256: received.staged.file_sha256,
+            file_size: received.staged.file_size,
+            compression: declared.nar.compression,
             deriver,
-            references_basenames,
+            references_basenames: declared.references,
             signatures,
             ca,
         };
@@ -2392,14 +2276,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 reservation.commit();
                 Ok(tonic::Response::new(crate::proto::UploadNarResponse {
                     outcome: Some(crate::proto::upload_nar_response::Outcome::Created(())),
-                    bytes_received,
+                    bytes_received: received.bytes,
                 }))
             },
             Ok(features::nix_cache::RecordUploadedNarinfoOutcome::AlreadyPresent) => {
                 reservation.commit();
                 Ok(tonic::Response::new(crate::proto::UploadNarResponse {
                     outcome: Some(crate::proto::upload_nar_response::Outcome::AlreadyPresent(())),
-                    bytes_received,
+                    bytes_received: received.bytes,
                 }))
             },
             Ok(features::nix_cache::RecordUploadedNarinfoOutcome::NarMetadataMismatch) => {
@@ -2420,13 +2304,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 Err(tonic::Status::internal("failed to record uploaded narinfo"))
             },
         }?;
-        features::metrics::record_nar_upload(
-            bytes_received,
-            transfer,
-            receive,
-            backpressure,
-            &staged.timings,
-        );
+        received.record_metrics();
         Ok(response)
     }
 

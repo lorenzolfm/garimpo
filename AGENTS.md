@@ -83,6 +83,8 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
 - `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker and analyst deploy
   change detection and transitive crate coverage)
+- `deployScript` (x86_64 Linux): `nix build .#checks.<sys>.deployScript` (`nix/deploy.sh` against
+  a fake homelab, registry and `image_deploy.py`)
 - `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
   (forbids tuple `select_expression = (...)` in `.rs`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
@@ -110,11 +112,11 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
 - CI `dev npm-audit`: `dev npm-audit` (npm advisories for `frontend/package-lock.json`)
 - CI runs `dev lint` for `statix`, `deadnix`, `shellcheck`, `actionlint`, `buf`,
-  `ast-grep`, comments and layers. Garimpo checks out the PR head, so `lint` runs
-  `dev lint --against "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"` to exclude changes
-  made only on the target branch. Other events run `lint-branch` against the supplied
-  base (the previous tip on a push). When no base exists, as on a first push,
-  `dev lint --without-base` runs the rules that need only the checkout.
+  `ast-grep`, comments and layers. It runs
+  `dev lint --against "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"`. The base is a PR's target or
+  the previous tip on a push, and the merge base leaves out changes made only on a PR's target.
+  When no base exists, as on a first push, `dev lint --without-base` runs the rules that need
+  only the checkout.
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
 - The weekly `properties` sweep uses 2048 base cases. To replay a failure in the dev shell,
   copy the logged `PROPTEST_RNG_SEED=… PROPTEST_CASES=… dev test --profile sweep` command.
@@ -123,8 +125,9 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 
 Garimpo checks pull requests. The required `garimpo / all` includes the flake checks,
 the default package, the five OCI image packages, and the deny, npm-audit, and lint steps.
-On `main`, GitHub Actions publishes and deploys the images. A newer push replaces a
-queued workflow run and allows an active run to finish.
+On `main`, garimpo's `deploy` step and GitHub Actions both publish and deploy the images, until
+the repository variable `DEPLOY_FROM_GITHUB` is `off`. A newer push replaces a queued workflow run
+and allows an active run to finish.
 
 Additional `dev` commands (`dev help` lists all):
 
@@ -137,13 +140,30 @@ Additional `dev` commands (`dev help` lists all):
   clean `HEAD` to GHCR, tagged with the commit. `HEAD` must match `origin/main` unless you pass
   `--allow-unpushed`. It is an emergency fallback and creates no provenance attestations
 
-On `main`, once `nix` passes, CI publishes those images and `garimpo-mutants` with
+On `main`, once `nix` passes, GitHub Actions publishes those images and `garimpo-mutants` with
 `nix-ci-publish` from `prototypes/shared-ci`, tagged `<commit>` and `sha-<commit>`, plus `main`
 when the commit is still the branch tip. The `attest` job signs their provenance. The `deploy`
 job deploys `garimpo` and `garimpo-web` through an auto-merged homelab pull request, also
 pinning `garimpo-worker` and `garimpo-analyst` in the same pull request whenever their build inputs
 changed since the commit in `apps/garimpo/worker.yaml` or `analyst.yaml`. Without an `analyst.yaml`
 in homelab, it skips the analyst.
+
+## Deploying from garimpo
+
+On a push to `main`, the `deploy` step of `ci.toml` (`nix/deploy.sh`) pushes the six images and
+moves homelab's pins in one pull request. [The runbook](docs/gitops-runbook.md#7-deploy-garimpo)
+says how it decides, what happens when garimpo restarts itself, and how to deploy when garimpo is
+broken.
+
+- The step waits only for what its `needs` lists. Add each new flake check, package and step there,
+  and each package to `extra_outputs` too. The flake's checks and `.#deploy` fail to evaluate until
+  you do (`nix/deploy-gates.nix`).
+- No step can have `allow_failure`, and only the deploy can have `when`. garimpo counts an allowed
+  failure as passed, and skips the deploy when it skips a step that the deploy needs.
+- The step builds with `--cores 1`. With two, compiling the server ran out of memory under the
+  deploy worker's 6 GiB limit.
+- `ci.yml` has its own copy of the worker's and the analyst's inputs. `workerDeploy` checks it.
+  `nix/deploy.nix` derives them from the `Cargo.toml` files.
 
 ## Repository Guardrails
 

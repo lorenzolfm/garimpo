@@ -356,6 +356,7 @@ impl SentinelHarness {
             cache_url: None,
             nar_writer: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+            cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
             grafana_webhook_secret: Some(std::sync::Arc::new("grafana-key".parse().unwrap())),
             sentinel_config: Some(config),
             sentinel_sweeper: Some(sweeper),

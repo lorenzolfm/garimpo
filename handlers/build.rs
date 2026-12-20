@@ -22,6 +22,7 @@ const PUBLIC_PROTO_FILES: &[&str] = &[
     "garimpo/v1/data_sources.proto",
     "garimpo/v1/observability.proto",
     "garimpo/v1/analyses.proto",
+    "garimpo/v1/machine_cache.proto",
 ];
 
 const ADMIN_STEP_UP_PROOF: &str = ".garimpo.admin.v1.StepUpProof";

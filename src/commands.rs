@@ -39,6 +39,12 @@ commands:
   admin cache upstream <cache> [--none | <public-key>...]
                           print or replace the keys of the upstream caches whose
                           signed paths workers do not upload
+  admin cache machine add <name> <public-key>
+                          let a machine publish the Nix builds its key signed
+  admin cache machine list
+                          list the machines that can or could publish builds
+  admin cache machine revoke <name>
+                          refuse a machine's uploads and stop serving its builds
   sentinel sweep [--act] [--bodies]
                           run one Sentinel sweep against Grafana and GitHub
   --version               print garimpo version
@@ -118,6 +124,14 @@ pub(crate) enum CacheCommand {
         cache: database::types::nix_cache::NixCacheName,
         replace: Option<database::types::nix_cache::NixUpstreamKeys>,
     },
+    Machine(CacheMachineCommand),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CacheMachineCommand {
+    Add { name: database::types::WorkerName, key: database::types::nix_cache::NixMachineKey },
+    List,
+    Revoke { name: database::types::WorkerName },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -972,6 +986,31 @@ fn parse_cache_upstream(args: &[&str]) -> Result<CacheCommand, UsageError> {
     Ok(CacheCommand::Upstream { cache, replace })
 }
 
+fn parse_cache_machine(args: &[&str]) -> Result<CacheCommand, UsageError> {
+    let parse_name = |name: &str| {
+        name.parse::<database::types::WorkerName>()
+            .map_err(|_| UsageError::InvalidCacheArgs("invalid machine name"))
+    };
+    let command = match args {
+        ["add", name, key] => CacheMachineCommand::Add {
+            name: parse_name(name)?,
+            key: database::types::nix_cache::NixMachineKey::parse(*key).map_err(|_| {
+                UsageError::InvalidCacheArgs(
+                    "a machine's key must be one <name>:<base64 Ed25519 key>",
+                )
+            })?,
+        },
+        ["list"] => CacheMachineCommand::List,
+        ["revoke", name] => CacheMachineCommand::Revoke { name: parse_name(name)? },
+        _ => {
+            return Err(UsageError::InvalidCacheArgs(
+                "usage: admin cache machine add <name> <public-key> | list | revoke <name>",
+            ));
+        },
+    };
+    Ok(CacheCommand::Machine(command))
+}
+
 fn parse_sentinel_sweep(args: &[&str]) -> Result<garimpo::sentinel::sweep::Options, UsageError> {
     let mut options = garimpo::sentinel::sweep::Options::default();
     for &flag in args {
@@ -1042,6 +1081,9 @@ impl Command {
             },
             ["admin", "cache", "upstream", rest @ ..] => {
                 Ok(Self::Admin(AdminCommand::Cache(parse_cache_upstream(rest)?)))
+            },
+            ["admin", "cache", "machine", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::Cache(parse_cache_machine(rest)?)))
             },
             ["admin", "cache", _, ..] => Err(UsageError::UnknownCacheSubcommand),
             ["admin", subcommand, rest @ ..] => {
@@ -2258,6 +2300,84 @@ async fn run_admin_cache(
                     Err(format!("admin cache upstream: cache '{cache}' does not exist"))
                 },
             }
+        },
+        CacheCommand::Machine(command) => run_admin_cache_machine(&pool, command, out).await,
+    }
+}
+
+async fn run_admin_cache_machine(
+    pool: &database::Pool,
+    command: CacheMachineCommand,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    match command {
+        CacheMachineCommand::Add { name, key } => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::nix_cache_machines::register(pool, name.clone(), key.clone()),
+            )
+            .await
+            .map_err(|error| format!("admin cache machine add: {error}"))?;
+            let refused = match outcome {
+                features::nix_cache_machines::RegisterOutcome::Registered
+                | features::nix_cache_machines::RegisterOutcome::AlreadyRegistered => {
+                    return writeln!(out, "{} may publish builds signed by {key}", name.as_str())
+                        .and_then(|()| out.flush())
+                        .map_err(|error| format!("admin cache machine add: {error}"));
+                },
+                features::nix_cache_machines::RegisterOutcome::NameTaken => {
+                    "that name has another key; revoke it first"
+                },
+                features::nix_cache_machines::RegisterOutcome::KeyNameTaken => {
+                    "another machine's key has the same key name"
+                },
+                features::nix_cache_machines::RegisterOutcome::KeyAlreadyUsed => {
+                    "that key was registered before; generate a new one"
+                },
+                features::nix_cache_machines::RegisterOutcome::Full => {
+                    "too many machines were registered"
+                },
+            };
+            Err(format!("admin cache machine add: {refused}"))
+        },
+        CacheMachineCommand::List => {
+            let machines =
+                database::within(database::Budget::of(1), features::nix_cache_machines::list(pool))
+                    .await
+                    .map_err(|error| format!("admin cache machine list: {error}"))?;
+            machines
+                .iter()
+                .try_for_each(|machine| {
+                    let state = machine.revoked_at.map_or_else(
+                        || "active".to_owned(),
+                        |at| format!("revoked ({})", rfc3339(at)),
+                    );
+                    writeln!(
+                        out,
+                        "{} state={state} key={}",
+                        machine.name.as_str(),
+                        machine.public_key
+                    )
+                })
+                .and_then(|()| out.flush())
+                .map_err(|error| format!("admin cache machine list: {error}"))
+        },
+        CacheMachineCommand::Revoke { name } => {
+            let outcome = database::within(
+                database::Budget::of(1),
+                features::nix_cache_machines::revoke(pool, name.clone()),
+            )
+            .await
+            .map_err(|error| format!("admin cache machine revoke: {error}"))?;
+            if outcome == features::nix_cache_machines::RevokeOutcome::NotActive {
+                return Err(format!(
+                    "admin cache machine revoke: no active machine is named '{}'",
+                    name.as_str()
+                ));
+            }
+            writeln!(out, "revoked {}", name.as_str())
+                .and_then(|()| out.flush())
+                .map_err(|error| format!("admin cache machine revoke: {error}"))
         },
     }
 }
@@ -3569,6 +3689,27 @@ mod tests {
             upstream(&["admin", "cache", "upstream", "main", key]),
             Some(vec![key.to_owned()])
         );
+        let machine = |words: &[&str]| match parse(words) {
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Cache(
+                crate::commands::CacheCommand::Machine(command),
+            ))) => command,
+            other => panic!("unexpected command {other:?}"),
+        };
+        assert_eq!(
+            machine(&["admin", "cache", "machine", "add", "desktop", key]),
+            crate::commands::CacheMachineCommand::Add {
+                name: "desktop".parse().unwrap(),
+                key: database::types::nix_cache::NixMachineKey::parse(key).unwrap(),
+            }
+        );
+        assert_eq!(
+            machine(&["admin", "cache", "machine", "list"]),
+            crate::commands::CacheMachineCommand::List
+        );
+        assert_eq!(
+            machine(&["admin", "cache", "machine", "revoke", "desktop"]),
+            crate::commands::CacheMachineCommand::Revoke { name: "desktop".parse().unwrap() }
+        );
         let own = key.replace("cache.nixos.org-1", "main");
         for bad in [
             &["admin", "cache"][..],
@@ -3580,6 +3721,12 @@ mod tests {
             &["admin", "cache", "public-key"][..],
             &["admin", "cache", "public-key", "main", "extra"][..],
             &["admin", "cache", "public-key", "BadCache"][..],
+            &["admin", "cache", "machine"][..],
+            &["admin", "cache", "machine", "add", "desktop"][..],
+            &["admin", "cache", "machine", "add", "Desk top", key][..],
+            &["admin", "cache", "machine", "add", "desktop", "key"][..],
+            &["admin", "cache", "machine", "list", "extra"][..],
+            &["admin", "cache", "machine", "revoke"][..],
             &["admin", "cache", "upstream"][..],
             &["admin", "cache", "upstream", "BadCache"][..],
             &["admin", "cache", "upstream", "main", "--none", key][..],

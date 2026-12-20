@@ -69,6 +69,16 @@ message CacheSubstituter {
   string public_key = 2;
 }
 
+message CacheMachine {
+  string name = 1;
+  string public_key = 2;
+  oneof access {
+    string served_url = 3;
+    google.protobuf.Empty unserved = 4;
+    google.protobuf.Empty revoked = 5;
+  }
+}
+
 message LeasedJobAssignment {
   Job job = 1;
   Run run = 2;
@@ -82,6 +92,7 @@ message LeasedJobAssignment {
   repeated string cache_push_branches = 10;
   bool log_positions = 11;
   repeated string cache_upstream_public_keys = 12;
+  repeated CacheMachine cache_machines = 13;
 }
 
 message LeaseJobResponse {

@@ -87,12 +87,32 @@ pub struct LocalPathInfo {
 pub struct PushSummary {
     pub root_paths: usize,
     pub closure_paths: usize,
-    pub upstream_paths: usize,
-    pub upstream_bytes: u64,
     pub missing_paths: usize,
     pub uploaded: usize,
     pub already_present: usize,
     pub bytes_uploaded: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub discovery: std::time::Duration,
+    pub path_info: std::time::Duration,
+    pub push: std::time::Duration,
+}
+
+impl Limits {
+    pub const JOB: Self = Self {
+        discovery: OUTPUT_DISCOVERY_TIMEOUT,
+        path_info: PATH_INFO_TIMEOUT,
+        push: CACHE_PUSH_TOTAL_TIMEOUT,
+    };
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outputs {
+    pub invocation: NixInvocation,
+    pub roots: Vec<String>,
+    pub absent: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,17 +214,37 @@ fn encode_nixbase32_sha256(digest: &[u8; SHA256_BYTES]) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct UpstreamKey {
+pub struct SigningKey {
     name: String,
     key: ed25519_dalek::VerifyingKey,
 }
 
-impl UpstreamKey {
-    fn parse(text: &str) -> Option<Self> {
+impl SigningKey {
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
         let (name, encoded) = text.split_once(':')?;
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
         let key = ed25519_dalek::VerifyingKey::from_bytes(&bytes.try_into().ok()?).ok()?;
         (!name.is_empty()).then(|| Self { name: name.to_owned(), key })
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub fn signature<'info>(&self, info: &'info LocalPathInfo) -> Option<&'info str> {
+        let mut named = info
+            .signatures
+            .iter()
+            .filter(|signature| {
+                signature.split_once(':').is_some_and(|(name, _)| name == self.name)
+            })
+            .peekable();
+        named.peek()?;
+        let fingerprint = fingerprint(info);
+        named.find(|signature| self.signed(&fingerprint, signature)).map(String::as_str)
     }
 
     fn signed(&self, fingerprint: &str, signature: &str) -> bool {
@@ -223,14 +263,14 @@ impl UpstreamKey {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct UpstreamKeys(Vec<UpstreamKey>);
+pub struct UpstreamKeys(Vec<SigningKey>);
 
 impl UpstreamKeys {
     #[must_use]
     pub fn parse(texts: &[String]) -> Self {
         let mut keys = Vec::new();
         for text in texts.iter().take(UPSTREAM_KEYS_MAX) {
-            if let Some(key) = UpstreamKey::parse(text) {
+            if let Some(key) = SigningKey::parse(text) {
                 keys.push(key);
             } else {
                 tracing::warn!(key = text, "ignoring an invalid upstream cache key");
@@ -239,7 +279,8 @@ impl UpstreamKeys {
         Self(keys)
     }
 
-    fn signed(&self, info: &LocalPathInfo) -> bool {
+    #[must_use]
+    pub fn signed(&self, info: &LocalPathInfo) -> bool {
         if self.0.is_empty() {
             return false;
         }
@@ -261,25 +302,6 @@ fn fingerprint(info: &LocalPathInfo) -> String {
         info.nar_size,
         references.join(",")
     )
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Upstream {
-    paths: std::collections::BTreeSet<String>,
-    bytes: u64,
-}
-
-impl Upstream {
-    #[must_use]
-    pub fn of(closure: &[LocalPathInfo], keys: &UpstreamKeys) -> Self {
-        let mut upstream = Self::default();
-        for info in closure.iter().filter(|info| keys.signed(info)) {
-            upstream.paths.insert(info.store_path.clone());
-            upstream.bytes = upstream.bytes.saturating_add(info.nar_size);
-        }
-        assert!(upstream.paths.len() <= closure.len());
-        upstream
-    }
 }
 
 fn decode_hex_sha256(text: &str) -> Result<[u8; SHA256_BYTES], String> {
@@ -824,18 +846,20 @@ pub async fn discover_output_paths(
     command: &[String],
     env: &[(String, String)],
     nix_system: crate::NixSystem,
+    timeout: std::time::Duration,
     shutdown: &tokio_util::sync::CancellationToken,
-) -> Result<(NixInvocation, Vec<String>), String> {
+) -> Result<Outputs, String> {
     let invocation = extract_nix_invocation(command);
     let mut paths = Vec::new();
+    let mut absent = Vec::new();
 
     match &invocation.kind {
         NixCommandKind::FlakeCheck { flake_ref, all_systems, no_build } => {
             if *no_build {
-                return Ok((invocation, Vec::new()));
+                return Ok(Outputs { invocation, roots: Vec::new(), absent });
             }
             if !source.join(crate::config::FLAKE_FILE_NAME).is_file() && flake_ref == "." {
-                return Ok((invocation, Vec::new()));
+                return Ok(Outputs { invocation, roots: Vec::new(), absent });
             }
             let target_system =
                 invocation.system_override.as_deref().unwrap_or(nix_system.as_str());
@@ -869,7 +893,7 @@ pub async fn discover_output_paths(
                 source,
                 env,
                 EVAL_OUTPUT_BYTES_MAX,
-                OUTPUT_DISCOVERY_TIMEOUT,
+                timeout,
                 shutdown,
             )
             .await?;
@@ -883,16 +907,23 @@ pub async fn discover_output_paths(
                     });
                 let raw_paths: Vec<String> = serde_json::from_slice(&stdout)
                     .map_err(|error| format!("parsing nix eval output paths: {error}"))?;
-                for path in raw_paths {
-                    if paths.len() >= CACHE_PUSH_ROOT_PATHS_MAX {
-                        break;
-                    }
-                    if is_valid_store_path(&path)
-                        && (uses_custom_store || std::fs::symlink_metadata(&path).is_ok())
-                    {
-                        paths.push(path);
-                    }
-                }
+                let checks: Vec<String> = raw_paths
+                    .into_iter()
+                    .filter(|path| is_valid_store_path(path))
+                    .take(CACHE_PUSH_ROOT_PATHS_MAX)
+                    .collect();
+                let present: std::collections::BTreeSet<String> = if uses_custom_store {
+                    let store = invocation.store_uri.as_deref();
+                    let binary = &invocation.nix_binary;
+                    query_available(binary, source, env, store, &checks, timeout, shutdown)
+                        .await?
+                        .into_iter()
+                        .collect()
+                } else {
+                    let exists = |path: &&String| std::fs::symlink_metadata(path).is_ok();
+                    checks.iter().filter(exists).cloned().collect()
+                };
+                (paths, absent) = checks.into_iter().partition(|path| present.contains(path));
             } else if !stderr.contains("does not provide attribute") {
                 return Err(format!("nix eval checks outputs failed ({status}): {stderr}"));
             }
@@ -924,7 +955,7 @@ pub async fn discover_output_paths(
                     source,
                     env,
                     PATH_INFO_JSON_BYTES_MAX,
-                    OUTPUT_DISCOVERY_TIMEOUT,
+                    timeout,
                     shutdown,
                 )
                 .await?;
@@ -948,14 +979,17 @@ pub async fn discover_output_paths(
 
     paths.sort();
     paths.dedup();
-    Ok((invocation, paths))
+    absent.sort();
+    absent.dedup();
+    Ok(Outputs { invocation, roots: paths, absent })
 }
 
-async fn query_closure_info(
+pub async fn query_closure_info(
     invocation: &NixInvocation,
     cwd: &std::path::Path,
     env: &[(String, String)],
     root_paths: &[String],
+    timeout: std::time::Duration,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<LocalPathInfo>, String> {
     assert!(root_paths.len() <= CACHE_PUSH_ROOT_PATHS_MAX);
@@ -988,7 +1022,7 @@ async fn query_closure_info(
             cwd,
             env,
             PATH_INFO_JSON_BYTES_MAX,
-            PATH_INFO_TIMEOUT,
+            timeout,
             shutdown,
         )
         .await?;
@@ -1008,6 +1042,39 @@ async fn query_closure_info(
     }
     assert!(merged.len() <= CACHE_PUSH_CLOSURE_PATHS_MAX);
     Ok(merged.into_values().collect())
+}
+
+pub async fn query_available(
+    nix_binary: &str,
+    cwd: &std::path::Path,
+    env: &[(String, String)],
+    store: Option<&str>,
+    paths: &[String],
+    timeout: std::time::Duration,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<Vec<String>, String> {
+    assert!(paths.len() <= CACHE_PUSH_ROOT_PATHS_MAX);
+    let program = std::path::Path::new(nix_binary).with_file_name("nix-store");
+    let program = program.to_string_lossy().into_owned();
+    let mut available = Vec::new();
+    for batch in paths.chunks(PATH_INFO_ROOT_BATCH_MAX) {
+        let mut args = vec!["--check-validity".to_owned(), "--print-invalid".to_owned()];
+        if let Some(store) = store {
+            args.extend(["--store".to_owned(), store.to_owned()]);
+        }
+        args.push("--".to_owned());
+        args.extend(batch.iter().cloned());
+        let (status, stdout, stderr) =
+            run_nix_capture(&program, &args, cwd, env, PATH_INFO_JSON_BYTES_MAX, timeout, shutdown)
+                .await?;
+        if !status.success() {
+            return Err(format!("{program} --check-validity exited with {status}: {stderr}"));
+        }
+        let invalid = String::from_utf8_lossy(&stdout);
+        let invalid: std::collections::BTreeSet<&str> = invalid.lines().collect();
+        available.extend(batch.iter().filter(|path| !invalid.contains(path.as_str())).cloned());
+    }
+    Ok(available)
 }
 
 #[must_use]
@@ -1423,119 +1490,283 @@ impl<T> tokio_stream::Stream for ReceiverStream<T> {
     }
 }
 
-async fn upload_single_nar(
-    client: &crate::agent::Client,
-    cache_name: &str,
-    job_id: i64,
-    lease_id: i64,
+const fn zstd_input() -> crate::proto::NarCompressionInput {
+    crate::proto::NarCompressionInput {
+        compression: Some(crate::proto::nar_compression_input::Compression::Zstd(())),
+    }
+}
+
+async fn feed_nar<M: Send + 'static>(
+    metadata: M,
+    chunk: fn(Vec<u8>) -> M,
+    store_path: String,
+    mut file: tokio::fs::File,
+    expected_file_size: u64,
+    tx: tokio::sync::mpsc::Sender<M>,
+    shutdown: tokio_util::sync::CancellationToken,
+) {
+    if tx.send(metadata).await.is_err() {
+        return;
+    }
+    let mut buf = vec![0_u8; UPLOAD_NAR_CHUNK_BYTES];
+    let mut chunks_sent: u32 = 0;
+    let mut bytes_sent: u64 = 0;
+    loop {
+        if chunks_sent >= UPLOAD_NAR_CHUNKS_MAX {
+            tracing::warn!(
+                store_path,
+                max_chunks = UPLOAD_NAR_CHUNKS_MAX,
+                "aborting NAR upload stream after exceeding chunk limit"
+            );
+            return;
+        }
+        let read = tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            res = file.read(&mut buf) => res,
+        };
+        match read {
+            Ok(0) => break,
+            Ok(count) => {
+                let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+                bytes_sent = bytes_sent.saturating_add(count_u64);
+                if bytes_sent > expected_file_size {
+                    tracing::warn!(
+                        store_path,
+                        bytes_sent,
+                        expected_file_size,
+                        "compressed NAR file grew past expected file_size while streaming"
+                    );
+                    return;
+                }
+                chunks_sent += 1;
+                if tx.send(chunk(buf[..count].to_vec())).await.is_err() {
+                    return;
+                }
+            },
+            Err(error) => {
+                tracing::warn!(
+                    store_path,
+                    %error,
+                    "failed reading compressed NAR while streaming upload"
+                );
+                return;
+            },
+        }
+    }
+}
+
+pub type MachineClient = crate::proto::machine_cache_service_client::MachineCacheServiceClient<
+    tonic::transport::Channel,
+>;
+
+#[derive(Debug, Clone, Copy)]
+pub enum Target<'target> {
+    Job {
+        client: &'target crate::agent::Client,
+        cache: &'target str,
+        job_id: i64,
+        lease_id: i64,
+    },
+    Machine {
+        client: &'target MachineClient,
+        cache: &'target str,
+        machine: &'target str,
+        key: &'target SigningKey,
+    },
+}
+
+enum Uploaded {
+    Created,
+    AlreadyPresent,
+}
+
+impl Target<'_> {
+    const fn cache(&self) -> &str {
+        match self {
+            Self::Job { cache, .. } | Self::Machine { cache, .. } => cache,
+        }
+    }
+
+    async fn query_missing(
+        &self,
+        store_paths: Vec<String>,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<String>, String> {
+        match *self {
+            Self::Job { client, cache, job_id, lease_id } => {
+                let mut request = tonic::Request::new(crate::proto::QueryMissingPathsRequest {
+                    cache: cache.to_owned(),
+                    store_paths,
+                    job_id,
+                    lease_id,
+                });
+                request.set_timeout(timeout);
+                client
+                    .clone()
+                    .query_missing_paths(request)
+                    .await
+                    .map(|response| response.into_inner().missing_store_paths)
+                    .map_err(|status| format!("QueryMissingPaths: {status}"))
+            },
+            Self::Machine { client, cache, machine, .. } => {
+                let mut request = tonic::Request::new(crate::proto::QueryMachinePathsRequest {
+                    cache: cache.to_owned(),
+                    machine: machine.to_owned(),
+                    store_paths,
+                });
+                request.set_timeout(timeout);
+                client
+                    .clone()
+                    .query_machine_paths(request)
+                    .await
+                    .map(|response| response.into_inner().missing_store_paths)
+                    .map_err(|status| format!("QueryMachinePaths: {status}"))
+            },
+        }
+    }
+
+    async fn upload(
+        &self,
+        info: &LocalPathInfo,
+        compressed: &CompressedNar,
+        timeout: std::time::Duration,
+        shutdown: &tokio_util::sync::CancellationToken,
+    ) -> Result<(Uploaded, u64), String> {
+        match *self {
+            Self::Job { client, cache, job_id, lease_id } => {
+                let metadata = crate::proto::UploadNarMetadata {
+                    cache: cache.to_owned(),
+                    job_id,
+                    lease_id,
+                    store_path: info.store_path.clone(),
+                    nar_sha256: info.nar_sha256.to_vec(),
+                    nar_size: info.nar_size,
+                    file_sha256: compressed.file_sha256.to_vec(),
+                    file_size: compressed.file_size,
+                    compression: Some(zstd_input()),
+                    references: info.references.clone(),
+                    deriver: info.deriver.clone(),
+                    signatures: info.signatures.clone(),
+                    ca: info.ca.clone(),
+                };
+                let first = crate::proto::UploadNarRequest {
+                    payload: Some(crate::proto::upload_nar_request::Payload::Metadata(metadata)),
+                };
+                let chunk = |bytes| crate::proto::UploadNarRequest {
+                    payload: Some(crate::proto::upload_nar_request::Payload::Chunk(bytes)),
+                };
+                let mut client = client.clone();
+                let response = stream_nar(
+                    first,
+                    chunk,
+                    info,
+                    compressed,
+                    timeout,
+                    shutdown,
+                    async move |request| client.upload_nar(request).await,
+                )
+                .await?;
+                let uploaded = match response.outcome {
+                    Some(crate::proto::upload_nar_response::Outcome::Created(())) => {
+                        Uploaded::Created
+                    },
+                    Some(crate::proto::upload_nar_response::Outcome::AlreadyPresent(())) => {
+                        Uploaded::AlreadyPresent
+                    },
+                    None => return Err(without_outcome(info)),
+                };
+                Ok((uploaded, response.bytes_received))
+            },
+            Self::Machine { client, cache, machine, key } => {
+                let Some(signature) = key.signature(info) else {
+                    return Err(format!("{}: not signed by {}", info.store_path, key.name()));
+                };
+                let metadata = crate::proto::UploadMachineNarMetadata {
+                    cache: cache.to_owned(),
+                    machine: machine.to_owned(),
+                    store_path: info.store_path.clone(),
+                    nar_sha256: info.nar_sha256.to_vec(),
+                    nar_size: info.nar_size,
+                    file_sha256: compressed.file_sha256.to_vec(),
+                    file_size: compressed.file_size,
+                    compression: Some(zstd_input()),
+                    references: info.references.clone(),
+                    signature: signature.to_owned(),
+                };
+                let first = crate::proto::UploadMachineNarRequest {
+                    payload: Some(crate::proto::upload_machine_nar_request::Payload::Metadata(
+                        metadata,
+                    )),
+                };
+                let chunk = |bytes| crate::proto::UploadMachineNarRequest {
+                    payload: Some(crate::proto::upload_machine_nar_request::Payload::Chunk(bytes)),
+                };
+                let mut client = client.clone();
+                let response = stream_nar(
+                    first,
+                    chunk,
+                    info,
+                    compressed,
+                    timeout,
+                    shutdown,
+                    async move |request| client.upload_machine_nar(request).await,
+                )
+                .await?;
+                let uploaded = match response.outcome {
+                    Some(crate::proto::upload_machine_nar_response::Outcome::Created(())) => {
+                        Uploaded::Created
+                    },
+                    Some(crate::proto::upload_machine_nar_response::Outcome::AlreadyPresent(
+                        (),
+                    )) => Uploaded::AlreadyPresent,
+                    None => return Err(without_outcome(info)),
+                };
+                Ok((uploaded, response.bytes_received))
+            },
+        }
+    }
+}
+
+fn without_outcome(info: &LocalPathInfo) -> String {
+    format!("{}: garimpo answered the upload without an outcome", info.store_path)
+}
+
+async fn stream_nar<M: Send + 'static, R>(
+    first: M,
+    chunk: fn(Vec<u8>) -> M,
     info: &LocalPathInfo,
     compressed: &CompressedNar,
     timeout: std::time::Duration,
     shutdown: &tokio_util::sync::CancellationToken,
-) -> Result<crate::proto::UploadNarResponse, String> {
+    call: impl AsyncFnOnce(
+        tonic::Request<ReceiverStream<M>>,
+    ) -> Result<tonic::Response<R>, tonic::Status>,
+) -> Result<R, String> {
     assert!(compressed.file_size > 0);
     assert!(compressed.file_size <= CACHE_NAR_BYTES_MAX);
-    let expected_file_size = compressed.file_size;
-    let metadata = crate::proto::UploadNarMetadata {
-        cache: cache_name.to_owned(),
-        job_id,
-        lease_id,
-        store_path: info.store_path.clone(),
-        nar_sha256: info.nar_sha256.to_vec(),
-        nar_size: info.nar_size,
-        file_sha256: compressed.file_sha256.to_vec(),
-        file_size: compressed.file_size,
-        compression: Some(crate::proto::NarCompressionInput {
-            compression: Some(crate::proto::nar_compression_input::Compression::Zstd(())),
-        }),
-        references: info.references.clone(),
-        deriver: info.deriver.clone(),
-        signatures: info.signatures.clone(),
-        ca: info.ca.clone(),
-    };
-
     let file = tokio::fs::File::open(compressed.temp_file.path())
         .await
         .map_err(|error| format!("{}: opening compressed NAR: {error}", info.store_path))?;
-
-    let (tx, rx) =
-        tokio::sync::mpsc::channel::<crate::proto::UploadNarRequest>(UPLOAD_CHANNEL_BUFFER);
-    let feeder_shutdown = shutdown.clone();
-    let store_path_for_log = info.store_path.clone();
-    let feeder = tokio::spawn(async move {
-        if tx
-            .send(crate::proto::UploadNarRequest {
-                payload: Some(crate::proto::upload_nar_request::Payload::Metadata(metadata)),
-            })
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let mut reader = file;
-        let mut buf = vec![0_u8; UPLOAD_NAR_CHUNK_BYTES];
-        let mut chunks_sent: u32 = 0;
-        let mut bytes_sent: u64 = 0;
-        loop {
-            if chunks_sent >= UPLOAD_NAR_CHUNKS_MAX {
-                tracing::warn!(
-                    store_path = store_path_for_log,
-                    max_chunks = UPLOAD_NAR_CHUNKS_MAX,
-                    "aborting NAR upload stream after exceeding chunk limit"
-                );
-                return;
-            }
-            let read = tokio::select! {
-                biased;
-                () = feeder_shutdown.cancelled() => return,
-                res = reader.read(&mut buf) => res,
-            };
-            match read {
-                Ok(0) => break,
-                Ok(count) => {
-                    let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
-                    bytes_sent = bytes_sent.saturating_add(count_u64);
-                    if bytes_sent > expected_file_size {
-                        tracing::warn!(
-                            store_path = store_path_for_log,
-                            bytes_sent,
-                            expected_file_size,
-                            "compressed NAR file grew past expected file_size while streaming"
-                        );
-                        return;
-                    }
-                    chunks_sent += 1;
-                    let msg = crate::proto::UploadNarRequest {
-                        payload: Some(crate::proto::upload_nar_request::Payload::Chunk(
-                            buf[..count].to_vec(),
-                        )),
-                    };
-                    if tx.send(msg).await.is_err() {
-                        return;
-                    }
-                },
-                Err(error) => {
-                    tracing::warn!(
-                        store_path = store_path_for_log,
-                        %error,
-                        "failed reading compressed NAR while streaming upload"
-                    );
-                    return;
-                },
-            }
-        }
-    });
-
-    let mut request = tonic::Request::new(ReceiverStream { receiver: rx });
+    let (tx, receiver) = tokio::sync::mpsc::channel(UPLOAD_CHANNEL_BUFFER);
+    let feeder = tokio::spawn(feed_nar(
+        first,
+        chunk,
+        info.store_path.clone(),
+        file,
+        compressed.file_size,
+        tx,
+        shutdown.clone(),
+    ));
+    let mut request = tonic::Request::new(ReceiverStream { receiver });
     request.set_timeout(timeout);
-    let mut rpc_client = client.clone();
     let outcome = tokio::select! {
         biased;
         () = shutdown.cancelled() => Err("cancelled by worker shutdown".to_owned()),
-        response = rpc_client.upload_nar(request) => {
+        response = call(request) => {
             response
                 .map(tonic::Response::into_inner)
-                .map_err(|status| format!("UploadNar: {status}"))
+                .map_err(|status| format!("{}: upload: {status}", info.store_path))
         },
     };
     feeder.abort();
@@ -1544,62 +1775,38 @@ async fn upload_single_nar(
 }
 
 pub async fn push_closure(
-    client: &crate::agent::Client,
-    cache_name: &str,
-    job_id: i64,
-    lease_id: i64,
+    target: Target<'_>,
     invocation: &NixInvocation,
     env: &[(String, String)],
     tmp_dir: &std::path::Path,
     closure: &[LocalPathInfo],
-    upstream: &Upstream,
+    timeout: std::time::Duration,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<PushSummary, String> {
     assert!(closure.len() <= CACHE_PUSH_CLOSURE_PATHS_MAX);
-    let mut summary = PushSummary {
-        root_paths: 0,
-        closure_paths: closure.len(),
-        upstream_paths: upstream.paths.len(),
-        upstream_bytes: upstream.bytes,
-        missing_paths: 0,
-        uploaded: 0,
-        already_present: 0,
-        bytes_uploaded: 0,
-    };
-    if closure.is_empty() {
-        return Ok(summary);
-    }
-
-    let deadline = tokio::time::Instant::now() + CACHE_PUSH_TOTAL_TIMEOUT;
+    let mut summary = PushSummary { closure_paths: closure.len(), ..PushSummary::default() };
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut missing_set = std::collections::BTreeSet::new();
-    let ours: Vec<&LocalPathInfo> =
-        closure.iter().filter(|entry| !upstream.paths.contains(&entry.store_path)).collect();
-    for batch in ours.chunks(QUERY_MISSING_PATHS_BATCH_MAX) {
+    for batch in closure.chunks(QUERY_MISSING_PATHS_BATCH_MAX) {
         if shutdown.is_cancelled() {
             return Err("cancelled by worker shutdown".to_owned());
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
-            return Err("cache push deadline exceeded during QueryMissingPaths".to_owned());
+            return Err("cache push deadline exceeded while asking for missing paths".to_owned());
         }
         let batch_paths: std::collections::BTreeSet<&str> =
             batch.iter().map(|entry| entry.store_path.as_str()).collect();
-        let mut request = tonic::Request::new(crate::proto::QueryMissingPathsRequest {
-            cache: cache_name.to_owned(),
-            store_paths: batch.iter().map(|entry| entry.store_path.clone()).collect(),
-            job_id,
-            lease_id,
-        });
-        request.set_timeout(remaining.min(crate::agent::RPC_TIMEOUT));
-        let mut rpc_client = client.clone();
-        let response = tokio::select! {
+        let query = target.query_missing(
+            batch.iter().map(|entry| entry.store_path.clone()).collect(),
+            remaining.min(crate::agent::RPC_TIMEOUT),
+        );
+        let missing = tokio::select! {
             biased;
             () = shutdown.cancelled() => return Err("cancelled by worker shutdown".to_owned()),
-            res = rpc_client.query_missing_paths(request) => {
-                res.map_err(|status| format!("QueryMissingPaths: {status}"))?.into_inner()
-            },
+            missing = query => missing?,
         };
-        for path in response.missing_store_paths {
+        for path in missing {
             if batch_paths.contains(path.as_str()) {
                 missing_set.insert(path);
             }
@@ -1639,8 +1846,7 @@ pub async fn push_closure(
         let next_total_bytes = summary.bytes_uploaded.saturating_add(compressed.file_size);
         if next_total_bytes > CACHE_PUSH_BYTES_MAX {
             tracing::warn!(
-                cache = cache_name,
-                job_id,
+                cache = target.cache(),
                 bytes_uploaded = summary.bytes_uploaded,
                 next_file_size = compressed.file_size,
                 max_bytes = CACHE_PUSH_BYTES_MAX,
@@ -1653,101 +1859,113 @@ pub async fn push_closure(
         if remaining.is_zero() {
             return Err("cache push deadline exceeded".to_owned());
         }
-        let response = upload_single_nar(
-            client,
-            cache_name,
-            job_id,
-            lease_id,
-            info,
-            &compressed,
-            remaining.min(UPLOAD_SINGLE_NAR_TIMEOUT),
-            shutdown,
-        )
-        .await?;
+        let (uploaded, bytes_received) = target
+            .upload(info, &compressed, remaining.min(UPLOAD_SINGLE_NAR_TIMEOUT), shutdown)
+            .await?;
         drop(compressed);
 
-        match response.outcome {
-            Some(crate::proto::upload_nar_response::Outcome::Created(())) => {
-                summary.uploaded += 1;
-            },
-            Some(crate::proto::upload_nar_response::Outcome::AlreadyPresent(())) => {
-                summary.already_present += 1;
-            },
-            None => {
-                return Err(format!(
-                    "{}: server returned UploadNarResponse without outcome",
-                    info.store_path
-                ));
-            },
+        match uploaded {
+            Uploaded::Created => summary.uploaded += 1,
+            Uploaded::AlreadyPresent => summary.already_present += 1,
         }
-        summary.bytes_uploaded = summary.bytes_uploaded.saturating_add(response.bytes_received);
+        summary.bytes_uploaded = summary.bytes_uploaded.saturating_add(bytes_received);
     }
 
     Ok(summary)
 }
 
-pub async fn push_job_outputs(
-    client: &crate::agent::Client,
-    cache_name: &str,
-    job_id: i64,
-    lease_id: i64,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Built {
+    pub outputs: Outputs,
+    pub closure: Vec<LocalPathInfo>,
+}
+
+pub async fn find_built(
     source: &std::path::Path,
-    tmp_dir: &std::path::Path,
     command: &[String],
     env: &[(String, String)],
     nix_system: crate::NixSystem,
+    limits: Limits,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<Built, String> {
+    let outputs =
+        discover_output_paths(source, command, env, nix_system, limits.discovery, shutdown).await?;
+    let closure = query_closure_info(
+        &outputs.invocation,
+        source,
+        env,
+        &outputs.roots,
+        limits.path_info,
+        shutdown,
+    )
+    .await?;
+    Ok(Built { outputs, closure })
+}
+
+pub async fn push_job_outputs(
+    target: Target<'_>,
+    tmp_dir: &std::path::Path,
+    env: &[(String, String)],
+    built: Built,
     upstream_keys: UpstreamKeys,
+    machines: crate::machines::Machines,
     logs: &crate::upload::Sender,
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> Result<PushSummary, String> {
     let started = tokio::time::Instant::now();
-    let (invocation, root_paths) =
-        discover_output_paths(source, command, env, nix_system, shutdown).await?;
-    if root_paths.is_empty() {
-        tracing::debug!(
-            cache = cache_name,
-            job_id,
-            "no built Nix store outputs discovered to push"
-        );
+    let cache = target.cache();
+    let Built { outputs, closure } = built;
+    if outputs.roots.is_empty() {
+        tracing::debug!(cache, "no built Nix store outputs discovered to push");
         return Ok(PushSummary::default());
     }
-    let closure = query_closure_info(&invocation, source, env, &root_paths, shutdown).await?;
-    let (closure, upstream) = tokio::task::spawn_blocking(move || {
-        let upstream = Upstream::of(&closure, &upstream_keys);
-        (closure, upstream)
+    let closure_paths = closure.len();
+    let (ours, upstream, from_machines) = tokio::task::spawn_blocking(move || {
+        let (upstream, rest): (Vec<_>, Vec<_>) =
+            closure.into_iter().partition(|info| upstream_keys.signed(info));
+        let (from_machines, ours): (Vec<_>, Vec<_>) =
+            rest.into_iter().partition(|info| machines.builder(info).is_some());
+        (ours, upstream, from_machines)
     })
     .await
-    .map_err(|error| format!("checking upstream signatures: {error}"))?;
-    if !upstream.paths.is_empty() {
+    .map_err(|error| format!("checking the signatures of the closure: {error}"))?;
+    let upstream_bytes =
+        upstream.iter().fold(0_u64, |total, info| total.saturating_add(info.nar_size));
+    if !upstream.is_empty() {
         logs.system(&format!(
-            "left {} of {} closure paths ({} bytes unpacked) to the upstream caches that sign them",
-            upstream.paths.len(),
-            closure.len(),
-            upstream.bytes
+            "left {} of {closure_paths} closure paths ({upstream_bytes} bytes unpacked) to the \
+             upstream caches that sign them",
+            upstream.len(),
+        ))
+        .await;
+    }
+    if !from_machines.is_empty() {
+        logs.system(&format!(
+            "kept {} of {closure_paths} closure paths out of cache `{cache}`, because a machine \
+             built them",
+            from_machines.len(),
         ))
         .await;
     }
     let mut summary = push_closure(
-        client,
-        cache_name,
-        job_id,
-        lease_id,
-        &invocation,
+        target,
+        &outputs.invocation,
         env,
         tmp_dir,
-        &closure,
-        &upstream,
+        &ours,
+        CACHE_PUSH_TOTAL_TIMEOUT,
         shutdown,
     )
     .await?;
-    summary.root_paths = root_paths.len();
+    summary.root_paths = outputs.roots.len();
+    summary.closure_paths = closure_paths;
     tracing::info!(
-        cache = cache_name,
-        job_id,
+        cache,
         root_paths = summary.root_paths,
-        closure_paths = summary.closure_paths,
-        upstream_paths = summary.upstream_paths,
-        upstream_bytes = summary.upstream_bytes,
+        closure_paths,
+        upstream_paths = upstream.len(),
+        upstream_bytes,
+        machine_paths = from_machines.len(),
         missing_paths = summary.missing_paths,
         uploaded = summary.uploaded,
         already_present = summary.already_present,
@@ -1896,9 +2114,10 @@ mod tests {
             let json = json.replace("SIGNATURE", signature);
             crate::cache_push::parse_path_info_json(json.as_bytes()).unwrap()
         };
-        let left = |closure: &[crate::cache_push::LocalPathInfo], keys| {
-            let upstream = crate::cache_push::Upstream::of(closure, &keys);
-            (upstream.paths.len(), upstream.bytes)
+        let left = |closure: &[crate::cache_push::LocalPathInfo],
+                    keys: crate::cache_push::UpstreamKeys| {
+            let signed = closure.iter().filter(|info| keys.signed(info));
+            signed.fold((0, 0), |(count, bytes), info| (count + 1, bytes + info.nar_size))
         };
         let signed = closure(signature);
         assert_eq!(left(&signed, keys(&[nixos])), (1, 2_083_096));
@@ -2036,21 +2255,31 @@ mod tests {
             store_uri.clone(),
             ".#default".to_owned(),
         ];
-        let (invocation, roots) = crate::cache_push::discover_output_paths(
+        let limits = crate::cache_push::Limits::JOB;
+        let crate::cache_push::Outputs { invocation, roots, absent } =
+            crate::cache_push::discover_output_paths(
+                &work_dir,
+                &command,
+                &env,
+                crate::NixSystem::X86_64Linux,
+                limits.discovery,
+                &shutdown,
+            )
+            .await
+            .unwrap();
+        assert_eq!(roots, vec![root_path]);
+        assert_eq!(absent, Vec::<String>::new());
+
+        let closure = crate::cache_push::query_closure_info(
+            &invocation,
             &work_dir,
-            &command,
             &env,
-            crate::NixSystem::X86_64Linux,
+            &roots,
+            limits.path_info,
             &shutdown,
         )
         .await
         .unwrap();
-        assert_eq!(roots, vec![root_path]);
-
-        let closure =
-            crate::cache_push::query_closure_info(&invocation, &work_dir, &env, &roots, &shutdown)
-                .await
-                .unwrap();
         assert_eq!(closure.len(), 2);
         assert_eq!(closure[0].store_path, leaf_path);
         assert_eq!(closure[0].references, Vec::<String>::new());
