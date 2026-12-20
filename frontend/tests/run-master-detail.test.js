@@ -198,6 +198,37 @@ describe("run-job-selection helpers", () => {
     );
   });
 
+  it("filters jobs with tokenized search and reconciles selection", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "test/x86_64-linux/dev", state: "failed" }),
+      makeJob({ id: "2", name: "test/aarch64-darwin/dev", state: "succeeded" }),
+      makeJob({ id: "3", name: "build/aarch64-darwin/release", state: "failed" }),
+      makeJob({ id: "4", name: "lint", state: "succeeded" }),
+    ];
+
+    assert.deepEqual(jobSelection.tokenizeJobQuery("  AARCH64   Dev "), ["aarch64", "dev"]);
+    assert.deepEqual(jobSelection.tokenizeJobQuery("   "), []);
+
+    assert.deepEqual(
+      jobSelection.filterJobs(jobs, "all", "aarch64-darwin").map((job) => job.id),
+      ["2", "3"],
+    );
+    assert.deepEqual(
+      jobSelection.filterJobs(jobs, "all", "TEST  dev").map((job) => job.id),
+      ["1", "2"],
+    );
+    assert.deepEqual(
+      jobSelection.filterJobs(jobs, "failed", "aarch64").map((job) => job.id),
+      ["3"],
+    );
+    assert.deepEqual(jobSelection.filterJobs(jobs, "all", "nonexistent"), []);
+
+    assert.equal(jobSelection.reconcileSelectedJobId(jobs, "1", "all", "aarch64"), "3");
+    assert.equal(jobSelection.reconcileSelectedJobId(jobs, "2", "all", "aarch64"), "2");
+    assert.equal(jobSelection.reconcileSelectedJobId(jobs, "1", "failed", "aarch64"), "3");
+    assert.equal(jobSelection.reconcileSelectedJobId(jobs, "2", "all", "nonexistent"), "2");
+  });
+
   it("resolves popstate and hashchange locations without clobbering on #main-content", () => {
     const jobs = [
       makeJob({ id: "1", name: "fmt", state: "succeeded" }),
@@ -421,6 +452,104 @@ describe("run detail master-detail SSR layout", () => {
     assert.match(body, /<h2\b[^>]*>\s*test-integration\s*<\/h2>/);
     assert.match(body, /aria-label="log of test-integration"/);
     assert.match(body, /Failed \(0\)/);
+    assert.doesNotMatch(body, /data-matrix-group=/);
+    assert.match(body, /aria-label="Search jobs by name or matrix axis"/);
+  });
+
+  it("groups matrix families in sidebar and expands failing families by default", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "test/x86_64-linux/dev", state: "failed", exitCode: 101 }),
+      makeJob({ id: "2", name: "test/aarch64-darwin/dev", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "3", name: "build/x86_64-linux", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "4", name: "build/aarch64-darwin", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "5", name: "lint", state: "succeeded", exitCode: 0 }),
+    ];
+
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #240",
+          run: sampleRun,
+          jobs,
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          mcpActions: [],
+          mutations: [],
+          fuzzSummaries: {},
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /data-matrix-group="test"/);
+    assert.match(body, /data-matrix-group="build"/);
+    assert.match(body, /1\/2 failed/);
+    assert.match(body, /2 passed/);
+    assert.match(body, /id="desktop-group-test"/);
+    assert.doesNotMatch(body, /id="desktop-group-build"/);
+    assert.match(body, /x86_64-linux\/dev/);
+  });
+
+  it("auto-expands the matrix family owning initialJobId deep link", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "test/x86_64-linux/dev", state: "failed", exitCode: 101 }),
+      makeJob({ id: "2", name: "test/aarch64-darwin/dev", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "3", name: "build/x86_64-linux", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "4", name: "build/aarch64-darwin", state: "succeeded", exitCode: 0 }),
+    ];
+
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          initialJobId: "4",
+          pageTitle: "Run #240",
+          run: sampleRun,
+          jobs,
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          mcpActions: [],
+          mutations: [],
+          fuzzSummaries: {},
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /id="desktop-group-test"/);
+    assert.match(body, /id="desktop-group-build"/);
+  });
+
+  it("groups failing jobs by family in the summary banner when more than six jobs fail", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "test/linux/dev", state: "failed", exitCode: 101 }),
+      makeJob({ id: "2", name: "test/linux/release", state: "failed", exitCode: 101 }),
+      makeJob({ id: "3", name: "test/darwin/dev", state: "failed", exitCode: 101 }),
+      makeJob({ id: "4", name: "test/darwin/release", state: "failed", exitCode: 101 }),
+      makeJob({ id: "5", name: "build/linux", state: "failed", exitCode: 1 }),
+      makeJob({ id: "6", name: "build/darwin", state: "failed", exitCode: 1 }),
+      makeJob({ id: "7", name: "lint", state: "failed", exitCode: 2 }),
+    ];
+
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #240",
+          run: sampleRun,
+          jobs,
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          mcpActions: [],
+          mutations: [],
+          fuzzSummaries: {},
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /7 failing jobs/);
+    assert.match(body, /data-failing-groups/);
+    assert.match(body, /4 failed/);
+    assert.match(body, /2 failed/);
   });
 
   it("collapses artifacts when failing jobs exist and shows selected job artifact badge", () => {

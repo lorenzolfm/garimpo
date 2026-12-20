@@ -1,21 +1,41 @@
 import type { StatusTone } from "$lib/components/ui";
 import { formatDuration } from "$lib/format";
 import { isFailingJobState } from "$lib/run-job-selection";
+import { groupJobsByMatrixPrefix, type MatrixGroupRollup } from "$lib/run-matrix-groups";
 import { isTerminalRun, stateTone, type JobView, type RunView } from "$lib/runs";
 
-type Segment = {
+export type WaterfallSegment = {
   leftPct: number;
   widthPct: number;
   label: string;
 };
 
-type WaterfallRow = {
+export type WaterfallRow = {
   job: JobView;
   tone: StatusTone;
   isError: boolean;
-  wait: Segment | null;
-  exec: Segment | null;
+  wait: WaterfallSegment | null;
+  exec: WaterfallSegment | null;
 };
+
+export type WaterfallGroupChild = {
+  readonly row: WaterfallRow;
+  readonly displayName: string;
+};
+
+export type WaterfallEntry =
+  | { readonly kind: "single"; readonly row: WaterfallRow }
+  | {
+      readonly kind: "group";
+      readonly family: string;
+      readonly children: readonly WaterfallGroupChild[];
+      readonly rollup: MatrixGroupRollup;
+      readonly tone: StatusTone;
+      readonly isError: boolean;
+      readonly wait: WaterfallSegment | null;
+      readonly exec: WaterfallSegment | null;
+      readonly spanLabel: string;
+    };
 
 export type JobTiming = {
   waitMs: number | null;
@@ -33,6 +53,7 @@ export type RunJobTimings = {
 export type WaterfallTimeline = {
   totalLabel: string;
   rows: WaterfallRow[];
+  entries: WaterfallEntry[];
 };
 
 type ComputedJobTiming = {
@@ -172,10 +193,10 @@ export function buildWaterfallTimeline(
   jobs: readonly JobView[],
   now: Date,
 ): WaterfallTimeline {
-  const { axisStart, totalMs, entries } = computeRunTimings(run, jobs, now);
+  const { axisStart, totalMs, entries: timings } = computeRunTimings(run, jobs, now);
   const spanMs = Math.max(1, totalMs);
 
-  function segment(start: number | null, end: number): Segment | null {
+  function segment(start: number | null, end: number): WaterfallSegment | null {
     if (start === null || end < start) return null;
     const durationMs = end - start;
     return {
@@ -185,12 +206,105 @@ export function buildWaterfallTimeline(
     };
   }
 
-  const rows = entries.map((entry) => ({
-    job: entry.job,
-    tone: stateTone(entry.job.state),
-    isError: isFailingJobState(entry.job.state),
-    wait: segment(entry.waitStart, entry.waitEnd),
-    exec: segment(entry.execStart, entry.execEnd),
-  }));
-  return { totalLabel: formatDuration(Math.floor(totalMs / 1000)), rows };
+  const rowBoundsById = new Map<
+    string,
+    {
+      row: WaterfallRow;
+      waitStart: number | null;
+      waitEnd: number | null;
+      execStart: number | null;
+      execEnd: number | null;
+    }
+  >();
+
+  const rows = timings.map((timing) => {
+    const wait = segment(timing.waitStart, timing.waitEnd);
+    const exec = segment(timing.execStart, timing.execEnd);
+    const row: WaterfallRow = {
+      job: timing.job,
+      tone: stateTone(timing.job.state),
+      isError: isFailingJobState(timing.job.state),
+      wait,
+      exec,
+    };
+    rowBoundsById.set(timing.job.id, {
+      row,
+      waitStart: wait !== null ? timing.waitStart : null,
+      waitEnd: wait !== null ? timing.waitEnd : null,
+      execStart: exec !== null ? timing.execStart : null,
+      execEnd: exec !== null ? timing.execEnd : null,
+    });
+    return row;
+  });
+
+  const entries: WaterfallEntry[] = groupJobsByMatrixPrefix(jobs).map((entry) => {
+    if (entry.kind === "single") {
+      const bounds = rowBoundsById.get(entry.job.id);
+      if (bounds === undefined) {
+        throw new Error(`Invariant violation: missing waterfall row for job ${entry.job.id}`);
+      }
+      return { kind: "single", row: bounds.row };
+    }
+
+    let minWaitStart: number | null = null;
+    let maxWaitEnd: number | null = null;
+    let minExecStart: number | null = null;
+    let maxExecEnd: number | null = null;
+
+    const children: WaterfallGroupChild[] = entry.items.map((item) => {
+      const bounds = rowBoundsById.get(item.job.id);
+      if (bounds === undefined) {
+        throw new Error(`Invariant violation: missing waterfall row for job ${item.job.id}`);
+      }
+      if (bounds.waitStart !== null && bounds.waitEnd !== null) {
+        minWaitStart =
+          minWaitStart === null ? bounds.waitStart : Math.min(minWaitStart, bounds.waitStart);
+        maxWaitEnd = maxWaitEnd === null ? bounds.waitEnd : Math.max(maxWaitEnd, bounds.waitEnd);
+      }
+      if (bounds.execStart !== null && bounds.execEnd !== null) {
+        minExecStart =
+          minExecStart === null ? bounds.execStart : Math.min(minExecStart, bounds.execStart);
+        maxExecEnd = maxExecEnd === null ? bounds.execEnd : Math.max(maxExecEnd, bounds.execEnd);
+      }
+      return { row: bounds.row, displayName: item.displayName };
+    });
+
+    const groupWaitEnd =
+      minWaitStart === null
+        ? null
+        : minExecStart !== null
+          ? Math.max(minWaitStart, minExecStart)
+          : maxWaitEnd;
+    const wait =
+      minWaitStart !== null && groupWaitEnd !== null ? segment(minWaitStart, groupWaitEnd) : null;
+    const exec =
+      minExecStart !== null && maxExecEnd !== null ? segment(minExecStart, maxExecEnd) : null;
+
+    const earliest =
+      minWaitStart !== null && minExecStart !== null
+        ? Math.min(minWaitStart, minExecStart)
+        : (minWaitStart ?? minExecStart);
+    const latest =
+      maxWaitEnd !== null && maxExecEnd !== null
+        ? Math.max(maxWaitEnd, maxExecEnd)
+        : (maxExecEnd ?? maxWaitEnd);
+    const spanLabel =
+      earliest !== null && latest !== null && latest >= earliest
+        ? formatDuration(Math.floor((latest - earliest) / 1000))
+        : "—";
+
+    return {
+      kind: "group",
+      family: entry.family,
+      children,
+      rollup: entry.rollup,
+      tone: entry.rollup.tone,
+      isError: entry.rollup.failedCount > 0,
+      wait,
+      exec,
+      spanLabel,
+    };
+  });
+
+  return { totalLabel: formatDuration(Math.floor(totalMs / 1000)), rows, entries };
 }

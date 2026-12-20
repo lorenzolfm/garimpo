@@ -124,23 +124,52 @@ export function resolveSelectedJob(
   return { job, index };
 }
 
-export function filterJobs(jobs: readonly JobView[], filter: JobListFilter): JobView[] {
+export function tokenizeJobQuery(query: string): string[] {
+  const trimmed = query.trim().toLowerCase();
+  if (trimmed.length === 0) {
+    return [];
+  }
+  return trimmed.split(/\s+/);
+}
+
+export function matchesJobQuery(job: JobView, query: string): boolean {
+  const tokens = tokenizeJobQuery(query);
+  if (tokens.length === 0) {
+    return true;
+  }
+  const haystack = job.name.toLowerCase();
+  return tokens.every((token) => haystack.includes(token));
+}
+
+export function filterJobs(jobs: readonly JobView[], filter: JobListFilter, query = ""): JobView[] {
+  let stateFiltered: JobView[];
   switch (filter) {
     case "all":
-      return [...jobs];
+      stateFiltered = [...jobs];
+      break;
     case "failed":
-      return jobs.filter((job) => isFailingJobState(job.state));
+      stateFiltered = jobs.filter((job) => isFailingJobState(job.state));
+      break;
     default:
       return assertNeverFilter(filter);
   }
+  const tokens = tokenizeJobQuery(query);
+  if (tokens.length === 0) {
+    return stateFiltered;
+  }
+  return stateFiltered.filter((job) => {
+    const haystack = job.name.toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  });
 }
 
 export function reconcileSelectedJobId(
   jobs: readonly JobView[],
   currentSelectedJobId: string | null,
   filter: JobListFilter,
+  query = "",
 ): string | null {
-  const visible = filterJobs(jobs, filter);
+  const visible = filterJobs(jobs, filter, query);
   if (jobs.length === 0) {
     return null;
   }
