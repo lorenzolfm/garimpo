@@ -12,6 +12,7 @@
   } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
+  import RunPipelineGraph from "$lib/components/RunPipelineGraph.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
   import TestReport from "$lib/components/TestReport.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
@@ -27,6 +28,9 @@
     HiddenInput,
     LiveRefreshControl,
     PageHeader,
+    SectionHeading,
+    SegmentedToggle,
+    type SegmentedToggleOption,
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
@@ -71,6 +75,7 @@
     type CopyFeedback,
     type StreamConnection,
   } from "$lib/run-detail-controls";
+  import { buildPipelineDag, defaultPipelineViewMode, type PipelineViewMode } from "$lib/run-dag";
   import { buildWaterfallTimeline } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
@@ -133,6 +138,7 @@
   let lineTarget = $state<LineTarget | null>(null);
   let logViewer = $state<LogViewerHandle | undefined>(undefined);
   let userSelectedJobId = $state<string | null>(null);
+  let userPipelineView = $state<PipelineViewMode | null>(null);
   let jobFilter = $state<JobListFilter>("all");
   let mobileJobsOpen = $state(false);
   let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
@@ -148,6 +154,14 @@
 
   const failedJob = $derived(failingJobs[0] ?? null);
   const timeline = $derived(buildWaterfallTimeline(run, jobs, now));
+  const viewOptions: readonly SegmentedToggleOption<PipelineViewMode>[] = [
+    { value: "graph", label: "Graph" },
+    { value: "timeline", label: "Timeline" },
+  ];
+  const pipelineDag = $derived(buildPipelineDag(jobs));
+  const pipelineView = $derived<PipelineViewMode>(
+    userPipelineView ?? defaultPipelineViewMode(jobs),
+  );
 
   const cargoTimingsByJob = $derived.by(() => {
     const byJob: Record<string, CargoTiming[]> = {};
@@ -266,6 +280,7 @@
       resetCopyFeedback();
       statusAnnouncement = "";
       userSelectedJobId = null;
+      userPipelineView = null;
       jobFilter = "all";
       mobileJobsOpen = false;
     };
@@ -562,7 +577,7 @@
     }
   }
 
-  async function jumpToJob(job: JobView, reason: "failure" | "waterfall" | "cache") {
+  async function jumpToJob(job: JobView, reason: "failure" | "pipeline" | "cache") {
     selectJob(job, { syncUrl: true, closeMobile: true, announce: false });
     statusAnnouncement =
       reason === "failure"
@@ -1081,15 +1096,75 @@
   {/if}
 
   {#if jobs.length > 0}
-    <RunWaterfall
-      {timeline}
-      {failedJob}
-      selectedJobId={selectedJobEntry?.job.id ?? null}
-      onJumpToJob={(job, reason) => void jumpToJob(job, reason)}
-      onAnnounce={(message) => {
-        statusAnnouncement = message;
-      }}
-    />
+    <SurfaceCard as="section" padding="sm" ariaLabelledby="run-pipeline-heading">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-3">
+          <SectionHeading
+            id="run-pipeline-heading"
+            title={`${pipelineView === "graph" ? "Pipeline" : "Job timeline"} (${jobs.length})`}
+          />
+          <SegmentedToggle
+            label="Pipeline view"
+            hideLabel
+            options={viewOptions}
+            value={pipelineView}
+            onchange={(mode) => {
+              userPipelineView = mode;
+            }}
+          />
+          <span class="font-mono text-xs text-fg-muted">span {timeline.totalLabel}</span>
+          {#if pipelineView === "timeline"}
+            <div class="flex flex-wrap items-center gap-3 font-mono text-xs text-fg-muted">
+              <span class="inline-flex items-center gap-1.5">
+                <span
+                  aria-hidden="true"
+                  class="inline-block h-2.5 w-4 rounded-xs bg-status-neutral-border"
+                ></span>
+                Queue wait
+              </span>
+              <span class="inline-flex items-center gap-1.5">
+                <span
+                  aria-hidden="true"
+                  class="inline-block h-2.5 w-4 rounded-xs bg-status-info-dot"
+                ></span>
+                Execution
+              </span>
+            </div>
+          {/if}
+        </div>
+        {#if failedJob !== null}
+          <Button
+            type="button"
+            variant="danger"
+            size="sm"
+            class="min-h-9"
+            onclick={() => void jumpToJob(failedJob, "failure")}
+          >
+            Jump to first failure
+          </Button>
+        {/if}
+      </div>
+      {#if pipelineView === "graph"}
+        <RunPipelineGraph
+          dag={pipelineDag}
+          selectedJobId={selectedJobEntry?.job.id ?? null}
+          {now}
+          onJumpToJob={(job) => void jumpToJob(job, "pipeline")}
+          onAnnounce={(message) => {
+            statusAnnouncement = message;
+          }}
+        />
+      {:else}
+        <RunWaterfall
+          {timeline}
+          selectedJobId={selectedJobEntry?.job.id ?? null}
+          onJumpToJob={(job) => void jumpToJob(job, "pipeline")}
+          onAnnounce={(message) => {
+            statusAnnouncement = message;
+          }}
+        />
+      {/if}
+    </SurfaceCard>
   {/if}
 
   {#if (data.stepArtifacts?.length ?? 0) > 0}
