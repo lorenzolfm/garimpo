@@ -226,4 +226,50 @@ describe("analysis panel", () => {
     assert.match(body, /The analyses didn't load/);
     assert.match(body, /garimpo didn't answer\./);
   });
+
+  it("renders probe prefill, query copy, Stitch-Loop hand-off, and project insights links", () => {
+    const body = panel(
+      {
+        analyses: [
+          analysis({
+            kind: proto.AnalysisKind.OBSERVE,
+            trigger: proto.AnalysisTrigger.MANUAL,
+            proposedProbes: [
+              proto.ProposedProbe.create({
+                publicId: "01900000-0000-7000-8000-0000000000d2",
+                name: "http-5xx-rate",
+                kind: observabilityProto.ProjectProbeKind.METRICS,
+                query: 'sum(rate(http_requests_total{status=~"5.."}[5m]))',
+                windowSeconds: 300,
+                severity: observabilityProto.ProjectProbeSeverity.WARNING,
+                rationale: "Catches sustained 5xx spikes.",
+                pointsEvaluated: 168,
+                pointsFired: 3,
+              }),
+            ],
+            insights: [
+              proto.AnalystInsight.create({
+                publicId: "01900000-0000-7000-8000-0000000000c2",
+                severity: observabilityProto.ProjectProbeSeverity.HIGH,
+                title: "Elevated 5xx on ingest worker",
+                summary: "Three 5-minute windows exceeded 6%.",
+                action: "Raise DB_POOL_MAX_CONNS from 16 to 32.",
+                evidence: [],
+              }),
+            ],
+          }),
+        ],
+      },
+      {
+        onLoadProbe: () => {},
+        onTrackInsight: () => {},
+      },
+    );
+    assert.match(body, /href="\/insights\?project=elo"/);
+    assert.match(body, /Project insights →/);
+    assert.match(body, /Load into probe editor/);
+    assert.match(body, /Copy query/);
+    assert.match(body, /Track in Stitch-Loop/);
+    assert.match(body, /View project insights →/);
+  });
 });
