@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button, StatusBadge } from "$lib/components/ui";
+  import { Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import {
     INSIGHT_STATES,
     annotationEncoding,
@@ -355,442 +355,444 @@
   </svg>
 {/snippet}
 
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<section
-  class="surface-card flex min-w-0 flex-col gap-3 rounded-card border border-border-default
-         p-4 wrap-anywhere"
-  aria-labelledby={headingId}
-  onkeydown={handleCardKeydown}
->
-  <div class="flex flex-wrap items-start justify-between gap-2">
-    <div>
-      <h3 id={headingId} class="text-sm font-semibold text-fg-primary">{title}</h3>
-      <p class="text-xs text-fg-secondary">{subtitle}</p>
-    </div>
+<SurfaceCard as="section" padding="sm" ariaLabelledby={headingId} class="min-w-0 wrap-anywhere">
+  <!-- svelte-ignore a11y_no_static_element_interactions -->
+  <div class="flex min-w-0 flex-col gap-3" onkeydown={handleCardKeydown}>
+    <div class="flex flex-wrap items-start justify-between gap-2">
+      <div>
+        <h3 id={headingId} class="text-sm font-semibold text-fg-primary">{title}</h3>
+        <p class="text-xs text-fg-secondary">{subtitle}</p>
+      </div>
 
-    <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-fg-secondary">
-      {#each series as item (item.key ?? item.label)}
-        {@const dash = seriesDashArray(item.dashPattern, item.dashed)}
-        <span class="inline-flex items-center gap-1.5">
-          <svg
-            aria-hidden="true"
-            focusable="false"
-            width="22"
-            height="12"
-            viewBox="0 0 22 12"
-            class="shrink-0"
-          >
-            <line
-              x1="1"
-              y1="6"
-              x2="21"
-              y2="6"
-              stroke={item.color}
-              stroke-width="2"
-              stroke-dasharray={dash}
-            />
-            <g transform="translate(6 1)" fill={item.color} stroke="#111318" stroke-width="1">
-              {@render markerGlyph(item.markerShape ?? "circle")}
-            </g>
-          </svg>
-          <span>{item.label}</span>
-        </span>
-      {/each}
-
-      {#each annotationStates as state (state)}
-        {@const encoding = annotationEncoding(state)}
-        <span class="inline-flex items-center gap-1.5 text-fg-muted">
-          <svg
-            aria-hidden="true"
-            focusable="false"
-            width="22"
-            height="10"
-            viewBox="0 0 22 10"
-            class="shrink-0"
-          >
-            <line
-              x1="1"
-              y1="5"
-              x2="21"
-              y2="5"
-              stroke={encoding.stroke}
-              stroke-width="1.5"
-              stroke-dasharray={encoding.dashArray}
-            />
-          </svg>
-          <span>{encoding.prefix} {encoding.label}</span>
-        </span>
-      {/each}
-
-      {#if dates.length > 0}
-        <Button
-          type="button"
-          variant="plain"
-          onclick={() => {
-            view = view.kind === "chart" ? { kind: "table" } : { kind: "chart", detailId: null };
-          }}
-          aria-expanded={view.kind === "table"}
-          aria-controls={view.kind === "table" ? tableId : undefined}
-          class={`min-h-6 min-w-12 rounded-control border px-2.5 py-1 font-mono text-[11px] ${
-            view.kind === "table"
-              ? "border-accent bg-accent/15 text-accent"
-              : "border-border-default bg-surface-elevated text-fg-secondary hover:text-fg-primary"
-          }`}
-        >
-          Table
-        </Button>
-      {/if}
-
-      {#if onTrack}
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          onclick={onTrack}
-          aria-label={`Track insight for ${title}`}
-          class="font-mono"
-        >
-          Track
-        </Button>
-      {/if}
-    </div>
-  </div>
-
-  <div class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
-
-  {#if view.kind === "table" && dates.length > 0}
-    <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users scroll the table here.) -->
-    <div
-      id={tableId}
-      role="region"
-      aria-labelledby={headingId}
-      tabindex="0"
-      class="max-h-64 overflow-auto rounded-lg border border-border-subtle bg-canvas/60"
-    >
-      <table class="w-full border-collapse text-left font-mono text-[11px] tabular-nums">
-        <caption class="sr-only">{title} daily values</caption>
-        <thead
-          class="sticky top-0 border-b border-border-subtle bg-surface-elevated text-fg-secondary"
-        >
-          <tr>
-            <th scope="col" class="px-3 py-2 font-medium">Date</th>
-            {#each series as item (item.key ?? item.label)}
-              <th scope="col" class="px-3 py-2 font-medium">{item.label}</th>
-            {/each}
-            <th scope="col" class="px-3 py-2 font-medium">Tracked change</th>
-          </tr>
-        </thead>
-        <tbody class="divide-y divide-border-subtle text-fg-primary">
-          {#each tableRows as row (row.date)}
-            <tr class="hover:bg-surface-elevated/60">
-              <th scope="row" class="whitespace-nowrap px-3 py-2 font-normal text-fg-secondary">
-                {row.date}
-              </th>
-              {#each row.values as formatted, idx (idx)}
-                <td class="whitespace-nowrap px-3 py-2">{formatted}</td>
-              {/each}
-              <td class="px-3 py-2">
-                {#if row.annotations.length === 0}
-                  <span class="text-fg-muted">—</span>
-                {:else}
-                  <div class="flex flex-wrap gap-1.5">
-                    {#each row.annotations as ann (ann.insightId)}
-                      {@const encoding = annotationEncoding(ann.state)}
-                      <span style={`color:${encoding.stroke}`}>
-                        {encoding.prefix}
-                        {ann.label}
-                        {encoding.label}
-                      </span>
-                    {/each}
-                  </div>
-                {/if}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
-  {:else if !hasData || dates.length === 0}
-    <div
-      class="flex h-36 items-center justify-center rounded-lg border border-dashed
-             border-border-subtle text-xs text-fg-muted"
-    >
-      No samples in this window yet.
-    </div>
-  {:else}
-    <div
-      class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border-subtle
-             bg-canvas/80 px-3 py-1.5 font-mono text-[11px] tabular-nums"
-      data-chart-readout
-    >
-      <span class={activeIndex !== null ? "font-medium text-accent" : "text-fg-secondary"}>
-        {readoutDate}
-      </span>
-      {#each series as item (item.key ?? item.label)}
-        <span class="text-fg-muted" aria-hidden="true">·</span>
-        <span class="text-fg-secondary">
-          {item.label}
-          <span style={`color:${item.color}`}>
-            {formatValue(item.values[effectiveIndex] ?? null)}
-          </span>
-        </span>
-      {/each}
-      {#each readoutAnnotations as ann (ann.insightId)}
-        {@const encoding = annotationEncoding(ann.state)}
-        <span class="text-fg-muted" aria-hidden="true">·</span>
-        <span style={`color:${encoding.stroke}`}>
-          {encoding.prefix}
-          {ann.label}
-          {encoding.label}
-        </span>
-      {/each}
-    </div>
-
-    <div class="flex flex-col gap-1.5">
-      {#if annotationLayout.items.length > 0}
-        <div
-          class={`relative ml-14 ${annotationLayout.rowCount > 1 ? "h-14" : "h-7"}`}
-          bind:clientWidth={railWidth}
-          data-annotation-rail
-        >
-          {#each annotationLayout.items as item (item.annotations[0].insightId)}
-            {@const anchor = item.annotations[0]}
-            {@const encoding = annotationEncoding(anchor.state)}
-            {@const extra = item.annotations.length - 1}
-            {@const isOpen = item === openAnnotation}
-            <div
-              class="absolute flex"
-              style:left={`${100 * item.leftRatio}%`}
-              style:width={`${100 * annotationLayout.widthRatio}%`}
-              style:top={`${item.row * 28}px`}
-              style:justify-content={item.leftRatio === 0
-                ? "start"
-                : item.leftRatio === 1 - annotationLayout.widthRatio
-                  ? "end"
-                  : "center"}
+      <div class="flex flex-wrap items-center gap-3 font-mono text-[11px] text-fg-secondary">
+        {#each series as item (item.key ?? item.label)}
+          {@const dash = seriesDashArray(item.dashPattern, item.dashed)}
+          <span class="inline-flex items-center gap-1.5">
+            <svg
+              aria-hidden="true"
+              focusable="false"
+              width="22"
+              height="12"
+              viewBox="0 0 22 12"
+              class="shrink-0"
             >
-              <Button
-                id={`${uid}-annotation-${anchor.insightId}`}
-                type="button"
-                variant="plain"
-                data-annotation={anchor.insightId}
-                aria-expanded={isOpen}
-                aria-controls={isOpen ? popoverId : undefined}
-                onclick={() => toggleAnnotation(item)}
-                style={`border-color:${encoding.stroke};color:${encoding.stroke}`}
-                class={`flex max-w-full min-h-6 min-w-6 items-center gap-1 rounded border
-                        bg-surface-elevated px-2 py-0.5 font-mono text-[11px] font-medium
-                        leading-none whitespace-nowrap ${
-                          isOpen ? "ring-2 ring-accent ring-offset-1 ring-offset-surface" : ""
-                        }`}
-              >
-                <span class="truncate">{encoding.prefix} {anchor.label}</span>
-                <span class="sr-only">({encoding.label})</span>
-                {#if extra > 0}<span>+{extra}</span>{/if}
-              </Button>
-            </div>
-          {/each}
-        </div>
-      {/if}
-
-      {#if openAnnotation !== null}
-        <div
-          id={popoverId}
-          role="region"
-          aria-label="Tracked insight details"
-          class="rounded-lg border border-border-strong bg-surface-elevated p-3 text-xs shadow-lg"
-        >
-          <div class="flex items-start justify-between gap-2">
-            <div class="space-y-2.5 flex-1">
-              {#each openAnnotation.annotations as ann (ann.insightId)}
-                <div class="space-y-1">
-                  <div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
-                    <StatusBadge
-                      tone={insightStateTone(ann.state)}
-                      label={insightStateLabel(ann.state)}
-                      size="sm"
-                      live={false}
-                    />
-                    <span class="font-semibold text-fg-primary">{ann.label}</span>
-                    <span class="text-fg-muted">{ann.date}</span>
-                  </div>
-                  <p class="font-medium text-fg-primary">{ann.title}</p>
-                  <div
-                    class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-fg-secondary"
-                  >
-                    <span>Before: <strong class="text-fg-primary">{ann.before}</strong></span>
-                    {#if ann.evaluation}
-                      <span
-                        >After: <strong class="text-fg-primary">{ann.evaluation.after}</strong
-                        ></span
-                      >
-
-                      <span
-                        >Delta: <strong class="text-fg-primary">{ann.evaluation.delta}</strong
-                        ></span
-                      >
-                    {/if}
-                  </div>
-                </div>
-              {/each}
-            </div>
-            <Button
-              type="button"
-              variant="plain"
-              onclick={closeDetails}
-              aria-label="Close insight details"
-              class="min-h-6 min-w-6 shrink-0 rounded-control border border-border-default
-                     bg-surface px-1.5 font-mono text-[11px] text-fg-secondary
-                     hover:text-fg-primary"
-            >
-              ×
-            </Button>
-          </div>
-        </div>
-      {/if}
-
-      <div class="flex h-44 items-stretch gap-2">
-        <div
-          class="relative w-12 shrink-0 select-none font-mono text-[11px] tabular-nums
-                 text-fg-muted"
-          aria-hidden="true"
-          data-y-axis
-        >
-          {#each yTicks as tick, idx (idx)}
-            <span
-              class="absolute right-0 -translate-y-1/2 whitespace-nowrap leading-none"
-              style={`top:${tickYPct(tick).toFixed(2)}%`}
-            >
-              {formatValue(tick)}
-            </span>
-          {/each}
-        </div>
-
-        <div class="relative flex-1 rounded-lg border border-border-subtle bg-canvas/60">
-          <svg
-            aria-hidden="true"
-            focusable="false"
-            viewBox={`0 0 ${PLOT_W} ${PLOT_H}`}
-            preserveAspectRatio="none"
-            class="block h-full w-full"
-          >
-            {#each yTicks as tick, idx (idx)}
-              {@const y = tickY(tick)}
               <line
-                x1="0"
-                x2={PLOT_W}
-                y1={y}
-                y2={y}
-                stroke="rgba(255,255,255,0.08)"
-                stroke-width="1"
-                vector-effect="non-scaling-stroke"
+                x1="1"
+                y1="6"
+                x2="21"
+                y2="6"
+                stroke={item.color}
+                stroke-width="2"
+                stroke-dasharray={dash}
               />
-            {/each}
+              <g transform="translate(6 1)" fill={item.color} stroke="#111318" stroke-width="1">
+                {@render markerGlyph(item.markerShape ?? "circle")}
+              </g>
+            </svg>
+            <span>{item.label}</span>
+          </span>
+        {/each}
 
-            {#each annotations as ann (ann.insightId)}
-              {@const x = ann.xRatio * PLOT_W}
-              {@const encoding = annotationEncoding(ann.state)}
+        {#each annotationStates as state (state)}
+          {@const encoding = annotationEncoding(state)}
+          <span class="inline-flex items-center gap-1.5 text-fg-muted">
+            <svg
+              aria-hidden="true"
+              focusable="false"
+              width="22"
+              height="10"
+              viewBox="0 0 22 10"
+              class="shrink-0"
+            >
               <line
-                data-annotation={ann.insightId}
-                x1={x}
-                x2={x}
-                y1="0"
-                y2={PLOT_H}
+                x1="1"
+                y1="5"
+                x2="21"
+                y2="5"
                 stroke={encoding.stroke}
                 stroke-width="1.5"
                 stroke-dasharray={encoding.dashArray}
-                opacity="0.65"
-                vector-effect="non-scaling-stroke"
               />
-            {/each}
+            </svg>
+            <span>{encoding.prefix} {encoding.label}</span>
+          </span>
+        {/each}
 
-            {#if activeIndex !== null}
-              {@const scrubX = indexXCoord(activeIndex)}
-              <line
-                x1={scrubX}
-                x2={scrubX}
-                y1="0"
-                y2={PLOT_H}
-                stroke="#f59e0b"
-                stroke-width="1.5"
-                vector-effect="non-scaling-stroke"
-              />
-            {/if}
-
-            {#each series as item (item.key ?? item.label)}
-              {@const d = buildLinePath(item.values, PLOT_W, INNER_H, yMax, 0, PAD_Y)}
-              {@const dash = seriesDashArray(item.dashPattern, item.dashed)}
-              {#if d}
-                <path
-                  {d}
-                  fill="none"
-                  stroke={item.color}
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-dasharray={dash}
-                  vector-effect="non-scaling-stroke"
-                />
-              {/if}
-            {/each}
-          </svg>
-
-          <div class="pointer-events-none absolute inset-0" aria-hidden="true">
-            {#each series as item (item.key ?? item.label)}
-              {#each staticMarkers(item.values) as marker (marker.index)}
-                {@render plotMarker(item, marker.index, marker.value, false)}
-              {/each}
-              {#if activeIndex !== null}
-                {@const value = item.values[activeIndex]}
-                {#if value !== null && Number.isFinite(value)}
-                  {@render plotMarker(item, activeIndex, value, true)}
-                {/if}
-              {/if}
-            {/each}
-          </div>
-
-          <div
-            role="slider"
-            tabindex="0"
-            aria-label={`${title} daily values`}
-            aria-valuemin={0}
-            aria-valuemax={Math.max(0, dates.length - 1)}
-            aria-valuenow={effectiveIndex}
-            aria-valuetext={sliderValueText}
-            onfocus={handleScrubFocus}
-            onkeydown={handleScrubKeydown}
-            onpointerdown={handlePointerDown}
-            onpointermove={handlePointerMove}
-            onpointerleave={handlePointerLeave}
-            class="absolute inset-0 cursor-crosshair touch-pan-y rounded-lg"
-            data-scrub-layer
-          ></div>
-        </div>
-      </div>
-
-      <div
-        class="@container relative ml-14 h-4 font-mono text-[11px] tabular-nums
-               text-fg-muted whitespace-nowrap select-none"
-        aria-hidden="true"
-        data-x-axis
-      >
-        {#each xAxisTicks as tick (tick.index)}
-          <span
-            style:left={`${indexXPct(tick.index)}%`}
-            class={`absolute ${tick.compactOnly ? "hidden @min-[20rem]:inline" : "inline"} ${
-              dates.length === 1
-                ? "-translate-x-1/2"
-                : tick.index === 0
-                  ? ""
-                  : tick.index === dates.length - 1
-                    ? "-translate-x-full"
-                    : "-translate-x-1/2"
-            } ${activeIndex === tick.index ? "font-medium text-accent" : ""}`}
+        {#if dates.length > 0}
+          <Button
+            type="button"
+            variant="plain"
+            onclick={() => {
+              view = view.kind === "chart" ? { kind: "table" } : { kind: "chart", detailId: null };
+            }}
+            aria-expanded={view.kind === "table"}
+            aria-controls={view.kind === "table" ? tableId : undefined}
+            class={[
+              "inline-flex min-h-9 min-w-12 items-center justify-center rounded-control border",
+              "px-3 py-1.5 font-mono text-[11px]",
+              view.kind === "table"
+                ? "border-accent bg-accent/15 text-accent"
+                : [
+                    "border-border-default bg-surface-elevated",
+                    "text-fg-secondary hover:text-fg-primary",
+                  ],
+            ]}
           >
-            {tick.label}
+            Table
+          </Button>
+        {/if}
+
+        {#if onTrack}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            onclick={onTrack}
+            aria-label={`Track insight for ${title}`}
+            class="min-h-9 font-mono"
+          >
+            Track
+          </Button>
+        {/if}
+      </div>
+    </div>
+
+    <div class="sr-only" aria-live="polite" aria-atomic="true">{liveAnnouncement}</div>
+
+    {#if view.kind === "table" && dates.length > 0}
+      <!-- svelte-ignore a11y_no_noninteractive_tabindex (Keyboard users scroll the table here.) -->
+      <div
+        id={tableId}
+        role="region"
+        aria-labelledby={headingId}
+        tabindex="0"
+        class="max-h-64 overflow-auto rounded-lg border border-border-subtle bg-canvas/60"
+      >
+        <table class="w-full border-collapse text-left font-mono text-[11px] tabular-nums">
+          <caption class="sr-only">{title} daily values</caption>
+          <thead
+            class="sticky top-0 border-b border-border-subtle bg-surface-elevated text-fg-secondary"
+          >
+            <tr>
+              <th scope="col" class="px-3 py-2 font-medium">Date</th>
+              {#each series as item (item.key ?? item.label)}
+                <th scope="col" class="px-3 py-2 font-medium">{item.label}</th>
+              {/each}
+              <th scope="col" class="px-3 py-2 font-medium">Tracked change</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-border-subtle text-fg-primary">
+            {#each tableRows as row (row.date)}
+              <tr class="hover:bg-surface-elevated/60">
+                <th scope="row" class="whitespace-nowrap px-3 py-2 font-normal text-fg-secondary">
+                  {row.date}
+                </th>
+                {#each row.values as formatted, idx (idx)}
+                  <td class="whitespace-nowrap px-3 py-2">{formatted}</td>
+                {/each}
+                <td class="px-3 py-2">
+                  {#if row.annotations.length === 0}
+                    <span class="text-fg-muted">—</span>
+                  {:else}
+                    <div class="flex flex-wrap gap-1.5">
+                      {#each row.annotations as ann (ann.insightId)}
+                        {@const encoding = annotationEncoding(ann.state)}
+                        <span style={`color:${encoding.stroke}`}>
+                          {encoding.prefix}
+                          {ann.label}
+                          {encoding.label}
+                        </span>
+                      {/each}
+                    </div>
+                  {/if}
+                </td>
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
+    {:else if !hasData || dates.length === 0}
+      <div
+        class="flex h-36 items-center justify-center rounded-lg border border-dashed
+             border-border-subtle text-xs text-fg-muted"
+      >
+        No samples in this window yet.
+      </div>
+    {:else}
+      <div
+        class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md border border-border-subtle
+             bg-canvas/80 px-3 py-1.5 font-mono text-[11px] tabular-nums"
+        data-chart-readout
+      >
+        <span class={activeIndex !== null ? "font-medium text-accent" : "text-fg-secondary"}>
+          {readoutDate}
+        </span>
+        {#each series as item (item.key ?? item.label)}
+          <span class="text-fg-muted" aria-hidden="true">·</span>
+          <span class="text-fg-secondary">
+            {item.label}
+            <span style={`color:${item.color}`}>
+              {formatValue(item.values[effectiveIndex] ?? null)}
+            </span>
+          </span>
+        {/each}
+        {#each readoutAnnotations as ann (ann.insightId)}
+          {@const encoding = annotationEncoding(ann.state)}
+          <span class="text-fg-muted" aria-hidden="true">·</span>
+          <span style={`color:${encoding.stroke}`}>
+            {encoding.prefix}
+            {ann.label}
+            {encoding.label}
           </span>
         {/each}
       </div>
-    </div>
-  {/if}
-</section>
+
+      <div class="flex flex-col gap-1.5">
+        {#if annotationLayout.items.length > 0}
+          <div
+            class={`relative ml-14 ${annotationLayout.rowCount > 1 ? "h-20" : "h-10"}`}
+            bind:clientWidth={railWidth}
+            data-annotation-rail
+          >
+            {#each annotationLayout.items as item (item.annotations[0].insightId)}
+              {@const anchor = item.annotations[0]}
+              {@const encoding = annotationEncoding(anchor.state)}
+              {@const extra = item.annotations.length - 1}
+              {@const isOpen = item === openAnnotation}
+              <div
+                class="absolute flex"
+                style:left={`${100 * item.leftRatio}%`}
+                style:width={`${100 * annotationLayout.widthRatio}%`}
+                style:top={`${item.row * 40}px`}
+                style:justify-content={item.leftRatio === 0
+                  ? "start"
+                  : item.leftRatio === 1 - annotationLayout.widthRatio
+                    ? "end"
+                    : "center"}
+              >
+                <Button
+                  id={`${uid}-annotation-${anchor.insightId}`}
+                  type="button"
+                  variant="plain"
+                  data-annotation={anchor.insightId}
+                  aria-expanded={isOpen}
+                  aria-controls={isOpen ? popoverId : undefined}
+                  onclick={() => toggleAnnotation(item)}
+                  style={`border-color:${encoding.stroke};color:${encoding.stroke}`}
+                  class={`flex max-w-full min-h-9 min-w-9 items-center gap-1 rounded border
+                        bg-surface-elevated px-2.5 py-1 font-mono text-[11px] font-medium
+                        leading-none whitespace-nowrap ${
+                          isOpen ? "ring-2 ring-accent ring-offset-1 ring-offset-surface" : ""
+                        }`}
+                >
+                  <span class="truncate">{encoding.prefix} {anchor.label}</span>
+                  <span class="sr-only">({encoding.label})</span>
+                  {#if extra > 0}<span>+{extra}</span>{/if}
+                </Button>
+              </div>
+            {/each}
+          </div>
+        {/if}
+
+        {#if openAnnotation !== null}
+          <div
+            id={popoverId}
+            role="region"
+            aria-label="Tracked insight details"
+            class="rounded-lg border border-border-strong bg-surface-elevated p-3 text-xs shadow-lg"
+          >
+            <div class="flex items-start justify-between gap-2">
+              <div class="space-y-2.5 flex-1">
+                {#each openAnnotation.annotations as ann (ann.insightId)}
+                  <div class="space-y-1">
+                    <div class="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                      <StatusBadge
+                        tone={insightStateTone(ann.state)}
+                        label={insightStateLabel(ann.state)}
+                        size="sm"
+                        live={false}
+                      />
+                      <span class="font-semibold text-fg-primary">{ann.label}</span>
+                      <span class="text-fg-muted">{ann.date}</span>
+                    </div>
+                    <p class="font-medium text-fg-primary">{ann.title}</p>
+                    <div
+                      class="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] text-fg-secondary"
+                    >
+                      <span>Before: <strong class="text-fg-primary">{ann.before}</strong></span>
+                      {#if ann.evaluation}
+                        <span
+                          >After: <strong class="text-fg-primary">{ann.evaluation.after}</strong
+                          ></span
+                        >
+
+                        <span
+                          >Delta: <strong class="text-fg-primary">{ann.evaluation.delta}</strong
+                          ></span
+                        >
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              </div>
+              <Button
+                type="button"
+                variant="plain"
+                onclick={closeDetails}
+                aria-label="Close insight details"
+                class="inline-flex min-h-9 min-w-9 shrink-0 items-center justify-center
+                     rounded-control border border-border-default bg-surface px-2 font-mono
+                     text-xs text-fg-secondary hover:text-fg-primary"
+              >
+                ×
+              </Button>
+            </div>
+          </div>
+        {/if}
+
+        <div class="flex h-44 items-stretch gap-2">
+          <div
+            class="relative w-12 shrink-0 select-none font-mono text-[11px] tabular-nums
+                 text-fg-muted"
+            aria-hidden="true"
+            data-y-axis
+          >
+            {#each yTicks as tick, idx (idx)}
+              <span
+                class="absolute right-0 -translate-y-1/2 whitespace-nowrap leading-none"
+                style={`top:${tickYPct(tick).toFixed(2)}%`}
+              >
+                {formatValue(tick)}
+              </span>
+            {/each}
+          </div>
+
+          <div class="relative flex-1 rounded-lg border border-border-subtle bg-canvas/60">
+            <svg
+              aria-hidden="true"
+              focusable="false"
+              viewBox={`0 0 ${PLOT_W} ${PLOT_H}`}
+              preserveAspectRatio="none"
+              class="block h-full w-full"
+            >
+              {#each yTicks as tick, idx (idx)}
+                {@const y = tickY(tick)}
+                <line
+                  x1="0"
+                  x2={PLOT_W}
+                  y1={y}
+                  y2={y}
+                  stroke="rgba(255,255,255,0.08)"
+                  stroke-width="1"
+                  vector-effect="non-scaling-stroke"
+                />
+              {/each}
+
+              {#each annotations as ann (ann.insightId)}
+                {@const x = ann.xRatio * PLOT_W}
+                {@const encoding = annotationEncoding(ann.state)}
+                <line
+                  data-annotation={ann.insightId}
+                  x1={x}
+                  x2={x}
+                  y1="0"
+                  y2={PLOT_H}
+                  stroke={encoding.stroke}
+                  stroke-width="1.5"
+                  stroke-dasharray={encoding.dashArray}
+                  opacity="0.65"
+                  vector-effect="non-scaling-stroke"
+                />
+              {/each}
+
+              {#if activeIndex !== null}
+                {@const scrubX = indexXCoord(activeIndex)}
+                <line
+                  x1={scrubX}
+                  x2={scrubX}
+                  y1="0"
+                  y2={PLOT_H}
+                  stroke="#f59e0b"
+                  stroke-width="1.5"
+                  vector-effect="non-scaling-stroke"
+                />
+              {/if}
+
+              {#each series as item (item.key ?? item.label)}
+                {@const d = buildLinePath(item.values, PLOT_W, INNER_H, yMax, 0, PAD_Y)}
+                {@const dash = seriesDashArray(item.dashPattern, item.dashed)}
+                {#if d}
+                  <path
+                    {d}
+                    fill="none"
+                    stroke={item.color}
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-dasharray={dash}
+                    vector-effect="non-scaling-stroke"
+                  />
+                {/if}
+              {/each}
+            </svg>
+
+            <div class="pointer-events-none absolute inset-0" aria-hidden="true">
+              {#each series as item (item.key ?? item.label)}
+                {#each staticMarkers(item.values) as marker (marker.index)}
+                  {@render plotMarker(item, marker.index, marker.value, false)}
+                {/each}
+                {#if activeIndex !== null}
+                  {@const value = item.values[activeIndex]}
+                  {#if value !== null && Number.isFinite(value)}
+                    {@render plotMarker(item, activeIndex, value, true)}
+                  {/if}
+                {/if}
+              {/each}
+            </div>
+
+            <div
+              role="slider"
+              tabindex="0"
+              aria-label={`${title} daily values`}
+              aria-valuemin={0}
+              aria-valuemax={Math.max(0, dates.length - 1)}
+              aria-valuenow={effectiveIndex}
+              aria-valuetext={sliderValueText}
+              onfocus={handleScrubFocus}
+              onkeydown={handleScrubKeydown}
+              onpointerdown={handlePointerDown}
+              onpointermove={handlePointerMove}
+              onpointerleave={handlePointerLeave}
+              class="absolute inset-0 cursor-crosshair touch-pan-y rounded-lg"
+              data-scrub-layer
+            ></div>
+          </div>
+        </div>
+
+        <div
+          class="@container relative ml-14 h-4 font-mono text-[11px] tabular-nums
+               text-fg-muted whitespace-nowrap select-none"
+          aria-hidden="true"
+          data-x-axis
+        >
+          {#each xAxisTicks as tick (tick.index)}
+            <span
+              style:left={`${indexXPct(tick.index)}%`}
+              class={`absolute ${tick.compactOnly ? "hidden @min-[20rem]:inline" : "inline"} ${
+                dates.length === 1
+                  ? "-translate-x-1/2"
+                  : tick.index === 0
+                    ? ""
+                    : tick.index === dates.length - 1
+                      ? "-translate-x-full"
+                      : "-translate-x-1/2"
+              } ${activeIndex === tick.index ? "font-medium text-accent" : ""}`}
+            >
+              {tick.label}
+            </span>
+          {/each}
+        </div>
+      </div>
+    {/if}
+  </div>
+</SurfaceCard>
