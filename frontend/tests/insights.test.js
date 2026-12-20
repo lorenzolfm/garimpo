@@ -806,6 +806,31 @@ it("shows affected projects, weekly cost and recurrence history on a fleet card"
   assert.doesNotMatch(expired.body, /data-action="dismiss"/);
 });
 
+it("shows when and why a filed card was resolved, next to its follow-up result", () => {
+  const filed = {
+    ...sampleInsights()[0],
+    state: "open",
+    githubIssueNumber: 12,
+    resolvedAt: "2026-12-20T07:00:00.000Z",
+    resolvedReason: "Recent runs no longer confirm this suggestion.",
+  };
+  const open = render(insightCard, { props: { insight: filed } });
+  assert.match(open.body, /Resolved/);
+  assert.doesNotMatch(open.body, /Issue filed/);
+  assert.match(
+    open.body,
+    /Resolved on 20 Dec 2026\. Recent runs no longer confirm this suggestion\./,
+  );
+
+  const tracking = { ...filed, state: "tracking", trackingStartedAt: "2026-12-20T06:00:00.000Z" };
+  assert.match(render(insightCard, { props: { insight: tracking } }).body, /Resolved · Tracking/);
+
+  const listed = { ...filed, resolvedAt: undefined, resolvedReason: undefined };
+  const current = render(insightCard, { props: { insight: listed } });
+  assert.match(current.body, /Issue filed/);
+  assert.doesNotMatch(current.body, /Resolved/);
+});
+
 it("marks a card without recent runs and dates the number it was raised on", () => {
   const insight = {
     ...sampleInsights()[0],

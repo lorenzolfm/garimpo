@@ -1095,6 +1095,8 @@ diesel::table! {
         expiry_reason -> Nullable<NonEmptyText>,
         previous_insight_id -> Nullable<Int8>,
         recheck_note -> Nullable<NonEmptyText>,
+        resolved_at -> Nullable<Timestamptz>,
+        resolved_reason -> Nullable<NonEmptyText>,
     }
 }
 

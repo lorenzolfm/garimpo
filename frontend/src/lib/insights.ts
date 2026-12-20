@@ -70,6 +70,8 @@ export type StitchInsightView = {
   expiryReason?: string;
   previousInsightId?: string;
   recheckNote?: string;
+  resolvedAt?: string;
+  resolvedReason?: string;
   chosenOption: string | null;
   baselineValue: number;
   baselineWindowStart: string | null;
@@ -358,6 +360,23 @@ export function stitchStageLabel(stage: StitchStage): string {
     case "dismissed":
       return "Dismissed";
   }
+}
+
+export function insightStatus(insight: StitchInsightView): { label: string; tone: StatusTone } {
+  const stage = stitchStage(insight);
+  if (insight.resolvedReason !== undefined) {
+    const outcome = stage === "issue_filed" ? "" : ` · ${stitchStageLabel(stage)}`;
+    return { label: `Resolved${outcome}`, tone: "ok" };
+  }
+  if (insight.expiryReason !== undefined) return { label: "Expired", tone: "neutral" };
+  return { label: stitchStageLabel(stage), tone: stitchStageTone(stage) };
+}
+
+export function formatResolution(insight: StitchInsightView): string | null {
+  if (insight.resolvedReason === undefined) return null;
+  const at = new Date(insight.resolvedAt ?? "");
+  if (Number.isNaN(at.getTime())) return insight.resolvedReason;
+  return `Resolved on ${PERIOD_DAY.format(at)}. ${insight.resolvedReason}`;
 }
 
 export function stitchStageTone(stage: StitchStage): StatusTone {

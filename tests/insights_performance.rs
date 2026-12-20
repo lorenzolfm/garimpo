@@ -2070,6 +2070,250 @@ async fn sweep_follows_a_check_that_became_slow_and_expires_it_once_it_is_fast_a
 }
 
 #[tokio::test]
+async fn sweep_resolves_a_filed_card_once_its_problem_is_gone() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, _) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let sweep = async |at: time::OffsetDateTime| {
+        *clock.lock().unwrap() = at;
+        database::within(
+            database::Budget::of(1),
+            features::insights::suggest::sweep_all_projects(
+                &pool,
+                features::insights::BaselineDays::DEFAULT,
+            ),
+        )
+        .await
+        .unwrap();
+    };
+    let list = async |history| {
+        database::within(
+            database::Budget::of(1),
+            features::insights::list_insights_filtered(
+                &pool,
+                None,
+                None,
+                history,
+                None,
+                database::queries::insights::LIST_LIMIT_MAX_NZ,
+            ),
+        )
+        .await
+        .unwrap()
+    };
+    let record = async |since: time::OffsetDateTime, runs: i64, seconds: i32| {
+        for run in 0..runs {
+            let jobs = [("image", "not_built", 0, seconds), ("lint", "not_built", 0, 10)];
+            let at = since + time::Duration::hours(run);
+            seed_run_with_jobs(&client, project_id, at, &jobs).await;
+        }
+    };
+    let hours = |count| now + time::Duration::hours(count);
+
+    record(hours(-20), 20, 600).await;
+    sweep(now).await;
+    let card = list(false).await.remove(0);
+    let opener = RecordingIssueOpener {
+        opened: std::sync::Mutex::new(Vec::new()),
+        next_number: std::sync::atomic::AtomicI32::new(700),
+    };
+    let filed = database::within(
+        database::Budget::of(2),
+        features::insights::handoff_insight_to_github(&pool, Some(&opener), card.id, None),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(filed, features::insights::HandoffInsightOutcome::Filed { .. }));
+    record(now, 3, 60).await;
+    sweep(hours(3)).await;
+    assert_eq!(list(false).await[0].resolution, None);
+
+    record(hours(3), 10, 60).await;
+    sweep(hours(13)).await;
+    assert_eq!(list(false).await, []);
+    let resolved = list(true).await.remove(0);
+    let resolution = resolved.resolution.clone().unwrap();
+    assert_eq!(resolved.id, card.id);
+    assert_eq!(resolution.at, hours(13));
+    let focused = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights_filtered(
+            &pool,
+            None,
+            None,
+            false,
+            Some(card.id),
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(focused, [resolved]);
+    assert!(resolution.reason.contains("clearly faster"));
+    sweep(hours(14)).await;
+    assert_eq!(list(true).await[0].resolution.as_ref(), Some(&resolution));
+
+    let closed = database::queries::insights::start_tracking_insight;
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| closed(connection, card.id, hours(14)).await),
+    )
+    .await
+    .unwrap();
+    assert_eq!(list(false).await, []);
+    assert_eq!(list(true).await[0].resolution.as_ref(), Some(&resolution));
+
+    record(hours(14), 10, 600).await;
+    sweep(hours(24)).await;
+    let back = list(false).await;
+    assert_eq!(back.iter().map(|card| card.id).collect::<Vec<_>>(), [card.id]);
+    assert_eq!(back[0].resolution, None);
+    assert_eq!(back[0].lifecycle.state(), database::types::insights::InsightState::Tracking);
+
+    record(hours(24), 13, 60).await;
+    sweep(hours(37)).await;
+    assert_eq!(list(false).await, []);
+    let again = list(true).await.remove(0);
+    assert_eq!(again.resolution.unwrap().at, hours(37));
+    assert_eq!(again.lifecycle.state(), database::types::insights::InsightState::Tracking);
+    close.close();
+}
+
+#[tokio::test]
+async fn a_resolved_card_the_last_release_dismissed_stays_readable() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::new(std::sync::Mutex::new(now)));
+    let pool = db.pool();
+    let (project_id, _) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    client
+        .execute(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             resolved_at, resolved_reason, created_at, updated_at) \
+             VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'image', 'Faster image', \
+             'Split it', '{}', '[]', 0.5, 0, 600, now() - interval '7 days', now(), 20, 0.1, 7, \
+             5, 12, 'open', now(), 'Gone.', now(), now())",
+            &[&*project_id],
+        )
+        .await
+        .unwrap();
+    client.execute("UPDATE insights SET state = 'dismissed'", &[]).await.unwrap();
+    let history = database::within(
+        database::Budget::of(1),
+        features::insights::list_insights_filtered(
+            &pool,
+            None,
+            None,
+            true,
+            None,
+            database::queries::insights::LIST_LIMIT_MAX_NZ,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].resolution, None);
+    assert_eq!(history[0].lifecycle.state(), database::types::insights::InsightState::Dismissed);
+    close.close();
+}
+
+#[tokio::test]
+async fn a_manual_card_leaves_the_list_once_it_improved_and_returns_when_it_got_worse() {
+    let test_db = database::testing::test_database().await;
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(now));
+    let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+    let pool = db.pool();
+    let (project_id, _) = seed_project_and_worker(&pool).await;
+    let (client, conn) =
+        tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let closed_at = now - time::Duration::days(8);
+    let closed_at = f64::from(u32::try_from(closed_at.unix_timestamp()).unwrap());
+    let card = client
+        .query_one(
+            "INSERT INTO insights (public_id, project_id, signal_kind, metric, scope_kind, \
+             scope_value, title, action, evidence_json, options_json, confidence, rank_score, \
+             baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, \
+             threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, state, \
+             tracking_started_at, created_at, updated_at) \
+             VALUES (uuidv7(), $1, 'ci', 'job_duration_p95', 'check', 'image', 'Faster image', \
+             'Split it', '{}', '[]', 0.5, 0, 600, to_timestamp($2) - interval '7 days', \
+             to_timestamp($2), 20, 0.1, 7, 5, 12, 'tracking', to_timestamp($2), \
+             to_timestamp($2), to_timestamp($2)) RETURNING id",
+            &[&*project_id, &closed_at],
+        )
+        .await
+        .unwrap()
+        .get::<_, i64>(0);
+    let jobs = |seconds| [("image", "not_built", 0, seconds)];
+    for hour in 0..10 {
+        let at = now - time::Duration::days(2) + time::Duration::hours(hour);
+        seed_run_with_jobs(&client, project_id, at, &jobs(60)).await;
+    }
+    let reflect = async |at: time::OffsetDateTime| {
+        *clock.lock().unwrap() = at;
+        database::within(database::Budget::of(2), features::insights::reflect_once(&pool, None))
+            .await
+            .unwrap();
+        let listed = database::within(
+            database::Budget::of(1),
+            features::insights::list_insights(
+                &pool,
+                Some(project_id),
+                database::queries::insights::LIST_LIMIT_MAX_NZ,
+            ),
+        )
+        .await
+        .unwrap();
+        let performance = database::within(
+            database::Budget::of(1),
+            features::performance::get_project_performance(
+                &pool,
+                project_id,
+                features::performance::PerformanceWindowDays::DEFAULT,
+            ),
+        )
+        .await
+        .unwrap();
+        let features::performance::GetProjectPerformanceOutcome::Found(performance) = performance
+        else {
+            panic!("project missing");
+        };
+        assert_eq!(performance.insights.len(), 1);
+        (listed, performance.insights[0].clone())
+    };
+
+    let (listed, improved) = reflect(now).await;
+    assert_eq!(listed, []);
+    assert_eq!(*improved.id, card);
+    assert_eq!(improved.lifecycle.state(), database::types::insights::InsightState::Improved);
+    assert!(improved.resolution.unwrap().reason.contains("the metric improved"));
+
+    for hour in 0..10 {
+        let at = now + time::Duration::days(6) + time::Duration::hours(hour);
+        seed_run_with_jobs(&client, project_id, at, &jobs(1_200)).await;
+    }
+    let (listed, worse) = reflect(now + time::Duration::days(8)).await;
+    assert_eq!(listed, [worse]);
+    assert_eq!(listed[0].lifecycle.state(), database::types::insights::InsightState::Worse);
+    assert_eq!(listed[0].resolution, None);
+    close.close();
+}
+
+#[tokio::test]
 async fn sweep_ranks_queues_checks_and_shared_builds_by_how_much_later_runs_finish() {
     const APP: &str = "/nix/store/r7j1fasksn9h27h1gjzhma8q4sxnmkhv-app-tested-0.1.0.drv";
     let test_db = database::testing::test_database().await;
@@ -3248,7 +3492,7 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
             &pool,
             Some(project_id),
             Some(database::types::insights::InsightSignalKind::Mutation),
-            false,
+            true,
             None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
         ),
@@ -3571,7 +3815,7 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
             &pool,
             Some(project_id),
             Some(database::types::insights::InsightSignalKind::Mutation),
-            false,
+            true,
             None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
         ),
