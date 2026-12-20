@@ -178,6 +178,9 @@ in
       local nix=()
       files nix '*.nix'
       if [ "''${#nix[@]}" -eq 0 ]; then
+        if ${pkgs.lib.boolToString frontendOnly}; then
+          return 0
+        fi
         echo "dev lint: no .nix files found" >&2
         return 1
       fi
@@ -373,7 +376,15 @@ in
     }
 
     ast_grep() {
-      ast-grep test --config sgconfig.yml
+      if ${pkgs.lib.boolToString frontendOnly}; then
+        local rust=()
+        files rust '*.rs'
+        if [ "''${#rust[@]}" -eq 0 ]; then
+          return 0
+        fi
+      else
+        ast-grep test --config sgconfig.yml
+      fi
       ast-grep scan --config sgconfig.yml
     }
 
@@ -525,21 +536,21 @@ in
       return 1
     }
 
-    if ${pkgs.lib.boolToString frontendOnly}; then
-      rule comments comments
-    elif ! "$compare_only"; then
+    if ! "$compare_only"; then
       rule nix nix_files
-      rule shellcheck shellcheck_scripts
-      rule actionlint actionlint_workflows
-      rule proto proto
       rule modules modules
-      rule layers layers
       rule clippy-configs clippy_configs
       rule ast-grep ast_grep
-      rule comment-tests ast-grep test --config ${commentsConfig} --custom-languages allow
       rule comments comments
       rule doctests doctests
-      rule migrations migrations
+      if ! ${pkgs.lib.boolToString frontendOnly}; then
+        rule shellcheck shellcheck_scripts
+        rule actionlint actionlint_workflows
+        rule proto proto
+        rule layers layers
+        rule comment-tests ast-grep test --config ${commentsConfig} --custom-languages allow
+        rule migrations migrations
+      fi
     fi
     if [ -n "$against" ]; then
       rule breaking breaking

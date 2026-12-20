@@ -116,8 +116,8 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   derivations are the same in another commit that has no `frontend/`). It is a step and not a
   flake check because it evaluates the flake from a second tree that it writes to the store, which
   `nix flake check --no-build` can't do
-- `lint` and `lintFrontend` together run `dev lint --without-base`. The frontend has its own
-  comment and file type check so that changing it leaves the Rust lint cached.
+- `lint` and `lintFrontend` together run `dev lint --without-base`. Repository-wide rules
+  also check frontend files separately so web edits leave the Rust lint cached.
 - The `lint-base` step runs only the protocol and migration comparisons, with
   `dev lint --compare-only "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"`. The base is a PR's
   target or the previous tip on a push. Without a base, the step exits successfully.

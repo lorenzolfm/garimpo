@@ -30,5 +30,13 @@ let
 in
 {
   lint = check "garimpo-lint" false (fileset.difference root (fileset.maybeMissing frontend));
-  lintFrontend = check "garimpo-lint-frontend" true frontend;
+  lintFrontend = check "garimpo-lint-frontend" true (
+    fileset.unions [
+      frontend
+      (root + "/.gitignore")
+      (root + "/clippy.toml")
+      (root + "/sgconfig.yml")
+      (root + "/.config/ast-grep/rules")
+    ]
+  );
 }
