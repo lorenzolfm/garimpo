@@ -13,6 +13,10 @@ pub const NIX_REFERENCES_COUNT_MAX: usize = 4_096;
 pub const NIX_SIGNATURES_COUNT_MAX: usize = 64;
 pub const NIX_SIGNATURE_SIZE_MAX: usize = 512;
 pub const NIX_CA_SIZE_MAX: usize = 256;
+pub const NIX_UPSTREAM_KEYS_COUNT_MAX: usize = 8;
+pub const NIX_PUBLIC_KEY_NAME_SIZE_MAX: usize = 128;
+pub const NIXOS_PUBLIC_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
+pub const NIX_PUBLIC_KEY_BASE64_LEN: usize = 44;
 pub const ED25519_PUBLIC_KEY_BYTES: usize = 32;
 pub const NIX_CACHE_PRIORITY_DEFAULT: i32 = 40;
 
@@ -300,6 +304,22 @@ fn is_signature_text(text: &str) -> bool {
         return false;
     }
     text.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
+}
+
+fn is_public_key_text(text: &str) -> bool {
+    let Some((name, key)) = text.split_once(':') else {
+        return false;
+    };
+    let Some((last, body)) = key.strip_suffix('=').and_then(|key| key.as_bytes().split_last())
+    else {
+        return false;
+    };
+    !name.is_empty()
+        && name.len() <= NIX_PUBLIC_KEY_NAME_SIZE_MAX
+        && name.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
+        && key.len() == NIX_PUBLIC_KEY_BASE64_LEN
+        && body.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
+        && b"AEIMQUYcgkosw048".contains(last)
 }
 
 fn is_ca_text(text: &str) -> bool {
@@ -854,6 +874,120 @@ impl
             parsed.push(sig);
         }
         Ok(Self(parsed))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NixPublicKey(String);
+
+impl NixPublicKey {
+    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+        let text = text.into();
+        if !is_public_key_text(&text) {
+            return Err(NixCacheValueError(
+                "public key must be <name>:<base64 Ed25519 key>, with a printable name of at \
+                 most 128 bytes",
+            ));
+        }
+        Ok(Self(text))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        let Some((name, _)) = self.0.split_once(':') else {
+            unreachable!("a parsed public key has a name")
+        };
+        name
+    }
+}
+
+impl std::fmt::Display for NixPublicKey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>)]
+pub struct NixUpstreamKeys(Vec<NixPublicKey>);
+
+impl NixUpstreamKeys {
+    #[must_use]
+    pub fn nixos() -> Self {
+        Self::parse([NIXOS_PUBLIC_KEY])
+            .unwrap_or_else(|_| unreachable!("the key of cache.nixos.org is valid"))
+    }
+
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self(Vec::new())
+    }
+
+    pub fn parse<Item: Into<String>>(
+        items: impl IntoIterator<Item = Item>,
+    ) -> Result<Self, NixCacheValueError> {
+        let mut parsed: Vec<NixPublicKey> = Vec::new();
+        for item in items {
+            if parsed.len() == NIX_UPSTREAM_KEYS_COUNT_MAX {
+                return Err(NixCacheValueError("at most 8 upstream keys are allowed"));
+            }
+            let key = NixPublicKey::parse(item)?;
+            if parsed.iter().any(|known| known.name() == key.name()) {
+                return Err(NixCacheValueError("upstream keys must have distinct names"));
+            }
+            parsed.push(key);
+        }
+        assert!(parsed.len() <= NIX_UPSTREAM_KEYS_COUNT_MAX);
+        Ok(Self(parsed))
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[NixPublicKey] {
+        &self.0
+    }
+}
+
+impl
+    diesel::serialize::ToSql<
+        diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+        diesel::pg::Pg,
+    > for NixUpstreamKeys
+{
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        let items: Vec<Option<&str>> = self.0.iter().map(|key| Some(key.as_str())).collect();
+        diesel::serialize::ToSql::<
+            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+            diesel::pg::Pg,
+        >::to_sql(&items, &mut out.reborrow())
+    }
+}
+
+impl
+    diesel::deserialize::FromSql<
+        diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+        diesel::pg::Pg,
+    > for NixUpstreamKeys
+{
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let items: Vec<Option<String>> = diesel::deserialize::FromSql::<
+            diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+            diesel::pg::Pg,
+        >::from_sql(bytes)?;
+        let items: Vec<String> = items
+            .into_iter()
+            .collect::<Option<_>>()
+            .ok_or("an upstream_public_keys array containing NULL")?;
+        Ok(Self::parse(items).map_err(|error| format!("an upstream_public_keys array: {error}"))?)
     }
 }
 

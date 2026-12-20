@@ -36,6 +36,9 @@ commands:
                           import Nix store path closure(s) into a local binary cache
   admin cache public-key <cache>
                           print the Nix signing public key (<cache>:<base64>)
+  admin cache upstream <cache> [--none | <public-key>...]
+                          print or replace the keys of the upstream caches whose
+                          signed paths workers do not upload
   sentinel sweep [--act] [--bodies]
                           run one Sentinel sweep against Grafana and GitHub
   --version               print garimpo version
@@ -104,8 +107,17 @@ pub(crate) enum InsightCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CacheCommand {
-    Import { cache: database::types::nix_cache::NixCacheName, paths: Vec<String> },
-    PublicKey { cache: database::types::nix_cache::NixCacheName },
+    Import {
+        cache: database::types::nix_cache::NixCacheName,
+        paths: Vec<String>,
+    },
+    PublicKey {
+        cache: database::types::nix_cache::NixCacheName,
+    },
+    Upstream {
+        cache: database::types::nix_cache::NixCacheName,
+        replace: Option<database::types::nix_cache::NixUpstreamKeys>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -926,6 +938,40 @@ fn parse_cache_public_key(args: &[&str]) -> Result<CacheCommand, UsageError> {
     Ok(CacheCommand::PublicKey { cache })
 }
 
+fn parse_cache_upstream(args: &[&str]) -> Result<CacheCommand, UsageError> {
+    let [raw_cache, keys @ ..] = args else {
+        return Err(UsageError::InvalidCacheArgs(
+            "usage: admin cache upstream <cache> [--none | <public-key>...]",
+        ));
+    };
+    let cache = database::types::nix_cache::NixCacheName::parse(*raw_cache).map_err(|_| {
+        UsageError::InvalidCacheArgs(
+            "invalid cache name: use lowercase alphanumeric words joined by '.', '_' or '-' \
+             (at most 64 bytes)",
+        )
+    })?;
+    let replace = match keys {
+        [] => None,
+        ["--none"] => Some(database::types::nix_cache::NixUpstreamKeys::empty()),
+        keys => {
+            Some(database::types::nix_cache::NixUpstreamKeys::parse(keys.iter().copied()).map_err(
+                |_| {
+                    UsageError::InvalidCacheArgs(
+                        "upstream keys must be at most 8 <name>:<base64 Ed25519 key> with \
+                         distinct names",
+                    )
+                },
+            )?)
+        },
+    };
+    if let Some(keys) = &replace
+        && keys.as_slice().iter().any(|key| key.name() == cache.as_str())
+    {
+        return Err(UsageError::InvalidCacheArgs("a cache cannot be its own upstream"));
+    }
+    Ok(CacheCommand::Upstream { cache, replace })
+}
+
 fn parse_sentinel_sweep(args: &[&str]) -> Result<garimpo::sentinel::sweep::Options, UsageError> {
     let mut options = garimpo::sentinel::sweep::Options::default();
     for &flag in args {
@@ -993,6 +1039,9 @@ impl Command {
             },
             ["admin", "cache", "public-key", rest @ ..] => {
                 Ok(Self::Admin(AdminCommand::Cache(parse_cache_public_key(rest)?)))
+            },
+            ["admin", "cache", "upstream", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::Cache(parse_cache_upstream(rest)?)))
             },
             ["admin", "cache", _, ..] => Err(UsageError::UnknownCacheSubcommand),
             ["admin", subcommand, rest @ ..] => {
@@ -2186,6 +2235,27 @@ async fn run_admin_cache(
                 },
                 features::nix_cache::PublicKeyOutcome::NotFound => {
                     Err(format!("admin cache public-key: cache '{cache}' does not exist"))
+                },
+            }
+        },
+        CacheCommand::Upstream { cache, replace } => {
+            let outcome = database::within(database::Budget::of(1), async {
+                match replace {
+                    Some(keys) => features::nix_cache::set_upstream_keys(&pool, &cache, keys).await,
+                    None => features::nix_cache::get_upstream_keys(&pool, &cache).await,
+                }
+            })
+            .await
+            .map_err(|error| format!("admin cache upstream: {error}"))?;
+            match outcome {
+                features::nix_cache::UpstreamKeysOutcome::Found(keys) => keys
+                    .as_slice()
+                    .iter()
+                    .try_for_each(|key| writeln!(out, "{key}"))
+                    .and_then(|()| out.flush())
+                    .map_err(|error| format!("admin cache upstream: {error}")),
+                features::nix_cache::UpstreamKeysOutcome::NotFound => {
+                    Err(format!("admin cache upstream: cache '{cache}' does not exist"))
                 },
             }
         },
@@ -3479,6 +3549,27 @@ mod tests {
                 crate::commands::CacheCommand::PublicKey { cache: "main".parse().unwrap() }
             )))
         );
+
+        let key = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
+        let upstream = |args: &[&str]| match parse(args) {
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Cache(
+                crate::commands::CacheCommand::Upstream { cache, replace },
+            ))) => {
+                assert_eq!(cache.as_str(), "main");
+                replace.map(|keys| keys.as_slice().iter().map(ToString::to_string).collect())
+            },
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(upstream(&["admin", "cache", "upstream", "main"]), None);
+        assert_eq!(
+            upstream(&["admin", "cache", "upstream", "main", "--none"]),
+            Some(Vec::<String>::new())
+        );
+        assert_eq!(
+            upstream(&["admin", "cache", "upstream", "main", key]),
+            Some(vec![key.to_owned()])
+        );
+        let own = key.replace("cache.nixos.org-1", "main");
         for bad in [
             &["admin", "cache"][..],
             &["admin", "cache", "unknown"][..],
@@ -3489,6 +3580,12 @@ mod tests {
             &["admin", "cache", "public-key"][..],
             &["admin", "cache", "public-key", "main", "extra"][..],
             &["admin", "cache", "public-key", "BadCache"][..],
+            &["admin", "cache", "upstream"][..],
+            &["admin", "cache", "upstream", "BadCache"][..],
+            &["admin", "cache", "upstream", "main", "--none", key][..],
+            &["admin", "cache", "upstream", "main", key, key][..],
+            &["admin", "cache", "upstream", "main", &key[..key.len() - 1]][..],
+            &["admin", "cache", "upstream", "main", &own][..],
         ] {
             let error = parse(bad).unwrap_err();
             assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");

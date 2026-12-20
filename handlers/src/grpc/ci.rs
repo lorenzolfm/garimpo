@@ -1484,8 +1484,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         } else {
                             None
                         };
-                    let cache_substituter = if let (Some(origin), Some(name)) =
-                        (&self.state.cache_url, &project.cache_name)
+                    let cache = if let Some(name) = &project.cache_name
+                        && (self.state.cache_url.is_some() || cache_push_name.is_some())
                     {
                         match features::nix_cache::ensure_cache(
                             &self.state.database,
@@ -1494,23 +1494,37 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         )
                         .await
                         {
-                            Ok(cache) => Some(crate::proto::CacheSubstituter {
-                                url: format!("{origin}/cache/{name}"),
-                                public_key: features::nix_cache::format_public_key(
-                                    name,
-                                    &cache.signing_public_key,
-                                ),
-                            }),
+                            Ok(cache) => Some(cache),
                             Err(error) => {
-                                tracing::warn!(%error, "could not prepare the Nix substituter");
+                                tracing::warn!(%error, "could not prepare the Nix cache");
                                 None
                             },
                         }
                     } else {
                         None
                     };
+                    let cache_substituter =
+                        self.state.cache_url.as_ref().zip(cache.as_ref()).map(|(origin, cache)| {
+                            crate::proto::CacheSubstituter {
+                                url: format!("{origin}/cache/{}", cache.name),
+                                public_key: features::nix_cache::format_public_key(
+                                    &cache.name,
+                                    &cache.signing_public_key,
+                                ),
+                            }
+                        });
+                    let cache_upstream_public_keys =
+                        cache.filter(|_| cache_push_name.is_some()).map_or_default(|cache| {
+                            cache
+                                .upstream_keys()
+                                .as_slice()
+                                .iter()
+                                .map(|key| key.as_str().to_owned())
+                                .collect()
+                        });
                     Some(crate::proto::LeasedJobAssignment {
                         cache_substituter,
+                        cache_upstream_public_keys,
                         cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
                         log_positions: true,
                         job: Some(proto_job(&leased.job)),
@@ -5393,5 +5407,45 @@ mod tests {
         assert_eq!(mapped_clean, super::proto_project(&listed.project, Some(true)));
         assert_eq!(mapped_clean.config_sync_error, None);
         assert_eq!(mapped_clean.config_sync_error_at, None);
+    }
+
+    #[test]
+    fn proto_job_maps_skipped_lifecycle_to_skipped_state() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let finished_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_042).unwrap();
+        let name = database::types::JobName::try_from("integration-tests".to_owned()).unwrap();
+        let depends_on =
+            database::types::ci::JobDependencies::parse(vec!["build".to_owned()], &name).unwrap();
+        let job = database::queries::ci_runs::JobRecord {
+            id: database::types::JobId::try_from(11).unwrap(),
+            public_id: "01900000-0000-7000-8000-000000000011"
+                .parse::<database::types::Uuidv7>()
+                .unwrap(),
+            run_id: database::types::RunId::try_from(7).unwrap(),
+            name,
+            kind: database::types::JobKind::Step,
+            depends_on,
+            required_arch: database::types::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({})).unwrap(),
+            lifecycle: database::queries::ci_runs::JobLifecycle::Skipped {
+                reason: database::queries::ci_runs::SkipReason::Condition,
+                finished_at,
+            },
+            attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: finished_at,
+        };
+
+        let mapped = super::proto_job(&job);
+        assert_eq!(mapped.state, i32::from(crate::proto::JobState::Skipped));
+        assert_eq!(mapped.finished_at, Some(crate::grpc::timestamp(finished_at)));
+        assert_eq!(mapped.started_at, None);
+        assert_eq!(mapped.worker_id, None);
+        assert_eq!(mapped.exit_code, None);
+        assert_eq!(mapped.depends_on, ["build"]);
+        assert_eq!(mapped.summary_markdown.as_deref(), Some("The step condition did not match."));
     }
 }

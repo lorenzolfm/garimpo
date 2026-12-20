@@ -35,5 +35,6 @@ migrations = [
   "2026-12-19-143000-0000_analyst_runner",
   "2026-12-19-230000-0000_job_paths_skip",
   "2026-12-19-233000-0000_insight_resolution",
-  "2026-12-20-000000-0000_control_plane_admin_permissions",
+  "2026-12-20-010000-0000_nix_cache_upstreams",
+  "2026-12-20-020000-0000_control_plane_admin_permissions",
 ]
