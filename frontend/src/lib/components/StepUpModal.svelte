@@ -42,8 +42,9 @@
   import { permissionLabel } from "$lib/labels";
   import { shortRpcName } from "$lib/permissions";
   import {
-    passkeyAvailability,
-    usableStepUpMethod,
+    isMethodEnabled,
+    resolveStepUp,
+    type PasskeyEnrollment,
     type StepUpMethod,
     type WebAuthnSupport,
   } from "$lib/step-up";
@@ -57,7 +58,7 @@
     summaryItems?: StepUpSummaryItem[];
     confirmLabel: string;
     confirmTone?: "primary" | "danger";
-    hasPasskeys: boolean | null;
+    passkeyEnrollment: PasskeyEnrollment;
     totpEnabled: boolean;
     initialMethod?: StepUpMethod;
     onConfirm: (stepUp: StepUpPayload) => Promise<void>;
@@ -71,7 +72,7 @@
     summaryItems = [],
     confirmLabel,
     confirmTone = "primary",
-    hasPasskeys,
+    passkeyEnrollment,
     totpEnabled,
     initialMethod = "passkey",
     onConfirm,
@@ -98,8 +99,9 @@
   let wasOpen = false;
   let previouslyFocused: HTMLElement | null = null;
 
-  const availability = $derived(passkeyAvailability(webauthnSupport, hasPasskeys));
-  const method = $derived(usableStepUpMethod(chosenMethod ?? initialMethod, availability));
+  const resolution = $derived(
+    resolveStepUp(webauthnSupport, passkeyEnrollment, totpEnabled, chosenMethod ?? initialMethod),
+  );
   const secondFactorKind = $derived<"none" | "totp" | "recovery">(
     totpEnabled ? selectedSecondFactor : "none",
   );
@@ -155,6 +157,9 @@
   }
 
   function handleMethodChange(nextMethod: StepUpMethod) {
+    if (!isMethodEnabled(resolution, nextMethod)) {
+      return;
+    }
     chosenMethod = nextMethod;
     if (nextMethod === "passkey") {
       clearSecrets();
@@ -168,31 +173,44 @@
     if (submitting) {
       return;
     }
+    const active = resolution;
+    if (active.kind !== "ready") {
+      return;
+    }
 
     errorMessage = null;
     requiredPermission = null;
 
-    if (method === "password") {
+    const activeSecondFactor = secondFactorKind;
+    if (active.method === "password") {
+      if (!active.passwordEnabled) {
+        throw new Error("Invariant violation: password step-up submitted while disabled");
+      }
       if (!password) {
         errorMessage = "Enter your current password to continue.";
         return;
       }
-      if (secondFactorKind !== "none" && !secondFactorCode.trim()) {
+      if (activeSecondFactor !== "none" && !secondFactorCode.trim()) {
         errorMessage =
-          secondFactorKind === "totp"
+          activeSecondFactor === "totp"
             ? "Enter your 6-digit TOTP code to continue."
             : "Enter a recovery code to continue.";
         return;
       }
+    } else if (!active.passkeyEnabled) {
+      throw new Error("Invariant violation: passkey step-up submitted while disabled");
     }
 
     submitting = true;
     try {
       let stepUp: StepUpPayload;
-      if (method === "passkey") {
+      if (active.method === "passkey") {
         const assertion = await getStepUpAssertion();
         stepUp = { kind: "passkey", assertion };
-      } else if (secondFactorKind === "none") {
+      } else if (activeSecondFactor === "none") {
+        if (totpEnabled || passkeyEnrollment === "registered") {
+          throw new Error("Invariant violation: password-only proof built when forbidden");
+        }
         stepUp = {
           kind: "password",
           password,
@@ -202,7 +220,7 @@
         stepUp = {
           kind: "password",
           password,
-          secondFactorKind,
+          secondFactorKind: activeSecondFactor,
           secondFactorCode: secondFactorCode.trim(),
         };
       }
@@ -300,14 +318,18 @@
       <form class="mt-4 space-y-4" onsubmit={handleSubmit}>
         <StepUpMethodToggle
           id={stepUpGroupId}
-          {method}
-          {availability}
-          {totpEnabled}
+          {resolution}
           disabled={submitting}
           onchange={handleMethodChange}
         />
 
-        {#if method === "passkey"}
+        {#if resolution.kind === "checking"}
+          <p class="text-xs text-fg-secondary">Checking browser passkey support...</p>
+        {:else if resolution.kind === "blocked"}
+          <p class="text-xs text-fg-secondary">
+            No step-up verification method is available in this browser.
+          </p>
+        {:else if resolution.method === "passkey"}
           <p class="text-xs text-fg-secondary">
             Your browser will prompt you to verify with a registered passkey or security key.
           </p>
@@ -361,7 +383,7 @@
             type="submit"
             variant={confirmTone === "danger" ? "danger" : "primary"}
             size="sm"
-            disabled={submitting}
+            disabled={submitting || resolution.kind !== "ready"}
           >
             {#if submitting}
               Verifying...

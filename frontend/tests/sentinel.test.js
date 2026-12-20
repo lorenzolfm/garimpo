@@ -413,7 +413,7 @@ describe("Sentinel inbox", () => {
     assert.equal(helpers.countCodePoints("🛠".repeat(3)), 3);
   });
 
-  it("loads hasPasskeys in parallel with finding status on Sentinel detail", async () => {
+  it("loads passkeyEnrollment and totpEnabled with finding status on Sentinel detail", async () => {
     const { load } = await vite.ssrLoadModule("/src/routes/sentinel/[fingerprint]/+page.server.ts");
     const callLoad = () =>
       load({
@@ -426,13 +426,15 @@ describe("Sentinel inbox", () => {
       });
 
     passkeyListMode = "empty";
-    assert.equal((await callLoad()).hasPasskeys, false);
+    const empty = await callLoad();
+    assert.equal(empty.passkeyEnrollment, "none");
+    assert.equal(empty.totpEnabled, true);
 
     passkeyListMode = "present";
-    assert.equal((await callLoad()).hasPasskeys, true);
+    assert.equal((await callLoad()).passkeyEnrollment, "registered");
 
     passkeyListMode = "error";
-    assert.equal((await callLoad()).hasPasskeys, null);
+    assert.equal((await callLoad()).passkeyEnrollment, "unknown");
   });
 
   it("shows the sweep tally, probe failures and individual plan actions", async () => {

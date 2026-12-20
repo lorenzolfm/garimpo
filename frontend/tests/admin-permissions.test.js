@@ -29,6 +29,8 @@ let render;
 let permissionsPage;
 /** @type {import("svelte").Component<any>} */
 let stepUpModal;
+/** @type {import("svelte").Component<any>} */
+let stepUpMethodToggle;
 /** @type {typeof import("../src/lib/focus-trap")} */
 let focusTrap;
 /** @type {typeof import("../src/lib/step-up")} */
@@ -104,6 +106,8 @@ before(async () => {
   permissionsPage = (await vite.ssrLoadModule("/src/routes/admin/permissions/+page.svelte"))
     .default;
   stepUpModal = (await vite.ssrLoadModule("/src/lib/components/StepUpModal.svelte")).default;
+  stepUpMethodToggle = (await vite.ssrLoadModule("/src/lib/components/StepUpMethodToggle.svelte"))
+    .default;
   adminProto = /** @type {typeof adminProto} */ (
     await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts")
   );
@@ -282,14 +286,28 @@ describe("permission page errors", () => {
     t.mock.method(client, "listPasskeys", denied);
     const visit = () =>
       load({
-        locals: { session: { status: "authenticated", token: "token", publicId: SELF_ID } },
+        locals: {
+          session: {
+            status: "authenticated",
+            token: "token",
+            publicId: SELF_ID,
+            totpEnabled: true,
+          },
+        },
         url: new URL("https://garimpo.local/admin/permissions"),
       });
     const result = await visit();
     assert.equal(result.permissions.status, "forbidden");
     assert.equal(result.permissions.requiredPermission, permissions.LIST_PERMISSIONS_METHOD);
+    assert.equal(result.passkeyEnrollment, "unknown");
+    assert.equal(result.totpEnabled, true);
     details = auth.MUST_CHANGE_PASSWORD_MESSAGE;
     await assert.rejects(visit(), { status: 303, location: "/admin/password" });
+  });
+
+  it("rejects invalid session tokens in checkPasskeyEnrollment instead of degrading", async () => {
+    await assert.rejects(auth.checkPasskeyEnrollment(""), /Invariant violation/);
+    await assert.rejects(auth.checkPasskeyEnrollment("bad token!"), /Invariant violation/);
   });
 });
 
@@ -555,10 +573,11 @@ describe("/admin/permissions page SSR", () => {
         data: {
           pageTitle: "Admin Permissions",
           selfPublicId: SELF_ID,
+          totpEnabled: true,
           targetPublicId: OTHER_ID,
           targetValid: true,
           isSelf: false,
-          hasPasskeys: true,
+          passkeyEnrollment: "registered",
           permissions: {
             status: "ok",
             truncated: false,
@@ -614,17 +633,18 @@ describe("/admin/permissions page SSR", () => {
         data: {
           pageTitle: "Admin Permissions",
           selfPublicId: SELF_ID,
+          totpEnabled: false,
           targetPublicId: SELF_ID,
           targetValid: true,
           isSelf: true,
-          hasPasskeys: false,
+          passkeyEnrollment: "none",
           permissions: { status: "ok", truncated: false, items: [] },
         },
       },
     });
     assert.match(body, /Viewing your own grants/);
     assert.doesNotMatch(body, /grant permissions to themselves/);
-    assert.match(body, /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/);
+    assert.match(body, /<button[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/);
     const grantButton = body.match(
       /<button[^>]*>(?:<!---->|\s)*Verify with Password &amp; Grant(?:<!---->|\s)*<\/button>/,
     );
@@ -638,10 +658,11 @@ describe("/admin/permissions page SSR", () => {
         data: {
           pageTitle: "Admin Permissions",
           selfPublicId: SELF_ID,
+          totpEnabled: false,
           targetPublicId: "not-a-uuid",
           targetValid: false,
           isSelf: false,
-          hasPasskeys: null,
+          passkeyEnrollment: "unknown",
           permissions: {
             status: "error",
             message: "Enter a valid admin public ID (UUIDv7).",
@@ -659,10 +680,11 @@ describe("/admin/permissions page SSR", () => {
         data: {
           pageTitle: "Admin Permissions",
           selfPublicId: SELF_ID,
+          totpEnabled: false,
           targetPublicId: OTHER_ID,
           targetValid: true,
           isSelf: false,
-          hasPasskeys: false,
+          passkeyEnrollment: "none",
           permissions: {
             status: "forbidden",
             requiredPermission: auth.LIST_PERMISSIONS_METHOD,
@@ -673,7 +695,10 @@ describe("/admin/permissions page SSR", () => {
     });
     assert.match(forbidden.body, /Permission required to list grants/);
     assert.match(forbidden.body, /\/garimpo\.admin\.v1\.AdminService\/ListPermissions/);
-    assert.match(forbidden.body, /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/);
+    assert.match(
+      forbidden.body,
+      /<button[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/,
+    );
     const grantButton = forbidden.body.match(
       /<button[^>]*>(?:<!---->|\s)*Verify with Password[^<]*&amp; Grant(?:<!---->|\s)*<\/button>/,
     );
@@ -685,10 +710,11 @@ describe("/admin/permissions page SSR", () => {
         data: {
           pageTitle: "Admin Permissions",
           selfPublicId: SELF_ID,
+          totpEnabled: false,
           targetPublicId: OTHER_ID,
           targetValid: true,
           isSelf: false,
-          hasPasskeys: false,
+          passkeyEnrollment: "none",
           permissions: {
             status: "not_found",
             message: "No admin account was found with that public ID.",
@@ -701,22 +727,22 @@ describe("/admin/permissions page SSR", () => {
     assert.match(notFound.body, /<button[^>]*\sdisabled(?:="")?[\s>]/);
   });
 
-  it("disables Passkey upfront and adapts helper copy and CTA for TOTP state", () => {
+  it("disables unavailable methods upfront and adapts helper copy and CTA for TOTP", () => {
     const withTotp = render(permissionsPage, {
       props: {
         data: {
           pageTitle: "Admin Permissions",
-          admin: { status: "authenticated", publicId: SELF_ID, totpEnabled: true },
           selfPublicId: SELF_ID,
+          totpEnabled: true,
           targetPublicId: OTHER_ID,
           targetValid: true,
           isSelf: false,
-          hasPasskeys: false,
+          passkeyEnrollment: "none",
           permissions: { status: "ok", truncated: false, items: [] },
         },
       },
     });
-    assert.match(withTotp.body, /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/);
+    assert.match(withTotp.body, /<button[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/);
     assert.match(withTotp.body, /Password \+ 2FA/);
     assert.match(withTotp.body, /No passkeys registered\. Add one under/);
     assert.match(withTotp.body, /href="\/admin\/passkeys"/);
@@ -727,17 +753,20 @@ describe("/admin/permissions page SSR", () => {
       props: {
         data: {
           pageTitle: "Admin Permissions",
-          admin: { status: "authenticated", publicId: SELF_ID, totpEnabled: false },
           selfPublicId: SELF_ID,
+          totpEnabled: false,
           targetPublicId: OTHER_ID,
           targetValid: true,
           isSelf: false,
-          hasPasskeys: false,
+          passkeyEnrollment: "none",
           permissions: { status: "ok", truncated: false, items: [] },
         },
       },
     });
-    assert.match(withoutTotp.body, /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/);
+    assert.match(
+      withoutTotp.body,
+      /<button[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/,
+    );
     assert.doesNotMatch(withoutTotp.body, /Password \+ 2FA/);
     assert.match(withoutTotp.body, /Enter your current password to verify\./);
     assert.match(withoutTotp.body, /Verify with Password &amp; Grant/);
@@ -746,52 +775,207 @@ describe("/admin/permissions page SSR", () => {
       props: {
         data: {
           pageTitle: "Admin Permissions",
-          admin: { status: "authenticated", publicId: SELF_ID, totpEnabled: true },
           selfPublicId: SELF_ID,
+          totpEnabled: true,
           targetPublicId: OTHER_ID,
           targetValid: true,
           isSelf: false,
-          hasPasskeys: null,
+          passkeyEnrollment: "unknown",
           permissions: { status: "ok", truncated: false, items: [] },
         },
       },
     });
     assert.match(
       unknownPasskeys.body,
-      /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/,
+      /<button[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/,
     );
     assert.match(
       unknownPasskeys.body,
       /Passkey status unavailable\. Verify with Password \+ 2FA\./,
     );
     assert.doesNotMatch(unknownPasskeys.body, /No passkeys registered/);
+
+    const passkeyOnlyNoTotp = render(permissionsPage, {
+      props: {
+        data: {
+          pageTitle: "Admin Permissions",
+          selfPublicId: SELF_ID,
+          totpEnabled: false,
+          targetPublicId: OTHER_ID,
+          targetValid: true,
+          isSelf: false,
+          passkeyEnrollment: "registered",
+          permissions: { status: "ok", truncated: false, items: [] },
+        },
+      },
+    });
+    assert.match(
+      passkeyOnlyNoTotp.body,
+      /<button[^>]*aria-pressed="false"[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/,
+    );
+    assert.match(
+      passkeyOnlyNoTotp.body,
+      /<button[^>]*aria-pressed="false"[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Password\s*<\/button>/,
+    );
+    assert.match(
+      passkeyOnlyNoTotp.body,
+      /Password verification requires TOTP while passkeys are registered/,
+    );
+    assert.match(passkeyOnlyNoTotp.body, /href="\/admin\/totp"/);
+    assert.match(passkeyOnlyNoTotp.body, /Checking browser passkey support\.\.\./);
+    const passkeyOnlyGrant = passkeyOnlyNoTotp.body.match(
+      /<button[^>]*>(?:<!---->|\s)*Verify with Passkey &amp; Grant(?:<!---->|\s)*<\/button>/,
+    );
+    assert.ok(passkeyOnlyGrant, "expected passkey-only grant button to render");
+    assert.match(passkeyOnlyGrant[0], /\sdisabled(?:="")?[\s>]/);
   });
 });
 
 describe("step-up method availability", () => {
-  it("offers a passkey only when the browser and the enrollment both allow it", () => {
-    const { passkeyAvailability, usableStepUpMethod } = stepUp;
-    /** @type {[import("../src/lib/step-up").WebAuthnSupport, boolean | null, string][]} */
+  it("resolves all 18 support, enrollment, and TOTP states to backend-legal methods", () => {
+    const { isMethodEnabled, resolveStepUp, stepUpOptions } = stepUp;
+    /**
+     * @type {[
+     *   import("../src/lib/step-up").WebAuthnSupport,
+     *   import("../src/lib/step-up").PasskeyEnrollment,
+     *   boolean,
+     *   "ready" | "checking" | "blocked",
+     *   boolean,
+     *   boolean,
+     *   import("../src/lib/step-up").StepUpNotice,
+     * ][]}
+     */
     const cases = [
-      ["supported", true, "available"],
-      ["supported", false, "not_registered"],
-      ["supported", null, "unknown"],
-      ["checking", true, "checking"],
-      ["checking", false, "not_registered"],
-      ["checking", null, "unknown"],
-      ["unsupported", true, "unsupported"],
-      ["unsupported", false, "unsupported"],
-      ["unsupported", null, "unsupported"],
+      ["supported", "registered", true, "ready", true, true, "none"],
+      ["supported", "registered", false, "ready", true, false, "password_requires_totp"],
+      ["supported", "none", true, "ready", false, true, "passkey_not_registered"],
+      ["supported", "none", false, "ready", false, true, "passkey_not_registered"],
+      ["supported", "unknown", true, "ready", false, true, "passkey_unknown"],
+      ["supported", "unknown", false, "ready", false, true, "passkey_unknown"],
+      ["checking", "registered", true, "ready", false, true, "none"],
+      ["checking", "registered", false, "checking", false, false, "password_requires_totp"],
+      ["checking", "none", true, "ready", false, true, "passkey_not_registered"],
+      ["checking", "none", false, "ready", false, true, "passkey_not_registered"],
+      ["checking", "unknown", true, "ready", false, true, "passkey_unknown"],
+      ["checking", "unknown", false, "ready", false, true, "passkey_unknown"],
+      ["unsupported", "registered", true, "ready", false, true, "passkey_unsupported"],
+      [
+        "unsupported",
+        "registered",
+        false,
+        "blocked",
+        false,
+        false,
+        "browser_unsupported_and_password_requires_totp",
+      ],
+      ["unsupported", "none", true, "ready", false, true, "passkey_unsupported"],
+      ["unsupported", "none", false, "ready", false, true, "passkey_unsupported"],
+      ["unsupported", "unknown", true, "ready", false, true, "passkey_unsupported"],
+      ["unsupported", "unknown", false, "ready", false, true, "passkey_unsupported"],
     ];
-    for (const [support, hasPasskeys, expected] of cases) {
-      const availability = passkeyAvailability(support, hasPasskeys);
-      assert.equal(availability, expected, `${support} with hasPasskeys ${hasPasskeys}`);
-      assert.equal(
-        usableStepUpMethod("passkey", availability),
-        expected === "available" ? "passkey" : "password",
-      );
-      assert.equal(usableStepUpMethod("password", availability), "password");
+
+    for (const [
+      support,
+      enrollment,
+      totpEnabled,
+      expectedKind,
+      expectedPasskey,
+      expectedPassword,
+      expectedNotice,
+    ] of cases) {
+      for (const preferred of /** @type {const} */ (["passkey", "password"])) {
+        const res = resolveStepUp(support, enrollment, totpEnabled, preferred);
+        const label = `${support}/${enrollment}/totp=${totpEnabled}/pref=${preferred}`;
+        assert.equal(res.kind, expectedKind, label);
+        assert.equal(res.passkeyEnabled, expectedPasskey, label);
+        assert.equal(res.passwordEnabled, expectedPassword, label);
+        assert.equal(res.notice, expectedNotice, label);
+        assert.equal(isMethodEnabled(res, "passkey"), expectedPasskey, label);
+        assert.equal(isMethodEnabled(res, "password"), expectedPassword, label);
+
+        const options = stepUpOptions(res);
+        assert.equal(options[0].disabled, !expectedPasskey, label);
+        assert.equal(options[1].disabled, !expectedPassword, label);
+
+        if (res.kind === "ready") {
+          const expectedMethod =
+            preferred === "passkey" && expectedPasskey
+              ? "passkey"
+              : preferred === "password" && expectedPassword
+                ? "password"
+                : expectedPasskey
+                  ? "passkey"
+                  : "password";
+          assert.equal(res.method, expectedMethod, label);
+          assert.ok(
+            !(enrollment === "registered" && !totpEnabled && res.method === "password"),
+            `forbidden password-only resolution for ${label}`,
+          );
+        }
+      }
     }
+  });
+
+  it("throws invariant violations on invalid step-up inputs", () => {
+    const { resolveStepUp } = stepUp;
+    assert.throws(
+      () => resolveStepUp(/** @type {any} */ ("invalid"), "none", false, "passkey"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => resolveStepUp("supported", /** @type {any} */ (null), false, "passkey"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => resolveStepUp("supported", "none", /** @type {any} */ ("yes"), "passkey"),
+      /Invariant violation/,
+    );
+    assert.throws(
+      () => resolveStepUp("supported", "none", false, /** @type {any} */ ("sms")),
+      /Invariant violation/,
+    );
+  });
+
+  it("renders passkey-only and blocked toggle states without pressing disabled buttons", () => {
+    const { resolveStepUp } = stepUp;
+    const passkeyOnly = render(stepUpMethodToggle, {
+      props: {
+        id: "passkey-only",
+        resolution: resolveStepUp("supported", "registered", false, "password"),
+        onchange: () => {},
+      },
+    });
+    assert.match(passkeyOnly.body, /<button[^>]*aria-pressed="true"[^>]*>\s*Passkey\s*<\/button>/);
+    assert.doesNotMatch(
+      passkeyOnly.body,
+      /<button[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/,
+    );
+    assert.match(
+      passkeyOnly.body,
+      /<button[^>]*aria-pressed="false"[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Password\s*<\/button>/,
+    );
+    assert.match(passkeyOnly.body, /href="\/admin\/totp"/);
+
+    const blocked = render(stepUpMethodToggle, {
+      props: {
+        id: "blocked",
+        resolution: resolveStepUp("unsupported", "registered", false, "passkey"),
+        onchange: () => {},
+      },
+    });
+    assert.match(
+      blocked.body,
+      /<button[^>]*aria-pressed="false"[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/,
+    );
+    assert.match(
+      blocked.body,
+      /<button[^>]*aria-pressed="false"[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Password\s*<\/button>/,
+    );
+    assert.match(
+      blocked.body,
+      /WebAuthn passkeys are not supported in this browser, and password verification requires/,
+    );
+    assert.match(blocked.body, /href="\/admin\/totp"/);
   });
 });
 
@@ -808,7 +992,7 @@ describe("StepUpModal SSR and focus trap", () => {
         ],
         confirmLabel: "Revoke permission",
         confirmTone: "danger",
-        hasPasskeys: true,
+        passkeyEnrollment: "registered",
         totpEnabled: true,
         initialMethod: "password",
         onConfirm: async () => {},
@@ -827,7 +1011,7 @@ describe("StepUpModal SSR and focus trap", () => {
     assert.doesNotMatch(body, /Second Factor \(if enabled\)/);
   });
 
-  it("handles all combinations of hasPasskeys and totpEnabled", () => {
+  it("handles all combinations of passkeyEnrollment and totpEnabled", () => {
     /** @param {string} label */
     const notRegisteredNote = (label) =>
       new RegExp(
@@ -844,11 +1028,11 @@ describe("StepUpModal SSR and focus trap", () => {
     };
 
     const noPasskeysWithTotp = render(stepUpModal, {
-      props: { ...baseProps, hasPasskeys: false, totpEnabled: true },
+      props: { ...baseProps, passkeyEnrollment: "none", totpEnabled: true },
     });
     assert.match(
       noPasskeysWithTotp.body,
-      /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/,
+      /<button[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/,
     );
     assert.match(noPasskeysWithTotp.body, /Password \+ 2FA/);
     assert.match(noPasskeysWithTotp.body, notRegisteredNote("Password \\+ 2FA"));
@@ -862,50 +1046,70 @@ describe("StepUpModal SSR and focus trap", () => {
     assert.match(noPasskeysWithTotp.body, /6-Digit TOTP Code/);
 
     const noPasskeysNoTotp = render(stepUpModal, {
-      props: { ...baseProps, hasPasskeys: false, totpEnabled: false },
+      props: { ...baseProps, passkeyEnrollment: "none", totpEnabled: false },
     });
     assert.match(
       noPasskeysNoTotp.body,
-      /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/,
+      /<button[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/,
     );
     assert.doesNotMatch(noPasskeysNoTotp.body, /Password \+ 2FA/);
     assert.match(noPasskeysNoTotp.body, notRegisteredNote("Password"));
     assert.doesNotMatch(noPasskeysNoTotp.body, /Second Factor/);
     assert.doesNotMatch(noPasskeysNoTotp.body, /6-Digit TOTP Code/);
 
-    const nullPasskeysWithTotp = render(stepUpModal, {
-      props: { ...baseProps, hasPasskeys: null, totpEnabled: true },
+    const unknownPasskeysWithTotp = render(stepUpModal, {
+      props: { ...baseProps, passkeyEnrollment: "unknown", totpEnabled: true },
     });
     assert.match(
-      nullPasskeysWithTotp.body,
-      /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/,
+      unknownPasskeysWithTotp.body,
+      /<button[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/,
     );
     assert.match(
-      nullPasskeysWithTotp.body,
+      unknownPasskeysWithTotp.body,
       /Passkey status unavailable\. Verify with Password \+ 2FA\./,
     );
-    assert.match(nullPasskeysWithTotp.body, /6-Digit TOTP Code/);
+    assert.match(unknownPasskeysWithTotp.body, /6-Digit TOTP Code/);
 
-    const nullPasskeysNoTotp = render(stepUpModal, {
-      props: { ...baseProps, hasPasskeys: null, totpEnabled: false },
+    const unknownPasskeysNoTotp = render(stepUpModal, {
+      props: { ...baseProps, passkeyEnrollment: "unknown", totpEnabled: false },
     });
-    assert.match(nullPasskeysNoTotp.body, /Passkey status unavailable\. Verify with Password\./);
-    assert.doesNotMatch(nullPasskeysNoTotp.body, /Second Factor/);
+    assert.match(unknownPasskeysNoTotp.body, /Passkey status unavailable\. Verify with Password\./);
+    assert.doesNotMatch(unknownPasskeysNoTotp.body, /Second Factor/);
 
-    const hasPasskeysWithTotp = render(stepUpModal, {
-      props: { ...baseProps, hasPasskeys: true, totpEnabled: true },
+    const registeredWithTotp = render(stepUpModal, {
+      props: { ...baseProps, passkeyEnrollment: "registered", totpEnabled: true },
     });
-    assert.doesNotMatch(hasPasskeysWithTotp.body, /No passkeys registered/);
-    assert.doesNotMatch(hasPasskeysWithTotp.body, /Passkey status unavailable/);
-    assert.match(hasPasskeysWithTotp.body, /Password \+ 2FA/);
-    assert.match(hasPasskeysWithTotp.body, /6-Digit TOTP Code/);
+    assert.doesNotMatch(registeredWithTotp.body, /No passkeys registered/);
+    assert.doesNotMatch(registeredWithTotp.body, /Passkey status unavailable/);
+    assert.match(registeredWithTotp.body, /Password \+ 2FA/);
+    assert.match(registeredWithTotp.body, /6-Digit TOTP Code/);
 
-    const hasPasskeysNoTotp = render(stepUpModal, {
-      props: { ...baseProps, hasPasskeys: true, totpEnabled: false },
+    const registeredNoTotp = render(stepUpModal, {
+      props: { ...baseProps, passkeyEnrollment: "registered", totpEnabled: false },
     });
-    assert.doesNotMatch(hasPasskeysNoTotp.body, /No passkeys registered/);
-    assert.doesNotMatch(hasPasskeysNoTotp.body, /Password \+ 2FA/);
-    assert.doesNotMatch(hasPasskeysNoTotp.body, /Second Factor/);
+    assert.doesNotMatch(registeredNoTotp.body, /No passkeys registered/);
+    assert.doesNotMatch(registeredNoTotp.body, /Password \+ 2FA/);
+    assert.doesNotMatch(registeredNoTotp.body, /Current Password/);
+    assert.doesNotMatch(registeredNoTotp.body, /Second Factor/);
+    assert.match(
+      registeredNoTotp.body,
+      /<button[^>]*aria-pressed="false"[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Passkey\s*<\/button>/,
+    );
+    assert.match(
+      registeredNoTotp.body,
+      /<button[^>]*aria-pressed="false"[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*Password\s*<\/button>/,
+    );
+    assert.match(
+      registeredNoTotp.body,
+      /Password verification requires TOTP while passkeys are registered/,
+    );
+    assert.match(registeredNoTotp.body, /href="\/admin\/totp"/);
+    assert.match(registeredNoTotp.body, /Checking browser passkey support\.\.\./);
+    const fileIssueSubmit = registeredNoTotp.body.match(
+      /<button[^>]*type="submit"[^>]*>(?:<!--[^>]*-->|\s)*File issue(?:<!--[^>]*-->|\s)*<\/button>/,
+    );
+    assert.ok(fileIssueSubmit, "expected File issue submit button to render");
+    assert.match(fileIssueSubmit[0], /\sdisabled(?:="")?[\s>]/);
   });
 
   it("wraps Tab and Shift+Tab between first and last enabled focusable elements", () => {

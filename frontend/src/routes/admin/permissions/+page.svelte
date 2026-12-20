@@ -31,9 +31,9 @@
     type PermissionedAdminMethod,
   } from "$lib/permissions";
   import {
-    passkeyAvailability,
-    passwordStepUpLabel,
-    usableStepUpMethod,
+    isMethodEnabled,
+    resolveStepUp,
+    stepUpMethodLabel,
     type StepUpMethod,
     type WebAuthnSupport,
   } from "$lib/step-up";
@@ -97,11 +97,14 @@
   let pendingAction = $state<PendingAction | null>(null);
   let statusMessage = $state<string | null>(null);
 
-  const totpEnabled = $derived(data.admin?.status === "authenticated" && data.admin.totpEnabled);
-  const availability = $derived(passkeyAvailability(webauthnSupport, data.hasPasskeys));
-  const stepUpMethod = $derived(usableStepUpMethod(preferredStepUp, availability));
+  const totpEnabled = $derived(data.totpEnabled);
+  const stepUpResolution = $derived(
+    resolveStepUp(webauthnSupport, data.passkeyEnrollment, totpEnabled, preferredStepUp),
+  );
   const stepUpLabel = $derived(
-    stepUpMethod === "passkey" ? "Passkey" : passwordStepUpLabel(totpEnabled),
+    stepUpResolution.kind === "ready"
+      ? stepUpMethodLabel(stepUpResolution.method, totpEnabled)
+      : "Passkey",
   );
 
   $effect(() => {
@@ -172,7 +175,9 @@
 
   const targetValid = $derived(data.targetValid ?? isValidAdminPublicId(data.targetPublicId));
   const targetNotFound = $derived(data.permissions.status === "not_found");
-  const canOpenGrantModal = $derived(targetValid && !targetNotFound && expiryPreview.valid);
+  const canOpenGrantModal = $derived(
+    targetValid && !targetNotFound && expiryPreview.valid && stepUpResolution.kind === "ready",
+  );
 
   const modalSummary = $derived.by((): StepUpSummaryItem[] => {
     if (!pendingAction) {
@@ -216,7 +221,7 @@
   }
 
   function openGrantModal() {
-    if (!targetValid || targetNotFound) {
+    if (!targetValid || targetNotFound || stepUpResolution.kind !== "ready") {
       return;
     }
     const now = Date.now();
@@ -602,15 +607,19 @@
         <div class="flex flex-col gap-2">
           <StepUpMethodToggle
             id="grant-step-up"
-            method={stepUpMethod}
-            {availability}
-            {totpEnabled}
+            resolution={stepUpResolution}
             onchange={(nextMethod) => {
-              preferredStepUp = nextMethod;
+              if (isMethodEnabled(stepUpResolution, nextMethod)) {
+                preferredStepUp = nextMethod;
+              }
             }}
           />
           <p class="text-xs text-fg-secondary">
-            {#if stepUpMethod === "passkey"}
+            {#if stepUpResolution.kind === "checking"}
+              Checking browser passkey support...
+            {:else if stepUpResolution.kind === "blocked"}
+              No step-up verification method is available in this browser.
+            {:else if stepUpResolution.method === "passkey"}
               Confirm with your registered security key or passkey.
             {:else if totpEnabled}
               Enter your current password and TOTP or recovery code.
@@ -646,9 +655,9 @@
   summaryItems={modalSummary}
   confirmLabel={pendingAction?.kind === "revoke" ? "Revoke permission" : "Grant permission"}
   confirmTone={pendingAction?.kind === "revoke" ? "danger" : "primary"}
-  hasPasskeys={data.hasPasskeys}
+  passkeyEnrollment={data.passkeyEnrollment}
   {totpEnabled}
-  initialMethod={stepUpMethod}
+  initialMethod={preferredStepUp}
   onConfirm={handleConfirmStepUp}
   onClose={() => {
     pendingAction = null;

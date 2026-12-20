@@ -25,6 +25,7 @@ import type {
 } from "$lib/proto/garimpo/admin/v1/admin";
 import type { Duration } from "$lib/proto/google/protobuf/duration";
 import type { Timestamp } from "$lib/proto/google/protobuf/timestamp";
+import type { PasskeyEnrollment } from "$lib/step-up";
 import { admin, authMetadata, describeGrpcError, invariant, unary } from "$lib/server/grpc";
 import { redirect, type Cookies } from "@sveltejs/kit";
 
@@ -697,11 +698,18 @@ export async function listPasskeys(token: string): Promise<PasskeySummary[]> {
   }));
 }
 
-export async function checkHasPasskeys(token: string): Promise<boolean | null> {
+export async function checkPasskeyEnrollment(token: string): Promise<PasskeyEnrollment> {
+  invariant(
+    SESSION_TOKEN_PATTERN.test(token),
+    "checkPasskeyEnrollment requires a valid session token",
+  );
   try {
     const passkeys = await listPasskeys(token);
-    return passkeys.length > 0;
+    return passkeys.length > 0 ? "registered" : "none";
   } catch (caught) {
+    if (caught instanceof Error && caught.message.startsWith("Invariant violation:")) {
+      throw caught;
+    }
     const info = describeGrpcError(caught);
     if (info.isUnauthenticated) {
       redirect(303, "/login");
@@ -709,7 +717,7 @@ export async function checkHasPasskeys(token: string): Promise<boolean | null> {
     if (info.isPermissionDenied && info.rawMessage === MUST_CHANGE_PASSWORD_MESSAGE) {
       redirect(303, "/admin/password");
     }
-    return null;
+    return "unknown";
   }
 }
 

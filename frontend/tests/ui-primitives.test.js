@@ -161,5 +161,24 @@ describe("native control semantics", () => {
         }).body,
       /at least two options/,
     );
+    const disabledActive = render(SegmentedToggle, {
+      props: {
+        id: "disabled-group",
+        label: "Disabled",
+        value: "a",
+        options: [
+          { value: "a", label: "A", disabled: true },
+          { value: "b", label: "B", disabled: true },
+        ],
+      },
+    });
+    assert.match(
+      disabledActive.body,
+      /<button[^>]*aria-pressed="false"[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*A\s*<\/button>/,
+    );
+    assert.match(
+      disabledActive.body,
+      /<button[^>]*aria-pressed="false"[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*B\s*<\/button>/,
+    );
   });
 });

@@ -2,7 +2,7 @@ import { ADMIN_ERROR_FORBIDDEN, parseAdminPublicId, type AdminPublicId } from "$
 import {
   LIST_PERMISSIONS_METHOD,
   MUST_CHANGE_PASSWORD_MESSAGE,
-  checkHasPasskeys,
+  checkPasskeyEnrollment,
   listPermissions,
   requireAuthenticatedSession,
   type PermissionSummary,
@@ -53,19 +53,20 @@ async function loadTargetPermissions(
 }
 
 export const load: PageServerLoad = async ({ locals, url }) => {
-  const { token, publicId: selfPublicId } = requireAuthenticatedSession(locals);
+  const { token, publicId: selfPublicId, totpEnabled } = requireAuthenticatedSession(locals);
   const requestedAdmin = url.searchParams.get("admin")?.trim() ?? "";
   const rawTarget = requestedAdmin || selfPublicId;
   const parsedTarget = parseAdminPublicId(rawTarget);
 
   if (parsedTarget === null) {
-    const hasPasskeys = await checkHasPasskeys(token);
+    const passkeyEnrollment = await checkPasskeyEnrollment(token);
     return {
       selfPublicId,
+      totpEnabled,
       targetPublicId: rawTarget,
       targetValid: false,
       isSelf: false,
-      hasPasskeys,
+      passkeyEnrollment,
       permissions: {
         status: "error",
         message: "Enter a valid admin public ID (UUIDv7).",
@@ -75,17 +76,18 @@ export const load: PageServerLoad = async ({ locals, url }) => {
 
   const isSelf = parsedTarget === selfPublicId.toLowerCase();
 
-  const [permissions, hasPasskeys] = await Promise.all([
+  const [permissions, passkeyEnrollment] = await Promise.all([
     loadTargetPermissions(token, parsedTarget),
-    checkHasPasskeys(token),
+    checkPasskeyEnrollment(token),
   ]);
 
   return {
     selfPublicId,
+    totpEnabled,
     targetPublicId: parsedTarget,
     targetValid: true,
     isSelf,
-    hasPasskeys,
+    passkeyEnrollment,
     permissions,
   };
 };

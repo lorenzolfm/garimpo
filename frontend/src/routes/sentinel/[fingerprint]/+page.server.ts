@@ -1,5 +1,5 @@
 import {
-  checkHasPasskeys,
+  checkPasskeyEnrollment,
   parseStepUpProof,
   readFormString,
   requireAuthenticatedSession,
@@ -17,19 +17,25 @@ export const load: PageServerLoad = async ({ params, url, locals, depends }) => 
   const session = requireAuthenticatedSession(locals);
   const fingerprint = validFingerprint(params.fingerprint);
   depends("garimpo:sentinel-finding");
-  const [statusResult, hasPasskeys] = await Promise.all([
+  const [statusResult, passkeyEnrollment] = await Promise.all([
     getFilingStatus(fingerprint, url.searchParams.get("action")).then(
       (value) => ({ ok: true as const, value }),
       (caught) => ({ ok: false as const, caught }),
     ),
-    checkHasPasskeys(session.token),
+    checkPasskeyEnrollment(session.token),
   ]);
   if (!statusResult.ok) {
     const { status, message } = sentinelProblem(statusResult.caught);
     error(status, message);
   }
   const { finding, filing } = statusResult.value;
-  return { pageTitle: finding.title, finding, filing, hasPasskeys };
+  return {
+    pageTitle: finding.title,
+    finding,
+    filing,
+    passkeyEnrollment,
+    totpEnabled: session.totpEnabled,
+  };
 };
 
 export const actions = {

@@ -4,43 +4,184 @@ export type StepUpMethod = "passkey" | "password";
 
 export type WebAuthnSupport = "checking" | "supported" | "unsupported";
 
-export type PasskeyAvailability =
-  "available" | "checking" | "unsupported" | "not_registered" | "unknown";
+export type PasskeyEnrollment = "registered" | "none" | "unknown";
 
-// `hasPasskeys` is null when the server could not list the admin's passkeys.
-export function passkeyAvailability(
-  support: WebAuthnSupport,
-  hasPasskeys: boolean | null,
-): PasskeyAvailability {
-  if (support === "unsupported") {
-    return "unsupported";
+export type StepUpNotice =
+  | "none"
+  | "passkey_unsupported"
+  | "passkey_not_registered"
+  | "passkey_unknown"
+  | "password_requires_totp"
+  | "browser_unsupported_and_password_requires_totp";
+
+export type StepUpResolution =
+  | {
+      readonly kind: "ready";
+      readonly method: StepUpMethod;
+      readonly passkeyEnabled: boolean;
+      readonly passwordEnabled: boolean;
+      readonly totpEnabled: boolean;
+      readonly notice: StepUpNotice;
+    }
+  | {
+      readonly kind: "checking";
+      readonly passkeyEnabled: false;
+      readonly passwordEnabled: false;
+      readonly totpEnabled: false;
+      readonly notice: "password_requires_totp";
+    }
+  | {
+      readonly kind: "blocked";
+      readonly passkeyEnabled: false;
+      readonly passwordEnabled: false;
+      readonly totpEnabled: false;
+      readonly notice: "browser_unsupported_and_password_requires_totp";
+    };
+
+function invariant(condition: unknown, message: string): asserts condition {
+  if (!condition) {
+    throw new Error(`Invariant violation: ${message}`);
   }
-  if (hasPasskeys === null) {
-    return "unknown";
-  }
-  if (!hasPasskeys) {
-    return "not_registered";
-  }
-  return support === "supported" ? "available" : "checking";
 }
 
-export function usableStepUpMethod(
-  preferred: StepUpMethod,
-  availability: PasskeyAvailability,
-): StepUpMethod {
-  return availability === "available" ? preferred : "password";
+function assertNever(value: never): never {
+  throw new Error(`Invariant violation: unexpected step-up variant ${String(value)}`);
+}
+
+function isStepUpMethod(value: unknown): value is StepUpMethod {
+  return value === "passkey" || value === "password";
+}
+
+function isWebAuthnSupport(value: unknown): value is WebAuthnSupport {
+  return value === "checking" || value === "supported" || value === "unsupported";
+}
+
+function isPasskeyEnrollment(value: unknown): value is PasskeyEnrollment {
+  return value === "registered" || value === "none" || value === "unknown";
 }
 
 export function passwordStepUpLabel(totpEnabled: boolean): string {
+  invariant(typeof totpEnabled === "boolean", "totpEnabled must be a boolean");
   return totpEnabled ? "Password + 2FA" : "Password";
 }
 
-export function stepUpOptions(
-  availability: PasskeyAvailability,
+export function stepUpMethodLabel(method: StepUpMethod, totpEnabled: boolean): string {
+  invariant(isStepUpMethod(method), `unknown StepUpMethod ${String(method)}`);
+  invariant(typeof totpEnabled === "boolean", "totpEnabled must be a boolean");
+  return method === "passkey" ? "Passkey" : passwordStepUpLabel(totpEnabled);
+}
+
+function resolveReadyNotice(
+  support: WebAuthnSupport,
+  enrollment: PasskeyEnrollment,
   totpEnabled: boolean,
+): StepUpNotice {
+  if (enrollment === "registered" && !totpEnabled) {
+    invariant(support === "supported", "passkey-only ready state requires supported WebAuthn");
+    return "password_requires_totp";
+  }
+  if (support === "unsupported") {
+    return "passkey_unsupported";
+  }
+  switch (enrollment) {
+    case "none":
+      return "passkey_not_registered";
+    case "unknown":
+      return "passkey_unknown";
+    case "registered":
+      return "none";
+    default:
+      return assertNever(enrollment);
+  }
+}
+
+export function resolveStepUp(
+  support: WebAuthnSupport,
+  enrollment: PasskeyEnrollment,
+  totpEnabled: boolean,
+  preferred: StepUpMethod = "passkey",
+): StepUpResolution {
+  invariant(isWebAuthnSupport(support), `unknown WebAuthnSupport ${String(support)}`);
+  invariant(isPasskeyEnrollment(enrollment), `unknown PasskeyEnrollment ${String(enrollment)}`);
+  invariant(typeof totpEnabled === "boolean", "totpEnabled must be a boolean");
+  invariant(isStepUpMethod(preferred), `unknown StepUpMethod ${String(preferred)}`);
+
+  const passkeyEnabled = enrollment === "registered" && support === "supported";
+  const passwordEnabled = totpEnabled || enrollment !== "registered";
+
+  if (!passkeyEnabled && !passwordEnabled) {
+    invariant(enrollment === "registered", "unavailable step-up requires registered passkeys");
+    invariant(!totpEnabled, "unavailable step-up requires TOTP to be disabled");
+    invariant(support !== "supported", "supported WebAuthn must enable passkey step-up");
+    if (support === "checking") {
+      return {
+        kind: "checking",
+        passkeyEnabled: false,
+        passwordEnabled: false,
+        totpEnabled: false,
+        notice: "password_requires_totp",
+      };
+    }
+    return {
+      kind: "blocked",
+      passkeyEnabled: false,
+      passwordEnabled: false,
+      totpEnabled: false,
+      notice: "browser_unsupported_and_password_requires_totp",
+    };
+  }
+
+  let method: StepUpMethod;
+  if (preferred === "passkey" && passkeyEnabled) {
+    method = "passkey";
+  } else if (preferred === "password" && passwordEnabled) {
+    method = "password";
+  } else {
+    method = passkeyEnabled ? "passkey" : "password";
+  }
+
+  if (method === "passkey") {
+    invariant(passkeyEnabled, "resolved passkey method must be enabled");
+  } else {
+    invariant(passwordEnabled, "resolved password method must be enabled");
+  }
+  if (enrollment === "registered" && !totpEnabled) {
+    invariant(method === "passkey", "passkey-only account must not resolve to password");
+  }
+
+  return {
+    kind: "ready",
+    method,
+    passkeyEnabled,
+    passwordEnabled,
+    totpEnabled,
+    notice: resolveReadyNotice(support, enrollment, totpEnabled),
+  };
+}
+
+export function isMethodEnabled(resolution: StepUpResolution, method: StepUpMethod): boolean {
+  invariant(isStepUpMethod(method), `unknown StepUpMethod ${String(method)}`);
+  return method === "passkey" ? resolution.passkeyEnabled : resolution.passwordEnabled;
+}
+
+export function stepUpOptions(
+  resolution: StepUpResolution,
 ): readonly SegmentedToggleOption<StepUpMethod>[] {
+  if (resolution.kind === "ready") {
+    invariant(
+      resolution.passkeyEnabled || resolution.passwordEnabled,
+      "ready StepUpResolution must enable at least one method",
+    );
+  } else {
+    invariant(!resolution.passkeyEnabled, "non-ready StepUpResolution must disable passkey");
+    invariant(!resolution.passwordEnabled, "non-ready StepUpResolution must disable password");
+  }
   return [
-    { value: "passkey", label: "Passkey", disabled: availability !== "available" },
-    { value: "password", label: passwordStepUpLabel(totpEnabled) },
+    { value: "passkey", label: "Passkey", disabled: !resolution.passkeyEnabled },
+    {
+      value: "password",
+      label: passwordStepUpLabel(resolution.totpEnabled),
+      disabled: !resolution.passwordEnabled,
+    },
   ];
 }
