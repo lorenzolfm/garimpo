@@ -466,6 +466,7 @@ cargo check -p worker -pshared
 
     assert.match(body, /data-group-continuation="true"/);
     assert.match(body, /Compile workspace/);
+    assert.match(body, /id="job-101-L1002"[^>]*data-line-number="1002"/);
     assert.match(body, /\(continued\)/);
     assert.match(body, /href="#job-101-L1001"/);
     assert.match(body, /mismatched types/);

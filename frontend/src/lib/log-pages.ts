@@ -1,4 +1,5 @@
-import { MAX_HIGHLIGHT_MATCHES, searchLogSegments } from "$lib/log-search";
+import { stripAnsi } from "$lib/ansi";
+import { MAX_HIGHLIGHT_MATCHES, searchLogLines } from "$lib/log-search";
 import {
   appendSegment,
   findFirstErrorLine,
@@ -6,6 +7,7 @@ import {
   parsePageAnsiRuns,
   scanLogGroups,
   type LogGroup,
+  type LogGroupStack,
   type LogLine,
   type LogSegment,
   type MutableLogGroup,
@@ -29,9 +31,11 @@ export class LogPages {
   readonly #startStyles: StreamStyles[] = [new Map()];
   readonly #startGroupIds: (readonly string[])[] = [[]];
   readonly #committedGroups = new Map<string, MutableLogGroup>();
-  readonly #committedStack: string[] = [];
+  readonly #committedStack: LogGroupStack = { open: [], overflow: 0 };
+  readonly #committedEnds = new Set<number>();
+  readonly #tailEnds = new Set<number>();
   #tailGroups = new Map<string, MutableLogGroup>();
-  #tailNewGroupIds: string[] = [];
+
   #cursor: Position = { segment: 0, offset: 0 };
   #lineCount = 0;
   #partial: LogSegment["stream"] | null = null;
@@ -57,8 +61,8 @@ export class LogPages {
             this.#startStyles.push(
               parsePageAnsiRuns(lines, this.#startStyles[completed]).endStyles,
             );
-            scanLogGroups(lines, this.#committedGroups, this.#committedStack);
-            this.#startGroupIds.push([...this.#committedStack]);
+            scanLogGroups(lines, this.#committedGroups, this.#committedStack, this.#committedEnds);
+            this.#startGroupIds.push(this.#committedStack.open.map((group) => group.id));
             this.#firstError ??= findFirstErrorLine(lines)?.number ?? null;
           }
           this.#lineCount++;
@@ -72,21 +76,13 @@ export class LogPages {
     const lastPage = this.#starts.length - 1;
     this.#tail = this.#readPage(lastPage);
     this.#tailGroups = new Map<string, MutableLogGroup>();
-    const tailStack: string[] = [];
-    for (const id of this.#committedStack) {
-      const base = this.#committedGroups.get(id);
-      if (base !== undefined) {
-        this.#tailGroups.set(id, { ...base });
-        tailStack.push(id);
-      }
+    this.#tailEnds.clear();
+    const open = this.#committedStack.open.map((group) => ({ ...group }));
+    for (const group of open) {
+      this.#tailGroups.set(group.id, group);
     }
-    scanLogGroups(this.#tail, this.#tailGroups, tailStack);
-    this.#tailNewGroupIds = [];
-    for (const id of this.#tailGroups.keys()) {
-      if (!this.#committedGroups.has(id)) {
-        this.#tailNewGroupIds.push(id);
-      }
-    }
+    const tailStack = { open, overflow: this.#committedStack.overflow };
+    scanLogGroups(this.#tail, this.#tailGroups, tailStack, this.#tailEnds);
     return {
       lastPage,
       lineCount: this.#lineCount,
@@ -107,25 +103,34 @@ export class LogPages {
   }
 
   hasGroups(): boolean {
-    return this.#committedGroups.size > 0 || this.#tailNewGroupIds.length > 0;
+    return this.#committedGroups.size > 0 || this.#tailGroups.size > 0;
   }
 
   group(id: string): LogGroup | undefined {
     return this.#tailGroups.get(id) ?? this.#committedGroups.get(id);
   }
 
-  groups(): LogGroup[] {
-    const all: LogGroup[] = [];
-    for (const [id, group] of this.#committedGroups) {
-      all.push(this.#tailGroups.get(id) ?? group);
-    }
-    for (const id of this.#tailNewGroupIds) {
-      const group = this.#tailGroups.get(id);
-      if (group !== undefined) {
-        all.push(group);
+  *groupIds(): Iterable<string> {
+    yield* this.#committedGroups.keys();
+    for (const id of this.#tailGroups.keys()) {
+      if (!this.#committedGroups.has(id)) {
+        yield id;
       }
     }
-    return all;
+  }
+
+  isGroupEnd(line: number): boolean {
+    return this.#tailEnds.has(line) || this.#committedEnds.has(line);
+  }
+
+  searchableLines(lines: readonly LogLine[]) {
+    return lines.map((line) => {
+      if (this.isGroupEnd(line.number)) {
+        return { plainText: "" };
+      }
+      const header = this.group(`group-${line.number}`);
+      return { plainText: header?.title ?? stripAnsi(line.text) };
+    });
   }
 
   startGroups(page: number): LogGroup[] {
@@ -136,7 +141,10 @@ export class LogPages {
     const result: LogGroup[] = [];
     for (const id of ids) {
       const group = this.group(id);
-      if (group !== undefined) {
+      if (group === undefined) {
+        throw new Error("Invariant violation: missing continuation group");
+      }
+      if (group.endLine > page * LOG_PAGE_LINES) {
         result.push(group);
       }
     }
@@ -145,8 +153,19 @@ export class LogPages {
 
   enclosingGroupsForLine(lineNumber: number): LogGroup[] {
     const result: LogGroup[] = [];
-    for (const group of this.groups()) {
-      if (group.startLine < lineNumber && lineNumber <= group.endLine) {
+    const page = pageForLine(lineNumber);
+    const first = page * LOG_PAGE_LINES + 1;
+    for (const group of this.startGroups(page)) {
+      if (lineNumber <= group.endLine) {
+        result.push(group);
+      }
+    }
+    for (let number = first; number < lineNumber; number++) {
+      const group = this.group(`group-${number}`);
+      if (group === undefined) {
+        continue;
+      }
+      if (lineNumber <= group.endLine) {
         result.push(group);
       }
     }
@@ -183,7 +202,9 @@ export class LogPages {
     const offsets: number[] = [];
     let totalMatches = 0;
     for (let page = 0; page < this.#starts.length; page++) {
-      const count = this.#counts[page] ?? searchLogSegments(this.read(page), query, 0).totalMatches;
+      const count =
+        this.#counts[page] ??
+        searchLogLines(this.searchableLines(this.read(page)), query, 0).totalMatches;
       if (page + 1 < this.#starts.length) {
         this.#counts[page] = count;
       }

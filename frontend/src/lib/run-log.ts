@@ -27,18 +27,7 @@ export type LogGroupMarker =
       readonly kind: "end";
       readonly syntax: "github";
     };
-export type LogGroup = {
-  readonly id: string;
-  readonly title: string;
-  readonly syntax: LogGroupSyntax;
-  readonly startLine: number;
-  readonly endLine: number;
-  readonly defaultExpanded: boolean;
-  readonly hasError: boolean;
-  readonly lineCount: number;
-  readonly closed: boolean;
-  readonly parentId: string | null;
-};
+export type LogGroup = Readonly<MutableLogGroup>;
 export type MutableLogGroup = {
   readonly id: string;
   readonly title: string;
@@ -348,94 +337,80 @@ export function parseLogGroupMarker(stream: LogStreamName, text: string): LogGro
   return null;
 }
 
+export const LOG_GROUP_DEPTH_MAX = 32;
+
+export type LogGroupStack = {
+  open: MutableLogGroup[];
+  overflow: number;
+};
+
 export function scanLogGroups(
   lines: readonly LogLine[],
   groups: Map<string, MutableLogGroup>,
-  stack: string[],
+  stack: LogGroupStack,
+  ends: Set<number>,
 ): void {
+  const { open } = stack;
   for (const line of lines) {
     const marker = parseLogGroupMarker(line.stream, line.text);
-    if (marker?.kind === "start") {
-      if (marker.syntax === "buildkite") {
-        let buildkiteIndex = -1;
-        for (let i = stack.length - 1; i >= 0; i -= 1) {
-          if (groups.get(stack[i])?.syntax === "buildkite") {
-            buildkiteIndex = i;
-            break;
-          }
+    if (marker?.kind === "start" && marker.syntax === "buildkite") {
+      const previous = open.findIndex((group) => group.syntax === "buildkite");
+      if (previous !== -1) {
+        for (const group of open.splice(previous)) {
+          group.closed = true;
         }
-        if (buildkiteIndex !== -1) {
-          while (stack.length > buildkiteIndex) {
-            const poppedId = stack.pop();
-            const popped = poppedId === undefined ? undefined : groups.get(poppedId);
-            if (popped !== undefined) {
-              popped.endLine = Math.max(popped.startLine, line.number - 1);
-              popped.closed = true;
-            }
-          }
-        }
+        stack.overflow = 0;
       }
-      for (const openId of stack) {
-        const outer = groups.get(openId);
-        if (outer !== undefined) {
-          outer.lineCount += 1;
-          outer.endLine = line.number;
-          if (line.isError) {
-            outer.hasError = true;
-          }
-        }
-      }
-      const id = `group-${line.number}`;
-      const parentId = stack.at(-1) ?? null;
-      groups.set(id, {
-        id,
-        title: marker.title,
-        syntax: marker.syntax,
-        startLine: line.number,
-        endLine: line.number,
-        defaultExpanded: marker.defaultExpanded,
-        hasError: line.isError,
-        lineCount: 0,
-        closed: false,
-        parentId,
-      });
-      stack.push(id);
-      continue;
     }
 
     if (marker?.kind === "end") {
-      const topId = stack.at(-1);
-      const top = topId === undefined ? undefined : groups.get(topId);
-      if (top !== undefined && top.syntax === "github") {
-        top.endLine = line.number;
-        top.closed = true;
-        stack.pop();
-        for (const openId of stack) {
-          const outer = groups.get(openId);
-          if (outer !== undefined) {
-            outer.endLine = line.number;
-          }
+      const top = open.at(-1);
+      if (stack.overflow > 0) {
+        stack.overflow--;
+      } else if (top?.syntax === "github") {
+        for (const group of open) {
+          group.endLine = line.number;
         }
+        top.closed = true;
+        open.pop();
+        ends.add(line.number);
         continue;
       }
     }
 
-    for (const openId of stack) {
-      const openGroup = groups.get(openId);
-      if (openGroup !== undefined) {
-        openGroup.lineCount += 1;
-        openGroup.endLine = line.number;
-        if (line.isError) {
-          openGroup.hasError = true;
-        }
-      }
+    for (const group of open) {
+      group.lineCount++;
+      group.endLine = line.number;
+      group.hasError ||= line.isError;
     }
+    if (marker?.kind !== "start") {
+      continue;
+    }
+    if (open.length === LOG_GROUP_DEPTH_MAX) {
+      if (marker.syntax === "github") {
+        stack.overflow++;
+      }
+      continue;
+    }
+    const group: MutableLogGroup = {
+      id: `group-${line.number}`,
+      title: marker.title,
+      syntax: marker.syntax,
+      startLine: line.number,
+      endLine: line.number,
+      defaultExpanded: marker.defaultExpanded,
+      hasError: line.isError,
+      lineCount: 0,
+      closed: false,
+      parentId: open.at(-1)?.id ?? null,
+    };
+    groups.set(group.id, group);
+    open.push(group);
   }
 }
 
 export function buildLogGroups(lines: readonly LogLine[]): LogGroup[] {
   const groups = new Map<string, MutableLogGroup>();
-  const stack: string[] = [];
-  scanLogGroups(lines, groups, stack);
+  scanLogGroups(lines, groups, { open: [], overflow: 0 }, new Set());
   return [...groups.values()];
 }

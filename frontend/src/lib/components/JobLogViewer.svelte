@@ -21,7 +21,6 @@
     formatLineFragment,
     hasJobLogOutput,
     joinJobLogText,
-    parseLogGroupMarker,
     parsePageAnsiRuns,
     segmentStreamBadge,
     type JobLog,
@@ -75,13 +74,11 @@
   type PageGroupNode = {
     readonly kind: "group";
     readonly group: LogGroup;
-    readonly continuation: boolean;
-    readonly headerLine: LogLine | null;
     readonly headerIndex: number | null;
     readonly depth: number;
     readonly children: PageNode[];
   };
-  type PageNode = PageLineNode | PageGroupNode;
+  type PageNode = PageLineNode | PageGroupNode | { readonly kind: "end"; readonly line: LogLine };
 
   let pane = $state<HTMLElement | undefined>(undefined);
   let searchElement = $state<HTMLInputElement | undefined>(undefined);
@@ -90,7 +87,7 @@
   let requestedMatch = $state(0);
   let revealNonce = $state(0);
   let overrideJobId = $state<string | null>(null);
-  let groupOverrides = $state<Record<string, boolean>>({});
+  let groupOverrides = $state<Partial<Record<string, boolean>>>({});
 
   const pages = $derived(new LogPages(log?.segments ?? []));
   const summary = $derived.by(() => {
@@ -103,11 +100,10 @@
     void summary;
     return pages.read(pageIndex);
   });
-  const allGroups = $derived.by(() => {
+  const hasGroups = $derived.by(() => {
     void summary;
-    return pages.groups();
+    return pages.hasGroups();
   });
-  const hasGroups = $derived(allGroups.length > 0);
   const pageNodes = $derived.by<PageNode[]>(() => {
     void summary;
     const roots: PageNode[] = [];
@@ -120,66 +116,38 @@
         roots.push(node);
       }
     };
-    for (const group of pages.startGroups(pageIndex)) {
+    const pushGroup = (group: LogGroup, headerIndex: number | null) => {
       const node: PageGroupNode = {
         kind: "group",
         group,
-        continuation: true,
-        headerLine: null,
-        headerIndex: null,
+        headerIndex,
         depth: stack.length,
         children: [],
       };
       pushNode(node);
       stack.push(node);
+    };
+    for (const group of pages.startGroups(pageIndex)) {
+      pushGroup(group, null);
     }
     for (let i = 0; i < lines.length; i += 1) {
       const line = lines[i];
-      const marker = parseLogGroupMarker(line.stream, line.text);
-      if (marker?.kind === "start") {
-        if (marker.syntax === "buildkite") {
-          let buildkiteIndex = -1;
-          for (let j = stack.length - 1; j >= 0; j -= 1) {
-            if (stack[j].group.syntax === "buildkite") {
-              buildkiteIndex = j;
-              break;
-            }
-          }
-          if (buildkiteIndex !== -1) {
-            stack.length = buildkiteIndex;
-          }
-        }
-        const group = pages.group(`group-${line.number}`);
-        if (group !== undefined) {
-          const node: PageGroupNode = {
-            kind: "group",
-            group,
-            continuation: false,
-            headerLine: line,
-            headerIndex: i,
-            depth: stack.length,
-            children: [],
-          };
-          pushNode(node);
-          stack.push(node);
-          continue;
-        }
+      while (stack.length > 0 && stack[stack.length - 1].group.endLine < line.number) {
+        stack.pop();
       }
-      if (marker?.kind === "end") {
-        const top = stack.at(-1);
-        if (top !== undefined && top.group.syntax === "github") {
-          stack.pop();
-          continue;
-        }
+      const group = pages.group(`group-${line.number}`);
+      if (group !== undefined) {
+        pushGroup(group, i);
+      } else if (pages.isGroupEnd(line.number)) {
+        pushNode({ kind: "end", line });
+      } else {
+        pushNode({ kind: "line", line, index: i, depth: stack.length });
       }
-      pushNode({ kind: "line", line, index: i, depth: stack.length });
     }
     return roots;
   });
   const pageRuns = $derived(parsePageAnsiRuns(lines, pages.startStyles(pageIndex)).runs);
-  const pagePlainLines = $derived(
-    pageRuns.map((runs) => ({ plainText: runs.map((run) => run.text).join("") })),
-  );
+  const pagePlainLines = $derived(pages.searchableLines(lines));
   const focusLineNumber = $derived(
     selectedLines !== null && selectedLines.jobId === job.id ? selectedLines.startLine : null,
   );
@@ -276,8 +244,9 @@
   }
 
   function isGroupExpanded(group: LogGroup): boolean {
-    if (overrideJobId === job.id && Object.hasOwn(groupOverrides, group.id)) {
-      return groupOverrides[group.id];
+    const override = overrideJobId === job.id ? groupOverrides[group.id] : undefined;
+    if (override !== undefined) {
+      return override;
     }
     return group.defaultExpanded || group.hasError || groupContainsSelectedLine(group);
   }
@@ -288,7 +257,7 @@
       groupOverrides = { [groupId]: expanded };
       return;
     }
-    groupOverrides = { ...groupOverrides, [groupId]: expanded };
+    groupOverrides[groupId] = expanded;
   }
 
   function toggleGroup(group: LogGroup) {
@@ -297,8 +266,8 @@
 
   function setAllGroupsExpanded(expanded: boolean) {
     const next: Record<string, boolean> = {};
-    for (const group of allGroups) {
-      next[group.id] = expanded;
+    for (const id of pages.groupIds()) {
+      next[id] = expanded;
     }
     overrideJobId = job.id;
     groupOverrides = next;
@@ -307,16 +276,11 @@
   function expandGroupsForLine(lineNumber: number): boolean {
     const enclosing = pages.enclosingGroupsForLine(lineNumber);
     let changed = false;
-    const next = overrideJobId === job.id ? { ...groupOverrides } : {};
     for (const group of enclosing) {
       if (!isGroupExpanded(group)) {
-        next[group.id] = true;
+        setGroupOverride(group.id, true);
         changed = true;
       }
-    }
-    if (changed) {
-      overrideJobId = job.id;
-      groupOverrides = next;
     }
     return changed;
   }
@@ -579,33 +543,6 @@
     return count === 1 ? "1 line" : `${count} lines`;
   }
 
-  function groupTitleMatches(
-    headerIndex: number | null,
-    title: string,
-  ): readonly LineMatch[] | undefined {
-    if (headerIndex === null || highlights === null) {
-      return undefined;
-    }
-    const raw = highlights.matchesByLine.get(headerIndex);
-    if (raw === undefined || raw.length === 0) {
-      return undefined;
-    }
-    const plainText = pagePlainLines[headerIndex]?.plainText ?? "";
-    const offset = plainText.indexOf(title);
-    if (offset < 0) {
-      return undefined;
-    }
-    const adjusted: LineMatch[] = [];
-    for (const match of raw) {
-      const start = Math.max(0, match.start - offset);
-      const end = Math.min(title.length, match.end - offset);
-      if (end > start) {
-        adjusted.push({ ...match, start, end });
-      }
-    }
-    return adjusted.length > 0 ? adjusted : undefined;
-  }
-
   function groupContentId(group: LogGroup): string {
     return `job-${job.id}-${group.id}`;
   }
@@ -615,9 +552,9 @@
   }
 
   function nodeKey(node: PageNode): string {
-    return node.kind === "line"
+    return node.kind !== "group"
       ? `L-${node.line.number}`
-      : `G-${node.group.id}-${node.continuation ? "c" : "s"}`;
+      : `G-${node.group.id}-${node.headerIndex === null ? "c" : "s"}`;
   }
 </script>
 
@@ -741,10 +678,19 @@
 
 {#snippet renderNodes(
   nodes: readonly PageNode[],
-)}{#each nodes as node (nodeKey(node))}{#if node.kind === "line"}{@const line =
-        node.line}{@const badge = segmentStreamBadge(lines, node.index)}{@const isActive =
-        isLineSelected(selectedLines, job.id, line.number)}{@const runs =
-        pageRuns[node.index]}{@const lineMatches = highlights?.matchesByLine.get(node.index)}<span
+)}{#each nodes as node (nodeKey(node))}{#if node.kind === "end"}<span
+        id={`job-${job.id}-L${node.line.number}`}
+        data-line-number={node.line.number}
+        class="block h-0"
+        aria-hidden="true"
+      ></span>{:else if node.kind === "line"}{@const line = node.line}{@const badge =
+        segmentStreamBadge(lines, node.index)}{@const isActive = isLineSelected(
+        selectedLines,
+        job.id,
+        line.number,
+      )}{@const runs = pageRuns[node.index]}{@const lineMatches = highlights?.matchesByLine.get(
+        node.index,
+      )}<span
         id={`job-${job.id}-L${line.number}`}
         data-line-number={line.number}
         data-error-line={line.isError ? "true" : undefined}
@@ -772,22 +718,24 @@
         ></span
       >{:else}{@const group = node.group}{@const expanded =
         isGroupExpanded(group)}{@const contentId = groupContentId(group)}{@const isActive =
-        node.headerLine !== null &&
-        isLineSelected(selectedLines, job.id, node.headerLine.number)}{@const titleMatches =
-        groupTitleMatches(node.headerIndex, group.title)}<span
-        id={node.headerLine !== null ? `job-${job.id}-L${node.headerLine.number}` : undefined}
-        data-line-number={node.headerLine?.number}
+        node.headerIndex !== null &&
+        isLineSelected(selectedLines, job.id, group.startLine)}{@const titleMatches =
+        node.headerIndex === null
+          ? undefined
+          : highlights?.matchesByLine.get(node.headerIndex)}<span
+        id={node.headerIndex !== null ? `job-${job.id}-L${group.startLine}` : undefined}
+        data-line-number={node.headerIndex === null ? undefined : group.startLine}
         data-active-line={isActive ? "true" : undefined}
         data-group-row={group.id}
         class={groupHeaderRowClass(group, isActive)}
-        >{#if node.headerLine !== null}<a
-            href={formatLineFragment(job.id, node.headerLine.number)}
-            onclick={(event) => onLineAnchorClick(event, node.headerLine!.number)}
-            aria-label={`Line ${node.headerLine.number} of ${job.name}`}
+        >{#if node.headerIndex !== null}<a
+            href={formatLineFragment(job.id, group.startLine)}
+            onclick={(event) => onLineAnchorClick(event, group.startLine)}
+            aria-label={`Line ${group.startLine} of ${job.name}`}
             aria-current={isActive ? "location" : undefined}
-            tabindex={tabLine === node.headerLine.number ? 0 : -1}
+            tabindex={tabLine === group.startLine ? 0 : -1}
             onkeydown={onLineKeydown}
-            class={gutterClass(isActive)}>{node.headerLine.number}</a
+            class={gutterClass(isActive)}>{group.startLine}</a
           >{:else}<span
             aria-hidden="true"
             class="min-w-[3.5ch] select-none text-right text-fg-muted tabular-nums">…</span
@@ -798,7 +746,7 @@
           data-log-nav="true"
           data-group-header="true"
           data-group-id={group.id}
-          data-group-continuation={node.continuation ? "true" : undefined}
+          data-group-continuation={node.headerIndex === null ? "true" : undefined}
           data-group-error={group.hasError ? "true" : undefined}
           aria-expanded={expanded}
           aria-controls={contentId}
@@ -815,13 +763,13 @@
                 expanded ? "rotate-90" : ""
               } ${group.hasError ? "text-status-error-dot" : "text-fg-muted"}`}
               ><path fill-rule="evenodd" d={CHEVRON_PATH} clip-rule="evenodd" /></svg
-            ><span class="truncate font-semibold text-fg-primary"
+            ><span class="min-w-0 break-all whitespace-pre-wrap font-semibold text-fg-primary"
               >{@render lineRuns(
                 [{ text: group.title, style: DEFAULT_ANSI_STYLE }],
                 titleMatches,
               )}</span
-            >{#if node.continuation}<span class="shrink-0 text-[11px] font-normal text-fg-muted"
-                >(continued)</span
+            >{#if node.headerIndex === null}<span
+                class="shrink-0 text-[11px] font-normal text-fg-muted">(continued)</span
               >{/if}</span
           ><span class="shrink-0 font-mono text-[11px] font-normal text-fg-muted tabular-nums"
             >{formatGroupLineCount(group.lineCount)}</span

@@ -422,6 +422,53 @@ describe("collapsible log groups", () => {
     assert.equal(runLog.joinJobLogText(log), `${raw}\n`);
   });
 
+  it("searches rendered titles and stray markers without counting hidden syntax", () => {
+    const text = "::group::group\n::endgroup::\n::endgroup::\n+++ next\n";
+    const pages = new logPages.LogPages([{ stream: "stdout", text }]);
+    pages.update();
+    assert.deepEqual(
+      pages.searchableLines(pages.read(0)).map((line) => line.plainText),
+      ["group", "", "::endgroup::", "next"],
+    );
+    assert.equal(pages.search("group").totalMatches, 2);
+    assert.equal(pages.search("+++").totalMatches, 0);
+    assert.equal(pages.search("endgroup").totalMatches, 1);
+  });
+
+  it("bounds nested groups across pages and pairs excess markers as literal lines", () => {
+    const depth = logPages.LOG_PAGE_LINES + 1;
+    const text =
+      "::group::x\n".repeat(depth) +
+      "error: failed\n" +
+      "::endgroup::\n".repeat(depth) +
+      "outside\n";
+    const pages = new logPages.LogPages([{ stream: "stdout", text }]);
+    pages.update();
+    const limit = runLog.LOG_GROUP_DEPTH_MAX;
+    assert.equal([...pages.groupIds()].length, limit);
+    assert.equal(pages.startGroups(1).length, limit);
+    assert.equal(pages.enclosingGroupsForLine(depth + 1).length, limit);
+    assert.equal(pages.group("group-1")?.hasError, true);
+    assert.equal(pages.group("group-1")?.endLine, depth * 2 + 1);
+    assert.equal(pages.search("endgroup").totalMatches, depth - limit);
+    assert.equal(pages.isGroupEnd(depth + 2), false);
+    assert.equal(pages.isGroupEnd(depth * 2 + 1), true);
+    assert.deepEqual(pages.enclosingGroupsForLine(depth * 2 + 2), []);
+  });
+
+  it("drops stale continuations when a partial line becomes a Buildkite header", () => {
+    const text = "--- previous\n" + "line\n".repeat(logPages.LOG_PAGE_LINES - 1) + "++";
+    const segments = [{ stream: /** @type {const} */ ("stdout"), text }];
+    const pages = new logPages.LogPages(segments);
+    pages.update();
+    assert.equal(pages.startGroups(1).length, 1);
+    segments[0].text += "+ next\n";
+    pages.update();
+    assert.deepEqual(pages.startGroups(1), []);
+    assert.equal(pages.group("group-1")?.endLine, logPages.LOG_PAGE_LINES);
+    assert.equal(pages.search("+++").totalMatches, 0);
+  });
+
   it("tracks open groups and propagates errors across 1,000-line page boundaries", () => {
     const size = logPages.LOG_PAGE_LINES;
     /** @type {import("../src/lib/run-log").LogSegment[]} */
