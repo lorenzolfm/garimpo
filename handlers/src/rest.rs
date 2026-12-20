@@ -143,6 +143,7 @@ fn outer_layers_with_limit<S: Clone + Send + Sync + 'static>(
 
 pub fn router(state: crate::state::AppState, draining: stop::Draining) -> axum::Router {
     router_from(app_routes(draining, &state), state)
+        .layer(axum::middleware::from_fn(badges::prevent_caching))
 }
 
 pub(crate) fn router_from<S: Clone + Send + Sync + 'static>(
@@ -157,7 +158,9 @@ pub fn router_with<C: InService + Clone>(
     state: crate::state::AppState,
     draining: stop::Draining,
 ) -> Served<C> {
-    served::<_, C>(app_routes(draining, &state)).with_state(state)
+    let mut served = served::<_, C>(app_routes(draining, &state)).with_state(state);
+    served.router = served.router.layer(axum::middleware::from_fn(badges::prevent_caching));
+    served
 }
 
 pub fn served<S: Clone + Send + Sync + 'static, C: InService + Clone>(

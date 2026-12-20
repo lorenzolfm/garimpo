@@ -841,6 +841,98 @@ pub async fn get_public_key(
     })
 }
 
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpstreamKeysOutcome {
+    Found(database::types::nix_cache::NixUpstreamKeys),
+    NotFound,
+}
+
+pub async fn get_upstream_keys(
+    pool: &database::Pool,
+    name: &database::types::nix_cache::NixCacheName,
+) -> Result<UpstreamKeysOutcome, database::Error> {
+    let cache_name = name.clone();
+    let found = pool
+        .read(async move |connection| {
+            database::queries::nix_cache::find_cache_by_name(connection, &cache_name).await
+        })
+        .await?;
+    Ok(found.map_or(UpstreamKeysOutcome::NotFound, |cache| {
+        UpstreamKeysOutcome::Found(cache.upstream_keys().into_owned())
+    }))
+}
+
+pub async fn set_upstream_keys(
+    pool: &database::Pool,
+    name: &database::types::nix_cache::NixCacheName,
+    keys: database::types::nix_cache::NixUpstreamKeys,
+) -> Result<UpstreamKeysOutcome, database::Error> {
+    assert!(keys.as_slice().iter().all(|key| key.name() != name.as_str()));
+    let cache_name = name.clone();
+    pool.write(async move |connection| {
+        let found =
+            database::queries::nix_cache::set_upstream_keys(connection, &cache_name, &keys).await?;
+        Ok(if found {
+            UpstreamKeysOutcome::Found(keys.clone())
+        } else {
+            UpstreamKeysOutcome::NotFound
+        })
+    })
+    .await
+}
+
+fn is_signed_upstream(record: &database::queries::nix_cache::NarinfoRecord) -> bool {
+    let fingerprint = narinfo_fingerprint(
+        &record.narinfo.store_path,
+        &record.nar.nar_sha256,
+        record.nar.nar_size,
+        &record.narinfo.references_basenames,
+    );
+    record.cache.upstream_keys().as_slice().iter().any(|key| {
+        record.narinfo.signatures.as_slice().iter().any(|signature| {
+            verify_nix_signature(key.as_str(), &fingerprint, signature.as_str()).is_ok()
+        })
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpstreamPage {
+    pub marked: usize,
+    pub next: Option<database::types::NixCacheNarinfoId>,
+}
+
+async fn signed_upstream(
+    records: Vec<database::queries::nix_cache::NarinfoRecord>,
+) -> Vec<database::queries::nix_cache::NarinfoRecord> {
+    let verified = tokio::task::spawn_blocking(move || {
+        records.into_iter().filter(is_signed_upstream).collect()
+    });
+    verified.await.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
+pub async fn mark_upstream_page(
+    pool: &database::Pool,
+    after: Option<database::types::NixCacheNarinfoId>,
+) -> Result<UpstreamPage, database::Error> {
+    let page = pool
+        .read(async move |connection| {
+            database::queries::nix_cache::unmarked_signed_narinfos(connection, after).await
+        })
+        .await?;
+    let next = page.more_after().map(|record| record.narinfo.id);
+    let signed = signed_upstream(page.into_rows()).await;
+    if signed.is_empty() {
+        return Ok(UpstreamPage { marked: 0, next });
+    }
+    let marked = pool
+        .write(async move |connection| {
+            database::queries::nix_cache::mark_upstream(connection, &signed).await
+        })
+        .await?;
+    Ok(UpstreamPage { marked, next })
+}
+
 pub async fn get_cache_info(
     pool: &database::Pool,
     name: &database::types::nix_cache::NixCacheName,

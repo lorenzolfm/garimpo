@@ -6,6 +6,7 @@ type ProjectAnalyses = crate::proto::project_analysis_service_client::ProjectAna
 >;
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
 const FINGERPRINT: &str = "0123456789abcdef";
 
 #[derive(Clone, Default)]
@@ -142,10 +143,14 @@ impl Bench {
         let token_file = state_dir.join("pairing");
         std::fs::write(&token_file, pairing_token.as_str()).unwrap();
         let load = async |token_file| {
-            garimpo_analyst::credential::load_or_pair(&state_dir, token_file, &channel).await
+            let stop = tokio_util::sync::CancellationToken::new();
+            garimpo_analyst::credential::load_or_pair(
+                &state_dir, token_file, &channel, LOOK_EVERY, &stop,
+            )
+            .await
         };
-        load(Some(token_file.as_path())).await.unwrap();
-        let bearer = load(None).await.unwrap();
+        load(Some(token_file.as_path())).await.unwrap().unwrap();
+        let bearer = load(None).await.unwrap().unwrap();
         let analyst_bearer = std::fs::read_to_string(state_dir.join("credential")).unwrap();
         std::fs::remove_dir_all(&state_dir).unwrap();
         let analyst = garimpo_analyst::agent::client(channel, bearer);
@@ -797,14 +802,18 @@ struct StubServer {
 }
 
 impl StubServer {
-    async fn start(self) -> garimpo_analyst::agent::Client {
+    async fn serve(self) -> tonic::transport::Channel {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let service = handlers::proto::analyst_service_server::AnalystServiceServer::new(self);
         let router = tonic::service::Routes::new(service).into_axum_router();
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        garimpo_analyst::channel(&url).unwrap()
+    }
+
+    async fn start(self) -> garimpo_analyst::agent::Client {
         garimpo_analyst::agent::client(
-            garimpo_analyst::channel(&url).unwrap(),
+            self.serve().await,
             garimpo_analyst::credential::Bearer::new("gana_stub").unwrap(),
         )
     }
@@ -812,15 +821,37 @@ impl StubServer {
     fn report(&self, what: String) {
         self.reports.lock().unwrap().push(what);
     }
+
+    fn reported(&self, what: &str) -> usize {
+        self.reports.lock().unwrap().iter().filter(|report| *report == what).count()
+    }
+
+    async fn until_reported(&self, what: &str, times: usize) {
+        let reported = async {
+            while self.reported(what) < times {
+                tokio::time::sleep(LOOK_EVERY).await;
+            }
+        };
+        tokio::time::timeout(WAIT_MAX, reported).await.unwrap();
+    }
 }
 
 #[tonic::async_trait]
 impl handlers::proto::analyst_service_server::AnalystService for StubServer {
     async fn pair(
         &self,
-        _: tonic::Request<handlers::proto::AnalystServicePairRequest>,
+        request: tonic::Request<handlers::proto::AnalystServicePairRequest>,
     ) -> Result<tonic::Response<handlers::proto::AnalystServicePairResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("not asked for here"))
+        let token = request.into_inner().pairing_token;
+        self.report(token.clone());
+        match token.as_str() {
+            "used" => Err(tonic::Status::unauthenticated("used")),
+            "early" => Err(tonic::Status::unavailable("restarting")),
+            _ => Ok(tonic::Response::new(handlers::proto::AnalystServicePairResponse {
+                name: "stub".to_owned(),
+                bearer_token: "gana_stub".to_owned(),
+            })),
+        }
     }
 
     async fn lease(
@@ -956,4 +987,42 @@ async fn a_revoked_runner_stops() {
     let work = garimpo_analyst::agent::work(&client, &harnesses, &settings, &stop);
     let ended = tokio::time::timeout(WAIT_MAX, work).await.unwrap();
     assert!(matches!(ended, Err(garimpo_analyst::Error::Refused(_))), "{ended:?}");
+}
+
+#[tokio::test]
+async fn an_unpaired_runner_waits_for_a_token_that_garimpo_takes() {
+    let stub = StubServer::default();
+    let channel = stub.clone().serve().await;
+    let state_dir = std::env::temp_dir().join(format!("analyses-waiting-{}", std::process::id()));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let token_file = state_dir.join("pairing");
+    let save = |token: &str| {
+        garimpo_analyst::credential::save_token(&token_file, token.as_bytes()).unwrap();
+    };
+    let stop = tokio_util::sync::CancellationToken::new();
+    let waiting = garimpo_analyst::credential::load_or_pair(
+        &state_dir,
+        Some(&token_file),
+        &channel,
+        LOOK_EVERY,
+        &stop,
+    );
+    let by_hand = async {
+        tokio::time::sleep(LOOK_EVERY * 4).await;
+        std::fs::write(&token_file, "").unwrap();
+        tokio::time::sleep(LOOK_EVERY * 4).await;
+        assert!(stub.reports.lock().unwrap().is_empty());
+        save("used");
+        stub.until_reported("used", 1).await;
+        tokio::time::sleep(LOOK_EVERY * 4).await;
+        assert_eq!(stub.reported("used"), 1);
+        save("early");
+        stub.until_reported("early", 2).await;
+        save("fresh");
+    };
+    let (paired, ()) =
+        tokio::time::timeout(WAIT_MAX, async { tokio::join!(waiting, by_hand) }).await.unwrap();
+    assert!(paired.unwrap().is_some());
+    assert_eq!(std::fs::read_to_string(state_dir.join("credential")).unwrap(), "gana_stub\n");
+    std::fs::remove_dir_all(&state_dir).unwrap();
 }

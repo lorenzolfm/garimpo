@@ -2,7 +2,7 @@
 {
   name = "publish";
   usage = "[--allow-unpushed]";
-  help = "push the four images of origin/main HEAD to GHCR; --allow-unpushed overrides";
+  help = "push the five images of origin/main HEAD to GHCR; --allow-unpushed overrides";
   tools = [
     pkgs.coreutils
     pkgs.gh
@@ -87,6 +87,7 @@
       image:garimpo \
       webImage:garimpo-web \
       workerImage:garimpo-worker \
+      analystImage:garimpo-analyst \
       fuzzImage:garimpo-fuzz; do
       attr="''${pair%%:*}"
       name="''${pair#*:}"

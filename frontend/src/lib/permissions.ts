@@ -21,7 +21,6 @@ export const PERMISSION_EXPIRY_MAX_MS = PERMISSION_EXPIRY_MAX_HOURS * 60 * 60 * 
 export const ADMIN_ERROR_FORBIDDEN = "the admin holds no live grant of this RPC";
 export const ADMIN_ERROR_NO_ADMIN = "public_id: no admin has it";
 export const ADMIN_ERROR_NO_ACTIVE_ADMIN = "public_id: no active admin has it";
-export const ADMIN_ERROR_TO_ONESELF = "public_id: no admin grants to themselves";
 export const ADMIN_ERROR_ALREADY_GRANTED = "the admin holds a live grant of that RPC already";
 export const ADMIN_ERROR_NO_LIVE_GRANT = "the admin holds no live grant of that RPC";
 
@@ -173,12 +172,6 @@ export function formatPermissionActionError(
   if (rawMessage === ADMIN_ERROR_NO_ACTIVE_ADMIN || rawMessage === ADMIN_ERROR_NO_ADMIN) {
     return {
       message: "No active admin account matches that public ID. Check the UUID and try again.",
-    };
-  }
-  if (rawMessage === ADMIN_ERROR_TO_ONESELF) {
-    return {
-      message:
-        "Admins cannot grant permissions to themselves. Ask another permitted admin to grant it.",
     };
   }
   if (rawMessage === ADMIN_ERROR_ALREADY_GRANTED) {

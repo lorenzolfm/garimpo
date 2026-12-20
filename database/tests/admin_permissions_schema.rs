@@ -217,3 +217,31 @@ async fn a_grant_with_no_granter_never_expires() {
         ["1 GrantPermission creation unrevoked", "2 GrantPermission creation unrevoked"]
     );
 }
+
+const ONESELF_DOWN: &str =
+    include_str!("../../migrations/2026-12-20-043000-0000_grants_to_oneself/down.sql");
+
+const ONESELF_UP: &str =
+    include_str!("../../migrations/2026-12-20-043000-0000_grants_to_oneself/up.sql");
+
+#[tokio::test]
+async fn the_down_migration_fails_while_a_grant_to_oneself_exists_and_keeps_it() {
+    let (_test_database, client) = setup(&[ROOT]).await.unwrap();
+    client.batch_execute(ONESELF_DOWN).await.unwrap();
+    let to_oneself = grant(1, "ListCrons", 1, None, "1 minute");
+    let constraint = "admin_user_permissions_not_granted_to_oneself";
+
+    let before_up = vec![check("granted to oneself", to_oneself.clone(), constraint)];
+    let wrong = wrong_of(&client, before_up).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    client.batch_execute(ONESELF_UP).await.unwrap();
+    client.batch_execute(&to_oneself).await.unwrap();
+    let down = vec![check("the down migration", ONESELF_DOWN.to_owned(), constraint)];
+    let wrong = wrong_of(&client, down).await;
+
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(
+        grants(&client).await.unwrap(),
+        ["1 GrantPermission creation unrevoked", "1 ListCrons 1 unrevoked"]
+    );
+}

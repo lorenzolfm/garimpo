@@ -1069,11 +1069,24 @@ mod lifecycle {
             let confirm = Action::Confirm { token, right: true, code: Some(code) };
             vec![sign_in_action(AdminId::Root), Action::Enrol(token), confirm]
         };
+        let to_oneself =
+            (index(), proptest::sample::select(vec![TestPermission::List, TestPermission::Revoke]))
+                .prop_map(|(index, permission)| {
+                    let grant = Action::Grant {
+                        token: Token::Latest(AdminId::Root),
+                        proof: Proof::Fitting(index),
+                        admin: Some(AdminId::Root),
+                        permission,
+                        expiry: Expiry::Never,
+                    };
+                    vec![sign_in_action(AdminId::Root), grant]
+                });
         proptest::prop_oneof![
             6 => index().prop_map(move |index| vec![passkey(index)]),
             2 => proptest::strategy::Just(vec![sign_in_action(AdminId::Root)]),
             2 => index().prop_map(move |index| vec![sign_in_action(AdminId::Root), passkey(index)]),
             3 => (-1..=1_i8).prop_map(totp),
+            1 => to_oneself,
             1 => proptest::strategy::Just(vec![sign_in_action(AdminId::Issued)]),
             1 => index()
                 .prop_map(move |index| vec![sign_in_action(AdminId::Issued), passkey(index)]),
@@ -1366,6 +1379,7 @@ mod lifecycle {
         EnrolEnrolled,
         EnrolRefused,
         GrantGranted,
+        GrantGrantedToOneself,
         GrantRefused,
         LockOutTried,
         PasskeySignInRefused,
@@ -1391,7 +1405,7 @@ mod lifecycle {
     }
 
     impl CoverageKind {
-        const ALL: [Self; 42] = [
+        const ALL: [Self; 43] = [
             Self::AddPasskeyAdded,
             Self::AddPasskeyRefused,
             Self::AuthenticateFull,
@@ -1412,6 +1426,7 @@ mod lifecycle {
             Self::EnrolEnrolled,
             Self::EnrolRefused,
             Self::GrantGranted,
+            Self::GrantGrantedToOneself,
             Self::GrantRefused,
             Self::LockOutTried,
             Self::PasskeySignInRefused,
@@ -2767,9 +2782,6 @@ mod lifecycle {
             if self.admin(holder).deactivated {
                 return crate::admin_permissions::GrantOutcome::NoAdmin;
             }
-            if holder == admin {
-                return crate::admin_permissions::GrantOutcome::ToOneself;
-            }
             if self.live_grant(holder, permission).is_some() {
                 return crate::admin_permissions::GrantOutcome::AlreadyGranted;
             }
@@ -3710,10 +3722,7 @@ mod lifecycle {
                             row.get::<_, Option<i32>>(4).map(|id| self.admin_id(id));
                         let origin = match (granter, expires) {
                             (None, None) => SnapshotGrantOrigin::AtCreation,
-                            (Some(by), expires) => {
-                                assert_ne!(by, holder, "no admin grants to themselves");
-                                SnapshotGrantOrigin::ByAdmin { by, expires }
-                            },
+                            (Some(by), expires) => SnapshotGrantOrigin::ByAdmin { by, expires },
                             (None, Some(expires)) => {
                                 panic!("at-creation grant has expires_at={expires}");
                             },
@@ -4373,13 +4382,21 @@ mod lifecycle {
                     proptest::prop_assert_eq!(actual, expected, "{:?}", action);
                     match actual {
                         crate::admin_permissions::GrantOutcome::Granted => {
-                            CoverageKind::GrantGranted
+                            let granted = model.grants.last().unwrap();
+                            match granted.origin {
+                                GrantOrigin::ByAdmin { by, expires: _ } if by == granted.holder => {
+                                    CoverageKind::GrantGrantedToOneself
+                                },
+                                GrantOrigin::ByAdmin { .. } => CoverageKind::GrantGranted,
+                                GrantOrigin::AtCreation => {
+                                    panic!("{action:?}: an admin made this grant")
+                                },
+                            }
                         },
                         crate::admin_permissions::GrantOutcome::Refused(refused) => {
                             permission_coverage(refused, CoverageKind::GrantRefused)
                         },
                         crate::admin_permissions::GrantOutcome::NoAdmin
-                        | crate::admin_permissions::GrantOutcome::ToOneself
                         | crate::admin_permissions::GrantOutcome::AlreadyGranted
                         | crate::admin_permissions::GrantOutcome::Expiry(_) => {
                             CoverageKind::GrantRefused

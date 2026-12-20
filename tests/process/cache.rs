@@ -734,222 +734,265 @@ async fn job_log(client: &tokio_postgres::Client, job_id: i64) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
-#[tokio::test]
-async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_builds() {
-    let test_database = database::testing::test_database().await;
-    let work = WritableCleanupDir::new(crate::directory("cache_worker_push_e2e"));
-    let src_store = work.path().join("src-store");
-    let cache_dir = work.path().join("cache-dir");
-    let cli_dir = work.path().join("cli-dir");
-    std::fs::create_dir_all(&cache_dir).unwrap();
-    std::fs::create_dir_all(&cli_dir).unwrap();
-    let cache_dir_str = cache_dir.to_str().unwrap().to_owned();
-    let src_store_uri = format!("local?root={}", src_store.to_str().unwrap());
-    let env = NixEnv::new(work.path());
+struct PushServer {
+    test_database: database::testing::TestDatabase,
+    work: WritableCleanupDir,
+    env: NixEnv,
+    src_store_uri: String,
+    booted: crate::booted::Booted,
+    substituter: String,
+    git_root: std::path::PathBuf,
+    control: crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>,
+    client: tokio_postgres::Client,
+    request: crate::proto::TriggerRunRequest,
+}
 
-    let _root_nar_sha256 = seed_local_nix_store(&src_store, &env).await;
-
-    let flake = work.path().join("flake");
-    std::fs::create_dir(&flake).unwrap();
-    std::fs::write(
-        flake.join("flake.nix"),
-        format!(
-            r#"{{
+impl PushServer {
+    async fn start(name: &str) -> Self {
+        let test_database = database::testing::test_database().await;
+        let work = WritableCleanupDir::new(crate::directory(&format!("{name}_e2e")));
+        let src_store = work.path().join("src-store");
+        let cache_dir = work.path().join("cache-dir");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(work.path().join("cli-dir")).unwrap();
+        let src_store_uri = format!("local?root={}", src_store.to_str().unwrap());
+        let env = NixEnv::new(work.path());
+        seed_local_nix_store(&src_store, &env).await;
+        let flake = work.path().join("flake");
+        std::fs::create_dir(&flake).unwrap();
+        std::fs::write(
+            flake.join("flake.nix"),
+            format!(
+                r#"{{
                 outputs = {{ self }}: {{
                     manifest = builtins.toFile "garimpo-built" (builtins.storePath "{ROOT_PATH}");
                 }};
             }}"#
-        ),
-    )
-    .unwrap();
-
-    let key_path = work.path().join("cache-key");
-    std::fs::write(&key_path, CACHE_SECRET_KEY).unwrap();
-    let mut booted = crate::booted::Booted::start(
-        "cache_worker_push_server",
-        test_database.url(),
-        &[
-            ("CACHE_SOCKET", "127.0.0.1:0"),
-            ("CACHE_DIR", &cache_dir_str),
-            ("CACHE_SIGNING_KEY_FILE", key_path.to_str().unwrap()),
-        ],
-    )
-    .await;
-    let listening = booted.line("cache listening address=").await;
-    let cache_addr = cache_address_from_line(&listening);
-    let substituter = format!("http://{cache_addr}/cache/main");
-
-    let git_root = work.path().join("git");
-    let head_sha = crate::worker::create_bare_repo(&git_root, "lorenzolfm", "demo");
-    let state_dir = work.path().join("worker-state");
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let mut control =
-        crate::proto::control_service_client::ControlServiceClient::new(booted.channel().await);
-    let issued = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let token_file = state_dir.join("pairing-token");
-    std::fs::write(&token_file, issued.token).unwrap();
-
-    let project = control
-        .upsert_project(crate::proto::UpsertProjectRequest {
-            slug: "demo".to_owned(),
-            github_owner: "lorenzolfm".to_owned(),
-            github_repo: "demo".to_owned(),
-            github_repo_id: 7701,
-            installation_id: 7702,
-            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
-            trust_policy: Some(
-                crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
-                    crate::proto::TrustedAuthorsPolicyInput {
-                        trusted_authors: vec!["lorenzolfm".to_owned()],
-                        allow_forks: false,
-                    },
-                ),
             ),
-            default_labels: Vec::new(),
-            config_override_toml: None,
-            enabled: true,
-            cache_name: Some("main".to_owned()),
-            create_only: false,
-            mode: None,
-            default_branch: None,
-        })
-        .await
-        .unwrap()
-        .into_inner()
-        .project
+        )
         .unwrap();
 
-    let request = crate::proto::TriggerRunRequest {
-        project_id: project.id,
-        trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
-            crate::proto::PushTriggerInput { base_sha: None },
-        )),
-        ref_name: "refs/heads/main".to_owned(),
-        head_sha,
-        actor: "lorenzolfm".to_owned(),
-        jobs: vec![crate::proto::NewJobInput {
-            name: "build".to_owned(),
-            kind: Some(crate::proto::JobKindInput {
-                kind: Some(crate::proto::job_kind_input::Kind::Step(())),
-            }),
-            depends_on: Vec::new(),
-            required_arch: Some(crate::proto::WorkerArchInput {
-                arch: Some(crate::worker::host_arch()),
-            }),
-            required_labels: Vec::new(),
-            spec_json: "{}".to_owned(),
-            max_attempts: Some(1),
-        }],
-    };
-    let triggered = control.trigger_run(request.clone()).await.unwrap().into_inner();
-    let job_id = triggered.jobs[0].id;
+        let key_path = work.path().join("cache-key");
+        std::fs::write(&key_path, CACHE_SECRET_KEY).unwrap();
+        let mut booted = crate::booted::Booted::start(
+            &format!("{name}_server"),
+            test_database.url(),
+            &[
+                ("CACHE_SOCKET", "127.0.0.1:0"),
+                ("CACHE_DIR", cache_dir.to_str().unwrap()),
+                ("CACHE_SIGNING_KEY_FILE", key_path.to_str().unwrap()),
+            ],
+        )
+        .await;
+        let listening = booted.line("cache listening address=").await;
+        let substituter = format!("http://{}/cache/main", cache_address_from_line(&listening));
+        let git_root = work.path().join("git");
+        let head_sha = crate::worker::create_bare_repo(&git_root, "lorenzolfm", "demo");
+        let mut control =
+            crate::proto::control_service_client::ControlServiceClient::new(booted.channel().await);
+        let project = control
+            .upsert_project(crate::proto::UpsertProjectRequest {
+                slug: "demo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "demo".to_owned(),
+                github_repo_id: 7701,
+                installation_id: 7702,
+                visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+                trust_policy: Some(
+                    crate::proto::upsert_project_request::TrustPolicy::TrustedAuthorsOnly(
+                        crate::proto::TrustedAuthorsPolicyInput {
+                            trusted_authors: vec!["lorenzolfm".to_owned()],
+                            allow_forks: false,
+                        },
+                    ),
+                ),
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+                cache_name: Some("main".to_owned()),
+                create_only: false,
+                mode: None,
+                default_branch: None,
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .project
+            .unwrap();
 
-    let (shutdown, mut worker) = crate::worker::spawn_worker(
-        &format!("http://{}", booted.grpc_address),
-        &state_dir,
-        Some(token_file),
-        &git_root,
-        vec![
-            "nix".to_owned(),
-            "--extra-experimental-features".to_owned(),
-            "nix-command flakes".to_owned(),
-            "build".to_owned(),
-            "--offline".to_owned(),
-            "--impure".to_owned(),
-            "--no-link".to_owned(),
-            "--store".to_owned(),
-            src_store_uri.clone(),
-            format!("path:{}#manifest", flake.display()),
-            DEDUP_PATH.to_owned(),
-        ],
-    );
-    let (client, connection) =
-        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
-    tokio::spawn(connection);
-    let uploaded = async {
-        loop {
-            let row = client
-                .query_one(
-                    "SELECT state::text, summary_markdown::text,
+        let request = crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                crate::proto::PushTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha,
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "build".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::worker::host_arch()),
+                }),
+                required_labels: Vec::new(),
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        };
+
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        Self {
+            test_database,
+            work,
+            env,
+            src_store_uri,
+            booted,
+            substituter,
+            git_root,
+            control,
+            client,
+            request,
+        }
+    }
+
+    async fn admin_cache(&self, args: &[&str]) -> String {
+        let output = run_admin_cache(
+            &self.work.path().join("cli-dir"),
+            self.test_database.url(),
+            self.work.path().join("cache-dir").to_str().unwrap(),
+            &self.src_store_uri,
+            &self.env,
+            args,
+        )
+        .await;
+        output.trim().to_owned()
+    }
+
+    async fn pair(&mut self, state_dir: &std::path::Path) -> std::path::PathBuf {
+        std::fs::create_dir_all(state_dir).unwrap();
+        let issued = self
+            .control
+            .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: None,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let token_file = state_dir.join("pairing-token");
+        std::fs::write(&token_file, issued.token).unwrap();
+        token_file
+    }
+
+    async fn push(&mut self, narinfos: i64) -> i64 {
+        let state_dir = self.work.path().join("worker-state");
+        let token_file = self.pair(&state_dir).await;
+        let triggered = self.control.trigger_run(self.request.clone()).await.unwrap().into_inner();
+        let job_id = triggered.jobs[0].id;
+        let (shutdown, mut worker) = crate::worker::spawn_worker(
+            &format!("http://{}", self.booted.grpc_address),
+            &state_dir,
+            Some(token_file),
+            &self.git_root,
+            vec![
+                "nix".to_owned(),
+                "--extra-experimental-features".to_owned(),
+                "nix-command flakes".to_owned(),
+                "build".to_owned(),
+                "--offline".to_owned(),
+                "--impure".to_owned(),
+                "--no-link".to_owned(),
+                "--store".to_owned(),
+                self.src_store_uri.clone(),
+                format!("path:{}#manifest", self.work.path().join("flake").display()),
+                DEDUP_PATH.to_owned(),
+            ],
+        );
+        let client = &self.client;
+        let uploaded = async {
+            loop {
+                let row = client
+                    .query_one(
+                        "SELECT state::text, summary_markdown::text,
                     (SELECT count(*) FROM nix_cache_narinfos)
                  FROM jobs WHERE id = $1",
-                    &[&job_id],
-                )
-                .await
-                .unwrap();
-            let state: &str = row.get(0);
-            assert!(
-                matches!(state, "queued" | "leased" | "running" | "succeeded"),
-                "job {state}: {:?}\n{}",
-                row.get::<_, Option<String>>(1),
-                job_log(&client, job_id).await
-            );
-            let narinfo_count: i64 = row.get(2);
-            assert!(narinfo_count <= 4);
-            if narinfo_count == 4 {
-                assert_eq!(state, "succeeded");
-                break;
+                        &[&job_id],
+                    )
+                    .await
+                    .unwrap();
+                let state: &str = row.get(0);
+                assert!(
+                    matches!(state, "queued" | "leased" | "running" | "succeeded"),
+                    "job {state}: {:?}\n{}",
+                    row.get::<_, Option<String>>(1),
+                    job_log(client, job_id).await
+                );
+                let narinfo_count: i64 = row.get(2);
+                assert!(narinfo_count <= narinfos);
+                if narinfo_count == narinfos {
+                    assert_eq!(state, "succeeded");
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        };
+        tokio::select! {
+            result = &mut worker => panic!("worker exited before upload: {result:?}"),
+            result = tokio::time::timeout(crate::WAIT_MAX, uploaded) => {
+                result.expect("worker did not upload the build closure");
+            },
         }
-    };
-    tokio::select! {
-        result = &mut worker => panic!("worker exited before upload: {result:?}"),
-        result = tokio::time::timeout(crate::WAIT_MAX, uploaded) => {
-            result.expect("worker did not upload the build closure");
-        },
-    }
-    shutdown.cancel();
-    tokio::time::timeout(crate::WAIT_MAX, worker)
-        .await
-        .expect("worker did not stop after upload")
-        .unwrap()
-        .unwrap();
-    let nar_count: i64 =
-        client.query_one("SELECT count(*) FROM nix_cache_nars", &[]).await.unwrap().get(0);
-    assert_eq!(nar_count, 3);
-    let built: String = client
-        .query_one(
-            "SELECT store_path::text FROM nix_cache_narinfos
-             WHERE store_path::text LIKE '%-garimpo-built'",
-            &[],
-        )
-        .await
-        .unwrap()
-        .get(0);
+        shutdown.cancel();
+        tokio::time::timeout(crate::WAIT_MAX, worker)
+            .await
+            .expect("worker did not stop after upload")
+            .unwrap()
+            .unwrap();
 
-    let public_key = run_admin_cache(
-        &cli_dir,
-        test_database.url(),
-        &cache_dir_str,
-        &src_store_uri,
-        &env,
-        &["public-key", "main"],
-    )
-    .await
-    .trim()
-    .to_owned();
+        job_id
+    }
+
+    async fn built(&self) -> String {
+        self.client
+            .query_one(
+                "SELECT store_path::text FROM nix_cache_narinfos
+                 WHERE store_path::text LIKE '%-garimpo-built'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+}
+
+#[tokio::test]
+async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_builds() {
+    let mut server = PushServer::start("cache_worker_push").await;
+    server.push(4).await;
+    let nar_count: i64 =
+        server.client.query_one("SELECT count(*) FROM nix_cache_nars", &[]).await.unwrap().get(0);
+    assert_eq!(nar_count, 3);
+    let built = server.built().await;
+    let public_key = server.admin_cache(&["public-key", "main"]).await;
     assert_eq!(public_key, CACHE_PUBLIC_KEY);
 
-    let dst_store = work.path().join("dst-machine");
+    let dst_store = server.work.path().join("dst-machine");
     std::fs::create_dir_all(&dst_store).unwrap();
     let dst_store_uri = format!("local?root={}", dst_store.to_str().unwrap());
     let mut copy = tokio::process::Command::new("nix");
-    env.apply(&mut copy);
+    server.env.apply(&mut copy);
     copy.args([
         "--extra-experimental-features",
         "nix-command",
         "copy",
         "--from",
-        &substituter,
+        &server.substituter,
         "--to",
         &dst_store_uri,
         "--trusted-public-keys",
@@ -976,33 +1019,22 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     assert_eq!(std::fs::read_to_string(&fetched_leaf).unwrap(), "leaf payload\n");
     assert_eq!(std::fs::read_to_string(&fetched_root).unwrap(), format!("refs {LEAF_PATH}\n"));
 
-    let second_store = work.path().join("second-worker-store");
+    let second_store = server.work.path().join("second-worker-store");
     std::fs::create_dir_all(&second_store).unwrap();
-    let second_state = work.path().join("new-worker");
-    std::fs::create_dir_all(&second_state).unwrap();
-    let token = control
-        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-            labels: Vec::new(),
-            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
-            machine_name: None,
-        })
-        .await
-        .unwrap()
-        .into_inner();
-    let file = second_state.join("pairing-token");
-    std::fs::write(&file, token.token).unwrap();
-    let mut read_only = request;
+    let second_state = server.work.path().join("new-worker");
+    let file = server.pair(&second_state).await;
+    let mut read_only = server.request.clone();
     read_only.ref_name = "refs/heads/review".to_owned();
-    let second_job = control.trigger_run(read_only).await.unwrap().into_inner().jobs[0].id;
+    let second_job = server.control.trigger_run(read_only).await.unwrap().into_inner().jobs[0].id;
     let (shutdown, mut worker) = crate::worker::spawn_named_worker(
         "second-worker",
-        &format!("http://{}", booted.grpc_address),
+        &format!("http://{}", server.booted.grpc_address),
         &second_state,
         Some(file),
-        &git_root,
+        &server.git_root,
         vec![
             "env".to_owned(),
-            format!("NIX_CONF_DIR={}", env.conf_dir),
+            format!("NIX_CONF_DIR={}", server.env.conf_dir),
             "NIX_USER_CONF_FILES=".to_owned(),
             "nix".to_owned(),
             "--extra-experimental-features".to_owned(),
@@ -1021,7 +1053,8 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     );
     let fetched = async {
         loop {
-            let row = client
+            let row = server
+                .client
                 .query_one(
                     "SELECT state::text, summary_markdown::text FROM jobs WHERE id = $1",
                     &[&second_job],
@@ -1034,7 +1067,7 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
                 state => panic!(
                     "second worker {state}: {:?}\n{}",
                     row.get::<_, Option<String>>(1),
-                    job_log(&client, second_job).await
+                    job_log(&server.client, second_job).await
                 ),
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -1056,5 +1089,102 @@ async fn worker_pushes_closure_via_grpc_and_second_store_substitutes_with_zero_b
     );
 
     assert_eq!(std::fs::read_to_string(second_store.join(manifest)).unwrap(), ROOT_PATH);
-    booted.terminate().await.well();
+    server.booted.terminate().await.well();
+}
+
+async fn nix(env: &NixEnv, args: &[&str]) -> std::process::Output {
+    let mut command = tokio::process::Command::new("nix");
+    env.apply(&mut command);
+    command.args(["--extra-experimental-features", "nix-command"]).args(args);
+    tokio::time::timeout(crate::WAIT_MAX, command.output()).await.unwrap().unwrap()
+}
+
+async fn nix_ok(env: &NixEnv, args: &[&str]) -> String {
+    let output = nix(env, args).await;
+    assert!(output.status.success(), "nix {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[tokio::test]
+async fn worker_leaves_signed_paths_upstream_and_a_second_store_reads_both_caches() {
+    let mut server = PushServer::start("cache_upstream").await;
+    let upstream_key = server.work.path().join("upstream-key");
+    let forged_key = server.work.path().join("forged-key");
+    for file in [&upstream_key, &forged_key] {
+        let args = ["key", "generate-secret", "--key-name", "upstream-1"];
+        std::fs::write(file, nix_ok(&server.env, &args).await).unwrap();
+    }
+    let mut to_public = tokio::process::Command::new("nix");
+    server.env.apply(&mut to_public);
+    to_public
+        .args(["--extra-experimental-features", "nix-command", "key", "convert-secret-to-public"])
+        .stdin(std::fs::File::open(&upstream_key).unwrap());
+    let upstream_public = String::from_utf8(to_public.output().await.unwrap().stdout).unwrap();
+    let upstream_public = upstream_public.trim();
+    for (key, path) in [(&upstream_key, LEAF_PATH), (&forged_key, DEDUP_PATH)] {
+        let key = key.to_str().unwrap();
+        let store = &server.src_store_uri;
+        nix_ok(&server.env, &["store", "sign", "--store", store, "--key-file", key, path]).await;
+    }
+    let upstream = format!("file://{}", server.work.path().join("upstream").display());
+    let copy =
+        ["copy", "--no-check-sigs", "--from", &server.src_store_uri, "--to", &upstream, LEAF_PATH];
+    nix_ok(&server.env, &copy).await;
+    assert_eq!(
+        server.admin_cache(&["upstream", "main"]).await,
+        "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
+    );
+    assert_eq!(server.admin_cache(&["upstream", "main", upstream_public]).await, upstream_public);
+
+    let job_id = server.push(3).await;
+    let stored: Vec<String> = server
+        .client
+        .query("SELECT store_path::text FROM nix_cache_narinfos ORDER BY 1", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let built = server.built().await;
+    let mut expected = vec![ROOT_PATH.to_owned(), DEDUP_PATH.to_owned(), built.clone()];
+    expected.sort();
+    assert_eq!(stored, expected);
+    let (_, leaf_bytes) =
+        dump_nar_for_dir(&server.work.path().join("src-store").join(&LEAF_PATH[1..]), &server.env)
+            .await;
+    let log = job_log(&server.client, job_id).await;
+    let left = format!(
+        "[garimpo-worker] left 1 of 4 closure paths ({leaf_bytes} bytes unpacked) to the \
+         upstream caches that sign them\n"
+    );
+    assert!(log.contains(&left), "{log}");
+
+    let alone = run_nix_build(
+        &server.work.path().join("garimpo-only"),
+        &server.substituter,
+        CACHE_PUBLIC_KEY,
+        &built,
+        &server.env,
+    )
+    .await;
+    assert!(!alone.status.success());
+    let second = server.work.path().join("both-caches");
+    let fetched = run_nix_build(
+        &second,
+        &format!("{} {upstream}", server.substituter),
+        &format!("{CACHE_PUBLIC_KEY} {upstream_public}"),
+        &built,
+        &server.env,
+    )
+    .await;
+    assert!(fetched.status.success(), "{}", String::from_utf8_lossy(&fetched.stderr));
+    assert_eq!(
+        std::fs::read_to_string(second.join(&LEAF_PATH[1..]).join("data.txt")).unwrap(),
+        "leaf payload\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(second.join(&ROOT_PATH[1..]).join("ref.txt")).unwrap(),
+        format!("refs {LEAF_PATH}\n")
+    );
+    server.booted.terminate().await.well();
 }

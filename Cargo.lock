@@ -977,6 +977,7 @@ dependencies = [
  "deadpool",
  "diesel",
  "doctest_macros",
+ "ed25519-dalek",
  "features",
  "flate2",
  "garimpo",
@@ -1048,12 +1049,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "garimpo-cli"
+version = "0.1.0"
+dependencies = [
+ "garimpo-cli",
+ "prost",
+ "prost-types",
+ "proto_build",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "toml",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "garimpo-worker"
 version = "0.1.0"
 dependencies = [
  "aho-corasick",
  "artifacts",
  "base64",
+ "ed25519-dalek",
  "project_config",
  "prost",
  "prost-types",
@@ -2189,6 +2209,7 @@ version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
@@ -2767,6 +2788,7 @@ dependencies = [
  "socket2",
  "sync_wrapper",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tokio-util",
  "tower",

@@ -1,9 +1,9 @@
 import type {
   GetMutationReportResponse,
+  MutationPriorityTier,
   SurvivingMutant,
   SurvivingMutantCluster,
 } from "./proto/garimpo/v1/runs.ts";
-import { MutationPriorityTier } from "./proto/garimpo/v1/runs.ts";
 import type { StatusTone } from "./components/ui/StatusBadge.svelte";
 
 export type PriorityTierName = "configured" | "security" | "core" | "standard";
@@ -151,21 +151,19 @@ function inferPackageFromFile(packageName: string | undefined, file: string): st
   return "root";
 }
 
+const PRIORITY_TIER_NAMES: Record<MutationPriorityTier, PriorityTierName> = {
+  0: "standard",
+  1: "standard",
+  2: "core",
+  3: "security",
+  4: "configured",
+};
+
 export function priorityTierName(tier: MutationPriorityTier | undefined): PriorityTierName {
-  switch (tier) {
-    case MutationPriorityTier.CONFIGURED:
-      return "configured";
-    case MutationPriorityTier.SECURITY:
-      return "security";
-    case MutationPriorityTier.CORE:
-      return "core";
-    case MutationPriorityTier.STANDARD:
-    case MutationPriorityTier.UNSPECIFIED:
-    case undefined:
-      return "standard";
-    default:
-      return "standard";
+  if (tier === undefined) {
+    return "standard";
   }
+  return Object.hasOwn(PRIORITY_TIER_NAMES, tier) ? PRIORITY_TIER_NAMES[tier] : "standard";
 }
 
 export function priorityTierLabel(tier: PriorityTierName): string {

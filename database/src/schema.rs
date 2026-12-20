@@ -1388,6 +1388,12 @@ diesel::table! {
 }
 
 diesel::table! {
+    nix_cache_upstream_paths (narinfo_id) {
+        narinfo_id -> Int8,
+    }
+}
+
+diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::NixCacheName;
@@ -1404,6 +1410,7 @@ diesel::table! {
         priority -> PositiveInteger,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        upstream_public_keys -> Nullable<Array<Nullable<Text>>>,
     }
 }
 
@@ -1958,6 +1965,7 @@ diesel::joinable!(nix_cache_pins -> jobs (job_id));
 diesel::joinable!(nix_cache_uploads -> jobs (job_id));
 diesel::joinable!(nix_cache_uploads -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_uploads -> nix_caches (cache_id));
+diesel::joinable!(nix_cache_upstream_paths -> nix_cache_narinfos (narinfo_id));
 diesel::joinable!(project_analysis_opt_ins -> project_observability (project_id));
 diesel::joinable!(project_notification_channels -> projects (project_id));
 diesel::joinable!(project_observability -> projects (project_id));
