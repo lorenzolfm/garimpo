@@ -330,7 +330,8 @@ pub async fn lease_job(
                         )
                         .await?,
                     );
-                    let secrets = if leased.job.kind.is_batch() {
+                    let declared = leased.job.declared_secrets();
+                    let secrets = if declared.is_empty() {
                         Vec::new()
                     } else if let Some(deploy_ref) =
                         database::types::ci::DeployRef::for_trigger_and_ref(
@@ -338,13 +339,16 @@ pub async fn lease_job(
                             &leased.run.ref_name,
                         )
                     {
-                        database::queries::ci_projects::list_project_secrets_for_deploy_ref(
-                            connection,
-                            leased.run.project_id,
-                            &deploy_ref,
-                            secret_limit,
-                        )
-                        .await?
+                        let mut stored =
+                            database::queries::ci_projects::list_project_secrets_for_deploy_ref(
+                                connection,
+                                leased.run.project_id,
+                                &deploy_ref,
+                                secret_limit,
+                            )
+                            .await?;
+                        stored.retain(|secret| declared.contains(&secret.meta.name.as_str()));
+                        stored
                     } else {
                         Vec::new()
                     };

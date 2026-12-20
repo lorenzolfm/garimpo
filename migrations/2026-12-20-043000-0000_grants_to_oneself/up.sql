@@ -1,0 +1,2 @@
+ALTER TABLE admin_user_permissions
+  DROP CONSTRAINT admin_user_permissions_not_granted_to_oneself;

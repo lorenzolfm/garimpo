@@ -96,6 +96,12 @@ describe("test-report helpers", () => {
     assert.equal(testReport.failureKindLabel(controlProto.JunitFailureKind.ERROR), "Error");
     assert.equal(testReport.failureKindLabel(controlProto.JunitFailureKind.FAILURE), "Failure");
     assert.equal(testReport.failureKindLabel(controlProto.JunitFailureKind.UNSPECIFIED), "Failure");
+    assert.equal(
+      testReport.failureKindLabel(
+        /** @type {import("../src/lib/proto/garimpo/v1/control").JunitFailureKind} */ (99),
+      ),
+      "Failure",
+    );
   });
 
   it("computes total test count and detects non-empty reports", () => {

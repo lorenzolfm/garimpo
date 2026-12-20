@@ -1,6 +1,7 @@
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 
+pub(super) const BADGE_CACHE_CONTROL: &str = "no-store, no-cache, max-age=0, must-revalidate";
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::test]
@@ -199,7 +200,9 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
     let unknown_slug = axum::http::Request::get("/badges/does-not-exist.svg")
         .body(axum::body::Body::empty())
         .unwrap();
-    assert_eq!(served.rest(unknown_slug).await.status(), axum::http::StatusCode::NOT_FOUND);
+    let response = served.rest(unknown_slug).await;
+    assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND);
+    assert_eq!(response.headers()["cache-control"], BADGE_CACHE_CONTROL);
 
     let no_runs = axum::http::Request::get("/badges/public-demo.svg")
         .body(axum::body::Body::empty())
@@ -210,7 +213,7 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
         response.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
         "image/svg+xml; charset=utf-8",
     );
-    assert_eq!(response.headers().get(axum::http::header::CACHE_CONTROL).unwrap(), "no-cache");
+    assert_eq!(response.headers()["cache-control"], BADGE_CACHE_CONTROL);
     assert_eq!(
         response.headers().get(axum::http::header::X_CONTENT_TYPE_OPTIONS).unwrap(),
         "nosniff",
@@ -316,7 +319,7 @@ async fn private_badge_requires_valid_scoped_token_and_hides_unauthorized_projec
         response.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
         "image/svg+xml; charset=utf-8",
     );
-    assert_eq!(response.headers().get(axum::http::header::CACHE_CONTROL).unwrap(), "no-cache");
+    assert_eq!(response.headers()["cache-control"], BADGE_CACHE_CONTROL);
     assert_eq!(
         response.headers().get(axum::http::header::X_CONTENT_TYPE_OPTIONS).unwrap(),
         "nosniff",

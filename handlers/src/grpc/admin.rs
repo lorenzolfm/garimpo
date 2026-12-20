@@ -35,8 +35,6 @@ pub const NO_ADMIN: &str = "public_id: no admin has it";
 
 pub const NO_ACTIVE_ADMIN: &str = "public_id: no active admin has it";
 
-pub const TO_ONESELF: &str = "public_id: no admin grants to themselves";
-
 pub const ALREADY_GRANTED: &str = "the admin holds a live grant of that RPC already";
 
 pub const NO_LIVE_GRANT: &str = "the admin holds no live grant of that RPC";
@@ -1083,9 +1081,6 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             },
             features::admin_permissions::GrantOutcome::NoAdmin => {
                 Err(tonic::Status::not_found(NO_ACTIVE_ADMIN))
-            },
-            features::admin_permissions::GrantOutcome::ToOneself => {
-                Err(tonic::Status::invalid_argument(TO_ONESELF))
             },
             features::admin_permissions::GrantOutcome::AlreadyGranted => {
                 Err(tonic::Status::already_exists(ALREADY_GRANTED))

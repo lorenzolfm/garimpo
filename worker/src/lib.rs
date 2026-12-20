@@ -4,6 +4,7 @@ pub mod changed_files;
 pub mod config;
 pub mod init;
 pub mod junit;
+pub mod local_work;
 pub mod logging;
 pub mod logs;
 pub mod mutation_diff;

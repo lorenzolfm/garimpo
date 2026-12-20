@@ -12,6 +12,7 @@ pub mod analyses;
 pub mod batch;
 pub mod ci_projects;
 pub mod ci_runs;
+pub mod ci_schedules;
 pub mod ci_watch;
 pub mod ci_workers;
 pub mod cron;

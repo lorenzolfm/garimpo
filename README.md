@@ -1,5 +1,7 @@
 # garimpo
 
+[![Build status](https://garimpo-hooks.lorenzo.sh/badges/garimpo.svg)](https://github.com/lorenzolfm/garimpo/commits/main)
+
 Self-hosted Rust + Nix CI, continuous fuzzing and mutation testing for `lorenzolfm`'s repositories: `garimpo` (server), `garimpo-worker` and `garimpo-web`. This repo was called `ci`; it takes over the earlier standalone `garimpo` project (#29).
 
 ## Goals
@@ -53,9 +55,46 @@ Default-branch pushes still run CI and sync the manifest. A tag with the same na
 In `ci.toml`, use `when.event = ["tag"]` for tag steps and `when.event = ["push"]` for branch
 steps. To limit a step to particular tags, use a full ref such as `when.branch = ["refs/tags/v*"]`.
 
+To run CI on a schedule, add up to 16 `[[triggers.schedules]]` entries to `garimpo.toml`:
+
+```toml
+[[triggers.schedules]]
+name = "weekly-audit"
+cron = "0 6 * * 1"
+branch = "main"
+time_zone = "America/New_York"
+```
+
+Only `cron` is required. It takes five fields and must leave at least 5 minutes between runs.
+`branch` defaults to the project's default branch and `time_zone` to `UTC`. A local time that a
+clock change skips does not run, and one that it repeats runs twice.
+
+The run uses the branch's last commit that garimpo accepted from a push or a same-repository PR.
+Until there is one, the schedule is skipped with a warning in the server log, so a branch other
+than the default usually needs `on_push = true` and an entry in `triggers.branches`. A minute
+missed while the server is down is not made up. Schedules come only from the synced `garimpo.toml`, not from `config_override_toml`.
+
 Each step gets one attempt by default. Set `max_attempts` from 1 to 100 to retry failures and
 timeouts. The limit includes the first attempt. With `allow_failure = true`, an exhausted failure
 or timeout stays visible and counts as success for dependencies and the run.
+
+To give a step project secrets, add them on the project's Secrets tab and list their names:
+
+```toml
+[[steps]]
+name = "deploy"
+needs = ["test"]
+command = "./scripts/deploy.sh"
+secrets = ["DEPLOY_TOKEN"]
+when.event = ["push"]
+when.branch = ["main"]
+```
+
+The step gets them as environment variables, and no other step does. Garimpo replaces their values
+with `[REDACTED]` in the log, summary, annotations and JUnit reports. It doesn't change files in
+`artifacts`, so keep secrets out of them. The step fails before it starts if the project has no
+secret of that name for the branch or tag. Pull request runs never get secrets.
+[Steps with secrets](docs/worker.md#steps-with-secrets) explains how the worker isolates them.
 
 Set `junit_reports` on a step to show its test results on the run page and in the GitHub check, for
 example `junit_reports = ["target/nextest/default/junit.xml", "packages/**/junit.xml"]`. Paths are
@@ -190,8 +229,8 @@ The listener ignores all query parameters, including `branch` and `token`. Priva
 unknown projects and invalid slugs all return the same 404.
 
 The public listener reserves one separate database connection per pod for badge reads.
-Before upgrading, check that PostgreSQL allows at least 89 usable connections across
-two pods and a command. The server previously required 87.
+Before upgrading, check that PostgreSQL allows at least 91 usable connections across
+two pods and a command. The server previously required 89.
 
 Set the web app's optional `GARIMPO_PUBLIC_BADGE_URL` to the public HTTP(S) origin
 (`https://garimpo-hooks.lorenzo.sh` in production), without credentials, a path, query or
