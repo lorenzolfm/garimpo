@@ -1,4 +1,5 @@
 const PRUNE_BATCHES_MAX: usize = 64;
+const UPSTREAM_PAGES_MAX: usize = 4096;
 const RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(30);
 const INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
 
@@ -125,12 +126,33 @@ async fn reconcile(
     Ok(())
 }
 
+async fn mark_upstream(pool: &database::Pool) -> Result<usize, stop::Error> {
+    let mut after = None;
+    let mut marked = 0_usize;
+    for _ in 0..UPSTREAM_PAGES_MAX {
+        let page = database::within(
+            database::Budget::of(1),
+            features::nix_cache::mark_upstream_page(pool, after),
+        )
+        .await?;
+        marked += page.marked;
+        if page.next.is_none() {
+            return Ok(marked);
+        }
+        assert!(page.next > after, "pages of narinfos advance");
+        after = page.next;
+    }
+    tracing::warn!(marked, "Nix cache upstream check reached its page limit");
+    Ok(marked)
+}
+
 pub async fn collect(
     pool: &database::Pool,
     store: &crate::cache::store::LocalNarStore,
     policy: Policy,
 ) -> Result<usize, stop::Error> {
     let Policy { max_age, max_bytes, target_bytes } = policy;
+    let upstream = mark_upstream(pool).await?;
     let mut budget = None;
     let mut removed = 0_usize;
     for _ in 0..PRUNE_BATCHES_MAX {
@@ -173,7 +195,7 @@ pub async fn collect(
     if bytes > max_bytes {
         tracing::warn!(bytes, max_bytes, "Nix cache still above high watermark after cleanup");
     }
-    tracing::info!(removed, bytes, max_bytes, target_bytes, "collected Nix cache");
+    tracing::info!(removed, upstream, bytes, max_bytes, target_bytes, "collected Nix cache");
     Ok(removed)
 }
 

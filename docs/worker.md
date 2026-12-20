@@ -85,9 +85,46 @@ extra-substituters = https://cache.example.ts.net/cache/main
 extra-trusted-public-keys = main:<base64 from the server>
 ```
 
+Keep the [upstream caches](#upstream-caches) configured too. Nix includes
+`cache.nixos.org` unless you replace `substituters`.
+
 Verify a published store path on a second machine with
-`nix copy --from https://cache.example.ts.net/cache/main /nix/store/…`.
-Check the endpoint with `curl -fsS https://cache.example.ts.net/cache/main/nix-cache-info`.
+`nix build --no-link --max-jobs 0 /nix/store/…`, which fetches from every configured
+cache and builds nothing. `nix copy --from` needs the whole closure in one cache, so it
+fails for a path that refers to an upstream one. Check the endpoint with `curl -fsS https://cache.example.ts.net/cache/main/nix-cache-info`.
+
+### Upstream caches
+
+Workers don't upload a path that an upstream cache already signs. By default, the only
+upstream of a cache is `cache.nixos.org`. The server keeps the setting per cache and
+sends it in each lease. Show or replace it on the server:
+
+```sh
+garimpo admin cache upstream main
+garimpo admin cache upstream main \
+  cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= \
+  "example-1:<base64 public key>"
+garimpo admin cache upstream main --none
+```
+
+The second command replaces the whole list, so repeat the keys to keep. A cache accepts
+up to eight keys with distinct names, none of them its own. `--none` makes workers
+upload whole closures again. The cache must exist first.
+
+The worker checks the Ed25519 signature over the path, NAR hash, NAR size and references
+that Nix reports. It uploads a path whose upstream signature is false or altered, and a
+path built locally that has no signature. The job log says how many paths were left to
+upstream, with their unpacked size.
+
+A published path can therefore refer to paths that only an upstream cache has. Every
+client needs each upstream's URL and key next to Garimpo's. Check them all before adding
+a key: Nix daemons, developer machines, builder VMs and other CI. If an upstream later
+deletes a path, clients must build it.
+
+To stop using an upstream, remove its key here before removing it from the clients. The
+next successful push then uploads the missing paths of its closure. Closures published
+before that still need the upstream. `garimpo admin cache import` always stores the whole
+closure.
 
 ### Publication and cleanup
 
@@ -112,7 +149,15 @@ Active uploads and each project's newest successful default-branch cache closure
 are protected, even if all paths were cache hits. Rerunning a job keeps the previous
 closure pinned until a successful replacement. Protected data can exceed the limit.
 Allow extra space for it and for in-flight transfers. Evicting a dependency removes
-the narinfos that require it. Each pass removes up to 65,536 NARs from the index and
+the narinfos that require it, except when an [upstream cache](#upstream-caches) signs the
+dependency.
+
+Cleanup also checks signatures on the server, to find stored paths that an upstream signs.
+It doesn't protect them as part of a closure, and downloads don't extend their life. They
+expire `CACHE_MAX_AGE_DAYS` after upload, or earlier if space runs out. The `upstream`
+field of the cleanup log counts the paths newly recognized.
+
+Each pass removes up to 65,536 NARs from the index and
 also checks the disk for files left by interrupted transfers or failed commits.
 The cleanup log reports indexed compressed bytes after each pass and warns when
 they still exceed the high watermark. Check volume usage separately for temporary

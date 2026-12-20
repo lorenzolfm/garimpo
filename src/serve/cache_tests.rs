@@ -1418,6 +1418,18 @@ impl CacheGrpcHarness {
         path: &str,
         references: &[&str],
     ) -> database::types::Sha256Digest {
+        self.stage_signed_path(bearer, job_id, lease_id, path, references, Vec::new()).await
+    }
+
+    async fn stage_signed_path(
+        &mut self,
+        bearer: &str,
+        job_id: i64,
+        lease_id: i64,
+        path: &str,
+        references: &[&str],
+        signatures: Vec<String>,
+    ) -> database::types::Sha256Digest {
         let raw = path.as_bytes();
         let compressed = zstd::stream::encode_all(raw, 3).unwrap();
         let meta = upload_metadata(
@@ -1429,6 +1441,7 @@ impl CacheGrpcHarness {
             &compressed,
             references.iter().map(|s| s.strip_prefix("/nix/store/").unwrap().to_owned()).collect(),
         );
+        let meta = crate::proto::UploadNarMetadata { signatures, ..meta };
         let messages = upload_stream_messages(meta, &compressed, 64);
         let result = self
             .worker
@@ -1812,6 +1825,181 @@ async fn cache_retention_stops_advertising_paths_that_lost_a_dependency() {
     let count: i64 =
         client.query_one("SELECT count(*) FROM nix_cache_narinfos", &[]).await.unwrap().get(0);
     assert_eq!(count, 0);
+    drop(closer);
+}
+
+fn upstream_key() -> (ed25519_dalek::SigningKey, database::types::nix_cache::NixUpstreamKeys) {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[7; 32]);
+    let public = features::nix_cache::format_public_key(
+        &"upstream-1".parse().unwrap(),
+        &database::types::nix_cache::Ed25519PublicKey::from_bytes(key.verifying_key().to_bytes()),
+    );
+    (key, database::types::nix_cache::NixUpstreamKeys::parse([public]).unwrap())
+}
+
+fn upstream_signature(key: &ed25519_dalek::SigningKey, path: &str, references: &[&str]) -> String {
+    let references = references
+        .iter()
+        .map(|reference| reference.strip_prefix("/nix/store/").unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let fingerprint = features::nix_cache::narinfo_fingerprint(
+        &path.parse().unwrap(),
+        &sha256(path.as_bytes()),
+        database::types::PositiveBigint::try_from(i64::try_from(path.len()).unwrap()).unwrap(),
+        &database::types::nix_cache::NixReferences::parse_and_sort(references).unwrap(),
+    );
+    features::nix_cache::sign_fingerprint(&"upstream-1".parse().unwrap(), key, &fingerprint)
+}
+
+#[tokio::test]
+async fn cache_retention_drops_upstream_paths_without_dropping_their_dependents() {
+    let mut harness = CacheGrpcHarness::start(
+        "cache-upstream",
+        true,
+        features::nix_cache::RunUploadLimiter::new(),
+    )
+    .await;
+    let bearer = harness.pair_worker("worker-a").await;
+    let project = harness.upsert_project("one", 5101, Some("main")).await;
+    let store = garimpo::cache::store::LocalNarStore::new(harness.cache_dir.clone().unwrap());
+    let (pool, closer, client) = pool_of(&harness.test_database).await;
+    let main = database::types::nix_cache::NixCacheName::parse("main").unwrap();
+    let (key, keys) = upstream_key();
+
+    let glibc = "/nix/store/00000000000000000000000000000001-glibc";
+    let forged = "/nix/store/00000000000000000000000000000002-forged";
+    let app = "/nix/store/00000000000000000000000000000003-app";
+    let tool = "/nix/store/00000000000000000000000000000004-tool";
+    let (job, lease) = harness.running_push(project.id, &bearer, "main").await;
+    let signature = upstream_signature(&key, glibc, &[]);
+    let glibc_hash =
+        harness.stage_signed_path(&bearer, job, lease, glibc, &[], vec![signature.clone()]).await;
+    let forged_hash =
+        harness.stage_signed_path(&bearer, job, lease, forged, &[], vec![signature]).await;
+    let app_hash = harness.stage_path(&bearer, job, lease, app, &[glibc]).await;
+    let tool_hash = harness.stage_path(&bearer, job, lease, tool, &[forged]).await;
+    harness.finish_job(&bearer, job, lease, true).await;
+
+    client
+        .execute("ALTER TABLE nix_cache_nars DISABLE TRIGGER nix_cache_nars_immutable", &[])
+        .await
+        .unwrap();
+    client
+        .execute("UPDATE nix_cache_nars SET created_at = now() - interval '15 days'", &[])
+        .await
+        .unwrap();
+    let policy = retention_policy(14, i64::MAX, 0);
+    assert_eq!(garimpo::cache::retention::collect(&pool, &store, policy).await.unwrap(), 0);
+
+    assert_eq!(
+        database::within(
+            database::Budget::of(1),
+            features::nix_cache::set_upstream_keys(&pool, &main, keys.clone())
+        )
+        .await
+        .unwrap(),
+        features::nix_cache::UpstreamKeysOutcome::Found(keys)
+    );
+    assert_eq!(garimpo::cache::retention::collect(&pool, &store, policy).await.unwrap(), 1);
+    assert!(!store.nar_exists(&glibc_hash).unwrap());
+    for hash in [forged_hash, app_hash, tool_hash] {
+        assert!(store.nar_exists(&hash).unwrap());
+    }
+
+    client.execute("DELETE FROM nix_cache_pins", &[]).await.unwrap();
+    client
+        .execute(
+            "UPDATE nix_cache_access a SET accessed_at = now() - interval '15 days'
+               FROM nix_cache_narinfos i WHERE i.nar_id = a.nar_id AND i.store_path::text = $1",
+            &[&forged],
+        )
+        .await
+        .unwrap();
+    assert_eq!(garimpo::cache::retention::collect(&pool, &store, policy).await.unwrap(), 2);
+    let left: Vec<String> = client
+        .query("SELECT store_path::text FROM nix_cache_narinfos", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(left, [app]);
+    drop(closer);
+}
+
+#[tokio::test]
+async fn cache_leases_carry_upstream_keys_and_changing_them_forgets_the_marks() {
+    let mut harness = CacheGrpcHarness::start(
+        "cache-upstream-keys",
+        true,
+        features::nix_cache::RunUploadLimiter::new(),
+    )
+    .await;
+    let bearer = harness.pair_worker("worker-a").await;
+    let project = harness.upsert_project("one", 5101, Some("main")).await;
+    let (pool, closer, client) = pool_of(&harness.test_database).await;
+    let main = database::types::nix_cache::NixCacheName::parse("main").unwrap();
+    let (key, keys) = upstream_key();
+    let empty = database::types::nix_cache::NixUpstreamKeys::empty();
+    assert_eq!(
+        database::within(
+            database::Budget::of(1),
+            features::nix_cache::set_upstream_keys(&pool, &main, keys.clone())
+        )
+        .await
+        .unwrap(),
+        features::nix_cache::UpstreamKeysOutcome::NotFound
+    );
+
+    let push = || {
+        crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
+            base_sha: None,
+        })
+    };
+    harness.trigger_single_job(project.id, push(), "refs/heads/main", "lorenzolfm").await;
+    let lease = harness.lease_job(&bearer).await;
+    assert_eq!(
+        lease.cache_upstream_public_keys,
+        ["cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="]
+    );
+    let job = lease.job.unwrap().id;
+    harness.start_job(&bearer, job, lease.lease_id).await;
+    let path = "/nix/store/00000000000000000000000000000001-glibc";
+    let signature = upstream_signature(&key, path, &[]);
+    harness.stage_signed_path(&bearer, job, lease.lease_id, path, &[], vec![signature]).await;
+    harness.finish_job(&bearer, job, lease.lease_id, true).await;
+
+    for (keys, marked) in [(keys, 1), (empty, 0)] {
+        let texts: Vec<_> = keys.as_slice().iter().map(ToString::to_string).collect();
+        assert_eq!(
+            database::within(
+                database::Budget::of(1),
+                features::nix_cache::set_upstream_keys(&pool, &main, keys.clone())
+            )
+            .await
+            .unwrap(),
+            features::nix_cache::UpstreamKeysOutcome::Found(keys)
+        );
+        let page = database::within(
+            database::Budget::of(1),
+            features::nix_cache::mark_upstream_page(&pool, None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page, features::nix_cache::UpstreamPage { marked, next: None });
+        let rows: i64 = client
+            .query_one("SELECT count(*) FROM nix_cache_upstream_paths", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(rows, i64::try_from(marked).unwrap());
+        harness.trigger_single_job(project.id, push(), "refs/heads/main", "lorenzolfm").await;
+        let lease = harness.lease_job(&bearer).await;
+        assert_eq!(lease.cache_upstream_public_keys, texts);
+        let job = lease.job.unwrap().id;
+        harness.start_job(&bearer, job, lease.lease_id).await;
+        harness.finish_job(&bearer, job, lease.lease_id, true).await;
+    }
     drop(closer);
 }
 

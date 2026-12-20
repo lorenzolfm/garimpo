@@ -69,6 +69,10 @@ live job and lease IDs, and checks expiry, branch and cache. It rechecks authori
 when the stream finishes. A successful job completion publishes the staged metadata
 atomically. An expired, superseded or cancelled lease cannot publish.
 
+Workers skip paths signed by a cache's [upstream keys](worker.md#upstream-caches). Both the
+worker and the server verify these signatures, so a job cannot keep a path out of the
+cache or exempt it from retention rules by attaching a false one.
+
 Workers upload over their existing gRPC connection. Secure that channel because it
 delivers the trusted public key and cache origin. Keep worker credentials and sealing
 keys out of job environments. See [worker setup](worker.md#binary-cache-uploads).
