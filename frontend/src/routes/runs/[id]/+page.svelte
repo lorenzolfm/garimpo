@@ -1494,7 +1494,14 @@
               {/if}
             </div>
           </header>
-          {#if selectedJob.summary}
+          {#if selectedJob.replacedByRunId}
+            <a
+              class="block px-4 py-3 text-xs text-accent hover:underline"
+              href={`/runs/${selectedJob.replacedByRunId}`}
+            >
+              Replaced by run #{selectedJob.replacedByRunId} →
+            </a>
+          {:else if selectedJob.summary}
             <MarkdownSummary content={selectedJob.summary} />
           {/if}
           {#if mutation}

@@ -9,6 +9,8 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
+diesel::joinable!(crate::schema::jobs -> crate::schema::runs (run_id));
+
 pair_not_equal!(crate::schema::github_run_refs::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::github_ref_heads::table, crate::schema::github_run_refs::table);
@@ -404,18 +406,28 @@ pub enum JobLifecycle {
 pub enum SkipReason {
     Condition,
     Paths,
+    Replaced(crate::types::RunId),
 }
 
 impl SkipReason {
     #[must_use]
-    pub const fn describe(self) -> &'static str {
+    pub fn describe(self) -> String {
         match self {
+            Self::Replaced(id) => return format!("Replaced by run #{}.", *id),
             Self::Condition => "The step condition did not match.",
             Self::Paths => "No changed file matches when.paths.",
         }
+        .to_owned()
     }
 
-    pub(super) fn of(kind: crate::types::JobKind, spec_json: &serde_json::Value) -> Self {
+    pub(super) fn of(
+        kind: crate::types::JobKind,
+        spec_json: &serde_json::Value,
+        replacement: Option<crate::types::RunId>,
+    ) -> Self {
+        if let Some(id) = replacement {
+            return Self::Replaced(id);
+        }
         if is_path_skip(kind, spec_json) { Self::Paths } else { Self::Condition }
     }
 }
@@ -539,6 +551,7 @@ struct JobRow {
     required_arch: crate::types::WorkerArch,
     required_labels: crate::types::ci::Labels,
     spec_json: crate::types::ci::JobSpecJson,
+    replaced_by_run_id: Option<crate::types::RunId>,
     condition_skipped: Option<crate::types::Tautology>,
     state: crate::types::JobState,
     attempt: crate::types::NonNegativeSmallint,
@@ -568,6 +581,7 @@ impl JobRecord {
             required_arch,
             required_labels,
             spec_json,
+            replaced_by_run_id,
             condition_skipped,
             state,
             attempt,
@@ -804,7 +818,7 @@ impl JobRecord {
                         return Err(corrupt(format!("skipped job {} has worker output", *id)));
                     }
                     JobLifecycle::Skipped {
-                        reason: SkipReason::of(kind, spec_json.as_value()),
+                        reason: SkipReason::of(kind, spec_json.as_value(), replaced_by_run_id),
                         finished_at,
                     }
                 } else {
@@ -2353,6 +2367,70 @@ pub async fn lease_next_job(
     worker_id: crate::types::WorkerId,
     lease_ttl: LeaseTtl,
 ) -> Result<LeaseJobOutcome, crate::Error> {
+    lease_with_replacements(connection, worker_id, lease_ttl, &mut Vec::new()).await
+}
+
+pub struct ReplacedStep {
+    pub run: RunRecord,
+    pub job_id: crate::types::JobId,
+    pub cascaded: Vec<TerminatedJobRef>,
+}
+
+async fn start_pending_run(
+    connection: &mut crate::WriteConnection<'_>,
+    run_row: &RunRow,
+) -> Result<RunRow, crate::Error> {
+    let now = connection.now();
+    let next_version = next_run_version(run_row.version)?;
+    diesel::update(
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_row.id))
+            .filter(crate::schema::runs::state.eq(crate::types::RunState::Pending)),
+    )
+    .set((
+        crate::schema::runs::state.eq(crate::types::RunState::Running),
+        crate::schema::runs::started_at.eq(Some(now.get())),
+        crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::updated_at.eq(now),
+    ))
+    .returning(RunRow::as_select())
+    .get_one(connection)
+    .await
+}
+
+async fn skip_replaced_step(
+    connection: &mut crate::WriteConnection<'_>,
+    mut candidate: EligibleJob,
+    replacement: crate::types::RunId,
+) -> Result<ReplacedStep, crate::Error> {
+    let now = connection.now();
+    if candidate.run.state == crate::types::RunState::Pending {
+        candidate.run = start_pending_run(connection, &candidate.run).await?;
+    }
+    diesel::update(
+        crate::schema::jobs::table
+            .filter(crate::schema::jobs::id.eq(candidate.id))
+            .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued)),
+    )
+    .set((
+        crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+        crate::schema::jobs::condition_skipped.eq(Some(crate::types::Tautology)),
+        crate::schema::jobs::replaced_by_run_id.eq(Some(replacement)),
+        crate::schema::jobs::finished_at.eq(Some(now.get())),
+        crate::schema::jobs::updated_at.eq(now),
+    ))
+    .execute_exact(connection, 1)
+    .await?;
+    let (run, cascaded) = reconcile_run_state_locked(connection, candidate.run, None).await?;
+    Ok(ReplacedStep { run, job_id: candidate.id, cascaded })
+}
+
+pub async fn lease_with_replacements(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    lease_ttl: LeaseTtl,
+    replaced: &mut Vec<ReplacedStep>,
+) -> Result<LeaseJobOutcome, crate::Error> {
     let now = connection.now();
     let worker: Option<WorkerLeaseEligibilityRow> = crate::schema::workers::table
         .filter(crate::schema::workers::id.eq(worker_id))
@@ -2401,9 +2479,27 @@ pub async fn lease_next_job(
         worker.cap_fuzz.unwrap_or(false) && active_batch_leases < BATCH_CONCURRENCY_MAX;
     let mut chosen = if has_ci_capacity {
         let ceiling = aging_ceiling(worker.last_ci_lease_promoted.is_some(), &active, false);
-        find_eligible_job(connection, &worker, LeaseQueue::Ci, ceiling)
-            .await?
-            .map(|candidate| (candidate, ceiling))
+        loop {
+            let Some(candidate) =
+                find_eligible_job(connection, &worker, LeaseQueue::Ci, ceiling).await?
+            else {
+                break None;
+            };
+            if !worker.labels.reserve_for_deploys()
+                || candidate.run.trigger_event != crate::types::RunTriggerEvent::Push
+            {
+                break Some((candidate, ceiling));
+            }
+            let replacement: Option<crate::types::RunId> = crate::schema::jobs::table
+                .filter(crate::schema::jobs::id.eq(candidate.id))
+                .select(crate::queries::sql_functions::ready_successor(crate::schema::jobs::id))
+                .load_one(connection)
+                .await?;
+            let Some(replacement) = replacement else {
+                break Some((candidate, ceiling));
+            };
+            replaced.push(skip_replaced_step(connection, candidate, replacement).await?);
+        }
     } else {
         None
     };
@@ -2563,21 +2659,7 @@ pub async fn lease_next_job(
     record_lease_promotion(connection, worker_id, &worker, candidate.kind, promoted).await?;
     let run_started = run_row.state == crate::types::RunState::Pending;
     let updated_run_row = if run_started {
-        let next_version = next_run_version(run_row.version)?;
-        diesel::update(
-            crate::schema::runs::table
-                .filter(crate::schema::runs::id.eq(job.run_id))
-                .filter(crate::schema::runs::state.eq(crate::types::RunState::Pending)),
-        )
-        .set((
-            crate::schema::runs::state.eq(crate::types::RunState::Running),
-            crate::schema::runs::started_at.eq(Some(now.get())),
-            crate::schema::runs::version.eq(next_version),
-            crate::schema::runs::updated_at.eq(now),
-        ))
-        .returning(RunRow::as_select())
-        .get_one(connection)
-        .await?
+        start_pending_run(connection, &run_row).await?
     } else {
         update_run_version_locked(connection, &run_row).await?
     };
@@ -4306,6 +4388,7 @@ impl<'a> RerunPlan<'a> {
                 crate::schema::jobs::state.eq(crate::types::JobState::Queued),
                 crate::schema::jobs::max_attempts.eq(next_max),
                 crate::schema::jobs::condition_skipped.eq(None::<crate::types::Tautology>),
+                crate::schema::jobs::replaced_by_run_id.eq(None::<crate::types::RunId>),
                 crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
                 crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),

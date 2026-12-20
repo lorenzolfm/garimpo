@@ -211,6 +211,15 @@ that has already started finishes. On other refs, workers stop superseded jobs w
 their leases. A shared run stays live while another ref still points to its commit. Cancelled
 GitHub checks identify the replacement run.
 
+On default-branch pushes, a step with secrets can opt in to being skipped while queued
+when a newer push has the same opted-in step ready. Add
+`env = { GARIMPO_SKIP_IF_NEWER_READY = "true" }` to that step in `ci.toml`.
+Garimpo follows the recorded push SHAs, including across intervening runs. Missing history,
+unfinished checks and failed requirements leave the older step eligible. A newer deploy
+that already started or succeeded also replaces a waiting one. Workers finish any step
+they already leased. Skips link to the replacing run and count as passing for `garimpo / all`.
+Leave the setting off for steps that must run on every commit.
+
 When GitHub sends the previous tip in `before`, Garimpo can recognize a reset to an earlier
 commit and ignore a delayed update to the current tip's immediate predecessor. Without this
 history, new runs follow delivery order. A repeated delivery for a ref already associated with

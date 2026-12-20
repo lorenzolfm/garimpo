@@ -2192,7 +2192,8 @@ esac
         ),
         Some(features::github::CheckRunConclusion::Neutral),
     );
-    let (_, adv_summary) = features::github::check_run_output_header(&adv_ctx);
+    let (_, adv_summary) =
+        features::github::check_run_output_header("https://ci.example", &adv_ctx);
     assert!(adv_summary.contains("src/lib.rs:1:37"), "{adv_summary}");
     assert_eq!(sentinel_findings(&served).await.len(), 0);
     let project_mutations = runs

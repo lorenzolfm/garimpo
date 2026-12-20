@@ -806,7 +806,18 @@ pub fn check_run_name(job_name: &database::types::JobName) -> String {
 }
 
 #[must_use]
+fn skip_summary(base_url: &str, reason: database::queries::ci_runs::SkipReason) -> String {
+    match reason {
+        database::queries::ci_runs::SkipReason::Replaced(id) => {
+            format!("Replaced by [run #{}]({}).", *id, details_url(base_url, id))
+        },
+        other => other.describe(),
+    }
+}
+
+#[must_use]
 pub fn run_check_run_output(
+    base_url: &str,
     context: &database::queries::ci_runs::RunCheckContext,
 ) -> (String, String, Option<String>) {
     let total = context.jobs.len();
@@ -993,6 +1004,7 @@ pub fn run_check_run_output(
         let max_body = CHECK_RUN_OUTPUT_BYTES_MAX - AGGREGATE_TABLE_TRUNCATION_NOTE.len();
         let mut truncated = false;
         for job in &context.jobs {
+            let skip;
             let (state_label, job_summary) = match &job.lifecycle {
                 database::queries::ci_runs::JobLifecycle::Queued { .. } => ("queued", ""),
                 database::queries::ci_runs::JobLifecycle::Leased { .. } => ("leased", ""),
@@ -1012,7 +1024,8 @@ pub fn run_check_run_output(
                     (label, summary_markdown.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => {
-                    ("skipped", reason.describe())
+                    skip = skip_summary(base_url, *reason);
+                    ("skipped", skip.as_str())
                 },
                 database::queries::ci_runs::JobLifecycle::Cancelled {
                     summary_markdown, ..
@@ -1158,6 +1171,7 @@ fn queued_check_run_output_header(
 
 #[must_use]
 pub fn check_run_output_header(
+    base_url: &str,
     context: &database::queries::ci_runs::JobCheckContext,
 ) -> (String, String) {
     let name = check_run_name(&context.job.name);
@@ -1256,7 +1270,7 @@ pub fn check_run_output_header(
         },
         database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => (
             format!("{name}: skipped"),
-            format!("{} Run #{run_id} on `{ref_name}`.", reason.describe()),
+            format!("{} Run #{run_id} on `{ref_name}`.", skip_summary(base_url, *reason)),
         ),
         database::queries::ci_runs::JobLifecycle::Cancelled { summary_markdown, .. } => {
             let title = match mode {
@@ -3648,6 +3662,17 @@ mod tests {
 
         let cases = [
             (
+                database::queries::ci_runs::JobLifecycle::Skipped {
+                    reason: database::queries::ci_runs::SkipReason::Replaced(
+                        database::types::RunId::try_from(43).unwrap(),
+                    ),
+                    finished_at: now,
+                },
+                ": skipped",
+                ": skipped",
+                "Replaced by [run #43](https://ci.example/runs/43).",
+            ),
+            (
                 database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
                 ": queued",
                 ": shadow (queued)",
@@ -3739,14 +3764,15 @@ mod tests {
         ];
 
         for (lifecycle, gate_suffix, shadow_suffix, shadow_summary_part) in cases {
-            let (gate_title, gate_summary) = crate::github::check_run_output_header(&make_context(
-                database::types::ProjectMode::Gate,
-                lifecycle.clone(),
-            ));
+            let (gate_title, gate_summary) = crate::github::check_run_output_header(
+                "https://ci.example",
+                &make_context(database::types::ProjectMode::Gate, lifecycle.clone()),
+            );
             assert!(gate_title.ends_with(gate_suffix), "gate title: {gate_title}");
             assert!(!gate_summary.contains("not gating"), "gate summary: {gate_summary}");
 
             let (shadow_title, shadow_summary) = crate::github::check_run_output_header(
+                "https://ci.example",
                 &make_context(database::types::ProjectMode::Shadow, lifecycle),
             );
             assert!(shadow_title.ends_with(shadow_suffix), "shadow title: {shadow_title}");
@@ -3765,7 +3791,8 @@ mod tests {
                 database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
             );
             context.waits_for_deploy_worker = true;
-            let (waiting_title, summary) = crate::github::check_run_output_header(&context);
+            let (waiting_title, summary) =
+                crate::github::check_run_output_header("https://ci.example", &context);
             assert!(waiting_title.ends_with(title), "title: {waiting_title}");
             assert!(summary.contains("only a worker with the `deploy` label runs it"), "{summary}");
         }
@@ -3780,18 +3807,18 @@ mod tests {
             exit_code: std::num::NonZeroI32::new(1),
             summary_markdown: Some(ansi_only),
         };
-        let (_, gate_ansi_summary) = crate::github::check_run_output_header(&make_context(
-            database::types::ProjectMode::Gate,
-            ansi_only_lifecycle.clone(),
-        ));
+        let (_, gate_ansi_summary) = crate::github::check_run_output_header(
+            "https://ci.example",
+            &make_context(database::types::ProjectMode::Gate, ansi_only_lifecycle.clone()),
+        );
         assert!(
             gate_ansi_summary.contains("Run #42 failed"),
             "expected gate fallback summary, got: {gate_ansi_summary}"
         );
-        let (_, shadow_ansi_summary) = crate::github::check_run_output_header(&make_context(
-            database::types::ProjectMode::Shadow,
-            ansi_only_lifecycle,
-        ));
+        let (_, shadow_ansi_summary) = crate::github::check_run_output_header(
+            "https://ci.example",
+            &make_context(database::types::ProjectMode::Shadow, ansi_only_lifecycle),
+        );
         assert!(
             shadow_ansi_summary.contains("Shadow run #42 failed"),
             "expected shadow fallback summary, got: {shadow_ansi_summary}"
@@ -3837,7 +3864,8 @@ mod tests {
             warnings: Vec::new(),
         };
         junit_ctx.test_report_json = Some(serde_json::to_value(&junit_report).unwrap());
-        let (junit_title, junit_summary) = crate::github::check_run_output_header(&junit_ctx);
+        let (junit_title, junit_summary) =
+            crate::github::check_run_output_header("https://ci.example", &junit_ctx);
         assert!(junit_title.ends_with(": 13 failed, 5 passed"), "title: {junit_title}");
         assert!(
             junit_summary.contains("Tests: 5 passed, 12 failed, 1 errored, 2 skipped"),
@@ -3948,7 +3976,8 @@ mod tests {
             ],
             deploy_waits: std::collections::BTreeSet::new(),
         };
-        let (title, summary, text) = crate::github::run_check_run_output(&context);
+        let (title, summary, text) =
+            crate::github::run_check_run_output("https://ci.example", &context);
         assert_eq!(title, "garimpo / all: failed (1 timed out, 1/2 passed)");
         assert!(summary.contains("1 timed out"));
         let table = text.expect("terminal run includes table");
@@ -3973,7 +4002,8 @@ mod tests {
                 finished_at: now,
             },
         ));
-        let (_, summary, text) = crate::github::run_check_run_output(&context);
+        let (_, summary, text) =
+            crate::github::run_check_run_output("https://ci.example", &context);
         assert!(summary.contains("1 allowed failure, 1 skipped"));
         assert!(!summary.contains("all 1"));
         let table = text.unwrap();
@@ -3990,6 +4020,15 @@ mod tests {
             );
         }
 
+        context.jobs[2].lifecycle = database::queries::ci_runs::JobLifecycle::Skipped {
+            reason: database::queries::ci_runs::SkipReason::Replaced(
+                database::types::RunId::try_from(42).unwrap(),
+            ),
+            finished_at: now,
+        };
+        let (_, _, text) = crate::github::run_check_run_output("https://ci.example", &context);
+        assert!(text.unwrap().contains("Replaced by [run #42](https://ci.example/runs/42)."));
+
         let queued = || database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None };
         context.jobs.push(make_job(4, "publish", queued()));
         context.jobs.push(make_job(5, "deploy", queued()));
@@ -4002,12 +4041,13 @@ mod tests {
             ),
         ] {
             context.run.lifecycle = lifecycle;
-            let (title, summary, _) = crate::github::run_check_run_output(&context);
+            let (title, summary, _) =
+                crate::github::run_check_run_output("https://ci.example", &context);
             assert_eq!(title, expected_title);
             assert!(summary.ends_with(" Step `deploy` waits for a deploy worker."), "{summary}");
         }
         context.deploy_waits.insert(context.jobs[3].id);
-        let (_, summary, _) = crate::github::run_check_run_output(&context);
+        let (_, summary, _) = crate::github::run_check_run_output("https://ci.example", &context);
         assert!(summary.ends_with(" Steps `publish`, `deploy` wait for a deploy worker."));
     }
 

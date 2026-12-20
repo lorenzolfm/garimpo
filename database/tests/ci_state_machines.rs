@@ -8533,3 +8533,131 @@ async fn the_lease_query_matches_secret_patterns_like_the_secret_lookup() {
         }
     }
 }
+
+async fn deploy_push(
+    pool: &database::Pool,
+    project: database::types::ProjectId,
+    seed: usize,
+    check: bool,
+    opt_in: bool,
+) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
+    let mut jobs = Vec::new();
+    if check {
+        jobs.push(ci_step("build", vec![], 1, serde_json::json!({}))?);
+    }
+    jobs.push(ci_step(
+        "deploy",
+        if check { vec!["build"] } else { vec![] },
+        1,
+        serde_json::json!({"secrets": ["TOKEN"], "skip_if_newer_ready": opt_in}),
+    )?);
+    let base_sha = Some(database::types::Commit::try_from(format!("{:040x}", seed - 1))?);
+    let trigger = database::queries::ci_runs::RunTrigger::Push { base_sha };
+    run_on_ref(pool, project, trigger, "refs/heads/main", seed, jobs).await
+}
+
+#[tokio::test]
+async fn ready_deploys_skip_waiting_merges_and_preserve_the_running_deploy()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 1).await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    deploy_push(pool, project.id, 1, false, true).await?;
+    let first = lease_and_start_job(pool, deployer.id, ttl).await?;
+    let mut ids = Vec::new();
+    for seed in 2..=4 {
+        let run = deploy_push(pool, project.id, seed, true, true).await?;
+        ids.push(run.run.id);
+        let build = lease_ready_job(pool, worker.id, ttl).await?;
+        succeed_leased_job(pool, worker.id, build.job.id, build.lease_id, ttl).await?;
+    }
+    let success = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    let outcome = finish_step(pool, deployer.id, &first, success).await?;
+    assert!(matches!(outcome, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+    let (second, _) =
+        pair_named_worker(pool, "second", vec!["nix".into(), "deploy".into()], 1).await?;
+    let (left, right) = tokio::join!(next_lease(pool, deployer.id), next_lease(pool, second.id));
+    let leases = [left?, right?];
+    let leased_runs: Vec<_> = leases.iter().flatten().map(|lease| lease.run.id).collect();
+    assert_eq!(leased_runs, [ids[2]]);
+    for id in &ids[..2] {
+        let run = read_run(pool, *id).await?;
+        assert_eq!(run.run.lifecycle.state(), database::types::RunState::Succeeded);
+        assert!(run.jobs.iter().any(|job| matches!(job.lifecycle,
+            database::queries::ci_runs::JobLifecycle::Skipped {
+                reason: database::queries::ci_runs::SkipReason::Replaced(by), ..
+            } if by == ids[2]
+        )));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn ready_deploys_require_passed_checks_and_explicit_opt_in()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 1).await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    for seed in [1, 3] {
+        let old = deploy_push(pool, project.id, seed, false, true).await?;
+        deploy_push(pool, project.id, seed + 1, true, true).await?;
+        let build = lease_and_start_job(pool, worker.id, ttl).await?;
+        let failure = database::queries::ci_runs::JobCompletion::Failed {
+            exit_code: std::num::NonZeroI32::new(1),
+            summary_markdown: None,
+        };
+        if seed == 1 {
+            let _ = finish_step(pool, worker.id, &build, failure.clone()).await?;
+        }
+        assert_eq!(lease_ready_job(pool, deployer.id, ttl).await?.run.id, old.run.id);
+        if seed == 3 {
+            let _ = finish_step(pool, worker.id, &build, failure).await?;
+        }
+    }
+    let release = deploy_push(pool, project.id, 5, false, false).await?;
+    deploy_push(pool, project.id, 6, false, true).await?;
+    assert_eq!(lease_ready_job(pool, deployer.id, ttl).await?.run.id, release.run.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn ready_deploys_follow_push_history_across_late_delivery_and_rerun()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 4).await?;
+    let newest = deploy_push(pool, project.id, 3, false, true).await?;
+    let older = deploy_push(pool, project.id, 2, false, true).await?;
+    assert_eq!(next_lease(pool, deployer.id).await?.unwrap().run.id, newest.run.id);
+    assert!(next_lease(pool, deployer.id).await?.is_none());
+    let rerun = pool
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_run(
+                connection,
+                older.run.id,
+                database::queries::ci_runs::RerunRunMode::All,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(rerun, database::queries::ci_runs::RerunRunOutcome::Requeued(_)));
+    assert!(next_lease(pool, deployer.id).await?.is_none());
+    assert_eq!(
+        read_run(pool, newest.run.id).await?.jobs[0].lifecycle.state(),
+        database::types::JobState::Leased
+    );
+    Ok(())
+}
