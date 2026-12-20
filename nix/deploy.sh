@@ -139,7 +139,8 @@ check_homelab() {
 }
 
 copy_image() {
-  skopeo --tmpdir "$work" --insecure-policy copy --quiet --retry-times 3 "$@" >&2
+  skopeo --command-timeout 20m --tmpdir "$work" --insecure-policy \
+    copy --quiet --retry-times 3 "$@" >&2
 }
 
 push_images() {
@@ -175,12 +176,14 @@ push_images() {
 
 keep_builds() {
   local roots=/nix/var/nix/gcroots/deploy archive
-  if [ -d "$roots" ] && [ -w "$roots" ]; then
-    for archive in "$IMAGES"/*; do
-      ln --symbolic --force --no-target-directory \
-        "$(readlink "$archive")" "$roots/${archive##*/}"
-    done
+  if [ ! -d "$roots" ] || [ ! -w "$roots" ]; then
+    echo "can't write to $roots: the next deploy may have to build everything again" >&2
+    return
   fi
+  for archive in "$IMAGES"/*; do
+    ln --symbolic --force --no-target-directory \
+      "$(readlink "$archive")" "$roots/${archive##*/}"
+  done
 }
 
 deploy() {

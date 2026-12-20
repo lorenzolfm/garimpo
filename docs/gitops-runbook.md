@@ -404,8 +404,10 @@ Neither way out needs garimpo. Start with the revert, which is the fastest.
 2. Check the migrations of the version you leave. Each one must work with the release before it, so
    going back one deploy is safe. Check each migration before going back further.
 3. Revert the deploy's pull request in homelab and merge it. GitHub Actions runs its checks.
-4. Fix or revert the change on garimpo's `main`. Until then, a rerun of the broken commit's `deploy`
-   step, or the next push, deploys it again.
+4. Fix or revert the change on garimpo's `main`, but keep its migrations as they are. The database
+   already ran them, homelab's pins no longer show that, and `lint` rejects a commit that edits or
+   removes one. Until then, a rerun of the broken commit's `deploy` step, or the next push, deploys
+   it again.
 
 **Deploy from GitHub**
 
