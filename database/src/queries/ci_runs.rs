@@ -319,8 +319,7 @@ pub enum JobLifecycle {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
     Failed {
-        worker_id: crate::types::WorkerId,
-        lease_id: crate::types::LeaseId,
+        leased_by: Option<(crate::types::WorkerId, crate::types::LeaseId)>,
         started_at: Option<time::OffsetDateTime>,
         finished_at: time::OffsetDateTime,
         exit_code: Option<std::num::NonZeroI32>,
@@ -469,6 +468,11 @@ impl JobRecord {
             && is_ci_toml_step(self.kind, self.spec_json.as_value())
             && self.spec_json.as_value().get("allow_failure")
                 == Some(&serde_json::Value::Bool(true))
+    }
+
+    #[must_use]
+    pub fn is_deploy(&self) -> bool {
+        !self.declared_secrets().is_empty()
     }
 
     #[must_use]
@@ -712,14 +716,27 @@ impl JobRecord {
                 }
             },
             crate::types::JobState::Failed => {
-                let (Some(worker_id), Some(lease_id), None, Some(finished_at)) =
-                    (worker_id, positive_lease, lease_expires_at, finished_at)
-                else {
+                let (None, Some(finished_at)) = (lease_expires_at, finished_at) else {
                     return Err(corrupt(format!("failed job {} has inconsistent fields", *id)));
                 };
-                if *attempt == 0 {
-                    return Err(corrupt(format!("failed job {} has attempt 0", *id)));
-                }
+                let leased_by = match (worker_id, positive_lease) {
+                    (Some(worker_id), Some(lease_id)) if *attempt > 0 => {
+                        Some((worker_id, lease_id))
+                    },
+                    (None, _)
+                        if started_at.is_none()
+                            && exit_code.is_none()
+                            && summary_markdown.is_some() =>
+                    {
+                        None
+                    },
+                    _ => {
+                        return Err(corrupt(format!(
+                            "failed job {} has inconsistent worker/lease",
+                            *id,
+                        )));
+                    },
+                };
                 let exit_code = match exit_code {
                     Some(0) => {
                         return Err(corrupt(format!("failed job {} has exit_code 0", *id)));
@@ -728,8 +745,7 @@ impl JobRecord {
                     None => None,
                 };
                 JobLifecycle::Failed {
-                    worker_id,
-                    lease_id,
+                    leased_by,
                     started_at,
                     finished_at,
                     exit_code,
@@ -858,7 +874,10 @@ impl JobRecord {
 pub struct RunWithJobs {
     pub run: RunRecord,
     pub jobs: Vec<JobRecord>,
+    pub deploy_waits: DeployWaits,
 }
+
+pub type DeployWaits = std::collections::BTreeSet<crate::types::JobId>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewJobSpec {
@@ -1281,8 +1300,9 @@ async fn insert_run(
     assert_eq!(run.project_id, input.project_id);
     assert_eq!(run.head_sha, input.head_sha);
     let jobs = insert_jobs(connection, run.id, &input.jobs).await?;
+    let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
     notify_run_changed(connection, run.id).await?;
-    Ok(CreateRunOutcome::Created(Box::new(RunWithJobs { run, jobs })))
+    Ok(CreateRunOutcome::Created(Box::new(RunWithJobs { run, jobs, deploy_waits })))
 }
 
 pub async fn find_matching_webhook_run(
@@ -1386,7 +1406,8 @@ pub async fn get_run(
         .await?;
     let jobs: Vec<JobRecord> =
         job_rows.into_iter().map(JobRecord::from_row).collect::<Result<_, _>>()?;
-    Ok(Some(RunWithJobs { run, jobs }))
+    let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
+    Ok(Some(RunWithJobs { run, jobs, deploy_waits }))
 }
 
 const WATCH_RUNS_BATCH_MAX: usize = 64;
@@ -1439,7 +1460,8 @@ pub async fn read_runs_for_watch(
     for run_row in run_rows {
         let run = RunRecord::from_row(run_row)?;
         let jobs = jobs_by_run.remove(&run.id).unwrap_or_default();
-        results.push(RunWithJobs { run, jobs });
+        let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
+        results.push(RunWithJobs { run, jobs, deploy_waits });
     }
     Ok(results)
 }
@@ -1633,7 +1655,11 @@ async fn apply_cancellation(
         job_rows.into_iter().map(JobRecord::from_row).collect::<Result<_, _>>()?;
     notify_run_changed(connection, run_id).await?;
     Ok(CancelRunDetailedOutcome::Cancelled {
-        run: Box::new(RunWithJobs { run: RunRecord::from_row(updated_run_row)?, jobs }),
+        run: Box::new(RunWithJobs {
+            run: RunRecord::from_row(updated_run_row)?,
+            jobs,
+            deploy_waits: DeployWaits::new(),
+        }),
         newly_cancelled,
     })
 }
@@ -1964,6 +1990,114 @@ fn job_queued_at() -> JobQueuedAt {
     )
 }
 
+type JobSecretNames = crate::queries::sql_functions::job_secret_names<
+    crate::schema::jobs::kind,
+    crate::schema::jobs::spec_json,
+>;
+
+fn job_secret_names() -> JobSecretNames {
+    crate::queries::sql_functions::job_secret_names(
+        crate::schema::jobs::kind,
+        crate::schema::jobs::spec_json,
+    )
+}
+
+type RunMayReceiveSecrets = crate::queries::sql_functions::run_may_receive_secrets<
+    crate::schema::runs::project_id,
+    crate::schema::runs::trigger_event,
+    crate::schema::runs::ref_name,
+    JobSecretNames,
+>;
+
+fn run_may_receive_secrets() -> RunMayReceiveSecrets {
+    crate::queries::sql_functions::run_may_receive_secrets(
+        crate::schema::runs::project_id,
+        crate::schema::runs::trigger_event,
+        crate::schema::runs::ref_name,
+        job_secret_names(),
+    )
+}
+
+const ACTIVE_RUN_STATES: [crate::types::RunState; 2] =
+    [crate::types::RunState::Pending, crate::types::RunState::Running];
+
+fn declares_secrets() -> diesel::dsl::NotEq<JobSecretNames, Vec<String>> {
+    job_secret_names().ne(Vec::new())
+}
+
+fn declares_no_secrets() -> diesel::dsl::Eq<JobSecretNames, Vec<String>> {
+    job_secret_names().eq(Vec::new())
+}
+
+async fn steps_waiting_for_deploy_worker(
+    connection: &mut crate::ReadConnection<'_>,
+    jobs: &[JobRecord],
+) -> Result<DeployWaits, crate::Error> {
+    assert!(jobs.len() <= usize::from(RUN_JOBS_MAX));
+    let queued: Vec<crate::types::JobId> = jobs
+        .iter()
+        .filter(|job| matches!(job.lifecycle, JobLifecycle::Queued { .. }))
+        .filter(|job| job.is_deploy())
+        .map(|job| job.id)
+        .collect();
+    if queued.is_empty() {
+        return Ok(DeployWaits::new());
+    }
+    let waiting: Vec<crate::types::JobId> = crate::schema::runs::table
+        .inner_join(
+            crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .filter(crate::schema::jobs::id.eq_any(&queued))
+        .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
+        .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+        .filter(job_queued_at().is_not_null())
+        .filter(run_may_receive_secrets())
+        .select(crate::schema::jobs::id)
+        .load_at_most(connection, RUN_JOBS_MAX)
+        .await?;
+    Ok(waiting.into_iter().collect())
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+pub struct DeployWait {
+    pub id: crate::types::JobId,
+    pub github_check_run_id: Option<crate::types::PositiveBigint>,
+    #[diesel(select_expression = crate::schema::runs::trigger_event)]
+    pub trigger_event: crate::types::RunTriggerEvent,
+    #[diesel(select_expression = crate::schema::runs::github_check_run_id)]
+    pub run_github_check_run_id: Option<crate::types::PositiveBigint>,
+}
+
+pub async fn deploy_waits_begun_by(
+    connection: &mut crate::ReadConnection<'_>,
+    run_id: crate::types::RunId,
+    changed: &[crate::types::JobName],
+) -> Result<Vec<DeployWait>, crate::Error> {
+    assert_ne!(changed, []);
+    let dependencies: Vec<&str> = changed.iter().map(crate::types::JobName::as_str).collect();
+    crate::schema::runs::table
+        .inner_join(
+            crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .filter(crate::schema::runs::id.eq(run_id))
+        .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+        .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
+        .filter(
+            crate::schema::jobs::name
+                .eq_any(changed)
+                .or(crate::schema::jobs::depends_on.overlaps_with(dependencies)),
+        )
+        .filter(job_queued_at().is_not_null())
+        .filter(run_may_receive_secrets())
+        .select(DeployWait::as_select())
+        .order(crate::schema::jobs::id.asc())
+        .load_at_most(connection, RUN_JOBS_MAX)
+        .await
+}
+
 const FUZZ_LEASE_OVERHEAD_SECONDS: u32 = scheduler::DEFAULT_FUZZ_OVERHEAD_SECONDS;
 
 fn fuzz_lease_grace_period() -> scheduler::GracePeriod {
@@ -2093,6 +2227,7 @@ async fn find_eligible_job(
         crate::schema::jobs::created_at.asc(),
         crate::schema::jobs::id.asc(),
     );
+    let deploys = worker.labels.reserve_for_deploys();
     let eligible = || {
         crate::schema::runs::table
             .inner_join(
@@ -2103,9 +2238,11 @@ async fn find_eligible_job(
             .filter(crate::schema::jobs::required_arch.eq(worker.arch))
             .filter(crate::schema::jobs::required_labels.is_contained_by(&worker.labels))
             .filter(job_queued_at().is_not_null())
+            .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
             .filter(
-                crate::schema::runs::state
-                    .eq_any([crate::types::RunState::Pending, crate::types::RunState::Running]),
+                deploys.into_sql::<diesel::sql_types::Bool>().and(run_may_receive_secrets()).or(
+                    (!deploys).into_sql::<diesel::sql_types::Bool>().and(declares_no_secrets()),
+                ),
             )
     };
     let ci = eligible().filter(crate::schema::jobs::kind.eq_any(supported));
@@ -2393,6 +2530,7 @@ pub async fn lease_next_job(
     assert_eq!(job.run_id, run_row.id);
     assert_eq!(job.required_arch, worker.arch);
     assert!(worker.labels.contains_all(&job.required_labels));
+    assert_eq!(worker.labels.reserve_for_deploys(), job.is_deploy());
     record_lease_promotion(connection, worker_id, &worker, candidate.kind, promoted).await?;
     let run_started = run_row.state == crate::types::RunState::Pending;
     let updated_run_row = if run_started {
@@ -3512,9 +3650,10 @@ pub async fn expire_lease(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExpiredLeaseDetail {
     pub job_id: crate::types::JobId,
+    pub job_name: crate::types::JobName,
     pub run_id: crate::types::RunId,
     pub expired_for: std::time::Duration,
 }
@@ -3605,7 +3744,12 @@ pub async fn expire_stale_leases_detailed(
                 .unwrap_or_else(|_| unreachable!("filtered lease_expires_at <= now"));
             if *row.attempt < row.max_attempts.get() {
                 requeue_ids.push(row.id);
-                details.push(ExpiredLeaseDetail { job_id: row.id, run_id, expired_for });
+                details.push(ExpiredLeaseDetail {
+                    job_id: row.id,
+                    job_name: row.name.clone(),
+                    run_id,
+                    expired_for,
+                });
             } else {
                 let worker_id = row.worker_id.ok_or_else(|| {
                     crate::Error::Query(diesel::result::Error::DeserializationError(
@@ -3613,7 +3757,12 @@ pub async fn expire_stale_leases_detailed(
                     ))
                 })?;
                 lost_ids.push(row.id);
-                details.push(ExpiredLeaseDetail { job_id: row.id, run_id, expired_for });
+                details.push(ExpiredLeaseDetail {
+                    job_id: row.id,
+                    job_name: row.name.clone(),
+                    run_id,
+                    expired_for,
+                });
                 lost_terminated.push(TerminatedJobRef {
                     job_id: row.id,
                     run_id,
@@ -3692,6 +3841,169 @@ pub async fn expire_stale_leases_detailed(
     assert_eq!(details.len(), updated_total);
     assert!(details.len() <= usize::from(batch.get()));
     Ok(ExpiredLeases { details, terminated, terminated_runs })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RefusedSteps {
+    pub refused: Vec<(crate::types::RunId, crate::types::JobId)>,
+    pub terminated: Vec<TerminatedJobRef>,
+    pub runs: Vec<RunRecord>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct RefusedStepRow {
+    id: crate::types::JobId,
+    run_id: crate::types::RunId,
+}
+
+pub async fn refuse_steps_without_secrets(
+    connection: &mut crate::WriteConnection<'_>,
+    batch: std::num::NonZeroU16,
+) -> Result<RefusedSteps, crate::Error> {
+    let now = connection.now();
+    let found: Vec<RefusedStepRow> = crate::schema::runs::table
+        .inner_join(
+            crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
+        .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
+        .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+        .filter(declares_secrets())
+        .filter(diesel::dsl::not(run_may_receive_secrets()))
+        .filter(job_queued_at().is_not_null())
+        .select(RefusedStepRow::as_select())
+        .order(crate::schema::jobs::id.asc())
+        .load_page(connection, batch)
+        .await?
+        .into_rows();
+    let mut by_run: std::collections::BTreeMap<crate::types::RunId, Vec<crate::types::JobId>> =
+        std::collections::BTreeMap::new();
+    for row in found {
+        by_run.entry(row.run_id).or_default().push(row.id);
+    }
+    let secrets_max =
+        std::num::NonZeroU16::new(crate::queries::ci_projects::SECRETS_PER_PROJECT_MAX)
+            .unwrap_or_else(|| unreachable!());
+    let mut outcome = RefusedSteps::default();
+    for (run_id, job_ids) in by_run {
+        let mut run_row: RunRow = crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_id))
+            .select(RunRow::as_select())
+            .for_update()
+            .load_one(connection)
+            .await?;
+        if !ACTIVE_RUN_STATES.contains(&run_row.state) {
+            continue;
+        }
+        let rows: Vec<JobRow> = crate::schema::jobs::table
+            .filter(crate::schema::jobs::id.eq_any(&job_ids))
+            .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
+            .select(JobRow::as_select())
+            .order(crate::schema::jobs::id.asc())
+            .for_update()
+            .load_at_most(connection, RUN_JOBS_MAX)
+            .await?;
+        if rows.is_empty() {
+            continue;
+        }
+        let deploy_ref = crate::types::ci::DeployRef::for_trigger_and_ref(
+            run_row.trigger_event,
+            &run_row.ref_name,
+        );
+        let available: std::collections::BTreeSet<crate::types::ci::SecretName> = match &deploy_ref
+        {
+            None => std::collections::BTreeSet::new(),
+            Some(deploy_ref) => crate::queries::ci_projects::list_project_secrets_for_deploy_ref(
+                connection,
+                run_row.project_id,
+                deploy_ref,
+                secrets_max,
+            )
+            .await?
+            .into_iter()
+            .map(|secret| secret.meta.name)
+            .collect(),
+        };
+        if run_row.state == crate::types::RunState::Pending {
+            let next_version = next_run_version(run_row.version)?;
+            run_row = diesel::update(
+                crate::schema::runs::table
+                    .filter(crate::schema::runs::id.eq(run_id))
+                    .filter(crate::schema::runs::state.eq(crate::types::RunState::Pending)),
+            )
+            .set((
+                crate::schema::runs::state.eq(crate::types::RunState::Running),
+                crate::schema::runs::started_at.eq(Some(now.get())),
+                crate::schema::runs::version.eq(next_version),
+                crate::schema::runs::updated_at.eq(now),
+            ))
+            .returning(RunRow::as_select())
+            .get_one(connection)
+            .await?;
+        }
+        for row in rows {
+            let job = JobRecord::from_row(row)?;
+            let summary = refusal_summary(&job, &run_row, &available);
+            diesel::update(
+                crate::schema::jobs::table
+                    .filter(crate::schema::jobs::id.eq(job.id))
+                    .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued)),
+            )
+            .set((
+                crate::schema::jobs::state.eq(crate::types::JobState::Failed),
+                crate::schema::jobs::summary_markdown.eq(Some(&summary)),
+                crate::schema::jobs::finished_at.eq(Some(now.get())),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .execute_one(connection)
+            .await?;
+            outcome.refused.push((run_id, job.id));
+            outcome.terminated.push(TerminatedJobRef {
+                job_id: job.id,
+                run_id,
+                job_name: job.name,
+                state: crate::types::TerminalJobState::Failed,
+                worker: None,
+                finished_at: now.get(),
+                trigger_event: run_row.trigger_event,
+                github_check_run_id: job.github_check_run_id,
+            });
+        }
+        let (run, cascaded) = reconcile_run_state_locked(connection, run_row, None).await?;
+        outcome.terminated.extend(cascaded);
+        outcome.runs.push(run);
+    }
+    assert!(outcome.refused.len() <= usize::from(batch.get()));
+    Ok(outcome)
+}
+
+fn refusal_summary(
+    job: &JobRecord,
+    run: &RunRow,
+    available: &std::collections::BTreeSet<crate::types::ci::SecretName>,
+) -> crate::types::SummaryMarkdown {
+    let name = job.name.as_str();
+    let missing = job
+        .declared_secrets()
+        .into_iter()
+        .map(|raw| crate::types::ci::SecretName::parse(raw.to_owned()))
+        .find(|parsed| parsed.as_ref().is_ok_and(|secret| !available.contains(secret)));
+    let reason = match missing {
+        _ if run.trigger_event == crate::types::RunTriggerEvent::PullRequest => {
+            format!("Step `{name}` needs secrets, which a pull request run never gets.")
+        },
+        Some(Ok(secret)) => format!(
+            "Step `{name}` needs secret `{}`, which the project does not have for `{}`.",
+            secret.as_str(),
+            run.ref_name.as_str(),
+        ),
+        Some(Err(_)) | None => format!(
+            "Step `{name}` needs a secret that the project does not have for `{}`.",
+            run.ref_name.as_str(),
+        ),
+    };
+    crate::types::SummaryMarkdown::try_from(reason)
+        .unwrap_or_else(|error| unreachable!("names and refs are short: {error}"))
 }
 
 pub(crate) async fn release_worker_leases(
@@ -3940,6 +4252,7 @@ impl<'a> RerunPlan<'a> {
             .iter()
             .filter(|row| self.targets.contains(row.name.as_str()))
             .filter(|row| says_whether_the_check_passed(row.state))
+            .filter(|row| row.worker_id.is_some())
             .map(|row| FinishedAttempt {
                 job_id: row.id,
                 attempt: row.attempt,
@@ -4121,7 +4434,8 @@ pub async fn rerun_run(
     }
     assert!(requeued.is_empty());
     let run = resume_run_locked(connection, &locked.run).await?;
-    Ok(RerunRunOutcome::Requeued(Box::new(RunWithJobs { run, jobs })))
+    let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
+    Ok(RerunRunOutcome::Requeued(Box::new(RunWithJobs { run, jobs, deploy_waits })))
 }
 
 pub async fn rerun_job(
@@ -5073,6 +5387,7 @@ pub struct RunCheckContext {
     pub project: crate::queries::ci_projects::Project,
     pub run: RunRecord,
     pub jobs: Vec<JobRecord>,
+    pub deploy_waits: DeployWaits,
 }
 
 pub async fn get_run_check_context(
@@ -5085,7 +5400,12 @@ pub async fn get_run_check_context(
     let project =
         crate::queries::ci_projects::get_project(connection, run_with_jobs.run.project_id).await?;
     assert_eq!(project.id, run_with_jobs.run.project_id);
-    Ok(Some(RunCheckContext { project, run: run_with_jobs.run, jobs: run_with_jobs.jobs }))
+    Ok(Some(RunCheckContext {
+        project,
+        run: run_with_jobs.run,
+        jobs: run_with_jobs.jobs,
+        deploy_waits: run_with_jobs.deploy_waits,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -5095,6 +5415,7 @@ pub struct JobCheckContext {
     pub job: JobRecord,
     pub summary_json: serde_json::Value,
     pub test_report_json: Option<serde_json::Value>,
+    pub waits_for_deploy_worker: bool,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -5126,7 +5447,16 @@ pub async fn get_job_check_context(
     let run = RunRecord::from_row(run_row)?;
     let project = crate::queries::ci_projects::get_project(connection, run.project_id).await?;
     let test_report_json = get_job_test_report(connection, job.id, job.attempt).await?;
-    Ok(Some(JobCheckContext { project, run, job, summary_json, test_report_json }))
+    let waits_for_deploy_worker =
+        !steps_waiting_for_deploy_worker(connection, std::slice::from_ref(&job)).await?.is_empty();
+    Ok(Some(JobCheckContext {
+        project,
+        run,
+        job,
+        summary_json,
+        test_report_json,
+        waits_for_deploy_worker,
+    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

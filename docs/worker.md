@@ -203,11 +203,49 @@ offsets, and garimpo appends its chunks as they arrive.
 
 ## Steps with secrets
 
-The server sends a job only the secrets that its step lists in `ci.toml`, and none to a pull
-request run. The worker checks both again.
+Steps that list `secrets` in `ci.toml` run only on a deploy worker, and a deploy worker runs nothing
+else. The worker label `deploy` is reserved for this. The server decides from the step and its run,
+not from the labels a job asks for, because a pull request can change those:
 
-Every step runs as the worker's user, so a step could read the environment of another one. The
-worker keeps them apart in time:
+- A step with secrets goes only to a worker with the label `deploy`.
+- A deploy worker gets only such steps, and only when the run may receive every secret that the step
+  lists. The run must be for a branch or tag that each secret's pattern matches, and never for a
+  pull request.
+- A deploy worker never gets a Nix evaluation, a flake check, fuzzing or mutation testing.
+- A step that asks for the label `deploy` and lists no secrets never starts.
+
+While no deploy worker is free, the step stays queued. The run page and the Check Runs say that it
+waits for a deploy worker. If the run may not receive a listed secret, the server fails the step
+without giving it to a worker, and its summary names the reason. Other workers lease everything
+else as before.
+
+### Start a deploy worker
+
+Pass `--label deploy` each time the worker starts, not only when it pairs. The worker checks every
+lease again. If a lease isn't a step with secrets from a trusted run, the worker releases it and
+exits with an error. Also give the worker the labels that your projects require, such as their
+`default_labels`, because a step still needs all of those.
+
+No pull request may write to the Nix store that a deploy builds from:
+
+- Give the worker its own user, state directory, and Nix store and daemon. Don't share them with a
+  worker that runs other jobs.
+- Don't add a Garimpo cache to its `nix.conf`. The NixOS and nix-darwin modules reject `caches`
+  together with the label `deploy`. The server sends a deploy no cache to read from and refuses
+  uploads from it, and the worker sets `substituters` to `https://cache.nixos.org/` alone. Anything
+  else that the step needs is built from the commit.
+
+Artifacts that a deploy fetches from a step in its `needs` come from an ordinary worker. Build in the
+deploy step whatever it must be able to trust.
+
+Upgrade the server before you start its first deploy worker, because an older server sends that worker
+any job. Steps with secrets wait until the deploy worker is online.
+
+### Isolation between steps
+
+The server sends a job only the secrets that its step lists. The worker checks that, and that the
+run isn't a pull request, before the step starts. Two deploys can still share a deploy worker, and
+each step runs as the worker's user. The worker keeps them apart in time:
 
 - A step with secrets runs alone. Its job fetches the commit, then waits for the worker's other
   jobs to end. The worker leases nothing new until that job is over. A batch job in a Kubernetes
@@ -220,20 +258,18 @@ worker keeps them apart in time:
   `HOME` and `TMPDIR`, before another job starts. If a process survives, the worker stops.
 - Other processes of the same user can't read the worker's memory or environment.
 
-A deploy can therefore wait as long as the longest job on the worker, and the worker does nothing
-else during the deploy. Finding leftover processes needs Linux. A macOS worker fails a step with
-secrets instead of running it.
+A deploy can therefore wait for the deploys before it. Finding leftover processes needs Linux. A
+macOS worker fails a step with secrets instead of running it.
 
-This doesn't protect files that steps share with the worker. A step from a pull request can still:
+This doesn't protect files that steps share with the worker. A step with secrets can still:
 
-- Read the worker's `credential` file and lease jobs, with their secrets, as that worker.
+- Read the worker's `credential` file and lease steps, with their secrets, as that worker.
 - Change the Nix store if the daemon trusts the worker's user or builds without a sandbox.
 - Leave files in a shared `/tmp`, or in the worker's state directory above the checkout, where
   some tools look for configuration. Cargo reads `.cargo/config.toml` there.
 
-Run code from pull requests only if you trust its author. To remove that trust, run deploys on a
-second worker with its own user, state directory and Nix daemon. Labels alone don't reserve it,
-because a pull request can change the labels in its `ci.toml`.
+Only code on a branch or tag that a secret's pattern matches can do this, so protect those branches
+and tags. Use a deploy worker for each project if the projects don't trust each other.
 
 ## Garbage collection during CI
 

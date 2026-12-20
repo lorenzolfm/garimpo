@@ -36,4 +36,5 @@ migrations = [
   "2026-12-19-230000-0000_job_paths_skip",
   "2026-12-19-233000-0000_insight_resolution",
   "2026-12-20-010000-0000_nix_cache_upstreams",
+  "2026-12-20-120000-0000_deploy_worker",
 ]

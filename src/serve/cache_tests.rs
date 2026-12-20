@@ -490,10 +490,15 @@ impl CacheGrpcHarness {
     }
 
     async fn pair_worker(&mut self, name: &str) -> String {
+        self.pair_labelled_worker(name, &["nix"]).await
+    }
+
+    async fn pair_labelled_worker(&mut self, name: &str, labels: &[&str]) -> String {
+        let labels: Vec<String> = labels.iter().map(|&label| label.to_owned()).collect();
         let issued = self
             .control
             .create_pairing_token(crate::proto::CreatePairingTokenRequest {
-                labels: vec!["nix".to_owned()],
+                labels: labels.clone(),
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: Some(name.to_owned()),
             })
@@ -520,7 +525,7 @@ impl CacheGrpcHarness {
                     docker: false,
                     fuzz: false,
                 }),
-                labels: vec!["nix".to_owned()],
+                labels,
                 max_concurrency: 2,
                 accepting_work: true,
             })
@@ -574,8 +579,19 @@ impl CacheGrpcHarness {
         ref_name: &str,
         actor: &str,
     ) -> i64 {
-        let run = self
-            .control
+        self.trigger_step(project_id, trigger, ref_name, actor, "{}", 1).await.jobs[0].id
+    }
+
+    async fn trigger_step(
+        &mut self,
+        project_id: i64,
+        trigger: crate::proto::trigger_run_request::Trigger,
+        ref_name: &str,
+        actor: &str,
+        spec_json: &str,
+        max_attempts: u32,
+    ) -> crate::proto::TriggerRunResponse {
+        self.control
             .trigger_run(crate::proto::TriggerRunRequest {
                 project_id,
                 trigger: Some(trigger),
@@ -592,14 +608,23 @@ impl CacheGrpcHarness {
                         arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                     }),
                     required_labels: vec!["nix".to_owned()],
-                    spec_json: "{}".to_owned(),
-                    max_attempts: Some(1),
+                    spec_json: spec_json.to_owned(),
+                    max_attempts: Some(max_attempts),
                 }],
             })
             .await
             .unwrap()
-            .into_inner();
-        run.jobs[0].id
+            .into_inner()
+    }
+
+    async fn check_run_reports(&self) -> Vec<features::github::ReportCheckRun> {
+        self.client
+            .query("SELECT payload::text FROM outbox WHERE payload ? 'stage'", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| serde_json::from_str(row.get(0)).unwrap())
+            .collect()
     }
 
     async fn lease_job(&mut self, bearer: &str) -> crate::proto::LeasedJobAssignment {
@@ -2344,4 +2369,319 @@ async fn cache_bootstrap_rejects_invalid_or_conflicting_keys_without_replacing_a
     .unwrap();
     assert_eq!(original, unchanged);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_step_with_secrets_waits_for_a_deploy_worker_that_gets_no_cache() {
+    let mut harness =
+        CacheGrpcHarness::start("grpc-deploy", true, features::nix_cache::RunUploadLimiter::new())
+            .await;
+    let ordinary = harness.pair_worker("ordinary").await;
+    let project = harness.upsert_project("deployed-app", 5101, Some("main")).await;
+    for (name, value) in [("DEPLOY_TOKEN", "fake-token"), ("UNDECLARED_TOKEN", "stays-here")] {
+        harness
+            .control
+            .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
+                project_id: project.id,
+                name: name.to_owned(),
+                branch_pattern: "refs/heads/main".to_owned(),
+                plaintext_value: value.as_bytes().to_vec(),
+            })
+            .await
+            .unwrap();
+    }
+    let triggered = harness
+        .trigger_step(
+            project.id,
+            crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
+                base_sha: None,
+            }),
+            "refs/heads/main",
+            "lorenzolfm",
+            r#"{"ci_toml_step":"check","secrets":["DEPLOY_TOKEN"]}"#,
+            2,
+        )
+        .await;
+    let run_id = triggered.run.unwrap().id;
+    let job_id = triggered.jobs[0].id;
+    let lease =
+        |bearer: &str| bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, bearer);
+    let skipped = harness.worker.lease_job(lease(&ordinary)).await.unwrap().into_inner();
+    assert!(skipped.assignment.is_none());
+    let request = crate::proto::GetRunRequest { run_id };
+    let waiting = harness.control.get_run(request).await.unwrap().into_inner();
+    assert_eq!(waiting.job_ids_waiting_for_deploy_worker, [job_id]);
+    let mut watch = harness
+        .control
+        .watch_run(crate::proto::WatchRunRequest { run_id })
+        .await
+        .unwrap()
+        .into_inner();
+    let watched = watch.message().await.unwrap().unwrap();
+    assert_eq!(watched.job_ids_waiting_for_deploy_worker, [job_id]);
+
+    let deployer = harness.pair_labelled_worker("deployer", &["nix", "deploy"]).await;
+    let flip_tag = "UPDATE project_secrets SET ciphertext = set_byte(
+        ciphertext, length(ciphertext) - 1, get_byte(ciphertext, length(ciphertext) - 1) # 1
+    ) WHERE name = 'DEPLOY_TOKEN'";
+    assert_eq!(harness.client.execute(flip_tag, &[]).await.unwrap(), 1);
+    let Err(corrupt) = harness.worker.lease_job(lease(&deployer)).await else {
+        panic!("a corrupt secret must prevent assignment");
+    };
+    assert_eq!(corrupt.code(), tonic::Code::Internal);
+    assert_eq!(harness.client.execute(flip_tag, &[]).await.unwrap(), 1);
+
+    let assignment = harness.lease_job(&deployer).await;
+    assert_eq!(assignment.job.unwrap().id, job_id);
+    assert_eq!(assignment.secrets.len(), 1);
+    assert_eq!(assignment.secrets[0].name, "DEPLOY_TOKEN");
+    assert_eq!(assignment.secrets[0].value, b"fake-token");
+    assert_eq!(assignment.cache_substituter, None);
+    assert_eq!(assignment.cache_push_name, None);
+    assert_eq!(assignment.cache_upstream_public_keys, Vec::<String>::new());
+    harness.start_job(&deployer, job_id, assignment.lease_id).await;
+    let refused = harness
+        .worker
+        .query_missing_paths(bearer_request(
+            crate::proto::QueryMissingPathsRequest {
+                lease_id: assignment.lease_id,
+                cache: "main".to_owned(),
+                store_paths: vec!["/nix/store/a0vh50w9ip1s4z2ps7vdmpsh9jks6dpi-pkg".to_owned()],
+                job_id,
+            },
+            &deployer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+}
+
+#[tokio::test]
+async fn check_runs_learn_when_a_step_waits_for_a_deploy_worker_or_gets_no_secrets() {
+    let mut harness =
+        CacheGrpcHarness::start("grpc-waits", false, features::nix_cache::RunUploadLimiter::new())
+            .await;
+    let ordinary = harness.pair_worker("ordinary").await;
+    let project = harness.upsert_project("waiting-app", 5102, None).await;
+    harness
+        .control
+        .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
+            project_id: project.id,
+            name: "DEPLOY_TOKEN".to_owned(),
+            branch_pattern: "refs/heads/main".to_owned(),
+            plaintext_value: b"fake-token".to_vec(),
+        })
+        .await
+        .unwrap();
+    let step = |name: &str, needs: &[&str], spec_json: &str| crate::proto::NewJobInput {
+        name: name.to_owned(),
+        kind: Some(crate::proto::JobKindInput {
+            kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+        }),
+        depends_on: needs.iter().map(|&need| need.to_owned()).collect(),
+        required_arch: Some(crate::proto::WorkerArchInput {
+            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+        }),
+        required_labels: vec!["nix".to_owned()],
+        spec_json: spec_json.to_owned(),
+        max_attempts: Some(1),
+    };
+    let jobs = || {
+        vec![
+            step("build", &[], r#"{"ci_toml_step":"build"}"#),
+            step("deploy", &["build"], r#"{"ci_toml_step":"deploy","secrets":["DEPLOY_TOKEN"]}"#),
+        ]
+    };
+    let mut runs = Vec::new();
+    for (trigger, ref_name) in [
+        (
+            crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
+                base_sha: None,
+            }),
+            "refs/heads/main",
+        ),
+        (
+            crate::proto::trigger_run_request::Trigger::PullRequest(
+                crate::proto::PullRequestTriggerInput { pr_number: 7, base_sha: "b".repeat(40) },
+            ),
+            "refs/pull/7/head",
+        ),
+    ] {
+        let request = crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(trigger),
+            ref_name: ref_name.to_owned(),
+            head_sha: "a".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: jobs(),
+        };
+        runs.push(harness.control.trigger_run(request).await.unwrap().into_inner());
+    }
+    for _ in 0..2 {
+        let lease = harness.lease_job(&ordinary).await;
+        let job = lease.job.unwrap();
+        assert_eq!(job.name, "build");
+        harness.start_job(&ordinary, job.id, lease.lease_id).await;
+        harness.client.execute("DELETE FROM outbox", &[]).await.unwrap();
+        harness.finish_job(&ordinary, job.id, lease.lease_id, true).await;
+        let reports = harness.check_run_reports().await;
+        let run = runs.iter().find(|run| run.jobs[0].id == job.id).unwrap();
+        let deploy = database::types::JobId::try_from(run.jobs[1].id).unwrap();
+        let run_id = database::types::RunId::try_from(job.run_id).unwrap();
+        let waits = job.run_id == runs[0].run.as_ref().unwrap().id;
+        for report in [
+            features::github::ReportCheckRun::queued(deploy),
+            features::github::ReportCheckRun::run_in_progress(run_id),
+        ] {
+            assert_eq!(reports.contains(&report), waits, "{reports:?}");
+        }
+    }
+
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
+        harness.test_database.database_url(),
+        crate::databases::COMMAND,
+        database::Budgeting::WhenScoped,
+    );
+    harness.client.execute("DELETE FROM outbox", &[]).await.unwrap();
+    let pool = database.pool();
+    assert_eq!(features::ci_runs::refuse_steps_without_secrets(&pool).await.unwrap(), 1);
+    assert_eq!(features::ci_runs::refuse_steps_without_secrets(&pool).await.unwrap(), 0);
+    let reports = harness.check_run_reports().await;
+    let refused = database::types::JobId::try_from(runs[1].jobs[1].id).unwrap();
+    let run_id = runs[1].run.as_ref().unwrap().id;
+    let ended = database::types::RunId::try_from(run_id).unwrap();
+    assert!(reports.contains(&features::github::ReportCheckRun::completed(refused)));
+    assert!(reports.contains(&features::github::ReportCheckRun::run_completed(ended)));
+    let request = crate::proto::GetRunRequest { run_id };
+    let got = harness.control.get_run(request).await.unwrap().into_inner();
+    assert_eq!(got.run.unwrap().state, i32::from(crate::proto::RunState::Failed));
+    assert_eq!(got.jobs[1].state, i32::from(crate::proto::JobState::Failed));
+    assert_eq!(got.jobs[1].worker_id, None);
+    assert_eq!(
+        got.jobs[1].summary_markdown.as_deref(),
+        Some("Step `deploy` needs secrets, which a pull request run never gets.")
+    );
+    assert_eq!(got.job_ids_waiting_for_deploy_worker, Vec::<i64>::new());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
+    let dir = temp_cache_dir("deploy-worker");
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: None,
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let token_file = dir.join("pairing-token");
+    std::fs::write(&token_file, pairing.token).unwrap();
+    let options = garimpo_worker::options::RunOptions {
+        server: served.grpc_url.clone(),
+        name: "deployer".to_owned(),
+        state_dir: dir.join("state"),
+        token_file: Some(token_file),
+        github_token_file: None,
+        max_concurrency: std::num::NonZeroU16::MIN,
+        labels: vec!["deploy".to_owned()],
+        command: vec!["true".to_owned()],
+        git_base_url: "file:///nonexistent".to_owned(),
+        lease_ttl: std::time::Duration::from_secs(10),
+        job_timeout: std::time::Duration::from_mins(1),
+        nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
+        nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
+        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
+        batch: None,
+    };
+    let worker = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        options,
+        garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        std::time::Duration::from_millis(50),
+        tokio_util::sync::CancellationToken::new(),
+    ));
+    let paired = loop {
+        let request = crate::proto::ListWorkersRequest::default();
+        let listed = control.list_workers(request).await.unwrap().into_inner();
+        if let Some(paired) = listed.workers.into_iter().next() {
+            break paired;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(paired.labels, ["deploy"]);
+    control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id: paired.id,
+            paused: None,
+            max_concurrency: None,
+            labels: Some(crate::proto::LabelList { labels: Vec::new() }),
+            drain: None,
+        })
+        .await
+        .unwrap();
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "ordinary-app".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "ordinary-app".to_owned(),
+            github_repo_id: 5103,
+            installation_id: 2002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    let triggered = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "a".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "check".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: r#"{"ci_toml_step":"check"}"#.to_owned(),
+                max_attempts: Some(3),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let stopped = tokio::time::timeout(std::time::Duration::from_secs(30), worker).await;
+    let error = stopped.expect("the worker stops by itself").unwrap().unwrap_err();
+    let job_id = triggered.jobs[0].id;
+    assert!(
+        matches!(error, garimpo_worker::agent::Error::NotADeploy { job_id: refused, .. }
+            if refused == job_id),
+        "{error}"
+    );
+    let request = crate::proto::GetRunRequest { run_id: triggered.run.unwrap().id };
+    let got = control.get_run(request).await.unwrap().into_inner();
+    assert_eq!(got.jobs[0].state, i32::from(crate::proto::JobState::Queued));
+    assert_eq!(got.jobs[0].worker_id, None);
+    drop(std::fs::remove_dir_all(&dir));
 }

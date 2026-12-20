@@ -222,7 +222,10 @@ let
           "x86_64-linux"
           "offhours"
         ];
-        description = "Capability labels advertised by this worker.";
+        description = ''
+          Capability labels advertised by this worker. The label "deploy" reserves
+          it for steps with secrets.
+        '';
       };
 
       tokenFile = lib.mkOption {
@@ -345,6 +348,13 @@ let
         message = ''
           services.garimpo-worker.labels entries must start with [A-Za-z0-9_]
           and match [A-Za-z0-9_][A-Za-z0-9._:/=-]*.
+        '';
+      }
+      {
+        assertion = !(lib.elem "deploy" cfg.labels) || cfg.caches == [ ];
+        message = ''
+          services.garimpo-worker.caches must be empty on a worker with the label
+          "deploy", which builds with cache.nixos.org only.
         '';
       }
       {

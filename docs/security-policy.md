@@ -47,7 +47,7 @@ flowchart TD
 | Workflow uses `pull_request_target`, `issue_comment`, or `workflow_run` | Bypasses `github.event_name != 'pull_request'` checks; executes untrusted code with repo secrets | Layer 2 (explicit event allowlist + ban on dangerous triggers), Layer 3 (event allowlist on `workflow_run.event`) |
 | `generate-jitconfig` queued-job race on a shared repo label | An untrusted queued job steals a JIT runner spawned for a concurrent trusted job | Layer 1 (blocks untrusted runs from queuing), Layer 3 (pre-spawn check refuses/cancels when untrusted queued runs exist) |
 | Secret theft in CI | GitHub or cluster compromise | No PAT, App key or service account token |
-| A pull request's step reads a deploy's secrets | Deploy credential theft | [Steps with secrets run alone](worker.md#steps-with-secrets) |
+| A pull request's step reads a deploy's secrets, or taints the Nix store it builds from | Deploy credential theft | [Only a deploy worker gets secrets](#project-secrets) |
 | Runner lateral movement | Internal service access | [Layer 4 egress rules][runner-egress] |
 | Resource exhaustion / DoS on `homelab-2` (fork bombs, disk fill, parallel flood) | Starves homelab services or fills `/mnt/data` NVMe | Layer 2 (`concurrency` + `timeout-minutes`), Layer 3 (global & per-repo concurrency caps), Layer 4 (pod CPU/RAM/`ephemeral-storage` limits, lower `PriorityClass`, `activeDeadlineSeconds`) |
 | Binary cache poisoning | Tainted build outputs | [Restrict uploads](#garimpo-cache-uploads) |
@@ -56,6 +56,21 @@ flowchart TD
 
 The Layer 4 policy protects LAN, cluster and Tailscale services such as Bitcoin/LND, Postgres,
 Immich and Jellyfin. It limits the runner to DNS, public HTTPS and the Garimpo cache listener.
+
+### Project secrets
+
+Who may receive a project secret, and where, is the server's decision:
+
+- The run is for a branch or tag that the secret's pattern matches. Pull request runs, including
+  those from trusted authors, never qualify.
+- The step lists the secret in `ci.toml`. A step whose run may not receive every secret it lists
+  fails without reaching a worker.
+- The worker has the label `deploy`. It gets no other job, whatever labels the job asks for, so no
+  code from a pull request reaches its Nix store. The worker checks this again for each lease.
+- A deploy neither reads from nor uploads to a Garimpo cache.
+
+Anyone who can push to a matching branch or tag can use its secrets, so protect those refs. See
+[how to run a deploy worker](worker.md#steps-with-secrets).
 
 ### Garimpo cache uploads
 

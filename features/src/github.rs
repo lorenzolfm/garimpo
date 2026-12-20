@@ -976,6 +976,9 @@ pub fn run_check_run_output(
         },
     };
 
+    if let Some(note) = deploy_wait_note(context) {
+        summary.push_str(&note);
+    }
     if let Some(replacement) = context.run.lifecycle.superseded_by() {
         use std::fmt::Write as _;
         write!(summary, " Superseded by run #{}.", *replacement)
@@ -1082,8 +1085,48 @@ fn sanitize_check_run_summary(raw: &str) -> String {
     bounded_summary
 }
 
+fn deploy_wait_note(context: &database::queries::ci_runs::RunCheckContext) -> Option<String> {
+    let waiting: Vec<String> = context
+        .jobs
+        .iter()
+        .filter(|job| context.deploy_waits.contains(&job.id))
+        .map(|job| format!("`{}`", job.name.as_str()))
+        .collect();
+    match waiting.as_slice() {
+        [] => None,
+        [step] => Some(format!(" Step {step} waits for a deploy worker.")),
+        steps => Some(format!(" Steps {} wait for a deploy worker.", steps.join(", "))),
+    }
+}
+
 #[must_use]
-pub fn queued_check_run_output_header(
+pub fn queued_job_check_run_output_header(
+    context: &database::queries::ci_runs::JobCheckContext,
+) -> (String, String) {
+    let mode = context.project.mode;
+    let queued = queued_check_run_output_header(mode, &context.job.name, &context.run);
+    if !context.waits_for_deploy_worker {
+        return queued;
+    }
+    let name = check_run_name(&context.job.name);
+    let title = match mode {
+        database::types::ProjectMode::Gate => format!("{name}: waiting for a deploy worker"),
+        database::types::ProjectMode::Shadow => {
+            format!("{name}: shadow (waiting for a deploy worker)")
+        },
+    };
+    let (_, summary) = queued;
+    (
+        title,
+        format!(
+            "{summary} This step declares secrets, so only a worker with the `{}` label runs it.",
+            database::types::ci::DEPLOY_LABEL,
+        ),
+    )
+}
+
+#[must_use]
+fn queued_check_run_output_header(
     mode: database::types::ProjectMode,
     job_name: &database::types::JobName,
     run: &database::queries::ci_runs::RunRecord,
@@ -1116,7 +1159,7 @@ pub fn check_run_output_header(
     let ref_name = context.run.ref_name.as_str();
     let (title, fallback_summary) = match &context.job.lifecycle {
         database::queries::ci_runs::JobLifecycle::Queued { .. } => {
-            return queued_check_run_output_header(mode, &context.job.name, &context.run);
+            return queued_job_check_run_output_header(context);
         },
         database::queries::ci_runs::JobLifecycle::Leased { .. }
         | database::queries::ci_runs::JobLifecycle::Running { .. }
@@ -3449,8 +3492,7 @@ mod tests {
             ),
             (
                 database::queries::ci_runs::JobLifecycle::Failed {
-                    worker_id,
-                    lease_id,
+                    leased_by: Some((worker_id, lease_id)),
                     started_at: Some(now),
                     finished_at: now + time::Duration::seconds(5),
                     exit_code: std::num::NonZeroI32::new(1),
@@ -3575,6 +3617,7 @@ mod tests {
                     job,
                     summary_json: serde_json::json!({}),
                     test_report_json: None,
+                    waits_for_deploy_worker: false,
                 }
             };
 
@@ -3610,8 +3653,7 @@ mod tests {
             ),
             (
                 database::queries::ci_runs::JobLifecycle::Failed {
-                    worker_id,
-                    lease_id,
+                    leased_by: Some((worker_id, lease_id)),
                     started_at: Some(now),
                     finished_at: now + time::Duration::seconds(5),
                     exit_code: std::num::NonZeroI32::new(2),
@@ -3688,11 +3730,24 @@ mod tests {
             );
         }
 
+        for (mode, title) in [
+            (database::types::ProjectMode::Gate, ": waiting for a deploy worker"),
+            (database::types::ProjectMode::Shadow, ": shadow (waiting for a deploy worker)"),
+        ] {
+            let mut context = make_context(
+                mode,
+                database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None },
+            );
+            context.waits_for_deploy_worker = true;
+            let (waiting_title, summary) = crate::github::check_run_output_header(&context);
+            assert!(waiting_title.ends_with(title), "title: {waiting_title}");
+            assert!(summary.contains("only a worker with the `deploy` label runs it"), "{summary}");
+        }
+
         let ansi_only =
             database::types::SummaryMarkdown::try_from("\x1b[31m\x1b[0m".to_owned()).unwrap();
         let ansi_only_lifecycle = database::queries::ci_runs::JobLifecycle::Failed {
-            worker_id,
-            lease_id,
+            leased_by: Some((worker_id, lease_id)),
             started_at: Some(now),
             finished_at: now + time::Duration::seconds(5),
             exit_code: std::num::NonZeroI32::new(1),
@@ -3718,8 +3773,7 @@ mod tests {
         let mut junit_ctx = make_context(
             database::types::ProjectMode::Gate,
             database::queries::ci_runs::JobLifecycle::Failed {
-                worker_id,
-                lease_id,
+                leased_by: Some((worker_id, lease_id)),
                 started_at: Some(now),
                 finished_at: now + time::Duration::seconds(5),
                 exit_code: std::num::NonZeroI32::new(1),
@@ -3864,6 +3918,7 @@ mod tests {
                     },
                 ),
             ],
+            deploy_waits: std::collections::BTreeSet::new(),
         };
         let (title, summary, text) = crate::github::run_check_run_output(&context);
         assert_eq!(title, "garimpo / all: failed (1 timed out, 1/2 passed)");
@@ -3906,6 +3961,26 @@ mod tests {
                 Some(crate::github::CheckRunConclusion::Neutral)
             );
         }
+
+        let queued = || database::queries::ci_runs::JobLifecycle::Queued { last_lease_id: None };
+        context.jobs.push(make_job(4, "publish", queued()));
+        context.jobs.push(make_job(5, "deploy", queued()));
+        context.deploy_waits = [context.jobs[4].id].into();
+        for (lifecycle, expected_title) in [
+            (database::queries::ci_runs::RunLifecycle::Pending, "garimpo / all: queued"),
+            (
+                database::queries::ci_runs::RunLifecycle::Running { started_at: now },
+                "garimpo / all: in progress",
+            ),
+        ] {
+            context.run.lifecycle = lifecycle;
+            let (title, summary, _) = crate::github::run_check_run_output(&context);
+            assert_eq!(title, expected_title);
+            assert!(summary.ends_with(" Step `deploy` waits for a deploy worker."), "{summary}");
+        }
+        context.deploy_waits.insert(context.jobs[3].id);
+        let (_, summary, _) = crate::github::run_check_run_output(&context);
+        assert!(summary.ends_with(" Steps `publish`, `deploy` wait for a deploy worker."));
     }
 
     #[test]
@@ -3968,8 +4043,7 @@ mod tests {
             summary_markdown: None,
         };
         let failed = database::queries::ci_runs::JobLifecycle::Failed {
-            worker_id,
-            lease_id,
+            leased_by: Some((worker_id, lease_id)),
             started_at: Some(now),
             finished_at: now,
             exit_code: std::num::NonZeroI32::new(2),
