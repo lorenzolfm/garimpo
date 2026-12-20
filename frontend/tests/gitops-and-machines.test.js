@@ -1856,6 +1856,125 @@ describe("machines page", () => {
       },
     });
     assert.match(body, /2 of 4 CI slots held by mutation:garimpo-mutants/);
+    assert.match(
+      body,
+      new RegExp(
+        '<a[^>]*href="/schedule\\?machine=homelab-2"[^>]*' +
+          'aria-label="2 of 4 CI slots held by mutation:garimpo-mutants\\. ' +
+          'View schedule for homelab-2"',
+      ),
+    );
     assert.match(body, /Ready slots[\s\S]*?>\s*2\s*</);
+  });
+
+  it("renders expired pairing token banner with error styling and Mint fresh token", () => {
+    const expiredAt = new Date(Date.now() - 60 * 1000).toISOString();
+    const activeAt = new Date(Date.now() + 14 * 60 * 1000).toISOString();
+    assert.equal(machinesLib.isPairingTokenExpired(expiredAt), true);
+    assert.equal(machinesLib.isPairingTokenExpired(activeAt), false);
+    assert.equal(machinesLib.isPairingTokenExpired(null), false);
+    assert.equal(machinesLib.isPairingTokenExpired("not-a-date"), false);
+
+    const active = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [],
+          workerServerUrl: "http://garimpo:50051",
+        },
+        form: {
+          action: "pair",
+          ok: true,
+          pairing: {
+            tokenId: "100",
+            token: "grp_pair_active_token",
+            expiresAt: activeAt,
+            machineName: "homelab-3",
+          },
+        },
+      },
+    }).body;
+    assert.match(active, /border-status-ok-border bg-status-ok-bg/);
+    assert.match(active, /bg-status-ok-dot/);
+    assert.match(active, /id="copy-pairing-token-btn"[^>]*>Copy token</);
+    assert.doesNotMatch(active, /id="mint-fresh-token-btn"/);
+
+    const expired = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [],
+          workerServerUrl: "http://garimpo:50051",
+        },
+        form: {
+          action: "pair",
+          ok: true,
+          pairing: {
+            tokenId: "101",
+            token: "grp_pair_expired_token",
+            expiresAt: expiredAt,
+            machineName: "homelab-3",
+          },
+        },
+      },
+    }).body;
+    const bannerStart = expired.indexOf('aria-label="Issued pairing token"');
+    assert.ok(bannerStart >= 0);
+    const expiredBanner = expired.slice(bannerStart);
+    assert.match(expiredBanner, /border-status-error-border bg-status-error-bg/);
+    assert.match(expiredBanner, /bg-status-error-dot/);
+    assert.match(expiredBanner, /text-status-error-text/);
+    assert.doesNotMatch(
+      expiredBanner,
+      /border-status-ok-border|bg-status-ok-bg|bg-status-ok-dot|text-status-ok-text/,
+    );
+    assert.match(expiredBanner, />Expired</);
+    assert.match(
+      expiredBanner,
+      /id="mint-fresh-token-btn"[^>]*>(?:<!---->)*Mint fresh token(?:<!---->)*</,
+    );
+    assert.match(expiredBanner, /id="copy-pairing-token-btn"[^>]*disabled/);
+  });
+
+  it("computes post-revoke focus targets and encoded schedule links", () => {
+    const before = [
+      { id: "1", status: /** @type {const} */ ("online") },
+      { id: "2", status: /** @type {const} */ ("draining") },
+      { id: "3", status: /** @type {const} */ ("revoked") },
+      { id: "4", status: /** @type {const} */ ("offline") },
+    ];
+    const afterMiddleRevoke = [
+      { id: "1", status: /** @type {const} */ ("online") },
+      { id: "2", status: /** @type {const} */ ("revoked") },
+      { id: "3", status: /** @type {const} */ ("revoked") },
+      { id: "4", status: /** @type {const} */ ("offline") },
+    ];
+    assert.equal(machinesLib.nextRevokeFocusTargetId(before, afterMiddleRevoke, "2"), "edit-btn-4");
+
+    const afterLastRevoke = [
+      { id: "1", status: /** @type {const} */ ("online") },
+      { id: "2", status: /** @type {const} */ ("draining") },
+      { id: "3", status: /** @type {const} */ ("revoked") },
+      { id: "4", status: /** @type {const} */ ("revoked") },
+    ];
+    assert.equal(machinesLib.nextRevokeFocusTargetId(before, afterLastRevoke, "4"), "edit-btn-2");
+
+    const afterOnlyRevoke = [{ id: "1", status: /** @type {const} */ ("revoked") }];
+    assert.equal(
+      machinesLib.nextRevokeFocusTargetId(
+        [{ id: "1", status: /** @type {const} */ ("online") }],
+        afterOnlyRevoke,
+        "1",
+      ),
+      "toggle-pairing-btn",
+    );
+
+    assert.equal(machinesLib.workerScheduleHref("homelab-1"), "/schedule?machine=homelab-1");
+    assert.equal(
+      machinesLib.workerScheduleHref("box/1 & 2"),
+      "/schedule?machine=box%2F1%20%26%202",
+    );
   });
 });

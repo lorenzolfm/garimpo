@@ -230,6 +230,17 @@ export function formatRelativeTime(iso: string | null, now: Date = new Date()): 
   return `${days}d ago`;
 }
 
+export function isPairingTokenExpired(iso: string | null, now: Date = new Date()): boolean {
+  if (iso === null) {
+    return false;
+  }
+  const timestamp = new Date(iso).getTime();
+  if (Number.isNaN(timestamp)) {
+    return false;
+  }
+  return timestamp <= now.getTime();
+}
+
 export function formatExpiryCountdown(iso: string | null, now: Date = new Date()): string {
   if (iso === null) {
     return "";
@@ -594,6 +605,51 @@ export function effectiveBlockedCiSlots(
   }
   const maxBlocked = Math.max(0, worker.maxConcurrency - 1);
   return Math.min(raw, maxBlocked);
+}
+
+export function canManageWorker(worker: Pick<WorkerView, "status">): boolean {
+  return worker.status === "online" || worker.status === "offline" || worker.status === "draining";
+}
+
+export function nextRevokeFocusTargetId(
+  workersBefore: readonly Pick<WorkerView, "id" | "status">[],
+  workersAfter: readonly Pick<WorkerView, "id" | "status">[],
+  revokedWorkerId: string,
+): string {
+  const surviving = new Set<string>();
+  for (const worker of workersAfter) {
+    if (worker.id !== revokedWorkerId && canManageWorker(worker)) {
+      surviving.add(worker.id);
+    }
+  }
+
+  const revokedIndex = workersBefore.findIndex((worker) => worker.id === revokedWorkerId);
+  if (revokedIndex >= 0) {
+    for (let index = revokedIndex + 1; index < workersBefore.length; index += 1) {
+      const candidate = workersBefore[index];
+      if (surviving.has(candidate.id)) {
+        return `edit-btn-${candidate.id}`;
+      }
+    }
+    for (let index = revokedIndex - 1; index >= 0; index -= 1) {
+      const candidate = workersBefore[index];
+      if (surviving.has(candidate.id)) {
+        return `edit-btn-${candidate.id}`;
+      }
+    }
+  }
+
+  for (const worker of workersAfter) {
+    if (surviving.has(worker.id)) {
+      return `edit-btn-${worker.id}`;
+    }
+  }
+
+  return "toggle-pairing-btn";
+}
+
+export function workerScheduleHref(workerName: string): string {
+  return `/schedule?machine=${encodeURIComponent(workerName)}`;
 }
 
 export function formatBlockedCiSlots(

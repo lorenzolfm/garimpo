@@ -16,6 +16,7 @@ export { default as SelectField } from "./SelectField.svelte";
 export { default as SelectInput } from "./SelectInput.svelte";
 export { default as StatusBadge } from "./StatusBadge.svelte";
 export { default as SurfaceCard } from "./SurfaceCard.svelte";
+export { default as TabList } from "./TabList.svelte";
 export { default as TextInput } from "./TextInput.svelte";
 export { default as TextareaInput } from "./TextareaInput.svelte";
 export type { AlertRole, AlertTone } from "./AlertBanner.svelte";
@@ -35,3 +36,4 @@ export type {
   SegmentedToggleTone,
 } from "./SegmentedToggle.svelte";
 export type { StatusSize, StatusTone } from "./StatusBadge.svelte";
+export type { TabListItem } from "./TabList.svelte";

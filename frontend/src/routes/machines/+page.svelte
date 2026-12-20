@@ -8,11 +8,13 @@
     Button,
     CopyButton,
     DataTable,
+    HiddenInput,
     LiveRefreshControl,
     PageHeader,
     Select,
     StatusBadge,
     SurfaceCard,
+    TabList,
     TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
@@ -29,14 +31,17 @@
     WORKER_SETUP_PLATFORMS,
     buildSopsTokenCommand,
     buildWorkerSetupSnippets,
+    canManageWorker,
     formatBlockedCiSlots,
     formatExpiryCountdown,
     formatMib,
     formatRelativeTime,
     isHttpsServerUrl,
-    nextWorkerSetupPlatform,
+    isPairingTokenExpired,
+    nextRevokeFocusTargetId,
     parseWorkerServerUrl,
     summarizeFleet,
+    workerScheduleHref,
     workerStatusTone,
     type OnboardingPreset,
     type PairingTokenView,
@@ -134,9 +139,7 @@
   }
 
   function canManage(worker: WorkerView) {
-    return (
-      worker.status === "online" || worker.status === "offline" || worker.status === "draining"
-    );
+    return canManageWorker(worker);
   }
 
   let row = $state<Row | null>(untrack(initialRow));
@@ -205,14 +208,31 @@
     }
   }
 
-  function handleSetupTabKeydown(event: KeyboardEvent, current: WorkerSetupPlatform) {
-    const next = nextWorkerSetupPlatform(current, event.key);
-    if (next === null) {
+  function cancelActiveRow() {
+    const targetId = returnFocusId ?? (row ? `${row.kind}-btn-${row.id}` : null);
+    row = null;
+    failure = null;
+    returnFocusId = null;
+    void focusElementById(targetId);
+  }
+
+  function handleWindowKeydown(event: KeyboardEvent) {
+    if (
+      event.defaultPrevented ||
+      event.key !== "Escape" ||
+      pending !== null ||
+      activeRow === null
+    ) {
       return;
     }
     event.preventDefault();
-    setupPlatform = next;
-    void focusElementById(`setup-tab-${next}`);
+    cancelActiveRow();
+  }
+
+  function mintFreshToken(machineName: string) {
+    pairMachineName = machineName;
+    failure = null;
+    void focusElementById("machine-name");
   }
 
   function selectControl(event: SubmitEvent) {
@@ -261,14 +281,9 @@
         void focusElementById(`confirm-revoke-${worker.id}`);
         break;
       }
-      case "cancel": {
-        const targetId = returnFocusId ?? (row ? `${row.kind}-btn-${row.id}` : null);
-        row = null;
-        failure = null;
-        returnFocusId = null;
-        void focusElementById(targetId);
+      case "cancel":
+        cancelActiveRow();
         break;
-      }
     }
   }
 
@@ -299,6 +314,15 @@
               pairMachineName = "";
               pairLabels = "";
               pairTtl = PAIRING_TTL_DEFAULT;
+              nextFocusId = isPairingTokenExpired(result.data.pairing.expiresAt)
+                ? "mint-fresh-token-btn"
+                : "copy-pairing-token-btn";
+            } else if (action === "revoke") {
+              const workersBefore = data.workers;
+              row = null;
+              returnFocusId = null;
+              await invalidateMachines();
+              nextFocusId = nextRevokeFocusTargetId(workersBefore, data.workers, operation.id);
             } else {
               if (action === "update") {
                 nextFocusId = returnFocusId ?? `edit-btn-${operation.id}`;
@@ -310,9 +334,6 @@
                 returnFocusId = null;
               } else if (action === "undrain") {
                 nextFocusId = `drain-btn-${operation.id}`;
-              } else if (action === "revoke") {
-                row = null;
-                returnFocusId = null;
               }
               await invalidateMachines();
             }
@@ -392,6 +413,8 @@
   const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
   const inlineCodeClass = "font-mono text-fg-primary";
 </script>
+
+<svelte:window onkeydown={handleWindowKeydown} />
 
 <div class="space-y-6">
   {#snippet invalidUrlNotice(target: string)}
@@ -523,6 +546,7 @@
 
         {#if pairingToken}
           {@const issued = pairingToken}
+          {@const tokenExpired = isPairingTokenExpired(issued.expiresAt, now ?? new Date())}
           {@const sopsCommand = buildSopsTokenCommand(issued.machineName)}
           {@const setupSnippets = parsedServerUrl.ok
             ? buildWorkerSetupSnippets(issued.machineName, parsedServerUrl.value, onboardingPreset)
@@ -530,28 +554,65 @@
           <div
             role="group"
             aria-label="Issued pairing token"
-            class="space-y-4 rounded-lg border border-status-ok-border bg-status-ok-bg px-4 py-3.5"
+            class={[
+              "space-y-4 rounded-lg border px-4 py-3.5",
+              tokenExpired
+                ? "border-status-error-border bg-status-error-bg"
+                : "border-status-ok-border bg-status-ok-bg",
+            ]}
           >
             <div class="flex flex-col justify-between gap-3 md:flex-row md:items-center">
               <div class="flex flex-wrap items-center gap-3">
                 <span
                   aria-hidden="true"
-                  class="inline-block h-1.5 w-1.5 shrink-0 rounded-full bg-status-ok-dot"
+                  class={[
+                    "inline-block h-1.5 w-1.5 shrink-0 rounded-full",
+                    tokenExpired ? "bg-status-error-dot" : "bg-status-ok-dot",
+                  ]}
                 ></span>
-                <code class="break-all font-mono text-xs font-medium text-status-ok-text">
+                <code
+                  class={[
+                    "break-all font-mono text-xs font-medium",
+                    tokenExpired ? "text-status-error-text" : "text-status-ok-text",
+                  ]}
+                >
                   {issued.token}
                 </code>
+                {#if tokenExpired}
+                  <span
+                    class="inline-flex items-center rounded border border-status-error-border
+                           bg-status-error-bg px-2 py-0.5 font-mono text-[11px] font-medium
+                           text-status-error-text"
+                  >
+                    Expired
+                  </span>
+                {/if}
                 <span class="font-mono text-[11px] text-fg-secondary">
-                  {#if now}{formatExpiryCountdown(issued.expiresAt, now)}{" · "}
+                  {#if now && !tokenExpired}{formatExpiryCountdown(issued.expiresAt, now)}{" · "}
                   {/if}<Timestamp iso={issued.expiresAt} />
                 </span>
               </div>
               <div class="flex flex-wrap items-center gap-2">
+                {#if tokenExpired}
+                  <Button
+                    id="mint-fresh-token-btn"
+                    type="button"
+                    variant="primary"
+                    size="sm"
+                    disabled={pending !== null}
+                    onclick={() => mintFreshToken(issued.machineName)}
+                    class="font-mono"
+                  >
+                    Mint fresh token
+                  </Button>
+                {/if}
                 <CopyButton
+                  id="copy-pairing-token-btn"
                   value={issued.token}
                   label="Copy token"
                   statusMessage="Pairing token copied"
                   errorMessage="Could not copy pairing token"
+                  disabled={tokenExpired}
                   class={copyButtonClass}
                 />
                 <Button
@@ -626,36 +687,13 @@
                 </p>
               {/if}
 
-              <div
-                role="tablist"
-                aria-label="Worker setup platform"
-                class="flex flex-wrap gap-1.5 border-b border-border-subtle pb-2"
-              >
-                {#each WORKER_SETUP_PLATFORMS as platform (platform.id)}
-                  {@const selected = setupPlatform === platform.id}
-                  <button
-                    type="button"
-                    role="tab"
-                    id={`setup-tab-${platform.id}`}
-                    aria-selected={selected}
-                    aria-controls={`setup-panel-${platform.id}`}
-                    tabindex={selected ? 0 : -1}
-                    onclick={() => {
-                      setupPlatform = platform.id;
-                    }}
-                    onkeydown={(event) => handleSetupTabKeydown(event, platform.id)}
-                    class={[
-                      "rounded-control border px-3 py-1.5 font-mono text-xs transition-colors",
-                      selected
-                        ? "border-accent/50 bg-accent/10 font-semibold text-accent"
-                        : "border-border-default bg-surface-subtle text-fg-secondary " +
-                          "hover:border-border-strong hover:text-fg-primary",
-                    ]}
-                  >
-                    {platform.label}
-                  </button>
-                {/each}
-              </div>
+              <TabList
+                label="Worker setup platform"
+                items={WORKER_SETUP_PLATFORMS}
+                bind:value={setupPlatform}
+                tabIdPrefix="setup-tab"
+                panelIdPrefix="setup-panel"
+              />
 
               <div
                 role="tabpanel"
@@ -1066,7 +1104,17 @@
           >
             <div class="whitespace-nowrap">{worker.maxConcurrency}</div>
             {#if heldSlots}
-              <div class="mt-0.5 text-[11px] text-status-warning-text">{heldSlots}</div>
+              <div class="mt-0.5 text-[11px]">
+                <a
+                  href={workerScheduleHref(worker.name)}
+                  aria-label={`${heldSlots}. View schedule for ${worker.name}`}
+                  class="inline-block rounded-sm text-status-warning-text underline
+                         decoration-status-warning-border underline-offset-2 transition-colors
+                         hover:text-accent hover:decoration-accent"
+                >
+                  {heldSlots} <span aria-hidden="true">→</span>
+                </a>
+              </div>
             {/if}
           </td>
 
@@ -1097,7 +1145,7 @@
                   class="inline"
                   use:enhance={submit({ action: "revoke", id: worker.id })}
                 >
-                  <input type="hidden" name="workerId" value={worker.id} />
+                  <HiddenInput name="workerId" value={worker.id} />
                   <Button
                     id={`confirm-revoke-${worker.id}`}
                     type="submit"
@@ -1136,7 +1184,7 @@
                   class="inline"
                   use:enhance={submit({ action: "drain", id: worker.id })}
                 >
-                  <input type="hidden" name="workerId" value={worker.id} />
+                  <HiddenInput name="workerId" value={worker.id} />
                   <Button
                     id={`confirm-drain-${worker.id}`}
                     type="submit"
@@ -1172,8 +1220,8 @@
                   class="inline"
                   use:enhance={submit({ action: "togglePause", id: worker.id })}
                 >
-                  <input type="hidden" name="workerId" value={worker.id} />
-                  <input type="hidden" name="paused" value={worker.paused ? "false" : "true"} />
+                  <HiddenInput name="workerId" value={worker.id} />
+                  <HiddenInput name="paused" value={worker.paused ? "false" : "true"} />
                   <Button
                     type="submit"
                     variant="secondary"
@@ -1197,7 +1245,7 @@
                     class="inline"
                     use:enhance={submit({ action: "undrain", id: worker.id })}
                   >
-                    <input type="hidden" name="workerId" value={worker.id} />
+                    <HiddenInput name="workerId" value={worker.id} />
                     <Button
                       id={`undrain-btn-${worker.id}`}
                       type="submit"
@@ -1274,9 +1322,9 @@
                 class="space-y-2.5"
                 use:enhance={submit({ action: "update", id: worker.id })}
               >
-                <input type="hidden" name="originalSlots" value={row.originalSlots} />
-                <input type="hidden" name="originalLabels" value={row.originalLabels} />
-                <input type="hidden" name="workerId" value={worker.id} />
+                <HiddenInput name="originalSlots" value={row.originalSlots} />
+                <HiddenInput name="originalLabels" value={row.originalLabels} />
+                <HiddenInput name="workerId" value={worker.id} />
                 <div class="flex flex-wrap items-center justify-between gap-4">
                   <div class="flex flex-wrap items-center gap-4">
                     <div class="flex items-center gap-2">
