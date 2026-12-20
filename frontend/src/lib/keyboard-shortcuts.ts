@@ -24,10 +24,13 @@ export type NavSectionHref =
 
 export type NavChordKey = "o" | "p" | "m" | "r" | "s" | "f" | "i" | "n" | "d" | "a";
 
+export type NavSectionTier = "primary" | "secondary";
+
 export interface NavSection {
   href: NavSectionHref;
   label: string;
   icon: NavSectionIcon;
+  tier: NavSectionTier;
   chordKey: NavChordKey;
   keywords: readonly string[];
   owns: (id: string) => boolean;
@@ -51,6 +54,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     href: "/",
     label: "Overview",
     icon: "overview",
+    tier: "primary",
     chordKey: "o",
     keywords: ["home", "dashboard", "summary"],
     owns: (id: string) => id === "/",
@@ -59,6 +63,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     href: "/projects",
     label: "Projects",
     icon: "projects",
+    tier: "primary",
     chordKey: "p",
     keywords: ["repos", "repositories", "flakes"],
     owns: (id: string) => id === "/projects" || id.startsWith("/projects/"),
@@ -67,6 +72,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     href: "/machines",
     label: "Machines",
     icon: "machines",
+    tier: "primary",
     chordKey: "m",
     keywords: ["workers", "hosts", "nodes"],
     owns: (id: string) => id === "/machines",
@@ -75,6 +81,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     href: "/runs",
     label: "Runs",
     icon: "runs",
+    tier: "primary",
     chordKey: "r",
     keywords: ["builds", "jobs", "logs"],
     owns: (id: string) => id === "/runs" || id.startsWith("/runs/"),
@@ -83,6 +90,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     href: "/schedule",
     label: "Schedule",
     icon: "schedule",
+    tier: "primary",
     chordKey: "s",
     keywords: ["cron", "calendar", "slots"],
     owns: (id: string) => id === "/schedule" || id.startsWith("/schedule/"),
@@ -91,6 +99,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     href: "/performance",
     label: "Performance",
     icon: "performance",
+    tier: "secondary",
     chordKey: "f",
     keywords: ["benchmarks", "trends", "metrics"],
     owns: (id: string) => id === "/performance",
@@ -99,6 +108,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     href: "/insights",
     label: "Insights",
     icon: "insights",
+    tier: "primary",
     chordKey: "i",
     keywords: ["analysis", "findings", "reports"],
     owns: (id: string) => id === "/insights" || id.startsWith("/insights/"),
@@ -107,6 +117,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     href: "/sentinel",
     label: "Sentinel",
     icon: "sentinel",
+    tier: "secondary",
     chordKey: "n",
     keywords: ["alerts", "inbox", "sweeps"],
     owns: (id: string) => id === "/sentinel" || id.startsWith("/sentinel/"),
@@ -115,6 +126,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     href: "/data-sources",
     label: "Data sources",
     icon: "data-sources",
+    tier: "secondary",
     chordKey: "d",
     keywords: ["grafana", "loki", "prometheus", "tempo", "observability"],
     owns: (id: string) => id === "/data-sources",
@@ -123,11 +135,27 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     href: "/admin",
     label: "Admin",
     icon: "admin",
+    tier: "secondary",
     chordKey: "a",
     keywords: ["settings", "security", "passkeys", "totp", "permissions"],
     owns: (id: string) => id === "/admin" || id.startsWith("/admin/"),
   },
 ];
+
+export const PRIMARY_NAV_SECTIONS: readonly NavSection[] = NAV_SECTIONS.filter(
+  (section) => section.tier === "primary",
+);
+
+export const SECONDARY_NAV_SECTIONS: readonly NavSection[] = NAV_SECTIONS.filter(
+  (section) => section.tier === "secondary",
+);
+
+assertInvariant(PRIMARY_NAV_SECTIONS.length > 0, "PRIMARY_NAV_SECTIONS must not be empty");
+assertInvariant(SECONDARY_NAV_SECTIONS.length > 0, "SECONDARY_NAV_SECTIONS must not be empty");
+assertInvariant(
+  PRIMARY_NAV_SECTIONS.length + SECONDARY_NAV_SECTIONS.length === NAV_SECTIONS.length,
+  "primary and secondary nav tiers must partition NAV_SECTIONS",
+);
 
 function buildChordRouteMap(sections: readonly NavSection[]): ReadonlyMap<string, NavSectionHref> {
   assertInvariant(sections.length > 0, "NAV_SECTIONS must not be empty");
