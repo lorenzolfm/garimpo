@@ -228,7 +228,8 @@ This doesn't protect files that steps share with the worker. A step from a pull 
 
 - Read the worker's `credential` file and lease jobs, with their secrets, as that worker.
 - Change the Nix store if the daemon trusts the worker's user or builds without a sandbox.
-- Leave files in a shared `/tmp`.
+- Leave files in a shared `/tmp`, or in the worker's state directory above the checkout, where
+  some tools look for configuration. Cargo reads `.cargo/config.toml` there.
 
 Run code from pull requests only if you trust its author. To remove that trust, run deploys on a
 second worker with its own user, state directory and Nix daemon. Labels alone don't reserve it,

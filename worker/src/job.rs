@@ -2761,6 +2761,9 @@ impl StepJobTarget {
             serde_json::from_str(spec_json)
                 .map_err(|error| format!("Invalid step spec_json: {error}."))?
         };
+        if raw.ci_toml_step.is_none() && !raw.secrets.is_empty() {
+            return Err("Step spec_json `secrets` needs `ci_toml_step`.".to_owned());
+        }
         match (raw.ci_toml_step, raw.command) {
             (Some(_), Some(_)) => {
                 Err("Step spec_json cannot specify both `ci_toml_step` and `command`.".to_owned())
@@ -8311,6 +8314,13 @@ when.paths = ["docs/**"]
                 .is_err()
         );
         assert!(crate::job::StepJobTarget::parse(r#"{"ci_toml_step":""}"#).is_err());
+        assert!(
+            crate::job::StepJobTarget::parse(r#"{"ci_toml_step":"a","secrets":["K"]}"#).is_ok()
+        );
+        for undeliverable in [r#"{"command":["echo"],"secrets":["K"]}"#, r#"{"secrets":["K"]}"#] {
+            let error = crate::job::StepJobTarget::parse(undeliverable).unwrap_err();
+            assert!(error.contains("`secrets` needs `ci_toml_step`"), "{error}");
+        }
         assert!(crate::job::StepJobTarget::parse(r#"{"command":[]}"#).is_err());
         assert!(crate::job::StepJobTarget::parse(r#"{"command":["   "]}"#).is_err());
     }
