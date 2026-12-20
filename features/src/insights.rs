@@ -518,16 +518,21 @@ pub async fn list_insights_filtered(
     pool: &database::Pool,
     project_id: Option<database::types::ProjectId>,
     signal_kind: Option<database::types::insights::InsightSignalKind>,
-    include_dismissed: bool,
+    include_history: bool,
     focus_id: Option<database::types::InsightId>,
     limit: std::num::NonZeroU16,
 ) -> Result<Vec<database::queries::insights::Insight>, database::Error> {
+    let listing = if include_history {
+        database::queries::insights::InsightListing::History
+    } else {
+        database::queries::insights::InsightListing::Current
+    };
     pool.read(async move |connection| {
         database::queries::insights::list_insights_filtered(
             connection,
             project_id,
             signal_kind,
-            include_dismissed,
+            listing,
             focus_id,
             limit,
         )

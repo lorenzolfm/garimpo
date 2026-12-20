@@ -1256,9 +1256,12 @@ pub async fn get_project_performance(
             window_end,
         )
         .await?;
-        let insights = database::queries::insights::list_insights(
+        let insights = database::queries::insights::list_insights_filtered(
             connection,
             Some(project_id),
+            None,
+            database::queries::insights::InsightListing::CurrentAndResolved,
+            None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
         )
         .await?;

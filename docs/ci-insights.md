@@ -202,6 +202,20 @@ Crash-rate and no-work cards for fuzz targets follow their own rules. They expir
 finished runs no longer confirm them, and stay open with a note when fewer than three finished runs
 remain to check. A crash-rate card also expires when none of the remaining runs crashed.
 
+A card that was filed as a GitHub issue follows the same rules, but it is **resolved** instead of
+expired. It leaves the list when recent runs no longer confirm the problem, and records when and
+why. The state of the issue does not matter, because a fix often merges without closing it. Garimpo
+does not close the issue or comment on it.
+
+Resolving does not end follow-up. After the issue closes, a resolved card still moves through
+tracking to improved, no change or worse, and the result still counts for the ranking. When the
+problem comes back before that result, the card returns to the list. After it, a new card links to
+the old one.
+
+A card without a sweep rule, such as a manual or mutation card, is resolved when follow-up finds
+that its metric improved. It returns when the weekly check finds that the metric got worse. The
+performance page keeps showing resolved cards, so its charts still mark the changes.
+
 A complete run passed or failed after its evaluation succeeded, so it lists every check. The
 sweep looks back at least 30 days. For each trigger event it takes the latest complete run on
 the default branch and on the three other refs that ran most recently. A check counts as
@@ -209,6 +223,6 @@ removed only when none of those runs has it, so one pull request that deletes a 
 hide it while other refs still run it. Without a complete run, no check counts as removed. Fuzz
 and mutation batch jobs never count as removed because their runs list only scheduled targets.
 
-**Show dismissed and expired** includes the reason and the original evidence. A recurrence
+**Show resolved, expired and dismissed** includes the reason and the original evidence. A recurrence
 links to the previous occurrence. Explicit dismissal keeps suppressing the same problem.
-Manual insights and suggestions linked to GitHub issues retain their existing lifecycle.
+Manual insights and suggestions linked to GitHub issues never expire, but they can be resolved.

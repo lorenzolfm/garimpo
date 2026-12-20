@@ -668,6 +668,8 @@ struct InsightFieldsRow {
     pub github_issue_number: Option<crate::types::PositiveInteger>,
     pub tracking_started_at: Option<time::OffsetDateTime>,
     pub evaluated_at: Option<time::OffsetDateTime>,
+    pub resolved_at: Option<time::OffsetDateTime>,
+    pub resolved_reason: Option<crate::types::NonEmptyText>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -709,6 +711,8 @@ pub struct McpInsightRow {
     pub github_issue_number: Option<crate::types::PositiveInteger>,
     pub tracking_started_at: Option<time::OffsetDateTime>,
     pub evaluated_at: Option<time::OffsetDateTime>,
+    pub resolved_at: Option<time::OffsetDateTime>,
+    pub resolved_reason: Option<crate::types::NonEmptyText>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -946,6 +950,8 @@ pub async fn list_insights_filtered(
             github_issue_number: row.insight.github_issue_number,
             tracking_started_at: row.insight.tracking_started_at,
             evaluated_at: row.insight.evaluated_at,
+            resolved_at: row.insight.resolved_at,
+            resolved_reason: row.insight.resolved_reason,
             created_at: row.insight.created_at,
             updated_at: row.insight.updated_at,
         })

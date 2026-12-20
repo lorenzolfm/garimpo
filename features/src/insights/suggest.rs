@@ -2705,12 +2705,12 @@ async fn sweep_project_on_connection(
     let findings = derivations::BuildFindings::of(&inputs);
     let (suggestions, confirmed) = ranked_suggestions(&inputs, &findings);
     save_suggestions(connection, project.id, suggestions, summary).await?;
-    database::queries::insights::recheck_open_suggestions(
-        connection,
-        database::queries::insights::RecheckScope::Project(project.id),
-        &|card| recheck::judge_check(&inputs, &findings, &confirmed, card),
-    )
-    .await?;
+    let scope = database::queries::insights::RecheckScope::Project(project.id);
+    let judge = |card: &database::queries::insights::OpenSuggestion| {
+        recheck::judge_check(&inputs, &findings, &confirmed, card)
+    };
+    database::queries::insights::recheck_open_suggestions(connection, scope, &judge).await?;
+    database::queries::insights::recheck_filed_suggestions(connection, scope, &judge).await?;
     summary.projects_scanned += 1;
     Ok(())
 }
@@ -2765,12 +2765,12 @@ pub async fn sweep_all_projects(
             save_suggestions(connection, owner, vec![suggestion], &mut total).await?;
         }
         let runs = fleet.run_count();
-        database::queries::insights::recheck_open_suggestions(
-            connection,
-            database::queries::insights::RecheckScope::FleetQueue,
-            &|card| recheck::judge_queue(runs, recent, &confirmed, card),
-        )
-        .await?;
+        let scope = database::queries::insights::RecheckScope::FleetQueue;
+        let judge = |card: &database::queries::insights::OpenSuggestion| {
+            recheck::judge_queue(runs, recent, &confirmed, card)
+        };
+        database::queries::insights::recheck_open_suggestions(connection, scope, &judge).await?;
+        database::queries::insights::recheck_filed_suggestions(connection, scope, &judge).await?;
         Ok(total)
     })
     .await
