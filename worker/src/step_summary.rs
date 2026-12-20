@@ -11,6 +11,8 @@ pub const STEP_SUMMARY_ANNOTATION_CONTEXT: &str = "step-summary";
 pub const STEP_SUMMARY_MAX_BYTES: usize = 1_048_576;
 pub const ANNOTATION_MAX_BYTES: usize = 1_048_576;
 pub const ANNOTATION_FILES_MAX: usize = 64;
+const DIRECTORY_ENTRIES_MAX: usize = 128;
+const COLLECTED_BYTES_MAX: usize = 2 * 1024 * 1024;
 pub const ANNOTATION_CONTEXT_MAX_LEN: usize = 128;
 pub const CHECK_RUN_SUMMARY_MAX_BYTES: usize = crate::secrets::CHECK_RUN_MAX_BYTES;
 
@@ -101,6 +103,7 @@ impl CollectedStepSummary {
 #[derive(Debug, Clone)]
 pub struct StepSummaryWorkspace {
     root_dir: std::path::PathBuf,
+    root: std::sync::Arc<std::os::fd::OwnedFd>,
     summary_file: std::path::PathBuf,
     annotations_dir: std::path::PathBuf,
 }
@@ -114,8 +117,13 @@ impl StepSummaryWorkspace {
             std::fs::remove_dir_all(&root_dir)?;
         }
         std::fs::create_dir_all(&annotations_dir)?;
-        std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&summary_file)?;
-        Ok(Self { root_dir, summary_file, annotations_dir })
+        std::fs::File::create_new(&summary_file)?;
+        let root = std::sync::Arc::new(rustix::fs::open(
+            &root_dir,
+            DIRECTORY_FLAGS,
+            rustix::fs::Mode::empty(),
+        )?);
+        Ok(Self { root_dir, root, summary_file, annotations_dir })
     }
 
     #[must_use]
@@ -168,11 +176,12 @@ impl StepSummaryWorkspace {
 
     #[must_use]
     pub fn collect(&self, masker: &crate::secrets::SecretMasker) -> CollectedStepSummary {
-        let custom_summary = read_regular_file_bounded(&self.summary_file, STEP_SUMMARY_MAX_BYTES)
-            .and_then(|(bytes, truncated)| {
-                sanitize_markdown(&bytes, truncated, STEP_SUMMARY_MAX_BYTES, masker)
-            });
-        let annotations = collect_annotations_dir(&self.annotations_dir, masker);
+        let custom_summary =
+            read_regular_file_bounded(&self.root, STEP_SUMMARY_FILE_NAME, STEP_SUMMARY_MAX_BYTES)
+                .and_then(|(bytes, truncated)| {
+                    sanitize_markdown(&bytes, truncated, STEP_SUMMARY_MAX_BYTES, masker)
+                });
+        let annotations = collect_annotations_dir(&self.root, custom_summary.as_deref(), masker);
         CollectedStepSummary { custom_summary, annotations }
     }
 }
@@ -184,43 +193,68 @@ struct RawJsonAnnotation {
     markdown: String,
 }
 
+const DIRECTORY_FLAGS: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY
+    .union(rustix::fs::OFlags::DIRECTORY)
+    .union(rustix::fs::OFlags::NOFOLLOW)
+    .union(rustix::fs::OFlags::CLOEXEC);
+
 fn collect_annotations_dir(
-    dir: &std::path::Path,
+    root: &std::os::fd::OwnedFd,
+    summary: Option<&str>,
     masker: &crate::secrets::SecretMasker,
 ) -> Vec<CollectedAnnotation> {
-    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+    let Ok(dir) = rustix::fs::openat(
+        root,
+        ANNOTATIONS_SUBDIR_NAME,
+        DIRECTORY_FLAGS,
+        rustix::fs::Mode::empty(),
+    ) else {
         return Vec::new();
     };
-    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-        return Vec::new();
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = rustix::fs::Dir::read_from(&dir) else {
         return Vec::new();
     };
-    let mut paths: Vec<(String, std::path::PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
+    let mut names = Vec::new();
+    for (index, entry) in entries.take(DIRECTORY_ENTRIES_MAX + 3).enumerate() {
+        if index == DIRECTORY_ENTRIES_MAX + 2 {
+            return Vec::new();
+        }
+        let Ok(entry) = entry else {
+            return Vec::new();
         };
-        paths.push((name.to_owned(), entry.path()));
+        if let Ok(name) = entry.file_name().to_str()
+            && !matches!(name, "." | "..")
+        {
+            names.push(name.to_owned());
+        }
     }
-    paths.sort_by(|left, right| left.0.cmp(&right.0));
-
+    names.sort();
+    let limit = ANNOTATION_FILES_MAX - usize::from(summary.is_some());
+    let mut collected_bytes = summary.map_or(0, str::len);
     let mut by_context: std::collections::BTreeMap<String, CollectedAnnotation> =
         std::collections::BTreeMap::new();
-    for (file_name, path) in paths {
-        if by_context.len() >= ANNOTATION_FILES_MAX {
-            break;
-        }
-        let Some((bytes, truncated)) = read_regular_file_bounded(&path, ANNOTATION_MAX_BYTES)
+    for file_name in names {
+        let Some((bytes, truncated)) =
+            read_regular_file_bounded(&dir, &file_name, ANNOTATION_MAX_BYTES)
         else {
             continue;
         };
         let Some(parsed) = parse_annotation_file(&file_name, &bytes, truncated, masker) else {
             continue;
         };
-        by_context.insert(parsed.context.clone(), parsed);
+        if summary.is_some() && parsed.context == STEP_SUMMARY_ANNOTATION_CONTEXT {
+            continue;
+        }
+        let previous = by_context.get(&parsed.context);
+        if previous.is_none() && by_context.len() == limit {
+            continue;
+        }
+        let next_bytes = collected_bytes - previous.map_or(0, |item| item.markdown.len())
+            + parsed.markdown.len();
+        if next_bytes <= COLLECTED_BYTES_MAX {
+            collected_bytes = next_bytes;
+            by_context.insert(parsed.context.clone(), parsed);
+        }
     }
     by_context.into_values().collect()
 }
@@ -268,22 +302,22 @@ fn parse_annotation_file(
     Some(CollectedAnnotation { context, style, markdown })
 }
 
-fn read_regular_file_bounded(path: &std::path::Path, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
-    let link_meta = std::fs::symlink_metadata(path).ok()?;
-    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+fn read_regular_file_bounded(
+    dir: &std::os::fd::OwnedFd,
+    name: &str,
+    max_bytes: usize,
+) -> Option<(Vec<u8>, bool)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::NONBLOCK
+        | rustix::fs::OFlags::CLOEXEC;
+    let file =
+        std::fs::File::from(rustix::fs::openat(dir, name, flags, rustix::fs::Mode::empty()).ok()?);
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
         return None;
-    }
-    let file = std::fs::File::open(path).ok()?;
-    let open_meta = file.metadata().ok()?;
-    if !open_meta.is_file() {
-        return None;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        if link_meta.dev() != open_meta.dev() || link_meta.ino() != open_meta.ino() {
-            return None;
-        }
     }
     let read_limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
     let mut buffer = Vec::new();
@@ -323,7 +357,12 @@ pub fn sanitize_markdown(
     let lossy = String::from_utf8_lossy(bytes);
     let no_nul = lossy.replace('\0', "");
     let no_ansi = strip_ansi(&no_nul);
-    let redacted = masker.mask_str(&no_ansi);
+    let redacted = if was_truncated {
+        let safe = masker.new_stream().push(no_ansi.as_bytes());
+        String::from_utf8_lossy(&safe).into_owned()
+    } else {
+        masker.mask_str(&no_ansi)
+    };
     let trimmed = redacted.trim();
     if trimmed.is_empty() {
         return None;
@@ -482,6 +521,36 @@ mod tests {
         let collected = workspace.collect(&crate::secrets::SecretMasker::empty());
         assert!(collected.custom_summary.is_none());
         assert_eq!(collected.annotations, Vec::new());
+    }
+
+    #[test]
+    fn summary_keeps_its_slot_and_rejects_hard_links() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-summary-limit").unwrap();
+        let workspace = super::StepSummaryWorkspace::prepare(temp.path()).unwrap();
+        std::fs::write(workspace.summary_file(), "real summary").unwrap();
+        let dir = workspace.annotations_dir();
+        std::fs::write(dir.join("step-summary.md"), "shadow").unwrap();
+        let outside = temp.path().join("private");
+        std::fs::write(&outside, "private").unwrap();
+        std::fs::hard_link(&outside, dir.join("000.md")).unwrap();
+        for index in 0..super::ANNOTATION_FILES_MAX {
+            std::fs::write(dir.join(format!("item-{index}.md")), "report").unwrap();
+        }
+        let collected = workspace.collect(&crate::secrets::SecretMasker::empty());
+        let upload = collected.all_annotations_for_upload();
+        assert_eq!(upload.len(), super::ANNOTATION_FILES_MAX);
+        assert!(upload.iter().any(|item| item.markdown == "real summary"));
+        assert!(upload.iter().all(|item| item.markdown != "private"));
+    }
+
+    #[test]
+    fn truncation_does_not_publish_a_partial_secret() {
+        let secret = crate::secrets::SecretValue::new("super-secret-token-999");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+        let text = format!("{}super-secret-token-", "x".repeat(256));
+        let sanitized = super::sanitize_markdown(text.as_bytes(), true, 1024, &masker).unwrap();
+        assert!(!sanitized.contains("super"));
+        assert!(sanitized.ends_with(super::TRUNCATION_NOTICE));
     }
 
     #[test]

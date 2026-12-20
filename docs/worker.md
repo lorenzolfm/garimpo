@@ -309,6 +309,23 @@ the worker keeps trying to release its leases. A shorter stop grace period
 `terminationGracePeriodSeconds` on Kubernetes) ends those attempts, and the leases then
 have to expire.
 
+## Step summaries and annotations
+
+A step can append Markdown to `$GARIMPO_STEP_SUMMARY` or its alias `$GITHUB_STEP_SUMMARY`.
+For separate reports, write files such as `warning.coverage.md` or `success.deploy.md` under
+`$GARIMPO_ANNOTATIONS_DIR`. A JSON file can also supply `context`, `style` and `markdown`.
+Use `info`, `success`, `warning` or `error` for the style. Keep credentials out of reports.
+
+The worker reads regular files up to 1 MiB each, ignores linked files and skips the annotation
+directory if it contains more than 128 entries. It processes filenames in sorted order and keeps
+up to 64 contexts and 2 MiB of Markdown per job. A nonempty step summary reserves the
+`step-summary` context and counts toward both limits. Requeuing a job clears its annotations.
+
+The server serializes uploads under the run lock and rejects a batch that would exceed
+512 contexts or 2 MiB of Markdown across the run. Replacing a context counts only its new size.
+These aggregate limits rely on the worker RPC as the only writer. The worker logs an upload
+failure and keeps the step result. The condensed check summary has a separate 65,535-byte limit.
+
 ## Log uploads
 
 The worker sends each log chunk with its offset in the output of the current lease.

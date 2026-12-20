@@ -20,7 +20,6 @@ CREATE DOMAIN annotation_markdown AS TEXT
 
 CREATE TABLE run_annotations (
   id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  run_id BIGINT NOT NULL REFERENCES runs (id) ON DELETE CASCADE,
   job_id BIGINT NOT NULL REFERENCES jobs (id) ON DELETE CASCADE,
   context annotation_context NOT NULL,
   style annotation_style NOT NULL,
@@ -30,6 +29,3 @@ CREATE TABLE run_annotations (
   UNIQUE (job_id, context),
   CONSTRAINT run_annotations_timestamps CHECK (updated_at >= created_at)
 );
-
-CREATE INDEX run_annotations_by_run_id
-  ON run_annotations (run_id, id);

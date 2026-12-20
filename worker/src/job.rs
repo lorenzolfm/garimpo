@@ -4846,7 +4846,7 @@ fn apply_step_summary_to_ending(
 fn build_job_secret_masker(
     assignment: &crate::proto::LeasedJobAssignment,
     clone_token: Option<&crate::secrets::SecretValue>,
-) -> std::sync::Arc<crate::secrets::SecretMasker> {
+) -> Result<std::sync::Arc<crate::secrets::SecretMasker>, crate::secrets::SecretMaskerError> {
     let mut values: Vec<crate::secrets::SecretValue> = Vec::new();
     if let Some(token) = clone_token {
         values.push(token.clone());
@@ -4858,9 +4858,7 @@ fn build_job_secret_masker(
             values.push(crate::secrets::SecretValue::new(text.to_owned()));
         }
     }
-    let masker = crate::secrets::SecretMasker::from_secrets(values.iter())
-        .unwrap_or_else(|_| crate::secrets::SecretMasker::empty());
-    std::sync::Arc::new(masker)
+    crate::secrets::SecretMasker::from_secrets(values.iter()).map(std::sync::Arc::new)
 }
 
 async fn upload_step_junit_reports(
@@ -5178,7 +5176,12 @@ async fn execute(
             .await
         },
         Ok(crate::proto::JobKind::Step) => {
-            let masker = build_job_secret_masker(assignment, clone_token.as_ref());
+            let Ok(masker) = build_job_secret_masker(assignment, clone_token.as_ref()) else {
+                return (
+                    infra_failed("Could not initialize secret masking.".to_owned()),
+                    ExecutionStats::default(),
+                );
+            };
             execute_step(
                 context,
                 &runtime_env,

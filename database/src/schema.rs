@@ -1722,7 +1722,6 @@ diesel::table! {
 
     run_annotations (id) {
         id -> Int8,
-        run_id -> Int8,
         job_id -> Int8,
         context -> AnnotationContext,
         style -> AnnotationStyle,
@@ -2061,7 +2060,6 @@ diesel::joinable!(project_observability -> projects (project_id));
 diesel::joinable!(project_probes -> projects (project_id));
 diesel::joinable!(project_secrets -> projects (project_id));
 diesel::joinable!(run_annotations -> jobs (job_id));
-diesel::joinable!(run_annotations -> runs (run_id));
 diesel::joinable!(runs -> projects (project_id));
 diesel::joinable!(schedules -> projects (project_id));
 diesel::joinable!(sentinel_actions -> sentinel_findings (fingerprint));

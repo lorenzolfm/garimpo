@@ -83,6 +83,17 @@ describe("markdown GFM tables and safe links", () => {
     assert.equal(blocks[0].rows[1][3][0].type, "text");
   });
 
+  it("keeps sparse rows proportional to their input and bounds dense markup", () => {
+    const [table] = markdownLib.parseMarkdown("a|b|c\n---|---|---\n|short|");
+    assert.equal(table.type, "table");
+    assert.equal(table.rows[0].length, 1);
+    const dense = "[".repeat(100_000);
+    assert.deepEqual(markdownLib.parseMarkdown(dense), [
+      { type: "code_block", language: "", code: dense },
+    ]);
+    assert.deepEqual(markdownLib.parseInline(dense), [{ type: "text", text: dense }]);
+  });
+
   it("renders GFM tables and safe links without raw HTML in MarkdownSummary", () => {
     const { body } = render(MarkdownSummary, {
       props: {
@@ -203,6 +214,13 @@ describe("run summary rollup and panel", () => {
     assert.equal(partitioned.banners.length, 1);
     assert.equal(partitioned.cards.length, 2);
     assert.equal(partitioned.total, 3);
+  });
+
+  it("does not repeat a distilled annotation as a separate job summary", () => {
+    const job = { ...sampleJobs[0], summary: "passed\n\n#### [SUCCESS] coverage-report" };
+    const items = runSummaryLib.buildRunSummaryItems([job], [sampleAnnotations[0]]);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].context, "coverage-report");
   });
 
   it("renders RunSummaryPanel with collapse control, job badges, and jump links", () => {

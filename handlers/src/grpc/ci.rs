@@ -2702,10 +2702,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 Err(tonic::Status::failed_precondition("stale or inactive job lease"))
             },
             database::queries::ci_runs::UpsertRunAnnotationsOutcome::LimitExceeded => {
-                Err(tonic::Status::resource_exhausted(format!(
-                    "job annotation limit of {} exceeded",
-                    database::queries::ci_runs::RUN_ANNOTATIONS_PER_JOB_MAX,
-                )))
+                Err(tonic::Status::resource_exhausted(
+                    "job or run annotation count or byte limit exceeded",
+                ))
             },
         }
     }

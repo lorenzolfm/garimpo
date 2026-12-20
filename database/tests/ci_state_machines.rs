@@ -1159,7 +1159,55 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
     };
     append(first_lease.lease_id, b"old attempt").await;
 
+    let annotate = async |context: &str| {
+        let input = database::queries::ci_runs::UpsertRunAnnotationInput {
+            context: database::types::AnnotationContext::try_from(context).unwrap(),
+            style: database::types::AnnotationStyle::Info,
+            markdown: database::types::AnnotationMarkdown::try_from(
+                "x".repeat(database::types::ANNOTATION_MARKDOWN_BYTES_MAX),
+            )
+            .unwrap(),
+        };
+        setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::upsert_run_annotations(
+                    connection,
+                    worker.id,
+                    job_id,
+                    first_lease.lease_id,
+                    std::slice::from_ref(&input),
+                )
+                .await
+            })
+            .await
+            .unwrap()
+    };
+    for context in ["first", "second", "first"] {
+        assert!(matches!(
+            annotate(context).await,
+            database::queries::ci_runs::UpsertRunAnnotationsOutcome::Stored(_)
+        ));
+    }
+    assert_eq!(
+        annotate("overflow").await,
+        database::queries::ci_runs::UpsertRunAnnotationsOutcome::LimitExceeded
+    );
+    let watch = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::read_runs_for_watch(connection, &[created.run.id]).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(watch[0].annotations.len(), 2);
+    assert_eq!(watch[0].annotations[0].run_id, created.run.id);
+
     setup.advance(std::time::Duration::from_secs(15));
+    assert_eq!(
+        annotate("first").await,
+        database::queries::ci_runs::UpsertRunAnnotationsOutcome::StaleLease
+    );
     let expired = setup
         .database
         .write(async |connection| {
@@ -1186,6 +1234,16 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
     };
     assert_eq!(requeued.max_attempts.get(), 2);
     assert_eq!(reopened.lifecycle.state(), database::types::RunState::Running);
+
+    let detail = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::get_run(connection, created.run.id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail.annotations, Vec::new());
 
     let database::queries::ci_runs::LeaseJobOutcome::Leased(second_lease) = setup
         .database

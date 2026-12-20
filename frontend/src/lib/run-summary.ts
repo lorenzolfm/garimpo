@@ -69,15 +69,13 @@ export function buildRunSummaryItems(
   });
 
   const items: RunSummaryItem[] = [];
-  const jobsWithStepSummaryAnnotation = new Set<string>();
+  const jobsWithAnnotations = new Set<string>();
 
   for (const annotation of annotations) {
     if (annotation.markdown.trim().length === 0) {
       continue;
     }
-    if (annotation.context === "step-summary") {
-      jobsWithStepSummaryAnnotation.add(annotation.jobId);
-    }
+    jobsWithAnnotations.add(annotation.jobId);
     const job = jobsById.get(annotation.jobId) ?? null;
     const layout: RunSummaryLayout =
       annotation.style === "error" || annotation.style === "warning" ? "banner" : "card";
@@ -95,7 +93,7 @@ export function buildRunSummaryItems(
   }
 
   for (const job of jobs) {
-    if (jobsWithStepSummaryAnnotation.has(job.id)) {
+    if (jobsWithAnnotations.has(job.id)) {
       continue;
     }
     if (!isRichJobSummary(job.summary)) {

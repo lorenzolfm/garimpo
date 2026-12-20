@@ -97,6 +97,13 @@ pub(crate) mod sql_functions {
 
     diesel::define_sql_function! {
         #[sql_name = "octet_length"]
+        fn annotation_octet_length(
+            data: crate::schema::sql_types::AnnotationMarkdown,
+        ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "octet_length"]
         fn chunk_octet_length(
             data: crate::schema::sql_types::JobLogChunkData,
         ) -> diesel::sql_types::Integer;

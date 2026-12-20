@@ -25,6 +25,8 @@ const HEADING_PATTERN = /^(#{1,6})\s+(.*)$/;
 const LIST_ITEM_PATTERN = /^[-*]\s+(.*)$/;
 const BACKTICK_FENCE_OPEN_PATTERN = /^(`{3,})([^`\n]*)$/;
 const TILDE_FENCE_OPEN_PATTERN = /^(~{3,})([^\n]*)$/;
+const MARKDOWN_MARKERS_MAX = 8192;
+const TABLE_COLUMNS_MAX = 64;
 const TABLE_DELIMITER_CELL_PATTERN = /^(:?)-{3,}(:?)$/;
 
 export function parseSafeHref(raw: string): string | null {
@@ -120,7 +122,7 @@ function isTableStart(lines: string[], index: number): boolean {
     return false;
   }
   const headerCells = splitTableCells(lines[index]);
-  if (headerCells === null) {
+  if (headerCells === null || headerCells.length > TABLE_COLUMNS_MAX) {
     return false;
   }
   const alignments = parseTableAlignments(lines[index + 1]);
@@ -241,6 +243,8 @@ function parseCodeAndText(text: string): MarkdownStrongChild[] {
 export function parseInline(text: string): MarkdownInline[] {
   const nodes: MarkdownInline[] = [];
   let buffer = "";
+  let nextBracket = -1;
+  let nextParen = -1;
   let i = 0;
 
   const flushText = () => {
@@ -262,29 +266,32 @@ export function parseInline(text: string): MarkdownInline[] {
       }
       i = span.nextIndex;
     } else if (text[i] === "[") {
-      const closeBracket = text.indexOf("]", i + 1);
-      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
-        const closeParen = text.indexOf(")", closeBracket + 2);
-        if (closeParen !== -1) {
-          const label = text.slice(i + 1, closeBracket);
-          const rawHref = text.slice(closeBracket + 2, closeParen);
-          const safeHref = parseSafeHref(rawHref);
-          if (safeHref !== null && label.length > 0) {
-            flushText();
-            nodes.push({ type: "link", href: safeHref, children: parseCodeAndText(label) });
-            i = closeParen + 1;
-          } else {
-            buffer += text[i];
-            i += 1;
-          }
-        } else {
-          buffer += text[i];
-          i += 1;
-        }
-      } else {
-        buffer += text[i];
-        i += 1;
+      if (nextBracket < i) {
+        const found = text.indexOf("]", i + 1);
+        nextBracket = found === -1 ? text.length : found;
       }
+      if (nextBracket > i + 1 && text[nextBracket + 1] === "(") {
+        const hrefStart = nextBracket + 2;
+        if (nextParen < hrefStart) {
+          const found = text.indexOf(")", hrefStart);
+          nextParen = found === -1 ? text.length : found;
+        }
+        if (nextParen < text.length) {
+          const href = parseSafeHref(text.slice(hrefStart, nextParen));
+          if (href !== null) {
+            flushText();
+            const label = text.slice(i + 1, nextBracket);
+            nodes.push({ type: "link", href, children: parseCodeAndText(label) });
+            i = nextParen + 1;
+            continue;
+          }
+          buffer += text.slice(i, nextParen + 1);
+          i = nextParen + 1;
+          continue;
+        }
+      }
+      buffer += text[i];
+      i += 1;
     } else if (text[i] === "*" && text[i + 1] === "*") {
       const closeIndex = text.indexOf("**", i + 2);
       if (closeIndex !== -1 && closeIndex > i + 2) {
@@ -308,6 +315,12 @@ export function parseInline(text: string): MarkdownInline[] {
 }
 
 export function parseMarkdown(source: string): MarkdownBlock[] {
+  let markers = 0;
+  for (const character of source) {
+    if ("|[*`\r\n".includes(character) && ++markers > MARKDOWN_MARKERS_MAX) {
+      return [{ type: "code_block", language: "", code: source }];
+    }
+  }
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
   const blocks: MarkdownBlock[] = [];
   let i = 0;
@@ -386,11 +399,7 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
         if (cells === null) {
           break;
         }
-        const normalized: MarkdownInline[][] = [];
-        for (let col = 0; col < colCount; col += 1) {
-          normalized.push(parseInline(cells[col] ?? ""));
-        }
-        rows.push(normalized);
+        rows.push(cells.slice(0, colCount).map((cell) => parseInline(cell)));
         i += 1;
       }
       assertInvariant(i > start, "parseMarkdown table loop failed to advance");
