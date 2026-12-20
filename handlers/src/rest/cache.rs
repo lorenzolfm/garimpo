@@ -20,7 +20,19 @@ fn cache_routes() -> crate::rest::budgeted::BudgetedRouter<CacheState> {
         axum::Router::new()
             .route("/cache/{name}/nix-cache-info", axum::routing::get(handle_cache_info))
             .route("/cache/{name}/nar/{file}", axum::routing::get(handle_nar))
-            .route("/cache/{name}/{narinfo}", axum::routing::get(handle_narinfo)),
+            .route("/cache/{name}/{narinfo}", axum::routing::get(handle_narinfo))
+            .route(
+                "/cache/{name}/machines/{machine}/nix-cache-info",
+                axum::routing::get(handle_machine_cache_info),
+            )
+            .route(
+                "/cache/{name}/machines/{machine}/nar/{file}",
+                axum::routing::get(handle_machine_nar),
+            )
+            .route(
+                "/cache/{name}/machines/{machine}/{narinfo}",
+                axum::routing::get(handle_machine_narinfo),
+            ),
     )
 }
 
@@ -87,6 +99,137 @@ fn text_response(
     response
 }
 
+async fn in_time<T>(
+    outcome: impl Future<Output = Result<T, features::nix_cache::Error>>,
+) -> Result<T, axum::response::Response> {
+    match tokio::time::timeout(features::nix_cache::CACHE_HANDLER_TIMEOUT, outcome).await {
+        Err(_) => Err(timeout_response()),
+        Ok(Err(error)) => Err(cache_error_response(&error)),
+        Ok(Ok(outcome)) => Ok(outcome),
+    }
+}
+
+fn parse_machine(
+    cache: String,
+    machine: String,
+) -> Option<(database::types::nix_cache::NixCacheName, database::types::WorkerName)> {
+    let cache = database::types::nix_cache::NixCacheName::parse(cache).ok()?;
+    let machine = database::types::WorkerName::try_from(machine).ok()?;
+    Some((cache, machine))
+}
+
+fn parse_narinfo_file(file: &str) -> Option<database::types::nix_cache::NixStoreHash> {
+    database::types::nix_cache::NixStoreHash::parse(file.strip_suffix(".narinfo")?).ok()
+}
+
+fn parse_nar_file(file: &str) -> Option<database::types::Sha256Digest> {
+    database::types::nix_cache::decode_nixbase32_sha256(file.strip_suffix(".nar.zst")?).ok()
+}
+
+fn read_mode(method: &axum::http::Method) -> features::nix_cache::NarReadMode {
+    if method == axum::http::Method::HEAD {
+        features::nix_cache::NarReadMode::Head
+    } else {
+        features::nix_cache::NarReadMode::Get
+    }
+}
+
+fn cache_info_response(outcome: features::nix_cache::CacheInfoOutcome) -> axum::response::Response {
+    match outcome {
+        features::nix_cache::CacheInfoOutcome::NotFound => not_found_response(),
+        features::nix_cache::CacheInfoOutcome::Found(body) => {
+            text_response(CONTENT_TYPE_CACHE_INFO, "public, max-age=60", body)
+        },
+    }
+}
+
+fn narinfo_response(outcome: features::nix_cache::NarinfoOutcome) -> axum::response::Response {
+    match outcome {
+        features::nix_cache::NarinfoOutcome::NotFound => not_found_response(),
+        features::nix_cache::NarinfoOutcome::Found(body) => {
+            text_response(CONTENT_TYPE_NARINFO, "no-cache", body)
+        },
+    }
+}
+
+fn nar_response(outcome: features::nix_cache::NarDownloadOutcome) -> axum::response::Response {
+    let features::nix_cache::NarDownloadOutcome::Found(opened) = outcome else {
+        return not_found_response();
+    };
+    let length = axum::http::HeaderValue::from(opened.size_bytes);
+    let body = match opened.body {
+        features::nix_cache::NarBody::Empty => axum::body::Body::empty(),
+        features::nix_cache::NarBody::Stream { chunks, guard } => {
+            axum::body::Body::from_stream(NarChunkStream { chunks, _guard: guard })
+        },
+    };
+    let mut response = (axum::http::StatusCode::OK, body).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(CONTENT_TYPE_NAR),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    headers.insert(axum::http::header::CONTENT_LENGTH, length);
+    response
+}
+
+async fn handle_machine_cache_info(
+    axum::extract::State(state): axum::extract::State<CacheState>,
+    axum::extract::Path((cache, machine)): axum::extract::Path<(String, String)>,
+) -> axum::response::Response {
+    let Some((cache, machine)) = parse_machine(cache, machine) else {
+        return not_found_response();
+    };
+    in_time(features::nix_cache_machines::get_cache_info(&state.database, &cache, &machine))
+        .await
+        .map_or_else(std::convert::identity, cache_info_response)
+}
+
+async fn handle_machine_narinfo(
+    axum::extract::State(state): axum::extract::State<CacheState>,
+    axum::extract::Path((cache, machine, file)): axum::extract::Path<(String, String, String)>,
+) -> axum::response::Response {
+    let (Some((cache, machine)), Some(store_hash)) =
+        (parse_machine(cache, machine), parse_narinfo_file(&file))
+    else {
+        return not_found_response();
+    };
+    in_time(features::nix_cache_machines::get_narinfo(
+        &state.database,
+        &cache,
+        &machine,
+        &store_hash,
+    ))
+    .await
+    .map_or_else(std::convert::identity, narinfo_response)
+}
+
+async fn handle_machine_nar(
+    method: axum::http::Method,
+    axum::extract::State(state): axum::extract::State<CacheState>,
+    axum::extract::Path((cache, machine, file)): axum::extract::Path<(String, String, String)>,
+) -> axum::response::Response {
+    let (Some((cache, machine)), Some(nar_sha256)) =
+        (parse_machine(cache, machine), parse_nar_file(&file))
+    else {
+        return not_found_response();
+    };
+    in_time(features::nix_cache_machines::open_nar(
+        &state.database,
+        state.nar_reader.as_ref(),
+        &cache,
+        &machine,
+        &nar_sha256,
+        read_mode(&method),
+    ))
+    .await
+    .map_or_else(std::convert::identity, nar_response)
+}
+
 async fn handle_cache_info(
     axum::extract::State(state): axum::extract::State<CacheState>,
     axum::extract::Path(raw_name): axum::extract::Path<String>,
@@ -94,19 +237,9 @@ async fn handle_cache_info(
     let Ok(cache_name) = database::types::nix_cache::NixCacheName::parse(raw_name) else {
         return not_found_response();
     };
-    let timed = tokio::time::timeout(
-        features::nix_cache::CACHE_HANDLER_TIMEOUT,
-        features::nix_cache::get_cache_info(&state.database, &cache_name),
-    )
-    .await;
-    match timed {
-        Err(_) => timeout_response(),
-        Ok(Err(error)) => cache_error_response(&error),
-        Ok(Ok(features::nix_cache::CacheInfoOutcome::NotFound)) => not_found_response(),
-        Ok(Ok(features::nix_cache::CacheInfoOutcome::Found(body))) => {
-            text_response(CONTENT_TYPE_CACHE_INFO, "public, max-age=60", body)
-        },
-    }
+    in_time(features::nix_cache::get_cache_info(&state.database, &cache_name))
+        .await
+        .map_or_else(std::convert::identity, cache_info_response)
 }
 
 async fn handle_narinfo(
@@ -116,30 +249,17 @@ async fn handle_narinfo(
     let Ok(cache_name) = database::types::nix_cache::NixCacheName::parse(raw_name) else {
         return not_found_response();
     };
-    let Some(raw_hash) = raw_narinfo.strip_suffix(".narinfo") else {
+    let Some(store_hash) = parse_narinfo_file(&raw_narinfo) else {
         return not_found_response();
     };
-    let Ok(store_hash) = database::types::nix_cache::NixStoreHash::parse(raw_hash) else {
-        return not_found_response();
-    };
-    let timed = tokio::time::timeout(
-        features::nix_cache::CACHE_HANDLER_TIMEOUT,
-        features::nix_cache::get_signed_narinfo(
-            &state.database,
-            state.cipher.as_ref(),
-            &cache_name,
-            &store_hash,
-        ),
-    )
-    .await;
-    match timed {
-        Err(_) => timeout_response(),
-        Ok(Err(error)) => cache_error_response(&error),
-        Ok(Ok(features::nix_cache::NarinfoOutcome::NotFound)) => not_found_response(),
-        Ok(Ok(features::nix_cache::NarinfoOutcome::Found(body))) => {
-            text_response(CONTENT_TYPE_NARINFO, "no-cache", body)
-        },
-    }
+    in_time(features::nix_cache::get_signed_narinfo(
+        &state.database,
+        state.cipher.as_ref(),
+        &cache_name,
+        &store_hash,
+    ))
+    .await
+    .map_or_else(std::convert::identity, narinfo_response)
 }
 
 struct NarChunkStream {
@@ -166,52 +286,16 @@ async fn handle_nar(
     let Ok(cache_name) = database::types::nix_cache::NixCacheName::parse(raw_name) else {
         return not_found_response();
     };
-    let Some(raw_hash) = raw_file.strip_suffix(".nar.zst") else {
+    let Some(nar_sha256) = parse_nar_file(&raw_file) else {
         return not_found_response();
     };
-    let Ok(nar_sha256) = database::types::nix_cache::decode_nixbase32_sha256(raw_hash) else {
-        return not_found_response();
-    };
-    let read_mode = if method == axum::http::Method::HEAD {
-        features::nix_cache::NarReadMode::Head
-    } else {
-        features::nix_cache::NarReadMode::Get
-    };
-    let timed = tokio::time::timeout(
-        features::nix_cache::CACHE_HANDLER_TIMEOUT,
-        features::nix_cache::open_cached_nar(
-            &state.database,
-            state.nar_reader.as_ref(),
-            &cache_name,
-            &nar_sha256,
-            read_mode,
-        ),
-    )
-    .await;
-    match timed {
-        Err(_) => timeout_response(),
-        Ok(Err(error)) => cache_error_response(&error),
-        Ok(Ok(features::nix_cache::NarDownloadOutcome::NotFound)) => not_found_response(),
-        Ok(Ok(features::nix_cache::NarDownloadOutcome::Found(opened))) => {
-            let length = axum::http::HeaderValue::from(opened.size_bytes);
-            let body = match opened.body {
-                features::nix_cache::NarBody::Empty => axum::body::Body::empty(),
-                features::nix_cache::NarBody::Stream { chunks, guard } => {
-                    axum::body::Body::from_stream(NarChunkStream { chunks, _guard: guard })
-                },
-            };
-            let mut response = (axum::http::StatusCode::OK, body).into_response();
-            let headers = response.headers_mut();
-            headers.insert(
-                axum::http::header::CONTENT_TYPE,
-                axum::http::HeaderValue::from_static(CONTENT_TYPE_NAR),
-            );
-            headers.insert(
-                axum::http::header::CACHE_CONTROL,
-                axum::http::HeaderValue::from_static("no-cache"),
-            );
-            headers.insert(axum::http::header::CONTENT_LENGTH, length);
-            response
-        },
-    }
+    in_time(features::nix_cache::open_cached_nar(
+        &state.database,
+        state.nar_reader.as_ref(),
+        &cache_name,
+        &nar_sha256,
+        read_mode(&method),
+    ))
+    .await
+    .map_or_else(std::convert::identity, nar_response)
 }

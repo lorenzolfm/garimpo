@@ -1342,6 +1342,37 @@ diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::NixStoreHash;
     use super::sql_types::NixStorePath;
+
+    nix_cache_machine_paths (id) {
+        id -> Int8,
+        machine_id -> Int8,
+        cache_id -> Int8,
+        nar_id -> Int8,
+        store_hash -> NixStoreHash,
+        store_path -> NixStorePath,
+        references_basenames -> Array<Nullable<Text>>,
+        signature -> Text,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::CiWorkerName;
+
+    nix_cache_machines (id) {
+        id -> Int8,
+        name -> CiWorkerName,
+        public_key -> Text,
+        registered_at -> Timestamptz,
+        revoked_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NixStoreHash;
+    use super::sql_types::NixStorePath;
     use super::sql_types::NixDeriverName;
     use super::sql_types::NixCa;
 
@@ -1981,6 +2012,9 @@ diesel::joinable!(mcp_tokens -> projects (project_id));
 diesel::joinable!(nix_cache_access -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_job_paths -> jobs (job_id));
 diesel::joinable!(nix_cache_job_paths -> nix_caches (cache_id));
+diesel::joinable!(nix_cache_machine_paths -> nix_cache_machines (machine_id));
+diesel::joinable!(nix_cache_machine_paths -> nix_cache_nars (nar_id));
+diesel::joinable!(nix_cache_machine_paths -> nix_caches (cache_id));
 diesel::joinable!(nix_cache_narinfos -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_narinfos -> nix_caches (cache_id));
 diesel::joinable!(nix_cache_pins -> jobs (job_id));

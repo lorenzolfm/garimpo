@@ -82,6 +82,8 @@ pub use self::ids::JobId;
 pub use self::ids::LeaseId;
 pub use self::ids::McpTokenId;
 pub use self::ids::NixCacheId;
+pub use self::ids::NixCacheMachineId;
+pub use self::ids::NixCacheMachinePathId;
 pub use self::ids::NixCacheNarId;
 pub use self::ids::NixCacheNarinfoId;
 pub use self::ids::NotificationChannelId;

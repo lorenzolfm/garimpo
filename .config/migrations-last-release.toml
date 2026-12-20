@@ -37,4 +37,5 @@ migrations = [
   "2026-12-19-233000-0000_insight_resolution",
   "2026-12-20-010000-0000_nix_cache_upstreams",
   "2026-12-20-120000-0000_deploy_worker",
+  "2026-12-20-160000-0000_machine_cache_uploads",
 ]

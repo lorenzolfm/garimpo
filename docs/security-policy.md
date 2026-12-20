@@ -50,7 +50,7 @@ flowchart TD
 | A pull request's step reads a deploy's secrets, or taints the Nix store it builds from | Deploy credential theft | [Only a deploy worker gets secrets](#project-secrets) |
 | Runner lateral movement | Internal service access | [Layer 4 egress rules][runner-egress] |
 | Resource exhaustion / DoS on `homelab-2` (fork bombs, disk fill, parallel flood) | Starves homelab services or fills `/mnt/data` NVMe | Layer 2 (`concurrency` + `timeout-minutes`), Layer 3 (global & per-repo concurrency caps), Layer 4 (pod CPU/RAM/`ephemeral-storage` limits, lower `PriorityClass`, `activeDeadlineSeconds`) |
-| Binary cache poisoning | Tainted build outputs | [Restrict uploads](#garimpo-cache-uploads) |
+| Binary cache poisoning | Tainted build outputs | [Restrict uploads](#garimpo-cache-uploads), [separate machine builds](#builds-from-registered-machines) |
 
 [runner-egress]: #hardened-calico-networkpolicy-manifests
 
@@ -92,6 +92,40 @@ cache or exempt it from retention rules by attaching a false one.
 Workers upload over their existing gRPC connection. Secure that channel because it
 delivers the trusted public key and cache origin. Keep worker credentials and sealing
 keys out of job environments. See [worker setup](worker.md#binary-cache-uploads).
+
+### Builds from registered machines
+
+By default, only CI builds what CI uses. An operator can
+[register a machine](worker.md#builds-from-a-registered-machine), and CI then also downloads
+what that machine's Nix daemon built. A check can therefore pass, on `main` too, without
+running on a CI worker. Register only machines whose root user and Nix daemon you trust as much
+as `homelab-2`.
+
+What the signature proves:
+
+- The daemon signs what it builds, with a key that only root can read. Programs and agents
+  running as a normal user can publish real builds and can't forge one.
+- This holds only if that user is not in the daemon's `trusted-users`, can't become root
+  without a password and can't read the key, and if the build sandbox is on.
+- It doesn't prove that the build was reviewed or comes from a pushed commit. Nix computes the
+  path from the inputs, so CI only asks for a path if its own evaluation leads there.
+
+What Garimpo enforces:
+
+- The server checks the signature before it takes the bytes, and checks the bytes against the
+  signed hash. It stores neither the deriver nor the content address a machine claims, because
+  the signature doesn't cover them. The upload itself needs no other credential, so keep the
+  gRPC port on the private network.
+- Machine builds have a separate URL, signature, age limit and size limit. The cache's own key
+  never signs them, and the server refuses a worker's upload of a path that a machine signed,
+  also after the machine was revoked.
+- Deploy workers don't use them. Image publishing on GitHub Actions doesn't trust their keys.
+- The job log names the machine that built a job's outputs.
+
+Registration applies to every cache and project on the server, because the workers' Nix store is
+shared between them. Revoking stops uploads and downloads at once. Paths that a worker already
+downloaded stay in its store until you
+[delete them](worker.md#revoke-a-machine); until then, jobs with such an output fail.
 
 ---
 

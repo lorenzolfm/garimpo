@@ -365,6 +365,9 @@ async fn serves_signed_narinfo_deduplicated_nars_and_rejects_unknown_and_tampere
 
 type ControlClient =
     crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+type MachineClient = crate::proto::machine_cache_service_client::MachineCacheServiceClient<
+    tonic::transport::Channel,
+>;
 type WorkerClient =
     crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
 
@@ -378,6 +381,7 @@ struct CacheGrpcHarness {
     test_database: database::testing::TestDatabase,
     control: ControlClient,
     worker: WorkerClient,
+    machines: MachineClient,
     cache_router: Option<axum::Router>,
     client: tokio_postgres::Client,
     cache_dir: Option<std::path::PathBuf>,
@@ -454,6 +458,7 @@ impl CacheGrpcHarness {
             cache_url: enable_store.then(|| "http://cache.test".to_owned()),
             nar_writer,
             cache_upload_limiter: std::sync::Arc::new(limiter),
+            cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
             grafana_webhook_secret: None,
             sentinel_config: None,
             sentinel_sweeper: None,
@@ -480,7 +485,8 @@ impl CacheGrpcHarness {
         Self {
             test_database,
             control: ControlClient::new(channel.clone()),
-            worker: WorkerClient::new(channel),
+            worker: WorkerClient::new(channel.clone()),
+            machines: MachineClient::new(channel),
             cache_router,
             client,
             cache_dir,
@@ -1863,6 +1869,15 @@ fn upstream_key() -> (ed25519_dalek::SigningKey, database::types::nix_cache::Nix
 }
 
 fn upstream_signature(key: &ed25519_dalek::SigningKey, path: &str, references: &[&str]) -> String {
+    path_signature("upstream-1", key, path, references)
+}
+
+fn path_signature(
+    name: &str,
+    key: &ed25519_dalek::SigningKey,
+    path: &str,
+    references: &[&str],
+) -> String {
     let references = references
         .iter()
         .map(|reference| reference.strip_prefix("/nix/store/").unwrap().to_owned())
@@ -1873,7 +1888,7 @@ fn upstream_signature(key: &ed25519_dalek::SigningKey, path: &str, references: &
         database::types::PositiveBigint::try_from(i64::try_from(path.len()).unwrap()).unwrap(),
         &database::types::nix_cache::NixReferences::parse_and_sort(references).unwrap(),
     );
-    features::nix_cache::sign_fingerprint(&"upstream-1".parse().unwrap(), key, &fingerprint)
+    features::nix_cache::sign_fingerprint(&name.parse().unwrap(), key, &fingerprint)
 }
 
 #[tokio::test]
@@ -2390,6 +2405,10 @@ async fn a_step_with_secrets_waits_for_a_deploy_worker_that_gets_no_cache() {
             .await
             .unwrap();
     }
+    let (pool, closer, _client) = pool_of(&harness.test_database).await;
+    let machine = register(&pool, "desktop", &machine_key("desktop-1", 11).1).await;
+    assert_eq!(machine, features::nix_cache_machines::RegisterOutcome::Registered);
+    drop(closer);
     let triggered = harness
         .trigger_step(
             project.id,
@@ -2439,6 +2458,7 @@ async fn a_step_with_secrets_waits_for_a_deploy_worker_that_gets_no_cache() {
     assert_eq!(assignment.cache_substituter, None);
     assert_eq!(assignment.cache_push_name, None);
     assert_eq!(assignment.cache_upstream_public_keys, Vec::<String>::new());
+    assert_eq!(assignment.cache_machines, Vec::new());
     harness.start_job(&deployer, job_id, assignment.lease_id).await;
     let refused = harness
         .worker
@@ -2693,4 +2713,415 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
     assert_eq!(got.jobs[0].state, i32::from(crate::proto::JobState::Queued));
     assert_eq!(got.jobs[0].worker_id, None);
     drop(std::fs::remove_dir_all(&dir));
+}
+
+type Forge = fn(&mut crate::proto::UploadMachineNarMetadata);
+
+fn machine_key(name: &str, seed: u8) -> (ed25519_dalek::SigningKey, String) {
+    let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+    let public =
+        database::types::nix_cache::Ed25519PublicKey::from_bytes(key.verifying_key().to_bytes());
+    let public = features::nix_cache::format_public_key(&name.parse().unwrap(), &public);
+    (key, public)
+}
+
+async fn register(
+    pool: &database::Pool,
+    name: &str,
+    public_key: &str,
+) -> features::nix_cache_machines::RegisterOutcome {
+    let public_key = database::types::nix_cache::NixMachineKey::parse(public_key).unwrap();
+    database::within(
+        database::Budget::of(1),
+        features::nix_cache_machines::register(pool, name.parse().unwrap(), public_key),
+    )
+    .await
+    .unwrap()
+}
+
+async fn revoke(pool: &database::Pool, name: &str) -> bool {
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::nix_cache_machines::revoke(pool, name.parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    outcome == features::nix_cache_machines::RevokeOutcome::Revoked
+}
+
+fn machine_metadata(
+    machine: &str,
+    path: &str,
+    references: &[&str],
+    signature: String,
+) -> crate::proto::UploadMachineNarMetadata {
+    let compressed = zstd::stream::encode_all(path.as_bytes(), 3).unwrap();
+    let references = references.iter().map(|path| path["/nix/store/".len()..].to_owned());
+    let meta =
+        upload_metadata("main", 1, 1, path, path.as_bytes(), &compressed, references.collect());
+    crate::proto::UploadMachineNarMetadata {
+        cache: meta.cache,
+        machine: machine.to_owned(),
+        store_path: meta.store_path,
+        nar_sha256: meta.nar_sha256,
+        nar_size: meta.nar_size,
+        file_sha256: meta.file_sha256,
+        file_size: meta.file_size,
+        compression: meta.compression,
+        references: meta.references,
+        signature,
+    }
+}
+
+impl CacheGrpcHarness {
+    async fn publish(
+        &mut self,
+        metadata: crate::proto::UploadMachineNarMetadata,
+        raw: &str,
+    ) -> Result<crate::proto::UploadMachineNarResponse, tonic::Status> {
+        let compressed = zstd::stream::encode_all(raw.as_bytes(), 3).unwrap();
+        let message = |payload| crate::proto::UploadMachineNarRequest { payload: Some(payload) };
+        let messages = vec![
+            message(crate::proto::upload_machine_nar_request::Payload::Metadata(metadata)),
+            message(crate::proto::upload_machine_nar_request::Payload::Chunk(compressed)),
+        ];
+        let response = self.machines.upload_machine_nar(tokio_stream::iter(messages)).await?;
+        Ok(response.into_inner())
+    }
+
+    async fn cache_get(&self, path: &str) -> (axum::http::StatusCode, Vec<u8>) {
+        let router = self.cache_router.as_ref().unwrap();
+        let (status, _, body) = get_path(router, axum::http::Method::GET, path).await;
+        (status, body.unwrap())
+    }
+}
+
+#[tokio::test]
+async fn a_machine_publishes_only_what_its_key_signed_until_it_is_revoked() {
+    let mut harness = CacheGrpcHarness::start(
+        "machine-publish",
+        true,
+        features::nix_cache::RunUploadLimiter::new(),
+    )
+    .await;
+    let (pool, closer, client) = pool_of(&harness.test_database).await;
+    let (key, public) = machine_key("desktop-1", 11);
+    let dep = "/nix/store/00000000000000000000000000000001-dep";
+    let app = "/nix/store/00000000000000000000000000000002-app";
+    let dep_signature = path_signature("desktop-1", &key, dep, &[]);
+    let app_signature = path_signature("desktop-1", &key, app, &[dep]);
+    let dep_upload = || machine_metadata("desktop", dep, &[], dep_signature.clone());
+
+    let no_cache = harness.publish(dep_upload(), dep).await.unwrap_err();
+    assert_eq!(no_cache.code(), tonic::Code::NotFound);
+    let cipher = seal::testing::cipher();
+    let main = "main".parse().unwrap();
+    database::within(
+        database::Budget::of(1),
+        features::nix_cache::ensure_cache(&pool, &cipher, &main),
+    )
+    .await
+    .unwrap();
+    let unregistered = harness.publish(dep_upload(), dep).await.unwrap_err();
+    assert_eq!(unregistered.code(), tonic::Code::PermissionDenied);
+
+    let registered = features::nix_cache_machines::RegisterOutcome::Registered;
+    assert_eq!(register(&pool, "desktop", &public).await, registered);
+    assert_eq!(
+        register(&pool, "desktop", &public).await,
+        features::nix_cache_machines::RegisterOutcome::AlreadyRegistered
+    );
+    assert_eq!(
+        register(&pool, "laptop", &public).await,
+        features::nix_cache_machines::RegisterOutcome::KeyAlreadyUsed
+    );
+    assert_eq!(
+        register(&pool, "desktop", &machine_key("desktop-2", 12).1).await,
+        features::nix_cache_machines::RegisterOutcome::NameTaken
+    );
+    assert_eq!(
+        register(&pool, "laptop", &machine_key("desktop-1", 12).1).await,
+        features::nix_cache_machines::RegisterOutcome::KeyNameTaken
+    );
+
+    let other = machine_key("desktop-1", 13).0;
+    let forgeries: [(&str, Forge); 5] = [
+        ("another path", |meta| meta.store_path.push('2')),
+        ("another hash", |meta| meta.nar_sha256[0] ^= 1),
+        ("another size", |meta| meta.nar_size += 1),
+        ("more references", |meta| {
+            meta.references.push("00000000000000000000000000000002-app".to_owned());
+        }),
+        ("another name", |meta| meta.signature = meta.signature.replace("desktop-1:", "main:")),
+    ];
+    for (what, forge) in forgeries {
+        let mut meta = dep_upload();
+        forge(&mut meta);
+        let refused = harness.publish(meta, dep).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{what}: {refused}");
+    }
+    let stranger = path_signature("desktop-1", &other, dep, &[]);
+    for signature in [stranger, app_signature.clone()] {
+        let refused = harness
+            .publish(machine_metadata("desktop", dep, &[], signature), dep)
+            .await
+            .unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    }
+    let mut unsigned = dep_upload();
+    unsigned.signature.clear();
+    let unsigned = harness.publish(unsigned, dep).await.unwrap_err();
+    assert_eq!(unsigned.code(), tonic::Code::InvalidArgument);
+    let swapped = harness.publish(dep_upload(), &dep.replace("dep", "dEp")).await.unwrap_err();
+    assert_eq!(swapped.code(), tonic::Code::InvalidArgument);
+    let rows = "SELECT count(*) FROM nix_cache_machine_paths";
+    assert_eq!(client.query_one(rows, &[]).await.unwrap().get::<_, i64>(0), 0);
+
+    let publisher = harness
+        .machines
+        .get_cache_machine(crate::proto::GetCacheMachineRequest {
+            cache: "main".to_owned(),
+            machine: "desktop".to_owned(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(publisher.public_key, public);
+    assert_eq!(publisher.upstream_public_keys.len(), 1);
+    let created = crate::proto::upload_machine_nar_response::Outcome::Created(());
+    let present = crate::proto::upload_machine_nar_response::Outcome::AlreadyPresent(());
+    assert_eq!(harness.publish(dep_upload(), dep).await.unwrap().outcome, Some(created));
+    assert_eq!(harness.publish(dep_upload(), dep).await.unwrap().outcome, Some(present));
+    let query = crate::proto::QueryMachinePathsRequest {
+        cache: "main".to_owned(),
+        machine: "desktop".to_owned(),
+        store_paths: vec![dep.to_owned(), app.to_owned()],
+    };
+    let missing = harness.machines.query_machine_paths(query.clone()).await.unwrap().into_inner();
+    assert_eq!(missing.missing_store_paths, [app]);
+    let app_upload = || machine_metadata("desktop", app, &[dep], app_signature.clone());
+    assert_eq!(harness.publish(app_upload(), app).await.unwrap().outcome, Some(created));
+
+    let narinfo = "/cache/main/machines/desktop/00000000000000000000000000000002.narinfo";
+    let (status, body) = harness.cache_get(narinfo).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    let text = String::from_utf8(body).unwrap();
+    verify_narinfo_text(&public, &text).unwrap();
+    let fields = parse_narinfo_fields(&text);
+    assert_eq!(fields["Sig"].as_slice(), std::slice::from_ref(&app_signature));
+    let nar = format!("/cache/main/machines/desktop/{}", fields["URL"][0]);
+    let (status, body) = harness.cache_get(&nar).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(zstd::stream::decode_all(body.as_slice()).unwrap(), app.as_bytes());
+    let info = "/cache/main/machines/desktop/nix-cache-info";
+    let (status, body) = harness.cache_get(info).await;
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert!(String::from_utf8(body).unwrap().contains("Priority: 50"));
+    let absent = [
+        "/cache/main/00000000000000000000000000000002.narinfo".to_owned(),
+        format!("/cache/main/{}", fields["URL"][0]),
+        "/cache/main/machines/laptop/00000000000000000000000000000002.narinfo".to_owned(),
+        "/cache/other/machines/desktop/00000000000000000000000000000002.narinfo".to_owned(),
+    ];
+    for path in &absent {
+        assert_eq!(harness.cache_get(path).await.0, axum::http::StatusCode::NOT_FOUND, "{path}");
+    }
+
+    assert!(revoke(&pool, "desktop").await);
+    assert!(!revoke(&pool, "desktop").await);
+    for path in [narinfo, &nar, info] {
+        assert_eq!(harness.cache_get(path).await.0, axum::http::StatusCode::NOT_FOUND, "{path}");
+    }
+    let refused = harness.publish(app_upload(), app).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    let refused = harness.machines.query_machine_paths(query).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::PermissionDenied);
+    assert_eq!(
+        register(&pool, "desktop", &public).await,
+        features::nix_cache_machines::RegisterOutcome::KeyAlreadyUsed
+    );
+    assert_eq!(register(&pool, "desktop", &machine_key("desktop-2", 12).1).await, registered);
+    assert_eq!(harness.cache_get(narinfo).await.0, axum::http::StatusCode::NOT_FOUND);
+    drop(closer);
+}
+
+#[tokio::test]
+async fn machine_uploads_expire_sooner_and_never_push_out_uploads_from_main() {
+    let mut harness = CacheGrpcHarness::start(
+        "machine-retention",
+        true,
+        features::nix_cache::RunUploadLimiter::new(),
+    )
+    .await;
+    let bearer = harness.pair_worker("worker-a").await;
+    let project = harness.upsert_project("one", 5101, Some("main")).await;
+    let store = garimpo::cache::store::LocalNarStore::new(harness.cache_dir.clone().unwrap());
+    let (pool, closer, client) = pool_of(&harness.test_database).await;
+    let (key, public) = machine_key("desktop-1", 11);
+    let outcome = register(&pool, "desktop", &public).await;
+    assert_eq!(outcome, features::nix_cache_machines::RegisterOutcome::Registered);
+
+    let shared = "/nix/store/00000000000000000000000000000001-shared";
+    let path = |index: u8| format!("/nix/store/0000000000000000000000000000001{index}-machine");
+    let upload = |path: &str| {
+        machine_metadata("desktop", path, &[], path_signature("desktop-1", &key, path, &[]))
+    };
+    harness.upsert_project("two", 5102, Some("main")).await;
+    let (job, lease) = harness.running_push(project.id, &bearer, "main").await;
+    let shared_hash = harness.stage_path(&bearer, job, lease, shared, &[]).await;
+    harness.finish_job(&bearer, job, lease, true).await;
+    client.execute("DELETE FROM nix_cache_job_paths", &[]).await.unwrap();
+    for index in 0..4 {
+        harness.publish(upload(&path(index)), &path(index)).await.unwrap();
+        let minutes = i32::from(index) - 60;
+        let age = "UPDATE nix_cache_machine_paths
+                      SET created_at = now() + make_interval(mins => $1)
+                    WHERE store_path::text = $2";
+        assert_eq!(client.execute(age, &[&minutes, &path(index)]).await.unwrap(), 1);
+    }
+    let present = |index: u8| store.nar_exists(&sha256(path(index).as_bytes())).unwrap();
+    let file_bytes: i64 = client
+        .query_one("SELECT max(file_size)::bigint FROM nix_cache_nars", &[])
+        .await
+        .unwrap()
+        .get(0);
+
+    let machines = |max_bytes: i64| {
+        garimpo::cache::retention::MachinePolicy::new(time::Duration::days(3), max_bytes).unwrap()
+    };
+    let main_only = retention_policy(14, file_bytes, 0);
+    assert!(
+        main_only
+            .with_machines(
+                garimpo::cache::retention::MachinePolicy::new(time::Duration::days(15), 1).unwrap()
+            )
+            .is_none()
+    );
+    let roomy = main_only.with_machines(machines(1 << 30)).unwrap();
+    garimpo::cache::retention::collect(&pool, &store, roomy).await.unwrap();
+    assert!(store.nar_exists(&shared_hash).unwrap());
+    assert!((0..4).all(present));
+
+    let full = main_only.with_machines(machines(file_bytes * 5 / 2)).unwrap();
+    garimpo::cache::retention::collect(&pool, &store, full).await.unwrap();
+    assert!(store.nar_exists(&shared_hash).unwrap());
+    assert_eq!([0, 1, 2, 3].map(present), [false, false, true, true]);
+
+    let tight = features::nix_cache_machines::Upload {
+        cache: "main".parse().unwrap(),
+        machine: "desktop".parse().unwrap(),
+        store_path: path(5).parse().unwrap(),
+        nar: database::queries::nix_cache::NarInput {
+            nar_sha256: sha256(path(5).as_bytes()),
+            nar_size: i64::try_from(path(5).len()).unwrap().try_into().unwrap(),
+            file_sha256: sha256(b"file"),
+            file_size: file_bytes.try_into().unwrap(),
+            compression: database::types::nix_cache::NixNarCompression::Zstd,
+        },
+        references: database::types::nix_cache::NixReferences::parse_and_sort(Vec::<String>::new())
+            .unwrap(),
+        signature: database::types::nix_cache::NixSignature::parse(path_signature(
+            "desktop-1",
+            &key,
+            &path(5),
+            &[],
+        ))
+        .unwrap(),
+    };
+    let refused = database::within(
+        database::Budget::of(1),
+        features::nix_cache_machines::authorize_upload(&pool, &tight, file_bytes * 2),
+    )
+    .await;
+    assert!(matches!(
+        refused.unwrap(),
+        features::nix_cache_machines::AuthorizeOutcome::Refused(
+            features::nix_cache_machines::Refusal::OverBudget { .. }
+        )
+    ));
+
+    client
+        .batch_execute(
+            "UPDATE nix_cache_machine_paths SET created_at = now() - interval '4 days';
+             UPDATE nix_cache_access SET accessed_at = now() - interval '4 days';",
+        )
+        .await
+        .unwrap();
+    garimpo::cache::retention::collect(&pool, &store, roomy).await.unwrap();
+    assert!(store.nar_exists(&shared_hash).unwrap());
+    assert_eq!([2, 3].map(present), [false, false]);
+
+    harness.publish(upload(&path(6)), &path(6)).await.unwrap();
+    assert!(revoke(&pool, "desktop").await);
+    garimpo::cache::retention::collect(&pool, &store, roomy).await.unwrap();
+    assert!(!present(6));
+    assert!(store.nar_exists(&shared_hash).unwrap());
+    drop(closer);
+}
+
+#[tokio::test]
+async fn leases_name_the_machines_and_workers_cannot_pass_their_builds_off_as_ci_builds() {
+    let mut harness = CacheGrpcHarness::start(
+        "machine-lease",
+        true,
+        features::nix_cache::RunUploadLimiter::new(),
+    )
+    .await;
+    let bearer = harness.pair_worker("worker-a").await;
+    let project = harness.upsert_project("one", 5101, Some("main")).await;
+    let (pool, closer, _client) = pool_of(&harness.test_database).await;
+    let (desktop, desktop_public) = machine_key("desktop-1", 11);
+    let (laptop, laptop_public) = machine_key("laptop-1", 12);
+    for (name, public) in [("desktop", &desktop_public), ("laptop", &laptop_public)] {
+        let outcome = register(&pool, name, public).await;
+        assert_eq!(outcome, features::nix_cache_machines::RegisterOutcome::Registered);
+    }
+    let clashing = register(&pool, "clash", &machine_key("main", 13).1).await;
+    assert_eq!(clashing, features::nix_cache_machines::RegisterOutcome::Registered);
+    assert!(revoke(&pool, "laptop").await);
+
+    let push = crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
+        base_sha: None,
+    });
+    let job = harness.trigger_single_job(project.id, push, "refs/heads/main", "lorenzolfm").await;
+    let lease = harness.lease_job(&bearer).await;
+    let mut machines = lease.cache_machines.clone();
+    machines.sort_by(|left, right| left.name.cmp(&right.name));
+    let machine =
+        |name: &str, public_key: &str, served: bool, revoked: bool| crate::proto::CacheMachine {
+            name: name.to_owned(),
+            public_key: public_key.to_owned(),
+            url: served.then(|| format!("http://cache.test/cache/main/machines/{name}")),
+            revoked,
+        };
+    assert_eq!(
+        machines,
+        [
+            machine("clash", &machine_key("main", 13).1, false, false),
+            machine("desktop", &desktop_public, true, false),
+            machine("laptop", &laptop_public, false, true),
+        ]
+    );
+
+    harness.start_job(&bearer, job, lease.lease_id).await;
+    let path = "/nix/store/00000000000000000000000000000001-built";
+    let compressed = zstd::stream::encode_all(path.as_bytes(), 3).unwrap();
+    for (name, key) in [("desktop-1", &desktop), ("laptop-1", &laptop)] {
+        let mut meta = upload_metadata(
+            "main",
+            job,
+            lease.lease_id,
+            path,
+            path.as_bytes(),
+            &compressed,
+            Vec::new(),
+        );
+        meta.signatures = vec![path_signature(name, key, path, &[])];
+        let messages = tokio_stream::iter(upload_stream_messages(meta, &compressed, 64));
+        let refused =
+            harness.worker.upload_nar(bearer_request(messages, &bearer)).await.unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{name}: {refused}");
+    }
+    harness.stage_path(&bearer, job, lease.lease_id, path, &[]).await;
+    drop(closer);
 }

@@ -539,6 +539,20 @@ pub enum RecordNarinfoOutcome {
     NarMetadataMismatch,
 }
 
+impl From<database::queries::nix_cache::RecordNarinfoOutcome> for RecordNarinfoOutcome {
+    fn from(outcome: database::queries::nix_cache::RecordNarinfoOutcome) -> Self {
+        match outcome {
+            database::queries::nix_cache::RecordNarinfoOutcome::Inserted => Self::Inserted,
+            database::queries::nix_cache::RecordNarinfoOutcome::AlreadyPresent => {
+                Self::AlreadyPresent
+            },
+            database::queries::nix_cache::RecordNarinfoOutcome::NarMetadataMismatch => {
+                Self::NarMetadataMismatch
+            },
+        }
+    }
+}
+
 #[must_use]
 pub fn format_public_key(
     name: &database::types::nix_cache::NixCacheName,
@@ -667,7 +681,9 @@ fn unseal_signing_key(
     Ok(signing_key)
 }
 
-fn render_cache_info(priority: database::types::PositiveInteger) -> Result<String, Error> {
+pub(crate) fn render_cache_info(
+    priority: database::types::PositiveInteger,
+) -> Result<String, Error> {
     let rendered = format!(
         "StoreDir: {}\nWantMassQuery: 1\nPriority: {}\n",
         database::types::nix_cache::NIX_STORE_DIR,
@@ -679,37 +695,33 @@ fn render_cache_info(priority: database::types::PositiveInteger) -> Result<Strin
     Ok(rendered)
 }
 
-fn render_signed_narinfo(
-    record: &database::queries::nix_cache::NarinfoRecord,
-    signing_key: &ed25519_dalek::SigningKey,
-) -> Result<String, Error> {
-    let nar_hash_b32 = database::types::nix_cache::encode_nixbase32_sha256(&record.nar.nar_sha256);
-    let file_hash_b32 =
-        database::types::nix_cache::encode_nixbase32_sha256(&record.nar.file_sha256);
-    let nar_size = record.nar.nar_size;
-    let file_size = *record.nar.file_size;
-    let fingerprint = narinfo_fingerprint(
-        &record.narinfo.store_path,
-        &record.nar.nar_sha256,
-        nar_size,
-        &record.narinfo.references_basenames,
-    );
-    let cache_signature = sign_fingerprint(&record.cache.name, signing_key, &fingerprint);
+pub(crate) struct Narinfo<'a> {
+    pub(crate) store_path: &'a database::types::nix_cache::NixStorePath,
+    pub(crate) nar: &'a database::queries::nix_cache::NixCacheNarRow,
+    pub(crate) references: &'a database::types::nix_cache::NixReferences,
+    pub(crate) deriver: Option<&'a database::types::nix_cache::NixDeriverName>,
+    pub(crate) signatures: &'a [&'a str],
+    pub(crate) ca: Option<&'a database::types::nix_cache::NixCa>,
+}
 
+pub(crate) fn render_narinfo(narinfo: &Narinfo<'_>) -> Result<String, Error> {
+    let Narinfo { store_path, nar, references, deriver, signatures, ca } = narinfo;
+    let nar_hash_b32 = database::types::nix_cache::encode_nixbase32_sha256(&nar.nar_sha256);
+    let file_hash_b32 = database::types::nix_cache::encode_nixbase32_sha256(&nar.file_sha256);
     let mut rendered = String::with_capacity(512);
-    fmt_infallible(writeln!(rendered, "StorePath: {}", record.narinfo.store_path));
+    fmt_infallible(writeln!(rendered, "StorePath: {store_path}"));
     fmt_infallible(writeln!(
         rendered,
         "URL: nar/{nar_hash_b32}.{}",
-        record.nar.compression.file_extension()
+        nar.compression.file_extension()
     ));
-    fmt_infallible(writeln!(rendered, "Compression: {}", record.nar.compression));
+    fmt_infallible(writeln!(rendered, "Compression: {}", nar.compression));
     fmt_infallible(writeln!(rendered, "FileHash: sha256:{file_hash_b32}"));
-    fmt_infallible(writeln!(rendered, "FileSize: {file_size}"));
+    fmt_infallible(writeln!(rendered, "FileSize: {}", *nar.file_size));
     fmt_infallible(writeln!(rendered, "NarHash: sha256:{nar_hash_b32}"));
-    fmt_infallible(writeln!(rendered, "NarSize: {}", *nar_size));
+    fmt_infallible(writeln!(rendered, "NarSize: {}", *nar.nar_size));
     rendered.push_str("References:");
-    let refs = record.narinfo.references_basenames.as_slice();
+    let refs = references.as_slice();
     if refs.is_empty() {
         rendered.push_str(" \n");
     } else {
@@ -719,16 +731,13 @@ fn render_signed_narinfo(
         }
         rendered.push('\n');
     }
-    if let Some(deriver) = &record.narinfo.deriver {
+    if let Some(deriver) = deriver {
         fmt_infallible(writeln!(rendered, "Deriver: {deriver}"));
     }
-    fmt_infallible(writeln!(rendered, "Sig: {cache_signature}"));
-    for stored_sig in record.narinfo.signatures.as_slice() {
-        if stored_sig.as_str() != cache_signature {
-            fmt_infallible(writeln!(rendered, "Sig: {stored_sig}"));
-        }
+    for signature in *signatures {
+        fmt_infallible(writeln!(rendered, "Sig: {signature}"));
     }
-    if let Some(ca) = &record.narinfo.ca {
+    if let Some(ca) = ca {
         fmt_infallible(writeln!(rendered, "CA: {ca}"));
     }
     if rendered.len() > CACHE_NARINFO_BYTES_MAX {
@@ -738,6 +747,37 @@ fn render_signed_narinfo(
         });
     }
     Ok(rendered)
+}
+
+fn render_signed_narinfo(
+    record: &database::queries::nix_cache::NarinfoRecord,
+    signing_key: &ed25519_dalek::SigningKey,
+) -> Result<String, Error> {
+    let fingerprint = narinfo_fingerprint(
+        &record.narinfo.store_path,
+        &record.nar.nar_sha256,
+        record.nar.nar_size,
+        &record.narinfo.references_basenames,
+    );
+    let cache_signature = sign_fingerprint(&record.cache.name, signing_key, &fingerprint);
+    let mut signatures = vec![cache_signature.as_str()];
+    signatures.extend(
+        record
+            .narinfo
+            .signatures
+            .as_slice()
+            .iter()
+            .map(database::types::nix_cache::NixSignature::as_str)
+            .filter(|stored| *stored != cache_signature),
+    );
+    render_narinfo(&Narinfo {
+        store_path: &record.narinfo.store_path,
+        nar: &record.nar,
+        references: &record.narinfo.references_basenames,
+        deriver: record.narinfo.deriver.as_ref(),
+        signatures: &signatures,
+        ca: record.narinfo.ca.as_ref(),
+    })
 }
 
 pub async fn ensure_cache(
@@ -1000,6 +1040,15 @@ pub async fn open_cached_nar(
             Ok(found)
         })
         .await?;
+    open_found_nar(reader, guard, found, mode).await
+}
+
+pub(crate) async fn open_found_nar(
+    reader: &dyn NarReader,
+    guard: StoreGuard,
+    found: Option<database::queries::nix_cache::NixCacheNarRow>,
+    mode: NarReadMode,
+) -> Result<NarDownloadOutcome, Error> {
     let Some(nar) = found else {
         return Ok(NarDownloadOutcome::NotFound);
     };
@@ -1060,17 +1109,7 @@ pub async fn record_narinfo(
             database::queries::nix_cache::record_narinfo(connection, &input).await
         })
         .await?;
-    Ok(match outcome {
-        database::queries::nix_cache::RecordNarinfoOutcome::Inserted => {
-            RecordNarinfoOutcome::Inserted
-        },
-        database::queries::nix_cache::RecordNarinfoOutcome::AlreadyPresent => {
-            RecordNarinfoOutcome::AlreadyPresent
-        },
-        database::queries::nix_cache::RecordNarinfoOutcome::NarMetadataMismatch => {
-            RecordNarinfoOutcome::NarMetadataMismatch
-        },
-    })
+    Ok(outcome.into())
 }
 
 fn verify_job_cache_access(
@@ -1294,6 +1333,20 @@ pub async fn record_uploaded_narinfo(
             &input.cache_name,
         ) {
             return Ok(RecordUploadedNarinfoOutcome::NotAllowed(reason));
+        }
+        let machines = database::queries::nix_cache_machines::list(connection).await?;
+        let machine = crate::nix_cache_machines::builder_of(
+            &machines,
+            &input.store_path,
+            &input.nar_sha256,
+            input.nar_size,
+            &input.references_basenames,
+            &input.signatures,
+        );
+        if machine.is_some() {
+            return Ok(RecordUploadedNarinfoOutcome::NotAllowed(
+                "a registered machine built this path, so a job cannot publish it as its own",
+            ));
         }
         let cache_id = match &cache_target {
             CacheTarget::Existing(id) => *id,

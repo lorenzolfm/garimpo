@@ -308,6 +308,11 @@ async fn serve(
         issue_opener,
         nar_writer,
         cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
+        cache_machine_max_bytes: cache
+            .as_ref()
+            .map_or(features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT, |settings| {
+                settings.retention.machines().max_bytes()
+            }),
         grafana_webhook_secret: grafana_webhook_secret
             .map(|secret| std::sync::Arc::new(secret.into_exposed())),
         sentinel_config,
