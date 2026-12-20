@@ -100,9 +100,7 @@ jobs:
   # Defense in depth: the self-hosted runner dispatcher MUST also verify
   # sender/triggering_actor == trusted_actor and non-fork before spawning a runner.
   nix:
-    if: >-
-      ${{ !(inputs.self_hosted_runner != '' && github.event_name == 'schedule')
-      && !(inputs.skip_draft_prs && github.event.pull_request.draft) }}
+    if: ${{ !(inputs.skip_draft_prs && github.event.pull_request.draft) }}
     runs-on: >-
       ${{
         (inputs.self_hosted_runner != ''
@@ -222,7 +220,7 @@ jobs:
       - name: Cache Nix store (GitHub-hosted fallback)
         if: ${{ steps.validate.outputs.trust_mode == 'github-hosted' }}
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
-        with:
+        with: &nix_cache
           primary-key: >-
             nix-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
             'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
@@ -277,7 +275,7 @@ jobs:
           EXTRA_OUTPUTS: ${{ inputs.extra_outputs }}
           EVAL_WORKERS: ${{ inputs.eval_workers }}
           SKIP_CACHED: ${{ inputs.skip_cached }}
-        run: |
+        run: &nix_build |
           set -euo pipefail
           args=(
             --flake .
@@ -391,11 +389,11 @@ jobs:
     if: >-
       ${{ inputs.self_hosted_runner != ''
       && github.ref == 'refs/heads/main'
-      && (github.event_name == 'schedule'
-          || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-              && inputs.trusted_actor != ''
-              && github.actor == inputs.trusted_actor
-              && github.triggering_actor == inputs.trusted_actor)) }}
+      && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+      && inputs.trusted_actor != ''
+      && github.actor == inputs.trusted_actor
+      && github.triggering_actor == inputs.trusted_actor }}
+    continue-on-error: true
     runs-on: ubuntu-latest
     timeout-minutes: ${{ inputs.timeout_minutes }}
     permissions:
@@ -416,7 +414,7 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 2
@@ -445,7 +443,7 @@ jobs:
 
       - name: Install Nix
         if: ${{ steps.cache-inputs.outputs.should_build == 'true' }}
-        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b # v31.11.3
+        uses: cachix/install-nix-action@75c75c31ebece974e48ebc36b4ad125bd97bd97b
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
@@ -454,31 +452,16 @@ jobs:
             fallback = true
 
       - name: Cache Nix store
+        id: nix-cache
         if: ${{ steps.cache-inputs.outputs.should_build == 'true' }}
-        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
-        with:
-          primary-key: >-
-            nix-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
-          restore-prefixes-first-match: nix-ci-${{ runner.os }}-${{ runner.arch }}-
-          save: true
-          gc-max-store-size: 4G
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
+        with: *nix_cache
 
       - name: Warm Nix store via checks and extra outputs
-        if: ${{ steps.cache-inputs.outputs.should_build == 'true' }}
+        if: ${{ steps.nix-cache.outputs.hit-primary-key == 'false' }}
         env:
           NIX_CI_FLAKE: ${{ inputs.nix_ci_flake }}
           EXTRA_OUTPUTS: ${{ inputs.extra_outputs }}
           EVAL_WORKERS: ${{ inputs.eval_workers }}
-        run: |
-          set -euo pipefail
-          args=(
-            --flake .
-            --eval-workers "$EVAL_WORKERS"
-          )
-          set -f
-          for out in $EXTRA_OUTPUTS; do
-            args+=(--extra-output "$out")
-          done
-          set +f
-          nix run --no-update-lock-file "$NIX_CI_FLAKE#nix-ci-run" -- "${args[@]}"
+          SKIP_CACHED: "false"
+        run: *nix_build

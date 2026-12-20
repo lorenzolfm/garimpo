@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name == 'schedule' && 'cache' || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -70,7 +70,7 @@ jobs:
       - name: Cache Nix store (GitHub-hosted fallback)
         if: ${{ runner.environment == 'github-hosted' }}
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
-        with:
+        with: &nix_cache
           primary-key: >-
             nix-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
             'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock',
@@ -80,7 +80,7 @@ jobs:
           gc-max-store-size: 4G
 
       - name: Run Nix checks and OCI image builds
-        run: |
+        run: &nix_build |
           set -euo pipefail
           args=(
             --flake .
@@ -145,33 +145,14 @@ jobs:
             fallback = true
 
       - name: Cache Nix store
+        id: nix-cache
         if: ${{ steps.cache-inputs.outputs.should_build == 'true' }}
         uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569
-        with:
-          primary-key: >-
-            nix-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.nix',
-            'flake.lock', 'nix/**', 'rust-toolchain.toml', 'Cargo.lock',
-            '**/Cargo.toml', 'frontend/package-lock.json') }}
-          restore-prefixes-first-match: nix-ci-${{ runner.os }}-${{ runner.arch }}-
-          save: true
-          gc-max-store-size: 4G
+        with: *nix_cache
 
       - name: Warm Nix store via checks and OCI image builds
-        if: ${{ steps.cache-inputs.outputs.should_build == 'true' }}
-        run: |
-          set -euo pipefail
-          args=(
-            --flake .
-            --eval-workers 1
-            --eval-max-memory-size 2048
-            --extra-output packages.x86_64-linux.default
-            --extra-output packages.x86_64-linux.image
-            --extra-output packages.x86_64-linux.workerImage
-            --extra-output packages.x86_64-linux.webImage
-            --extra-output packages.x86_64-linux.fuzzImage
-            --extra-output packages.x86_64-linux.mutantsImage
-          )
-          nix run --no-update-lock-file path:./prototypes/shared-ci#nix-ci-run -- "${args[@]}"
+        if: ${{ steps.nix-cache.outputs.hit-primary-key == 'false' }}
+        run: *nix_build
 
   publish:
     needs: [nix]
