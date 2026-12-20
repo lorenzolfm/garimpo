@@ -274,6 +274,7 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
                     max_concurrency: None,
                     labels: None,
                     drain: Some(true),
+                    fallback: None,
                 },
             )
             .await
@@ -1159,7 +1160,7 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
     };
     append(first_lease.lease_id, b"old attempt").await;
 
-    let annotate = async |context: &str| {
+    let annotate = async |lease, context: &str| {
         let input = database::queries::ci_runs::UpsertRunAnnotationInput {
             context: database::types::AnnotationContext::try_from(context).unwrap(),
             style: database::types::AnnotationStyle::Info,
@@ -1175,7 +1176,7 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
                     connection,
                     worker.id,
                     job_id,
-                    first_lease.lease_id,
+                    lease,
                     std::slice::from_ref(&input),
                 )
                 .await
@@ -1185,12 +1186,12 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
     };
     for context in ["first", "second", "first"] {
         assert!(matches!(
-            annotate(context).await,
+            annotate(first_lease.lease_id, context).await,
             database::queries::ci_runs::UpsertRunAnnotationsOutcome::Stored(_)
         ));
     }
     assert_eq!(
-        annotate("overflow").await,
+        annotate(first_lease.lease_id, "overflow").await,
         database::queries::ci_runs::UpsertRunAnnotationsOutcome::LimitExceeded
     );
     let watch = setup
@@ -1203,20 +1204,65 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
     assert_eq!(watch[0].annotations.len(), 2);
     assert_eq!(watch[0].annotations[0].run_id, created.run.id);
 
+    let mut lease = first_lease.lease_id;
+    for expected_lease in 2_i64..=3 {
+        setup.advance(std::time::Duration::from_secs(15));
+        assert_eq!(
+            annotate(lease, "first").await,
+            database::queries::ci_runs::UpsertRunAnnotationsOutcome::StaleLease
+        );
+        let expired = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::expire_lease(connection, job_id, lease).await
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(expired, database::queries::ci_runs::ExpireLeaseOutcome::Requeued(_)),
+            "expected Requeued before lost-lease limit, got {expired:?}",
+        );
+        let requeued_detail = setup
+            .database
+            .read(async |connection| {
+                database::queries::ci_runs::get_run(connection, created.run.id).await
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requeued_detail.annotations, Vec::new());
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(next) = setup
+            .database
+            .write(async |connection| {
+                database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected retry lease {expected_lease}");
+        };
+        assert_eq!(next.lease_id.get(), expected_lease);
+        lease = next.lease_id;
+    }
+
+    assert!(matches!(
+        annotate(lease, "first").await,
+        database::queries::ci_runs::UpsertRunAnnotationsOutcome::Stored(_)
+    ));
     setup.advance(std::time::Duration::from_secs(15));
     assert_eq!(
-        annotate("first").await,
+        annotate(lease, "first").await,
         database::queries::ci_runs::UpsertRunAnnotationsOutcome::StaleLease
     );
     let expired = setup
         .database
         .write(async |connection| {
-            database::queries::ci_runs::expire_lease(connection, job_id, first_lease.lease_id).await
+            database::queries::ci_runs::expire_lease(connection, job_id, lease).await
         })
         .await
         .unwrap();
     let database::queries::ci_runs::ExpireLeaseOutcome::WorkerLost { job, run } = expired else {
-        panic!("expected WorkerLost when max_attempts exhausted, got {expired:?}");
+        panic!("expected WorkerLost after lost-lease limit, got {expired:?}");
     };
     assert_eq!(job.lifecycle.state(), database::types::JobState::WorkerLost);
     assert_eq!(run.lifecycle.state(), database::types::RunState::Failed);
@@ -1232,7 +1278,8 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
     else {
         panic!("expected Requeued on rerun_job, got {rerun:?}");
     };
-    assert_eq!(requeued.max_attempts.get(), 2);
+    assert_eq!(requeued.max_attempts.get(), 4);
+    assert!(requeued.lost_on_workers.is_none());
     assert_eq!(reopened.lifecycle.state(), database::types::RunState::Running);
 
     let detail = setup
@@ -1253,9 +1300,9 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
         .await
         .unwrap()
     else {
-        panic!("expected second lease");
+        panic!("expected rerun lease");
     };
-    assert_eq!(second_lease.lease_id.get(), 2);
+    assert_eq!(second_lease.lease_id.get(), 4);
 
     append(second_lease.lease_id, b"current attempt").await;
 
@@ -2165,7 +2212,8 @@ async fn expire_stale_leases_detailed_batches_mixed_transitions_per_run() {
     };
     let run2_id = run2_created.run.id;
 
-    let mut lost_a_lease = None;
+    let mut first_lost_lease = None;
+    let mut second_lost_lease = None;
     for _ in 0..6 {
         let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = setup
             .database
@@ -2178,18 +2226,56 @@ async fn expire_stale_leases_detailed_batches_mixed_transitions_per_run() {
             panic!("expected job leased");
         };
         if leased.job.name.as_str() == "lost-a" {
-            lost_a_lease = Some((leased.job.id, leased.lease_id));
+            first_lost_lease = Some((leased.job.id, leased.lease_id));
+        } else if leased.job.name.as_str() == "lost-b" {
+            second_lost_lease = Some((leased.job.id, leased.lease_id));
         }
     }
-    let (lost_a_id, lost_a_lease_id) = lost_a_lease.unwrap();
+    let (mut first_lost_job, mut first_lost_fence) = first_lost_lease.unwrap();
+    let (mut second_lost_job, mut second_lost_fence) = second_lost_lease.unwrap();
+    for _ in 0..2 {
+        setup.advance(std::time::Duration::from_secs(31));
+        for (job_id, lease_id) in
+            [(first_lost_job, first_lost_fence), (second_lost_job, second_lost_fence)]
+        {
+            let expired = setup
+                .database
+                .write(async |connection| {
+                    database::queries::ci_runs::expire_lease(connection, job_id, lease_id).await
+                })
+                .await
+                .unwrap();
+            assert!(matches!(expired, database::queries::ci_runs::ExpireLeaseOutcome::Requeued(_)));
+        }
+        for _ in 0..2 {
+            let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = setup
+                .database
+                .write(async |connection| {
+                    database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl)
+                        .await
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected requeued lost job to be leased again");
+            };
+            if leased.job.name.as_str() == "lost-a" {
+                first_lost_job = leased.job.id;
+                first_lost_fence = leased.lease_id;
+            } else if leased.job.name.as_str() == "lost-b" {
+                second_lost_job = leased.job.id;
+                second_lost_fence = leased.lease_id;
+            }
+        }
+    }
     let started = setup
         .database
         .write(async |connection| {
             database::queries::ci_runs::renew_lease(
                 connection,
                 worker.id,
-                lost_a_id,
-                lost_a_lease_id,
+                first_lost_job,
+                first_lost_fence,
                 lease_ttl,
                 true,
             )
@@ -2228,7 +2314,7 @@ async fn expire_stale_leases_detailed_batches_mixed_transitions_per_run() {
         expired
             .details
             .iter()
-            .all(|detail| detail.expired_for == std::time::Duration::from_secs(1)),
+            .all(|detail| detail.expired_for >= std::time::Duration::from_secs(1)),
         "{:?}",
         expired.details
     );
@@ -9389,5 +9475,630 @@ async fn ready_deploys_exclude_independent_pushes_from_history()
         assert_eq!(lease.run.id, expected.run.id);
         assert_eq!(lease.job.id, expected.jobs[0].id);
     }
+    Ok(())
+}
+
+async fn set_worker_fallback(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    fallback: bool,
+) -> Result<database::queries::ci_workers::Worker, Box<dyn std::error::Error>> {
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_workers::update_worker(
+                connection,
+                worker_id,
+                &database::queries::ci_workers::WorkerUpdate {
+                    paused: None,
+                    max_concurrency: None,
+                    labels: None,
+                    drain: None,
+                    fallback: Some(fallback),
+                },
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_workers::UpdateWorkerOutcome::Updated(worker) = outcome else {
+        return Err(format!("expected Updated, got {outcome:?}").into());
+    };
+    assert_eq!(worker.fallback, fallback);
+    Ok(worker)
+}
+
+#[tokio::test]
+async fn lost_lease_requeues_check_to_pass_and_step_failure_is_not_retried()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker_a, _) = pair_named_worker(pool, "flaky-box", vec!["nix".into()], 2).await?;
+    let (worker_b, _) = pair_named_worker(pool, "steady-box", vec!["nix".into()], 2).await?;
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: "a".repeat(40).parse()?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs: vec![
+            job_spec("flake-check", database::types::JobKind::NixBuild, vec![], 1)?,
+            ci_step("lint", vec![], 1, serde_json::json!({}))?,
+        ],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await?
+    else {
+        panic!("expected Created");
+    };
+    let check_id = created.jobs[0].id;
+    let step_id = created.jobs[1].id;
+
+    let first_check = lease_ready_job(pool, worker_a.id, ttl).await?;
+    assert_eq!(first_check.job.id, check_id);
+    assert_eq!(first_check.job.max_attempts.get(), 1);
+    let first_step = lease_ready_job(pool, worker_a.id, ttl).await?;
+    assert_eq!(first_step.job.id, step_id);
+
+    setup.advance(std::time::Duration::from_secs(31));
+    let batch = std::num::NonZeroU16::new(32).unwrap();
+    let expired = pool
+        .write(async |connection| {
+            database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+        })
+        .await?;
+    assert_eq!(expired.total(), 2);
+    assert_eq!(expired.terminated, []);
+
+    let retry_check = lease_ready_job(pool, worker_b.id, ttl).await?;
+    assert_eq!(retry_check.job.id, check_id);
+    assert_eq!(*retry_check.job.attempt, 2);
+    assert_eq!(retry_check.job.max_attempts.get(), 2);
+    assert_eq!(
+        retry_check.job.lost_on_workers.as_ref().unwrap().as_slice(),
+        std::slice::from_ref(&worker_a.name)
+    );
+    let started = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker_b.id,
+                check_id,
+                retry_check.lease_id,
+                ttl,
+                true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(started, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    let passed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker_b.id,
+                check_id,
+                retry_check.lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(
+        passed,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { ref job, .. }
+            if job.lifecycle.state() == database::types::JobState::Succeeded
+    ));
+
+    let retry_step = lease_ready_job(pool, worker_b.id, ttl).await?;
+    assert_eq!(retry_step.job.id, step_id);
+    assert_eq!(*retry_step.job.attempt, 2);
+    assert_eq!(retry_step.job.max_attempts.get(), 2);
+    let failed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker_b.id,
+                step_id,
+                retry_step.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(
+        failed,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { ref job, .. }
+            if job.lifecycle.state() == database::types::JobState::Failed
+    ));
+
+    let direct_fail_run = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: "b".repeat(40).parse()?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs: vec![ci_step("unit", vec![], 1, serde_json::json!({}))?],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(direct) = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &direct_fail_run).await
+        })
+        .await?
+    else {
+        panic!("expected Created");
+    };
+    let leased = lease_ready_job(pool, worker_b.id, ttl).await?;
+    assert_eq!(leased.job.id, direct.jobs[0].id);
+    let direct_failed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker_b.id,
+                leased.job.id,
+                leased.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(
+        direct_failed,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { ref job, .. }
+            if job.lifecycle.state() == database::types::JobState::Failed
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_lease_limit_ends_as_worker_lost_with_worker_names_even_when_max_attempts_is_high()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker_a, _) = pair_named_worker(pool, "alpha-box", vec!["nix".into()], 1).await?;
+    let (worker_b, _) = pair_named_worker(pool, "beta-box", vec!["nix".into()], 1).await?;
+    let (worker_c, _) = pair_named_worker(pool, "gamma-box", vec!["nix".into()], 1).await?;
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: "c".repeat(40).parse()?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs: vec![job_spec("oom-check", database::types::JobKind::NixBuild, vec![], 5)?],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await?
+    else {
+        panic!("expected Created");
+    };
+    let job_id = created.jobs[0].id;
+    let batch = std::num::NonZeroU16::new(32).unwrap();
+
+    for (index, worker) in [&worker_a, &worker_b, &worker_c].into_iter().enumerate() {
+        let leased = lease_ready_job(pool, worker.id, ttl).await?;
+        assert_eq!(leased.job.id, job_id);
+        setup.advance(std::time::Duration::from_secs(31));
+        let expired = pool
+            .write(async |connection| {
+                database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+            })
+            .await?;
+        assert_eq!(expired.total(), 1);
+        if index < 2 {
+            assert_eq!(expired.terminated, []);
+        } else {
+            assert_eq!(expired.terminated.len(), 1);
+            assert_eq!(expired.terminated[0].state, database::types::TerminalJobState::WorkerLost);
+        }
+    }
+
+    let final_run = read_run(pool, created.run.id).await?;
+    assert_eq!(final_run.run.lifecycle.state(), database::types::RunState::Failed);
+    let lost = &final_run.jobs[0];
+    assert!(lost.ended_by_lost_lease());
+    let database::queries::ci_runs::JobLifecycle::WorkerLost {
+        summary_markdown: Some(summary),
+        ..
+    } = &lost.lifecycle
+    else {
+        panic!("expected WorkerLost with summary, got {:?}", lost.lifecycle);
+    };
+    assert!(summary.as_str().contains("alpha-box"), "{}", summary.as_str());
+    assert!(summary.as_str().contains("beta-box"), "{}", summary.as_str());
+    assert!(summary.as_str().contains("gamma-box"), "{}", summary.as_str());
+    assert_eq!(
+        lost.lost_on_workers.as_ref().unwrap().as_slice(),
+        &[worker_a.name, worker_b.name, worker_c.name]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_lease_retry_routes_to_fallback_unless_fallback_is_unavailable()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (flaky, _) = pair_named_worker(pool, "desktop", vec!["nix".into()], 2).await?;
+    let (reliable, _) = pair_named_worker(pool, "homelab-2", vec!["nix".into()], 2).await?;
+    set_worker_fallback(pool, reliable.id, true).await?;
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+    let batch = std::num::NonZeroU16::new(32).unwrap();
+
+    let make_run = |hex: &str| {
+        let input = database::queries::ci_runs::CreateRunInput {
+            project_id: project.id,
+            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+            head_sha: hex.repeat(40).parse().unwrap(),
+            actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+            jobs: vec![job_spec("check", database::types::JobKind::NixBuild, vec![], 1).unwrap()],
+        };
+        async move {
+            let database::queries::ci_runs::CreateRunOutcome::Created(created) = pool
+                .write(async |connection| {
+                    database::queries::ci_runs::create_run(connection, &input).await
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("expected Created");
+            };
+            created
+        }
+    };
+
+    let run1 = make_run("1").await;
+    let first = lease_ready_job(pool, flaky.id, ttl).await?;
+    assert_eq!(first.job.id, run1.jobs[0].id);
+    setup.advance(std::time::Duration::from_secs(31));
+    let expired = pool
+        .write(async |connection| {
+            database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+        })
+        .await?;
+    assert_eq!(expired.total(), 1);
+
+    assert!(
+        next_lease(pool, flaky.id).await?.is_none(),
+        "non-fallback worker must not take retry while matching fallback worker is online"
+    );
+    let fallback_lease = lease_ready_job(pool, reliable.id, ttl).await?;
+    assert_eq!(fallback_lease.job.id, run1.jobs[0].id);
+    assert_eq!(fallback_lease.worker_name, reliable.name);
+
+    setup.advance(std::time::Duration::from_secs(31));
+    pool.write(async |connection| {
+        database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+    })
+    .await?;
+
+    let paused = pool
+        .write(async |connection| {
+            database::queries::ci_workers::update_worker(
+                connection,
+                reliable.id,
+                &database::queries::ci_workers::WorkerUpdate {
+                    paused: Some(true),
+                    max_concurrency: None,
+                    labels: None,
+                    drain: None,
+                    fallback: None,
+                },
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(paused, database::queries::ci_workers::UpdateWorkerOutcome::Updated(_)));
+    let taken_while_paused = lease_ready_job(pool, flaky.id, ttl).await?;
+    assert_eq!(taken_while_paused.job.id, run1.jobs[0].id);
+
+    let resumed = pool
+        .write(async |connection| {
+            database::queries::ci_workers::update_worker(
+                connection,
+                reliable.id,
+                &database::queries::ci_workers::WorkerUpdate {
+                    paused: Some(false),
+                    max_concurrency: None,
+                    labels: None,
+                    drain: None,
+                    fallback: None,
+                },
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(resumed, database::queries::ci_workers::UpdateWorkerOutcome::Updated(_)));
+    let run2 = make_run("2").await;
+    let leased2 = lease_ready_job(pool, flaky.id, ttl).await?;
+    assert_eq!(leased2.job.id, run2.jobs[0].id);
+    setup.advance(std::time::Duration::from_secs(40));
+    let offline = pool
+        .write(async |connection| {
+            database::queries::ci_workers::mark_stale_workers_offline(
+                connection,
+                database::queries::ci_workers::WORKER_OFFLINE_AFTER_DEFAULT,
+                batch,
+            )
+            .await
+        })
+        .await?;
+    assert!(offline >= 1);
+    pool.write(async |connection| {
+        database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+    })
+    .await?;
+    let hb = pool
+        .write(async |connection| {
+            database::queries::ci_workers::heartbeat(
+                connection,
+                flaky.id,
+                flaky.hardware,
+                flaky.capabilities,
+                true,
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(hb, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
+    let taken_while_offline = lease_ready_job(pool, flaky.id, ttl).await?;
+    assert_eq!(taken_while_offline.job.id, run2.jobs[0].id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_run_jobs_are_not_requeued_and_batch_jobs_keep_current_behaviour()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "batch-and-ci", vec!["nix".into()], 4).await?;
+    let fuzz_caps = worker.capabilities.with_fuzz(true);
+    let hb = pool
+        .write(async |connection| {
+            database::queries::ci_workers::heartbeat(
+                connection,
+                worker.id,
+                worker.hardware,
+                fuzz_caps,
+                true,
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(hb, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
+    let (fallback, _) = pair_named_worker(pool, "fallback-box", vec!["nix".into()], 2).await?;
+    set_worker_fallback(pool, fallback.id, true).await?;
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+    let batch = std::num::NonZeroU16::new(32).unwrap();
+
+    let ci_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: "d".repeat(40).parse()?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs: vec![job_spec("check", database::types::JobKind::NixBuild, vec![], 1)?],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(ci_run) = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &ci_input).await
+        })
+        .await?
+    else {
+        panic!("expected Created");
+    };
+    let leased_ci = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(leased_ci.job.id, ci_run.jobs[0].id);
+
+    let cancelled = pool
+        .write(async |connection| {
+            database::queries::ci_runs::cancel_run(
+                connection,
+                ci_run.run.id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(cancelled, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+
+    setup.advance(std::time::Duration::from_secs(31));
+    let expired = pool
+        .write(async |connection| {
+            database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+        })
+        .await?;
+    assert_eq!(expired.total(), 0);
+    let after_cancel = read_run(pool, ci_run.run.id).await?;
+    assert_eq!(after_cancel.jobs[0].lifecycle.state(), database::types::JobState::Cancelled);
+    assert!(next_lease(pool, fallback.id).await?.is_none());
+
+    let batch_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: "e".repeat(40).parse()?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs: vec![
+            job_spec("fuzz-one", database::types::JobKind::Fuzz, vec![], 1)?,
+            job_spec("mutate-one", database::types::JobKind::Mutation, vec![], 1)?,
+        ],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(batch_run) = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &batch_input).await
+        })
+        .await?
+    else {
+        panic!("expected Created");
+    };
+    for expected in &batch_run.jobs {
+        let leased = lease_ready_job(pool, worker.id, ttl).await?;
+        assert_eq!(leased.job.id, expected.id);
+        setup.advance(std::time::Duration::from_secs(31));
+        let expired = pool
+            .write(async |connection| {
+                database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+            })
+            .await?;
+        assert_eq!(expired.total(), 1);
+        assert_eq!(expired.terminated.len(), 1);
+        assert_eq!(expired.terminated[0].state, database::types::TerminalJobState::WorkerLost);
+    }
+    let finished_batch = read_run(pool, batch_run.run.id).await?;
+    for job in &finished_batch.jobs {
+        assert_eq!(job.lifecycle.state(), database::types::JobState::WorkerLost);
+        assert!(job.lost_on_workers.is_none());
+        let database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } =
+            &job.lifecycle
+        else {
+            panic!("expected WorkerLost");
+        };
+        assert!(summary_markdown.is_none());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn lost_lease_preserves_delayed_retry_budget_and_non_matching_fallback_does_not_block()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) =
+        pair_named_worker(pool, "general-box", vec!["nix".into(), "gpu".into()], 2).await?;
+    let (other_fallback, _) =
+        pair_named_worker(pool, "no-gpu-fallback", vec!["nix".into()], 2).await?;
+    set_worker_fallback(pool, other_fallback.id, true).await?;
+    let (deploy_fallback, _) = pair_named_worker(
+        pool,
+        "deploy-fallback",
+        vec!["nix".into(), "gpu".into(), "deploy".into()],
+        2,
+    )
+    .await?;
+    set_worker_fallback(pool, deploy_fallback.id, true).await?;
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+    let batch = std::num::NonZeroU16::new(32).unwrap();
+
+    let mut step = ci_step("flaky", vec![], 2, serde_json::json!({ "retries": 1 }))?;
+    step.required_labels = database::types::ci::Labels::parse(vec!["nix".into(), "gpu".into()])?;
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: "f".repeat(40).parse()?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs: vec![step],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await?
+    else {
+        panic!("expected Created");
+    };
+    let job_id = created.jobs[0].id;
+
+    let first = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(first.job.id, job_id);
+    setup.advance(std::time::Duration::from_secs(31));
+    pool.write(async |connection| {
+        database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+    })
+    .await?;
+
+    let second = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(second.job.id, job_id);
+    assert_eq!(*second.job.attempt, 2);
+    assert_eq!(second.job.max_attempts.get(), 3);
+
+    let failed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                job_id,
+                second.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(failed, database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }));
+
+    setup.advance(std::time::Duration::from_secs(59));
+    assert!(next_lease(pool, worker.id).await?.is_none());
+    setup.advance(std::time::Duration::from_secs(1));
+    let third = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(third.job.id, job_id);
+    assert_eq!(*third.job.attempt, 3);
+
+    let final_fail = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                job_id,
+                third.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(
+        final_fail,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { ref job, .. }
+            if job.lifecycle.state() == database::types::JobState::Failed
+    ));
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let err = client
+        .execute(
+            "UPDATE jobs SET lost_on_workers = ARRAY['a', 'b', 'c'] WHERE id = $1",
+            &[&*job_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_db_error().and_then(|e| e.constraint()), Some("jobs_lost_on_workers"));
     Ok(())
 }

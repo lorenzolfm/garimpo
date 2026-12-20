@@ -1308,7 +1308,7 @@ pub fn check_run_output_header(
             (title, summary)
         },
         database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } => {
-            if summary_markdown.is_some() {
+            if summary_markdown.is_some() && !context.job.ended_by_lost_lease() {
                 let title = match mode {
                     database::types::ProjectMode::Gate => {
                         format!("{name}: infrastructure failure")
@@ -1336,7 +1336,7 @@ pub fn check_run_output_header(
                 };
                 let summary = format_terminal_summary(
                     mode,
-                    None,
+                    summary_markdown.as_ref(),
                     || format!("Run #{run_id} lost its worker lease on `{ref_name}`."),
                     || {
                         format!(
@@ -3655,6 +3655,7 @@ mod tests {
                     spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
                     attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
                     max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+                    lost_on_workers: None,
                     github_check_run_id: None,
                     lifecycle,
                     created_at: now,
@@ -3791,6 +3792,33 @@ mod tests {
                 "shadow summary: {shadow_summary}"
             );
         }
+
+        let lost_workers = database::types::ci::LostWorkers::parse(vec![
+            "desktop".to_owned(),
+            "homelab-2".to_owned(),
+            "homelab-2".to_owned(),
+        ])
+        .unwrap();
+        let lost_summary = database::types::SummaryMarkdown::try_from(
+            database::queries::ci_runs::lost_lease_summary_text(&lost_workers),
+        )
+        .unwrap();
+        let mut lost_ctx = make_context(
+            database::types::ProjectMode::Gate,
+            database::queries::ci_runs::JobLifecycle::WorkerLost {
+                worker_id,
+                lease_id,
+                started_at: Some(now),
+                finished_at: now + time::Duration::seconds(5),
+                summary_markdown: Some(lost_summary),
+            },
+        );
+        lost_ctx.job.lost_on_workers = Some(lost_workers);
+        let (lost_title, lost_text) =
+            crate::github::check_run_output_header("https://ci.example", &lost_ctx);
+        assert!(lost_title.ends_with(": worker lost"), "lost title: {lost_title}");
+        assert!(lost_text.contains("desktop"), "{lost_text}");
+        assert!(lost_text.contains("homelab-2"), "{lost_text}");
 
         for (mode, title) in [
             (database::types::ProjectMode::Gate, ": waiting for a deploy worker"),
@@ -3967,6 +3995,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            lost_on_workers: None,
             github_check_run_id: None,
             created_at: now,
             updated_at: now,
@@ -4128,6 +4157,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            lost_on_workers: None,
             github_check_run_id: None,
             created_at: now,
             updated_at: now,

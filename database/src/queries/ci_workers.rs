@@ -154,6 +154,7 @@ pub struct Worker {
     pub labels: crate::types::ci::Labels,
     pub max_concurrency: crate::types::ci::MaxConcurrency,
     pub blocked_ci_slots: Option<BlockedCiSlots>,
+    pub fallback: bool,
     pub created_at: time::OffsetDateTime,
     pub last_heartbeat_at: time::OffsetDateTime,
 }
@@ -184,6 +185,7 @@ struct WorkerRow {
     blocked_ci_slots_by: Option<crate::types::JobName>,
     paused: bool,
     accepting_work: bool,
+    fallback: Option<crate::types::Tautology>,
     created_at: time::OffsetDateTime,
     last_heartbeat_at: time::OffsetDateTime,
     revoked_at: Option<time::OffsetDateTime>,
@@ -211,6 +213,7 @@ impl Worker {
             blocked_ci_slots_by,
             paused,
             accepting_work,
+            fallback,
             created_at,
             last_heartbeat_at,
             revoked_at,
@@ -234,7 +237,9 @@ impl Worker {
             (crate::types::WorkerStatus::Draining, false, None) => {
                 WorkerLifecycle::Draining { paused }
             },
-            (crate::types::WorkerStatus::Revoked, false, Some(revoked_at)) => {
+            (crate::types::WorkerStatus::Revoked, false, Some(revoked_at))
+                if fallback.is_none() =>
+            {
                 WorkerLifecycle::Revoked { paused, revoked_at }
             },
             _ => {
@@ -272,6 +277,7 @@ impl Worker {
             labels,
             max_concurrency,
             blocked_ci_slots,
+            fallback: fallback.is_some(),
             created_at,
             last_heartbeat_at,
         })
@@ -431,6 +437,7 @@ pub async fn pair_worker(
             crate::schema::workers::blocked_ci_slots_by.eq(None::<crate::types::JobName>),
             crate::schema::workers::paused.eq(false),
             crate::schema::workers::accepting_work.eq(input.accepting_work),
+            crate::schema::workers::fallback.eq(None::<crate::types::Tautology>),
             crate::schema::workers::created_at.eq(now),
             crate::schema::workers::last_heartbeat_at.eq(now),
             crate::schema::workers::revoked_at.eq(None::<time::OffsetDateTime>),
@@ -579,6 +586,7 @@ pub struct WorkerUpdate {
     pub max_concurrency: Option<crate::types::ci::MaxConcurrency>,
     pub labels: Option<crate::types::ci::Labels>,
     pub drain: Option<bool>,
+    pub fallback: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -610,6 +618,8 @@ pub async fn update_worker(
     let next_paused = patch.paused.unwrap_or_else(|| current.lifecycle.paused());
     let next_max_concurrency = patch.max_concurrency.unwrap_or(current.max_concurrency);
     let next_labels = patch.labels.as_ref().unwrap_or(&current.labels);
+    let next_fallback =
+        patch.fallback.unwrap_or(current.fallback).then_some(crate::types::Tautology);
     let now = connection.now();
     let (next_status, next_accepting) = match (current.lifecycle, patch.drain) {
         (_, Some(true)) => (crate::types::WorkerStatus::Draining, false),
@@ -642,6 +652,7 @@ pub async fn update_worker(
         crate::schema::workers::blocked_ci_slots.eq(next_blocked_count),
         crate::schema::workers::blocked_ci_slots_by.eq(next_blocked_by),
         crate::schema::workers::labels.eq(next_labels),
+        crate::schema::workers::fallback.eq(next_fallback),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
@@ -742,6 +753,7 @@ pub async fn revoke_worker_detailed(
         crate::schema::workers::accepting_work.eq(false),
         crate::schema::workers::blocked_ci_slots.eq(None::<crate::types::PositiveSmallint>),
         crate::schema::workers::blocked_ci_slots_by.eq(None::<crate::types::JobName>),
+        crate::schema::workers::fallback.eq(None::<crate::types::Tautology>),
         crate::schema::workers::revoked_at.eq(Some(now.get())),
     ))
     .returning(WorkerRow::as_select())

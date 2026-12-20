@@ -2915,6 +2915,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             max_concurrency,
             labels,
             drain: request.drain,
+            fallback: None,
         };
         match features::ci_workers::update_worker(&self.state.database, worker_id, &patch)
             .await
@@ -5495,6 +5496,7 @@ mod tests {
             },
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            lost_on_workers: None,
             github_check_run_id: None,
             created_at: now,
             updated_at: finished_at,
