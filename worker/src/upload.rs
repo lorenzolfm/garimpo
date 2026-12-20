@@ -76,6 +76,7 @@ impl Stream {
 
 #[derive(Debug, PartialEq, Eq)]
 struct Chunk {
+    received_at: std::time::SystemTime,
     stream: Stream,
     data: Vec<u8>,
     offset: u64,
@@ -110,10 +111,16 @@ pub struct Pending {
 }
 
 impl Pending {
-    pub fn push(&mut self, stream: Stream, mut bytes: &[u8]) {
+    pub fn push(&mut self, stream: Stream, mut bytes: &[u8], received_at: std::time::SystemTime) {
         while !bytes.is_empty() {
             let room = match self.chunks.back() {
-                Some(last) if last.stream == stream && self.lost == 0 => {
+                Some(last)
+                    if last.stream == stream
+                        && self.lost == 0
+                        && received_at
+                            .duration_since(last.received_at)
+                            .is_ok_and(|age| age < FLUSH_EVERY) =>
+                {
                     CHUNK_BYTES_MAX - last.data.len()
                 },
                 _ => 0,
@@ -123,6 +130,7 @@ impl Pending {
             match self.chunks.back_mut() {
                 Some(last) if room > 0 => last.data.extend_from_slice(head),
                 _ => self.chunks.push_back(Chunk {
+                    received_at,
                     stream,
                     data: head.to_vec(),
                     offset: self.next_offset,
@@ -153,9 +161,14 @@ impl Pending {
             && self.chunks.len() + bytes.div_ceil(CHUNK_BYTES_MAX) < BUFFER_CHUNKS_MAX / divisor
     }
 
-    fn push_or_lose(&mut self, stream: Stream, bytes: &[u8]) -> u64 {
+    fn push_or_lose(
+        &mut self,
+        stream: Stream,
+        bytes: &[u8],
+        received_at: std::time::SystemTime,
+    ) -> u64 {
         if self.has_room(bytes.len()) {
-            self.push(stream, bytes);
+            self.push(stream, bytes, received_at);
             return 0;
         }
         let lost = length(bytes.len());
@@ -189,9 +202,17 @@ impl Pending {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "log receipt happens on the worker before any server transaction"
+)]
+pub(crate) fn receipt_time() -> std::time::SystemTime {
+    std::time::SystemTime::now()
+}
+
 #[derive(Clone)]
 pub struct Sender {
-    queue: tokio::sync::mpsc::Sender<(Stream, Vec<u8>)>,
+    queue: tokio::sync::mpsc::Sender<(Stream, Vec<u8>, std::time::SystemTime)>,
     masker: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::secrets::SecretMasker>>>,
 }
 
@@ -209,10 +230,14 @@ impl Sender {
     }
 
     pub async fn send(&self, stream: Stream, bytes: Vec<u8>) {
+        self.send_at(stream, bytes, receipt_time()).await;
+    }
+
+    pub(crate) async fn send_at(&self, stream: Stream, bytes: Vec<u8>, at: std::time::SystemTime) {
         if bytes.is_empty() {
             return;
         }
-        if self.queue.send((stream, bytes)).await.is_err() {
+        if self.queue.send((stream, bytes, at)).await.is_err() {
             tracing::warn!("the log upload ended before the job's output did");
         }
     }
@@ -239,7 +264,7 @@ pub struct Uploaded {
     pub duration: Option<std::time::Duration>,
 }
 
-pub type Receiver = tokio::sync::mpsc::Receiver<(Stream, Vec<u8>)>;
+pub type Receiver = tokio::sync::mpsc::Receiver<(Stream, Vec<u8>, std::time::SystemTime)>;
 
 pub type Requests = Vec<crate::proto::StreamLogsRequest>;
 
@@ -284,8 +309,8 @@ impl Intake {
                 biased;
                 output = &mut done => return output,
                 piece = self.receiver.recv(), if self.open => match piece {
-                    Some((stream, bytes)) => {
-                        let lost = self.pending.push_or_lose(stream, &bytes);
+                    Some((stream, bytes, received_at)) => {
+                        let lost = self.pending.push_or_lose(stream, &bytes, received_at);
                         self.dropped_bytes = self.dropped_bytes.saturating_add(lost);
                     },
                     None => self.open = false,
@@ -319,13 +344,15 @@ struct Upload<S> {
 
 impl<S: AsyncFnMut(Requests, std::time::Duration) -> Answer> Upload<S> {
     fn requests(&self, batch: &[Chunk]) -> Requests {
-        let request = |stream: Stream, data, position| crate::proto::StreamLogsRequest {
-            job_id: self.job_id,
-            lease_id: self.lease_id,
-            stream: Some(stream.input()),
-            data,
-            position,
-        };
+        let request =
+            |stream: Stream, data, position, received_at| crate::proto::StreamLogsRequest {
+                job_id: self.job_id,
+                lease_id: self.lease_id,
+                stream: Some(stream.input()),
+                data,
+                position,
+                received_at,
+            };
         let mut requests = Vec::with_capacity(batch.len());
         for chunk in batch {
             let position = match self.delivery {
@@ -339,12 +366,17 @@ impl<S: AsyncFnMut(Requests, std::time::Duration) -> Answer> Upload<S> {
                             "[garimpo-worker] {} bytes of log were lost to a failed upload\n",
                             chunk.lost_before
                         );
-                        requests.push(request(Stream::System, line.into_bytes(), None));
+                        requests.push(request(Stream::System, line.into_bytes(), None, None));
                     }
                     None
                 },
             };
-            requests.push(request(chunk.stream, chunk.data.clone(), position));
+            requests.push(request(
+                chunk.stream,
+                chunk.data.clone(),
+                position,
+                Some(chunk.received_at.into()),
+            ));
         }
         requests
     }
@@ -449,8 +481,8 @@ pub async fn pump(
     while intake.open {
         tokio::select! {
             piece = intake.receiver.recv() => {
-                if let Some((stream, bytes)) = piece {
-                    intake.pending.push(stream, &bytes);
+                if let Some((stream, bytes, received_at)) = piece {
+                    intake.pending.push(stream, &bytes, received_at);
                 } else {
                     intake.open = false;
                 }
@@ -493,10 +525,10 @@ mod tests {
     #[test]
     fn merges_a_stream_into_its_last_chunk_and_splits_at_the_chunk_cap() {
         let mut pending = crate::upload::Pending::default();
-        pending.push(crate::upload::Stream::Stdout, b"ab");
-        pending.push(crate::upload::Stream::Stdout, b"cd");
-        pending.push(crate::upload::Stream::Stderr, b"e");
-        pending.push(crate::upload::Stream::Stdout, b"f");
+        pending.push(crate::upload::Stream::Stdout, b"ab", std::time::UNIX_EPOCH);
+        pending.push(crate::upload::Stream::Stdout, b"cd", std::time::UNIX_EPOCH);
+        pending.push(crate::upload::Stream::Stderr, b"e", std::time::UNIX_EPOCH);
+        pending.push(crate::upload::Stream::Stdout, b"f", std::time::UNIX_EPOCH);
         assert_eq!(pending.bytes(), 6);
         assert_eq!(
             chunks(pending.take()),
@@ -509,8 +541,8 @@ mod tests {
         assert_eq!(pending.bytes(), 0);
 
         let big = vec![7_u8; crate::upload::CHUNK_BYTES_MAX * 2 + 10];
-        pending.push(crate::upload::Stream::Stdout, b"x");
-        pending.push(crate::upload::Stream::Stdout, &big);
+        pending.push(crate::upload::Stream::Stdout, b"x", std::time::UNIX_EPOCH);
+        pending.push(crate::upload::Stream::Stdout, &big, std::time::UNIX_EPOCH);
         let chunks = chunks(pending.take());
         let sizes: Vec<usize> = chunks.iter().map(|(_, data)| data.len()).collect();
         assert_eq!(sizes, [crate::upload::CHUNK_BYTES_MAX, crate::upload::CHUNK_BYTES_MAX, 11]);
@@ -521,23 +553,27 @@ mod tests {
     #[test]
     fn is_full_at_the_flush_bytes() {
         let mut pending = crate::upload::Pending::default();
-        pending.push(crate::upload::Stream::Stdout, &vec![0_u8; crate::upload::FLUSH_BYTES - 1]);
+        pending.push(
+            crate::upload::Stream::Stdout,
+            &vec![0_u8; crate::upload::FLUSH_BYTES - 1],
+            std::time::UNIX_EPOCH,
+        );
         assert!(!pending.is_full());
-        pending.push(crate::upload::Stream::Stderr, b"z");
+        pending.push(crate::upload::Stream::Stderr, b"z", std::time::UNIX_EPOCH);
         assert!(pending.is_full());
     }
 
     #[test]
     fn a_batch_given_up_is_lost_before_the_next_chunk_with_all_it_had_lost() {
         let mut pending = crate::upload::Pending::default();
-        pending.push(crate::upload::Stream::Stdout, b"first");
+        pending.push(crate::upload::Stream::Stdout, b"first", std::time::UNIX_EPOCH);
         let first = pending.take().unwrap();
         pending.give_up(&first);
-        pending.push(crate::upload::Stream::Stdout, b"second");
+        pending.push(crate::upload::Stream::Stdout, b"second", std::time::UNIX_EPOCH);
         let second = pending.take().unwrap();
         assert_eq!((second[0].offset, second[0].lost_before), (5, 5));
 
-        pending.push(crate::upload::Stream::Stdout, b"third");
+        pending.push(crate::upload::Stream::Stdout, b"third", std::time::UNIX_EPOCH);
         pending.give_up(&second);
         let third = pending.take().unwrap();
         assert_eq!((third[0].offset, third[0].lost_before), (11, 11));

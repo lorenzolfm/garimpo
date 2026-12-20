@@ -4968,6 +4968,7 @@ async fn reconcile_run_state_locked(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobLogChunk {
+    pub received_at: Option<time::OffsetDateTime>,
     pub job_id: crate::types::JobId,
     pub seq: crate::types::NonNegativeBigint,
     pub stream: crate::types::JobLogStream,
@@ -4979,6 +4980,7 @@ pub struct JobLogChunk {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
 struct JobLogChunkRow {
+    received_at: Option<time::OffsetDateTime>,
     job_id: crate::types::JobId,
     seq: crate::types::NonNegativeBigint,
     stream: crate::types::JobLogStream,
@@ -4990,6 +4992,7 @@ struct JobLogChunkRow {
 impl From<JobLogChunkRow> for JobLogChunk {
     fn from(row: JobLogChunkRow) -> Self {
         Self {
+            received_at: row.received_at,
             job_id: row.job_id,
             seq: row.seq,
             stream: row.stream,
@@ -5072,6 +5075,7 @@ impl LogPosition {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogChunkInput {
+    pub received_at: Option<time::OffsetDateTime>,
     pub stream: crate::types::JobLogStream,
     pub data: crate::types::ci::JobLogChunkData,
     pub position: Option<LogPosition>,
@@ -5100,6 +5104,7 @@ pub enum AppendLogChunksOutcome {
 }
 
 struct NewLogChunk<'a> {
+    received_at: Option<time::OffsetDateTime>,
     stream: crate::types::JobLogStream,
     data: std::borrow::Cow<'a, crate::types::ci::JobLogChunkData>,
     lease_offset: Option<crate::types::NonNegativeBigint>,
@@ -5253,11 +5258,13 @@ pub async fn append_log_chunks(
             break;
         }
         new_chunks.extend(notice.map(|data| NewLogChunk {
+            received_at: None,
             stream: crate::types::JobLogStream::System,
             data: std::borrow::Cow::Owned(data),
             lease_offset: None,
         }));
         new_chunks.push(NewLogChunk {
+            received_at: chunk.received_at,
             stream: chunk.stream,
             data: std::borrow::Cow::Borrowed(&chunk.data),
             lease_offset: chunk.position.map(|position| position.offset),
@@ -5281,6 +5288,7 @@ pub async fn append_log_chunks(
             crate::schema::job_log_chunks::data.eq(chunk.data.as_ref()),
             crate::schema::job_log_chunks::byte_offset.eq(byte_offset),
             crate::schema::job_log_chunks::created_at.eq(now),
+            crate::schema::job_log_chunks::received_at.eq(chunk.received_at),
             crate::schema::job_log_chunks::lease_id.eq(chunk.lease_offset.map(|_| lease_id)),
             crate::schema::job_log_chunks::lease_offset.eq(chunk.lease_offset),
         ));

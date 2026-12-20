@@ -275,11 +275,12 @@ async fn execute_logs(
         .map_err(|status| CliError::Rpc { rpc: "StreamJobLogs", status })?
         .into_inner();
 
+    let mut output = crate::output::LogOutput::new(args.timestamps);
     while let Some(event) =
         stream.message().await.map_err(|status| CliError::Rpc { rpc: "StreamJobLogs", status })?
     {
         if let Some(chunk) = event.chunk.as_ref() {
-            crate::output::write_log_chunk(stdout, stderr, chunk, json)?;
+            output.write_chunk(stdout, stderr, chunk, json)?;
         }
     }
 

@@ -318,6 +318,7 @@ message JobLogChunk {
   bytes data = 4;
   uint32 byte_offset = 5;
   google.protobuf.Timestamp created_at = 6;
+  optional google.protobuf.Timestamp received_at = 7;
 }
 
 message InsightMetricInput {

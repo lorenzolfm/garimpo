@@ -7,8 +7,9 @@ import {
 } from "$lib/ansi";
 import { streamBadge, type LogChunkView, type LogStreamBadge, type LogStreamName } from "$lib/runs";
 
-export type LogSegment = { stream: LogStreamName; text: string };
+export type LogSegment = { receivedAt?: string; stream: LogStreamName; text: string };
 export type LogLine = {
+  readonly receivedAt?: string;
   readonly number: number;
   readonly stream: LogStreamName;
   readonly text: string;
@@ -43,7 +44,7 @@ export type MutableLogGroup = {
 export type StreamStyles = ReadonlyMap<LogStreamName, AnsiStyle>;
 export type LogLineFragment = { readonly jobId: string; readonly line: number };
 export type JobLog = { segments: LogSegment[]; bytes: number };
-export type DecodedChunk = { jobId: string; stream: LogStreamName; text: string; bytes: number };
+export type DecodedChunk = LogSegment & { jobId: string; bytes: number };
 
 export const SEGMENT_TEXT_MAX = 16_384;
 
@@ -95,7 +96,13 @@ export class LogChunkDecoder {
     } else {
       this.#pendingEscapes.delete(key);
     }
-    return { jobId: chunk.jobId, stream: chunk.stream, text: sanitized.text, bytes: bytes.length };
+    return {
+      ...(chunk.receivedAt && { receivedAt: chunk.receivedAt }),
+      jobId: chunk.jobId,
+      stream: chunk.stream,
+      text: sanitized.text,
+      bytes: bytes.length,
+    };
   }
 
   clear() {
@@ -135,15 +142,21 @@ export function appendSegment(
   stream: LogStreamName,
   text: string,
   max: number = SEGMENT_TEXT_MAX,
+  receivedAt?: string,
 ) {
   if (text === "") {
     return;
   }
   const last = segments.at(-1);
-  if (last !== undefined && last.stream === stream && last.text.length < max) {
+  if (
+    last !== undefined &&
+    last.stream === stream &&
+    last.receivedAt === receivedAt &&
+    last.text.length < max
+  ) {
     last.text += text;
   } else {
-    segments.push({ stream, text });
+    segments.push(receivedAt ? { stream, text, receivedAt } : { stream, text });
   }
 }
 
@@ -202,7 +215,7 @@ export function groupByJob(chunks: DecodedChunk[]): Map<string, JobLog> {
       log = { segments: [], bytes: 0 };
       grouped.set(chunk.jobId, log);
     }
-    appendSegment(log.segments, chunk.stream, chunk.text, Infinity);
+    appendSegment(log.segments, chunk.stream, chunk.text, Infinity, chunk.receivedAt);
     log.bytes += chunk.bytes;
   }
   return grouped;
@@ -225,6 +238,7 @@ export function appendLogLines(
   stream: LogStreamName,
   text: string,
   lineOffset = 0,
+  receivedAt?: string,
 ): void {
   if (text === "") {
     return;
@@ -239,7 +253,9 @@ export function appendLogLines(
     const index = continues ? lines.length - 1 : lines.length;
     const combined = continues ? last.text + rawPart : rawPart;
     const lineText = hasNewline ? stripTrailingCarriageReturn(combined) : combined;
+    const at = continues ? last.receivedAt : receivedAt;
     lines[index] = {
+      ...(at && { receivedAt: at }),
       number: lineOffset + index + 1,
       stream,
       text: lineText,
@@ -257,9 +273,16 @@ export function appendLogLines(
 export function indexLogLines(segments: readonly LogSegment[], lineOffset = 0): LogLine[] {
   const lines: LogLine[] = [];
   for (const segment of segments) {
-    appendLogLines(lines, segment.stream, segment.text, lineOffset);
+    appendLogLines(lines, segment.stream, segment.text, lineOffset, segment.receivedAt);
   }
   return lines;
+}
+
+export function logTimeLabel(receivedAt: string, startedAt: string | null): string {
+  const utc = receivedAt.slice(11, 23) + "Z";
+  if (startedAt === null) return utc;
+  const elapsed = Date.parse(receivedAt) - Date.parse(startedAt);
+  return elapsed < 0 ? utc : `${utc} +${(elapsed / 1000).toFixed(3)}s`;
 }
 
 export function findFirstErrorLine(lines: readonly LogLine[]): LogLine | null {

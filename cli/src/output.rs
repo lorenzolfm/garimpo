@@ -243,6 +243,8 @@ struct LogChunkJson<'a> {
     stream: &'static str,
     byte_offset: u32,
     created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    received_at: Option<String>,
     data: std::borrow::Cow<'a, str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     data_bytes: Option<&'a [u8]>,
@@ -374,46 +376,79 @@ pub fn write_watch_event(
     out.flush()
 }
 
-pub fn write_log_chunk(
-    stdout: &mut dyn std::io::Write,
-    stderr: &mut dyn std::io::Write,
-    chunk: &crate::proto::JobLogChunk,
-    json: bool,
-) -> std::io::Result<()> {
-    if json {
-        let data = String::from_utf8_lossy(&chunk.data);
-        let payload = LogChunkJson {
-            job_id: chunk.job_id,
-            seq: chunk.seq,
-            stream: log_stream_label(chunk.stream),
-            byte_offset: chunk.byte_offset,
-            created_at: format_timestamp(chunk.created_at.as_ref()),
-            data_bytes: matches!(data, std::borrow::Cow::Owned(_)).then_some(&chunk.data),
-            data,
-        };
-        return write_json_line(stdout, &payload);
+pub struct LogOutput {
+    timestamps: bool,
+    partial_stream: Option<i32>,
+}
+
+impl LogOutput {
+    #[must_use]
+    pub const fn new(timestamps: bool) -> Self {
+        Self { timestamps, partial_stream: None }
     }
 
-    match crate::proto::JobLogStream::try_from(chunk.stream) {
-        Ok(crate::proto::JobLogStream::Stderr) => {
-            stderr.write_all(&chunk.data)?;
-            stderr.flush()
-        },
-        Ok(crate::proto::JobLogStream::System) => {
-            if !chunk.data.is_empty() {
-                stderr.write_all(b"[system] ")?;
-                stderr.write_all(&chunk.data)?;
-                if !chunk.data.ends_with(b"\n") {
-                    stderr.write_all(b"\n")?;
+    pub fn write_chunk(
+        &mut self,
+        stdout: &mut dyn std::io::Write,
+        stderr: &mut dyn std::io::Write,
+        chunk: &crate::proto::JobLogChunk,
+        json: bool,
+    ) -> std::io::Result<()> {
+        let received_at =
+            if self.timestamps { format_timestamp(chunk.received_at.as_ref()) } else { None };
+        if json {
+            let data = String::from_utf8_lossy(&chunk.data);
+            let payload = LogChunkJson {
+                job_id: chunk.job_id,
+                seq: chunk.seq,
+                stream: log_stream_label(chunk.stream),
+                byte_offset: chunk.byte_offset,
+                created_at: format_timestamp(chunk.created_at.as_ref()),
+                received_at,
+                data_bytes: matches!(data, std::borrow::Cow::Owned(_)).then_some(&chunk.data),
+                data,
+            };
+            return write_json_line(stdout, &payload);
+        }
+
+        match chunk.stream() {
+            crate::proto::JobLogStream::Stderr | crate::proto::JobLogStream::System => {
+                self.write_text(stderr, chunk, received_at.as_deref())
+            },
+            _ => self.write_text(stdout, chunk, received_at.as_deref()),
+        }
+    }
+
+    fn write_text(
+        &mut self,
+        out: &mut dyn std::io::Write,
+        chunk: &crate::proto::JobLogChunk,
+        received_at: Option<&str>,
+    ) -> std::io::Result<()> {
+        let system = chunk.stream() == crate::proto::JobLogStream::System;
+        if let Some(at) = received_at {
+            for part in chunk.data.split_inclusive(|byte| *byte == b'\n') {
+                if self.partial_stream != Some(chunk.stream) {
+                    write!(out, "[{at}] ")?;
+                    if system {
+                        out.write_all(b"[system] ")?;
+                    }
                 }
+                out.write_all(part)?;
+                self.partial_stream = (!part.ends_with(b"\n")).then_some(chunk.stream);
             }
-            stderr.flush()
-        },
-        Ok(crate::proto::JobLogStream::Stdout | crate::proto::JobLogStream::Unspecified)
-        | Err(_) => {
-            stdout.write_all(&chunk.data)?;
-            stdout.flush()
-        },
+        } else {
+            if system && !chunk.data.is_empty() {
+                out.write_all(b"[system] ")?;
+            }
+            out.write_all(&chunk.data)?;
+            self.partial_stream = (!chunk.data.ends_with(b"\n")).then_some(chunk.stream);
+        }
+        if system && !chunk.data.is_empty() && !chunk.data.ends_with(b"\n") {
+            out.write_all(b"\n")?;
+            self.partial_stream = None;
+        }
+        out.flush()
     }
 }
 
@@ -531,11 +566,32 @@ fn write_jobs_table(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn log_times_prefix_each_line_once_across_chunks() {
+        let mut writer = super::LogOutput::new(true);
+        let mut out = Vec::new();
+        for (seconds, data) in [(0, "first"), (2, " line\nsecond\nthird\n")] {
+            let chunk = crate::proto::JobLogChunk {
+                received_at: Some(prost_types::Timestamp { seconds, nanos: 0 }),
+                data: data.as_bytes().to_vec(),
+                ..Default::default()
+            };
+            writer.write_chunk(&mut out, &mut Vec::new(), &chunk, false).unwrap();
+        }
+        assert_eq!(
+            out,
+            b"[1970-01-01T00:00:00Z] first line\n\
+            [1970-01-01T00:00:02Z] second\n[1970-01-01T00:00:02Z] third\n"
+        );
+    }
+
+    #[test]
     fn json_preserves_the_bytes_of_split_utf8_sequences() {
         for data in [vec![0xe2], vec![0x82, 0xac], b"hello".to_vec()] {
             let chunk = crate::proto::JobLogChunk { data, ..Default::default() };
             let mut output = Vec::new();
-            super::write_log_chunk(&mut output, &mut Vec::new(), &chunk, true).unwrap();
+            super::LogOutput::new(false)
+                .write_chunk(&mut output, &mut Vec::new(), &chunk, true)
+                .unwrap();
             let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
             if chunk.data == b"hello" {
                 assert!(json.get("data_bytes").is_none());

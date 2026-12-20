@@ -251,6 +251,10 @@ impl SecretMasker {
 
     #[must_use]
     pub fn mask_bytes(&self, input: &[u8]) -> Vec<u8> {
+        self.mask_tracking(input, |_, _| {})
+    }
+
+    fn mask_tracking(&self, input: &[u8], mut replaced: impl FnMut(usize, usize)) -> Vec<u8> {
         let MaskerEngine::Active { automaton, .. } = &self.engine else {
             return input.to_vec();
         };
@@ -260,6 +264,7 @@ impl SecretMasker {
             assert!(mat.start() >= cursor);
             assert!(mat.end() <= input.len());
             output.extend_from_slice(&input[cursor..mat.start()]);
+            replaced(output.len(), mat.len());
             output.extend_from_slice(REDACTED_BYTES);
             cursor = mat.end();
         }
@@ -414,6 +419,14 @@ impl StreamMasker<'_> {
 
     #[must_use]
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.push_tracking(chunk, |_, _| {})
+    }
+
+    pub(crate) fn push_tracking(
+        &mut self,
+        chunk: &[u8],
+        mut replaced: impl FnMut(usize, usize),
+    ) -> Vec<u8> {
         let MaskerEngine::Active { automaton, max_pattern_len, prefix_filter } =
             &self.masker.engine
         else {
@@ -459,6 +472,7 @@ impl StreamMasker<'_> {
             }
             if abs_end <= safe_end {
                 output.extend_from_slice(&self.pending[cursor..abs_start]);
+                replaced(output.len(), mat.len());
                 output.extend_from_slice(REDACTED_BYTES);
                 cursor = abs_end;
             } else {
@@ -484,6 +498,10 @@ impl StreamMasker<'_> {
 
     #[must_use]
     pub fn finish(&mut self) -> Vec<u8> {
+        self.finish_tracking(|_, _| {})
+    }
+
+    pub(crate) fn finish_tracking(&mut self, replaced: impl FnMut(usize, usize)) -> Vec<u8> {
         if self.head >= self.pending.len() {
             self.pending.zeroize();
             self.pending.clear();
@@ -492,7 +510,7 @@ impl StreamMasker<'_> {
             self.long_candidates.clear();
             return Vec::new();
         }
-        let masked = self.masker.mask_bytes(&self.pending[self.head..]);
+        let masked = self.masker.mask_tracking(&self.pending[self.head..], replaced);
         self.pending.zeroize();
         self.pending.clear();
         self.head = 0;

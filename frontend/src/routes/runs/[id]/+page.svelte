@@ -236,7 +236,7 @@
       const log = logs[jobId];
       for (const segment of delta.segments) {
         log.commands.push(...log.cargo.append({ ...segment, text: stripAnsi(segment.text) }));
-        appendSegment(log.segments, segment.stream, segment.text);
+        appendSegment(log.segments, segment.stream, segment.text, undefined, segment.receivedAt);
       }
       log.activeCommands = log.cargo.activeTimings();
       log.bytes += delta.bytes;

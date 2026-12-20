@@ -6549,7 +6549,7 @@ mod tests {
         let ending = run(&logs, &mut stopper).await;
         drop(logs);
         let mut log = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log.extend_from_slice(&bytes);
         }
         (ending, String::from_utf8(log).unwrap())
@@ -7585,7 +7585,7 @@ mod tests {
         let masked = crate::job::mask_ending(ending, &logs.masker());
         drop(logs);
         let mut log = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log.extend_from_slice(&bytes);
         }
         (masked, stats, String::from_utf8(log).unwrap())
@@ -8165,7 +8165,7 @@ command = "touch {dir}/late-started"
         .await;
         drop(logs);
         let mut log_bytes = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log_bytes.extend_from_slice(&bytes);
         }
         let log_text = String::from_utf8(log_bytes).unwrap();
@@ -8604,7 +8604,7 @@ when.paths = ["docs/**"]
         .await;
         drop(logs);
         let mut log_bytes = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log_bytes.extend_from_slice(&bytes);
         }
         let log_text = String::from_utf8(log_bytes).unwrap();
@@ -9401,7 +9401,7 @@ command = \"true\"
         .await;
         drop(logs);
         let mut log_bytes = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log_bytes.extend_from_slice(&bytes);
         }
         let log_text = String::from_utf8(log_bytes).unwrap();
@@ -9755,7 +9755,7 @@ command = \"true\"
         };
         let cancel_trigger = tokio::spawn(async move {
             let mut seen = String::new();
-            while let Some((_, bytes)) = receiver.recv().await {
+            while let Some((_, bytes, _)) = receiver.recv().await {
                 seen.push_str(&String::from_utf8_lossy(&bytes));
                 if seen.contains("try 2 starts in 30s") {
                     cancel_tx.send(crate::process::StopCause::Cancelled).unwrap();
@@ -9807,7 +9807,7 @@ command = \"true\"
         };
         let shutdown_trigger = tokio::spawn(async move {
             let mut seen = String::new();
-            while let Some((_, bytes)) = receiver.recv().await {
+            while let Some((_, bytes, _)) = receiver.recv().await {
                 seen.push_str(&String::from_utf8_lossy(&bytes));
                 if seen.contains("try 2 starts in 30s") {
                     shutdown_clone.cancel();
@@ -9916,7 +9916,7 @@ command = \"true\"
         let waiter_task = tokio::spawn(async move {
             let mut seen = String::new();
             let mut waiting_tx = Some(waiting_tx);
-            while let Some((_, bytes)) = receiver_a.recv().await {
+            while let Some((_, bytes, _)) = receiver_a.recv().await {
                 seen.push_str(&String::from_utf8_lossy(&bytes));
                 if seen.contains("try 2 starts in 30s")
                     && let Some(tx) = waiting_tx.take()
@@ -10807,7 +10807,7 @@ command = "echo publish"
         .await;
         drop(logs);
         let mut log_bytes = Vec::new();
-        while let Some((_, bytes)) = receiver.recv().await {
+        while let Some((_, bytes, _)) = receiver.recv().await {
             log_bytes.extend_from_slice(&bytes);
         }
         let log_text = String::from_utf8(log_bytes).unwrap();

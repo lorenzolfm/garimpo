@@ -132,6 +132,7 @@ message StreamLogsRequest {
   JobLogStreamInput stream = 3;
   bytes data = 4;
   optional LogPosition position = 5;
+  optional google.protobuf.Timestamp received_at = 6;
 }
 
 message StreamLogsResponse {

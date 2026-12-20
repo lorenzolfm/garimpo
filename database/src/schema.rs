@@ -1181,6 +1181,7 @@ diesel::table! {
         created_at -> Timestamptz,
         lease_id -> Nullable<NonNegativeBigint>,
         lease_offset -> Nullable<NonNegativeBigint>,
+        received_at -> Nullable<Timestamptz>,
     }
 }
 

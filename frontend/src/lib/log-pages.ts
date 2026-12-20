@@ -183,7 +183,7 @@ export class LogPages {
       const { stream, text } = this.#segments[i];
       const from = i === start.segment ? start.offset : 0;
       const to = i === end.segment ? end.offset : text.length;
-      appendSegment(parts, stream, text.slice(from, to), Infinity);
+      appendSegment(parts, stream, text.slice(from, to), Infinity, this.#segments[i].receivedAt);
     }
     const lines = indexLogLines(parts, page * LOG_PAGE_LINES);
     const expected = Math.min(LOG_PAGE_LINES, this.#lineCount - page * LOG_PAGE_LINES);

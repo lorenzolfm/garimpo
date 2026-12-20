@@ -205,6 +205,7 @@ function streamName(stream: JobLogStream): LogStreamName {
 
 export function logChunkView(chunk: JobLogChunk): LogChunkView {
   return {
+    receivedAt: iso(chunk.receivedAt) ?? undefined,
     jobId: chunk.jobId.toString(),
     seq: chunk.seq.toString(),
     stream: streamName(chunk.stream),

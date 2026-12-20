@@ -2,14 +2,6 @@ pub(crate) struct Schedules {
     pub(crate) state: crate::state::AppState,
 }
 
-const NANOS_PER_SECOND: i32 = 1_000_000_000;
-const NANOS_PER_MICROSECOND: i32 = 1_000;
-const PROTO_TIMESTAMP_SECONDS_MIN: i64 = -62_135_596_800;
-const PROTO_TIMESTAMP_SECONDS_MAX: i64 = 253_402_300_799;
-
-const _: () = assert!(NANOS_PER_SECOND % NANOS_PER_MICROSECOND == 0);
-const _: () = assert!(PROTO_TIMESTAMP_SECONDS_MIN < PROTO_TIMESTAMP_SECONDS_MAX);
-
 fn proto_batch_kind(kind: database::types::BatchKind) -> i32 {
     match kind {
         database::types::BatchKind::Fuzz => crate::proto::BatchKind::Fuzz.into(),
@@ -228,27 +220,6 @@ fn parse_capacity_unit(raw: &str) -> Result<database::types::CapacityUnitId, ton
 fn parse_time_zone(raw: &str) -> Result<database::types::IanaTimeZone, tonic::Status> {
     raw.parse::<database::types::IanaTimeZone>()
         .map_err(|error| tonic::Status::invalid_argument(format!("time_zone: {error}")))
-}
-
-fn parse_timestamp(
-    field: &'static str,
-    timestamp: prost_types::Timestamp,
-) -> Result<time::OffsetDateTime, tonic::Status> {
-    if timestamp.seconds < PROTO_TIMESTAMP_SECONDS_MIN
-        || timestamp.seconds > PROTO_TIMESTAMP_SECONDS_MAX
-    {
-        return Err(tonic::Status::invalid_argument(format!("{field}: timestamp out of range")));
-    }
-    if timestamp.nanos < 0 || timestamp.nanos >= NANOS_PER_SECOND {
-        return Err(tonic::Status::invalid_argument(format!("{field}: nanoseconds out of range")));
-    }
-    let truncated_nanos = timestamp.nanos - (timestamp.nanos % NANOS_PER_MICROSECOND);
-    let total_nanos = i128::from(timestamp.seconds)
-        .checked_mul(i128::from(NANOS_PER_SECOND))
-        .and_then(|seconds| seconds.checked_add(i128::from(truncated_nanos)))
-        .ok_or_else(|| tonic::Status::invalid_argument(format!("{field}: timestamp overflow")))?;
-    time::OffsetDateTime::from_unix_timestamp_nanos(total_nanos)
-        .map_err(|_| tonic::Status::invalid_argument(format!("{field}: timestamp out of range")))
 }
 
 fn extract_bearer_token(
@@ -609,8 +580,8 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         request: tonic::Request<crate::grpc::whole::public::ListSlotsRequest>,
     ) -> Result<tonic::Response<crate::proto::ListSlotsResponse>, tonic::Status> {
         let req = request.into_inner();
-        let range_start = parse_timestamp("range_start", req.range_start)?;
-        let range_end = parse_timestamp("range_end", req.range_end)?;
+        let range_start = crate::grpc::parse_timestamp("range_start", req.range_start)?;
+        let range_end = crate::grpc::parse_timestamp("range_end", req.range_end)?;
         let range = features::schedules::SlotRange::new(range_start, range_end)
             .map_err(|error| tonic::Status::invalid_argument(format!("range_end: {error}")))?;
         let project_public_id = req
@@ -694,8 +665,8 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             let project_public_id =
                 crate::grpc::domain::parse_uuid("project_public_id", &req.project_public_id)?;
             let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
-            let starts_at = parse_timestamp("starts_at", req.starts_at)?;
-            let ends_at = parse_timestamp("ends_at", req.ends_at)?;
+            let starts_at = crate::grpc::parse_timestamp("starts_at", req.starts_at)?;
+            let ends_at = crate::grpc::parse_timestamp("ends_at", req.ends_at)?;
             let outcome = features::schedules::book_slot(
                 &self.state.database,
                 features::schedules::BookSlotRequest {
@@ -748,8 +719,8 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         self.run_admin_write(&metadata, "UpdateSlot", &audit_body, || async {
             let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
             let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
-            let starts_at = parse_timestamp("starts_at", req.starts_at)?;
-            let ends_at = parse_timestamp("ends_at", req.ends_at)?;
+            let starts_at = crate::grpc::parse_timestamp("starts_at", req.starts_at)?;
+            let ends_at = crate::grpc::parse_timestamp("ends_at", req.ends_at)?;
             let outcome = features::schedules::update_slot(
                 &self.state.database,
                 features::schedules::UpdateSlotRequest {

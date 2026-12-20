@@ -1542,6 +1542,7 @@ async fn push_reports_queued_in_progress_completed_with_retry_clone_token_and_an
             }),
             data: payload,
             position: None,
+            received_at: None,
         });
     }
     let streamed = worker
@@ -3500,6 +3501,7 @@ github_repo_id = 810002
                     }),
                     data: b"shadow build failure detail\n".to_vec(),
                     position: None,
+                    received_at: None,
                 }]),
                 &bearer,
             ))
