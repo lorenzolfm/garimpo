@@ -195,6 +195,17 @@ before(async () => {
         acknowledgedCrashes: [],
       };
     },
+
+    GetProjectFuzzSummary: ({ request }) => {
+      if (request.lookup.oneofKind !== "slug" || request.lookup.slug !== slug) {
+        throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
+      }
+      return {
+        project: sampleProject(),
+        fuzzTargetCount: 0,
+        unacknowledgedCrashGroupCount: 0,
+      };
+    },
   });
 
   register(ControlService, {

@@ -716,6 +716,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
     const GET_MUTATION_REPORT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_FUZZ_SUMMARY_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_PROJECT_FUZZING_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const GET_PROJECT_FUZZ_SUMMARY_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_CRASH_REPORT_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     type GetArtifactPayloadStream = ArtifactPayloadStream;
@@ -1443,6 +1444,41 @@ impl crate::grpc::whole::public::RunsService for Runs {
         }
     }
 
+    async fn get_project_fuzz_summary(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetProjectFuzzSummaryRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetProjectFuzzSummaryResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let lookup = match req.lookup {
+            crate::grpc::whole::public::get_project_fuzz_summary_request::Lookup::PublicId(raw) => {
+                features::fuzz::ProjectLookup::PublicId(parse_uuid("public_id", &raw)?)
+            },
+            crate::grpc::whole::public::get_project_fuzz_summary_request::Lookup::Slug(raw) => {
+                let slug = raw
+                    .parse::<database::types::ProjectSlug>()
+                    .map_err(|error| tonic::Status::invalid_argument(format!("slug: {error}")))?;
+                features::fuzz::ProjectLookup::Slug(slug)
+            },
+        };
+        let outcome = features::fuzz::get_project_fuzz_summary(&self.state.database, lookup)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::fuzz::GetProjectFuzzSummaryOutcome::Found {
+                project,
+                fuzz_target_count,
+                unacknowledged_crash_group_count,
+            } => Ok(tonic::Response::new(crate::proto::GetProjectFuzzSummaryResponse {
+                project: Some(proto_project(&project)),
+                fuzz_target_count,
+                unacknowledged_crash_group_count,
+            })),
+            features::fuzz::GetProjectFuzzSummaryOutcome::NotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
     async fn get_crash_report(
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetCrashReportRequest>,
@@ -1484,6 +1520,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
                     payload_preview,
                     group_acknowledged_at: report.group_acknowledged_at.map(crate::grpc::timestamp),
                     occurrences: report.occurrences.iter().map(proto_crash_occurrence).collect(),
+                    total_occurrence_count: report.total_occurrence_count,
                 }))
             },
             features::fuzz::GetCrashReportOutcome::NotFound => {

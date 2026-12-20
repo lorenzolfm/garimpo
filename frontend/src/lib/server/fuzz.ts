@@ -11,6 +11,7 @@ import type {
   FuzzMetricsView,
   FuzzTargetSummaryView,
   PreviousFuzzRunView,
+  ProjectFuzzingSummaryView,
   ProjectFuzzingView,
   ProjectHeaderView,
   TargetLastRunView,
@@ -26,6 +27,7 @@ import type {
   FuzzTargetSummary,
   GetArtifactPayloadResponse,
   GetCrashReportResponse,
+  GetProjectFuzzSummaryResponse,
   GetProjectFuzzingResponse,
   PreviousFuzzRun,
   TargetLastRun,
@@ -261,6 +263,19 @@ export function projectFuzzingView(
   };
 }
 
+export function projectFuzzingSummaryView(
+  response: GetProjectFuzzSummaryResponse,
+): ProjectFuzzingSummaryView {
+  if (response.project === undefined) {
+    throw new InvalidResponseError("GetProjectFuzzSummary returned no project");
+  }
+  return {
+    project: domainProjectHeaderView(response.project),
+    fuzzTargetCount: response.fuzzTargetCount,
+    unacknowledgedCrashCount: response.unacknowledgedCrashGroupCount,
+  };
+}
+
 function crashPayloadPreviewView(
   preview: CrashPayloadPreview | undefined,
 ): CrashPayloadPreviewView | null {
@@ -307,6 +322,7 @@ export function crashReportView(response: GetCrashReportResponse): CrashReportVi
     payloadPreview: crashPayloadPreviewView(response.payloadPreview),
     groupAcknowledgedAt: iso(response.groupAcknowledgedAt),
     occurrences: response.occurrences.map(crashOccurrenceView),
+    totalOccurrenceCount: Math.max(response.totalOccurrenceCount, response.occurrences.length),
   };
 }
 
@@ -322,6 +338,16 @@ export async function getProjectFuzzingBySlug(slug: string): Promise<ProjectFuzz
     lookup: { oneofKind: "slug", slug },
   });
   return projectFuzzingView(response, env.GARIMPO_REST_URL);
+}
+
+export async function getProjectFuzzSummaryBySlug(
+  slug: string,
+): Promise<ProjectFuzzingSummaryView> {
+  const client = runs();
+  const response = await unary(client, client.getProjectFuzzSummary, {
+    lookup: { oneofKind: "slug", slug },
+  });
+  return projectFuzzingSummaryView(response);
 }
 
 export async function getCrashReport(artifactPublicId: string): Promise<CrashReportView> {

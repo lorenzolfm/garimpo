@@ -17,7 +17,7 @@
 
   const routeId = $derived(page.route.id);
   const slug = $derived(data.project.slug);
-  const unackedCount = $derived(data.fuzzing.unacknowledgedCrashes.length);
+  const unackedCount = $derived(data.unacknowledgedCrashCount);
 
   let tabRail = $state<HTMLDivElement | undefined>(undefined);
   let scrollFades = $state<HorizontalScrollFades>({ showStartFade: false, showEndFade: false });

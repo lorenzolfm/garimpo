@@ -113,6 +113,12 @@ export type ProjectFuzzingView = {
   acknowledgedCrashes: CrashGroupView[];
 };
 
+export type ProjectFuzzingSummaryView = {
+  project: ProjectHeaderView;
+  fuzzTargetCount: number;
+  unacknowledgedCrashCount: number;
+};
+
 export type CrashOccurrenceView = {
   artifactPublicId: string;
   runId: string;
@@ -148,6 +154,7 @@ export type CrashReportView = {
   payloadPreview: CrashPayloadPreviewView | null;
   groupAcknowledgedAt: string | null;
   occurrences: CrashOccurrenceView[];
+  totalOccurrenceCount: number;
 };
 
 export type MetricDeltaKind = "count" | "bytes" | "crashes" | "files";

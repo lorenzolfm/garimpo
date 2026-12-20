@@ -16,8 +16,8 @@
   let { data }: { data: PageData } = $props();
 
   const slug = $derived(data.project.slug);
-  const unackedCrashes = $derived(data.fuzzing.unacknowledgedCrashes);
-  const fuzzTargetCount = $derived(data.fuzzing.targets.length);
+  const unackedCount = $derived(data.unacknowledgedCrashCount);
+  const fuzzTargetCount = $derived(data.fuzzTargetCount);
 
   const copyButtonClass =
     "inline-flex min-h-8 items-center rounded-control border border-border-default " +
@@ -35,12 +35,12 @@
 </script>
 
 <div class="space-y-6">
-  {#if unackedCrashes.length > 0}
+  {#if unackedCount > 0}
     <AlertBanner tone="error">
       <span>
-        {unackedCrashes.length === 1
+        {unackedCount === 1
           ? "1 unacknowledged fuzz crash needs triage."
-          : `${unackedCrashes.length} unacknowledged fuzz crashes need triage.`}
+          : `${unackedCount} unacknowledged fuzz crashes need triage.`}
       </span>
       <a
         href={`/projects/${slug}/fuzzing`}
@@ -65,8 +65,8 @@
             No fuzz targets synced yet.
           {:else}
             {fuzzTargetCount} fuzz {fuzzTargetCount === 1 ? "target" : "targets"} configured ·
-            {unackedCrashes.length} unacknowledged
-            {unackedCrashes.length === 1 ? "crash" : "crashes"}.
+            {unackedCount} unacknowledged
+            {unackedCount === 1 ? "crash" : "crashes"}.
           {/if}
         </p>
       </div>
