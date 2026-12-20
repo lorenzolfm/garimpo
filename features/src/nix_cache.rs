@@ -114,7 +114,13 @@ pub enum NarUploadChunk {
     Finish,
 }
 
+pub struct NarTimings {
+    pub storage: std::time::Duration,
+    pub verification: std::time::Duration,
+}
+
 pub struct StagedNar {
+    pub timings: NarTimings,
     pub guard: StoreGuard,
     pub file_sha256: database::types::Sha256Digest,
     pub file_size: database::types::PositiveBigint,

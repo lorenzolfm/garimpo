@@ -1,3 +1,7 @@
+pub const NAR_UPLOAD_DURATION: &str = "garimpo.nar.upload.duration";
+pub const NAR_UPLOAD_THROUGHPUT: &str = "garimpo.nar.upload.throughput";
+pub const ATTR_UPLOAD_PHASE: &str = "upload.phase";
+
 pub const JOBS: &str = "garimpo.jobs";
 pub const JOBS_LEASES_OVERDUE: &str = "garimpo.jobs.leases.overdue";
 pub const WORKERS: &str = "garimpo.workers";
@@ -5,6 +9,7 @@ pub const JOBS_COMPLETED: &str = "garimpo.jobs.completed";
 pub const JOB_QUEUE_WAIT: &str = "garimpo.job.queue.wait";
 pub const JOB_RUN_DURATION: &str = "garimpo.job.run.duration";
 pub const GITHUB_WEBHOOKS: &str = "garimpo.github.webhooks";
+pub const GITHUB_WEBHOOKS_RECOVERED: &str = "garimpo.github.webhooks.recovered";
 pub const GITHUB_CHECK_RUN_FAILURES: &str = "garimpo.github.check_run.failures";
 pub const WORKER_NIX_BUILDS: &str = "garimpo.worker.nix.builds";
 pub const WORKER_EVAL_CACHE: &str = "garimpo.worker.eval.cache";
@@ -380,10 +385,13 @@ impl OwnedWorkerStatsTarget {
 }
 
 struct Instruments {
+    nar_upload_duration: opentelemetry::metrics::Histogram<f64>,
+    nar_upload_throughput: opentelemetry::metrics::Histogram<f64>,
     jobs_completed: opentelemetry::metrics::Counter<u64>,
     job_queue_wait: opentelemetry::metrics::Histogram<f64>,
     job_run_duration: opentelemetry::metrics::Histogram<f64>,
     github_webhooks: opentelemetry::metrics::Counter<u64>,
+    github_webhooks_recovered: opentelemetry::metrics::Counter<u64>,
     github_check_run_failures: opentelemetry::metrics::Counter<u64>,
     worker_nix_builds: opentelemetry::metrics::Counter<u64>,
     worker_eval_cache: opentelemetry::metrics::Counter<u64>,
@@ -395,6 +403,21 @@ fn instruments() -> &'static Instruments {
     static INSTRUMENTS: std::sync::OnceLock<Instruments> = std::sync::OnceLock::new();
     INSTRUMENTS.get_or_init(|| {
         let meter = opentelemetry::global::meter(crate::SERVICE_NAME);
+        let nar_upload_duration = meter
+            .f64_histogram(NAR_UPLOAD_DURATION)
+            .with_description("Elapsed time per phase of a successful NAR upload")
+            .with_unit("s")
+            .with_boundaries(vec![
+                0.0001, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 7.5, 10.0,
+                15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+            ])
+            .build();
+        let nar_upload_throughput = meter
+            .f64_histogram(NAR_UPLOAD_THROUGHPUT)
+            .with_description("Compressed bytes received per second of NAR transfer")
+            .with_unit("By/s")
+            .with_boundaries((16..=32).map(|power| 2.0_f64.powi(power)).collect())
+            .build();
         let jobs_completed = meter
             .u64_counter(JOBS_COMPLETED)
             .with_description(
@@ -417,6 +440,13 @@ fn instruments() -> &'static Instruments {
         let github_webhooks = meter
             .u64_counter(GITHUB_WEBHOOKS)
             .with_description("GitHub webhook deliveries processed, by result and project")
+            .with_unit("{delivery}")
+            .build();
+        let github_webhooks_recovered = meter
+            .u64_counter(GITHUB_WEBHOOKS_RECOVERED)
+            .with_description(
+                "Missed GitHub webhook deliveries recovered from GitHub, by result and project",
+            )
             .with_unit("{delivery}")
             .build();
         let github_check_run_failures = meter
@@ -450,10 +480,13 @@ fn instruments() -> &'static Instruments {
             .with_unit("By")
             .build();
         Instruments {
+            nar_upload_duration,
+            nar_upload_throughput,
             jobs_completed,
             job_queue_wait,
             job_run_duration,
             github_webhooks,
+            github_webhooks_recovered,
             github_check_run_failures,
             worker_nix_builds,
             worker_eval_cache,
@@ -658,6 +691,39 @@ pub(crate) async fn resolve_terminated_events(
     resolve_run_terminal_events(connection, &lookups).await
 }
 
+pub fn record_nar_upload(
+    bytes: u64,
+    transfer: std::time::Duration,
+    receive: std::time::Duration,
+    backpressure: std::time::Duration,
+    writer: &crate::nix_cache::NarTimings,
+) {
+    assert!(bytes > 0);
+    assert!(bytes <= crate::nix_cache::CACHE_NAR_BYTES_MAX);
+    let metrics = instruments();
+    for (phase, duration) in [
+        ("transfer", transfer),
+        ("receive", receive),
+        ("backpressure", backpressure),
+        ("storage", writer.storage),
+        ("verify", writer.verification),
+    ] {
+        metrics.nar_upload_duration.record(
+            duration.as_secs_f64(),
+            &[opentelemetry::KeyValue::new(ATTR_UPLOAD_PHASE, phase)],
+        );
+    }
+    if !transfer.is_zero() {
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_precision_loss,
+            reason = "compressed uploads are limited to 4 GiB, exactly representable in f64"
+        )]
+        let rate = bytes as f64 / transfer.as_secs_f64();
+        metrics.nar_upload_throughput.record(rate, &[]);
+    }
+}
+
 pub fn record_job_queue_wait(wait: JobQueueWait<'_>) {
     let seconds = duration_seconds(wait.queued_at, wait.leased_at);
     let attributes = [
@@ -691,10 +757,10 @@ pub fn record_job_terminal(job: TerminalJob<'_>) {
     }
 }
 
-pub fn record_webhook_delivery(
+fn webhook_attributes(
     result: WebhookResult,
     project_slug: Option<&database::types::ProjectSlug>,
-) {
+) -> Vec<opentelemetry::KeyValue> {
     let mut attributes = Vec::with_capacity(2);
     attributes.push(opentelemetry::KeyValue::new(ATTR_WEBHOOK_RESULT, result.as_str()));
     if let Some(project_slug) = project_slug {
@@ -703,7 +769,21 @@ pub fn record_webhook_delivery(
             project_slug.as_str().to_owned(),
         ));
     }
-    instruments().github_webhooks.add(1, &attributes);
+    attributes
+}
+
+pub fn record_webhook_delivery(
+    result: WebhookResult,
+    project_slug: Option<&database::types::ProjectSlug>,
+) {
+    instruments().github_webhooks.add(1, &webhook_attributes(result, project_slug));
+}
+
+pub fn record_webhook_recovery(
+    result: WebhookResult,
+    project_slug: Option<&database::types::ProjectSlug>,
+) {
+    instruments().github_webhooks_recovered.add(1, &webhook_attributes(result, project_slug));
 }
 
 pub fn record_check_run_failure(

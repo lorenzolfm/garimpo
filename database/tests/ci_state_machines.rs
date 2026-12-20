@@ -3767,6 +3767,29 @@ async fn lease_ready_job(
     Ok(leased)
 }
 
+async fn lease_and_start_job(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    ttl: database::queries::ci_runs::LeaseTtl,
+) -> Result<Box<database::queries::ci_runs::LeasedJob>, Box<dyn std::error::Error>> {
+    let leased = lease_ready_job(pool, worker_id, ttl).await?;
+    let renewed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker_id,
+                leased.job.id,
+                leased.lease_id,
+                ttl,
+                true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    Ok(leased)
+}
+
 #[tokio::test]
 async fn priority_aging_starts_when_dependencies_finish_or_a_job_requeues()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -7195,6 +7218,8 @@ fn only_ci_steps_can_set_valid_recovery_policies() -> Result<(), Box<dyn std::er
         serde_json::json!({"when_status": "on_failure"}),
         serde_json::json!({"allow_failure": "true"}),
         serde_json::json!({"allow_failure": true, "command": ["echo"]}),
+        serde_json::json!({"skip_reason": "other"}),
+        serde_json::json!({"skip_reason": "paths", "allow_failure": true}),
     ] {
         assert!(!ci_step("invalid", vec![], 1, invalid)?.valid_step_policy());
     }
@@ -7206,6 +7231,135 @@ fn only_ci_steps_can_set_valid_recovery_policies() -> Result<(), Box<dyn std::er
     job.spec_json =
         database::types::ci::JobSpecJson::parse_str(r#"{"when_status":"always"}"#).unwrap();
     assert!(!job.valid_step_policy());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_step_skipped_by_paths_never_queues_and_survives_reruns()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "paths", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(
+        database::queries::ci_runs::LEASE_TTL_DEFAULT,
+    )?;
+    let skip = ci_step("ios", vec![], 1, serde_json::json!({"skip_reason": "paths"}))?;
+    assert!(skip.valid_step_policy());
+    let rejected = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(
+                connection,
+                &database::queries::ci_runs::CreateRunInput {
+                    project_id: project.id,
+                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+                    head_sha: database::types::Commit::try_from("e".repeat(40)).unwrap(),
+                    actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+                    jobs: vec![skip.clone()],
+                },
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(rejected, database::queries::ci_runs::CreateRunOutcome::InvalidDag);
+
+    let run = create_run_with_jobs(
+        pool,
+        project.id,
+        1,
+        vec![job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?],
+    )
+    .await?;
+    let batch = [ci_step("lint", vec![], 1, serde_json::json!({}))?, skip];
+    for round in 0..2 {
+        let eval = lease_and_start_job(pool, worker.id, ttl).await?;
+        assert_eq!(eval.job.name.as_str(), "nix-eval");
+        let reported = pool
+            .write(async |connection| {
+                database::queries::ci_runs::report_eval_jobs(
+                    connection,
+                    worker.id,
+                    eval.job.id,
+                    eval.lease_id,
+                    &batch,
+                )
+                .await
+            })
+            .await?;
+        let jobs =
+            match reported {
+                database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs, .. }
+                    if round == 0 =>
+                {
+                    jobs
+                },
+                database::queries::ci_runs::ReportEvalJobsOutcome::AlreadyReported {
+                    jobs, ..
+                } if round == 1 => jobs,
+                other => panic!("unexpected outcome in round {round}: {other:?}"),
+            };
+        assert!(matches!(
+            jobs[1].lifecycle,
+            database::queries::ci_runs::JobLifecycle::Skipped {
+                reason: database::queries::ci_runs::SkipReason::Paths,
+                ..
+            }
+        ));
+        let succeeded =
+            database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+        drop(finish_step(pool, worker.id, &eval, succeeded.clone()).await?);
+        let lint = lease_and_start_job(pool, worker.id, ttl).await?;
+        assert_eq!(lint.job.name.as_str(), "lint");
+        let completion = if round == 0 {
+            database::queries::ci_runs::JobCompletion::Failed {
+                exit_code: None,
+                summary_markdown: None,
+            }
+        } else {
+            succeeded.clone()
+        };
+        let finished = finish_step(pool, worker.id, &lint, completion).await?;
+        let database::queries::ci_runs::CompleteJobOutcome::Completed { run: finished, .. } =
+            finished
+        else {
+            panic!("expected Completed");
+        };
+        if round == 1 {
+            assert_eq!(finished.lifecycle.state(), database::types::RunState::Succeeded);
+            break;
+        }
+        assert_eq!(finished.lifecycle.state(), database::types::RunState::Failed);
+        let skipped_id = jobs[1].id;
+        let alone = pool
+            .write(async |connection| {
+                database::queries::ci_runs::rerun_job(connection, skipped_id).await
+            })
+            .await?;
+        assert_eq!(alone, database::queries::ci_runs::RerunJobOutcome::NotRerunnable);
+        let rerun = pool
+            .write(async |connection| {
+                database::queries::ci_runs::rerun_run(
+                    connection,
+                    run.run.id,
+                    database::queries::ci_runs::RerunRunMode::All,
+                )
+                .await
+            })
+            .await?;
+        let database::queries::ci_runs::RerunRunOutcome::Requeued(rerun) = rerun else {
+            panic!("expected Requeued");
+        };
+        let states: Vec<_> = rerun.jobs.iter().map(|job| job.lifecycle.state()).collect();
+        assert_eq!(
+            states,
+            [
+                database::types::JobState::Queued,
+                database::types::JobState::Queued,
+                database::types::JobState::Cancelled,
+            ]
+        );
+    }
     Ok(())
 }
 
@@ -7247,6 +7401,21 @@ async fn stored_step_policies_and_skips_are_constrained() -> Result<(), Box<dyn 
         .await
         .unwrap_err();
     assert_eq!(invalid.as_db_error().unwrap().constraint(), Some("jobs_step_policy"));
+    let queued = client
+        .execute(
+            r#"INSERT INTO jobs (
+                public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+                spec_json, state, attempt, max_attempts, lease_id, summary_json,
+                created_at, updated_at
+            ) SELECT '01950000-0000-7000-8000-000000000009', run_id, 'ios', kind, depends_on,
+                required_arch, required_labels, '{"ci_toml_step":"ios","skip_reason":"paths"}',
+                state, attempt, max_attempts, lease_id, summary_json, created_at, updated_at
+              FROM jobs WHERE id = $1"#,
+            &[&id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(queued.as_db_error().unwrap().constraint(), Some("jobs_skip_reason"));
     let policy: bool = client
         .query_one(
             r#"SELECT job_step_policy('nix_build',

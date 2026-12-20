@@ -1,6 +1,8 @@
 use base64::Engine as _;
 use http_body_util::BodyExt as _;
 
+mod webhook_recovery;
+
 type ControlClient =
     crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
 type ProjectsClient =
@@ -136,6 +138,7 @@ struct MockGithubState {
     fail_first_in_progress: std::sync::atomic::AtomicBool,
     reject_annotations: std::sync::atomic::AtomicBool,
     next_check_run_id: std::sync::atomic::AtomicI64,
+    hook: webhook_recovery::MockHook,
     verifier: ring::signature::UnparsedPublicKey<Vec<u8>>,
 }
 
@@ -164,6 +167,7 @@ impl MockGithubState {
             fail_first_in_progress: std::sync::atomic::AtomicBool::new(false),
             reject_annotations: std::sync::atomic::AtomicBool::new(false),
             next_check_run_id: std::sync::atomic::AtomicI64::new(9000),
+            hook: webhook_recovery::MockHook::default(),
             verifier,
         })
     }
@@ -255,6 +259,12 @@ async fn mock_github_handler(
             return axum::Json(serde_json::json!({ "sha":sha })).into_response();
         }
         return axum::http::StatusCode::NOT_FOUND.into_response();
+    }
+    if method == axum::http::Method::GET
+        && let Some(rest) = path.strip_prefix("/app/hook/deliveries")
+    {
+        state.verify_jwt(&auth);
+        return state.hook.respond(rest, uri.query().unwrap_or(""));
     }
     if method == axum::http::Method::GET && path == "/app/installations" {
         state.verify_jwt(&auth);
@@ -4949,6 +4959,156 @@ event = ["pull_request"]
             result.jobs.iter().any(|job| job.name == "pr-only"),
             ref_name == "refs/pull/265/head"
         );
+    }
+
+    worker_stop.cancel();
+    worker_task.await.unwrap().unwrap();
+    daemon_stop.cancel();
+    daemon_task.await.unwrap();
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn when_paths_queues_a_step_only_for_pull_requests_that_change_matching_files() {
+    let harness = WalkingHarness::start(false).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    harness.register_garimpo_project(&mut control).await;
+    let temp = temp_e2e_dir("paths");
+    let git_root = temp.join("git");
+    let author = temp.join("author");
+    let owner = git_root.join("lorenzolfm");
+    std::fs::create_dir_all(author.join("ios")).unwrap();
+    std::fs::create_dir_all(&owner).unwrap();
+    run_git_test_cmd(&author, &["init", "-q", "--initial-branch=main"]);
+    std::fs::write(author.join("ios/App.swift"), "let app = 1\n").unwrap();
+    std::fs::write(
+        author.join("ci.toml"),
+        r#"
+[[steps]]
+name = "lint"
+command = "true"
+
+[[steps]]
+name = "ios"
+labels = ["macbook"]
+command = "true"
+when.paths = ["ios/**", "!**/*.md"]
+
+[[steps]]
+name = "ios-upload"
+needs = ["ios"]
+command = "true"
+when.status = "always"
+"#,
+    )
+    .unwrap();
+    run_git_test_cmd(&author, &["add", "."]);
+    run_git_test_cmd(&author, &["commit", "-qm", "base"]);
+
+    run_git_test_cmd(&author, &["checkout", "-qb", "docs"]);
+    std::fs::write(author.join("ios/README.md"), "docs\n").unwrap();
+    run_git_test_cmd(&author, &["add", "."]);
+    run_git_test_cmd(&author, &["commit", "-qm", "docs"]);
+    let docs = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    run_git_test_cmd(&author, &["commit", "--allow-empty", "-qm", "unknown base"]);
+    let unknown_base = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    run_git_test_cmd(&author, &["checkout", "-q", "-b", "move", "main"]);
+    run_git_test_cmd(&author, &["mv", "ios/App.swift", "App.swift"]);
+    run_git_test_cmd(&author, &["commit", "-qm", "move out of ios"]);
+    let moved = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    run_git_test_cmd(&author, &["checkout", "-q", "main"]);
+    std::fs::write(author.join("ios/App.swift"), "let app = 2\n").unwrap();
+    run_git_test_cmd(&author, &["commit", "-qam", "ios change on main"]);
+    let target = run_git_test_cmd(&author, &["rev-parse", "HEAD"]);
+    run_git_test_cmd(&owner, &["clone", "-q", "--bare", author.to_str().unwrap(), "garimpo.git"]);
+
+    let socket = temp.join("s");
+    let (daemon_stop, daemon_task) = spawn_fake_nix_daemon(&socket);
+    let eval = temp.join("eval");
+    write_nix_eval_jobs_script(&eval, "exit 0\n");
+    let (worker_stop, worker_task) = spawn_test_worker(
+        &harness.grpc_url,
+        &mut control,
+        "paths-worker",
+        &temp.join("worker"),
+        &git_root,
+        &eval,
+        &socket,
+    )
+    .await;
+
+    let missing = "1".repeat(40);
+    for (number, branch, head, base, selected) in [
+        (1, "docs", &docs, &target, false),
+        (2, "move", &moved, &target, true),
+        (3, "unknown-base", &unknown_base, &missing, true),
+    ] {
+        let repo = serde_json::json!({ "id": REPO_ID, "owner": { "login": "lorenzolfm" } });
+        let body = pr_payload(REPO_ID, &repo, "lorenzolfm", "lorenzolfm", number, head, base);
+        let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        body["pull_request"]["head"]["ref"] = serde_json::json!(branch);
+        let response =
+            deliver_webhook(&harness, "pull_request", serde_json::to_vec(&body).unwrap()).await;
+        let run_id = accepted_run_id(&response);
+        let result = tokio::time::timeout(WAIT_MAX, async {
+            loop {
+                let run = control
+                    .get_run(crate::proto::GetRunRequest { run_id })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let lint_done =
+                    run.jobs.iter().any(|job| job.name == "lint" && job.finished_at.is_some());
+                if lint_done {
+                    return run;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{branch}: the lint step did not finish"));
+        let run = result.run.unwrap();
+        let ios = result.jobs.iter().find(|job| job.name == "ios").unwrap();
+        assert_eq!(result.jobs.iter().any(|job| job.name == "ios-upload"), selected, "{branch}");
+        if selected {
+            assert_eq!(ios.state(), crate::proto::JobState::Queued, "{branch}");
+            assert_eq!(run.state(), crate::proto::RunState::Running, "{branch}");
+            continue;
+        }
+        assert_eq!(ios.state(), crate::proto::JobState::Skipped);
+        assert_eq!(ios.summary_markdown.as_deref(), Some("No changed file matches when.paths."));
+        assert_eq!(run.state(), crate::proto::RunState::Succeeded);
+        let (pool, closer, _client) =
+            crate::serve::mcp_tests::pool_of(&harness.test_database).await;
+        let grant = database::types::mcp::McpTokenGrant::Read { ttl: "1d".parse().unwrap() };
+        let token = crate::serve::mcp_tests::mint_token(&pool, "paths", grant).await;
+        let router = handlers::mcp::router(handlers::mcp::McpState::new(
+            pool,
+            std::sync::Arc::new(seal::testing::cipher()),
+        ));
+        let arguments = serde_json::json!({ "run_id": run_id.to_string() });
+        let response =
+            crate::serve::mcp_tests::call_tool(&router, &token, "get_run", arguments).await;
+        let shown = crate::serve::mcp_tests::tool_json(&response);
+        let shown = shown["jobs"].as_array().unwrap().iter().find(|job| job["name"] == "ios");
+        assert_eq!(shown.unwrap()["state"], "skipped");
+        assert_eq!(shown.unwrap()["summary_markdown"], "No changed file matches when.paths.");
+        closer.close();
+        for (name, conclusion) in [("garimpo / ios", "neutral"), ("garimpo / all", "success")] {
+            tokio::time::timeout(WAIT_MAX, async {
+                loop {
+                    let recorded = harness.mock_state.recorded().await;
+                    if recorded.iter().any(|request| {
+                        request.body["name"] == name && request.body["conclusion"] == conclusion
+                    }) {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name} never finished as {conclusion}"));
+        }
     }
 
     worker_stop.cancel();

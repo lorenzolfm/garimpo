@@ -68,11 +68,13 @@ impl Requests {
         meter: &opentelemetry::metrics::Meter,
         methods: impl IntoIterator<Item = String>,
     ) -> Self {
+        let mut boundaries = DURATION_BUCKETS.to_vec();
+        boundaries.extend([15.0, 30.0, 60.0, 120.0]);
         let duration = meter
             .f64_histogram("rpc.server.call.duration")
             .with_description("How long each call to the server took")
             .with_unit("s")
-            .with_boundaries(DURATION_BUCKETS.to_vec())
+            .with_boundaries(boundaries)
             .build();
         let methods = std::sync::Arc::new(methods.into_iter().collect());
         Self { protocol: Protocol::Grpc { methods }, duration }
@@ -450,10 +452,18 @@ mod tests {
                         panic!("{}", metric.name());
                     };
                     for point in histogram.data_points() {
-                        assert_eq!(
-                            point.bounds().collect::<Vec<_>>(),
-                            crate::requests::DURATION_BUCKETS
-                        );
+                        let mut expected = vec![
+                            0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0,
+                            7.5, 10.0,
+                        ];
+                        match metric.name() {
+                            "rpc.server.call.duration" => {
+                                expected.extend([15.0, 30.0, 60.0, 120.0]);
+                            },
+                            "http.server.request.duration" => {},
+                            name => panic!("{name}"),
+                        }
+                        assert_eq!(point.bounds().collect::<Vec<_>>(), expected);
                         let mut attributes: Vec<_> = point
                             .attributes()
                             .map(|key_value| format!("{}={}", key_value.key, key_value.value))

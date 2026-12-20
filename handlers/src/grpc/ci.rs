@@ -565,7 +565,7 @@ fn parse_new_jobs(
         };
         if !job.valid_step_policy() {
             return Err(tonic::Status::invalid_argument(
-                "invalid jobs.spec_json allow_failure or when_status for this CI step",
+                "invalid jobs.spec_json allow_failure, when_status or skip_reason for this CI step",
             ));
         }
         parsed.push(job);
@@ -1014,14 +1014,14 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 exit_code.map(std::num::NonZeroI32::get),
             ),
-            database::queries::ci_runs::JobLifecycle::Skipped { finished_at } => (
+            database::queries::ci_runs::JobLifecycle::Skipped { reason, finished_at } => (
                 crate::proto::JobState::Skipped,
                 None,
                 0,
                 None,
                 None,
                 Some(crate::grpc::timestamp(*finished_at)),
-                Some("Skipped because the step condition did not match.".to_owned()),
+                Some(reason.describe().to_owned()),
                 None,
             ),
             database::queries::ci_runs::JobLifecycle::Cancelled {
@@ -2216,6 +2216,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let mut chunks_received: u32 = 0;
         let mut bytes_received: u64 = 0;
         let mut writer_closed_early = false;
+        let mut receive = std::time::Duration::ZERO;
+        let mut backpressure = std::time::Duration::ZERO;
+        let transfer_start = std::time::Instant::now();
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -2225,12 +2228,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             let wait = deadline
                 .saturating_duration_since(now)
                 .min(features::nix_cache::UPLOAD_NAR_CHUNK_TIMEOUT);
+            let read = std::time::Instant::now();
             let Ok(result) = tokio::time::timeout(wait, stream.message()).await else {
                 abort_nar_writer_task(chunk_tx, writer_task).await;
                 return Err(tonic::Status::deadline_exceeded(
                     "timed out waiting for next NAR upload chunk",
                 ));
             };
+            receive += read.elapsed();
             let next = match result {
                 Ok(next) => next,
                 Err(status) => {
@@ -2272,13 +2277,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 ));
             }
             chunks_received += 1;
+            let send_start = std::time::Instant::now();
             match tokio::time::timeout_at(
                 deadline,
                 chunk_tx.send(features::nix_cache::NarUploadChunk::Data(chunk)),
             )
             .await
             {
-                Ok(Ok(())) => {},
+                Ok(Ok(())) => backpressure += send_start.elapsed(),
                 Ok(Err(_)) => {
                     writer_closed_early = true;
                     break;
@@ -2298,6 +2304,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     meta.file_size
                 )));
             }
+            let send_start = std::time::Instant::now();
             let Ok(sent) = tokio::time::timeout_at(
                 deadline,
                 chunk_tx.send(features::nix_cache::NarUploadChunk::Finish),
@@ -2307,8 +2314,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 abort_nar_writer_task(chunk_tx, writer_task).await;
                 return Err(tonic::Status::deadline_exceeded("NAR upload transfer timed out"));
             };
+            backpressure += send_start.elapsed();
             drop(sent);
         }
+        let transfer = transfer_start.elapsed();
         drop(chunk_tx);
 
         let staged = match tokio::time::timeout_at(deadline, writer_task).await {
@@ -2349,7 +2358,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             signatures,
             ca,
         };
-        match features::nix_cache::record_uploaded_narinfo(
+        let response = match features::nix_cache::record_uploaded_narinfo(
             &self.state.database,
             self.state.cipher.as_ref(),
             record_input,
@@ -2387,7 +2396,15 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 tracing::error!(%error, "failed to record uploaded narinfo");
                 Err(tonic::Status::internal("failed to record uploaded narinfo"))
             },
-        }
+        }?;
+        features::metrics::record_nar_upload(
+            bytes_received,
+            transfer,
+            receive,
+            backpressure,
+            &staged.timings,
+        );
+        Ok(response)
     }
 
     async fn upload_job_artifact(
@@ -5414,7 +5431,10 @@ mod tests {
             required_arch: database::types::WorkerArch::X86_64,
             required_labels: database::types::ci::Labels::empty(),
             spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({})).unwrap(),
-            lifecycle: database::queries::ci_runs::JobLifecycle::Skipped { finished_at },
+            lifecycle: database::queries::ci_runs::JobLifecycle::Skipped {
+                reason: database::queries::ci_runs::SkipReason::Condition,
+                finished_at,
+            },
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
             github_check_run_id: None,
