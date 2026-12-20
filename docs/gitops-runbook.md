@@ -334,10 +334,15 @@ Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
 ## 7. Deploy garimpo
 
 On a push to `main`, once every check, package and step passes, garimpo's own `deploy` step
-(`ci.toml`, `nix/deploy.sh`) pushes the six images to GHCR and moves homelab's pins in one pull
+(`ci.toml`, `nix/deploy.sh`) pushes the four images that homelab pins to GHCR (`garimpo`,
+`garimpo-web`, `garimpo-worker` and `garimpo-analyst`) and moves homelab's pins in one pull
 request, with homelab's `image_deploy.py`. The `publish` and `deploy` jobs of
-`.github/workflows/ci.yml` do the same from GitHub. They run on each push to `main` until the
-repository variable `DEPLOY_FROM_GITHUB` is `off`, and after that only when started by hand.
+`.github/workflows/ci.yml` do the same from GitHub, and publish `garimpo-fuzz` and
+`garimpo-mutants` too. They run on each push to `main` until the repository variable
+`DEPLOY_FROM_GITHUB` is `off`, and after that only when started by hand.
+
+Homelab pins neither `garimpo-fuzz` nor `garimpo-mutants`. The nightly fuzz and mutation runs pull
+their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them once a day.
 
 ### What the step does
 
@@ -346,7 +351,7 @@ repository variable `DEPLOY_FROM_GITHUB` is `off`, and after that only when star
    homelab pins for them. All of the worker's pins move together.
 2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The `lint`
    step compares with the push before, so it passes on the push after one that broke the rule.
-3. Pushes all six images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
+3. Pushes the four images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
 4. Reads homelab again, opens the pull request and waits for its merge.
 5. Reads homelab once more. If an older deploy landed on top, it deploys once more.
 
@@ -385,6 +390,25 @@ it only checks homelab again, so nothing is lost:
 The step links the images under `/nix/var/nix/gcroots/deploy` before it opens the pull request, not
 after the merge, because it may not get that far. The links keep the build, so the next deploy
 doesn't start from nothing.
+
+### The fuzz and mutants images
+
+The `publish-batch-images` step (`ci.toml`, `nix/publish-batch-images.sh`) builds and pushes
+`garimpo-fuzz` and `garimpo-mutants`, with the same tags as a deploy and the same rule for `main`.
+The `batch-images` schedule in `garimpo.toml` runs it at 01:00 America/Sao_Paulo each day, before
+the fuzz slot at 03:00.
+
+- It runs only in a scheduled or manual run of `main`, never on a push, and the `deploy` step runs
+  only on a push. So a scheduled run doesn't deploy, and a deploy doesn't build these two images.
+- Its only secrets are `GHCR_USERNAME` and `GHCR_TOKEN`. It can't change homelab.
+- It runs on the deploy worker, which takes one job at a time. A scheduled run has low priority, so
+  a deploy that already waits goes first. A deploy pushed while the step runs waits for it to end.
+- It links its two images under `/nix/var/nix/gcroots/deploy` too, so the next run builds only what
+  changed. The deploy's links and its own don't replace each other.
+- To run it by hand, start a manual run of the `main` branch: **Run now** on the Projects page, or
+  the MCP tool `trigger_run` with `main` as its `ref`. `trigger_run` with a commit's SHA runs a ref
+  that is no branch, so it skips the step. A manual run executes every other step too, as a
+  scheduled one does.
 
 ### When garimpo is broken
 

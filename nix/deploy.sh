@@ -1,30 +1,17 @@
-shopt -s inherit_errexit
 : "${GHCR_USERNAME:?}" "${GHCR_TOKEN:?}" "${HOMELAB_REPO_TOKEN:?}"
 ghcr_login="$GHCR_USERNAME:$GHCR_TOKEN"
 homelab_token="$HOMELAB_REPO_TOKEN"
 unset GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN
 
-registry=ghcr.io/lorenzolfm
+doing=deploying
 declare -A manifests=(
   [garimpo]=apps/garimpo/app.yaml
   [garimpo-web]=apps/garimpo/app.yaml
   [garimpo-worker]=apps/garimpo/worker.yaml
   [garimpo-analyst]=apps/garimpo/analyst.yaml
 )
-declare -A pinned=() digests=()
+declare -A pinned=()
 moves=()
-export GIT_TERMINAL_PROMPT=0
-
-cd "$(git rev-parse --show-toplevel)"
-sha="$(git rev-parse HEAD)"
-work="$(mktemp --directory)"
-trap 'rm -rf -- "$work"' EXIT
-homelab="$work/homelab"
-
-stop() {
-  echo "not deploying $sha: $*" >&2
-  exit 1
-}
 
 with_homelab_token() {
   GH_TOKEN="$homelab_token" \
@@ -32,15 +19,6 @@ with_homelab_token() {
     GIT_CONFIG_KEY_0=credential.https://github.com.helper \
     GIT_CONFIG_VALUE_0='!gh auth git-credential' \
     "$@"
-}
-
-fetch_main() {
-  timeout 2m git fetch --quiet --no-tags \
-    https://github.com/lorenzolfm/garimpo.git refs/heads/main
-}
-
-is_ancestor() {
-  git merge-base --is-ancestor "$1" "$2" 2>/dev/null
 }
 
 read_pins() {
@@ -138,54 +116,6 @@ check_homelab() {
   fi
 }
 
-copy_image() {
-  skopeo --command-timeout 20m --tmpdir "$work" --insecure-policy \
-    copy --quiet --retry-times 3 "$@" >&2
-}
-
-push_images() {
-  local archive name digest
-  export REGISTRY_AUTH_FILE="$work/auth.json"
-  printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' \
-    "$(printf '%s' "$ghcr_login" | base64 --wrap=0)" >"$REGISTRY_AUTH_FILE"
-
-  for archive in "$IMAGES"/*; do
-    name="${archive##*/}"
-    copy_image --digestfile "$work/digest" \
-      "docker-archive:$archive" "docker://$registry/$name:sha-$sha"
-    digest="$(<"$work/digest")"
-    if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-      stop "skopeo gave no digest for $name: $digest"
-    fi
-    digests[$name]="$digest"
-    copy_image --preserve-digests \
-      "docker://$registry/$name@$digest" "docker://$registry/$name:$sha"
-    echo "pushed $registry/$name:$sha@$digest"
-  done
-
-  fetch_main
-  if [ "$(git rev-parse FETCH_HEAD)" != "$sha" ]; then
-    echo "main has moved on: leaving the main tags alone"
-    return
-  fi
-  for name in "${!digests[@]}"; do
-    copy_image --preserve-digests \
-      "docker://$registry/$name@${digests[$name]}" "docker://$registry/$name:main"
-  done
-}
-
-keep_builds() {
-  local roots=/nix/var/nix/gcroots/deploy archive
-  if [ ! -d "$roots" ] || [ ! -w "$roots" ]; then
-    echo "can't write to $roots: the next deploy may have to build everything again" >&2
-    return
-  fi
-  for archive in "$IMAGES"/*; do
-    ln --symbolic --force --no-target-directory \
-      "$(readlink "$archive")" "$roots/${archive##*/}"
-  done
-}
-
 deploy() {
   local name pins=()
   for name in "${moves[@]}"; do
@@ -200,10 +130,8 @@ deploy() {
   )
 }
 
-if [ "$REVISION" != "$sha" ]; then
-  stop "the images are of $REVISION"
-fi
-
+enter
+homelab="$work/homelab"
 check_homelab
 push_images
 keep_builds

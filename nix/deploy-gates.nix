@@ -1,15 +1,20 @@
 {
   lib,
   ci,
+  project,
   system,
   checks,
   packages,
 }:
 let
-  deploy = lib.findSingle (
-    step: step.name == "deploy"
-  ) (throw "ci.toml has no deploy step") (throw "ci.toml has two deploy steps") ci.steps;
-  otherSteps = lib.filter (step: step.name != "deploy") ci.steps;
+  stepNamed =
+    name:
+    lib.findSingle (
+      step: step.name == name
+    ) (throw "ci.toml has no ${name} step") (throw "ci.toml has two ${name} steps") ci.steps;
+  deploy = stepNamed "deploy";
+  publish = stepNamed "publish-batch-images";
+  otherSteps = lib.filter (step: step.name != deploy.name && step.name != publish.name) ci.steps;
 
   packageOutputs = map (name: "packages.${system}.${name}") (lib.attrNames packages);
   built = map (lib.replaceStrings [ "{system}" ] [ system ]) ci.nix.extra_outputs;
@@ -46,9 +51,43 @@ let
     "ci.toml: the deploy step's when must be a push to main and nothing else:"
     + " a status could run it after a failure, and paths could skip it"
   );
+
+  offPushes = {
+    event = [
+      "schedule"
+      "workflow_dispatch"
+    ];
+    branch = [ "main" ];
+  };
+  neverOnAPush = lib.assertMsg ((publish.when or { }) == offPushes) (
+    "ci.toml: the publish-batch-images step's when must be a scheduled or manual run of main and"
+    + " nothing else: on a push, each deploy would wait for it on the one deploy worker"
+  );
+
+  registryOnly = lib.assertMsg (
+    lib.sort lib.lessThan (publish.secrets or [ ]) == [
+      "GHCR_TOKEN"
+      "GHCR_USERNAME"
+    ]
+  ) "ci.toml: the publish-batch-images step only pushes images: give it the GHCR secrets alone";
+
+  defaultBranch = project.project.default_branch;
+  scheduled =
+    lib.assertMsg
+      (lib.any (schedule: (schedule.branch or defaultBranch) == "main") (
+        project.triggers.schedules or [ ]
+      ))
+      (
+        "garimpo.toml: no [[triggers.schedules]] entry runs main,"
+        + " so nothing would publish the fuzz and mutants images"
+      );
 in
 noneMayFail
 && noneMaySkip
 && onlyOnMain
+&& neverOnAPush
+&& registryOnly
+&& scheduled
 && same "nix.extra_outputs" built packageOutputs
 && same "the deploy step's needs" deploy.needs gates
+&& same "the publish-batch-images step's needs" publish.needs gates

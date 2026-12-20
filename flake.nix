@@ -26,6 +26,8 @@
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       inherit (cargoToml.package) version;
 
+      ci = builtins.fromTOML (builtins.readFile ./ci.toml);
+
       sharedCi = (import ./prototypes/shared-ci/flake.nix).outputs {
         inherit nixpkgs;
       };
@@ -1578,15 +1580,17 @@
           };
 
           deployBundle = import ./nix/deploy.nix {
-            inherit pkgs revision;
+            inherit pkgs revision ci;
             root = ./.;
             images = {
               garimpo = image;
               garimpo-analyst = analystImageBundle.image;
-              garimpo-fuzz = fuzzImageBundle.image;
-              garimpo-mutants = mutantsImageBundle.image;
               garimpo-web = webImage;
               garimpo-worker = workerImageBundle.image;
+            };
+            batchImages = {
+              garimpo-fuzz = fuzzImageBundle.image;
+              garimpo-mutants = mutantsImageBundle.image;
             };
           };
 
@@ -1647,6 +1651,9 @@
             deploy =
               assert deployWaitsForEveryGate;
               deployBundle.deploy;
+            publishBatchImages =
+              assert deployWaitsForEveryGate;
+              deployBundle.publishBatchImages;
           };
 
           checks = {
@@ -1681,9 +1688,14 @@
 
           deploys = system == "x86_64-linux";
           deployWaitsForEveryGate = import ./nix/deploy-gates.nix {
-            inherit system checks packages;
+            inherit
+              ci
+              system
+              checks
+              packages
+              ;
             inherit (pkgs) lib;
-            ci = builtins.fromTOML (builtins.readFile ./ci.toml);
+            project = builtins.fromTOML (builtins.readFile ./garimpo.toml);
           };
         in
         {

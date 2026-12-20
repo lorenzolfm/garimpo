@@ -1,0 +1,77 @@
+shopt -s inherit_errexit
+
+registry=ghcr.io/lorenzolfm
+declare -A digests=()
+
+stop() {
+  echo "not $doing $sha: $*" >&2
+  exit 1
+}
+
+enter() {
+  export GIT_TERMINAL_PROMPT=0
+  cd "$(git rev-parse --show-toplevel)"
+  sha="$(git rev-parse HEAD)"
+  work="$(mktemp --directory)"
+  trap 'rm -rf -- "$work"' EXIT
+  if [ "$REVISION" != "$sha" ]; then
+    stop "the images are of $REVISION"
+  fi
+}
+
+fetch_main() {
+  timeout 2m git fetch --quiet --no-tags \
+    https://github.com/lorenzolfm/garimpo.git refs/heads/main
+}
+
+is_ancestor() {
+  git merge-base --is-ancestor "$1" "$2" 2>/dev/null
+}
+
+copy_image() {
+  skopeo --command-timeout 20m --tmpdir "$work" --insecure-policy \
+    copy --quiet --retry-times 3 "$@" >&2
+}
+
+push_images() {
+  local archive name digest
+  export REGISTRY_AUTH_FILE="$work/auth.json"
+  printf '{"auths":{"ghcr.io":{"auth":"%s"}}}\n' \
+    "$(printf '%s' "$ghcr_login" | base64 --wrap=0)" >"$REGISTRY_AUTH_FILE"
+
+  for archive in "$IMAGES"/*; do
+    name="${archive##*/}"
+    copy_image --digestfile "$work/digest" \
+      "docker-archive:$archive" "docker://$registry/$name:sha-$sha"
+    digest="$(<"$work/digest")"
+    if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      stop "skopeo gave no digest for $name: $digest"
+    fi
+    digests[$name]="$digest"
+    copy_image --preserve-digests \
+      "docker://$registry/$name@$digest" "docker://$registry/$name:$sha"
+    echo "pushed $registry/$name:$sha@$digest"
+  done
+
+  fetch_main
+  if [ "$(git rev-parse FETCH_HEAD)" != "$sha" ]; then
+    echo "main has moved on: leaving the main tags alone"
+    return
+  fi
+  for name in "${!digests[@]}"; do
+    copy_image --preserve-digests \
+      "docker://$registry/$name@${digests[$name]}" "docker://$registry/$name:main"
+  done
+}
+
+keep_builds() {
+  local archive
+  if [ ! -d "$ROOTS" ] || [ ! -w "$ROOTS" ]; then
+    echo "can't write to $ROOTS: the next run may have to build everything again" >&2
+    return
+  fi
+  for archive in "$IMAGES"/*; do
+    ln --symbolic --force --no-target-directory \
+      "$(readlink "$archive")" "$ROOTS/${archive##*/}"
+  done
+}

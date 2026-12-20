@@ -83,8 +83,9 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
 - `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker and analyst deploy
   change detection and transitive crate coverage)
-- `deployScript` (x86_64 Linux): `nix build .#checks.<sys>.deployScript` (`nix/deploy.sh` against
-  a fake homelab, registry and `image_deploy.py`)
+- `deployScript` (x86_64 Linux): `nix build .#checks.<sys>.deployScript` (`nix/deploy.sh` and
+  `nix/publish-batch-images.sh` against a fake homelab, registry and `image_deploy.py`, each with
+  the secrets `ci.toml` gives it)
 - `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
   (forbids tuple `select_expression = (...)` in `.rs`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
@@ -150,17 +151,21 @@ in homelab, it skips the analyst.
 
 ## Deploying from garimpo
 
-On a push to `main`, the `deploy` step of `ci.toml` (`nix/deploy.sh`) pushes the six images and
-moves homelab's pins in one pull request. [The runbook](docs/gitops-runbook.md#7-deploy-garimpo)
-says how it decides, what happens when garimpo restarts itself, and how to deploy when garimpo is
-broken.
+On a push to `main`, the `deploy` step of `ci.toml` (`nix/deploy.sh`) pushes the four images that
+homelab pins and moves the pins in one pull request. Once a day, and in a manual run of `main`, the
+`publish-batch-images` step (`nix/publish-batch-images.sh`) pushes `garimpo-fuzz` and
+`garimpo-mutants`. [The runbook](docs/gitops-runbook.md#7-deploy-garimpo) says how the deploy
+decides, what it builds, what happens when garimpo restarts itself, and how to deploy when garimpo
+is broken.
 
-- The step waits only for what its `needs` lists. Add each new flake check, package and step there,
-  and each package to `extra_outputs` too. The flake's checks and `.#deploy` fail to evaluate until
-  you do (`nix/deploy-gates.nix`).
-- No step can have `allow_failure`, and only the deploy can have `when`. garimpo counts an allowed
-  failure as passed, and skips the deploy when it skips a step that the deploy needs.
-- The step builds with `--cores 1`. With two, compiling the server ran out of memory under the
+- Each of the two steps waits only for what its `needs` lists. Add each new flake check, package and
+  step to both lists, and each package to `extra_outputs` too. The flake's checks, `.#deploy` and
+  `.#publishBatchImages` fail to evaluate until you do (`nix/deploy-gates.nix`).
+- No step can have `allow_failure`, and only these two steps can have `when`. garimpo counts an
+  allowed failure as passed, and skips a step when it skips one that the step needs.
+- `publish-batch-images` must never run on a push, and gets only the GHCR secrets. Both steps need
+  the one deploy worker, so on a push each deploy would wait for it.
+- Both steps build with `--cores 1`. With two, compiling the server ran out of memory under the
   deploy worker's 6 GiB limit.
 - `ci.yml` has its own copy of the worker's and the analyst's inputs. `workerDeploy` checks it.
   `nix/deploy.nix` derives them from the `Cargo.toml` files.
