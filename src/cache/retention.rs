@@ -131,7 +131,7 @@ async fn mark_upstream(pool: &database::Pool) -> Result<usize, stop::Error> {
     let mut marked = 0_usize;
     for _ in 0..UPSTREAM_PAGES_MAX {
         let page = database::within(
-            database::Budget::of(1),
+            database::Budget::of(2),
             features::nix_cache::mark_upstream_page(pool, after),
         )
         .await?;

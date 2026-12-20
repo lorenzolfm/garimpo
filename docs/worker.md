@@ -91,7 +91,9 @@ Keep the [upstream caches](#upstream-caches) configured too. Nix includes
 Verify a published store path on a second machine with
 `nix build --no-link --max-jobs 0 /nix/store/…`, which fetches from every configured
 cache and builds nothing. `nix copy --from` needs the whole closure in one cache, so it
-fails for a path that refers to an upstream one. Check the endpoint with `curl -fsS https://cache.example.ts.net/cache/main/nix-cache-info`.
+fails for a path that refers to an upstream one.
+
+Check the endpoint with `curl -fsS https://cache.example.ts.net/cache/main/nix-cache-info`.
 
 ### Upstream caches
 

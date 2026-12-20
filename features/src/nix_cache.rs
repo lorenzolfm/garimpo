@@ -902,24 +902,35 @@ pub struct UpstreamPage {
     pub next: Option<database::types::NixCacheNarinfoId>,
 }
 
+async fn signed_upstream(
+    records: Vec<database::queries::nix_cache::NarinfoRecord>,
+) -> Vec<database::queries::nix_cache::NarinfoRecord> {
+    let verified = tokio::task::spawn_blocking(move || {
+        records.into_iter().filter(is_signed_upstream).collect()
+    });
+    verified.await.unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
+}
+
 pub async fn mark_upstream_page(
     pool: &database::Pool,
     after: Option<database::types::NixCacheNarinfoId>,
 ) -> Result<UpstreamPage, database::Error> {
-    pool.write(async move |connection| {
-        let page =
-            database::queries::nix_cache::unmarked_signed_narinfos(connection, after).await?;
-        let signed: Vec<_> = page
-            .iter()
-            .filter(|record| is_signed_upstream(record))
-            .map(|record| record.narinfo.id)
-            .collect();
-        database::queries::nix_cache::mark_upstream(connection, &signed).await?;
-        let full = page.len() == usize::from(database::queries::nix_cache::UPSTREAM_PAGE);
-        let next = page.last().filter(|_| full).map(|record| record.narinfo.id);
-        Ok(UpstreamPage { marked: signed.len(), next })
-    })
-    .await
+    let page = pool
+        .read(async move |connection| {
+            database::queries::nix_cache::unmarked_signed_narinfos(connection, after).await
+        })
+        .await?;
+    let next = page.more_after().map(|record| record.narinfo.id);
+    let signed = signed_upstream(page.into_rows()).await;
+    if signed.is_empty() {
+        return Ok(UpstreamPage { marked: 0, next });
+    }
+    let marked = pool
+        .write(async move |connection| {
+            database::queries::nix_cache::mark_upstream(connection, &signed).await
+        })
+        .await?;
+    Ok(UpstreamPage { marked, next })
 }
 
 pub async fn get_cache_info(

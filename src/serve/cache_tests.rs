@@ -1927,6 +1927,140 @@ async fn cache_retention_drops_upstream_paths_without_dropping_their_dependents(
     drop(closer);
 }
 
+async fn publish_signed_paths(
+    pool: &database::Pool,
+    client: &tokio_postgres::Client,
+    key: &ed25519_dalek::SigningKey,
+    keys: &database::types::nix_cache::NixUpstreamKeys,
+    forged: usize,
+    signed: usize,
+) -> database::types::nix_cache::NixCacheName {
+    let main = database::types::nix_cache::NixCacheName::parse("main").unwrap();
+    database::within(database::Budget::of(2), async {
+        features::nix_cache::ensure_cache(pool, &seal::testing::cipher(), &main).await.unwrap();
+        let outcome = features::nix_cache::set_upstream_keys(pool, &main, keys.clone()).await;
+        assert_eq!(outcome.unwrap(), features::nix_cache::UpstreamKeysOutcome::Found(keys.clone()));
+    })
+    .await;
+    let nar = sha256(b"nar");
+    let no_references = database::types::nix_cache::NixReferences::parse_and_sort(vec![]).unwrap();
+    let (mut paths, mut signatures) = (Vec::new(), Vec::new());
+    for index in 0..forged + signed {
+        let path = format!("/nix/store/{index:032}-path");
+        let size = if index < forged { 4 } else { 3 };
+        let fingerprint = features::nix_cache::narinfo_fingerprint(
+            &path.parse().unwrap(),
+            &nar,
+            database::types::PositiveBigint::try_from(size).unwrap(),
+            &no_references,
+        );
+        signatures.push(features::nix_cache::sign_fingerprint(
+            &"upstream-1".parse().unwrap(),
+            key,
+            &fingerprint,
+        ));
+        paths.push(path);
+    }
+    client
+        .execute(
+            "WITH nar AS (
+               INSERT INTO nix_cache_nars (
+                 nar_sha256, nar_size, file_sha256, file_size, compression, created_at
+               ) VALUES (
+                 pg_catalog.sha256('nar'), 3, pg_catalog.sha256('file'), 4, 'zstd', now()
+               ) RETURNING id
+             )
+             INSERT INTO nix_cache_narinfos (
+               cache_id, nar_id, store_hash, store_path, references_basenames, signatures,
+               created_at
+             )
+             SELECT c.id, nar.id, substring(path FROM 12 FOR 32), path, '{}', ARRAY[signature],
+                    now()
+               FROM nar, nix_caches c, unnest($1::text[], $2::text[]) AS p (path, signature)
+              ORDER BY path",
+            &[&paths, &signatures],
+        )
+        .await
+        .unwrap();
+    main
+}
+
+#[tokio::test]
+async fn cache_retention_checks_upstream_signatures_beyond_the_first_page() {
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&test_database).await;
+    let dir = temp_cache_dir("upstream-pages");
+    let store = garimpo::cache::store::LocalNarStore::new(dir.clone());
+    store.ensure_ready().unwrap();
+    let (key, keys) = upstream_key();
+    let page = usize::from(database::queries::nix_cache::UPSTREAM_PAGE.get());
+    publish_signed_paths(&pool, &client, &key, &keys, page, page + 1).await;
+
+    let policy = retention_policy(14, i64::MAX, 0);
+    assert_eq!(garimpo::cache::retention::collect(&pool, &store, policy).await.unwrap(), 0);
+    let marked: Vec<String> = client
+        .query(
+            "SELECT i.store_path::text FROM nix_cache_upstream_paths up
+               JOIN nix_cache_narinfos i ON i.id = up.narinfo_id ORDER BY 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let expected: Vec<String> =
+        (page..=2 * page).map(|index| format!("/nix/store/{index:032}-path")).collect();
+    assert_eq!(marked, expected);
+    drop(closer);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn cache_marks_skip_paths_whose_keys_changed_or_that_left_after_the_check() {
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&test_database).await;
+    let (key, keys) = upstream_key();
+    let main = publish_signed_paths(&pool, &client, &key, &keys, 0, 2).await;
+    let checked = database::within(
+        database::Budget::of(1),
+        pool.read(async |connection| {
+            database::queries::nix_cache::unmarked_signed_narinfos(connection, None).await
+        }),
+    )
+    .await
+    .unwrap()
+    .into_rows();
+    assert_eq!(checked.len(), 2);
+    let mark = async || {
+        database::within(
+            database::Budget::of(1),
+            pool.write(async |connection| {
+                database::queries::nix_cache::mark_upstream(connection, &checked).await
+            }),
+        )
+        .await
+        .unwrap()
+    };
+    let nixos = database::types::nix_cache::NixUpstreamKeys::nixos();
+    for (current, marked) in [(nixos, 0), (keys, 1)] {
+        let replaced = database::within(
+            database::Budget::of(1),
+            features::nix_cache::set_upstream_keys(&pool, &main, current.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replaced, features::nix_cache::UpstreamKeysOutcome::Found(current));
+        assert_eq!(mark().await, marked);
+        client
+            .execute("DELETE FROM nix_cache_narinfos WHERE id = $1", &[&*checked[0].narinfo.id])
+            .await
+            .unwrap();
+    }
+    assert_eq!(mark().await, 0);
+    drop(closer);
+}
+
 #[tokio::test]
 async fn cache_leases_carry_upstream_keys_and_changing_them_forgets_the_marks() {
     let mut harness = CacheGrpcHarness::start(
@@ -1981,7 +2115,7 @@ async fn cache_leases_carry_upstream_keys_and_changing_them_forgets_the_marks() 
             features::nix_cache::UpstreamKeysOutcome::Found(keys)
         );
         let page = database::within(
-            database::Budget::of(1),
+            database::Budget::of(2),
             features::nix_cache::mark_upstream_page(&pool, None),
         )
         .await

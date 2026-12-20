@@ -235,12 +235,12 @@ pub async fn set_upstream_keys(
     Ok(true)
 }
 
-pub const UPSTREAM_PAGE: u16 = 256;
+pub const UPSTREAM_PAGE: std::num::NonZeroU16 = std::num::NonZeroU16::new(256).unwrap();
 
 pub async fn unmarked_signed_narinfos(
     connection: &mut crate::ReadConnection<'_>,
     after: Option<crate::types::NixCacheNarinfoId>,
-) -> Result<Vec<NarinfoRecord>, crate::Error> {
+) -> Result<crate::Page<NarinfoRecord>, crate::Error> {
     let marked = diesel::dsl::exists(
         crate::schema::nix_cache_upstream_paths::table.filter(
             crate::schema::nix_cache_upstream_paths::narinfo_id
@@ -269,28 +269,54 @@ pub async fn unmarked_signed_narinfos(
         .filter(diesel::dsl::not(marked))
         .order(crate::schema::nix_cache_narinfos::id.asc())
         .select(NarinfoRecord::as_select())
-        .load_at_most(connection, UPSTREAM_PAGE)
+        .load_page(connection, UPSTREAM_PAGE)
         .await
+}
+
+#[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::nix_cache_narinfos, check_for_backend(diesel::pg::Pg))]
+struct NarinfoUpstreamKeys {
+    id: crate::types::NixCacheNarinfoId,
+    #[diesel(select_expression = crate::schema::nix_caches::upstream_public_keys)]
+    upstream_public_keys: Option<crate::types::nix_cache::NixUpstreamKeys>,
 }
 
 pub async fn mark_upstream(
     connection: &mut crate::WriteConnection<'_>,
-    narinfos: &[crate::types::NixCacheNarinfoId],
-) -> Result<(), crate::Error> {
-    assert!(narinfos.len() <= usize::from(UPSTREAM_PAGE));
-    if narinfos.is_empty() {
-        return Ok(());
+    verified: &[NarinfoRecord],
+) -> Result<usize, crate::Error> {
+    assert!(verified.len() <= usize::from(UPSTREAM_PAGE.get()));
+    if verified.is_empty() {
+        return Ok(0);
     }
-    let values: Vec<_> = narinfos
+    let ids: Vec<_> = verified.iter().map(|record| record.narinfo.id).collect();
+    let current: Vec<NarinfoUpstreamKeys> = crate::schema::nix_cache_narinfos::table
+        .inner_join(
+            crate::schema::nix_caches::table
+                .on(crate::schema::nix_cache_narinfos::cache_id.eq(crate::schema::nix_caches::id)),
+        )
+        .filter(crate::schema::nix_cache_narinfos::id.eq_any(&ids))
+        .select(NarinfoUpstreamKeys::as_select())
+        .load_at_most(connection, UPSTREAM_PAGE.get())
+        .await?;
+    let current: std::collections::BTreeMap<_, _> =
+        current.into_iter().map(|row| (row.id, row.upstream_public_keys)).collect();
+    let values: Vec<_> = verified
         .iter()
-        .map(|id| crate::schema::nix_cache_upstream_paths::narinfo_id.eq(id))
+        .filter(|record| {
+            current.get(&record.narinfo.id) == Some(&record.cache.upstream_public_keys)
+        })
+        .map(|record| crate::schema::nix_cache_upstream_paths::narinfo_id.eq(record.narinfo.id))
         .collect();
+    if values.is_empty() {
+        return Ok(0);
+    }
+    let count = values.len();
     diesel::insert_into(crate::schema::nix_cache_upstream_paths::table)
         .values(values)
         .on_conflict_do_nothing()
-        .execute_at_most(connection, narinfos.len())
-        .await?;
-    Ok(())
+        .execute_at_most(connection, count)
+        .await
 }
 
 pub async fn find_narinfo(
