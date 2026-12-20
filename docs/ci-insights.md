@@ -35,7 +35,8 @@ the card was raised on, with its own dates, and follow-up compares against it.
   at least 5%. The estimate charges one median uncached duration per flaky commit, the time of one
   rerun. The failure and the pass must share the check, head commit, event and base commit,
   because a run with another event or base can do different work. Earlier attempts of a run
-  count too, from the release that began keeping their outcomes.
+  count too, from the release that began keeping their outcomes. The card goes away before the
+  flakes leave the 7 days when the check [stopped flaking](#checks-that-stopped-flaking).
 - **Cargo cache misses** require five distinct runs whose commands together rebuilt at least
   five external crates after restoring artifacts. See [Cargo cache misses](#cargo-cache-misses).
   Follow-up compares whole-job p95 with the original whole-job p95.
@@ -84,6 +85,16 @@ a check that just became slow gets one without waiting for its median over 7 day
 
 The queue card applies the same rules to the delay of each run across the fleet, and needs the
 change to be at least one day old, so a quiet or busy evening does not count.
+
+## Checks that stopped flaking
+
+After a fix, the sweep counts the commits on which the check ran and passed since its last flake.
+Cached passes do not count, because nothing ran. When the check would have passed that often by
+luck with less than 5% probability, it raises no card, and an open card expires with that number.
+
+The probability allows for how few commits the earlier rate comes from. A check that flaked on 4 of
+20 commits needs 16 passes in a row, and one that flaked on 10 of 200 needs 62. A single flake among
+20 commits says little about the rate, so it needs 72. A new flake starts the count again.
 
 ## Shared derivations
 

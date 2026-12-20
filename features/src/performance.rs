@@ -249,12 +249,34 @@ pub struct DailyFlakyPoint {
     pub flaky_rate: f64,
 }
 
+const SETTLED_LUCK_MAX: f64 = 0.05;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct FlakyCheckSummary {
     pub check_name: String,
     pub evaluated_commits: u32,
     pub flaky_commits: u32,
     pub flaky_rate: f64,
+    pub commits_until_flake: u32,
+    pub passes_since_flake: u32,
+}
+
+impl FlakyCheckSummary {
+    #[must_use]
+    pub fn has_settled(&self) -> bool {
+        if self.flaky_commits == 0 || self.passes_since_flake == 0 {
+            return false;
+        }
+        assert!(self.flaky_commits <= self.commits_until_flake);
+        let stable = f64::from(self.commits_until_flake - self.flaky_commits) + 1.0;
+        let flaky = f64::from(self.flaky_commits) + 1.0;
+        let streak_by_luck: f64 = (0..self.passes_since_flake)
+            .map(|pass| stable + f64::from(pass))
+            .map(|passes| passes / (passes + flaky))
+            .product();
+        assert!((0.0..=1.0).contains(&streak_by_luck));
+        streak_by_luck < SETTLED_LUCK_MAX
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -451,10 +473,26 @@ pub fn analyze_flaky_checks(
         std::collections::BTreeSet<(&str, &str)>,
     > = std::collections::BTreeMap::new();
 
+    let mut ran_since: std::collections::BTreeMap<(&str, &str), time::OffsetDateTime> =
+        std::collections::BTreeMap::new();
+    let mut passed_commits: std::collections::BTreeSet<(&str, &str)> =
+        std::collections::BTreeSet::new();
+
     for job in jobs {
+        let cached = is_cached(job);
         for outcome in attempt_outcomes(job) {
             if matches!(outcome.class, JobOutcomeClass::Pending | JobOutcomeClass::Cancelled) {
                 continue;
+            }
+            let passed = outcome.class == JobOutcomeClass::Succeeded;
+            if passed && !cached {
+                passed_commits.insert((job.name.as_str(), job.head_sha.as_str()));
+            }
+            if outcome.class == JobOutcomeClass::CodeFailure || (passed && !cached) {
+                ran_since
+                    .entry((job.name.as_str(), job.head_sha.as_str()))
+                    .and_modify(|since| *since = outcome.at.min(*since))
+                    .or_insert(outcome.at);
             }
             evaluated_on_day
                 .entry(outcome.at.date())
@@ -482,6 +520,30 @@ pub fn analyze_flaky_checks(
             .or_insert(passed_at);
     }
 
+    let mut last_flake: std::collections::BTreeMap<&str, time::OffsetDateTime> =
+        std::collections::BTreeMap::new();
+    for ((check_name, _), since) in &flaky_since {
+        if let Some(since) = since {
+            last_flake
+                .entry(check_name)
+                .and_modify(|last| *last = (*last).max(*since))
+                .or_insert(*since);
+        }
+    }
+    let mut until_and_since_flake: std::collections::BTreeMap<&str, (u32, u32)> =
+        std::collections::BTreeMap::new();
+    for ((check_name, head_sha), ran_at) in &ran_since {
+        let Some(last) = last_flake.get(check_name) else {
+            continue;
+        };
+        let (until, since) = until_and_since_flake.entry(check_name).or_insert((0, 0));
+        if ran_at <= last {
+            *until = until.saturating_add(1);
+        } else if passed_commits.contains(&(*check_name, *head_sha)) {
+            *since = since.saturating_add(1);
+        }
+    }
+
     let mut flaky_on_day: std::collections::BTreeMap<time::Date, u32> =
         std::collections::BTreeMap::new();
     let mut per_check_evaluated: std::collections::BTreeMap<&str, u32> =
@@ -506,11 +568,16 @@ pub fn analyze_flaky_checks(
         .into_iter()
         .map(|(check_name, evaluated_commits)| {
             let flaky_commits = per_check_flaky.get(check_name).copied().unwrap_or(0);
+            let (commits_until_flake, passes_since_flake) =
+                until_and_since_flake.get(check_name).copied().unwrap_or((0, 0));
+            assert!(flaky_commits <= commits_until_flake);
             FlakyCheckSummary {
                 check_name: check_name.to_owned(),
                 evaluated_commits,
                 flaky_commits,
                 flaky_rate: ratio(flaky_commits, evaluated_commits),
+                commits_until_flake,
+                passes_since_flake,
             }
         })
         .collect();
@@ -1582,6 +1649,70 @@ mod tests {
             assert_eq!(analysis.daily[0].evaluated_pairs, 1, "{name}");
             assert_eq!(analysis.daily[0].flaky_pairs, flaky, "{name}");
         }
+    }
+
+    #[test]
+    fn a_check_settles_only_after_more_passes_than_luck_explains() {
+        for (flaky_commits, commits_until_flake, needed) in
+            [(4, 20, 16), (10, 200, 62), (1, 20, 72), (1, 1, 5)]
+        {
+            let settled = |passes_since_flake| {
+                crate::performance::FlakyCheckSummary {
+                    check_name: "lint".to_owned(),
+                    evaluated_commits: commits_until_flake + passes_since_flake,
+                    flaky_commits,
+                    flaky_rate: 0.1,
+                    commits_until_flake,
+                    passes_since_flake,
+                }
+                .has_settled()
+            };
+            assert!(!settled(0));
+            assert!(!settled(needed - 1), "{flaky_commits} of {commits_until_flake}");
+            assert!(settled(needed), "{flaky_commits} of {commits_until_flake}");
+        }
+    }
+
+    #[test]
+    fn only_commits_that_ran_and_passed_after_the_last_flake_count_towards_settling() {
+        let failed = database::types::JobState::Failed;
+        let passed = database::types::JobState::Succeeded;
+        let lost = database::types::JobState::WorkerLost;
+        let at = time::OffsetDateTime::from_unix_timestamp(1_797_200_000).unwrap();
+        let job = |minutes: i64, commit: char, state, seconds: i64| {
+            let started_at = at + time::Duration::minutes(minutes);
+            sample_job(
+                minutes,
+                minutes,
+                &commit.to_string().repeat(40),
+                "lint",
+                state,
+                None,
+                started_at,
+                Some(started_at),
+                Some(started_at + time::Duration::seconds(seconds)),
+            )
+        };
+        let mut jobs = vec![
+            job(1, 'a', passed, 30),
+            job(2, 'b', failed, 30),
+            job(3, 'b', passed, 30),
+            job(4, 'a', passed, 30),
+            job(5, 'c', passed, 30),
+            job(6, 'd', passed, 0),
+            job(7, 'e', failed, 30),
+            job(8, 'f', lost, 30),
+            job(9, '1', passed, 30),
+        ];
+        let summary = |jobs: &[_]| {
+            let mut analysis = crate::performance::analyze_flaky_checks(jobs, &[at.date()]);
+            assert_eq!(analysis.by_check.len(), 1);
+            let check = analysis.by_check.remove(0);
+            (check.flaky_commits, check.commits_until_flake, check.passes_since_flake)
+        };
+        assert_eq!(summary(&jobs), (1, 2, 2));
+        jobs.push(job(10, 'e', passed, 30));
+        assert_eq!(summary(&jobs), (2, 5, 0));
     }
 
     #[test]

@@ -1344,6 +1344,7 @@ fn suggest_metrics_and_ci(
             && check.flaky_rate.is_finite()
             && check.flaky_rate >= FLAKY_CHECK_MIN_RATE
             && check.flaky_rate <= 1.0
+            && !check.has_settled()
     }) {
         let Some(duration) = inputs
             .check_duration_series
@@ -2919,6 +2920,8 @@ mod tests {
                 evaluated_commits: 10,
                 flaky_commits: 2,
                 flaky_rate: 0.20,
+                commits_until_flake: 10,
+                passes_since_flake: 0,
             }],
             fuzz_crashes: vec![super::FuzzCrashSignal {
                 signature: "cbor_reader:panic:index_oob".to_owned(),
@@ -3233,6 +3236,8 @@ mod tests {
                 evaluated_commits: 10,
                 flaky_commits: 2,
                 flaky_rate: f64::NAN,
+                commits_until_flake: 10,
+                passes_since_flake: 0,
             }],
             fuzz_crashes: vec![super::FuzzCrashSignal {
                 signature: "sig".repeat(120),
@@ -3516,6 +3521,36 @@ mod tests {
         };
         assert!(!super::finding_matches_project(&scoped_by_ns, &project_a, Some(&obs_a)));
         assert!(super::finding_matches_project(&scoped_by_ns, &project_b, Some(&obs_b)));
+    }
+
+    #[test]
+    fn a_flaky_card_expires_once_the_check_stopped_flaking() {
+        let jobs = [("lint", 0, 600, false)];
+        let mut inputs = inputs_for((1..=36).map(|id| completed_run(id, &jobs)).collect(), vec![]);
+        let card = database::queries::insights::OpenSuggestion {
+            id: database::types::InsightId::try_from(1).unwrap(),
+            fingerprint: super::CheckCard::FlakyCheck.fingerprint("lint"),
+            scope_value: Some(database::types::NonEmptyText::try_from("lint".to_owned()).unwrap()),
+        };
+        let mut judge = |passes_since_flake| {
+            inputs.flaky_checks = vec![crate::performance::FlakyCheckSummary {
+                check_name: "lint".to_owned(),
+                evaluated_commits: 20 + passes_since_flake,
+                flaky_commits: 4,
+                flaky_rate: 4.0 / f64::from(20 + passes_since_flake),
+                commits_until_flake: 20,
+                passes_since_flake,
+            }];
+            let findings = super::derivations::BuildFindings::of(&inputs);
+            let (_, confirmed) = super::ranked_suggestions(&inputs, &findings);
+            super::recheck::judge_check(&inputs, &findings, &confirmed, &card)
+        };
+        assert_eq!(judge(15), database::queries::insights::RecheckVerdict::Confirmed);
+        assert!(matches!(
+            judge(16),
+            database::queries::insights::RecheckVerdict::Expire(reason)
+                if reason.starts_with("The check passed on 16 commits since it last flaked")
+        ));
     }
 
     #[test]
