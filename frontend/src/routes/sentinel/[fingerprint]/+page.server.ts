@@ -1,4 +1,9 @@
-import { parseStepUpProof, readFormString, requireAuthenticatedSession } from "$lib/server/auth";
+import {
+  checkPasskeyEnrollment,
+  parseStepUpProof,
+  readFormString,
+  requireAuthenticatedSession,
+} from "$lib/server/auth";
 import { fileIssue, getFilingStatus, sentinelProblem } from "$lib/server/sentinel";
 import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -9,16 +14,28 @@ function validFingerprint(value: string) {
 }
 
 export const load: PageServerLoad = async ({ params, url, locals, depends }) => {
-  requireAuthenticatedSession(locals);
+  const session = requireAuthenticatedSession(locals);
   const fingerprint = validFingerprint(params.fingerprint);
   depends("garimpo:sentinel-finding");
-  try {
-    const { finding, filing } = await getFilingStatus(fingerprint, url.searchParams.get("action"));
-    return { pageTitle: finding.title, finding, filing };
-  } catch (caught) {
-    const { status, message } = sentinelProblem(caught);
+  const [statusResult, passkeyEnrollment] = await Promise.all([
+    getFilingStatus(fingerprint, url.searchParams.get("action")).then(
+      (value) => ({ ok: true as const, value }),
+      (caught) => ({ ok: false as const, caught }),
+    ),
+    checkPasskeyEnrollment(session.token),
+  ]);
+  if (!statusResult.ok) {
+    const { status, message } = sentinelProblem(statusResult.caught);
     error(status, message);
   }
+  const { finding, filing } = statusResult.value;
+  return {
+    pageTitle: finding.title,
+    finding,
+    filing,
+    passkeyEnrollment,
+    totpEnabled: session.totpEnabled,
+  };
 };
 
 export const actions = {
