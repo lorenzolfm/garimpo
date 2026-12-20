@@ -2367,7 +2367,8 @@ pub async fn lease_next_job(
     worker_id: crate::types::WorkerId,
     lease_ttl: LeaseTtl,
 ) -> Result<LeaseJobOutcome, crate::Error> {
-    lease_with_replacements(connection, worker_id, lease_ttl, &mut Vec::new()).await
+    let (outcome, _) = lease_with_replacements(connection, worker_id, lease_ttl).await?;
+    Ok(outcome)
 }
 
 pub struct ReplacedStep {
@@ -2380,11 +2381,13 @@ async fn start_pending_run(
     connection: &mut crate::WriteConnection<'_>,
     run_row: &RunRow,
 ) -> Result<RunRow, crate::Error> {
+    assert_eq!(run_row.state, crate::types::RunState::Pending);
     let now = connection.now();
     let next_version = next_run_version(run_row.version)?;
     diesel::update(
         crate::schema::runs::table
             .filter(crate::schema::runs::id.eq(run_row.id))
+            .filter(crate::schema::runs::version.eq(run_row.version))
             .filter(crate::schema::runs::state.eq(crate::types::RunState::Pending)),
     )
     .set((
@@ -2404,6 +2407,8 @@ async fn skip_replaced_step(
     replacement: crate::types::RunId,
 ) -> Result<ReplacedStep, crate::Error> {
     let now = connection.now();
+    assert_ne!(candidate.run.id, replacement);
+    assert_eq!(candidate.kind, crate::types::JobKind::Step);
     if candidate.run.state == crate::types::RunState::Pending {
         candidate.run = start_pending_run(connection, &candidate.run).await?;
     }
@@ -2425,7 +2430,20 @@ async fn skip_replaced_step(
     Ok(ReplacedStep { run, job_id: candidate.id, cascaded })
 }
 
+pub const REPLACEMENTS_PER_LEASE_MAX: usize = 16;
+
 pub async fn lease_with_replacements(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    lease_ttl: LeaseTtl,
+) -> Result<(LeaseJobOutcome, Vec<ReplacedStep>), crate::Error> {
+    let mut replaced = Vec::new();
+    let outcome = lease_job_inner(connection, worker_id, lease_ttl, &mut replaced).await?;
+    assert!(replaced.len() <= REPLACEMENTS_PER_LEASE_MAX);
+    Ok((outcome, replaced))
+}
+
+async fn lease_job_inner(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
     lease_ttl: LeaseTtl,
@@ -2499,6 +2517,9 @@ pub async fn lease_with_replacements(
                 break Some((candidate, ceiling));
             };
             replaced.push(skip_replaced_step(connection, candidate, replacement).await?);
+            if replaced.len() == REPLACEMENTS_PER_LEASE_MAX {
+                return Ok(LeaseJobOutcome::NoEligibleJob);
+            }
         }
     } else {
         None
@@ -4695,7 +4716,17 @@ impl NewJobSpec {
                         SKIP_REASON_KEY: SKIP_REASON_PATHS,
                     });
         }
-        if spec.get("allow_failure").is_none() && spec.get("when_status").is_none() {
+        if let Some(opt_in) = spec.get("skip_if_newer_ready") {
+            if !opt_in.is_boolean() {
+                return false;
+            }
+            let Some(secrets) = spec.get("secrets").and_then(serde_json::Value::as_array) else {
+                return false;
+            };
+            if secrets.is_empty() || !secrets.iter().all(serde_json::Value::is_string) {
+                return false;
+            }
+        } else if spec.get("allow_failure").is_none() && spec.get("when_status").is_none() {
             return true;
         }
         let Ok(policy) = StepPolicy::parse(&self.spec_json) else {

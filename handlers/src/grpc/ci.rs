@@ -580,7 +580,7 @@ fn parse_new_jobs(
         };
         if !job.valid_step_policy() {
             return Err(tonic::Status::invalid_argument(
-                "invalid jobs.spec_json allow_failure, when_status or skip_reason for this CI step",
+                "invalid jobs.spec_json step policy, skip_reason or skip_if_newer_ready",
             ));
         }
         parsed.push(job);

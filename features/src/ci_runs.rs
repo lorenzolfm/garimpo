@@ -348,12 +348,8 @@ pub async fn lease_job(
         .unwrap_or_else(|| unreachable!());
     let assignment = pool
         .write(async move |connection| {
-            let mut replaced = Vec::new();
-            let leased = database::queries::ci_runs::lease_with_replacements(
-                connection,
-                worker_id,
-                lease_ttl,
-                &mut replaced,
+            let (leased, replaced) = database::queries::ci_runs::lease_with_replacements(
+                connection, worker_id, lease_ttl,
             )
             .await?;
             for step in replaced {

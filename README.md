@@ -214,8 +214,10 @@ GitHub checks identify the replacement run.
 On default-branch pushes, a step with secrets can opt in to being skipped while queued
 when a newer push has the same opted-in step ready. Add
 `env = { GARIMPO_SKIP_IF_NEWER_READY = "true" }` to that step in `ci.toml`.
-Garimpo follows the recorded push SHAs, including across intervening runs. Missing history,
-unfinished checks and failed requirements leave the older step eligible. A newer deploy
+Garimpo follows GitHub push SHAs across intervening runs, excluding direct API requests.
+A lease request skips up to 16 steps. The next request continues through the queue.
+If the history is incomplete, cyclic or exceeds 4,096 entries, the older step stays eligible.
+Unfinished checks and failed requirements also leave it eligible. A newer deploy
 that already started or succeeded also replaces a waiting one. Workers finish any step
 they already leased. Skips link to the replacing run and count as passing for `garimpo / all`.
 Leave the setting off for steps that must run on every commit.

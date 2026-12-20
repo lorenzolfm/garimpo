@@ -7230,6 +7230,10 @@ fn only_ci_steps_can_set_valid_recovery_policies() -> Result<(), Box<dyn std::er
         serde_json::json!({"allow_failure": "true"}),
         serde_json::json!({"allow_failure": true, "command": ["echo"]}),
         serde_json::json!({"skip_reason": "other"}),
+        serde_json::json!({"skip_if_newer_ready": true}),
+        serde_json::json!({"skip_if_newer_ready": "true", "secrets": ["TOKEN"]}),
+        serde_json::json!({"skip_if_newer_ready": true, "secrets": []}),
+        serde_json::json!({"skip_if_newer_ready": true, "secrets": [null]}),
         serde_json::json!({"skip_reason": "paths", "allow_failure": true}),
     ] {
         assert!(!ci_step("invalid", vec![], 1, invalid)?.valid_step_policy());
@@ -8553,7 +8557,23 @@ async fn deploy_push(
     )?);
     let base_sha = Some(database::types::Commit::try_from(format!("{:040x}", seed - 1))?);
     let trigger = database::queries::ci_runs::RunTrigger::Push { base_sha };
-    run_on_ref(pool, project, trigger, "refs/heads/main", seed, jobs).await
+    let input = database::queries::ci_runs::CreateRunInput {
+        project_id: project,
+        trigger,
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: database::types::Commit::try_from(format!("{seed:040x}"))?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs,
+    };
+    let created = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_webhook_run(connection, &input).await
+        })
+        .await?;
+    let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
+        return Err(format!("expected Created, got {created:?}").into());
+    };
+    Ok(*run)
 }
 
 #[tokio::test]
@@ -8659,5 +8679,118 @@ async fn ready_deploys_follow_push_history_across_late_delivery_and_rerun()
         read_run(pool, newest.run.id).await?.jobs[0].lifecycle.state(),
         database::types::JobState::Leased
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn ready_deploys_bound_replacements_and_roll_back_without_dependencies()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let limit = database::queries::ci_runs::REPLACEMENTS_PER_LEASE_MAX;
+    let first = deploy_push(pool, project.id, 1, false, true).await?;
+    for seed in 2..=limit {
+        deploy_push(pool, project.id, seed, false, true).await?;
+    }
+    let last = deploy_push(pool, project.id, limit + 1, false, true).await?;
+    assert!(next_lease(pool, deployer.id).await?.is_none());
+    assert_eq!(
+        read_run(pool, last.run.id).await?.run.lifecycle.state(),
+        database::types::RunState::Pending
+    );
+    assert_eq!(next_lease(pool, deployer.id).await?.unwrap().run.id, last.run.id);
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let id = *first.jobs[0].id;
+    let error = client
+        .execute("UPDATE jobs SET replaced_by_run_id = NULL WHERE id = $1", &[&id])
+        .await
+        .unwrap_err();
+    assert_eq!(error.as_db_error().unwrap().constraint(), Some("jobs_check_replacement"));
+    client
+        .batch_execute(include_str!(
+            "../../migrations/2026-12-20-193000-0000_skip_waiting_deploy/down.sql"
+        ))
+        .await?;
+    let row = client
+        .query_one("SELECT condition_skipped IS NULL FROM jobs WHERE id = $1", &[&id])
+        .await?;
+    assert!(row.get::<_, bool>(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ready_deploys_do_not_follow_obsolete_pushes_past_a_reset()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let tip = deploy_push(pool, project.id, 1, false, true).await?;
+    let previous = deploy_push(pool, project.id, 2, false, true).await?;
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let rows = client.execute(
+        "INSERT INTO github_ref_heads (project_id, ref_name, source_ref, head_sha, previous_sha)
+         SELECT a.project_id, a.ref_name, a.ref_name, a.head_sha, b.head_sha
+         FROM runs a, runs b WHERE a.id = $1 AND b.id = $2",
+        &[&*tip.run.id, &*previous.run.id]
+    ).await?;
+    assert_eq!(rows, 1);
+    let leased = next_lease(pool, deployer.id).await?.unwrap();
+    assert_eq!(leased.run.id, tip.run.id);
+    let (second, _) =
+        pair_named_worker(pool, "second", vec!["nix".into(), "deploy".into()], 1).await?;
+    assert!(next_lease(pool, second.id).await?.is_none());
+    let replaced = read_run(pool, previous.run.id).await?;
+    assert!(matches!(
+        replaced.jobs[0].lifecycle,
+        database::queries::ci_runs::JobLifecycle::Skipped {
+            reason: database::queries::ci_runs::SkipReason::Replaced(by), ..
+        } if by == tip.run.id
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn ready_deploys_exclude_independent_pushes_from_history()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 3).await?;
+    let first = deploy_push(pool, project.id, 1, false, true).await?;
+    let direct = run_on_ref(
+        pool,
+        project.id,
+        database::queries::ci_runs::RunTrigger::Push { base_sha: Some(first.run.head_sha) },
+        "refs/heads/main",
+        2,
+        vec![ci_step(
+            "deploy",
+            vec![],
+            1,
+            serde_json::json!({
+                "secrets": ["TOKEN"], "skip_if_newer_ready": true
+            }),
+        )?],
+    )
+    .await?;
+    let last = deploy_push(pool, project.id, 3, false, true).await?;
+    for expected in [first, direct, last] {
+        let lease = next_lease(pool, deployer.id).await?.unwrap();
+        assert_eq!(lease.run.id, expected.run.id);
+        assert_eq!(lease.job.id, expected.jobs[0].id);
+    }
     Ok(())
 }
