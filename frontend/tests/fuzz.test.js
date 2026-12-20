@@ -202,6 +202,7 @@ before(async () => {
           finishedAt: { seconds: 1_700_086_400n, nanos: 0 },
           updatedAt: { seconds: 1_700_086_400n, nanos: 0 },
         },
+        jobIdsWaitingForDeployWorker: [],
         mcpActions: [
           { tool: "rerun_job", tokenName: "repair", at: { seconds: 1_700_086_405n, nanos: 0 } },
         ],

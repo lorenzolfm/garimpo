@@ -59,6 +59,7 @@ pub enum Error {
     Signal(std::io::Error),
     Batch(crate::batch::BatchError),
     Task(tokio::task::JoinError),
+    NotADeploy { job_id: i64, reason: &'static str },
 }
 
 impl std::fmt::Display for Error {
@@ -98,6 +99,11 @@ impl std::fmt::Display for Error {
             Self::Signal(error) => write!(f, "failed to watch for SIGTERM: {error}"),
             Self::Batch(error) => write!(f, "failed to initialize batch backend: {error}"),
             Self::Task(error) => write!(f, "a worker task failed: {error}"),
+            Self::NotADeploy { job_id, reason } => write!(
+                f,
+                "garimpo leased job {job_id} to this deploy worker, but {reason}; the worker \
+                 released it and stopped"
+            ),
         }
     }
 }
@@ -744,7 +750,7 @@ async fn pause(context: &Context, duration: std::time::Duration) {
     }
 }
 
-async fn slot(context: std::sync::Arc<Context>, slot: u16) {
+async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> {
     while !context.shutdown.is_cancelled() {
         if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
             pause(&context, context.poll_every).await;
@@ -769,7 +775,16 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) {
             continue;
         }
         match lease(&context).await {
-            Ok(Some(assignment)) => {
+            Ok(Some(mut assignment)) => {
+                if context.options.is_deploy_worker() {
+                    if let Some(reason) = crate::job::deploy_refusal(&assignment) {
+                        context.shutdown.cancel();
+                        let job_id = assignment.job.as_ref().map_or(0, |job| job.id);
+                        crate::job::refuse(&context, &assignment).await;
+                        return Err(Error::NotADeploy { job_id, reason });
+                    }
+                    crate::job::forget_caches(&mut assignment);
+                }
                 if let Some((weight, held_by)) = crate::job::batch_slot_hold_for_assignment(
                     &assignment,
                     context.options.ci_slot_memory_mib,
@@ -798,6 +813,7 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) {
             },
         }
     }
+    Ok(())
 }
 
 fn signals(shutdown: tokio_util::sync::CancellationToken) -> Result<(), Error> {
@@ -961,9 +977,9 @@ pub async fn serve_with_runtime(
     beating.spawn(heartbeats(std::sync::Arc::clone(&context), probe));
     let mut slot_result = Ok(());
     while let Some(joined) = slots.join_next().await {
-        if let Err(error) = joined {
+        if let Err(error) = joined.map_err(Error::Task).flatten() {
             context.shutdown.cancel();
-            slot_result = Err(Error::Task(error));
+            slot_result = slot_result.and(Err(error));
         }
     }
     context.shutdown.cancel();

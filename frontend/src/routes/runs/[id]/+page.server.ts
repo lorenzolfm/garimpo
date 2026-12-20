@@ -12,6 +12,7 @@ import {
   listWorkers,
   parseId,
   projectMode,
+  runJobViews,
   runView,
 } from "$lib/server/ci";
 import { mutationReports } from "$lib/server/mutants";
@@ -58,7 +59,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
     for (const summary of fuzzSummaryList) {
       fuzzSummaries[summary.jobId] = summary;
     }
-    const jobs = response.jobs.map(jobView);
+    const jobs = runJobViews(response);
     const requestedJobId = parseId(url.searchParams.get("job")?.trim());
     const initialJobId =
       requestedJobId !== null && jobs.some((job) => job.id === requestedJobId.toString())

@@ -171,7 +171,7 @@ kubectl exec deploy/garimpo -c garimpo -- \
 
 - `--machine <name>` must match the worker's `--name` (lowercase words joined by `-`, e.g., `homelab-2`, `desktop`, `macbook`).
 - `--ttl` accepts `s`, `m`, `h` units (e.g. `15m`, `1h`, `24h`; defaults to `15m`; maximum `24h`).
-- `--label` is optional and repeatable; server-side labels on the token are merged into the worker's labels on pairing.
+- `--label` is optional and repeatable; server-side labels on the token are merged into the worker's labels on pairing. The label `deploy` is reserved for [workers that run steps with secrets](worker.md#steps-with-secrets).
 
 ### Step 2a: Enroll a Homelab Kubernetes Worker (`kubeseal`)
 

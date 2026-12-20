@@ -361,6 +361,36 @@ describe("run detail master-detail SSR layout", () => {
     assert.match(body, /id="job-101"/);
   });
 
+  it("says which step waits for a deploy worker", () => {
+    const page = (/** @type {import("../src/lib/runs").JobView[]} */ jobs) =>
+      render(runDetailPage, {
+        props: {
+          data: {
+            initialJobId: "302",
+            pageTitle: "Run #240",
+            run: { ...sampleRun, state: "running", finishedAt: null },
+            jobs,
+            project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+            workerNames: {},
+            mcpActions: [],
+            mutations: [],
+            fuzzSummaries: {},
+          },
+          form: null,
+        },
+      }).body;
+    const build = makeJob({ id: "301", name: "build", state: "succeeded" });
+    const deploy = makeJob({ id: "302", name: "deploy", state: "queued", workerId: null });
+
+    const waiting = page([build, { ...deploy, waitsForDeployWorker: true }]);
+    assert.match(waiting, /Step deploy waits for a deploy worker\./);
+    assert.match(waiting, /Waiting for a deploy worker…/);
+
+    const queued = page([build, { ...deploy, waitsForDeployWorker: false }]);
+    assert.doesNotMatch(queued, /deploy worker/);
+    assert.match(queued, /Waiting for a worker…/);
+  });
+
   it("omits failure banner on all-passing runs and picks running or first job", () => {
     const jobs = [
       makeJob({ id: "201", name: "fmt", state: "succeeded", exitCode: 0 }),

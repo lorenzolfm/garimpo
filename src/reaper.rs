@@ -27,6 +27,16 @@ pub async fn run(database: database_runtime::Database, stop: stop::Stop) {
                 },
                 Err(error) => tracing::warn!(%error, "the leader's lease reaper failed"),
             }
+            let refused = database::within(
+                database::Budget::of(1),
+                features::ci_runs::refuse_steps_without_secrets(&pool),
+            )
+            .await;
+            match refused {
+                Ok(0) => {},
+                Ok(refused) => tracing::info!(refused, "failed the steps that get no secrets"),
+                Err(error) => tracing::warn!(%error, "the leader's step refusals failed"),
+            }
             let expired =
                 database::within(database::Budget::of(1), features::analyses::expire(&pool)).await;
             match expired {

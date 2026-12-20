@@ -266,7 +266,8 @@ fn terminal_timestamps(
         | database::queries::ci_runs::JobLifecycle::Incomplete {
             started_at, finished_at, ..
         } => (Some(*started_at), *finished_at),
-        database::queries::ci_runs::JobLifecycle::Skipped { finished_at, .. } => {
+        database::queries::ci_runs::JobLifecycle::Refused { finished_at, .. }
+        | database::queries::ci_runs::JobLifecycle::Skipped { finished_at, .. } => {
             (None, *finished_at)
         },
         database::queries::ci_runs::JobLifecycle::Failed { started_at, finished_at, .. }
@@ -1351,11 +1352,8 @@ async fn report_job_check_run_inner(
             ) {
                 return Ok(());
             }
-            let (title, summary) = features::github::queued_check_run_output_header(
-                mode,
-                &check_context.job.name,
-                &check_context.run,
-            );
+            let (title, summary) =
+                features::github::queued_job_check_run_output_header(check_context);
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::Queued { created_at: check_context.job.created_at },
@@ -1583,11 +1581,7 @@ async fn report_run_check_run_inner(
             if check_context.run.lifecycle != database::queries::ci_runs::RunLifecycle::Pending {
                 return Ok(());
             }
-            let (title, summary) = features::github::queued_check_run_output_header(
-                mode,
-                &features::github::AGGREGATE_JOB_NAME,
-                &check_context.run,
-            );
+            let (title, summary, _) = features::github::run_check_run_output(check_context);
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::Queued { created_at: check_context.run.created_at },

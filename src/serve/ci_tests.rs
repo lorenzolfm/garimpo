@@ -30,7 +30,7 @@ async fn connect_control(served: &crate::testing::Served) -> (ControlClient, Str
 }
 
 #[tokio::test]
-async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secrets() {
+async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let served = crate::testing::Served::start().await.unwrap();
     let (mut control, admin_token) = connect_control(&served).await;
     let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
@@ -185,19 +185,6 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .await
         .unwrap();
 
-    control
-        .upsert_project_secret(bearer_request(
-            crate::proto::UpsertProjectSecretRequest {
-                project_id: project.id,
-                name: "UNDECLARED_TOKEN".to_owned(),
-                branch_pattern: "refs/heads/main".to_owned(),
-                plaintext_value: b"must-stay-on-the-server".to_vec(),
-            },
-            &admin_token,
-        ))
-        .await
-        .unwrap();
-
     let Err(pr_secret_err) = control
         .upsert_project_secret(bearer_request(
             crate::proto::UpsertProjectSecretRequest {
@@ -264,8 +251,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                         arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                     }),
                     required_labels: vec!["nix".to_owned()],
-                    spec_json: r#"{"ci_toml_step":"nix-eval","secrets":["DEPLOY_TOKEN"]}"#
-                        .to_owned(),
+                    spec_json: r#"{"ci_toml_step":"nix-eval"}"#.to_owned(),
                     max_attempts: Some(2),
                 }],
             },
@@ -276,20 +262,6 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .into_inner();
     let eval_job = &main_run.jobs[0];
 
-    let db = served.look().await.unwrap();
-    let flip_tag = "UPDATE project_secrets SET ciphertext = set_byte(
-        ciphertext, length(ciphertext) - 1, get_byte(ciphertext, length(ciphertext) - 1) # 1
-    ) WHERE name = 'DEPLOY_TOKEN'";
-    assert_eq!(db.execute(flip_tag, &[]).await.unwrap(), 1);
-    let Err(failed) = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
-        .await
-    else {
-        panic!("a corrupt secret must prevent assignment");
-    };
-    assert_eq!(failed.code(), tonic::Code::Internal);
-    assert_eq!(db.execute(flip_tag, &[]).await.unwrap(), 1);
-
     let assignment = worker_client
         .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
         .await
@@ -298,10 +270,8 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .assignment
         .unwrap();
     assert_eq!(assignment.job.as_ref().unwrap().id, eval_job.id);
-    assert_eq!(assignment.lease_id, 2);
-    assert_eq!(assignment.secrets.len(), 1);
-    assert_eq!(assignment.secrets[0].name, "DEPLOY_TOKEN");
-    assert_eq!(assignment.secrets[0].value, b"secret-deploy-value");
+    assert_eq!(assignment.lease_id, 1);
+    assert!(assignment.secrets.is_empty());
 
     let mut baseline = String::from("PASS [0.005s] (1/12) lib slow_on_pr\n");
     for index in 2..12 {
@@ -423,8 +393,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
                         arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                     }),
                     required_labels: vec!["nix".to_owned()],
-                    spec_json: r#"{"ci_toml_step":"nix-eval","secrets":["DEPLOY_TOKEN"]}"#
-                        .to_owned(),
+                    spec_json: r#"{"ci_toml_step":"nix-eval"}"#.to_owned(),
                     max_attempts: Some(1),
                 }],
             },

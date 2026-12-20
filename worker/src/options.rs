@@ -14,6 +14,7 @@ pub const CI_SLOT_MEMORY_MIB_MAX: u32 = 1_048_576;
 pub const BATCH_SLOT_BASELINE_MEMORY_MIB: u32 = 1_024;
 pub const LABELS_MAX: usize = 32;
 pub const COMMAND_ARGS_MAX: usize = 64;
+pub const DEPLOY_LABEL: &str = "deploy";
 
 const _: () = assert!(LEASE_TTL_MIN.as_secs() <= LEASE_TTL_DEFAULT.as_secs());
 const _: () = assert!(LEASE_TTL_DEFAULT.as_secs() <= LEASE_TTL_MAX.as_secs());
@@ -139,6 +140,11 @@ fn seconds(
 }
 
 impl RunOptions {
+    #[must_use]
+    pub fn is_deploy_worker(&self) -> bool {
+        self.labels.iter().any(|label| label == DEPLOY_LABEL)
+    }
+
     pub fn parse(arguments: Vec<String>) -> Result<Self, OptionError> {
         let mut given = Given::default();
         let mut iter = arguments.into_iter();

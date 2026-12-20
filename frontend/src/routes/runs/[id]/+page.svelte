@@ -44,6 +44,7 @@
     isTerminalRun,
     shortSha,
     stateTone,
+    deployWaitText,
     type JobView,
     type LogChunkView,
     type RunSnapshot,
@@ -143,6 +144,7 @@
   let mobileJobsOpen = $state(false);
   let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
 
+  const deployWait = $derived(deployWaitText(jobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
   const visibleJobs = $derived(filterJobs(jobs, jobFilter));
   const selectedJobId = $derived(
@@ -1063,6 +1065,11 @@
   {#if streamProblem}
     <AlertBanner tone="error">{streamProblem}</AlertBanner>
   {/if}
+  {#if deployWait !== null}
+    <AlertBanner tone="status" title={deployWait} class="wrap-anywhere">
+      <p>A step with secrets runs only on a deploy worker. It stays queued until one is free.</p>
+    </AlertBanner>
+  {/if}
   {#if cargoCacheSummary}
     {@const firstCacheJob = cargoCacheSummary.jobs[0].job}
     {@const work = externalWork(cargoCacheSummary.totalExternal)}
@@ -1293,7 +1300,9 @@
               </span>
               <StatusBadge
                 tone={stateTone(job.state)}
-                label={jobStateLabel(job.state)}
+                label={job.waitsForDeployWorker
+                  ? "Waiting for a deploy worker"
+                  : jobStateLabel(job.state)}
                 size="sm"
                 live={false}
               />
