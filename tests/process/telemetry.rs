@@ -119,7 +119,11 @@ fn histogram_points(
     )],
     name: &str,
 ) -> Vec<Vec<opentelemetry_proto::tonic::common::v1::KeyValue>> {
-    histogram_counts(metrics, name, &DURATION_BUCKETS).into_iter().map(|(point, _)| point).collect()
+    let mut buckets = DURATION_BUCKETS.to_vec();
+    if name == "rpc.server.call.duration" {
+        buckets.extend([15.0, 30.0, 60.0, 120.0]);
+    }
+    histogram_counts(metrics, name, &buckets).into_iter().map(|(point, _)| point).collect()
 }
 
 fn histogram_counts(

@@ -554,7 +554,7 @@ fn receive_verified_nar(
     expected_file_sha256: database::types::Sha256Digest,
     expected_file_size: database::types::PositiveBigint,
     mut chunks: tokio::sync::mpsc::Receiver<features::nix_cache::NarUploadChunk>,
-) -> Result<TempFileGuard, features::nix_cache::NarWriteError> {
+) -> Result<(TempFileGuard, features::nix_cache::NarTimings), features::nix_cache::NarWriteError> {
     let expected_nar_size_u64 = u64::try_from(*expected_nar_size)
         .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
     let expected_file_size_u64 = u64::try_from(*expected_file_size)
@@ -574,6 +574,7 @@ fn receive_verified_nar(
         });
     }
 
+    let allocation = std::time::Instant::now();
     let (temp_path, mut temp_file) = store
         .allocate_temp_file()
         .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
@@ -583,6 +584,7 @@ fn receive_verified_nar(
     let mut chunks_received: u32 = 0;
     let mut total_compressed: u64 = 0;
     let mut finished = false;
+    let mut storage = allocation.elapsed();
     while let Some(item) = chunks.blocking_recv() {
         match item {
             features::nix_cache::NarUploadChunk::Data(chunk) => {
@@ -611,10 +613,12 @@ fn receive_verified_nar(
                     ));
                 }
                 chunks_received += 1;
+                let write = std::time::Instant::now();
                 temp_file
                     .write_all(&chunk)
                     .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
                 file_hasher.update(&chunk);
+                storage += write.elapsed();
             },
             features::nix_cache::NarUploadChunk::Finish => {
                 finished = true;
@@ -634,6 +638,7 @@ fn receive_verified_nar(
     }
     assert_eq!(total_compressed, expected_file_size_u64);
     assert!(chunks_received <= features::nix_cache::UPLOAD_NAR_CHUNKS_MAX);
+    let finalize = std::time::Instant::now();
     let file_digest: [u8; database::types::SHA256_BYTES] = file_hasher.finalize().into();
     if database::types::Sha256Digest::from(file_digest) != expected_file_sha256 {
         return Err(features::nix_cache::NarWriteError::InvalidData(
@@ -644,12 +649,14 @@ fn receive_verified_nar(
         .sync_all()
         .map_err(|error| features::nix_cache::NarWriteError::Io(error.to_string()))?;
     drop(temp_file);
+    storage += finalize.elapsed();
 
     let temp_path_ref =
         guard.path.as_deref().unwrap_or_else(|| unreachable!("TempFileGuard holds temp path"));
+    let verify = std::time::Instant::now();
     verify_zstd_nar_file(temp_path_ref, nar_sha256, expected_nar_size_u64)?;
 
-    Ok(guard)
+    Ok((guard, features::nix_cache::NarTimings { storage, verification: verify.elapsed() }))
 }
 
 impl features::nix_cache::NarWriter for LocalNarStore {
@@ -676,7 +683,7 @@ impl features::nix_cache::NarWriter for LocalNarStore {
             let task_error = |error| {
                 features::nix_cache::NarWriteError::Io(format!("NAR writer task failed: {error}"))
             };
-            let mut verified = tokio::task::spawn_blocking(move || {
+            let (mut verified, timings) = tokio::task::spawn_blocking(move || {
                 receive_verified_nar(
                     &store,
                     nar_sha256,
@@ -703,7 +710,12 @@ impl features::nix_cache::NarWriter for LocalNarStore {
                         (file_sha256, file_size)
                     },
                 };
-                Ok(features::nix_cache::StagedNar { guard: Box::new(lock), file_sha256, file_size })
+                Ok(features::nix_cache::StagedNar {
+                    timings,
+                    guard: Box::new(lock),
+                    file_sha256,
+                    file_size,
+                })
             })
             .await
             .map_err(task_error)?

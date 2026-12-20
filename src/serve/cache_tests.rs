@@ -1532,6 +1532,94 @@ async fn cache_retention_keeps_each_latest_closure_including_reused_paths() {
 }
 
 #[tokio::test]
+async fn cache_upload_metrics_only_count_successful_transfers() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let mut harness = CacheGrpcHarness::start(
+        "cache-metrics",
+        true,
+        features::nix_cache::RunUploadLimiter::new(),
+    )
+    .await;
+    let bearer = harness.pair_worker("worker-a").await;
+    let project = harness.upsert_project("one", 5101, Some("main")).await;
+    let (job, lease) = harness.running_push(project.id, &bearer, "main").await;
+    let path = "/nix/store/00000000000000000000000000000001-output";
+    let raw = path.as_bytes();
+    let compressed = zstd::stream::encode_all(raw, 3).unwrap();
+    let request = |bytes: &[u8]| {
+        let meta = upload_metadata("main", job, lease, path, raw, bytes, Vec::new());
+        bearer_request(tokio_stream::iter(upload_stream_messages(meta, bytes, 4)), &bearer)
+    };
+    let error = harness.worker.upload_nar(request(b"invalid zstd")).await.unwrap_err();
+    assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    let created = harness.worker.upload_nar(request(&compressed)).await.unwrap().into_inner();
+    assert_eq!(created.bytes_received, u64::try_from(compressed.len()).unwrap());
+    let duplicate = harness.worker.upload_nar(request(&compressed)).await.unwrap().into_inner();
+    assert_eq!(duplicate.bytes_received, 0);
+
+    meters.force_flush().unwrap();
+    let snapshot = exporter.get_finished_metrics().unwrap();
+    let mut durations = std::collections::BTreeMap::new();
+    let mut throughput = None;
+    for metric in snapshot
+        .last()
+        .unwrap()
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+    {
+        let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+            opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+        ) = metric.data()
+        else {
+            continue;
+        };
+        match metric.name() {
+            "garimpo.nar.upload.duration" => {
+                assert_eq!(metric.unit(), "s");
+                for point in histogram.data_points() {
+                    assert_eq!(point.count(), 1);
+                    assert_eq!(
+                        point.bounds().collect::<Vec<_>>(),
+                        [
+                            0.0001, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
+                            7.5, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0,
+                        ]
+                    );
+                    assert_eq!(point.attributes().count(), 1);
+                    let phase = point.attributes().next().unwrap();
+                    assert_eq!(phase.key.as_str(), "upload.phase");
+                    assert!(point.sum() >= 0.0 && point.sum().is_finite());
+                    assert!(durations.insert(phase.value.to_string(), point.sum()).is_none());
+                }
+            },
+            "garimpo.nar.upload.throughput" => {
+                assert_eq!(metric.unit(), "By/s");
+                assert_eq!(histogram.data_points().count(), 1);
+                let point = histogram.data_points().next().unwrap();
+                assert_eq!(point.count(), 1);
+                assert_eq!(point.attributes().count(), 0);
+                let bounds = std::iter::successors(Some(65_536.0), |value| Some(value * 2.0));
+                assert!(point.bounds().eq(bounds.take(17)));
+                throughput = Some(point.sum());
+            },
+            _ => {},
+        }
+    }
+    assert_eq!(durations.len(), 5);
+    assert!(durations["storage"] > 0.0);
+    assert!(durations["verify"] > 0.0);
+    assert!(durations["receive"] > 0.0);
+    assert!(durations["transfer"] >= durations["receive"] + durations["backpressure"]);
+    let bytes = f64::from(u32::try_from(compressed.len()).unwrap());
+    assert!((throughput.unwrap() * durations["transfer"] - bytes).abs() < 1e-9);
+}
+
+#[tokio::test]
 async fn cache_upload_refuses_a_stale_lease_even_if_it_ends_mid_stream() {
     let mut harness =
         CacheGrpcHarness::start("cache-fence", true, features::nix_cache::RunUploadLimiter::new())
