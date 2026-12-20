@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { AlertBanner, DataTable, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import { AlertBanner, CopyButton, DataTable, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import { formatTime, shortSha, stateTone } from "$lib/runs";
@@ -10,6 +10,11 @@
   const slug = $derived(data.project.slug);
   const unackedCrashes = $derived(data.fuzzing.unacknowledgedCrashes);
   const fuzzTargetCount = $derived(data.fuzzing.targets.length);
+
+  const copyButtonClass =
+    "inline-flex min-h-8 items-center rounded-control border border-border-default " +
+    "bg-surface-subtle px-3 font-mono text-xs font-medium text-fg-primary transition-colors " +
+    "hover:border-border-strong hover:bg-surface-elevated";
 
   const runColumns: DataTableColumns = [
     { label: "Run" },
@@ -65,6 +70,42 @@
       >
         Open Fuzzing tab
       </a>
+    </div>
+  </SurfaceCard>
+
+  <SurfaceCard as="section" ariaLabelledby="status-badge-heading" class="space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 id="status-badge-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
+          Status badge
+        </h2>
+        <p class="mt-1 text-sm text-fg-secondary">
+          Live build status for <span class="font-mono">{data.project.defaultBranch}</span
+          >.{#if data.project.visibility === "private"}
+            Includes a scoped token for this private project.
+          {/if}
+        </p>
+      </div>
+      <img
+        src={data.badgePath}
+        alt={`Build status badge for ${slug}`}
+        class="h-5 w-auto rounded-xs"
+      />
+    </div>
+
+    <div class="space-y-2">
+      <div class="flex items-center justify-between gap-2">
+        <span class="font-mono text-xs text-fg-secondary">Markdown snippet</span>
+        <CopyButton
+          value={data.badgeMarkdown}
+          label="Copy Markdown"
+          statusMessage="Copied badge Markdown snippet"
+          class={copyButtonClass}
+        />
+      </div>
+      <pre
+        class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
+               font-mono text-xs text-fg-primary"><code>{data.badgeMarkdown}</code></pre>
     </div>
   </SurfaceCard>
 

@@ -1,0 +1,320 @@
+use axum::response::IntoResponse as _;
+
+const SVG_CONTENT_TYPE: &str = "image/svg+xml; charset=utf-8";
+const CACHE_CONTROL_NO_CACHE: &str = "no-cache";
+const NOSNIFF: &str = "nosniff";
+const BADGE_LABEL: &str = "build";
+const BADGE_HEIGHT: usize = 20;
+const CHAR_WIDTH_PX: usize = 7;
+const HORIZONTAL_PADDING_PX: usize = 12;
+const LABEL_COLOR: &str = "#555555";
+
+const COLOR_PASSING: &str = "#2da44e";
+const COLOR_FAILING: &str = "#cf222e";
+const COLOR_RUNNING: &str = "#0969da";
+const COLOR_PENDING: &str = "#bf8700";
+const COLOR_NEUTRAL: &str = "#6e7781";
+
+#[derive(serde::Deserialize)]
+struct BadgeQuery {
+    branch: Option<String>,
+    token: Option<String>,
+}
+
+enum BadgeLookup {
+    NotFound,
+    Status(Option<database::types::RunState>),
+}
+
+pub(super) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
+    crate::rest::budgeted::BudgetedRouter::new(
+        database::Budget::of(1),
+        axum::Router::new().route("/badges/{slug}", axum::routing::get(handle_badge)),
+    )
+}
+
+#[must_use]
+pub(crate) fn badge_token(
+    indexes: &blind_index::Indexes,
+    project_public_id: database::types::Uuidv7,
+) -> String {
+    let token = blind_index::ProjectBadgeToken::generate(indexes, project_public_id.as_bytes());
+    encode_hex(token.as_bytes())
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_token(raw: &str) -> Option<[u8; blind_index::ProjectBadgeToken::BYTES]> {
+    let raw = raw.as_bytes();
+    if raw.len() != blind_index::ProjectBadgeToken::BYTES * 2 {
+        return None;
+    }
+    let mut bytes = [0_u8; blind_index::ProjectBadgeToken::BYTES];
+    for (index, slot) in bytes.iter_mut().enumerate() {
+        let high = hex_nibble(raw[index * 2])?;
+        let low = hex_nibble(raw[index * 2 + 1])?;
+        *slot = (high << 4) | low;
+    }
+    Some(bytes)
+}
+
+fn normalize_branch_ref(branch: &str) -> String {
+    if branch.starts_with("refs/heads/") {
+        branch.to_owned()
+    } else {
+        format!("refs/heads/{branch}")
+    }
+}
+
+fn status_presentation(state: Option<database::types::RunState>) -> (&'static str, &'static str) {
+    match state {
+        Some(database::types::RunState::Succeeded) => ("passing", COLOR_PASSING),
+        Some(database::types::RunState::Failed) => ("failing", COLOR_FAILING),
+        Some(database::types::RunState::Running) => ("running", COLOR_RUNNING),
+        Some(database::types::RunState::Pending) => ("pending", COLOR_PENDING),
+        Some(database::types::RunState::Cancelled) => ("cancelled", COLOR_NEUTRAL),
+        None => ("unknown", COLOR_NEUTRAL),
+    }
+}
+
+fn escape_xml(input: &str) -> String {
+    let mut escaped = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn segment_width(text: &str) -> usize {
+    text.chars().count().saturating_mul(CHAR_WIDTH_PX).saturating_add(HORIZONTAL_PADDING_PX)
+}
+
+fn render_svg(label: &str, status: &str, status_color: &str) -> String {
+    let label_width = segment_width(label);
+    let status_width = segment_width(status);
+    let total_width = label_width + status_width;
+    let label_x = label_width * 5;
+    let status_x = (label_width * 10) + (status_width * 5);
+    let label_text_len = label_width.saturating_sub(HORIZONTAL_PADDING_PX) * 10;
+    let status_text_len = status_width.saturating_sub(HORIZONTAL_PADDING_PX) * 10;
+    let escaped_label = escape_xml(label);
+    let escaped_status = escape_xml(status);
+    let escaped_color = escape_xml(status_color);
+    let title = format!("{escaped_label}: {escaped_status}");
+
+    format!(
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{total_width}" "#,
+            r#"height="{height}" role="img" aria-label="{title}">"#,
+            r#"<title>{title}</title>"#,
+            r#"<clipPath id="r"><rect width="{total_width}" height="{height}" "#,
+            r##"rx="3" fill="#fff"/></clipPath>"##,
+            r#"<g clip-path="url(#r)">"#,
+            r#"<rect width="{label_width}" height="{height}" fill="{label_color}"/>"#,
+            r#"<rect x="{label_width}" width="{status_width}" height="{height}" "#,
+            r#"fill="{escaped_color}"/>"#,
+            r#"</g>"#,
+            r##"<g fill="#fff" text-anchor="middle" "##,
+            r#"font-family="Verdana,Geneva,DejaVu Sans,sans-serif" "#,
+            r#"text-rendering="geometricPrecision" font-size="110">"#,
+            r#"<text x="{label_x}" y="140" transform="scale(.1)" "#,
+            r#"textLength="{label_text_len}">{escaped_label}</text>"#,
+            r#"<text x="{status_x}" y="140" transform="scale(.1)" "#,
+            r#"textLength="{status_text_len}">{escaped_status}</text>"#,
+            r#"</g></svg>"#,
+        ),
+        total_width = total_width,
+        height = BADGE_HEIGHT,
+        title = title,
+        label_width = label_width,
+        label_color = LABEL_COLOR,
+        status_width = status_width,
+        escaped_color = escaped_color,
+        label_x = label_x,
+        label_text_len = label_text_len,
+        escaped_label = escaped_label,
+        status_x = status_x,
+        status_text_len = status_text_len,
+        escaped_status = escaped_status,
+    )
+}
+
+fn not_found() -> crate::rest::Refusal {
+    crate::rest::Refusal::new(axum::http::StatusCode::NOT_FOUND, "badge not found")
+}
+
+async fn handle_badge(
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    axum::extract::Path(raw_slug): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<BadgeQuery>,
+) -> Result<axum::response::Response, crate::rest::Refusal> {
+    let Some(stem) = raw_slug.strip_suffix(".svg") else {
+        return Err(not_found());
+    };
+    let Ok(slug) = stem.parse::<database::types::ProjectSlug>() else {
+        return Err(not_found());
+    };
+    let indexes = std::sync::Arc::clone(&state.indexes);
+    let query_branch = query.branch;
+    let query_token = query.token;
+
+    let outcome = state
+        .database
+        .read(async move |connection| {
+            let Some(project) = database::queries::projects::get_by_slug(connection, &slug).await?
+            else {
+                return Ok(BadgeLookup::NotFound);
+            };
+            if project.visibility == database::types::ProjectVisibility::Private {
+                let verified = query_token.as_deref().and_then(decode_token).is_some_and(|bytes| {
+                    blind_index::ProjectBadgeToken::verifies(
+                        &indexes,
+                        project.public_id.as_bytes(),
+                        &bytes,
+                    )
+                });
+                if !verified {
+                    return Ok(BadgeLookup::NotFound);
+                }
+            }
+            let target_branch = query_branch
+                .as_deref()
+                .map(str::trim)
+                .filter(|branch| !branch.is_empty())
+                .unwrap_or(&project.default_branch);
+            let normalized = normalize_branch_ref(target_branch);
+            let Ok(ref_name) = database::types::GitRefName::try_from(normalized) else {
+                return Ok(BadgeLookup::Status(None));
+            };
+            let filters = database::queries::ci_runs::RunListFilters {
+                project_id: Some(project.id),
+                ref_name: Some(ref_name),
+                ..database::queries::ci_runs::RunListFilters::default()
+            };
+            let page = database::queries::ci_runs::list_runs(
+                connection,
+                &filters,
+                None,
+                std::num::NonZeroU16::MIN,
+            )
+            .await?;
+            Ok(BadgeLookup::Status(page.rows().first().map(|run| run.lifecycle.state())))
+        })
+        .await
+        .map_err(|error| crate::rest::database_refusal(&error))?;
+
+    let status = match outcome {
+        BadgeLookup::NotFound => return Err(not_found()),
+        BadgeLookup::Status(status) => status,
+    };
+    let (status_label, status_color) = status_presentation(status);
+    let svg = render_svg(BADGE_LABEL, status_label, status_color);
+
+    let mut response = (axum::http::StatusCode::OK, svg).into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(SVG_CONTENT_TYPE),
+    );
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static(CACHE_CONTROL_NO_CACHE),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static(NOSNIFF),
+    );
+    Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn xml_escaping_neutralizes_special_characters() {
+        let escaped = super::escape_xml(r#"<script>&"'</script>"#);
+        assert_eq!(escaped, "&lt;script&gt;&amp;&quot;&#39;&lt;/script&gt;");
+    }
+
+    #[test]
+    fn render_svg_escapes_dynamic_text_and_includes_status() {
+        let svg = super::render_svg("build & ci", "<failing>", "#cf222e");
+        assert!(svg.starts_with("<svg "));
+        assert!(svg.ends_with("</svg>"));
+        assert!(svg.contains("<title>build &amp; ci: &lt;failing&gt;</title>"));
+        assert!(!svg.contains("<failing>"));
+    }
+
+    #[test]
+    fn status_presentation_maps_every_run_state_and_missing_run() {
+        assert_eq!(
+            super::status_presentation(Some(database::types::RunState::Succeeded)),
+            ("passing", super::COLOR_PASSING),
+        );
+        assert_eq!(
+            super::status_presentation(Some(database::types::RunState::Failed)),
+            ("failing", super::COLOR_FAILING),
+        );
+        assert_eq!(
+            super::status_presentation(Some(database::types::RunState::Running)),
+            ("running", super::COLOR_RUNNING),
+        );
+        assert_eq!(
+            super::status_presentation(Some(database::types::RunState::Pending)),
+            ("pending", super::COLOR_PENDING),
+        );
+        assert_eq!(
+            super::status_presentation(Some(database::types::RunState::Cancelled)),
+            ("cancelled", super::COLOR_NEUTRAL),
+        );
+        assert_eq!(super::status_presentation(None), ("unknown", super::COLOR_NEUTRAL));
+    }
+
+    #[test]
+    fn normalize_branch_ref_prefixes_bare_branches_only() {
+        assert_eq!(super::normalize_branch_ref("main"), "refs/heads/main");
+        assert_eq!(super::normalize_branch_ref("release/v1"), "refs/heads/release/v1");
+        assert_eq!(super::normalize_branch_ref("refs/heads/main"), "refs/heads/main");
+    }
+
+    #[test]
+    fn token_hex_round_trips_and_rejects_invalid_inputs() {
+        let indexes = blind_index::testing::indexes();
+        let project_id: database::types::Uuidv7 =
+            "018f0000-0000-7000-8000-000000000001".parse().unwrap();
+        let encoded = super::badge_token(&indexes, project_id);
+        assert_eq!(encoded.len(), blind_index::ProjectBadgeToken::BYTES * 2);
+        let decoded = super::decode_token(&encoded).unwrap();
+        assert!(blind_index::ProjectBadgeToken::verifies(
+            &indexes,
+            project_id.as_bytes(),
+            &decoded,
+        ));
+        assert!(super::decode_token("").is_none());
+        assert!(super::decode_token("zzzz").is_none());
+        assert!(super::decode_token(&format!("{encoded}00")).is_none());
+    }
+}

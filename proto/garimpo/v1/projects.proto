@@ -149,6 +149,7 @@ message DomainProject {
   ProjectMode mode = 20;
   optional string config_sync_error = 21;
   optional google.protobuf.Timestamp config_sync_error_at = 22;
+  optional string badge_token = 23;
 }
 
 message Target {

@@ -117,6 +117,7 @@ export function domainProjectHeaderView(project: DomainProject): ProjectHeaderVi
     managedInGit: project.managedInGit,
     configSyncError: project.configSyncError ?? null,
     configSyncErrorAt: iso(project.configSyncErrorAt),
+    badgeToken: project.badgeToken ?? null,
   };
 }
 

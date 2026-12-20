@@ -1,0 +1,158 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import { after, before, describe, it } from "node:test";
+import { createServer } from "vite";
+
+/** @type {import("node:http").Server | undefined} */
+let mockRest;
+/** @type {import("vite").ViteDevServer | undefined} */
+let vite;
+/** @type {import("node:http").Server | undefined} */
+let http;
+/** @type {string} */
+let origin;
+/** @type {typeof import("../src/lib/badges")} */
+let badges;
+
+/** @type {Array<{ url: string; method: string }>} */
+const upstreamRequests = [];
+
+const SAMPLE_SVG =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="90" height="20" role="img" ' +
+  'aria-label="build: passing"><title>build: passing</title></svg>';
+
+before(async () => {
+  mockRest = createHttpServer((req, res) => {
+    const requestUrl = req.url ?? "/";
+    upstreamRequests.push({ url: requestUrl, method: req.method ?? "GET" });
+    const parsed = new URL(requestUrl, "http://127.0.0.1");
+    if (parsed.pathname === "/badges/unknown.svg") {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "badge not found" }));
+      return;
+    }
+    if (
+      parsed.pathname === "/badges/private-repo.svg" &&
+      parsed.searchParams.get("token") !== "validtoken1234567890abcdef123456"
+    ) {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ message: "badge not found" }));
+      return;
+    }
+    res.writeHead(200, {
+      "content-type": "image/svg+xml; charset=utf-8",
+      "cache-control": "no-cache",
+      "x-content-type-options": "nosniff",
+    });
+    res.end(SAMPLE_SVG);
+  });
+  mockRest.listen(0, "127.0.0.1");
+  await once(mockRest, "listening");
+  const restAddress = mockRest.address();
+  assert.ok(restAddress !== null && typeof restAddress === "object");
+
+  process.env.GARIMPO_REST_URL = `http://127.0.0.1:${restAddress.port}`;
+  process.env.GARIMPO_GRPC_URL = "127.0.0.1:1";
+  process.env.GARIMPO_ADMIN_GRPC_URL = "127.0.0.1:1";
+
+  vite = await createServer({
+    server: { middlewareMode: true, hmr: false },
+    appType: "custom",
+    logLevel: "error",
+  });
+  badges = /** @type {typeof import("../src/lib/badges")} */ (
+    await vite.ssrLoadModule("/src/lib/badges.ts")
+  );
+
+  http = createHttpServer((req, res) => vite?.middlewares(req, res));
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const addr = http.address();
+  assert.ok(addr !== null && typeof addr === "object");
+  origin = `http://127.0.0.1:${addr.port}`;
+});
+
+after(async () => {
+  await new Promise((resolve) => (http ? http.close(resolve) : resolve(undefined)));
+  await vite?.close();
+  await new Promise((resolve) => (mockRest ? mockRest.close(resolve) : resolve(undefined)));
+});
+
+describe("badge URL and Markdown helpers", () => {
+  it("builds public badge path and Markdown snippet with branch", () => {
+    assert.equal(badges.buildBadgePath("garimpo"), "/badges/garimpo.svg");
+    assert.equal(
+      badges.buildBadgePath("garimpo", { branch: "main" }),
+      "/badges/garimpo.svg?branch=main",
+    );
+    assert.equal(
+      badges.buildBadgeMarkdown("https://ci.example.com/", "garimpo", { branch: "main" }),
+      "[![Build status](https://ci.example.com/badges/garimpo.svg?branch=main)]" +
+        "(https://ci.example.com/projects/garimpo)",
+    );
+  });
+
+  it("includes scoped token for private projects", () => {
+    assert.equal(
+      badges.buildBadgePath("secret-app", {
+        branch: "release/v1",
+        token: "0123456789abcdef0123456789abcdef",
+      }),
+      "/badges/secret-app.svg?branch=release%2Fv1&token=0123456789abcdef0123456789abcdef",
+    );
+    assert.equal(
+      badges.buildBadgeMarkdown("https://ci.example.com", "secret-app", {
+        branch: "main",
+        token: "0123456789abcdef0123456789abcdef",
+      }),
+      "[![Build status](https://ci.example.com/badges/secret-app.svg" +
+        "?branch=main&token=0123456789abcdef0123456789abcdef)]" +
+        "(https://ci.example.com/projects/secret-app)",
+    );
+  });
+});
+
+describe("public /badges/[slug] route", () => {
+  it("bypasses login redirects and preserves SVG and no-cache headers", async () => {
+    upstreamRequests.length = 0;
+    const response = await fetch(`${origin}/badges/garimpo.svg?branch=main`, {
+      redirect: "manual",
+    });
+
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+    assert.equal(response.headers.get("cache-control"), "no-cache");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    assert.equal(await response.text(), SAMPLE_SVG);
+    assert.deepEqual(upstreamRequests, [{ url: "/badges/garimpo.svg?branch=main", method: "GET" }]);
+  });
+
+  it("forwards private token query parameter and preserves 404 on rejection", async () => {
+    upstreamRequests.length = 0;
+    const rejected = await fetch(`${origin}/badges/private-repo.svg?branch=main`, {
+      redirect: "manual",
+    });
+    assert.equal(rejected.status, 404);
+
+    const accepted = await fetch(
+      `${origin}/badges/private-repo.svg?branch=main&token=validtoken1234567890abcdef123456`,
+      { redirect: "manual" },
+    );
+    assert.equal(accepted.status, 200);
+    assert.equal(accepted.headers.get("content-type"), "image/svg+xml; charset=utf-8");
+    assert.equal(accepted.headers.get("cache-control"), "no-cache");
+    assert.equal(
+      upstreamRequests[1]?.url,
+      "/badges/private-repo.svg?branch=main&token=validtoken1234567890abcdef123456",
+    );
+  });
+
+  it("returns 404 without redirecting when .svg suffix is missing or slug is invalid", async () => {
+    const missingSuffix = await fetch(`${origin}/badges/garimpo`, { redirect: "manual" });
+    assert.equal(missingSuffix.status, 404);
+
+    const unknown = await fetch(`${origin}/badges/unknown.svg`, { redirect: "manual" });
+    assert.equal(unknown.status, 404);
+  });
+});
