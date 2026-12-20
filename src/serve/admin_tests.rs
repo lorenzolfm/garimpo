@@ -1332,7 +1332,6 @@ async fn an_admin_grants_lists_and_revokes_over_the_api_each_from_the_next_reque
     let revoked = list(&mut client, &first, &other_id).await.unwrap();
     grant(&mut client, &first, &other_id, "ListPermissions").await.unwrap();
     let again = grant(&mut client, &first, &other_id, "ListPermissions").await;
-    let oneself = grant(&mut client, &first, &first_id, "ListPermissions").await;
 
     let [granted] = of_other.as_slice() else {
         panic!("{} grants", of_other.len());
@@ -1372,8 +1371,6 @@ async fn an_admin_grants_lists_and_revokes_over_the_api_each_from_the_next_reque
     assert!(revocation.at.is_some());
     let already = handlers::grpc::admin::ALREADY_GRANTED;
     assert_status(again, tonic::Code::AlreadyExists, already, &[NEW]);
-    let to_oneself = handlers::grpc::admin::TO_ONESELF;
-    assert_status(oneself, tonic::Code::InvalidArgument, to_oneself, &[NEW]);
 }
 
 #[tokio::test]
@@ -1712,6 +1709,51 @@ async fn an_admin_with_the_grants_switches_a_cron_and_lists_each_cron_with_its_s
     };
     let kept = [set(purge, true), set(purge, true), set(prune, false)];
     assert!(asked == kept, "each switch is logged whole");
+}
+
+#[tokio::test]
+async fn the_only_admin_grants_themselves_the_cron_permissions_then_switches_a_cron_on() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+    let only = changed_as(&served, &mut client, EMAIL).await;
+    let only_id = who_am_i(&mut client, &only).await.unwrap();
+    let key = "sentinel-sweep";
+
+    let before = crons(&mut client, &only).await;
+    for name in ["ListPermissions", "ListCrons", "SetCronEnabled"] {
+        grant(&mut client, &only, &only_id, name).await.unwrap();
+    }
+    set_cron(&mut client, &only, key, Some(true)).await.unwrap();
+    let listed = crons(&mut client, &only).await.unwrap();
+    let granted = list(&mut client, &only, &only_id).await.unwrap();
+
+    let forbidden = handlers::grpc::admin::FORBIDDEN;
+    assert_status(before, tonic::Code::PermissionDenied, forbidden, &[]);
+    let switched = listed.into_iter().find(|cron| cron.key == key).unwrap();
+    let Some(crate::proto::admin::cron::Switch::Changed(change)) = switched.switch else {
+        panic!("{key} was never switched");
+    };
+    assert!(change.enabled, "{key} is on");
+    assert_eq!(change.by, only_id);
+    let granters: Vec<_> = granted
+        .into_iter()
+        .map(|grant| match grant.granter {
+            Some(crate::proto::admin::permission::Granter::GrantedBy(granted)) => {
+                (grant.method, Some(granted.by))
+            },
+            _ => (grant.method, None),
+        })
+        .collect();
+    let by_oneself = |name: &str| (path(name), Some(only_id.clone()));
+    assert_eq!(
+        granters,
+        [
+            (path("GrantPermission"), None),
+            by_oneself("ListPermissions"),
+            by_oneself("ListCrons"),
+            by_oneself("SetCronEnabled"),
+        ]
+    );
 }
 
 #[tokio::test]

@@ -1,7 +1,14 @@
 import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
+import { Server, ServerCredentials } from "@grpc/grpc-js";
 import { createServer } from "vite";
 
+/** @type {import("@grpc/grpc-js").Server} */
+let adminService;
+/** @type {Buffer[]} */
+const grantRequests = [];
+/** @type {typeof import("../src/lib/proto/garimpo/admin/v1/admin")} */
+let adminProto;
 /** @type {import("vite").ViteDevServer} */
 let vite;
 /** @type {typeof import("../src/lib/permissions")} */
@@ -44,6 +51,36 @@ function makeCookies() {
 }
 
 before(async () => {
+  adminService = new Server();
+  adminService.addService(
+    {
+      grantPermission: {
+        path: "/garimpo.admin.v1.AdminService/GrantPermission",
+        requestStream: false,
+        responseStream: false,
+        requestSerialize: (/** @type {Buffer} */ value) => value,
+        requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        responseSerialize: (/** @type {Buffer} */ value) => value,
+        responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+      },
+    },
+    {
+      grantPermission: (
+        /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ call,
+        /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+      ) => {
+        grantRequests.push(call.request);
+        callback(null, Buffer.alloc(0));
+      },
+    },
+  );
+  const adminPort = await new Promise((resolve, reject) =>
+    adminService.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) =>
+      error ? reject(error) : resolve(port),
+    ),
+  );
+  process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${adminPort}`;
+
   vite = await createServer({
     logLevel: "error",
     server: { middlewareMode: true, hmr: false },
@@ -65,11 +102,15 @@ before(async () => {
   permissionsPage = (await vite.ssrLoadModule("/src/routes/admin/permissions/+page.svelte"))
     .default;
   stepUpModal = (await vite.ssrLoadModule("/src/lib/components/StepUpModal.svelte")).default;
+  adminProto = /** @type {typeof adminProto} */ (
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts")
+  );
   focusTrap = /** @type {typeof focusTrap} */ (await vite.ssrLoadModule("/src/lib/focus-trap.ts"));
 });
 
 after(async () => {
   await vite.close();
+  adminService.forceShutdown();
 });
 
 describe("permissioned RPC catalog", () => {
@@ -321,15 +362,6 @@ describe("formatPermissionActionError", () => {
     );
     assert.match(noAdmin.message, /No active admin/);
 
-    const selfGrant = permissions.formatPermissionActionError(
-      "grant",
-      grpc.describeGrpcError({
-        code: grpc.GrpcStatus.INVALID_ARGUMENT,
-        details: permissions.ADMIN_ERROR_TO_ONESELF,
-      }),
-    );
-    assert.match(selfGrant.message, /cannot grant permissions to themselves/);
-
     const already = permissions.formatPermissionActionError(
       "grant",
       grpc.describeGrpcError({
@@ -401,7 +433,7 @@ describe("grant and revoke endpoint validation", () => {
     },
   };
 
-  it("blocks self-grants on POST /admin/permissions/grant with 400", async () => {
+  it("sends a self-grant to the admin service like any other grant", async () => {
     const request = new Request("https://garimpo.local/admin/permissions/grant", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -413,9 +445,14 @@ describe("grant and revoke endpoint validation", () => {
       }),
     });
     const response = await grantRoute.POST(/** @type {any} */ ({ request, locals: authedLocals }));
-    assert.equal(response.status, 400);
-    const body = await response.json();
-    assert.match(body.error, /cannot grant permissions to themselves/);
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { ok: true });
+    assert.equal(grantRequests.length, 1);
+    const granted = adminProto.GrantPermissionRequest.fromBinary(grantRequests[0]);
+    assert.equal(granted.publicId, SELF_ID);
+    assert.equal(granted.method, auth.SET_CRON_ENABLED_METHOD);
+    assert.equal(granted.expiry.oneofKind, "never");
+    assert.equal(granted.proof?.by.oneofKind, "password");
   });
 
   it("rejects out-of-range expiry on POST /admin/permissions/grant with 400", async () => {
@@ -566,10 +603,9 @@ describe("/admin/permissions page SSR", () => {
       ),
     );
     assert.match(body, /Revoked by/);
-    assert.doesNotMatch(body, /Admins cannot grant permissions to themselves/);
   });
 
-  it("blocks self-granting with inline guidance when viewing own grants", () => {
+  it("offers the grant form on one's own grants", () => {
     const { body } = render(permissionsPage, {
       props: {
         data: {
@@ -584,8 +620,9 @@ describe("/admin/permissions page SSR", () => {
       },
     });
     assert.match(body, /Viewing your own grants/);
-    assert.match(body, /Admins cannot grant permissions to themselves/);
-    assert.match(body, /<button[^>]*\sdisabled(?:="")?[\s>]/);
+    assert.match(body, /Verify with Password \+ 2FA &amp; Grant/);
+    assert.doesNotMatch(body, /grant permissions to themselves/);
+    assert.doesNotMatch(body, /<button[^>]*\sdisabled(?:="")?[\s>]/);
   });
 
   it("blocks grant on invalid target and not_found, but keeps grant enabled on forbidden", () => {
