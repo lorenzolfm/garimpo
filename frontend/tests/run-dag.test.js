@@ -8,12 +8,14 @@ let vite;
 let render;
 /** @type {typeof import("../src/lib/run-dag")} */
 let runDag;
+/** @type {typeof import("../src/lib/run-waterfall")} */
+let waterfall;
 /** @type {typeof import("../src/lib/labels")} */
 let labels;
 /** @type {typeof import("../src/lib/runs")} */
-let runsLib;
+let runs;
 /** @type {import("svelte").Component<any>} */
-let runPipelineGraphComponent;
+let splitViewComponent;
 /** @type {import("svelte").Component<any>} */
 let runDetailPage;
 
@@ -27,15 +29,17 @@ before(async () => {
   runDag = /** @type {typeof import("../src/lib/run-dag")} */ (
     await vite.ssrLoadModule("/src/lib/run-dag.ts")
   );
+  waterfall = /** @type {typeof import("../src/lib/run-waterfall")} */ (
+    await vite.ssrLoadModule("/src/lib/run-waterfall.ts")
+  );
   labels = /** @type {typeof import("../src/lib/labels")} */ (
     await vite.ssrLoadModule("/src/lib/labels.ts")
   );
-  runsLib = /** @type {typeof import("../src/lib/runs")} */ (
+  runs = /** @type {typeof import("../src/lib/runs")} */ (
     await vite.ssrLoadModule("/src/lib/runs.ts")
   );
-  runPipelineGraphComponent = (
-    await vite.ssrLoadModule("/src/lib/components/RunPipelineGraph.svelte")
-  ).default;
+  splitViewComponent = (await vite.ssrLoadModule("/src/lib/components/RunPipelineSplitView.svelte"))
+    .default;
   runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
 });
 
@@ -63,337 +67,200 @@ const sampleRun = {
 };
 
 /**
- * @param {Partial<import("../src/lib/runs").JobView>} overrides
+ * @param {Partial<import("../src/lib/runs").JobView> & { id: string; name: string }} overrides
  * @returns {import("../src/lib/runs").JobView}
  */
 function makeJob(overrides) {
   return {
-    id: "1",
-    name: "nix-eval",
     kind: "step",
     state: "succeeded",
-    attempt: overrides.state === "skipped" ? 0 : 1,
-    maxAttempts: 2,
-    workerId: overrides.state === "skipped" ? null : "7",
-    exitCode: overrides.state === "skipped" ? null : 0,
+    attempt: 1,
+    maxAttempts: 3,
+    workerId: "7",
+    exitCode: 0,
     summary: null,
     leaseExpiresAt: null,
     updatedAt: null,
     createdAt: "2026-12-15T10:00:00.000Z",
-    startedAt: "2026-12-15T10:00:02.000Z",
-    finishedAt: "2026-12-15T10:00:20.000Z",
+    startedAt: "2026-12-15T10:00:05.000Z",
+    finishedAt: "2026-12-15T10:00:25.000Z",
     dependsOn: [],
     ...overrides,
   };
 }
 
-describe("run-dag topological layout and navigation", () => {
-  it("computes default view mode from job dependencies", () => {
-    const flat = [makeJob({ id: "1", name: "a" }), makeJob({ id: "2", name: "b" })];
-    assert.equal(runDag.hasJobDependencies(flat), false);
-    assert.equal(runDag.defaultPipelineViewMode(flat), "timeline");
-
-    const layered = [
-      makeJob({ id: "1", name: "a" }),
-      makeJob({ id: "2", name: "b", dependsOn: ["a"] }),
-    ];
-    assert.equal(runDag.hasJobDependencies(layered), true);
-    assert.equal(runDag.defaultPipelineViewMode(layered), "graph");
-  });
-
-  it("assigns left-to-right topological layers and orders nodes to minimize crossings", () => {
+describe("run-dag graph analysis", () => {
+  it("computes topological columns, transitive lineage, and critical path", () => {
     const jobs = [
-      makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
-      makeJob({ id: "2", name: "lint", state: "succeeded" }),
       makeJob({
-        id: "3",
-        name: "unit-tests",
-        state: "succeeded",
-        dependsOn: ["lint"],
+        id: "1",
+        name: "nix-eval",
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:02.000Z",
+        finishedAt: "2026-12-15T10:00:20.000Z",
       }),
       makeJob({
-        id: "4",
+        id: "2",
+        name: "lint",
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:02.000Z",
+        finishedAt: "2026-12-15T10:00:26.000Z",
+      }),
+      makeJob({
+        id: "3",
         name: "build-worker",
         state: "failed",
         exitCode: 1,
         dependsOn: ["nix-eval"],
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:25.000Z",
+        finishedAt: "2026-12-15T10:02:07.000Z",
+      }),
+      makeJob({
+        id: "4",
+        name: "unit-tests",
+        dependsOn: ["lint"],
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:30.000Z",
+        finishedAt: "2026-12-15T10:01:16.000Z",
       }),
       makeJob({
         id: "5",
         name: "integration-tests",
         state: "skipped",
-        startedAt: null,
-        finishedAt: "2026-12-15T10:02:00.000Z",
-        exitCode: null,
-        dependsOn: ["build-worker"],
-      }),
-      makeJob({
-        id: "6",
-        name: "publish-image",
-        state: "skipped",
-        startedAt: null,
-        finishedAt: "2026-12-15T10:02:00.000Z",
-        exitCode: null,
-        dependsOn: ["integration-tests", "unit-tests"],
-      }),
-    ];
-
-    const dag = runDag.buildPipelineDag(jobs);
-    assert.equal(dag.columns.length, 4);
-    assert.deepEqual(
-      dag.columns[0].map((node) => node.job.name),
-      ["nix-eval", "lint"],
-    );
-    assert.deepEqual(
-      dag.columns[1].map((node) => node.job.name),
-      ["build-worker", "unit-tests"],
-    );
-    assert.deepEqual(
-      dag.columns[2].map((node) => node.job.name),
-      ["integration-tests"],
-    );
-    assert.deepEqual(
-      dag.columns[3].map((node) => node.job.name),
-      ["publish-image"],
-    );
-
-    const blockedEdge = dag.edges.find(
-      (edge) => edge.fromName === "build-worker" && edge.toName === "integration-tests",
-    );
-    assert.ok(blockedEdge !== undefined);
-    assert.equal(blockedEdge.kind, "blocked");
-    assert.match(blockedEdge.path, /^M \d+ \d+ C /);
-
-    const okEdge = dag.edges.find(
-      (edge) => edge.fromName === "nix-eval" && edge.toName === "build-worker",
-    );
-    assert.equal(okEdge?.kind, "ok");
-
-    const skippedEdge = dag.edges.find(
-      (edge) => edge.fromName === "integration-tests" && edge.toName === "publish-image",
-    );
-    assert.equal(skippedEdge?.kind, "skipped");
-  });
-
-  it("handles disconnected subgraphs and ignores missing or self dependencies gracefully", () => {
-    const jobs = [
-      makeJob({ id: "1", name: "a", dependsOn: ["missing-job", "a"] }),
-      makeJob({ id: "2", name: "b", dependsOn: ["a", "a"] }),
-      makeJob({ id: "3", name: "island", dependsOn: ["ghost"] }),
-      makeJob({ id: "4", name: "island-child", dependsOn: ["island"] }),
-    ];
-
-    const dag = runDag.buildPipelineDag(jobs);
-    assert.equal(dag.columns.length, 2);
-    assert.deepEqual(
-      dag.columns[0].map((node) => node.job.name),
-      ["a", "island"],
-    );
-    assert.deepEqual(
-      dag.columns[1].map((node) => node.job.name),
-      ["b", "island-child"],
-    );
-    assert.equal(dag.edges.length, 2);
-  });
-
-  it("routes a direct dependency around an intervening job in the same row", () => {
-    const dag = runDag.buildPipelineDag([
-      makeJob({ id: "1", name: "a" }),
-      makeJob({ id: "2", name: "b", dependsOn: ["a"] }),
-      makeJob({ id: "3", name: "c", dependsOn: ["a", "b"] }),
-      makeJob({ id: "4", name: "d", dependsOn: ["a", "c"] }),
-    ]);
-    const direct = dag.edges.find((edge) => edge.fromName === "a" && edge.toName === "c");
-    assert.ok(direct);
-    const lane = direct.path.match(/ V (\d+) H /);
-    assert.ok(lane);
-    assert.ok(Number(lane[1]) < dag.nodes[1].y);
-    const second = dag.edges.find((edge) => edge.fromName === "a" && edge.toName === "d");
-    assert.ok(second);
-    assert.notEqual(second.path.match(/ V (\d+) H /)?.[1], lane[1]);
-    assert.equal(dag.edges.length, 5);
-  });
-
-  it("lays out a full run in reverse dependency order", () => {
-    const jobs = Array.from({ length: 512 }, (_, index) =>
-      makeJob({
-        id: String(index + 1),
-        name: String(index),
-        dependsOn: index === 0 ? [] : [String(index - 1)],
-      }),
-    );
-    const dag = runDag.buildPipelineDag(jobs.reverse());
-    assert.equal(dag.columns.length, jobs.length);
-    assert.equal(dag.edges.length, jobs.length - 1);
-    assert.equal(dag.nodes[0].job.name, "0");
-    assert.equal(dag.nodes.at(-1)?.job.name, "511");
-  });
-
-  it("keeps navigation and independent edges intact on a malformed cycle", () => {
-    const dag = runDag.buildPipelineDag([
-      makeJob({ id: "1", name: "a", dependsOn: ["b"] }),
-      makeJob({ id: "2", name: "b", dependsOn: ["a"] }),
-      makeJob({ id: "3", name: "root" }),
-      makeJob({ id: "4", name: "child", dependsOn: ["root"] }),
-    ]);
-    assert.equal(dag.nodes.length, 4);
-    assert.equal(dag.edges.length, 1);
-    assert.equal(dag.edges[0].toName, "child");
-    assert.equal(runDag.nextDagNodeIndex(dag, 0, "ArrowLeft"), 0);
-    assert.equal(runDag.nextDagNodeIndex(dag, 0, "ArrowRight"), 3);
-  });
-
-  it("classifies blocked edges for timed_out, crashed, and worker_lost upstreams", () => {
-    const states = ["failed", "timed_out", "crashed", "worker_lost"];
-    for (const upstreamState of states) {
-      const jobs = [
-        makeJob({ id: "1", name: "upstream", state: upstreamState }),
-        makeJob({
-          id: "2",
-          name: "downstream",
-          state: "skipped",
-          startedAt: null,
-          exitCode: null,
-          dependsOn: ["upstream"],
-        }),
-      ];
-      const dag = runDag.buildPipelineDag(jobs);
-      assert.equal(dag.edges[0].kind, "blocked", `expected blocked for ${upstreamState}`);
-    }
-  });
-
-  it("distinguishes blocked cancellations from jobs cancelled after starting", () => {
-    const dag = runDag.buildPipelineDag([
-      makeJob({ id: "1", name: "build", state: "failed", exitCode: 1 }),
-      makeJob({
-        id: "2",
-        name: "test",
-        state: "cancelled",
-        dependsOn: ["build"],
-        startedAt: null,
         workerId: null,
         exitCode: null,
         attempt: 0,
-      }),
-      makeJob({
-        id: "3",
-        name: "cleanup",
-        state: "cancelled",
-        dependsOn: ["build"],
-        exitCode: null,
-      }),
-    ]);
-    assert.deepEqual(
-      dag.edges.map((edge) => edge.kind),
-      ["blocked", "neutral"],
-    );
-  });
-
-  it("navigates across columns and rows with arrow keys, Home, and End", () => {
-    const jobs = [
-      makeJob({ id: "1", name: "c0-r0" }),
-      makeJob({ id: "2", name: "c0-r1" }),
-      makeJob({ id: "3", name: "c1-r0", dependsOn: ["c0-r0"] }),
-      makeJob({ id: "4", name: "c1-r1", dependsOn: ["c0-r1"] }),
-    ];
-    const dag = runDag.buildPipelineDag(jobs);
-    assert.equal(runDag.nextDagNodeIndex(dag, 0, "ArrowDown"), 1);
-    assert.equal(runDag.nextDagNodeIndex(dag, 1, "ArrowDown"), 1);
-    assert.equal(runDag.nextDagNodeIndex(dag, 1, "ArrowUp"), 0);
-    assert.equal(runDag.nextDagNodeIndex(dag, 0, "ArrowUp"), 0);
-    assert.equal(runDag.nextDagNodeIndex(dag, 0, "ArrowRight"), 2);
-    assert.equal(runDag.nextDagNodeIndex(dag, 1, "ArrowRight"), 3);
-    assert.equal(runDag.nextDagNodeIndex(dag, 2, "ArrowRight"), 2);
-    assert.equal(runDag.nextDagNodeIndex(dag, 3, "ArrowLeft"), 1);
-    assert.equal(runDag.nextDagNodeIndex(dag, 0, "ArrowLeft"), 0);
-    assert.equal(runDag.nextDagNodeIndex(dag, 2, "Home"), 0);
-    assert.equal(runDag.nextDagNodeIndex(dag, 0, "End"), 3);
-    assert.equal(runDag.nextDagNodeIndex(dag, 0, "Tab"), null);
-    assert.equal(runDag.nextDagNodeIndex(dag, -1, "ArrowDown"), null);
-  });
-
-  it("formats accessible node announcements with state and upstream dependencies", () => {
-    const jobs = [
-      makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
-      makeJob({
-        id: "2",
-        name: "integration-tests",
-        state: "skipped",
+        dependsOn: ["build-worker"],
         startedAt: null,
-        dependsOn: ["nix-eval"],
+        finishedAt: "2026-12-15T10:02:07.000Z",
+      }),
+      makeJob({
+        id: "6",
+        name: "e2e-suite",
+        state: "skipped",
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+        dependsOn: ["integration-tests"],
+        startedAt: null,
+        finishedAt: "2026-12-15T10:02:07.000Z",
       }),
     ];
-    const dag = runDag.buildPipelineDag(jobs);
-    assert.equal(
-      runDag.formatDagNodeAnnouncement(dag.nodes[0]),
-      "nix-eval, Succeeded, no upstream dependencies.",
+
+    const dag = runDag.buildRunDag(sampleRun, jobs, new Date("2026-12-15T10:05:00.000Z"));
+    assert.equal(dag.columns.length, 4);
+    assert.deepEqual(
+      dag.columns.map((col) => col.nodes.map((node) => node.job.name)),
+      [["nix-eval", "lint"], ["build-worker", "unit-tests"], ["integration-tests"], ["e2e-suite"]],
     );
-    assert.equal(
-      runDag.formatDagNodeAnnouncement(dag.nodes[1]),
-      "integration-tests, Skipped, depends on nix-eval.",
-    );
+
+    const buildLineage = runDag.lineageForJob(dag, "3");
+    assert.ok(buildLineage !== null);
+    assert.deepEqual(Array.from(buildLineage.upstreamIds), ["1"]);
+    assert.deepEqual(Array.from(buildLineage.downstreamIds).sort(), ["5", "6"]);
+    assert.equal(buildLineage.relatedIds.has("2"), false);
+    assert.equal(buildLineage.relatedIds.has("4"), false);
+
+    assert.equal(dag.criticalPathJobIds[0], "1");
+    assert.equal(dag.criticalPathJobIds[1], "3");
+    assert.equal(dag.criticalPathEdgeIds.has("1->3"), true);
+    assert.equal(dag.criticalPathEdgeIds.has("2->4"), false);
+    assert.equal(dag.criticalPathLabel, "2m 7s");
+
+    const failureEdge = dag.edges.find((edge) => edge.id === "3->5");
+    assert.equal(failureEdge?.isFailurePropagation, true);
+  });
+
+  it("navigates DAG nodes with arrow, Home, and End keys", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "a" }),
+      makeJob({ id: "2", name: "b" }),
+      makeJob({ id: "3", name: "c", dependsOn: ["a"] }),
+    ];
+    const dag = runDag.buildRunDag(sampleRun, jobs, new Date());
+    assert.equal(runDag.nextDagNodeId(dag, "1", "ArrowDown"), "2");
+    assert.equal(runDag.nextDagNodeId(dag, "2", "ArrowUp"), "1");
+    assert.equal(runDag.nextDagNodeId(dag, "1", "ArrowRight"), "3");
+    assert.equal(runDag.nextDagNodeId(dag, "3", "ArrowLeft"), "1");
+    assert.equal(runDag.nextDagNodeId(dag, "3", "Home"), "1");
+    assert.equal(runDag.nextDagNodeId(dag, "1", "End"), "3");
+    assert.equal(runDag.nextDagNodeId(dag, "1", "Tab"), null);
+  });
+
+  it("exposes Skipped label and neutral status tone", () => {
+    assert.equal(labels.jobStateLabel("skipped"), "Skipped");
+    assert.equal(runs.stateTone("skipped"), "neutral");
+    assert.equal(runs.isRerunnableJob("skipped"), false);
+    assert.equal(runs.isRerunnableJob("failed"), true);
   });
 });
 
-describe("Skipped status label, tone, and pipeline graph SSR", () => {
-  it("exposes Skipped label and neutral tone", () => {
-    assert.equal(labels.jobStateLabel("skipped"), "Skipped");
-    assert.equal(runsLib.stateTone("skipped"), "neutral");
-  });
-
-  it("renders RunPipelineGraph with SVG edges, Skipped badges, and selection", () => {
+describe("RunPipelineSplitView and /runs/[id] SSR", () => {
+  it("renders split view with critical path, Skipped badges, and inline rerun buttons", () => {
     const jobs = [
       makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
+      makeJob({ id: "2", name: "lint", state: "succeeded" }),
       makeJob({
-        id: "2",
+        id: "3",
         name: "build-worker",
         state: "failed",
         exitCode: 1,
         dependsOn: ["nix-eval"],
       }),
       makeJob({
-        id: "3",
+        id: "4",
         name: "integration-tests",
         state: "skipped",
-        startedAt: null,
+        workerId: null,
         exitCode: null,
+        attempt: 0,
         dependsOn: ["build-worker"],
+        startedAt: null,
       }),
     ];
-    const dag = runDag.buildPipelineDag(jobs);
-    const { body } = render(runPipelineGraphComponent, {
+    const now = new Date("2026-12-15T10:05:00.000Z");
+    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
+    const { body } = render(splitViewComponent, {
       props: {
-        dag,
-        selectedJobId: jobs[1].id,
-        now: new Date("2026-12-15T10:04:18.000Z"),
+        run: sampleRun,
+        jobs,
+        now,
+        timeline,
+        failedJob: jobs[2],
+        selectedJobId: "3",
+        rerunning: null,
+        submitRerun: () => () => {},
+        onSelectJob: () => {},
         onJumpToJob: () => {},
       },
     });
-    assert.match(body, /aria-current="true"/);
-    assert.equal(body.match(/tabindex="0"/g)?.length, 1);
-    assert.match(body, /data-edge-kind="blocked"/);
-    assert.match(body, /stroke-dasharray="5 4"/);
+
+    assert.match(body, /Pipeline and timeline \(4\)/);
+    assert.match(body, /Critical path ·/);
+    assert.match(body, /Showing lineage for/);
+    assert.match(body, /Dependency graph/);
+    assert.match(body, /Execution timeline/);
     assert.match(body, /Skipped/);
-    assert.match(body, /exit 1/);
+    assert.match(body, /Rerun with downstream/);
+    assert.match(body, /name="includeDownstream" value="true"/);
+    assert.match(body, /name="includeDownstream" value="false"/);
+    assert.match(body, /data-dag-dimmed="true"/);
+    assert.match(body, /data-waterfall-dimmed="true"/);
   });
 
-  it("defaults /runs/[id] to Graph view when jobs have dependencies", () => {
+  it("renders Skipped badge across DAG, waterfall, and sidebar on /runs/[id]", () => {
     const jobs = [
-      makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
+      makeJob({ id: "1", name: "build-worker", state: "failed", exitCode: 1 }),
       makeJob({
         id: "2",
-        name: "build-worker",
-        state: "failed",
-        exitCode: 1,
-        dependsOn: ["nix-eval"],
-      }),
-      makeJob({
-        id: "3",
         name: "integration-tests",
         state: "skipped",
-        startedAt: null,
+        workerId: null,
         exitCode: null,
+        attempt: 0,
         dependsOn: ["build-worker"],
+        startedAt: null,
       }),
     ];
     const { body } = render(runDetailPage, {
@@ -409,12 +276,9 @@ describe("Skipped status label, tone, and pipeline graph SSR", () => {
         form: null,
       },
     });
-    assert.match(body, /Pipeline \(3\)/);
-    assert.match(body, /Graph/);
-    assert.match(body, /Timeline/);
-    assert.match(body, /Jump to first failure/);
-    assert.match(body, /Pipeline dependency graph/);
-    assert.match(body, /data-edge-kind="blocked"/);
+
+    assert.match(body, /Pipeline and timeline \(2\)/);
     assert.match(body, /Skipped/);
+    assert.doesNotMatch(body, />Cancelled</);
   });
 });

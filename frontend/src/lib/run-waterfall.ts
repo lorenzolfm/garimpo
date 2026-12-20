@@ -17,10 +17,59 @@ type WaterfallRow = {
   exec: Segment | null;
 };
 
+export type JobTiming = {
+  waitMs: number | null;
+  execMs: number | null;
+  totalMs: number;
+};
+
+export type RunJobTimings = {
+  axisStart: number;
+  axisEnd: number;
+  totalMs: number;
+  byJobId: ReadonlyMap<string, JobTiming>;
+};
+
 export type WaterfallTimeline = {
   totalLabel: string;
   rows: WaterfallRow[];
 };
+
+export function computeJobTimings(
+  run: RunView,
+  jobs: readonly JobView[],
+  now: Date,
+): RunJobTimings {
+  const nowMs = now.getTime();
+  let axisStart = parseMs(run.createdAt) ?? parseMs(run.startedAt) ?? nowMs;
+  let axisEnd = isTerminalRun(run.state) ? (parseMs(run.finishedAt) ?? axisStart) : nowMs;
+  const finishedByName = new Map<string, number>();
+  const parsed = jobs.map((job) => {
+    const created = parseMs(job.createdAt);
+    const started = parseMs(job.startedAt);
+    const finished = parseMs(job.finishedAt);
+    if (created !== null) axisStart = Math.min(axisStart, created);
+    if (started !== null) axisStart = Math.min(axisStart, started);
+    if (finished !== null) finishedByName.set(job.name, finished);
+    axisEnd = Math.max(axisEnd, finished ?? nowMs);
+    return { job, created, started, finished };
+  });
+  const totalMs = Math.max(0, axisEnd - axisStart);
+  const byJobId = new Map<string, JobTiming>();
+  for (const { job, created, started, finished } of parsed) {
+    const queued = waitStartMs(job, created, finishedByName);
+    const waitEnd = started ?? finished ?? nowMs;
+    const waitMs = queued !== null && waitEnd >= queued ? waitEnd - queued : null;
+    const execEnd = finished ?? nowMs;
+    const execMs = started !== null && execEnd >= started ? execEnd - started : null;
+    byJobId.set(job.id, {
+      waitMs,
+      execMs,
+      totalMs: (waitMs ?? 0) + (execMs ?? 0),
+    });
+  }
+  return { axisStart, axisEnd, totalMs, byJobId };
+}
 
 export function nextWaterfallIndex(
   currentIndex: number,

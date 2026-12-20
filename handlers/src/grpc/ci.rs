@@ -1303,6 +1303,52 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
     }
 }
 
+fn is_dependency_skipped(
+    run: &database::queries::ci_runs::RunRecord,
+    job: &database::queries::ci_runs::JobRecord,
+    failed_or_cancelled_names: &std::collections::BTreeSet<&str>,
+) -> bool {
+    if run.lifecycle.state() == database::types::RunState::Cancelled {
+        return false;
+    }
+    if job.depends_on.as_slice().is_empty() {
+        return false;
+    }
+    matches!(
+        job.lifecycle,
+        database::queries::ci_runs::JobLifecycle::Cancelled {
+            leased_by: None,
+            started_at: None,
+            summary_markdown: None,
+            ..
+        }
+    ) && job
+        .depends_on
+        .as_slice()
+        .iter()
+        .any(|dep| failed_or_cancelled_names.contains(dep.as_str()))
+}
+
+fn proto_run_jobs(
+    run: &database::queries::ci_runs::RunRecord,
+    jobs: &[database::queries::ci_runs::JobRecord],
+) -> Vec<crate::proto::Job> {
+    let ended_without_success: std::collections::BTreeSet<&str> = jobs
+        .iter()
+        .filter(|job| job.lifecycle.state().ended_without_success())
+        .map(|job| job.name.as_str())
+        .collect();
+    jobs.iter()
+        .map(|job| {
+            let mut mapped = proto_job(job);
+            if is_dependency_skipped(run, job, &ended_without_success) {
+                mapped.state = crate::proto::JobState::Skipped.into();
+            }
+            mapped
+        })
+        .collect()
+}
+
 fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::proto::JobLogChunk {
     let stream = match chunk.stream {
         database::types::JobLogStream::Stdout => crate::proto::JobLogStream::Stdout,
@@ -3671,7 +3717,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 features::ci_runs::GetRunOutcome::Found(found) => {
                     Ok(tonic::Response::new(crate::proto::GetRunResponse {
                         run: Some(proto_run(&found.run)),
-                        jobs: found.jobs.iter().map(proto_job).collect(),
+                        jobs: proto_run_jobs(&found.run, &found.jobs),
                         job_ids_waiting_for_deploy_worker: proto_deploy_waits(&found.deploy_waits),
                         mcp_actions: found
                             .mcp_actions
@@ -3964,7 +4010,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 database::queries::ci_runs::RerunRunOutcome::Requeued(requeued) => {
                     Ok(tonic::Response::new(crate::proto::RerunRunResponse {
                         run: Some(proto_run(&requeued.run)),
-                        jobs: requeued.jobs.iter().map(proto_job).collect(),
+                        jobs: proto_run_jobs(&requeued.run, &requeued.jobs),
                     }))
                 },
                 database::queries::ci_runs::RerunRunOutcome::NotFound => {
@@ -3995,25 +4041,35 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::RerunJobRequest>,
     ) -> Result<tonic::Response<crate::proto::RerunJobResponse>, tonic::Status> {
-        let job_id = database::types::JobId::try_from(request.into_inner().job_id)
+        let inner = request.into_inner();
+        let job_id = database::types::JobId::try_from(inner.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let include_downstream = inner.include_downstream;
         let span = tracing::info_span!(
             "rerun_job",
             job_id = *job_id,
+            include_downstream,
             run_id = tracing::field::Empty,
             project = tracing::field::Empty,
         );
         async move {
-            match features::ci_runs::rerun_job(&self.state.database, job_id)
-                .await
-                .map_err(|error| crate::grpc::database_status(&error))?
+            match features::ci_runs::rerun_job_with_options(
+                &self.state.database,
+                job_id,
+                include_downstream,
+            )
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
             {
-                database::queries::ci_runs::RerunJobOutcome::Requeued { job, run, .. } => {
-                    Ok(tonic::Response::new(crate::proto::RerunJobResponse {
-                        job: Some(proto_job(&job)),
-                        run: Some(proto_run(&run)),
-                    }))
-                },
+                database::queries::ci_runs::RerunJobOutcome::Requeued {
+                    job,
+                    requeued_dependents,
+                    run,
+                } => Ok(tonic::Response::new(crate::proto::RerunJobResponse {
+                    job: Some(proto_job(&job)),
+                    run: Some(proto_run(&run)),
+                    requeued_dependents: requeued_dependents.iter().map(proto_job).collect(),
+                })),
                 database::queries::ci_runs::RerunJobOutcome::NotFound => {
                     Err(tonic::Status::not_found("job not found"))
                 },
@@ -4025,6 +4081,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 database::queries::ci_runs::RerunJobOutcome::BlockedByDependency => {
                     Err(tonic::Status::failed_precondition(
                         "cannot rerun job with blocked or invalid dependencies",
+                    ))
+                },
+                database::queries::ci_runs::RerunJobOutcome::ActiveDependent => {
+                    Err(tonic::Status::failed_precondition(
+                        "cannot rerun job while a dependent job is still active",
                     ))
                 },
                 database::queries::ci_runs::RerunJobOutcome::Disabled => {
@@ -4069,7 +4130,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             let (sender, receiver) = tokio::sync::mpsc::channel(WATCH_BUFFER);
             let first_response = crate::proto::WatchRunResponse {
                 run: Some(proto_run(&first.run)),
-                jobs: first.jobs.iter().map(proto_job).collect(),
+                jobs: proto_run_jobs(&first.run, &first.jobs),
                 job_ids_waiting_for_deploy_worker: proto_deploy_waits(&first.deploy_waits),
                 annotations: first.annotations.iter().map(proto_run_annotation).collect(),
             };
@@ -4090,7 +4151,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                     let active = watcher.into_active();
                                     let response = crate::proto::WatchRunResponse {
                                         run: Some(proto_run(&next.run)),
-                                        jobs: next.jobs.iter().map(proto_job).collect(),
+                                        jobs: proto_run_jobs(&next.run, &next.jobs),
                                         job_ids_waiting_for_deploy_worker: proto_deploy_waits(
                                             &next.deploy_waits,
                                         ),
@@ -5759,5 +5820,98 @@ mod tests {
         assert_eq!(cache.get(&(project, "branch-0".to_owned()), t0), None);
         let newest = (project, format!("branch-{}", super::DISPATCH_INPUTS_CACHE_ENTRIES_MAX));
         assert_eq!(cache.get(&newest, t0), Some(specs));
+    }
+
+    fn sample_job_record(
+        id: i64,
+        name: &str,
+        depends_on: Vec<&str>,
+        lifecycle: database::queries::ci_runs::JobLifecycle,
+    ) -> database::queries::ci_runs::JobRecord {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let job_name = database::types::JobName::try_from(name).unwrap();
+        let deps: Vec<String> = depends_on.into_iter().map(str::to_owned).collect();
+        database::queries::ci_runs::JobRecord {
+            id: database::types::JobId::try_from(id).unwrap(),
+            public_id: "01900000-0000-7000-8000-000000004822"
+                .parse::<database::types::Uuidv7>()
+                .unwrap(),
+            run_id: database::types::RunId::try_from(9).unwrap(),
+            depends_on: database::types::ci::JobDependencies::parse(deps, &job_name).unwrap(),
+            name: job_name,
+            kind: database::types::JobKind::Step,
+            required_arch: database::types::WorkerArch::X86_64,
+            required_labels: database::types::ci::Labels::empty(),
+            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            lifecycle,
+            attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
+            max_attempts: database::types::ci::MaxAttempts::try_new(3).unwrap(),
+            lost_on_workers: None,
+            github_check_run_id: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn proto_run_jobs_maps_skipped_and_blocked_downstream_jobs() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let finished_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_060).unwrap();
+        let failed_run = sample_run_record(database::queries::ci_runs::RunLifecycle::Failed {
+            started_at: now,
+            finished_at,
+        });
+        let cancelled_run =
+            sample_run_record(database::queries::ci_runs::RunLifecycle::Cancelled {
+                started_at: Some(now),
+                finished_at,
+                reason: database::queries::ci_runs::RunCancellation::UserRequested,
+            });
+        let worker_id = database::types::WorkerId::try_from(7).unwrap();
+        let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let jobs = vec![
+            sample_job_record(
+                1,
+                "build-worker",
+                vec![],
+                database::queries::ci_runs::JobLifecycle::Failed {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at,
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+            ),
+            sample_job_record(
+                2,
+                "integration-tests",
+                vec!["build-worker"],
+                database::queries::ci_runs::JobLifecycle::Cancelled {
+                    leased_by: None,
+                    started_at: None,
+                    finished_at,
+                    summary_markdown: None,
+                },
+            ),
+            sample_job_record(
+                3,
+                "condition-only",
+                vec![],
+                database::queries::ci_runs::JobLifecycle::Skipped {
+                    reason: database::queries::ci_runs::SkipReason::Condition,
+                    finished_at,
+                },
+            ),
+        ];
+
+        let mapped_failed = super::proto_run_jobs(&failed_run, &jobs);
+        assert_eq!(mapped_failed[0].state, i32::from(crate::proto::JobState::Failed));
+        assert_eq!(mapped_failed[1].state, i32::from(crate::proto::JobState::Skipped));
+        assert_eq!(mapped_failed[2].state, i32::from(crate::proto::JobState::Skipped));
+
+        let mapped_cancelled = super::proto_run_jobs(&cancelled_run, &jobs);
+        assert_eq!(mapped_cancelled[1].state, i32::from(crate::proto::JobState::Cancelled));
+        assert_eq!(mapped_cancelled[2].state, i32::from(crate::proto::JobState::Skipped));
     }
 }

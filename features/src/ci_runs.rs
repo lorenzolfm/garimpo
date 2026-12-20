@@ -262,7 +262,20 @@ pub(crate) async fn rerun_job_in_tx(
     (database::queries::ci_runs::RerunJobOutcome, Option<database::types::ProjectSlug>),
     database::Error,
 > {
-    let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
+    rerun_job_with_options_in_tx(connection, job_id, true).await
+}
+
+pub(crate) async fn rerun_job_with_options_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    job_id: database::types::JobId,
+    include_downstream: bool,
+) -> Result<
+    (database::queries::ci_runs::RerunJobOutcome, Option<database::types::ProjectSlug>),
+    database::Error,
+> {
+    let outcome =
+        database::queries::ci_runs::rerun_job_with_options(connection, job_id, include_downstream)
+            .await?;
     if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, requeued_dependents, run } =
         &outcome
     {
@@ -279,8 +292,19 @@ pub async fn rerun_job(
     pool: &database::Pool,
     job_id: database::types::JobId,
 ) -> Result<database::queries::ci_runs::RerunJobOutcome, database::Error> {
-    let (outcome, project_slug) =
-        pool.write(async move |connection| rerun_job_in_tx(connection, job_id).await).await?;
+    rerun_job_with_options(pool, job_id, true).await
+}
+
+pub async fn rerun_job_with_options(
+    pool: &database::Pool,
+    job_id: database::types::JobId,
+    include_downstream: bool,
+) -> Result<database::queries::ci_runs::RerunJobOutcome, database::Error> {
+    let (outcome, project_slug) = pool
+        .write(async move |connection| {
+            rerun_job_with_options_in_tx(connection, job_id, include_downstream).await
+        })
+        .await?;
     if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref job, ref run, .. } = outcome
     {
         let span = tracing::Span::current();

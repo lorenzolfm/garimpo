@@ -495,6 +495,11 @@ impl JobLifecycle {
     }
 
     #[must_use]
+    pub const fn is_skipped(&self) -> bool {
+        matches!(self, Self::Skipped { .. })
+    }
+
+    #[must_use]
     pub const fn is_terminal(&self) -> bool {
         self.state().is_terminal()
     }
@@ -4648,6 +4653,7 @@ pub enum RerunJobOutcome {
     NotFound,
     NotRerunnable,
     BlockedByDependency,
+    ActiveDependent,
     Disabled,
     MaxAttemptsReached,
 }
@@ -4981,9 +4987,38 @@ pub async fn rerun_run(
     Ok(RerunRunOutcome::Requeued(Box::new(RunWithJobs { run, jobs, deploy_waits, annotations })))
 }
 
+fn transitive_dependents<'a>(
+    ordered: &[&'a JobRow],
+    target_name: &str,
+) -> std::collections::BTreeSet<&'a str> {
+    let mut dependents = std::collections::BTreeSet::new();
+    for row in ordered {
+        if row.name.as_str() == target_name {
+            continue;
+        }
+        let depends_on_chain = row
+            .depends_on
+            .as_slice()
+            .iter()
+            .any(|dep| dep.as_str() == target_name || dependents.contains(dep.as_str()));
+        if depends_on_chain {
+            dependents.insert(row.name.as_str());
+        }
+    }
+    dependents
+}
+
 pub async fn rerun_job(
     connection: &mut crate::WriteConnection<'_>,
     job_id: crate::types::JobId,
+) -> Result<RerunJobOutcome, crate::Error> {
+    rerun_job_with_options(connection, job_id, true).await
+}
+
+pub async fn rerun_job_with_options(
+    connection: &mut crate::WriteConnection<'_>,
+    job_id: crate::types::JobId,
+    include_downstream: bool,
 ) -> Result<RerunJobOutcome, crate::Error> {
     let run_id: Option<crate::types::RunId> = crate::schema::jobs::table
         .filter(crate::schema::jobs::id.eq(job_id))
@@ -5011,6 +5046,15 @@ pub async fn rerun_job(
     let Some(ordered) = ordered_jobs(&locked.rows) else {
         return Ok(RerunJobOutcome::BlockedByDependency);
     };
+    if include_downstream {
+        let dependents = transitive_dependents(&ordered, target.name.as_str());
+        if ordered
+            .iter()
+            .any(|row| dependents.contains(row.name.as_str()) && !row.state.is_terminal())
+        {
+            return Ok(RerunJobOutcome::ActiveDependent);
+        }
+    }
     let mut plan = RerunPlan::new(&locked);
     for row in ordered {
         let decision = plan.visit(row)?;
@@ -5023,8 +5067,8 @@ pub async fn rerun_job(
             }
             continue;
         }
-        let cascade =
-            row.depends_on.as_slice().iter().any(|dep| plan.targets.contains(dep.as_str()));
+        let cascade = include_downstream
+            && row.depends_on.as_slice().iter().any(|dep| plan.targets.contains(dep.as_str()));
         if row.id != job_id && !cascade {
             continue;
         }

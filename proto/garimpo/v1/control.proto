@@ -296,11 +296,13 @@ message RerunRunResponse {
 
 message RerunJobRequest {
   int64 job_id = 1;
+  bool include_downstream = 2;
 }
 
 message RerunJobResponse {
   Job job = 1;
   Run run = 2;
+  repeated Job requeued_dependents = 3;
 }
 
 message WatchRunRequest {
