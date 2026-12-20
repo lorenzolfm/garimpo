@@ -77,14 +77,6 @@ fn decode_token(raw: &str) -> Option<[u8; blind_index::ProjectBadgeToken::BYTES]
     Some(bytes)
 }
 
-fn normalize_branch_ref(branch: &str) -> String {
-    if branch.starts_with("refs/heads/") {
-        branch.to_owned()
-    } else {
-        format!("refs/heads/{branch}")
-    }
-}
-
 fn status_presentation(state: Option<database::types::RunState>) -> (&'static str, &'static str) {
     match state {
         Some(database::types::RunState::Succeeded) => ("passing", COLOR_PASSING),
@@ -252,7 +244,9 @@ async fn handle_badge(
                 .as_deref()
                 .map(str::trim)
                 .filter(|branch| !branch.is_empty())
-                .unwrap_or(&project.default_branch);
+                .map_or(&*project.default_branch, |name| {
+                    name.strip_prefix("refs/heads/").unwrap_or(name)
+                });
             branch_status(connection, project.id, target_branch).await
         })
         .await
@@ -266,7 +260,7 @@ async fn branch_status(
     project_id: database::types::ProjectId,
     target_branch: &str,
 ) -> Result<BadgeLookup, database::Error> {
-    let normalized = normalize_branch_ref(target_branch);
+    let normalized = format!("refs/heads/{target_branch}");
     let Ok(ref_name) = database::types::GitRefName::try_from(normalized) else {
         return Ok(BadgeLookup::Status(None));
     };
@@ -350,13 +344,6 @@ mod tests {
             ("cancelled", super::COLOR_NEUTRAL),
         );
         assert_eq!(super::status_presentation(None), ("unknown", super::COLOR_NEUTRAL));
-    }
-
-    #[test]
-    fn normalize_branch_ref_prefixes_bare_branches_only() {
-        assert_eq!(super::normalize_branch_ref("main"), "refs/heads/main");
-        assert_eq!(super::normalize_branch_ref("release/v1"), "refs/heads/release/v1");
-        assert_eq!(super::normalize_branch_ref("refs/heads/main"), "refs/heads/main");
     }
 
     #[test]

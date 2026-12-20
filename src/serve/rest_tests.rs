@@ -180,7 +180,8 @@ pub(super) async fn insert_run(
 async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs() {
     let served = crate::testing::Served::start().await.unwrap();
     let project =
-        upsert_badge_project(&served.grpc_url, "public-demo", 91_001, false, "main").await;
+        upsert_badge_project(&served.grpc_url, "public-demo", 91_001, false, "refs/heads/main")
+            .await;
     assert_eq!(project.badge_token, None);
 
     let missing_suffix =
@@ -217,7 +218,7 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
         &db,
         project.id,
         "018f0000-0000-7000-8000-000000000010",
-        "refs/heads/main",
+        "refs/heads/refs/heads/main",
         "succeeded",
     )
     .await;
@@ -241,16 +242,16 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
     .unwrap();
     assert!(body.contains("<title>build: passing</title>"), "{body}");
 
-    let release_branch = axum::http::Request::get("/badges/public-demo.svg?branch=release")
-        .body(axum::body::Body::empty())
-        .unwrap();
-    let response = served.rest(release_branch).await;
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let body = String::from_utf8(
-        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
-    )
-    .unwrap();
-    assert!(body.contains("<title>build: failing</title>"), "{body}");
+    for branch in ["release", "refs/heads/release"] {
+        let request = axum::http::Request::get(format!("/badges/public-demo.svg?branch={branch}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = served.rest(request).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let svg = std::str::from_utf8(&body).unwrap();
+        assert!(svg.contains("<title>build: failing</title>"), "{svg}");
+    }
 
     let other_branch = axum::http::Request::get("/badges/public-demo.svg?branch=missing")
         .body(axum::body::Body::empty())

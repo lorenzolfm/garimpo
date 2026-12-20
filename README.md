@@ -189,6 +189,10 @@ has a run. Pull requests and other refs do not count. Send no request body or qu
 The listener ignores all query parameters, including `branch` and `token`. Private projects,
 unknown projects and invalid slugs all return the same 404.
 
+The public listener reserves one separate database connection per pod for badge reads.
+Before upgrading, check that PostgreSQL allows at least 89 usable connections across
+two pods and a command. The server previously required 87.
+
 Set the web app's optional `GARIMPO_PUBLIC_BADGE_URL` to the public HTTP(S) origin
 (`https://garimpo-hooks.lorenzo.sh` in production), without credentials, a path, query or
 fragment. The project page uses that origin for the preview and copyable Markdown. The

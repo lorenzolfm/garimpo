@@ -27,6 +27,34 @@ before(async () => {
     const requestUrl = req.url ?? "/";
     upstreamRequests.push({ url: requestUrl, method: req.method ?? "GET" });
     const parsed = new URL(requestUrl, "http://127.0.0.1");
+    if (parsed.pathname === "/badges/credentials.svg") {
+      if (req.headers.cookie || req.headers.authorization) {
+        res.writeHead(403).end();
+        return;
+      }
+    }
+    if (parsed.pathname === "/badges/redirect.svg") {
+      res.writeHead(302, { location: "/badges/demo.svg" }).end();
+      return;
+    }
+    if (parsed.pathname === "/badges/html.svg") {
+      res.writeHead(200, { "content-type": "text/html" }).end("<html></html>");
+      return;
+    }
+    if (parsed.pathname === "/badges/limit.svg") {
+      res.writeHead(200, { "content-type": "image/svg+xml" }).end(SAMPLE_SVG.padEnd(8192));
+      return;
+    }
+    if (parsed.pathname === "/badges/empty.svg") {
+      res.writeHead(200, { "content-type": "image/svg+xml" }).end();
+      return;
+    }
+    if (parsed.pathname === "/badges/large.svg") {
+      res.writeHead(200, { "content-type": "image/svg+xml" });
+      res.write("x".repeat(8192));
+      res.end("x");
+      return;
+    }
     if (parsed.pathname === "/badges/unknown.svg") {
       res.writeHead(404, { "content-type": "application/json" });
       res.end(JSON.stringify({ message: "badge not found" }));
@@ -137,6 +165,32 @@ describe("project status badge", () => {
     }
   });
 
+  it("only exposes private tokens in project data with a usable proxy", async () => {
+    assert.ok(vite);
+    const { projectFuzzingView, domainProjectHeaderView } =
+      await vite.ssrLoadModule("/src/lib/server/fuzz.ts");
+    const { ProjectMode, ProjectVisibility } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const response = {
+      project: {
+        id: 1n,
+        mode: ProjectMode.GATE,
+        visibility: ProjectVisibility.PRIVATE,
+        badgeToken: "secret",
+      },
+      targets: [],
+      unacknowledgedCrashes: [],
+      acknowledgedCrashes: [],
+    };
+    assert.equal(domainProjectHeaderView(response.project).badgeToken, null);
+    assert.equal(projectFuzzingView(response, undefined).project.badgeToken, null);
+    assert.equal(projectFuzzingView(response, "invalid").project.badgeToken, null);
+    assert.equal(projectFuzzingView(response, rest).project.badgeToken, "secret");
+    response.project.visibility = ProjectVisibility.PUBLIC;
+    assert.equal(projectFuzzingView(response, rest).project.badgeToken, null);
+  });
+
   it("requires both REST and a token for the private proxy", () => {
     const secret = { ...project, visibility: /** @type {const} */ ("private"), badgeToken: "abc" };
     assert.equal(badges.projectBadge(secret, page, hooks, undefined), null);
@@ -162,6 +216,30 @@ describe("public /badges/[slug] route", () => {
     assert.equal(response.headers.get("x-content-type-options"), "nosniff");
     assert.equal(await response.text(), SAMPLE_SVG);
     assert.deepEqual(upstreamRequests, [{ url: "/badges/garimpo.svg?branch=main", method: "GET" }]);
+  });
+
+  it("keeps browser credentials out of REST and sandboxes SVG documents", async () => {
+    const response = await fetch(origin + "/badges/credentials.svg", {
+      headers: { cookie: "session=secret", authorization: "Bearer secret" },
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get("content-security-policy") ?? "", /sandbox/);
+    assert.equal(await response.text(), SAMPLE_SVG);
+  });
+
+  it("accepts an SVG exactly at the response size limit", async () => {
+    const response = await fetch(origin + "/badges/limit.svg");
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), SAMPLE_SVG.padEnd(8192));
+  });
+
+  it("rejects redirects, non-SVG content, empty and oversized streams", async () => {
+    upstreamRequests.length = 0;
+    for (const slug of ["redirect", "html", "empty", "large"]) {
+      const response = await fetch(origin + "/badges/" + slug + ".svg");
+      assert.equal(response.status, 502, slug);
+    }
+    assert.equal(upstreamRequests.length, 4);
   });
 
   it("forwards private token query parameter and preserves 404 on rejection", async () => {

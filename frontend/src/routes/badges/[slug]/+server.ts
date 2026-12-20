@@ -5,7 +5,27 @@ import type { RequestHandler } from "./$types";
 
 const BADGE_FETCH_TIMEOUT_MS = 5_000;
 
-export const GET: RequestHandler = async ({ params, url, fetch }) => {
+const BADGE_BYTES_MAX = 8192;
+
+async function readBadge(body: ReadableStream<Uint8Array>) {
+  const reader = body.getReader();
+  const bytes = new Uint8Array(BADGE_BYTES_MAX);
+  let length = 0;
+  try {
+    while (length <= BADGE_BYTES_MAX) {
+      const { done, value } = await reader.read();
+      if (done) return length > 0 ? bytes.subarray(0, length) : null;
+      if (!value.length || value.length > BADGE_BYTES_MAX - length) return null;
+      bytes.set(value, length);
+      length += value.length;
+    }
+    return null;
+  } finally {
+    await reader.cancel();
+  }
+}
+
+export const GET: RequestHandler = async ({ params, url }) => {
   const rawSlug = params.slug;
   if (!rawSlug.endsWith(".svg")) {
     return new Response("Not found", {
@@ -36,41 +56,34 @@ export const GET: RequestHandler = async ({ params, url, fetch }) => {
     upstreamUrl.searchParams.set("token", token);
   }
 
-  let upstream: Response;
+  const badGateway = () => new Response("Bad gateway", { status: 502 });
   try {
-    upstream = await fetch(upstreamUrl, {
-      method: "GET",
+    const upstream = await fetch(upstreamUrl, {
+      credentials: "omit",
+      redirect: "error",
       headers: { accept: "image/svg+xml" },
       signal: AbortSignal.timeout(BADGE_FETCH_TIMEOUT_MS),
     });
-  } catch (caught) {
-    console.error("Badge proxy upstream request failed:", caught);
-    return new Response("Bad gateway", {
-      status: 502,
-      headers: { "content-type": "text/plain; charset=utf-8" },
+    if (!upstream.ok) {
+      await upstream.body?.cancel();
+      return new Response(null, { status: upstream.status });
+    }
+    const type = upstream.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase();
+    if (upstream.status !== 200 || type !== "image/svg+xml" || !upstream.body) {
+      await upstream.body?.cancel();
+      return badGateway();
+    }
+    const svg = await readBadge(upstream.body);
+    if (!svg) return badGateway();
+    return new Response(svg, {
+      headers: {
+        "content-type": "image/svg+xml; charset=utf-8",
+        "cache-control": "no-cache",
+        "x-content-type-options": "nosniff",
+        "content-security-policy": "default-src 'none'; sandbox",
+      },
     });
+  } catch {
+    return badGateway();
   }
-
-  const headers = new Headers();
-  const contentType = upstream.headers.get("content-type");
-  if (contentType !== null) {
-    headers.set("content-type", contentType);
-  }
-  const cacheControl = upstream.headers.get("cache-control");
-  if (cacheControl !== null) {
-    headers.set("cache-control", cacheControl);
-  } else if (upstream.ok) {
-    headers.set("cache-control", "no-cache");
-  }
-  const contentTypeOptions = upstream.headers.get("x-content-type-options");
-  if (contentTypeOptions !== null) {
-    headers.set("x-content-type-options", contentTypeOptions);
-  } else if (upstream.ok) {
-    headers.set("x-content-type-options", "nosniff");
-  }
-
-  return new Response(await upstream.arrayBuffer(), {
-    status: upstream.status,
-    headers,
-  });
 };

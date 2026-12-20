@@ -1,3 +1,5 @@
+import * as env from "$app/env/private";
+import { badgeOrigin } from "$lib/badges";
 import type {
   CrashGroupView,
   CrashKindName,
@@ -117,7 +119,7 @@ export function domainProjectHeaderView(project: DomainProject): ProjectHeaderVi
     managedInGit: project.managedInGit,
     configSyncError: project.configSyncError ?? null,
     configSyncErrorAt: iso(project.configSyncErrorAt),
-    badgeToken: project.badgeToken ?? null,
+    badgeToken: null,
   };
 }
 
@@ -240,12 +242,19 @@ function crashOccurrenceView(item: CrashOccurrence): CrashOccurrenceView {
   };
 }
 
-export function projectFuzzingView(response: GetProjectFuzzingResponse): ProjectFuzzingView {
+export function projectFuzzingView(
+  response: GetProjectFuzzingResponse,
+  restUrl: string | undefined,
+): ProjectFuzzingView {
   if (response.project === undefined) {
     throw new InvalidResponseError("GetProjectFuzzing returned no project");
   }
+  const project = domainProjectHeaderView(response.project);
+  if (project.visibility === "private" && badgeOrigin(restUrl)) {
+    project.badgeToken = response.project.badgeToken ?? null;
+  }
   return {
-    project: domainProjectHeaderView(response.project),
+    project,
     targets: response.targets.map(fuzzTargetSummaryView),
     unacknowledgedCrashes: response.unacknowledgedCrashes.map(crashGroupView),
     acknowledgedCrashes: response.acknowledgedCrashes.map(crashGroupView),
@@ -312,7 +321,7 @@ export async function getProjectFuzzingBySlug(slug: string): Promise<ProjectFuzz
   const response = await unary(client, client.getProjectFuzzing, {
     lookup: { oneofKind: "slug", slug },
   });
-  return projectFuzzingView(response);
+  return projectFuzzingView(response, env.GARIMPO_REST_URL);
 }
 
 export async function getCrashReport(artifactPublicId: string): Promise<CrashReportView> {
