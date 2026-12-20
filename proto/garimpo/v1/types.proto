@@ -424,6 +424,8 @@ message Insight {
   optional string expiry_reason = 31;
   optional int64 previous_insight_id = 32;
   optional string recheck_note = 33;
+  google.protobuf.Timestamp resolved_at = 34;
+  optional string resolved_reason = 35;
 }
 
 message DailyDurationPoint {

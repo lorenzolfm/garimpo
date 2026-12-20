@@ -213,7 +213,7 @@ List tracked Stitch-Loop CI performance insights with lifecycle status, baseline
 | `before_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_before_id`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum insights to return. |
 
-**Returns:** `{ insights: [{ id, public_id, project_public_id, project_slug, github_owner, github_repo, metric, scope_kind, scope_value, title, action, status, baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, current_value, current_window_start, current_window_end, current_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, github_issue_url, tracking_started_at, evaluated_at, created_at, updated_at }], next_before_id }`.
+**Returns:** `{ insights: [{ id, public_id, project_public_id, project_slug, github_owner, github_repo, metric, scope_kind, scope_value, title, action, status, baseline_value, baseline_window_start, baseline_window_end, baseline_sample_count, current_value, current_window_start, current_window_end, current_sample_count, threshold_ratio, reflect_window_days, reflect_min_runs, github_issue_number, github_issue_url, tracking_started_at, evaluated_at, resolved_at, resolved_reason, created_at, updated_at }], next_before_id }`. `resolved_at` is set when a filed problem is gone, whatever the `status`.
 
 ### `get_project_observability`
 

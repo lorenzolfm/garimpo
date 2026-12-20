@@ -842,6 +842,8 @@ export function stitchInsightView(insight: Insight): StitchInsightView {
     expiryReason: insight.expiryReason,
     previousInsightId: insight.previousInsightId?.toString(),
     recheckNote: insight.recheckNote,
+    resolvedAt: iso(insight.resolvedAt) ?? undefined,
+    resolvedReason: insight.resolvedReason,
     chosenOption: insight.chosenOption ?? null,
     baselineValue: insight.baselineValue,
     baselineWindowStart: iso(insight.baselineWindowStart),

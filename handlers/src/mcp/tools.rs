@@ -1239,6 +1239,8 @@ pub(crate) struct McpInsightOutput {
     pub(crate) github_issue_url: Option<String>,
     pub(crate) tracking_started_at: Option<String>,
     pub(crate) evaluated_at: Option<String>,
+    pub(crate) resolved_at: Option<String>,
+    pub(crate) resolved_reason: Option<String>,
     pub(crate) created_at: String,
     pub(crate) updated_at: String,
 }
@@ -2424,6 +2426,10 @@ pub(crate) async fn execute(
                                         .tracking_started_at
                                         .map(format_timestamp),
                                     evaluated_at: row.evaluated_at.map(format_timestamp),
+                                    resolved_at: row.resolved_at.map(format_timestamp),
+                                    resolved_reason: row
+                                        .resolved_reason
+                                        .map(database::types::NonEmptyText::into_string),
                                     created_at: format_timestamp(row.created_at),
                                     updated_at: format_timestamp(row.updated_at),
                                 }

@@ -306,3 +306,201 @@ describe("paged live logs", () => {
     assert.equal(pages.read(2).at(-1)?.number, count);
   });
 });
+
+describe("collapsible log groups", () => {
+  it("parses GitHub and Buildkite markers while ignoring diffs and mid-line prefixes", () => {
+    assert.deepEqual(runLog.parseLogGroupMarker("stdout", "::group::Restore Nix cargo cache"), {
+      kind: "start",
+      syntax: "github",
+      title: "Restore Nix cargo cache",
+      defaultExpanded: false,
+    });
+    assert.deepEqual(
+      runLog.parseLogGroupMarker("stderr", "\x1b[1;36m::group::Compile crates\x1b[0m"),
+      {
+        kind: "start",
+        syntax: "github",
+        title: "Compile crates",
+        defaultExpanded: false,
+      },
+    );
+    assert.deepEqual(runLog.parseLogGroupMarker("stdout", "::endgroup::"), {
+      kind: "end",
+      syntax: "github",
+    });
+    assert.deepEqual(runLog.parseLogGroupMarker("stdout", "--- Setup environment"), {
+      kind: "start",
+      syntax: "buildkite",
+      title: "Setup environment",
+      defaultExpanded: false,
+    });
+    assert.deepEqual(runLog.parseLogGroupMarker("stdout", "+++ Run tests"), {
+      kind: "start",
+      syntax: "buildkite",
+      title: "Run tests",
+      defaultExpanded: true,
+    });
+
+    assert.equal(runLog.parseLogGroupMarker("stdout", "--- a/src/main.rs"), null);
+    assert.equal(runLog.parseLogGroupMarker("stdout", "+++ b/src/main.rs"), null);
+    assert.equal(runLog.parseLogGroupMarker("stdout", "--- /dev/null"), null);
+    assert.equal(runLog.parseLogGroupMarker("stdout", "+++ /dev/null"), null);
+    assert.equal(
+      runLog.parseLogGroupMarker(
+        "stderr",
+        "garimpo-clippy> +++ command cargo clippy --all-targets --workspace",
+      ),
+      null,
+    );
+    assert.equal(runLog.parseLogGroupMarker("stdout", "  --- indented header"), null);
+    assert.equal(runLog.parseLogGroupMarker("stdout", "::group::   "), null);
+    assert.equal(runLog.parseLogGroupMarker("system", "::group::System group"), null);
+  });
+
+  it("builds groups with preserved 1-based line numbers, error propagation, and edge cases", () => {
+    const raw = [
+      "::endgroup::",
+      "::group::Restore cache",
+      "restoring target/",
+      "::endgroup::",
+      "--- Run clippy",
+      "Checking garimpo-core",
+      "error[E0308]: mismatched types",
+      "+++ Upload artifacts",
+      "uploading report.xml",
+    ].join("\n");
+    const log = {
+      segments: [{ stream: /** @type {const} */ ("stdout"), text: `${raw}\n` }],
+      bytes: raw.length + 1,
+    };
+    const lines = runLog.indexLogLines(log.segments);
+    assert.deepEqual(
+      lines.map((line) => line.number),
+      [1, 2, 3, 4, 5, 6, 7, 8, 9],
+    );
+
+    const groups = runLog.buildLogGroups(lines);
+    assert.deepEqual(groups, [
+      {
+        id: "group-2",
+        title: "Restore cache",
+        syntax: "github",
+        startLine: 2,
+        endLine: 4,
+        defaultExpanded: false,
+        hasError: false,
+        lineCount: 1,
+        closed: true,
+        parentId: null,
+      },
+      {
+        id: "group-5",
+        title: "Run clippy",
+        syntax: "buildkite",
+        startLine: 5,
+        endLine: 7,
+        defaultExpanded: false,
+        hasError: true,
+        lineCount: 2,
+        closed: true,
+        parentId: null,
+      },
+      {
+        id: "group-8",
+        title: "Upload artifacts",
+        syntax: "buildkite",
+        startLine: 8,
+        endLine: 9,
+        defaultExpanded: true,
+        hasError: false,
+        lineCount: 1,
+        closed: false,
+        parentId: null,
+      },
+    ]);
+
+    assert.equal(runLog.joinJobLogText(log), `${raw}\n`);
+  });
+
+  it("searches rendered titles and stray markers without counting hidden syntax", () => {
+    const text = "::group::group\n::endgroup::\n::endgroup::\n+++ next\n";
+    const pages = new logPages.LogPages([{ stream: "stdout", text }]);
+    pages.update();
+    assert.deepEqual(
+      pages.searchableLines(pages.read(0)).map((line) => line.plainText),
+      ["group", "", "::endgroup::", "next"],
+    );
+    assert.equal(pages.search("group").totalMatches, 2);
+    assert.equal(pages.search("+++").totalMatches, 0);
+    assert.equal(pages.search("endgroup").totalMatches, 1);
+  });
+
+  it("bounds nested groups across pages and pairs excess markers as literal lines", () => {
+    const depth = logPages.LOG_PAGE_LINES + 1;
+    const text =
+      "::group::x\n".repeat(depth) +
+      "error: failed\n" +
+      "::endgroup::\n".repeat(depth) +
+      "outside\n";
+    const pages = new logPages.LogPages([{ stream: "stdout", text }]);
+    pages.update();
+    const limit = runLog.LOG_GROUP_DEPTH_MAX;
+    assert.equal([...pages.groupIds()].length, limit);
+    assert.equal(pages.startGroups(1).length, limit);
+    assert.equal(pages.enclosingGroupsForLine(depth + 1).length, limit);
+    assert.equal(pages.group("group-1")?.hasError, true);
+    assert.equal(pages.group("group-1")?.endLine, depth * 2 + 1);
+    assert.equal(pages.search("endgroup").totalMatches, depth - limit);
+    assert.equal(pages.isGroupEnd(depth + 2), false);
+    assert.equal(pages.isGroupEnd(depth * 2 + 1), true);
+    assert.deepEqual(pages.enclosingGroupsForLine(depth * 2 + 2), []);
+  });
+
+  it("drops stale continuations when a partial line becomes a Buildkite header", () => {
+    const text = "--- previous\n" + "line\n".repeat(logPages.LOG_PAGE_LINES - 1) + "++";
+    const segments = [{ stream: /** @type {const} */ ("stdout"), text }];
+    const pages = new logPages.LogPages(segments);
+    pages.update();
+    assert.equal(pages.startGroups(1).length, 1);
+    segments[0].text += "+ next\n";
+    pages.update();
+    assert.deepEqual(pages.startGroups(1), []);
+    assert.equal(pages.group("group-1")?.endLine, logPages.LOG_PAGE_LINES);
+    assert.equal(pages.search("+++").totalMatches, 0);
+  });
+
+  it("tracks open groups and propagates errors across 1,000-line page boundaries", () => {
+    const size = logPages.LOG_PAGE_LINES;
+    /** @type {import("../src/lib/run-log").LogSegment[]} */
+    const segments = [
+      {
+        stream: "stdout",
+        text: `::group::Long build\n${"compiling crate\n".repeat(size - 1)}`,
+      },
+    ];
+    const pages = new logPages.LogPages(segments);
+    assert.equal(pages.update().lastPage, 0);
+    assert.equal(pages.hasGroups(), true);
+    assert.equal(pages.group("group-1")?.hasError, false);
+    assert.equal(pages.group("group-1")?.lineCount, size - 1);
+
+    segments.push({
+      stream: "stderr",
+      text: "error[E0308]: mismatched types\n::endgroup::\nafter group\n",
+    });
+    assert.equal(pages.update().lastPage, 1);
+
+    const continued = pages.startGroups(1);
+    assert.equal(continued.length, 1);
+    assert.equal(continued[0].id, "group-1");
+    assert.equal(continued[0].hasError, true);
+    assert.equal(continued[0].closed, true);
+    assert.equal(continued[0].endLine, size + 2);
+    assert.equal(continued[0].lineCount, size);
+    assert.deepEqual(
+      pages.enclosingGroupsForLine(size + 1).map((group) => group.id),
+      ["group-1"],
+    );
+    assert.deepEqual(pages.enclosingGroupsForLine(size + 3), []);
+  });
+});

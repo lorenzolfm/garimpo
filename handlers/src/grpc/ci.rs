@@ -4789,6 +4789,8 @@ fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto
         expiry_reason: insight.expiry_reason.as_deref().map(str::to_owned),
         previous_insight_id: insight.previous_insight_id.map(|id| *id),
         recheck_note: insight.recheck_note.as_deref().map(str::to_owned),
+        resolved_at: insight.resolution.as_ref().map(|done| crate::grpc::timestamp(done.at)),
+        resolved_reason: insight.resolution.as_ref().map(|done| (*done.reason).to_owned()),
         chosen_option: insight.chosen_option.as_ref().map(|c| c.as_str().to_owned()),
     }
 }
