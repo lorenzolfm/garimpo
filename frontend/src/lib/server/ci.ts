@@ -48,6 +48,7 @@ import type {
 } from "$lib/webhooks";
 import type {
   GetProjectPerformanceResponse,
+  GetRunResponse,
   ListRunsResponse,
   ListUndeclaredReposResponse,
 } from "$lib/proto/garimpo/v1/control";
@@ -177,6 +178,16 @@ export function jobView(job: Job): JobView {
     finishedAt: iso(job.finishedAt),
     dependsOn: [...(job.dependsOn ?? [])],
   };
+}
+
+export function runJobViews(
+  response: Pick<GetRunResponse, "jobs" | "jobIdsWaitingForDeployWorker">,
+): JobView[] {
+  const waiting = new Set(response.jobIdsWaitingForDeployWorker ?? []);
+  return response.jobs.map((job) => ({
+    ...jobView(job),
+    waitsForDeployWorker: waiting.has(job.id),
+  }));
 }
 
 function streamName(stream: JobLogStream): LogStreamName {

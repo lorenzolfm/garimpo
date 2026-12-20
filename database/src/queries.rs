@@ -73,6 +73,22 @@ pub(crate) mod sql_functions {
     }
 
     diesel::define_sql_function! {
+        fn job_secret_names(
+            kind: crate::schema::sql_types::JobKind,
+            spec_json: diesel::sql_types::Jsonb,
+        ) -> diesel::sql_types::Array<diesel::sql_types::Text>;
+    }
+
+    diesel::define_sql_function! {
+        fn run_may_receive_secrets(
+            project_id: diesel::sql_types::BigInt,
+            event: crate::schema::sql_types::RunTriggerEvent,
+            ref_name: crate::schema::sql_types::GitRefName,
+            names: diesel::sql_types::Array<diesel::sql_types::Text>,
+        ) -> diesel::sql_types::Bool;
+    }
+
+    diesel::define_sql_function! {
         #[sql_name = "octet_length"]
         fn chunk_octet_length(
             data: crate::schema::sql_types::JobLogChunkData,

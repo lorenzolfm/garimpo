@@ -302,6 +302,9 @@ async fn finish_revoke(
                 .await?;
             let events =
                 crate::metrics::resolve_terminated_events(connection, &terminated_jobs).await?;
+            let changed =
+                terminated_jobs.iter().map(|ended| (ended.run_id, ended.job_name.clone()));
+            crate::ci_runs::report_deploy_waits(connection, changed).await?;
             Ok((database::queries::ci_workers::RevokeWorkerOutcome::Revoked(*worker), events))
         },
         database::queries::ci_workers::RevokeWorkerDetailedOutcome::AlreadyRevoked => {

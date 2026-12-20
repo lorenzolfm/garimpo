@@ -150,6 +150,15 @@ let
   });
 
   darwinNegativeChecks = [
+    (assertSomeFailed "darwin-deploy-with-cache" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.test";
+        caches = [ testCache ];
+        labels = [ "deploy" ];
+      };
+    }))
     (assertSomeFailed "darwin-mismatched-cache" (evalDarwin {
       services.garimpo-worker = {
         enable = true;
@@ -974,6 +983,15 @@ let
       });
 
       nixosNegativeChecks = [
+        (assertSomeFailed "nixos-deploy-with-cache" (evalNixosAssertion {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.test";
+            caches = [ testCache ];
+            labels = [ "deploy" ];
+          };
+        }))
         (assertSomeFailed "nixos-missing-server-url" (evalNixosAssertion {
           services.garimpo-worker = {
             enable = true;

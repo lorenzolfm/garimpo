@@ -318,6 +318,7 @@ describe("RunBrokerRegistry multiplexing and permit bounds", () => {
     client.watchCalls[0].stream.pushData({
       run: makeRun(runId, protoTypes.RunState.RUNNING),
       jobs,
+      jobIdsWaitingForDeployWorker: [1003n],
     });
 
     assert.equal(client.logCalls.length, 64, "at most 1 StreamJobLogs call per active job");
@@ -334,6 +335,14 @@ describe("RunBrokerRegistry multiplexing and permit bounds", () => {
 
     for (const collector of collectors) {
       assert.equal(collector.events[0].event, "reset");
+      const snapshot = collector.events.find((e) => e.event === "run");
+      assert.ok(snapshot);
+      assert.deepEqual(
+        snapshot.data.jobs
+          .filter((/** @type {any} */ job) => job.waitsForDeployWorker)
+          .map((/** @type {any} */ job) => job.id),
+        ["1003"],
+      );
       const logEvent = collector.events.find((e) => e.event === "log");
       assert.ok(logEvent);
       assert.equal(logEvent.id, "1000:0");

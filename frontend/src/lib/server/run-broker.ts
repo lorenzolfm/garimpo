@@ -9,7 +9,7 @@ import type {
 } from "$lib/proto/garimpo/v1/control";
 import { JobState } from "$lib/proto/garimpo/v1/types";
 import { isTerminalRun, type LogChunkView, type RunSnapshot } from "$lib/runs";
-import { grpcCode, grpcProblem, jobView, logChunkView, parseId, runView } from "$lib/server/ci";
+import { grpcCode, grpcProblem, logChunkView, parseId, runJobViews, runView } from "$lib/server/ci";
 import { MAX_CURSOR_ENTRIES, serializeStreamCursor as serializeCursors } from "$lib/stream-cursor";
 import { invariant } from "$lib/server/grpc";
 import { status as GrpcStatus, type ClientReadableStream } from "@grpc/grpc-js";
@@ -474,7 +474,7 @@ class RunBroker {
       }
       const snapshot: RunSnapshot = {
         run: runView(response.run),
-        jobs: response.jobs.map(jobView),
+        jobs: runJobViews(response),
       };
       this.latestSnapshot = snapshot;
       this.broadcast("run", snapshot);

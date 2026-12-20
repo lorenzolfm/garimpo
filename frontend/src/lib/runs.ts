@@ -35,7 +35,18 @@ export type JobView = {
   startedAt: string | null;
   finishedAt: string | null;
   dependsOn: string[];
+  waitsForDeployWorker?: boolean;
 };
+
+export function deployWaitText(jobs: readonly JobView[]): string | null {
+  const names = jobs.filter((job) => job.waitsForDeployWorker === true).map((job) => job.name);
+  if (names.length === 0) {
+    return null;
+  }
+  return names.length === 1
+    ? `Step ${names[0]} waits for a deploy worker.`
+    : `Steps ${names.join(", ")} wait for a deploy worker.`;
+}
 
 export type LogStreamName = "stdout" | "stderr" | "system";
 export type BadgedLogStreamName = Exclude<LogStreamName, "stdout">;

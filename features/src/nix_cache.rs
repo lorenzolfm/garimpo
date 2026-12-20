@@ -1095,6 +1095,9 @@ fn verify_job_cache_access(
     if context.job.kind.is_batch() {
         return Err("batch jobs cannot publish cache entries");
     }
+    if context.job.is_deploy() {
+        return Err("steps with secrets cannot publish cache entries");
+    }
     let Some(allowed_cache) = cache_push_target(&context.project, &context.run) else {
         return Err("cache uploads are not enabled or run is not trusted for this project");
     };

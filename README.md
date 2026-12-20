@@ -92,9 +92,14 @@ when.branch = ["main"]
 
 The step gets them as environment variables, and no other step does. Garimpo replaces their values
 with `[REDACTED]` in the log, summary, annotations and JUnit reports. It doesn't change files in
-`artifacts`, so keep secrets out of them. The step fails before it starts if the project has no
-secret of that name for the branch or tag. Pull request runs never get secrets.
-[Steps with secrets](docs/worker.md#steps-with-secrets) explains how the worker isolates them.
+`artifacts`, so keep secrets out of them.
+
+A run may receive a secret only if it is for a branch or tag that the secret's pattern matches. Pull
+request runs never get secrets. If a run may not receive every secret that a step lists, the step
+fails before it starts. Otherwise it runs on a worker with the reserved label `deploy`, which runs
+only such steps. Until one is free, the step stays queued and the run says that it waits for a
+deploy worker. Asking for the label `deploy` in `ci.toml` doesn't get a job onto that worker.
+[Steps with secrets](docs/worker.md#steps-with-secrets) explains how to run one.
 
 Set `junit_reports` on a step to show its test results on the run page and in the GitHub check, for
 example `junit_reports = ["target/nextest/default/junit.xml", "packages/**/junit.xml"]`. Paths are

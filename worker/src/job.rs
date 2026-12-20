@@ -3,6 +3,7 @@ use std::os::unix::process::ExitStatusExt as _;
 use tracing::Instrument as _;
 
 const ARTIFACT_UPLOAD_CHUNK_BYTES: usize = 65_536;
+const DEPLOY_NIX_CONFIG: &str = "substituters = https://cache.nixos.org/";
 const ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const STEP_ARTIFACTS_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
 const JUNIT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
@@ -4212,13 +4213,8 @@ async fn finish_step_artifacts(
     if step_succeeded { upload_ending } else { ending }
 }
 
-fn resolve_step_secrets(
-    step_name: &crate::config::StepName,
-    names: &[crate::config::SecretName],
-    run: &crate::proto::Run,
-    sent: &[crate::proto::ResolvedSecret],
-) -> Result<Vec<(crate::config::SecretName, crate::secrets::SecretValue)>, String> {
-    let trusted = run.pr_number.is_none()
+fn is_trusted_with_secrets(run: &crate::proto::Run) -> bool {
+    run.pr_number.is_none()
         && match run.trigger_event() {
             crate::proto::RunTriggerEvent::Push
             | crate::proto::RunTriggerEvent::Manual
@@ -4226,7 +4222,16 @@ fn resolve_step_secrets(
             | crate::proto::RunTriggerEvent::Idle => true,
             crate::proto::RunTriggerEvent::PullRequest
             | crate::proto::RunTriggerEvent::Unspecified => false,
-        };
+        }
+}
+
+fn resolve_step_secrets(
+    step_name: &crate::config::StepName,
+    names: &[crate::config::SecretName],
+    run: &crate::proto::Run,
+    sent: &[crate::proto::ResolvedSecret],
+) -> Result<Vec<(crate::config::SecretName, crate::secrets::SecretValue)>, String> {
+    let trusted = is_trusted_with_secrets(run);
     names
         .iter()
         .map(|name| {
@@ -4925,7 +4930,11 @@ async fn execute(
     ))
     .await;
     let mut runtime_env = context.runtime_env.clone();
-    runtime_env.nix_config = substituter_config(assignment);
+    runtime_env.nix_config = if context.options.is_deploy_worker() {
+        Some(DEPLOY_NIX_CONFIG.to_owned())
+    } else {
+        substituter_config(assignment)
+    };
     match crate::proto::JobKind::try_from(job.kind) {
         Ok(crate::proto::JobKind::NixEval) => {
             execute_nix_eval(
@@ -5454,6 +5463,41 @@ fn mask_ending(ending: Ending, masker: &crate::secrets::SecretMasker) -> Ending 
         );
     }
     Ending::Complete(outcome)
+}
+
+#[must_use]
+pub fn deploy_refusal(assignment: &crate::proto::LeasedJobAssignment) -> Option<&'static str> {
+    let (Some(job), Some(run)) = (&assignment.job, &assignment.run) else {
+        return Some("the lease names no job or no run");
+    };
+    if job.kind() != crate::proto::JobKind::Step {
+        return Some("the job is not a step");
+    }
+    match StepJobTarget::parse(&job.spec_json) {
+        Ok(StepJobTarget::CiTomlStep { secrets, .. }) if !secrets.is_empty() => {},
+        _ => return Some("the job is not a ci.toml step that declares secrets"),
+    }
+    let deployed_ref =
+        run.ref_name.starts_with("refs/heads/") || run.ref_name.starts_with("refs/tags/");
+    if !is_trusted_with_secrets(run) || !deployed_ref {
+        return Some("the job's run may not receive project secrets");
+    }
+    None
+}
+
+pub fn forget_caches(assignment: &mut crate::proto::LeasedJobAssignment) {
+    assignment.cache_substituter = None;
+    assignment.cache_push_name = None;
+    assignment.cache_upstream_public_keys.clear();
+}
+
+pub async fn refuse(
+    context: &crate::agent::Context,
+    assignment: &crate::proto::LeasedJobAssignment,
+) {
+    if let Some(job) = &assignment.job {
+        release_lease(context, job.id, assignment.lease_id).await;
+    }
 }
 
 async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i64) {
@@ -7240,6 +7284,93 @@ mod tests {
             })
             .collect();
         assignment
+    }
+
+    #[test]
+    fn a_deploy_worker_refuses_every_job_but_a_trusted_step_with_secrets() {
+        let sha = "a".repeat(40);
+        let deploy = || step_assignment(1, &sha, "deploy", &["TOKEN"], &[("TOKEN", "fake")]);
+        let refusal = |change: &dyn Fn(&mut crate::proto::Job, &mut crate::proto::Run)| {
+            let mut assignment = deploy();
+            change(assignment.job.as_mut().unwrap(), assignment.run.as_mut().unwrap());
+            crate::job::deploy_refusal(&assignment)
+        };
+        assert_eq!(refusal(&|_, _| {}), None);
+        assert_eq!(refusal(&|_, run| run.ref_name = "refs/tags/v1".to_owned()), None);
+
+        for kind in [
+            crate::proto::JobKind::NixEval,
+            crate::proto::JobKind::NixBuild,
+            crate::proto::JobKind::Fuzz,
+            crate::proto::JobKind::Mutation,
+            crate::proto::JobKind::Unspecified,
+        ] {
+            let refused = refusal(&|job, _| job.kind = i32::from(kind));
+            assert_eq!(refused, Some("the job is not a step"), "{kind:?}");
+        }
+        for spec in [
+            "{}",
+            "not json",
+            r#"{"ci_toml_step":"deploy"}"#,
+            r#"{"ci_toml_step":"deploy","secrets":[]}"#,
+            r#"{"command":["true"]}"#,
+            r#"{"command":["true"],"secrets":["TOKEN"]}"#,
+        ] {
+            let refused = refusal(&|job, _| spec.clone_into(&mut job.spec_json));
+            assert_eq!(
+                refused,
+                Some("the job is not a ci.toml step that declares secrets"),
+                "{spec}"
+            );
+        }
+        let untrusted = Some("the job's run may not receive project secrets");
+        let pull_request = i32::from(crate::proto::RunTriggerEvent::PullRequest);
+        assert_eq!(refusal(&|_, run| run.trigger_event = pull_request), untrusted);
+        assert_eq!(refusal(&|_, run| run.pr_number = Some(7)), untrusted);
+        assert_eq!(refusal(&|_, run| run.ref_name = "refs/pull/7/head".to_owned()), untrusted);
+        let mut nameless = deploy();
+        nameless.run = None;
+        assert!(crate::job::deploy_refusal(&nameless).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_deploy_worker_builds_with_the_public_nix_cache_only() {
+        let root = std::env::temp_dir().join(format!("garimpo-deploy-{}", uuid::Uuid::new_v4()));
+        let ci_toml = r#"
+            [[steps]]
+            name = "deploy"
+            command = 'test -n "$TOKEN" && printf "config=%s\n" "$NIX_CONFIG"'
+            secrets = ["TOKEN"]
+        "#;
+        let (mut context, sha) = context_for_steps(&root, ci_toml);
+        std::sync::Arc::get_mut(&mut context).unwrap().options.labels = vec!["deploy".to_owned()];
+        let mut assignment =
+            step_assignment(1, &sha, "deploy", &["TOKEN"], &[("TOKEN", "fake-token")]);
+        assignment.project.as_mut().unwrap().cache_name = Some("main".to_owned());
+        assignment.cache_substituter = Some(crate::proto::CacheSubstituter {
+            url: "http://cache.test/cache/main".to_owned(),
+            public_key: format!("main:{}=", "A".repeat(43)),
+        });
+        assignment.cache_push_name = Some("main".to_owned());
+        assignment.cache_upstream_public_keys = vec!["key".to_owned()];
+        let (ending, _, logs) = execute_assignment(&context, &assignment).await;
+        assert!(
+            matches!(
+                ending,
+                crate::job::Ending::Complete(
+                    crate::proto::complete_job_request::Outcome::Succeeded(_)
+                )
+            ),
+            "{logs}"
+        );
+        assert!(logs.contains("config=substituters = https://cache.nixos.org/"), "{logs}");
+        assert!(!logs.contains("cache.test"), "{logs}");
+
+        drop(std::fs::remove_dir_all(&root));
+        crate::job::forget_caches(&mut assignment);
+        assert!(assignment.cache_substituter.is_none());
+        assert!(assignment.cache_push_name.is_none());
+        assert_eq!(assignment.cache_upstream_public_keys, Vec::<String>::new());
     }
 
     async fn execute_assignment(

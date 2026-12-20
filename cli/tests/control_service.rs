@@ -281,6 +281,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                 token_name: "agent".to_owned(),
                 at: Some(ts(1_766_000_050)),
             }],
+            job_ids_waiting_for_deploy_worker: Vec::new(),
         }))
     }
 
@@ -366,6 +367,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 garimpo_cli::proto::JobState::Running,
                                 None,
                             )],
+                            job_ids_waiting_for_deploy_worker: Vec::new(),
                         }))
                         .await,
                     );
@@ -378,6 +380,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 garimpo_cli::proto::JobState::Succeeded,
                                 Some(0),
                             )],
+                            job_ids_waiting_for_deploy_worker: Vec::new(),
                         }))
                         .await,
                     );
@@ -392,6 +395,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 garimpo_cli::proto::JobState::Failed,
                                 Some(1),
                             )],
+                            job_ids_waiting_for_deploy_worker: Vec::new(),
                         }))
                         .await,
                     );
@@ -406,6 +410,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 garimpo_cli::proto::JobState::Cancelled,
                                 None,
                             )],
+                            job_ids_waiting_for_deploy_worker: Vec::new(),
                         }))
                         .await,
                     );
@@ -420,6 +425,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                                 garimpo_cli::proto::JobState::Running,
                                 None,
                             )],
+                            job_ids_waiting_for_deploy_worker: Vec::new(),
                         }))
                         .await,
                     );

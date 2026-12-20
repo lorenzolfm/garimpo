@@ -476,8 +476,11 @@
     }
   }
 
-  function placeholder(state: string): string {
-    return state === "queued" ? "Waiting for a worker…" : "No output yet.";
+  function placeholder(shown: JobView): string {
+    if (shown.state !== "queued") {
+      return "No output yet.";
+    }
+    return shown.waitsForDeployWorker ? "Waiting for a deploy worker…" : "Waiting for a worker…";
   }
 
   function assertNeverStream(stream: never): never {
@@ -810,7 +813,7 @@
     role="region"
     aria-label={`log of ${job.name}`}
     tabindex="0">{#if lines.length > 0}{@render renderNodes(pageNodes)}{:else}<span
-        class="block px-4 py-1 text-fg-muted">{placeholder(job.state)}</span
+        class="block px-4 py-1 text-fg-muted">{placeholder(job)}</span
       >{/if}</pre>
   {#if canFollow && pinnedPage !== null}
     <Button
