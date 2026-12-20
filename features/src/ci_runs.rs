@@ -567,8 +567,17 @@ pub async fn report_eval_jobs(
                 && (crate::github::is_github_triggered(run.trigger.event())
                     || run.github_check_run_id.is_some())
             {
-                let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> =
-                    jobs.iter().map(|job| (job.id, crate::github::CheckRunStage::Queued)).collect();
+                let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> = jobs
+                    .iter()
+                    .map(|job| {
+                        let stage = if job.lifecycle.is_terminal() {
+                            crate::github::CheckRunStage::Completed
+                        } else {
+                            crate::github::CheckRunStage::Queued
+                        };
+                        (job.id, stage)
+                    })
+                    .collect();
                 crate::github::enqueue_check_run_reports(connection, &reports).await?;
             }
             let project_slug = if let Some((_, run)) = inserted {

@@ -484,7 +484,7 @@ pub fn diff_touches_target_rust_sources(
     if touches { TargetRustDiff::TouchesRust } else { TargetRustDiff::OutsideTargetPackages }
 }
 
-async fn run_git_capture(
+pub(crate) async fn run_git_capture(
     source: &std::path::Path,
     args: &[&str],
     env: &[(String, String)],

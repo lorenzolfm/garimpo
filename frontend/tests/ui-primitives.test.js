@@ -35,6 +35,7 @@ describe("stateTone", () => {
     assert.equal(stateTone("worker_lost"), "error");
     assert.equal(stateTone("cancelled"), "neutral");
     assert.equal(stateTone("preempted"), "neutral");
+    assert.equal(stateTone("skipped"), "neutral");
     assert.equal(stateTone("running"), "info");
     assert.equal(stateTone("leased"), "info");
     assert.equal(stateTone("queued"), "warning");

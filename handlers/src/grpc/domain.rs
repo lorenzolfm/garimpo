@@ -205,7 +205,10 @@ pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::
         required_arch: proto_worker_arch(row.required_arch),
         required_labels: row.required_labels.iter().flatten().cloned().collect(),
         spec_json: row.spec_json.to_string(),
-        state: proto_job_state(row.state),
+        state: match row.skip_reason() {
+            Some(_) => crate::proto::JobState::Skipped.into(),
+            None => proto_job_state(row.state),
+        },
         attempt: u32::try_from(*row.attempt)
             .unwrap_or_else(|_| unreachable!("NonNegativeSmallint fits in u32")),
         max_attempts: u32::try_from(*row.max_attempts)
