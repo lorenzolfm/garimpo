@@ -675,7 +675,14 @@ macro_rules! bounded_positive_smallint {
 #[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>)]
 pub struct Labels(Vec<Label>);
 
+pub const DEPLOY_LABEL: &str = "deploy";
+
 impl Labels {
+    #[must_use]
+    pub fn reserve_for_deploys(&self) -> bool {
+        self.0.iter().any(|label| label.as_str() == DEPLOY_LABEL)
+    }
+
     #[must_use]
     pub const fn empty() -> Self {
         Self(Vec::new())

@@ -8117,3 +8117,407 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
     assert_eq!(append(second.lease_id, &batch[..1]).await, appended(1, 4, total + 2));
     assert_eq!(append(second.lease_id, &batch[..1]).await, appended(1, 4, total + 2));
 }
+
+fn pull_request_trigger()
+-> Result<database::queries::ci_runs::RunTrigger, Box<dyn std::error::Error>> {
+    Ok(database::queries::ci_runs::RunTrigger::PullRequest {
+        pr_number: database::types::PositiveInteger::try_from(7)?,
+        base_sha: database::types::Commit::try_from("b".repeat(40))?,
+    })
+}
+
+async fn store_secret(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    name: &str,
+    pattern: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let sealed: seal::Ciphertext<seal::Sensitive> = seal::testing::cipher().seal(b"fake")?;
+    let stored = database::types::SealedBytea::from(&sealed);
+    let name = database::types::ci::SecretName::parse(name)?;
+    let pattern = database::types::ci::BranchPattern::parse(pattern)?;
+    let _ = pool
+        .write(async |connection| {
+            database::queries::ci_projects::upsert_project_secret(
+                connection,
+                project_id,
+                &name,
+                &pattern,
+                database::queries::ci_projects::ProjectSecretWrite::Upsert,
+                &stored,
+            )
+            .await
+        })
+        .await?;
+    Ok(())
+}
+
+async fn run_on_ref(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    trigger: database::queries::ci_runs::RunTrigger,
+    ref_name: &str,
+    sha_seed: usize,
+    jobs: Vec<database::queries::ci_runs::NewJobSpec>,
+) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
+    let input = database::queries::ci_runs::CreateRunInput {
+        project_id,
+        trigger,
+        ref_name: database::types::GitRefName::try_from(ref_name)?,
+        head_sha: database::types::Commit::try_from(format!("{sha_seed:040x}"))?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs,
+    };
+    let created = pool
+        .write(async |connection| database::queries::ci_runs::create_run(connection, &input).await)
+        .await?;
+    let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
+        return Err(format!("expected Created, got {created:?}").into());
+    };
+    Ok(*run)
+}
+
+fn secret_step(
+    name: &str,
+    needs: Vec<&str>,
+    secrets: &[&str],
+) -> Result<database::queries::ci_runs::NewJobSpec, Box<dyn std::error::Error>> {
+    ci_step(name, needs, 1, serde_json::json!({ "secrets": secrets }))
+}
+
+async fn next_lease(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+) -> Result<Option<Box<database::queries::ci_runs::LeasedJob>>, Box<dyn std::error::Error>> {
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker_id, ttl).await
+        })
+        .await?;
+    match outcome {
+        database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => Ok(Some(leased)),
+        database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob => Ok(None),
+        other => Err(format!("expected a lease or no eligible job, got {other:?}").into()),
+    }
+}
+
+async fn read_run(
+    pool: &database::Pool,
+    run_id: database::types::RunId,
+) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
+    pool.read(async |connection| database::queries::ci_runs::get_run(connection, run_id).await)
+        .await?
+        .ok_or_else(|| "no run".into())
+}
+
+async fn refuse_steps(
+    pool: &database::Pool,
+) -> Result<database::queries::ci_runs::RefusedSteps, Box<dyn std::error::Error>> {
+    let batch = std::num::NonZeroU16::new(64).ok_or("zero batch")?;
+    let refused = pool
+        .write(async |connection| {
+            database::queries::ci_runs::refuse_steps_without_secrets(connection, batch).await
+        })
+        .await?;
+    Ok(refused)
+}
+
+fn failure_summary(job: &database::queries::ci_runs::JobRecord) -> Option<&str> {
+    let database::queries::ci_runs::JobLifecycle::Refused { summary_markdown: summary, .. } =
+        &job.lifecycle
+    else {
+        return None;
+    };
+    Some(summary.as_str())
+}
+
+#[tokio::test]
+async fn steps_with_secrets_go_only_to_deploy_workers_and_wait_for_one() {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await.unwrap();
+    store_secret(pool, project.id, "DEPLOY_TOKEN", "refs/heads/main").await.unwrap();
+    let labels = |labels: &[&str]| labels.iter().map(|&label| label.to_owned()).collect();
+    let (ordinary, _) = pair_named_worker(pool, "ordinary", labels(&["nix"]), 4).await.unwrap();
+    let run = run_on_ref(
+        pool,
+        project.id,
+        push_trigger(),
+        "refs/heads/main",
+        1,
+        vec![
+            ci_step("build", vec![], 1, serde_json::json!({})).unwrap(),
+            secret_step("deploy", vec!["build"], &["DEPLOY_TOKEN"]).unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    let deploy_id = run.jobs.iter().find(|job| job.name.as_str() == "deploy").unwrap().id;
+    assert!(run.deploy_waits.is_empty(), "a step waits for its needs first");
+
+    let build = next_lease(pool, ordinary.id).await.unwrap().unwrap();
+    assert_eq!(build.job.name.as_str(), "build");
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+    succeed_leased_job(pool, ordinary.id, build.job.id, build.lease_id, ttl).await.unwrap();
+    assert!(next_lease(pool, ordinary.id).await.unwrap().is_none());
+    assert_eq!(
+        refuse_steps(pool).await.unwrap(),
+        database::queries::ci_runs::RefusedSteps::default()
+    );
+
+    let waiting = read_run(pool, run.run.id).await.unwrap();
+    assert_eq!(waiting.deploy_waits, [deploy_id].into());
+    let begun = pool
+        .read(async |connection| {
+            database::queries::ci_runs::deploy_waits_begun_by(
+                connection,
+                run.run.id,
+                std::slice::from_ref(&build.job.name),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert_eq!(begun.iter().map(|wait| wait.id).collect::<Vec<_>>(), [deploy_id]);
+    let check = pool
+        .read(async |connection| {
+            database::queries::ci_runs::get_job_check_context(connection, deploy_id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(check.waits_for_deploy_worker);
+
+    let (deployer, _) =
+        pair_named_worker(pool, "deployer", labels(&["nix", "deploy"]), 4).await.unwrap();
+    let deploy = next_lease(pool, deployer.id).await.unwrap().unwrap();
+    assert_eq!(deploy.job.id, deploy_id);
+    assert!(read_run(pool, run.run.id).await.unwrap().deploy_waits.is_empty());
+}
+
+#[tokio::test]
+async fn a_deploy_worker_leases_nothing_but_steps_with_secrets() {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await.unwrap();
+    store_secret(pool, project.id, "DEPLOY_TOKEN", "refs/heads/*").await.unwrap();
+    let deployer = fuzz_capable_worker(pool, "deployer", "deploy", 4).await.unwrap();
+    let both: Vec<String> = vec!["nix".to_owned(), "deploy".to_owned()];
+    let caps = database::types::ci::WorkerCapabilities::new(
+        database::types::ci::NixCapability::Available { eval_jobs: true },
+        true,
+        false,
+    )
+    .with_fuzz(true);
+    let labelled = pair_worker_with_caps(pool, "labelled", both, caps, 4).await.unwrap();
+    let ordinary = fuzz_capable_worker(pool, "ordinary", "nix", 4).await.unwrap();
+    let deploy_label = || database::types::ci::Labels::parse(vec!["deploy".to_owned()]).unwrap();
+
+    let mut seed = 1;
+    for trigger in [push_trigger(), pull_request_trigger().unwrap()] {
+        let ref_name = if trigger.event() == database::types::RunTriggerEvent::PullRequest {
+            "refs/pull/7/head"
+        } else {
+            "refs/heads/main"
+        };
+        let mut jobs = Vec::new();
+        for (name, kind) in [
+            ("eval", database::types::JobKind::NixEval),
+            ("flake-check", database::types::JobKind::NixBuild),
+            ("fuzz", database::types::JobKind::Fuzz),
+            ("mutants", database::types::JobKind::Mutation),
+            ("command", database::types::JobKind::Step),
+        ] {
+            let mut job = job_spec(name, kind, vec![], 1).unwrap();
+            job.required_labels = deploy_label();
+            job.spec_json = database::types::ci::JobSpecJson::try_new(
+                serde_json::json!({ "attr": name, "secrets": ["DEPLOY_TOKEN"] }),
+            )
+            .unwrap();
+            jobs.push(job);
+        }
+        let mut plain = ci_step("plain", vec![], 1, serde_json::json!({})).unwrap();
+        plain.required_labels = deploy_label();
+        jobs.push(plain);
+        run_on_ref(pool, project.id, trigger, ref_name, seed, jobs).await.unwrap();
+        seed += 1;
+    }
+    for worker in [&deployer, &labelled, &ordinary] {
+        assert!(next_lease(pool, worker.id).await.unwrap().is_none());
+    }
+    assert_eq!(
+        refuse_steps(pool).await.unwrap(),
+        database::queries::ci_runs::RefusedSteps::default()
+    );
+
+    let mut release = secret_step("release", vec![], &["DEPLOY_TOKEN"]).unwrap();
+    release.required_labels = deploy_label();
+    run_on_ref(pool, project.id, push_trigger(), "refs/heads/main", seed, vec![release])
+        .await
+        .unwrap();
+    assert!(next_lease(pool, ordinary.id).await.unwrap().is_none());
+    let leased = next_lease(pool, deployer.id).await.unwrap().unwrap();
+    assert_eq!(leased.job.name.as_str(), "release");
+    assert!(next_lease(pool, labelled.id).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_pull_request_that_asks_for_the_deploy_label_and_secrets_fails_without_a_worker() {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await.unwrap();
+    store_secret(pool, project.id, "DEPLOY_TOKEN", "refs/heads/*").await.unwrap();
+    let both = vec!["nix".to_owned(), "deploy".to_owned()];
+    let (deployer, _) = pair_named_worker(pool, "deployer", both, 4).await.unwrap();
+    let (ordinary, _) =
+        pair_named_worker(pool, "ordinary", vec!["nix".to_owned()], 4).await.unwrap();
+    let mut steal = secret_step("steal", vec![], &["DEPLOY_TOKEN"]).unwrap();
+    steal.required_labels =
+        database::types::ci::Labels::parse(vec!["nix".to_owned(), "deploy".to_owned()]).unwrap();
+    let run = run_on_ref(
+        pool,
+        project.id,
+        pull_request_trigger().unwrap(),
+        "refs/pull/7/head",
+        1,
+        vec![steal, secret_step("after", vec!["steal"], &["DEPLOY_TOKEN"]).unwrap()],
+    )
+    .await
+    .unwrap();
+    assert!(run.deploy_waits.is_empty());
+    for worker in [&deployer, &ordinary] {
+        assert!(next_lease(pool, worker.id).await.unwrap().is_none());
+    }
+
+    let refused = refuse_steps(pool).await.unwrap();
+    assert_eq!(refused.refused.len(), 1);
+    assert_eq!(refused.terminated.len(), 2);
+    assert!(refused.terminated.iter().all(|ended| ended.worker.is_none()));
+    let ended = read_run(pool, run.run.id).await.unwrap();
+    assert_eq!(ended.run.lifecycle.state(), database::types::RunState::Failed);
+    assert_eq!(
+        failure_summary(&ended.jobs[0]).unwrap(),
+        "Step `steal` needs secrets, which a pull request run never gets."
+    );
+    assert_eq!(ended.jobs[1].lifecycle.state(), database::types::JobState::Cancelled);
+    assert_eq!(
+        refuse_steps(pool).await.unwrap(),
+        database::queries::ci_runs::RefusedSteps::default()
+    );
+}
+
+#[tokio::test]
+async fn a_push_that_no_secret_matches_fails_the_step_by_name_and_honours_allow_failure() {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await.unwrap();
+    store_secret(pool, project.id, "DEPLOY_TOKEN", "refs/heads/main").await.unwrap();
+    store_secret(pool, project.id, "OTHER_TOKEN", "refs/heads/*").await.unwrap();
+    let both = vec!["nix".to_owned(), "deploy".to_owned()];
+    let (deployer, _) = pair_named_worker(pool, "deployer", both, 4).await.unwrap();
+    let (ordinary, _) =
+        pair_named_worker(pool, "ordinary", vec!["nix".to_owned()], 4).await.unwrap();
+    let optional = ci_step(
+        "optional",
+        vec![],
+        1,
+        serde_json::json!({ "secrets": ["MISSING_TOKEN"], "allow_failure": true }),
+    )
+    .unwrap();
+    let run = run_on_ref(
+        pool,
+        project.id,
+        push_trigger(),
+        "refs/heads/topic",
+        1,
+        vec![
+            secret_step("partial", vec![], &["OTHER_TOKEN", "DEPLOY_TOKEN"]).unwrap(),
+            optional,
+            ci_step("report", vec!["optional"], 1, serde_json::json!({})).unwrap(),
+        ],
+    )
+    .await
+    .unwrap();
+    for worker in [&deployer, &ordinary] {
+        assert!(next_lease(pool, worker.id).await.unwrap().is_none());
+    }
+    let refused = refuse_steps(pool).await.unwrap();
+    assert_eq!(refused.refused.len(), 2);
+    let waiting = read_run(pool, run.run.id).await.unwrap();
+    assert_eq!(waiting.run.lifecycle.state(), database::types::RunState::Running);
+    assert_eq!(
+        failure_summary(&waiting.jobs[0]).unwrap(),
+        "Step `partial` needs secret `DEPLOY_TOKEN`, which the project does not have for \
+         `refs/heads/topic`."
+    );
+    assert!(failure_summary(&waiting.jobs[1]).unwrap().contains("`MISSING_TOKEN`"));
+    let report = next_lease(pool, ordinary.id).await.unwrap().unwrap();
+    assert_eq!(report.job.name.as_str(), "report");
+
+    store_secret(pool, project.id, "DEPLOY_TOKEN", "refs/heads/topic").await.unwrap();
+    let rerun = pool
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_job(connection, waiting.jobs[0].id).await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(rerun, database::queries::ci_runs::RerunJobOutcome::Requeued { .. }));
+    assert_eq!(read_run(pool, run.run.id).await.unwrap().deploy_waits, [waiting.jobs[0].id].into());
+    assert_eq!(next_lease(pool, deployer.id).await.unwrap().unwrap().job.name.as_str(), "partial");
+}
+
+#[tokio::test]
+async fn the_lease_query_matches_secret_patterns_like_the_secret_lookup() {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await.unwrap();
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let refs = [
+        "refs/heads/main",
+        "refs/heads/release_1",
+        "refs/heads/releaseX1",
+        "refs/heads/release/1.2",
+        "refs/heads/a-b-a-b",
+        "refs/tags/v1",
+        "refs/tags/main",
+        "refs/pull/7/head",
+    ];
+    let patterns = [
+        "refs/heads/main",
+        "refs/heads/release_1",
+        "refs/heads/release*",
+        "refs/heads/*",
+        "refs/heads/*-b",
+        "refs/heads/a*a*",
+        "refs/heads/**",
+        "refs/tags/v*",
+        "refs/tags/*",
+    ];
+    let events = [
+        (database::types::RunTriggerEvent::Push, "push"),
+        (database::types::RunTriggerEvent::PullRequest, "pull_request"),
+        (database::types::RunTriggerEvent::Manual, "manual"),
+    ];
+    for pattern in patterns {
+        client.execute("DELETE FROM project_secrets", &[]).await.unwrap();
+        store_secret(pool, project.id, "TOKEN", pattern).await.unwrap();
+        let parsed = database::types::ci::BranchPattern::parse(pattern).unwrap();
+        for ref_name in refs {
+            let git_ref = database::types::GitRefName::try_from(ref_name).unwrap();
+            for (event, stored) in events {
+                let expected = database::types::ci::DeployRef::for_trigger_and_ref(event, &git_ref)
+                    .is_some_and(|deploy_ref| parsed.matches_deploy_ref(&deploy_ref));
+                let sql = format!(
+                    "SELECT run_may_receive_secrets({}, '{stored}', '{ref_name}', '{{TOKEN}}')",
+                    *project.id,
+                );
+                let allowed: bool = client.query_one(&sql, &[]).await.unwrap().get(0);
+                assert_eq!(allowed, expected, "{pattern} against {ref_name} on {stored}");
+            }
+        }
+    }
+}

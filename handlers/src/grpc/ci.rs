@@ -916,6 +916,10 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
     }
 }
 
+fn proto_deploy_waits(waits: &database::queries::ci_runs::DeployWaits) -> Vec<i64> {
+    waits.iter().map(|job_id| **job_id).collect()
+}
+
 fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
     let kind = match job.kind {
         database::types::JobKind::NixEval => crate::proto::JobKind::NixEval,
@@ -1014,6 +1018,18 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 exit_code.map(std::num::NonZeroI32::get),
             ),
+            database::queries::ci_runs::JobLifecycle::Refused { finished_at, summary_markdown } => {
+                (
+                    crate::proto::JobState::Failed,
+                    None,
+                    0,
+                    None,
+                    None,
+                    Some(crate::grpc::timestamp(*finished_at)),
+                    Some(summary_markdown.as_str().to_owned()),
+                    None,
+                )
+            },
             database::queries::ci_runs::JobLifecycle::Skipped { reason, finished_at } => (
                 crate::proto::JobState::Skipped,
                 None,
@@ -1488,14 +1504,18 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     } else {
                         None
                     };
-                    let cache_push_name =
-                        if !leased.job.kind.is_batch() && self.state.nar_writer.is_some() {
-                            features::nix_cache::cache_push_target(&project, &leased.run)
-                                .map(|name| name.as_str().to_owned())
-                        } else {
-                            None
-                        };
+                    let deploys = leased.job.is_deploy();
+                    let cache_push_name = if !deploys
+                        && !leased.job.kind.is_batch()
+                        && self.state.nar_writer.is_some()
+                    {
+                        features::nix_cache::cache_push_target(&project, &leased.run)
+                            .map(|name| name.as_str().to_owned())
+                    } else {
+                        None
+                    };
                     let cache = if let Some(name) = &project.cache_name
+                        && !deploys
                         && (self.state.cache_url.is_some() || cache_push_name.is_some())
                     {
                         match features::nix_cache::ensure_cache(
@@ -3532,6 +3552,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     Ok(tonic::Response::new(crate::proto::GetRunResponse {
                         run: Some(proto_run(&found.run)),
                         jobs: found.jobs.iter().map(proto_job).collect(),
+                        job_ids_waiting_for_deploy_worker: proto_deploy_waits(&found.deploy_waits),
                         mcp_actions: found
                             .mcp_actions
                             .into_iter()
@@ -3827,6 +3848,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             let first_response = crate::proto::WatchRunResponse {
                 run: Some(proto_run(&first.run)),
                 jobs: first.jobs.iter().map(proto_job).collect(),
+                job_ids_waiting_for_deploy_worker: proto_deploy_waits(&first.deploy_waits),
             };
             let watcher = watcher.into_active();
             if sender.send(Ok(first_response)).await.is_ok()
@@ -3846,6 +3868,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                     let response = crate::proto::WatchRunResponse {
                                         run: Some(proto_run(&next.run)),
                                         jobs: next.jobs.iter().map(proto_job).collect(),
+                                        job_ids_waiting_for_deploy_worker: proto_deploy_waits(
+                                            &next.deploy_waits,
+                                        ),
                                     };
                                     if sender.send(Ok(response)).await.is_err() {
                                         break;
