@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import test, { after, before, beforeEach, describe, it } from "node:test";
+import { Server, ServerCredentials, status } from "@grpc/grpc-js";
+import { createServer } from "vite";
 import {
   formatSubscribedEvents,
   parseChannelKind,
@@ -98,4 +102,281 @@ test("parseChannelKind, parseTriggerEvents, and formatSubscribedEvents", () => {
     }),
     ["Run failed", "Fuzz crash"],
   );
+});
+
+describe("/projects/[slug]/notifications route", () => {
+  const token = "test-admin-token";
+  const slug = "demo";
+  const projectPublicId = "019c1234-5678-7abc-8def-bbbbbbbbbbbb";
+  const rpc = new Server();
+  /** @type {import("vite").ViteDevServer} */
+  let vite;
+  /** @type {import("node:http").Server} */
+  let http;
+  /** @type {string} */
+  let origin;
+  /** @type {any[]} */
+  let storedChannels = [];
+  /** @type {string | null} */
+  let listProblem = null;
+
+  /**
+   * @param {import("@protobuf-ts/runtime-rpc").ServiceType} service
+   * @param {Record<string, (call: any, reply?: any) => any>} handlers
+   */
+  function register(service, handlers) {
+    /** @type {import("@grpc/grpc-js").ServiceDefinition} */
+    const definition = {};
+    /** @type {import("@grpc/grpc-js").UntypedServiceImplementation} */
+    const implementation = {};
+    for (const method of service.methods) {
+      const handle = handlers[method.name];
+      if (!handle) continue;
+      Object.assign(definition, {
+        [method.name]: {
+          path: `/${service.typeName}/${method.name}`,
+          requestStream: false,
+          responseStream: false,
+          requestDeserialize: (/** @type {Buffer} */ data) => method.I.fromBinary(data),
+          responseSerialize: (/** @type {object} */ data) => Buffer.from(method.O.toBinary(data)),
+        },
+      });
+      Object.assign(implementation, {
+        [method.name]: (/** @type {any} */ call, /** @type {any} */ reply) => {
+          try {
+            reply(null, handle(call));
+          } catch (error) {
+            reply(/** @type {Error} */ (error));
+          }
+        },
+      });
+    }
+    rpc.addService(definition, implementation);
+  }
+
+  function sampleProject() {
+    return {
+      id: 7n,
+      publicId: projectPublicId,
+      slug,
+      githubOwner: "lorenzolfm",
+      githubRepo: "demo",
+      githubRepoId: 90256n,
+      installationId: 42n,
+      defaultBranch: "main",
+      visibility: 2,
+      trustedAuthorsOnly: false,
+      trustedAuthors: [],
+      allowForks: false,
+      defaultLabels: ["homelab"],
+      enabled: true,
+      createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+      updatedAt: { seconds: 1_700_000_000n, nanos: 0 },
+      managedInGit: true,
+      mode: 1,
+    };
+  }
+
+  before(async () => {
+    const port = await new Promise((resolve, reject) => {
+      rpc.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, bound) => {
+        if (error) reject(error);
+        else resolve(bound);
+      });
+    });
+    process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
+    vite = await createServer({
+      logLevel: "error",
+      server: { middlewareMode: true, hmr: false, ws: false },
+    });
+    const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
+    const { ControlService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
+    const { ProjectsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/projects.ts");
+    const { RunsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
+
+    register(AdminService, {
+      WhoAmI: ({ metadata }) => {
+        assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
+        return { publicId: "admin" };
+      },
+    });
+
+    register(ProjectsService, {
+      GetProject: ({ request }) => {
+        if (request.lookup.oneofKind !== "slug" || request.lookup.slug !== slug) {
+          throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
+        }
+        return { project: sampleProject(), targets: [] };
+      },
+    });
+
+    register(RunsService, {
+      GetProjectFuzzing: ({ request }) => {
+        if (request.lookup.oneofKind !== "slug" || request.lookup.slug !== slug) {
+          throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
+        }
+        return {
+          project: sampleProject(),
+          targets: [],
+          unacknowledgedCrashes: [],
+          acknowledgedCrashes: [],
+        };
+      },
+    });
+
+    register(ControlService, {
+      ListNotifyChannels: ({ metadata, request }) => {
+        assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
+        if (request.projectId !== 7n) {
+          throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
+        }
+        if (listProblem !== null) {
+          throw Object.assign(new Error(listProblem), { code: status.UNAVAILABLE });
+        }
+        return { channels: storedChannels };
+      },
+    });
+
+    http = createHttpServer(vite.middlewares);
+    http.listen(0, "127.0.0.1");
+    await once(http, "listening");
+    const address = /** @type {import("node:net").AddressInfo} */ (http.address());
+    origin = `http://127.0.0.1:${address.port}`;
+  });
+
+  beforeEach(() => {
+    listProblem = null;
+    storedChannels = [
+      {
+        id: 21n,
+        projectId: 7n,
+        name: "release-alerts",
+        kind: 1,
+        targetPreview: "chat -10018492014",
+        telegramChatId: "-10018492014",
+        hasSigningSecret: false,
+        enabled: true,
+        notifyOnFailure: true,
+        notifyOnRecovery: true,
+        notifyOnFuzzCrash: false,
+        branchPattern: "refs/heads/main",
+        triggerEvents: [],
+        lastDeliveryAt: { seconds: 1_700_050_000n, nanos: 0 },
+        lastDeliveryStatus: 1,
+        lastDeliveryHttpStatus: 200,
+        createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+        updatedAt: { seconds: 1_700_050_000n, nanos: 0 },
+      },
+      {
+        id: 22n,
+        projectId: 7n,
+        name: "ops-pager",
+        kind: 2,
+        targetPreview: "hooks.example.com/...",
+        hasSigningSecret: true,
+        enabled: true,
+        notifyOnFailure: true,
+        notifyOnRecovery: false,
+        notifyOnFuzzCrash: true,
+        triggerEvents: [],
+        lastDeliveryAt: { seconds: 1_700_060_000n, nanos: 0 },
+        lastDeliveryStatus: 2,
+        lastDeliveryHttpStatus: 502,
+        lastDeliveryError: "bad gateway",
+        createdAt: { seconds: 1_700_001_000n, nanos: 0 },
+        updatedAt: { seconds: 1_700_060_000n, nanos: 0 },
+      },
+    ];
+  });
+
+  after(async () => {
+    http?.closeAllConnections();
+    http?.close();
+    await vite?.close();
+    rpc.forceShutdown();
+  });
+
+  it("renders collapsed plain-language disclosure and per-channel ARIA attributes", async () => {
+    const response = await fetch(`${origin}/projects/${slug}/notifications`, {
+      headers: { cookie: `garimpo_session=${token}` },
+    });
+    assert.equal(response.status, 200);
+    const html = await response.text();
+
+    assert.match(html, /<details(?![^>]*\bopen\b)[^>]*>/);
+    assert.match(html, /Delivery security and retry behavior/);
+    assert.equal(html.toLowerCase().includes("transactional outbox"), false);
+
+    assert.match(html, /aria-label="Send test notification to release-alerts"/);
+    assert.match(html, /id="edit-channel-21"[^>]*aria-label="Edit channel release-alerts"/);
+    assert.match(
+      html,
+      new RegExp(
+        'id="delete-channel-trigger-21"[^>]*aria-expanded="false"' +
+          '[^>]*aria-controls="delete-channel-21"' +
+          '[^>]*aria-label="Delete channel release-alerts"',
+      ),
+    );
+    assert.match(html, /aria-label="Send test notification to ops-pager"/);
+    assert.match(html, /id="edit-channel-22"[^>]*aria-label="Edit channel ops-pager"/);
+    assert.match(
+      html,
+      new RegExp(
+        'id="delete-channel-trigger-22"[^>]*aria-expanded="false"' +
+          '[^>]*aria-controls="delete-channel-22"' +
+          '[^>]*aria-label="Delete channel ops-pager"',
+      ),
+    );
+  });
+
+  it("renders empty-state Add channel button when no channels exist", async () => {
+    storedChannels = [];
+    const response = await fetch(`${origin}/projects/${slug}/notifications`, {
+      headers: { cookie: `garimpo_session=${token}` },
+    });
+    assert.equal(response.status, 200);
+    const html = await response.text();
+
+    assert.match(html, /No notification channels configured/);
+    const addChannelButtons =
+      html.match(/>\s*(?:<!--[^>]*-->\s*)*Add channel\s*(?:<!--[^>]*-->\s*)*<\/button>/g) ?? [];
+    assert.equal(addChannelButtons.length, 2);
+  });
+
+  it("keeps a rejected create draft in an editor that clears the sticky header", async () => {
+    const botToken = "123456789:AAH1234567890_abcdef-12345";
+    const response = await fetch(`${origin}/projects/${slug}/notifications?/create`, {
+      method: "POST",
+      headers: { cookie: `garimpo_session=${token}`, origin, accept: "text/html" },
+      body: new URLSearchParams({
+        projectId: "7",
+        kind: "telegram",
+        name: "draft-alerts",
+        telegramBotToken: botToken,
+        telegramChatId: "-1001",
+        branchPattern: "main",
+        notifyOnFailure: "on",
+      }),
+    });
+    assert.equal(response.status, 400);
+    const html = await response.text();
+
+    const editor = html.match(/<section[^>]*\bid="channel-editor"[^>]*>/)?.[0] ?? "";
+    assert.match(editor, /class="[^"]*\bscroll-mt-20\b/);
+    assert.match(html, /Branch pattern must start with refs\/heads\/ or refs\/tags\//);
+    assert.match(html, /<input[^>]*id="notify-name"[^>]*value="draft-alerts"/);
+    assert.equal(html.includes(botToken), false);
+  });
+
+  it("does not offer the empty state when channels fail to load", async () => {
+    listProblem = "channel store offline";
+    const response = await fetch(`${origin}/projects/${slug}/notifications`, {
+      headers: { cookie: `garimpo_session=${token}` },
+    });
+    assert.equal(response.status, 200);
+    const html = await response.text();
+
+    assert.match(html, /role="alert"/);
+    assert.equal(html.includes("No notification channels configured"), false);
+  });
 });
