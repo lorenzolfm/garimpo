@@ -1928,6 +1928,29 @@ async fn append_log_chunks_and_batched_cursors_match_offsets() {
             position: None,
         },
     ];
+    let mut invalid = batch_one[0].clone();
+    invalid.received_at = Some(time::OffsetDateTime::from_unix_timestamp(-62_135_596_801).unwrap());
+    let rejected = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::append_log_chunks(
+                connection,
+                worker.id,
+                logged_job_id,
+                leased.lease_id,
+                std::slice::from_ref(&invalid),
+            )
+            .await
+        })
+        .await;
+    assert!(matches!(
+        rejected,
+        Err(database::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::CheckViolation,
+            ref info,
+        ))) if info.constraint_name() == Some("job_log_chunks_received_at_range")
+    ));
+
     let first = setup
         .database
         .write(async |connection| {

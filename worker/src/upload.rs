@@ -523,6 +523,24 @@ mod tests {
     }
 
     #[test]
+    fn receipt_window_is_half_open_and_anchored_to_the_first_read() {
+        let mut pending = crate::upload::Pending::default();
+        let stream = crate::upload::Stream::Stdout;
+        let first = std::time::UNIX_EPOCH;
+        let boundary = first + crate::upload::FLUSH_EVERY;
+        pending.push(stream, b"a", first);
+        pending.push(stream, b"b", boundary - std::time::Duration::from_nanos(1));
+        pending.push(stream, b"c", boundary);
+        pending.push(stream, b"d", first);
+        let batch = pending.take().unwrap();
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].data, b"ab");
+        assert_eq!(batch[0].received_at, first);
+        assert_eq!(batch[1].received_at, boundary);
+        assert_eq!(batch[2].received_at, first);
+    }
+
+    #[test]
     fn merges_a_stream_into_its_last_chunk_and_splits_at_the_chunk_cap() {
         let mut pending = crate::upload::Pending::default();
         pending.push(crate::upload::Stream::Stdout, b"ab", std::time::UNIX_EPOCH);

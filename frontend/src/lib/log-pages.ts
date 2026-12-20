@@ -179,11 +179,24 @@ export class LogPages {
     }
     const end = this.#starts[page + 1] ?? this.#cursor;
     const parts: LogSegment[] = [];
+    let partial: LogSegment | undefined;
     for (let i = start.segment; i <= end.segment && i < this.#segments.length; i++) {
-      const { stream, text } = this.#segments[i];
+      const { stream, text, receivedAt } = this.#segments[i];
       const from = i === start.segment ? start.offset : 0;
       const to = i === end.segment ? end.offset : text.length;
-      appendSegment(parts, stream, text.slice(from, to), Infinity, this.#segments[i].receivedAt);
+      let piece = text.slice(from, to);
+      if (!piece) continue;
+      if (partial?.stream === stream) {
+        const newline = piece.indexOf("\n");
+        if (newline === -1) {
+          partial.text += piece;
+          continue;
+        }
+        partial.text += piece.slice(0, newline + 1);
+        piece = piece.slice(newline + 1);
+      }
+      appendSegment(parts, stream, piece, Infinity, receivedAt);
+      partial = !piece || piece.endsWith("\n") ? undefined : parts.at(-1);
     }
     const lines = indexLogLines(parts, page * LOG_PAGE_LINES);
     const expected = Math.min(LOG_PAGE_LINES, this.#lineCount - page * LOG_PAGE_LINES);

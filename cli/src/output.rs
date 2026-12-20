@@ -378,13 +378,14 @@ pub fn write_watch_event(
 
 pub struct LogOutput {
     timestamps: bool,
-    partial_stream: Option<i32>,
+    stdout_partial: bool,
+    stderr_partial: bool,
 }
 
 impl LogOutput {
     #[must_use]
     pub const fn new(timestamps: bool) -> Self {
-        Self { timestamps, partial_stream: None }
+        Self { timestamps, stdout_partial: false, stderr_partial: false }
     }
 
     pub fn write_chunk(
@@ -413,40 +414,47 @@ impl LogOutput {
 
         match chunk.stream() {
             crate::proto::JobLogStream::Stderr | crate::proto::JobLogStream::System => {
-                self.write_text(stderr, chunk, received_at.as_deref())
+                Self::write_text(&mut self.stderr_partial, stderr, chunk, received_at.as_deref())
             },
-            _ => self.write_text(stdout, chunk, received_at.as_deref()),
+            _ => Self::write_text(&mut self.stdout_partial, stdout, chunk, received_at.as_deref()),
         }
     }
 
     fn write_text(
-        &mut self,
+        partial: &mut bool,
         out: &mut dyn std::io::Write,
         chunk: &crate::proto::JobLogChunk,
         received_at: Option<&str>,
     ) -> std::io::Result<()> {
         let system = chunk.stream() == crate::proto::JobLogStream::System;
+        if chunk.data.is_empty() {
+            return out.flush();
+        }
         if let Some(at) = received_at {
+            if system && *partial {
+                out.write_all(b"\n")?;
+                *partial = false;
+            }
             for part in chunk.data.split_inclusive(|byte| *byte == b'\n') {
-                if self.partial_stream != Some(chunk.stream) {
+                if !*partial {
                     write!(out, "[{at}] ")?;
                     if system {
                         out.write_all(b"[system] ")?;
                     }
                 }
                 out.write_all(part)?;
-                self.partial_stream = (!part.ends_with(b"\n")).then_some(chunk.stream);
+                *partial = !part.ends_with(b"\n");
             }
         } else {
-            if system && !chunk.data.is_empty() {
+            if system {
                 out.write_all(b"[system] ")?;
             }
             out.write_all(&chunk.data)?;
-            self.partial_stream = (!chunk.data.ends_with(b"\n")).then_some(chunk.stream);
+            *partial = !chunk.data.ends_with(b"\n");
         }
-        if system && !chunk.data.is_empty() && !chunk.data.ends_with(b"\n") {
+        if system && *partial {
             out.write_all(b"\n")?;
-            self.partial_stream = None;
+            *partial = false;
         }
         out.flush()
     }
@@ -565,6 +573,33 @@ fn write_jobs_table(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn interleaved_log_destinations_keep_independent_line_starts() {
+        let mut writer = super::LogOutput::new(true);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        for (stream, data) in [
+            (crate::proto::JobLogStream::Stdout, "out"),
+            (crate::proto::JobLogStream::Stderr, "err"),
+            (crate::proto::JobLogStream::Stdout, "put\n"),
+            (crate::proto::JobLogStream::Stderr, "or"),
+            (crate::proto::JobLogStream::System, "notice"),
+        ] {
+            let chunk = crate::proto::JobLogChunk {
+                stream: i32::from(stream),
+                received_at: Some(prost_types::Timestamp::default()),
+                data: data.as_bytes().to_vec(),
+                ..Default::default()
+            };
+            writer.write_chunk(&mut stdout, &mut stderr, &chunk, false).unwrap();
+        }
+        assert_eq!(stdout, b"[1970-01-01T00:00:00Z] output\n");
+        assert_eq!(
+            stderr,
+            b"[1970-01-01T00:00:00Z] error\n[1970-01-01T00:00:00Z] [system] notice\n"
+        );
+    }
+
     #[test]
     fn log_times_prefix_each_line_once_across_chunks() {
         let mut writer = super::LogOutput::new(true);

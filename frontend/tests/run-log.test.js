@@ -93,6 +93,27 @@ describe("LogChunkDecoder", () => {
 });
 
 describe("log times", () => {
+  it("assembles long timed lines before classifying errors and preserves stream breaks", () => {
+    const first = "2026-12-20T12:00:00.000Z";
+    const next = "2026-12-20T12:00:01.000Z";
+    const pages = new logPages.LogPages([
+      { stream: "stdout", text: "err", receivedAt: first },
+      { stream: "stdout", text: "or:", receivedAt: next },
+      { stream: "stdout", text: " failed\r" },
+      { stream: "stdout", text: "\nnext", receivedAt: next },
+      { stream: "stderr", text: "warning\n" },
+    ]);
+    assert.equal(pages.update().firstError, 1);
+    assert.deepEqual(
+      pages.read(0).map(({ text, receivedAt }) => [text, receivedAt]),
+      [
+        ["error: failed", first],
+        ["next", next],
+        ["warning", undefined],
+      ],
+    );
+  });
+
   it("keeps the first receipt time through split lines and page boundaries", () => {
     const first = "2026-12-20T23:59:59.100Z";
     const next = "2026-12-21T00:00:01.600Z";

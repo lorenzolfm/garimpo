@@ -224,6 +224,7 @@ impl ReadTimes {
                 .front_mut()
                 .unwrap_or_else(|| unreachable!("output comes from a read"));
             let take = bytes.min(*remaining);
+            assert!(take > 0);
             let at = *at;
             *remaining -= take;
             if *remaining == 0 {
@@ -237,6 +238,7 @@ impl ReadTimes {
     }
 
     fn extend(&mut self, len: usize, at: std::time::SystemTime) {
+        assert!(len > 0);
         let end = self.output_len() + len;
         match self.masked.last_mut() {
             Some((last, time)) if *time == at => *last = end,
@@ -245,6 +247,8 @@ impl ReadTimes {
     }
 
     fn replaced(&mut self, offset: usize, raw_len: usize) {
+        assert!(offset >= self.output_len());
+        assert!(raw_len > 0);
         self.consume(offset - self.output_len(), false);
         self.extend(crate::secrets::REDACTED_BYTES.len(), self.pending[0].1);
         self.consume(raw_len, true);
@@ -256,7 +260,9 @@ impl ReadTimes {
         stream: crate::upload::Stream,
         data: Vec<u8>,
     ) {
+        assert!(data.len() >= self.output_len());
         self.consume(data.len() - self.output_len(), false);
+        assert_eq!(self.output_len(), data.len());
         if let [(_, at)] = self.masked[..] {
             self.masked.clear();
             logs.send_at(stream, data, at).await;
