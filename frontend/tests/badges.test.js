@@ -17,6 +17,7 @@ let badges;
 
 /** @type {Array<{ url: string; method: string }>} */
 const upstreamRequests = [];
+const BADGE_CACHE_CONTROL = "no-store, no-cache, max-age=0, must-revalidate";
 
 const SAMPLE_SVG =
   '<svg xmlns="http://www.w3.org/2000/svg" width="90" height="20" role="img" ' +
@@ -53,6 +54,10 @@ before(async () => {
       res.writeHead(200, { "content-type": "image/svg+xml" });
       res.write("x".repeat(8192));
       res.end("x");
+      return;
+    }
+    if (parsed.pathname === "/badges/busy.svg") {
+      res.writeHead(503).end();
       return;
     }
     if (parsed.pathname === "/badges/unknown.svg") {
@@ -204,7 +209,7 @@ describe("project status badge", () => {
 });
 
 describe("public /badges/[slug] route", () => {
-  it("bypasses login redirects and preserves SVG and no-cache headers", async () => {
+  it("bypasses login redirects and prevents caching of SVG badges", async () => {
     upstreamRequests.length = 0;
     const response = await fetch(`${origin}/badges/garimpo.svg?branch=main`, {
       redirect: "manual",
@@ -212,7 +217,7 @@ describe("public /badges/[slug] route", () => {
 
     assert.equal(response.status, 200);
     assert.equal(response.headers.get("content-type"), "image/svg+xml; charset=utf-8");
-    assert.equal(response.headers.get("cache-control"), "no-cache");
+    assert.equal(response.headers.get("cache-control"), BADGE_CACHE_CONTROL);
     assert.equal(response.headers.get("x-content-type-options"), "nosniff");
     assert.equal(await response.text(), SAMPLE_SVG);
     assert.deepEqual(upstreamRequests, [{ url: "/badges/garimpo.svg?branch=main", method: "GET" }]);
@@ -227,6 +232,12 @@ describe("public /badges/[slug] route", () => {
     assert.equal(await response.text(), SAMPLE_SVG);
   });
 
+  it("prevents caching when the badge service is busy", async () => {
+    const response = await fetch(origin + "/badges/busy.svg");
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get("cache-control"), BADGE_CACHE_CONTROL);
+  });
+
   it("accepts an SVG exactly at the response size limit", async () => {
     const response = await fetch(origin + "/badges/limit.svg");
     assert.equal(response.status, 200);
@@ -238,6 +249,7 @@ describe("public /badges/[slug] route", () => {
     for (const slug of ["redirect", "html", "empty", "large"]) {
       const response = await fetch(origin + "/badges/" + slug + ".svg");
       assert.equal(response.status, 502, slug);
+      assert.equal(response.headers.get("cache-control"), BADGE_CACHE_CONTROL);
     }
     assert.equal(upstreamRequests.length, 4);
   });
@@ -248,6 +260,8 @@ describe("public /badges/[slug] route", () => {
       redirect: "manual",
     });
     assert.equal(rejected.status, 404);
+    assert.equal(await rejected.text(), "");
+    assert.equal(rejected.headers.get("cache-control"), BADGE_CACHE_CONTROL);
 
     const accepted = await fetch(
       `${origin}/badges/private-repo.svg?branch=main&token=validtoken1234567890abcdef123456`,
@@ -255,7 +269,7 @@ describe("public /badges/[slug] route", () => {
     );
     assert.equal(accepted.status, 200);
     assert.equal(accepted.headers.get("content-type"), "image/svg+xml; charset=utf-8");
-    assert.equal(accepted.headers.get("cache-control"), "no-cache");
+    assert.equal(accepted.headers.get("cache-control"), BADGE_CACHE_CONTROL);
     assert.equal(
       upstreamRequests[1]?.url,
       "/badges/private-repo.svg?branch=main&token=validtoken1234567890abcdef123456",
@@ -263,10 +277,11 @@ describe("public /badges/[slug] route", () => {
   });
 
   it("returns 404 without redirecting when .svg suffix is missing or slug is invalid", async () => {
-    const missingSuffix = await fetch(`${origin}/badges/garimpo`, { redirect: "manual" });
-    assert.equal(missingSuffix.status, 404);
-
-    const unknown = await fetch(`${origin}/badges/unknown.svg`, { redirect: "manual" });
-    assert.equal(unknown.status, 404);
+    for (const name of ["garimpo", "!.svg", "unknown.svg"]) {
+      const response = await fetch(`${origin}/badges/${name}`, { redirect: "manual" });
+      assert.equal(response.status, 404, name);
+      assert.equal(response.headers.get("cache-control"), BADGE_CACHE_CONTROL);
+      assert.equal(await response.text(), "");
+    }
   });
 });

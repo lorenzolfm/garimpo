@@ -35,7 +35,8 @@ async fn reject_badge_body(
 pub fn router(state: WebhookState) -> axum::Router {
     let routes = crate::rest::with_fallbacks(webhook_routes(state.badges.clone()))
         .layer(axum::middleware::from_fn(crate::rest::read_body))
-        .layer(axum::middleware::from_fn(reject_badge_body));
+        .layer(axum::middleware::from_fn(reject_badge_body))
+        .layer(axum::middleware::from_fn(crate::rest::badges::prevent_caching));
     crate::rest::outer_layers_with_limit(routes, features::github::WEBHOOK_PAYLOAD_BYTES_MAX)
         .with_state(state)
 }
@@ -48,7 +49,10 @@ pub fn router_with<C: crate::rest::InService + Clone>(
         features::github::WEBHOOK_PAYLOAD_BYTES_MAX,
     )
     .with_state(state);
-    served.router = served.router.layer(axum::middleware::from_fn(reject_badge_body));
+    served.router = served
+        .router
+        .layer(axum::middleware::from_fn(reject_badge_body))
+        .layer(axum::middleware::from_fn(crate::rest::badges::prevent_caching));
     served
 }
 

@@ -537,6 +537,7 @@ fn mock_client(mock_addr: std::net::SocketAddr) -> std::sync::Arc<garimpo::githu
 }
 
 struct WalkingHarness {
+    close_badges: database_runtime::Closer,
     test_database: database::testing::TestDatabase,
     public_db: database_runtime::Database,
     github_client: std::sync::Arc<garimpo::github::Client>,
@@ -627,7 +628,7 @@ impl WalkingHarness {
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
-        let (badges, _close_badges) = database_runtime::Database::build(
+        let (badges, close_badges) = database_runtime::Database::build(
             test_database.database_url(),
             database_runtime::PoolOptions::new("test-badges", std::num::NonZeroU16::MIN, wait),
         );
@@ -667,6 +668,7 @@ impl WalkingHarness {
         });
 
         Self {
+            close_badges,
             test_database,
             public_db,
             github_client,
@@ -829,14 +831,16 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
             send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
         assert_eq!(status, http::StatusCode::OK);
         assert_eq!(headers["content-type"], "image/svg+xml; charset=utf-8");
-        assert_eq!(headers["cache-control"], "no-cache");
+        assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL);
         assert_eq!(headers["x-content-type-options"], "nosniff");
         let svg = String::from_utf8(body).unwrap();
         assert!(svg.contains("<title>build: passing</title>"), "{svg}");
     }
 
-    let missing = send_http(addr, http::Method::GET, "/badges/missing.svg", &[], Vec::new()).await;
-    assert_eq!(missing.0, http::StatusCode::NOT_FOUND);
+    let (status, headers, missing_body) =
+        send_with_headers(addr, http::Method::GET, "/badges/missing.svg", &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::NOT_FOUND);
+    assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL);
     for path in [
         "/badges/secret.svg",
         &format!("/badges/secret.svg?token={token}"),
@@ -845,8 +849,18 @@ async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
         "/badges/!.svg",
         "/badges/demo/extra.svg",
     ] {
-        assert_eq!(send_http(addr, http::Method::GET, path, &[], Vec::new()).await, missing);
+        let (status, headers, body) =
+            send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL, "{path}");
+        assert_eq!(body, missing_body, "{path}");
     }
+    harness.close_badges.close();
+    let (status, headers, _) =
+        send_with_headers(addr, http::Method::GET, "/badges/demo.svg", &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(headers["cache-control"], super::rest_tests::BADGE_CACHE_CONTROL);
+
     for method in [http::Method::POST, http::Method::HEAD] {
         let (status, _) = send_http(addr, method, "/badges/demo.svg", &[], Vec::new()).await;
         assert_eq!(status, http::StatusCode::METHOD_NOT_ALLOWED);

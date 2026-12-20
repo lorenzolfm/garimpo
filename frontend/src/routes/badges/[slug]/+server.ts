@@ -25,25 +25,13 @@ async function readBadge(body: ReadableStream<Uint8Array>) {
   }
 }
 
-export const GET: RequestHandler = async ({ params, url }) => {
+export const GET: RequestHandler = async ({ params, url, setHeaders }) => {
+  setHeaders({ "cache-control": "no-store, no-cache, max-age=0, must-revalidate" });
   const rawSlug = params.slug;
-  if (!rawSlug.endsWith(".svg")) {
-    return new Response("Not found", {
-      status: 404,
-      headers: { "content-type": "text/plain; charset=utf-8" },
-    });
-  }
-  const slug = rawSlug.slice(0, -".svg".length);
-  if (!isValidProjectSlug(slug)) {
-    return new Response("Not found", {
-      status: 404,
-      headers: { "content-type": "text/plain; charset=utf-8" },
-    });
-  }
-
+  const slug = rawSlug.endsWith(".svg") ? rawSlug.slice(0, -".svg".length) : "";
   const baseUrl = badgeOrigin(env.GARIMPO_REST_URL);
-  if (!baseUrl) {
-    return new Response("Not found", { status: 404 });
+  if (!isValidProjectSlug(slug) || !baseUrl) {
+    return new Response(null, { status: 404 });
   }
 
   const upstreamUrl = new URL(`/badges/${encodeURIComponent(slug)}.svg`, `${baseUrl}/`);
@@ -78,7 +66,6 @@ export const GET: RequestHandler = async ({ params, url }) => {
     return new Response(svg, {
       headers: {
         "content-type": "image/svg+xml; charset=utf-8",
-        "cache-control": "no-cache",
         "x-content-type-options": "nosniff",
         "content-security-policy": "default-src 'none'; sandbox",
       },
