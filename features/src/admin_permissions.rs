@@ -295,7 +295,6 @@ pub enum GrantOutcome {
     Granted,
     Refused(Refused),
     NoAdmin,
-    ToOneself,
     AlreadyGranted,
     Expiry(database::queries::admin_user_permissions::NotAnExpiry),
 }
@@ -346,9 +345,6 @@ async fn record_grant(
     let Some(holder) = found.and_then(database::queries::admin_users::Admin::active) else {
         return Ok(GrantOutcome::NoAdmin);
     };
-    if holder.id() == granting.admin().id() {
-        return Ok(GrantOutcome::ToOneself);
-    }
     let method = permission.method();
     let already =
         database::queries::admin_user_permissions::granted(connection, holder.id(), method);
@@ -1000,7 +996,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_grant_to_oneself_to_no_active_admin_twice_or_out_of_bounds_is_refused_unattempted() {
+    async fn a_grant_to_no_active_admin_twice_or_out_of_bounds_is_refused_unattempted() {
         let setup = crate::admin_sessions::tests::setup().await;
         let first = first(&setup).await;
         let other = other(&setup, OTHER).await;
@@ -1009,7 +1005,6 @@ pub(crate) mod tests {
         let at = database::queries::admin_user_permissions::Expiry::At;
         let unknown = unknown();
 
-        let oneself = grant(&setup, &first, first.public_id, "ListPermissions", NEVER).await;
         let no_admin = grant(&setup, &first, unknown, "ListPermissions", NEVER).await;
         let now_ends = grant(&setup, &first, other.public_id, "ListPermissions", at(now)).await;
         let past_max = now
@@ -1017,7 +1012,6 @@ pub(crate) mod tests {
             + time::Duration::microseconds(1);
         let too_far = grant(&setup, &first, other.public_id, "ListPermissions", at(past_max)).await;
 
-        assert_eq!(oneself, crate::admin_permissions::GrantOutcome::ToOneself);
         assert_eq!(no_admin, crate::admin_permissions::GrantOutcome::NoAdmin);
         assert_eq!(
             now_ends,
@@ -1034,8 +1028,7 @@ pub(crate) mod tests {
         assert_eq!(setup.attempts().await, attempts);
         let wrong = || signed("not the password", crate::admin_totp::Offered::Nothing);
         let mut wrongly = Vec::new();
-        for (to, expiry) in [(first.public_id, NEVER), (unknown, NEVER), (other.public_id, at(now))]
-        {
+        for (to, expiry) in [(unknown, NEVER), (other.public_id, at(now))] {
             let grant = crate::admin_permissions::Grant {
                 admin: to,
                 permission: permission("ListPermissions"),
@@ -1048,11 +1041,11 @@ pub(crate) mod tests {
                 crate::admin_step_up::Refused::WrongCredentials,
             ),
         );
-        assert_eq!(wrongly, [wrong_password; 3]);
+        assert_eq!(wrongly, [wrong_password; 2]);
         let mut attempts = attempts;
         attempts.extend(std::iter::repeat_n(
             "grant_permission wrong_password 203.0.113.7".to_owned(),
-            3,
+            2,
         ));
         assert_eq!(setup.attempts().await, attempts);
         let at_max = now + database::queries::admin_user_permissions::EXPIRY_MAX;
@@ -1074,6 +1067,98 @@ pub(crate) mod tests {
             grant(&setup, &first, other.public_id, "RevokePermission", NEVER).await;
         assert_eq!(to_deactivated, crate::admin_permissions::GrantOutcome::NoAdmin);
         assert_eq!(grants(&setup).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_admin_who_may_grant_grants_to_oneself_within_the_bounds_of_any_grant() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let attempts = setup.attempts().await;
+        let now = setup.clock.lock().unwrap().to_owned();
+        let at = database::queries::admin_user_permissions::Expiry::At;
+        let past_max = now
+            + database::queries::admin_user_permissions::EXPIRY_MAX
+            + time::Duration::microseconds(1);
+        let an_hour_on = now + time::Duration::hours(1);
+
+        let now_ends = grant(&setup, &first, first.public_id, "ListCrons", at(now)).await;
+        let too_far = grant(&setup, &first, first.public_id, "ListCrons", at(past_max)).await;
+        let held = grant(&setup, &first, first.public_id, "GrantPermission", NEVER).await;
+        let before = check(&setup, &first.token, "ListCrons").await;
+        let granted = grant(&setup, &first, first.public_id, "ListCrons", at(an_hour_on)).await;
+        let after = check(&setup, &first.token, "ListCrons").await;
+        let twice = grant(&setup, &first, first.public_id, "ListCrons", NEVER).await;
+
+        assert_eq!(
+            now_ends,
+            crate::admin_permissions::GrantOutcome::Expiry(
+                database::queries::admin_user_permissions::NotAnExpiry::NotAfterNow
+            )
+        );
+        assert_eq!(
+            too_far,
+            crate::admin_permissions::GrantOutcome::Expiry(
+                database::queries::admin_user_permissions::NotAnExpiry::PastTheMax
+            )
+        );
+        assert_eq!(held, crate::admin_permissions::GrantOutcome::AlreadyGranted);
+        assert_eq!(before, crate::admin_permissions::Check::Forbidden);
+        assert_eq!(granted, crate::admin_permissions::GrantOutcome::Granted);
+        assert_eq!(after, crate::admin_permissions::Check::Permitted);
+        assert_eq!(twice, crate::admin_permissions::GrantOutcome::AlreadyGranted);
+        assert_eq!(
+            grants(&setup).await,
+            [
+                format!("1 {} creation never unrevoked", path("GrantPermission")),
+                format!("1 {} 1 expires unrevoked", path("ListCrons")),
+            ]
+        );
+        let mut expected = attempts;
+        expected.push("grant_permission succeeded 203.0.113.7".to_owned());
+        assert_eq!(setup.attempts().await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_grant_to_oneself_takes_a_step_up_and_a_live_grant_permission() {
+        let setup = crate::admin_sessions::tests::setup().await;
+        let first = first(&setup).await;
+        let other = other(&setup, OTHER).await;
+        let wrong = signed("not the password", crate::admin_totp::Offered::Nothing);
+        let to_first = crate::admin_permissions::Grant {
+            admin: first.public_id,
+            permission: permission("ListCrons"),
+            expiry: NEVER,
+        };
+
+        let wrongly = grant_with(&setup, &first, wrong, to_first).await;
+        let never_held = grant(&setup, &other, other.public_id, "ListCrons", NEVER).await;
+        let soon = setup.clock.lock().unwrap().to_owned() + time::Duration::minutes(10);
+        let expiry = database::queries::admin_user_permissions::Expiry::At(soon);
+        let for_granting = grant(&setup, &first, other.public_id, "GrantPermission", expiry).await;
+        setup.pass(std::time::Duration::from_secs(600));
+        let expired = grant(&setup, &other, other.public_id, "ListCrons", NEVER).await;
+        let renewed = grant(&setup, &other, other.public_id, "GrantPermission", NEVER).await;
+
+        let forbidden = crate::admin_permissions::GrantOutcome::Refused(
+            crate::admin_permissions::Refused::Forbidden,
+        );
+        assert_eq!(
+            wrongly,
+            crate::admin_permissions::GrantOutcome::Refused(
+                crate::admin_permissions::Refused::StepUp(
+                    crate::admin_step_up::Refused::WrongCredentials,
+                )
+            )
+        );
+        assert_eq!(for_granting, crate::admin_permissions::GrantOutcome::Granted);
+        assert_eq!([never_held, expired, renewed], [forbidden; 3]);
+        assert_eq!(
+            grants(&setup).await,
+            [
+                format!("1 {} creation never unrevoked", path("GrantPermission")),
+                format!("2 {} 1 expires unrevoked", path("GrantPermission")),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -1692,31 +1777,16 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn the_store_refuses_a_grant_to_oneself_or_of_another_method_with_no_granter() {
+    async fn the_store_refuses_a_grant_of_another_method_with_no_granter() {
         let setup = crate::admin_sessions::tests::setup().await;
         let client = &setup.client;
-        let insert = |granted_by: Option<i32>, name: &str| {
-            let method = path(name);
-            async move {
-                let insert = "INSERT INTO admin_user_permissions
-                                (admin_user_id, method, granted_at, granted_by_admin_user_id)
-                              VALUES (1, $1::text, now(), $2)";
-                client.execute(insert, &[&method, &granted_by]).await
-            }
-        };
+        let insert = "INSERT INTO admin_user_permissions (admin_user_id, method, granted_at)
+                      VALUES (1, $1::text, now())";
 
-        let to_oneself = insert(Some(1), "ListPermissions").await.unwrap_err();
-        let no_granter = insert(None, "ListPermissions").await.unwrap_err();
+        let refused = client.execute(insert, &[&path("ListPermissions")]).await.unwrap_err();
 
-        let constraint = |error: &tokio_postgres::Error| {
-            error.as_db_error().and_then(|error| error.constraint()).map(str::to_owned)
-        };
         assert_eq!(
-            constraint(&to_oneself).as_deref(),
-            Some("admin_user_permissions_not_granted_to_oneself")
-        );
-        assert_eq!(
-            constraint(&no_granter).as_deref(),
+            refused.as_db_error().and_then(|error| error.constraint()),
             Some("admin_user_permissions_granted_by_an_admin_or_at_creation")
         );
     }

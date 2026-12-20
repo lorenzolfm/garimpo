@@ -103,6 +103,7 @@ members = [
   "analyst",
   "artifacts",
   "blind_index",
+  "cli",
   "database",
   "database_runtime",
   "doctest_macros",

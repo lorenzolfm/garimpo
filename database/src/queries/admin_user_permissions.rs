@@ -150,7 +150,6 @@ pub async fn grant(
     granter: crate::types::AdminUserId,
     expires_at: Option<time::OffsetDateTime>,
 ) -> Result<crate::types::AdminPermissionId, crate::Error> {
-    assert_ne!(granter, admin_user_id, "no admin grants to themselves");
     let now = connection.now();
     if let Some(at) = expires_at {
         assert!(at > now.get(), "{at}: an expiry after now");

@@ -33,16 +33,6 @@ export const POST: RequestHandler = async ({ request, locals }) => {
     return json({ error: "Enter a valid target admin public ID (UUIDv7)." }, { status: 400 });
   }
 
-  if (publicId === locals.session.publicId.toLowerCase()) {
-    return json(
-      {
-        error:
-          "Admins cannot grant permissions to themselves. Ask another permitted admin to grant it.",
-      },
-      { status: 400 },
-    );
-  }
-
   if (!isPermissionedAdminMethod(body.method)) {
     return json({ error: "Select a valid permissioned RPC method." }, { status: 400 });
   }

@@ -166,9 +166,7 @@
 
   const targetValid = $derived(data.targetValid ?? isValidAdminPublicId(data.targetPublicId));
   const targetNotFound = $derived(data.permissions.status === "not_found");
-  const canOpenGrantModal = $derived(
-    targetValid && !data.isSelf && !targetNotFound && expiryPreview.valid,
-  );
+  const canOpenGrantModal = $derived(targetValid && !targetNotFound && expiryPreview.valid);
 
   const modalSummary = $derived.by((): StepUpSummaryItem[] => {
     if (!pendingAction) {
@@ -212,7 +210,7 @@
   }
 
   function openGrantModal() {
-    if (!targetValid || data.isSelf || targetNotFound) {
+    if (!targetValid || targetNotFound) {
       return;
     }
     const now = Date.now();
@@ -548,11 +546,6 @@
       {:else if targetNotFound}
         <AlertBanner tone="warning" class="px-3.5 py-2.5 text-xs">
           No admin account matches this public ID. Inspect an active admin above to add a grant.
-        </AlertBanner>
-      {:else if data.isSelf}
-        <AlertBanner tone="warning" class="px-3.5 py-2.5 text-xs">
-          Admins cannot grant permissions to themselves. Inspect another active admin's public ID
-          above to add a grant.
         </AlertBanner>
       {/if}
 
