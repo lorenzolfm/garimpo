@@ -2,7 +2,7 @@ use axum::response::IntoResponse as _;
 
 pub(super) const ROUTE: &str = "/badges/{slug}";
 const SVG_CONTENT_TYPE: &str = "image/svg+xml; charset=utf-8";
-const CACHE_CONTROL_NO_CACHE: &str = "no-cache";
+const CACHE_CONTROL: &str = "no-store, no-cache, max-age=0, must-revalidate";
 const NOSNIFF: &str = "nosniff";
 const BADGE_LABEL: &str = "build";
 const BADGE_HEIGHT: usize = 20;
@@ -26,6 +26,21 @@ struct BadgeQuery {
 enum BadgeLookup {
     NotFound,
     Status(Option<database::types::RunState>),
+}
+
+pub(super) async fn prevent_caching(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let is_badge = request.uri().path().starts_with("/badges/");
+    let mut response = next.run(request).await;
+    if is_badge {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static(CACHE_CONTROL),
+        );
+    }
+    response
 }
 
 pub(super) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
@@ -292,10 +307,6 @@ fn badge_response(outcome: BadgeLookup) -> Result<axum::response::Response, crat
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static(SVG_CONTENT_TYPE),
-    );
-    headers.insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static(CACHE_CONTROL_NO_CACHE),
     );
     headers.insert(
         axum::http::header::X_CONTENT_TYPE_OPTIONS,

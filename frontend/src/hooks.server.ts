@@ -71,7 +71,12 @@ export const handle: Handle = async ({ event, resolve }) => {
   const routeId = event.route.id;
   event.locals.session = null;
 
-  if (routeId === "/healthz" || routeId === "/badges/[slug]") {
+  if (routeId === "/badges/[slug]") {
+    event.setHeaders({ "cache-control": "no-store, no-cache, max-age=0, must-revalidate" });
+    return resolve(event);
+  }
+
+  if (routeId === "/healthz") {
     return resolve(event);
   }
 
