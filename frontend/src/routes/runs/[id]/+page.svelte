@@ -28,6 +28,9 @@
     HiddenInput,
     LiveRefreshControl,
     PageHeader,
+    SectionHeading,
+    SegmentedToggle,
+    type SegmentedToggleOption,
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
@@ -151,6 +154,10 @@
 
   const failedJob = $derived(failingJobs[0] ?? null);
   const timeline = $derived(buildWaterfallTimeline(run, jobs, now));
+  const viewOptions: readonly SegmentedToggleOption<PipelineViewMode>[] = [
+    { value: "graph", label: "Graph" },
+    { value: "timeline", label: "Timeline" },
+  ];
   const pipelineDag = $derived(buildPipelineDag(jobs));
   const pipelineView = $derived<PipelineViewMode>(
     userPipelineView ?? defaultPipelineViewMode(jobs),
@@ -570,7 +577,7 @@
     }
   }
 
-  async function jumpToJob(job: JobView, reason: "failure" | "waterfall" | "graph" | "cache") {
+  async function jumpToJob(job: JobView, reason: "failure" | "pipeline" | "cache") {
     selectJob(job, { syncUrl: true, closeMobile: true, announce: false });
     statusAnnouncement =
       reason === "failure"
@@ -1089,37 +1096,75 @@
   {/if}
 
   {#if jobs.length > 0}
-    {#if pipelineView === "graph"}
-      <RunPipelineGraph
-        dag={pipelineDag}
-        totalLabel={timeline.totalLabel}
-        {failedJob}
-        selectedJobId={selectedJobEntry?.job.id ?? null}
-        {now}
-        viewMode={pipelineView}
-        onViewModeChange={(mode) => {
-          userPipelineView = mode;
-        }}
-        onJumpToJob={(job, reason) => void jumpToJob(job, reason)}
-        onAnnounce={(message) => {
-          statusAnnouncement = message;
-        }}
-      />
-    {:else}
-      <RunWaterfall
-        {timeline}
-        {failedJob}
-        selectedJobId={selectedJobEntry?.job.id ?? null}
-        viewMode={pipelineView}
-        onViewModeChange={(mode) => {
-          userPipelineView = mode;
-        }}
-        onJumpToJob={(job, reason) => void jumpToJob(job, reason)}
-        onAnnounce={(message) => {
-          statusAnnouncement = message;
-        }}
-      />
-    {/if}
+    <SurfaceCard as="section" padding="sm" ariaLabelledby="run-pipeline-heading">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-3">
+          <SectionHeading
+            id="run-pipeline-heading"
+            title={`${pipelineView === "graph" ? "Pipeline" : "Job timeline"} (${jobs.length})`}
+          />
+          <SegmentedToggle
+            label="Pipeline view"
+            hideLabel
+            options={viewOptions}
+            value={pipelineView}
+            onchange={(mode) => {
+              userPipelineView = mode;
+            }}
+          />
+          <span class="font-mono text-xs text-fg-muted">span {timeline.totalLabel}</span>
+          {#if pipelineView === "timeline"}
+            <div class="flex flex-wrap items-center gap-3 font-mono text-xs text-fg-muted">
+              <span class="inline-flex items-center gap-1.5">
+                <span
+                  aria-hidden="true"
+                  class="inline-block h-2.5 w-4 rounded-xs bg-status-neutral-border"
+                ></span>
+                Queue wait
+              </span>
+              <span class="inline-flex items-center gap-1.5">
+                <span
+                  aria-hidden="true"
+                  class="inline-block h-2.5 w-4 rounded-xs bg-status-info-dot"
+                ></span>
+                Execution
+              </span>
+            </div>
+          {/if}
+        </div>
+        {#if failedJob !== null}
+          <Button
+            type="button"
+            variant="danger"
+            size="sm"
+            class="min-h-9"
+            onclick={() => void jumpToJob(failedJob, "failure")}
+          >
+            Jump to first failure
+          </Button>
+        {/if}
+      </div>
+      {#if pipelineView === "graph"}
+        <RunPipelineGraph
+          dag={pipelineDag}
+          selectedJobId={selectedJobEntry?.job.id ?? null}
+          {now}
+          onJumpToJob={(job) => void jumpToJob(job, "pipeline")}
+          onAnnounce={(message) => {
+            statusAnnouncement = message;
+          }}
+        />
+      {:else}
+        <RunWaterfall
+          {timeline}
+          selectedJobId={selectedJobEntry?.job.id ?? null}
+          onJumpToJob={(job) => void jumpToJob(job, "pipeline")}
+          onAnnounce={(message) => {
+            statusAnnouncement = message;
+          }}
+        />
+      {/if}
+    </SurfaceCard>
   {/if}
 
   {#if (data.stepArtifacts?.length ?? 0) > 0}

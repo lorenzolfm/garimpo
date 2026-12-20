@@ -17,8 +17,7 @@ export interface DagNode {
   readonly width: number;
   readonly height: number;
   readonly tone: StatusTone;
-  readonly isError: boolean;
-  readonly isSkipped: boolean;
+  readonly appearance: "error" | "skipped" | "normal";
   readonly dependencies: readonly string[];
 }
 
@@ -46,6 +45,8 @@ const COLUMN_GAP = 84;
 const ROW_GAP = 16;
 const PADDING_X = 20;
 const PADDING_Y = 20;
+const LANE_SPACING = 4;
+const LANE_COUNT = Math.floor(PADDING_Y / LANE_SPACING) - 1;
 
 const UPSTREAM_BLOCKING_STATES = new Set(["failed", "timed_out", "crashed", "worker_lost"]);
 
@@ -72,12 +73,23 @@ function classifyEdge(from: JobView, to: JobView): DagEdgeKind {
   return "neutral";
 }
 
-function buildEdgePath(from: DagNode, to: DagNode): string {
+function buildEdgePath(from: DagNode, to: DagNode, longEdgeIndex: number): string {
+  if (from.column >= to.column) {
+    throw new Error("Invariant violation: dependency must precede its consumer");
+  }
   const x1 = from.x + from.width;
   const y1 = from.y + from.height / 2;
   const x2 = to.x;
   const y2 = to.y + to.height / 2;
-  const dx = Math.max(32, Math.abs(x2 - x1) * 0.5);
+  if (to.column > from.column + 1) {
+    const lane = (1 + (longEdgeIndex % LANE_COUNT)) * LANE_SPACING;
+    const bend = COLUMN_GAP / 2 - lane;
+    return (
+      `M ${x1} ${y1} q ${bend} 0 ${bend} -${bend} V ${lane} ` +
+      `H ${x2 - bend} V ${y2 - bend} q 0 ${bend} ${bend} ${bend}`
+    );
+  }
+  const dx = COLUMN_GAP / 2;
   return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
 }
 
@@ -106,30 +118,31 @@ export function buildPipelineDag(jobs: readonly JobView[]): PipelineDag {
     return deps;
   });
 
-  const layers = new Array<number>(jobs.length).fill(-1);
-  const visiting = new Set<number>();
-
-  function resolveLayer(index: number): number {
-    if (layers[index] !== -1) {
-      return layers[index];
+  const children = jobs.map((): number[] => []);
+  const ready: number[] = [];
+  const pending = validDepsByIndex.map((parents, index) => {
+    for (const parent of parents) children[parent].push(index);
+    if (parents.length === 0) ready.push(index);
+    return parents.length;
+  });
+  const layers = new Array<number>(jobs.length).fill(0);
+  let maxLayer = 0;
+  for (let cursor = 0; cursor < ready.length; cursor += 1) {
+    const parent = ready[cursor];
+    for (const child of children[parent]) {
+      layers[child] = Math.max(layers[child], layers[parent] + 1);
+      maxLayer = Math.max(maxLayer, layers[child]);
+      pending[child] -= 1;
+      if (pending[child] === 0) ready.push(child);
     }
-    if (visiting.has(index)) {
-      return 0;
-    }
-    visiting.add(index);
-    let maxParentLayer = -1;
-    for (const depIndex of validDepsByIndex[index]) {
-      maxParentLayer = Math.max(maxParentLayer, resolveLayer(depIndex));
-    }
-    visiting.delete(index);
-    const layer = maxParentLayer + 1;
-    layers[index] = layer;
-    return layer;
   }
 
-  let maxLayer = 0;
-  for (let i = 0; i < jobs.length; i += 1) {
-    maxLayer = Math.max(maxLayer, resolveLayer(i));
+  if (ready.length !== jobs.length) {
+    for (const [index, count] of pending.entries()) {
+      if (count > 0) {
+        validDepsByIndex[index] = validDepsByIndex[index].filter((parent) => pending[parent] === 0);
+      }
+    }
   }
 
   const rawColumns: number[][] = Array.from({ length: maxLayer + 1 }, () => []);
@@ -137,21 +150,20 @@ export function buildPipelineDag(jobs: readonly JobView[]): PipelineDag {
     rawColumns[layers[i]].push(i);
   }
 
-  const rowOrder = new Map<number, number>();
+  const rowOrder: number[] = [];
+  const barycenters: number[] = [];
   for (let col = 0; col < rawColumns.length; col += 1) {
     const entries = rawColumns[col];
     if (col > 0) {
-      entries.sort((a, b) => {
-        const baryA = computeBarycenter(validDepsByIndex[a], rowOrder);
-        const baryB = computeBarycenter(validDepsByIndex[b], rowOrder);
-        if (baryA !== baryB) {
-          return baryA - baryB;
-        }
-        return a - b;
-      });
+      for (const index of entries) {
+        const parents = validDepsByIndex[index];
+        const sum = parents.reduce((total, parent) => total + rowOrder[parent], 0);
+        barycenters[index] = sum / parents.length;
+      }
+      entries.sort((a, b) => barycenters[a] - barycenters[b] || a - b);
     }
     for (let row = 0; row < entries.length; row += 1) {
-      rowOrder.set(entries[row], row);
+      rowOrder[entries[row]] = row;
     }
   }
 
@@ -163,7 +175,7 @@ export function buildPipelineDag(jobs: readonly JobView[]): PipelineDag {
     Math.max(0, rawColumns.length - 1) * COLUMN_GAP +
     PADDING_X * 2;
 
-  const nodeByJobIndex = new Map<number, DagNode>();
+  const nodeByJobIndex: DagNode[] = [];
   const columns: DagNode[][] = [];
   const nodes: DagNode[] = [];
 
@@ -187,11 +199,14 @@ export function buildPipelineDag(jobs: readonly JobView[]): PipelineDag {
         width: NODE_WIDTH,
         height: NODE_HEIGHT,
         tone: stateTone(job.state),
-        isError: isFailingJobState(job.state),
-        isSkipped: job.state === "skipped",
+        appearance: isFailingJobState(job.state)
+          ? "error"
+          : job.state === "skipped"
+            ? "skipped"
+            : "normal",
         dependencies: validDepsByIndex[jobIndex].map((depIndex) => jobs[depIndex].name),
       };
-      nodeByJobIndex.set(jobIndex, node);
+      nodeByJobIndex[jobIndex] = node;
       colNodes.push(node);
       nodes.push(node);
     }
@@ -199,45 +214,25 @@ export function buildPipelineDag(jobs: readonly JobView[]): PipelineDag {
   }
 
   const edges: DagEdge[] = [];
+  let longEdgeCount = 0;
   for (let jobIndex = 0; jobIndex < jobs.length; jobIndex += 1) {
-    const toNode = nodeByJobIndex.get(jobIndex);
-    if (toNode === undefined) {
-      continue;
-    }
+    const toNode = nodeByJobIndex[jobIndex];
     for (const depIndex of validDepsByIndex[jobIndex]) {
-      const fromNode = nodeByJobIndex.get(depIndex);
-      if (fromNode === undefined) {
-        continue;
-      }
+      const fromNode = nodeByJobIndex[depIndex];
       edges.push({
         id: `${fromNode.job.id}->${toNode.job.id}`,
         fromJobId: fromNode.job.id,
         toJobId: toNode.job.id,
         fromName: fromNode.job.name,
         toName: toNode.job.name,
-        path: buildEdgePath(fromNode, toNode),
+        path: buildEdgePath(fromNode, toNode, longEdgeCount),
         kind: classifyEdge(fromNode.job, toNode.job),
       });
+      if (toNode.column > fromNode.column + 1) longEdgeCount += 1;
     }
   }
 
   return { columns, nodes, edges, width, height };
-}
-
-function computeBarycenter(
-  depIndices: readonly number[],
-  rowOrder: ReadonlyMap<number, number>,
-): number {
-  let sum = 0;
-  let count = 0;
-  for (const depIndex of depIndices) {
-    const row = rowOrder.get(depIndex);
-    if (row !== undefined) {
-      sum += row;
-      count += 1;
-    }
-  }
-  return count > 0 ? sum / count : Number.POSITIVE_INFINITY;
 }
 
 export function nextDagNodeIndex(
@@ -285,6 +280,9 @@ export function nextDagNodeIndex(
 }
 
 function nearestNodeInColumn(column: readonly DagNode[], targetY: number): number {
+  if (column.length === 0) {
+    throw new Error("Invariant violation: cannot navigate to an empty column");
+  }
   let best = column[0];
   let bestDistance = Math.abs(best.y - targetY);
   for (let i = 1; i < column.length; i += 1) {

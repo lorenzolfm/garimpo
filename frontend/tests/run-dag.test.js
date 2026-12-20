@@ -72,10 +72,10 @@ function makeJob(overrides) {
     name: "nix-eval",
     kind: "step",
     state: "succeeded",
-    attempt: 1,
+    attempt: overrides.state === "skipped" ? 0 : 1,
     maxAttempts: 2,
-    workerId: "7",
-    exitCode: 0,
+    workerId: overrides.state === "skipped" ? null : "7",
+    exitCode: overrides.state === "skipped" ? null : 0,
     summary: null,
     leaseExpiresAt: null,
     updatedAt: null,
@@ -196,6 +196,53 @@ describe("run-dag topological layout and navigation", () => {
     assert.equal(dag.edges.length, 2);
   });
 
+  it("routes a direct dependency around an intervening job in the same row", () => {
+    const dag = runDag.buildPipelineDag([
+      makeJob({ id: "1", name: "a" }),
+      makeJob({ id: "2", name: "b", dependsOn: ["a"] }),
+      makeJob({ id: "3", name: "c", dependsOn: ["a", "b"] }),
+      makeJob({ id: "4", name: "d", dependsOn: ["a", "c"] }),
+    ]);
+    const direct = dag.edges.find((edge) => edge.fromName === "a" && edge.toName === "c");
+    assert.ok(direct);
+    const lane = direct.path.match(/ V (\d+) H /);
+    assert.ok(lane);
+    assert.ok(Number(lane[1]) < dag.nodes[1].y);
+    const second = dag.edges.find((edge) => edge.fromName === "a" && edge.toName === "d");
+    assert.ok(second);
+    assert.notEqual(second.path.match(/ V (\d+) H /)?.[1], lane[1]);
+    assert.equal(dag.edges.length, 5);
+  });
+
+  it("lays out a full run in reverse dependency order", () => {
+    const jobs = Array.from({ length: 512 }, (_, index) =>
+      makeJob({
+        id: String(index + 1),
+        name: String(index),
+        dependsOn: index === 0 ? [] : [String(index - 1)],
+      }),
+    );
+    const dag = runDag.buildPipelineDag(jobs.reverse());
+    assert.equal(dag.columns.length, jobs.length);
+    assert.equal(dag.edges.length, jobs.length - 1);
+    assert.equal(dag.nodes[0].job.name, "0");
+    assert.equal(dag.nodes.at(-1)?.job.name, "511");
+  });
+
+  it("keeps navigation and independent edges intact on a malformed cycle", () => {
+    const dag = runDag.buildPipelineDag([
+      makeJob({ id: "1", name: "a", dependsOn: ["b"] }),
+      makeJob({ id: "2", name: "b", dependsOn: ["a"] }),
+      makeJob({ id: "3", name: "root" }),
+      makeJob({ id: "4", name: "child", dependsOn: ["root"] }),
+    ]);
+    assert.equal(dag.nodes.length, 4);
+    assert.equal(dag.edges.length, 1);
+    assert.equal(dag.edges[0].toName, "child");
+    assert.equal(runDag.nextDagNodeIndex(dag, 0, "ArrowLeft"), 0);
+    assert.equal(runDag.nextDagNodeIndex(dag, 0, "ArrowRight"), 3);
+  });
+
   it("classifies blocked edges for timed_out, crashed, and worker_lost upstreams", () => {
     const states = ["failed", "timed_out", "crashed", "worker_lost"];
     for (const upstreamState of states) {
@@ -213,6 +260,33 @@ describe("run-dag topological layout and navigation", () => {
       const dag = runDag.buildPipelineDag(jobs);
       assert.equal(dag.edges[0].kind, "blocked", `expected blocked for ${upstreamState}`);
     }
+  });
+
+  it("distinguishes blocked cancellations from jobs cancelled after starting", () => {
+    const dag = runDag.buildPipelineDag([
+      makeJob({ id: "1", name: "build", state: "failed", exitCode: 1 }),
+      makeJob({
+        id: "2",
+        name: "test",
+        state: "cancelled",
+        dependsOn: ["build"],
+        startedAt: null,
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+      }),
+      makeJob({
+        id: "3",
+        name: "cleanup",
+        state: "cancelled",
+        dependsOn: ["build"],
+        exitCode: null,
+      }),
+    ]);
+    assert.deepEqual(
+      dag.edges.map((edge) => edge.kind),
+      ["blocked", "neutral"],
+    );
   });
 
   it("navigates across columns and rows with arrow keys, Home, and End", () => {
@@ -267,7 +341,7 @@ describe("Skipped status label, tone, and pipeline graph SSR", () => {
     assert.equal(runsLib.stateTone("skipped"), "neutral");
   });
 
-  it("renders RunPipelineGraph with SVG edges, Skipped badges, and toggle", () => {
+  it("renders RunPipelineGraph with SVG edges, Skipped badges, and selection", () => {
     const jobs = [
       makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
       makeJob({
@@ -290,19 +364,13 @@ describe("Skipped status label, tone, and pipeline graph SSR", () => {
     const { body } = render(runPipelineGraphComponent, {
       props: {
         dag,
-        totalLabel: "4m 18s",
-        failedJob: jobs[1],
         selectedJobId: jobs[1].id,
         now: new Date("2026-12-15T10:04:18.000Z"),
-        viewMode: "graph",
-        onViewModeChange: () => {},
         onJumpToJob: () => {},
       },
     });
-    assert.match(body, /Pipeline \(3\)/);
-    assert.match(body, /Graph/);
-    assert.match(body, /Timeline/);
-    assert.match(body, /Jump to first failure/);
+    assert.match(body, /aria-current="true"/);
+    assert.equal(body.match(/tabindex="0"/g)?.length, 1);
     assert.match(body, /data-edge-kind="blocked"/);
     assert.match(body, /stroke-dasharray="5 4"/);
     assert.match(body, /Skipped/);
@@ -342,6 +410,9 @@ describe("Skipped status label, tone, and pipeline graph SSR", () => {
       },
     });
     assert.match(body, /Pipeline \(3\)/);
+    assert.match(body, /Graph/);
+    assert.match(body, /Timeline/);
+    assert.match(body, /Jump to first failure/);
     assert.match(body, /Pipeline dependency graph/);
     assert.match(body, /data-edge-kind="blocked"/);
     assert.match(body, /Skipped/);

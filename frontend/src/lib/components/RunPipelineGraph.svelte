@@ -1,61 +1,28 @@
 <script lang="ts">
-  import {
-    Button,
-    SectionHeading,
-    SegmentedToggle,
-    SurfaceCard,
-    type SegmentedToggleOption,
-    type StatusTone,
-  } from "$lib/components/ui";
+  import { Button, type StatusTone } from "$lib/components/ui";
   import { jobStateLabel } from "$lib/labels";
   import {
     formatDagNodeAnnouncement,
     nextDagNodeIndex,
     type DagEdgeKind,
     type PipelineDag,
-    type PipelineViewMode,
+    type DagNode,
   } from "$lib/run-dag";
   import { formatDuration, type JobView } from "$lib/runs";
 
   interface Props {
     dag: PipelineDag;
-    totalLabel: string;
-    failedJob: JobView | null;
     selectedJobId?: string | null;
     now: Date;
-    viewMode?: PipelineViewMode;
-    onViewModeChange?: (mode: PipelineViewMode) => void;
-    onJumpToJob: (job: JobView, reason: "failure" | "graph") => void;
+    onJumpToJob: (job: JobView) => void;
     onAnnounce?: (message: string) => void;
   }
 
-  let {
-    dag,
-    totalLabel,
-    failedJob,
-    selectedJobId = null,
-    now,
-    viewMode = "graph",
-    onViewModeChange,
-    onJumpToJob,
-    onAnnounce,
-  }: Props = $props();
+  let { dag, selectedJobId = null, now, onJumpToJob, onAnnounce }: Props = $props();
 
-  const viewOptions: readonly SegmentedToggleOption<PipelineViewMode>[] = [
-    { value: "graph", label: "Graph" },
-    { value: "timeline", label: "Timeline" },
-  ];
-
-  let activeIndex = $state(0);
+  let activeJobId = $state<string | null>(null);
+  const activeIndex = $derived(dag.nodes.find((node) => node.job.id === activeJobId)?.index ?? 0);
   let graphEl = $state<HTMLDivElement | undefined>(undefined);
-
-  $effect(() => {
-    if (dag.nodes.length === 0) {
-      activeIndex = 0;
-    } else if (activeIndex >= dag.nodes.length) {
-      activeIndex = dag.nodes.length - 1;
-    }
-  });
 
   const dotToneClasses: Record<StatusTone, string> = {
     ok: "bg-status-ok-dot",
@@ -80,20 +47,20 @@
     neutral: "stroke-border-strong",
   };
 
-  function nodeCardClass(selected: boolean, isError: boolean, isSkipped: boolean): string {
-    if (selected && isError) {
+  function nodeCardClass(selected: boolean, appearance: DagNode["appearance"]): string {
+    if (selected && appearance === "error") {
       return "border-status-error-dot bg-surface-elevated ring-2 ring-accent/40";
     }
     if (selected) {
       return "border-accent bg-surface-elevated ring-2 ring-accent/25";
     }
-    if (isError) {
+    if (appearance === "error") {
       return (
         "border-status-error-border bg-surface " +
         "hover:border-status-error-dot/70 hover:bg-surface-elevated"
       );
     }
-    if (isSkipped) {
+    if (appearance === "skipped") {
       return (
         "border-border-subtle bg-surface/60 opacity-75 " +
         "hover:border-border-default hover:opacity-100"
@@ -114,146 +81,113 @@
     if (nextIndex === index) {
       return;
     }
-    activeIndex = nextIndex;
     const nodes = graphEl?.querySelectorAll<HTMLButtonElement>("button[data-dag-node]");
     nodes?.[nextIndex]?.focus();
     const node = dag.nodes[nextIndex];
-    if (node !== undefined) {
-      onAnnounce?.(formatDagNodeAnnouncement(node));
-    }
+    onAnnounce?.(formatDagNodeAnnouncement(node));
   }
 </script>
 
-<SurfaceCard as="section" padding="sm" ariaLabelledby="run-pipeline-heading">
-  <div class="flex flex-wrap items-center justify-between gap-3">
-    <div class="flex flex-wrap items-center gap-3">
-      <SectionHeading id="run-pipeline-heading" title={`Pipeline (${dag.nodes.length})`} />
-      {#if onViewModeChange !== undefined}
-        <SegmentedToggle
-          label="Pipeline view"
-          hideLabel
-          options={viewOptions}
-          value={viewMode}
-          onchange={onViewModeChange}
-          tone="neutral"
+<div
+  bind:this={graphEl}
+  role="region"
+  aria-label="Pipeline dependency graph"
+  class="mt-3 max-h-[50vh] overflow-auto rounded-control border border-border-subtle
+           bg-canvas/70 p-2"
+>
+  <div
+    class="relative"
+    style={`width: ${dag.width}px; height: ${dag.height}px; min-width: ${dag.width}px;`}
+  >
+    <svg
+      aria-hidden="true"
+      class="pointer-events-none absolute inset-0 h-full w-full"
+      viewBox={`0 0 ${dag.width} ${dag.height}`}
+    >
+      {#each dag.edges as edge (edge.id)}
+        <path
+          d={edge.path}
+          fill="none"
+          stroke-width="1.5"
+          stroke-dasharray={edge.kind === "blocked"
+            ? "5 4"
+            : edge.kind === "skipped"
+              ? "4 4"
+              : undefined}
+          data-edge-kind={edge.kind}
+          class={edgeStrokeClasses[edge.kind]}
         />
-      {/if}
-      <span class="font-mono text-xs text-fg-muted">span {totalLabel}</span>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
-      {#if failedJob !== null}
+      {/each}
+    </svg>
+
+    {#each dag.nodes as node (node.job.id)}
+      {@const announcement = formatDagNodeAnnouncement(node)}
+      {@const stateLabel = jobStateLabel(node.job.state)}
+      {@const selected = selectedJobId === node.job.id}
+      {@const duration = formatDuration(node.job.startedAt, node.job.finishedAt, now)}
+      <div
+        class="absolute"
+        style={`left: ${node.x}px; top: ${node.y}px; width: ${node.width}px; ` +
+          `height: ${node.height}px;`}
+      >
         <Button
           type="button"
-          variant="danger"
-          size="sm"
-          class="min-h-9"
-          onclick={() => onJumpToJob(failedJob, "failure")}
+          variant="plain"
+          data-dag-node
+          data-job-id={node.job.id}
+          data-job-state={node.job.state}
+          title={announcement}
+          aria-current={selected ? "true" : undefined}
+          tabindex={activeIndex === node.index ? 0 : -1}
+          aria-label={announcement}
+          onfocus={() => {
+            activeJobId = node.job.id;
+          }}
+          onkeydown={(event: KeyboardEvent) => handleNodeKeydown(event, node.index)}
+          onclick={() => onJumpToJob(node.job)}
+          class={[
+            "flex h-full w-full items-center justify-between gap-2 rounded-control border " +
+              "px-3 py-2 text-left",
+            nodeCardClass(selected, node.appearance),
+          ]}
         >
-          Jump to first failure
-        </Button>
-      {/if}
-    </div>
-  </div>
-
-  <div
-    bind:this={graphEl}
-    role="region"
-    aria-label="Pipeline dependency graph"
-    class="mt-3 max-h-[50vh] overflow-auto rounded-control border border-border-subtle
-           bg-canvas/70 p-2"
-  >
-    <div
-      class="relative"
-      style={`width: ${dag.width}px; height: ${dag.height}px; min-width: ${dag.width}px;`}
-    >
-      <svg
-        aria-hidden="true"
-        class="pointer-events-none absolute inset-0 h-full w-full"
-        viewBox={`0 0 ${dag.width} ${dag.height}`}
-      >
-        {#each dag.edges as edge (edge.id)}
-          <path
-            d={edge.path}
-            fill="none"
-            stroke-width="1.5"
-            stroke-dasharray={edge.kind === "blocked"
-              ? "5 4"
-              : edge.kind === "skipped"
-                ? "4 4"
-                : undefined}
-            data-edge-kind={edge.kind}
-            class={edgeStrokeClasses[edge.kind]}
-          />
-        {/each}
-      </svg>
-
-      {#each dag.nodes as node (node.job.id)}
-        {@const stateLabel = jobStateLabel(node.job.state)}
-        {@const selected = selectedJobId === node.job.id}
-        {@const duration = formatDuration(node.job.startedAt, node.job.finishedAt, now)}
-        <div
-          class="absolute"
-          style={`left: ${node.x}px; top: ${node.y}px; width: ${node.width}px; ` +
-            `height: ${node.height}px;`}
-        >
-          <Button
-            type="button"
-            variant="plain"
-            data-dag-node
-            data-job-id={node.job.id}
-            data-job-state={node.job.state}
-            aria-current={selected ? "true" : undefined}
-            tabindex={activeIndex === node.index ? 0 : -1}
-            aria-label={formatDagNodeAnnouncement(node)}
-            onfocus={() => {
-              activeIndex = node.index;
-            }}
-            onkeydown={(event: KeyboardEvent) => handleNodeKeydown(event, node.index)}
-            onclick={() => onJumpToJob(node.job, "graph")}
-            class={[
-              "flex h-full w-full items-center justify-between gap-2 rounded-control border " +
-                "px-3 py-2 text-left",
-              nodeCardClass(selected, node.isError, node.isSkipped),
-            ]}
-          >
-            <span class="flex min-w-0 items-center gap-2.5">
+          <span class="flex min-w-0 items-center gap-2.5">
+            <span
+              aria-hidden="true"
+              class={["h-2 w-2 shrink-0 rounded-full", dotToneClasses[node.tone]]}
+            ></span>
+            <span class="flex min-w-0 flex-col">
               <span
-                aria-hidden="true"
-                class={["h-2 w-2 shrink-0 rounded-full", dotToneClasses[node.tone]]}
-              ></span>
-              <span class="flex min-w-0 flex-col">
-                <span
-                  class={[
-                    "truncate font-mono text-xs font-medium",
-                    node.isSkipped ? "text-fg-secondary" : "text-fg-primary",
-                  ]}
-                >
-                  {node.job.name}
-                </span>
-                {#if !node.isSkipped}
-                  <span class="flex items-center gap-1.5 font-mono text-[11px]">
-                    <span class={labelToneClasses[node.tone]}>{stateLabel}</span>
-                    {#if node.job.exitCode !== null && node.isError}
-                      <span class="text-fg-muted">· exit {node.job.exitCode}</span>
-                    {/if}
-                  </span>
-                {/if}
-              </span>
-            </span>
-
-            {#if node.isSkipped}
-              <span
-                class="shrink-0 rounded border border-status-neutral-border bg-status-neutral-bg
-                       px-1.5 py-0.5 font-mono text-[11px] text-status-neutral-text"
+                class={[
+                  "truncate font-mono text-xs font-medium",
+                  node.appearance === "skipped" ? "text-fg-secondary" : "text-fg-primary",
+                ]}
               >
-                {stateLabel}
+                {node.job.name}
               </span>
-            {:else}
-              <span class="shrink-0 font-mono text-xs text-fg-muted">{duration}</span>
-            {/if}
-          </Button>
-        </div>
-      {/each}
-    </div>
+              {#if node.appearance !== "skipped"}
+                <span class="flex items-center gap-1.5 font-mono text-[11px]">
+                  <span class={labelToneClasses[node.tone]}>{stateLabel}</span>
+                  {#if node.job.exitCode !== null && node.appearance === "error"}
+                    <span class="text-fg-muted">· exit {node.job.exitCode}</span>
+                  {/if}
+                </span>
+              {/if}
+            </span>
+          </span>
+
+          {#if node.appearance === "skipped"}
+            <span
+              class="shrink-0 rounded border border-status-neutral-border bg-status-neutral-bg
+                       px-1.5 py-0.5 font-mono text-[11px] text-status-neutral-text"
+            >
+              {stateLabel}
+            </span>
+          {:else}
+            <span class="shrink-0 font-mono text-xs text-fg-muted">{duration}</span>
+          {/if}
+        </Button>
+      </div>
+    {/each}
   </div>
-</SurfaceCard>
+</div>

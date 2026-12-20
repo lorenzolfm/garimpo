@@ -5419,15 +5419,18 @@ mod tests {
     fn proto_job_maps_skipped_lifecycle_to_skipped_state() {
         let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let finished_at = time::OffsetDateTime::from_unix_timestamp(1_700_000_042).unwrap();
+        let name = database::types::JobName::try_from("integration-tests".to_owned()).unwrap();
+        let depends_on =
+            database::types::ci::JobDependencies::parse(vec!["build".to_owned()], &name).unwrap();
         let job = database::queries::ci_runs::JobRecord {
             id: database::types::JobId::try_from(11).unwrap(),
             public_id: "01900000-0000-7000-8000-000000000011"
                 .parse::<database::types::Uuidv7>()
                 .unwrap(),
             run_id: database::types::RunId::try_from(7).unwrap(),
-            name: database::types::JobName::try_from("integration-tests".to_owned()).unwrap(),
+            name,
             kind: database::types::JobKind::Step,
-            depends_on: database::types::ci::JobDependencies::empty(),
+            depends_on,
             required_arch: database::types::WorkerArch::X86_64,
             required_labels: database::types::ci::Labels::empty(),
             spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({})).unwrap(),
@@ -5446,5 +5449,9 @@ mod tests {
         assert_eq!(mapped.state, i32::from(crate::proto::JobState::Skipped));
         assert_eq!(mapped.finished_at, Some(crate::grpc::timestamp(finished_at)));
         assert_eq!(mapped.started_at, None);
+        assert_eq!(mapped.worker_id, None);
+        assert_eq!(mapped.exit_code, None);
+        assert_eq!(mapped.depends_on, ["build"]);
+        assert_eq!(mapped.summary_markdown.as_deref(), Some("The step condition did not match."));
     }
 }
