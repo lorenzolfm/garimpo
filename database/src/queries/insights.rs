@@ -13,6 +13,10 @@ pub const FLEET_QUEUE: &str = "metrics:queue-wait:fleet";
 pub const LIST_LIMIT_MAX: u16 = 256;
 pub const REFLECT_BATCH_MAX: u16 = 128;
 pub const CARGO_LOG_CHUNKS_MAX: u16 = 64;
+pub const CARGO_LOG_SCAN_JOBS_MAX: u16 = 128;
+pub const CARGO_LOG_SCAN_BYTES_MAX: i32 = 512 * 1024;
+const CARGO_LOG_SCAN_CHUNK_JOBS: usize = 32;
+const CARGO_LOG_CHUNKS_PER_CHUNK_MAX: u16 = 2048;
 
 pub const LIST_LIMIT_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new(LIST_LIMIT_MAX)
 {
@@ -24,8 +28,13 @@ pub const REFLECT_BATCH_MAX_NZ: std::num::NonZeroU16 =
         Some(value) => value,
         None => unreachable!(),
     };
-const CARGO_LOG_CHUNKS_MAX_NZ: std::num::NonZeroU16 =
-    match std::num::NonZeroU16::new(CARGO_LOG_CHUNKS_MAX) {
+const CARGO_LOG_SCAN_JOBS_MAX_NZ: std::num::NonZeroU16 =
+    match std::num::NonZeroU16::new(CARGO_LOG_SCAN_JOBS_MAX) {
+        Some(value) => value,
+        None => unreachable!(),
+    };
+const CARGO_LOG_CHUNKS_PER_CHUNK_MAX_NZ: std::num::NonZeroU16 =
+    match std::num::NonZeroU16::new(CARGO_LOG_CHUNKS_PER_CHUNK_MAX) {
         Some(value) => value,
         None => unreachable!(),
     };
@@ -36,6 +45,12 @@ const _: () = assert!(LIST_LIMIT_MAX > 0);
 const _: () = assert!(REFLECT_BATCH_MAX > 0);
 const _: () = assert!(REFLECT_BATCH_MAX <= LIST_LIMIT_MAX);
 const _: () = assert!(CARGO_LOG_CHUNKS_MAX > 0);
+const _: () = assert!(CARGO_LOG_SCAN_JOBS_MAX > 0);
+const _: () = assert!(CARGO_LOG_SCAN_BYTES_MAX > 0);
+const _: () = assert!(CARGO_LOG_SCAN_CHUNK_JOBS > 0);
+const _: () = assert!(CARGO_LOG_CHUNKS_MAX == 64);
+const _: () = assert!(CARGO_LOG_SCAN_CHUNK_JOBS * 64 <= 2048);
+const _: () = assert!(CARGO_LOG_CHUNKS_PER_CHUNK_MAX == 2048);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InsightResolution {
@@ -106,6 +121,35 @@ pub struct JobLogChunkForScan {
     pub stream: crate::types::JobLogStream,
     pub data: crate::types::ci::JobLogChunkData,
     pub created_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+struct JobLogScanWindowRow {
+    job_id: crate::types::JobId,
+    #[diesel(select_expression = crate::queries::sql_functions::min_non_negative_bigint(
+        crate::schema::job_log_chunks::seq
+    ))]
+    #[diesel(select_expression_type = crate::queries::sql_functions::min_non_negative_bigint<
+        crate::schema::job_log_chunks::seq
+    >)]
+    first_seq: Option<crate::types::NonNegativeBigint>,
+    #[diesel(select_expression = crate::queries::sql_functions::min_non_negative_integer(
+        crate::schema::job_log_chunks::byte_offset
+    ))]
+    #[diesel(select_expression_type = crate::queries::sql_functions::min_non_negative_integer<
+        crate::schema::job_log_chunks::byte_offset
+    >)]
+    first_byte_offset: Option<crate::types::NonNegativeInteger>,
+}
+
+#[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+struct JobLogChunkForScanBatchRow {
+    job_id: crate::types::JobId,
+    stream: crate::types::JobLogStream,
+    data: crate::types::ci::JobLogChunkData,
+    created_at: time::OffsetDateTime,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1285,31 +1329,145 @@ pub async fn list_signal_outcome_counts(
     Ok(out)
 }
 
-pub async fn list_job_log_chunks_for_scan(
+fn append_batch_chunks(
+    out: &mut std::collections::BTreeMap<crate::types::JobId, Vec<JobLogChunkForScan>>,
+    rows: Vec<JobLogChunkForScanBatchRow>,
+) {
+    for row in rows {
+        out.entry(row.job_id).or_default().push(JobLogChunkForScan {
+            stream: row.stream,
+            data: row.data,
+            created_at: row.created_at,
+        });
+    }
+}
+
+pub async fn list_job_log_chunks_for_scan_batch(
     connection: &mut crate::ReadConnection<'_>,
-    job_id: crate::types::JobId,
-) -> Result<Vec<JobLogChunkForScan>, crate::Error> {
-    crate::schema::job_log_chunks::table
-        .select(JobLogChunkForScan::as_select())
+    job_ids: &[crate::types::JobId],
+) -> Result<std::collections::BTreeMap<crate::types::JobId, Vec<JobLogChunkForScan>>, crate::Error>
+{
+    if job_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    assert!(job_ids.len() <= usize::from(CARGO_LOG_SCAN_JOBS_MAX));
+    let attempt_one =
+        crate::types::NonNegativeSmallint::try_from(1).unwrap_or_else(|_| unreachable!());
+    let windows: Vec<JobLogScanWindowRow> = crate::schema::job_log_chunks::table
         .inner_join(crate::schema::jobs::table)
-        .filter(crate::schema::job_log_chunks::job_id.eq(job_id))
+        .filter(crate::schema::job_log_chunks::job_id.eq_any(job_ids))
         .filter(
             crate::schema::job_log_chunks::seq
                 .nullable()
                 .ge(crate::schema::jobs::first_log_seq)
                 .or(crate::schema::jobs::first_log_seq.is_null().and(
-                    crate::schema::jobs::attempt
-                        .le(crate::types::NonNegativeSmallint::try_from(1)
-                            .unwrap_or_else(|_| unreachable!()))
-                        .or(crate::schema::job_log_chunks::created_at.nullable().between(
+                    crate::schema::jobs::attempt.le(attempt_one).or(
+                        crate::schema::job_log_chunks::created_at.nullable().between(
                             crate::schema::jobs::started_at,
                             crate::schema::jobs::finished_at,
-                        )),
+                        ),
+                    ),
                 )),
         )
-        .order(crate::schema::job_log_chunks::seq.asc())
-        .load_up_to(connection, CARGO_LOG_CHUNKS_MAX_NZ)
-        .await
+        .group_by(crate::schema::job_log_chunks::job_id)
+        .select(JobLogScanWindowRow::as_select())
+        .load_up_to(connection, CARGO_LOG_SCAN_JOBS_MAX_NZ)
+        .await?;
+    if windows.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut standard_jobs = Vec::new();
+    let mut offset_jobs = Vec::new();
+    for window in windows {
+        let (Some(first_seq), Some(first_byte_offset)) =
+            (window.first_seq, window.first_byte_offset)
+        else {
+            continue;
+        };
+        if *first_seq == 0 && *first_byte_offset == 0 {
+            standard_jobs.push(window.job_id);
+        } else {
+            offset_jobs.push((window.job_id, first_seq, first_byte_offset));
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    let seq_cap = crate::types::NonNegativeBigint::try_from(i64::from(CARGO_LOG_CHUNKS_MAX))
+        .unwrap_or_else(|_| unreachable!());
+    let byte_cap = crate::types::NonNegativeInteger::try_from(CARGO_LOG_SCAN_BYTES_MAX)
+        .unwrap_or_else(|_| unreachable!());
+    for chunk in standard_jobs.chunks(CARGO_LOG_SCAN_CHUNK_JOBS) {
+        let rows: Vec<JobLogChunkForScanBatchRow> = crate::schema::job_log_chunks::table
+            .inner_join(crate::schema::jobs::table)
+            .filter(crate::schema::job_log_chunks::job_id.eq_any(chunk))
+            .filter(crate::schema::job_log_chunks::seq.lt(seq_cap))
+            .filter(crate::schema::job_log_chunks::byte_offset.lt(byte_cap))
+            .filter(
+                crate::schema::job_log_chunks::seq
+                    .nullable()
+                    .ge(crate::schema::jobs::first_log_seq)
+                    .or(crate::schema::jobs::first_log_seq.is_null().and(
+                        crate::schema::jobs::attempt.le(attempt_one).or(
+                            crate::schema::job_log_chunks::created_at.nullable().between(
+                                crate::schema::jobs::started_at,
+                                crate::schema::jobs::finished_at,
+                            ),
+                        ),
+                    )),
+            )
+            .order((
+                crate::schema::job_log_chunks::job_id.asc(),
+                crate::schema::job_log_chunks::seq.asc(),
+            ))
+            .select(JobLogChunkForScanBatchRow::as_select())
+            .load_up_to(connection, CARGO_LOG_CHUNKS_PER_CHUNK_MAX_NZ)
+            .await?;
+        append_batch_chunks(&mut out, rows);
+    }
+    for chunk in offset_jobs.chunks(CARGO_LOG_SCAN_CHUNK_JOBS) {
+        let mut query = crate::schema::job_log_chunks::table
+            .inner_join(crate::schema::jobs::table)
+            .into_boxed();
+        for &(job_id, first_seq, first_byte_offset) in chunk {
+            let max_seq = crate::types::NonNegativeBigint::try_from(
+                (*first_seq).saturating_add(i64::from(CARGO_LOG_CHUNKS_MAX)),
+            )
+            .unwrap_or_else(|_| unreachable!());
+            let max_byte = crate::types::NonNegativeInteger::try_from(
+                (*first_byte_offset).saturating_add(CARGO_LOG_SCAN_BYTES_MAX),
+            )
+            .unwrap_or_else(|_| unreachable!());
+            query = query.or_filter(
+                crate::schema::job_log_chunks::job_id
+                    .eq(job_id)
+                    .and(crate::schema::job_log_chunks::seq.ge(first_seq))
+                    .and(crate::schema::job_log_chunks::seq.lt(max_seq))
+                    .and(crate::schema::job_log_chunks::byte_offset.lt(max_byte)),
+            );
+        }
+        let rows: Vec<JobLogChunkForScanBatchRow> = query
+            .filter(
+                crate::schema::job_log_chunks::seq
+                    .nullable()
+                    .ge(crate::schema::jobs::first_log_seq)
+                    .or(crate::schema::jobs::first_log_seq.is_null().and(
+                        crate::schema::jobs::attempt.le(attempt_one).or(
+                            crate::schema::job_log_chunks::created_at.nullable().between(
+                                crate::schema::jobs::started_at,
+                                crate::schema::jobs::finished_at,
+                            ),
+                        ),
+                    )),
+            )
+            .order((
+                crate::schema::job_log_chunks::job_id.asc(),
+                crate::schema::job_log_chunks::seq.asc(),
+            ))
+            .select(JobLogChunkForScanBatchRow::as_select())
+            .load_up_to(connection, CARGO_LOG_CHUNKS_PER_CHUNK_MAX_NZ)
+            .await?;
+        append_batch_chunks(&mut out, rows);
+    }
+    Ok(out)
 }
 
 pub async fn list_open_insights_with_issues(

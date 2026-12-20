@@ -15,6 +15,8 @@ pub use holds::CompletedRun;
 pub use holds::FinishedJob;
 
 pub const SUGGEST_WINDOW_DAYS_DEFAULT: u16 = 30;
+pub const SWEEP_PROJECT_TRANSACTIONS_MAX: u16 = 2;
+pub const SWEEP_ALL_TRANSACTIONS_MAX: u16 = 3 + 2 * database::types::insights::INSIGHT_PROJECTS_MAX;
 const RECENT_DAYS_MAX: u16 = 7;
 const CARGO_SCAN_CHECKS_MAX: usize = 16;
 const CARGO_LOG_SCAN_BYTES_MAX: usize = 512 * 1024;
@@ -45,6 +47,10 @@ const _: () = assert!(RECENT_DAYS_MAX >= 1);
 const _: () = assert!(RECENT_DAYS_MAX < SUGGEST_WINDOW_DAYS_DEFAULT);
 const _: () = assert!(CARGO_SCAN_CHECKS_MAX > 0);
 const _: () = assert!(CARGO_LOG_SCAN_BYTES_MAX > 0);
+const _: () = assert!(database::queries::insights::CARGO_LOG_SCAN_BYTES_MAX == 512 * 1024);
+const _: () = assert!(CARGO_SCAN_CHECKS_MAX == 16);
+const _: () = assert!(CACHE_RUNS_PER_CHECK == 8);
+const _: () = assert!(database::queries::insights::CARGO_LOG_SCAN_JOBS_MAX >= 128);
 const _: () = assert!(MUTATION_CLUSTER_TOP_MAX > 0);
 const _: () = assert!(SUGGESTIONS_PER_PROJECT_MAX > 0);
 const _: () = assert!(SENTINEL_LABELS_SCAN_MAX > 0);
@@ -209,6 +215,17 @@ pub struct SweepSummary {
     pub created: u32,
     pub updated: u32,
     pub skipped: u32,
+}
+
+impl SweepSummary {
+    fn merge(&mut self, other: Self) {
+        self.projects_scanned = self.projects_scanned.saturating_add(other.projects_scanned);
+        self.suggestions_generated =
+            self.suggestions_generated.saturating_add(other.suggestions_generated);
+        self.created = self.created.saturating_add(other.created);
+        self.updated = self.updated.saturating_add(other.updated);
+        self.skipped = self.skipped.saturating_add(other.skipped);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2301,15 +2318,51 @@ fn longest_checks(
     checks.into_iter().take(CARGO_SCAN_CHECKS_MAX).map(|(check, _)| check)
 }
 
-async fn collect_project_inputs(
+struct ScannableCargoJob {
+    job_id: database::types::JobId,
+    check_name: String,
+    run_id: database::types::RunId,
+    started_at: time::OffsetDateTime,
+    finished_at: time::OffsetDateTime,
+}
+
+struct ProjectSweepData {
+    window_days: crate::insights::BaselineDays,
+    recent_days: crate::insights::BaselineDays,
+    window_start: time::OffsetDateTime,
+    recent_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+    current_checks: Option<std::collections::BTreeSet<String>>,
+    jobs: Vec<database::queries::performance::PerformanceJob>,
+    completed_runs: Vec<holds::CompletedRun>,
+    successful_runs: std::collections::BTreeMap<String, u32>,
+    scanned_checks: std::collections::BTreeSet<String>,
+    scannable_jobs: Vec<ScannableCargoJob>,
+    log_chunks_by_job: std::collections::BTreeMap<
+        database::types::JobId,
+        Vec<database::queries::insights::JobLogChunkForScan>,
+    >,
+    targets: Vec<database::queries::projects::TargetRow>,
+    fuzz_jobs: Vec<database::queries::runs::JobRow>,
+    crash_artifacts: Vec<database::queries::runs::JobArtifactRow>,
+    fuzz_artifacts: Vec<database::queries::runs::JobArtifactRow>,
+    priority_config: crate::mutants::PriorityConfig,
+    mutation_jobs: Vec<database::queries::runs::JobRow>,
+    mutation_payloads: crate::mutants::MutationReportPayloads,
+    project_observability: Option<database::queries::observability::ProjectObservabilityRow>,
+    outcome_history: std::collections::BTreeMap<
+        database::types::insights::InsightSignalKind,
+        database::queries::insights::SignalOutcomeCounts,
+    >,
+}
+
+async fn fetch_project_sweep_data(
     connection: &mut database::ReadConnection<'_>,
     project: &database::queries::ci_projects::Project,
-    shared: &SharedSweepContext,
     window_days: crate::insights::BaselineDays,
     recent_days: crate::insights::BaselineDays,
     window_end: time::OffsetDateTime,
-    fleet: Option<&mut fleet::FleetQueue>,
-) -> Result<SuggestionInputs, database::Error> {
+) -> Result<ProjectSweepData, database::Error> {
     let window_start = window_end - time::Duration::days(i64::from(window_days.days()));
     let recent_start = window_end - time::Duration::days(i64::from(recent_days.days()));
     assert!(window_end > recent_start);
@@ -2329,34 +2382,7 @@ async fn collect_project_inputs(
     .await?;
     assert!(jobs.is_sorted_by(|left, right| left.created_at >= right.created_at));
     let recent_jobs = &jobs[..jobs.partition_point(|job| job.created_at >= recent_start)];
-    let measure = |jobs, start| {
-        crate::performance::compute_project_performance(
-            project.clone(),
-            &[],
-            jobs,
-            &[],
-            &[],
-            Vec::new(),
-            start,
-            window_end,
-        )
-    };
-    let recent = measure(recent_jobs, recent_start);
-    let daily_durations = measure(&jobs, window_start)
-        .check_duration_series
-        .into_iter()
-        .map(|series| (series.check_name, series.daily))
-        .collect();
-
-    if let Some(fleet) = fleet {
-        fleet.observe(project, &jobs, recent_start);
-    }
-    let mut cargo_scans = Vec::new();
-    let mut slow_steps = std::collections::BTreeMap::new();
-    let mut successful_runs = std::collections::BTreeMap::new();
     let completed_runs = holds::completed_runs(&jobs, recent_start);
-    let mut build_scans = Vec::new();
-    let mut timings = std::collections::BTreeMap::new();
     let completed: std::collections::BTreeSet<_> =
         completed_runs.iter().map(|run| run.run_id).collect();
     let scannable = || {
@@ -2374,6 +2400,9 @@ async fn collect_project_inputs(
     }
     let scanned_checks: std::collections::BTreeSet<String> =
         longest_checks(seconds_by_check).map(str::to_owned).collect();
+    let mut successful_runs = std::collections::BTreeMap::new();
+    let mut scannable_jobs = Vec::new();
+    let mut scan_job_ids = Vec::new();
     for (job, started_at, finished_at) in scannable() {
         let name = job.name.as_str();
         let count = successful_runs.entry(name.to_owned()).or_insert(0);
@@ -2384,15 +2413,135 @@ async fn collect_project_inputs(
         if !scanned_checks.contains(name) {
             continue;
         }
-        let chunks =
-            database::queries::insights::list_job_log_chunks_for_scan(connection, job.id).await?;
-        let scan = scan_cargo_log(&chunks);
+        scan_job_ids.push(job.id);
+        scannable_jobs.push(ScannableCargoJob {
+            job_id: job.id,
+            check_name: name.to_owned(),
+            run_id: job.run_id,
+            started_at,
+            finished_at,
+        });
+    }
+    let log_chunks_by_job =
+        database::queries::insights::list_job_log_chunks_for_scan_batch(connection, &scan_job_ids)
+            .await?;
+
+    let targets =
+        database::queries::projects::list_targets_for_project(connection, project.id).await?;
+    let fuzz_jobs =
+        database::queries::fuzz::list_fuzz_jobs_for_project(connection, project.id).await?;
+    let crash_artifacts = database::queries::fuzz::list_unacknowledged_project_crash_artifacts(
+        connection, project.id,
+    )
+    .await?
+    .into_rows();
+    let sampled_fuzz: Vec<_> = targets
+        .iter()
+        .filter(|target| target.kind == database::types::JobKind::Fuzz)
+        .flat_map(|target| fuzzing::finished_runs(&fuzz_jobs, target))
+        .collect();
+    let fuzz_artifacts = fuzzing::load_artifacts(connection, &sampled_fuzz).await?;
+
+    let priority_config = database::queries::projects::get_by_id(connection, project.id)
+        .await?
+        .as_ref()
+        .map_or_default(crate::mutants::PriorityConfig::from_project_row);
+    let windowed_mutation_jobs = database::queries::runs::completed_mutation_jobs_in_window(
+        connection,
+        project.id,
+        window_start,
+        window_end,
+    )
+    .await?;
+    let mutation_jobs = if windowed_mutation_jobs.is_empty() {
+        database::queries::runs::latest_completed_mutation_jobs(connection, project.id)
+            .await?
+            .into_rows()
+    } else {
+        windowed_mutation_jobs
+    };
+    let mutation_payloads =
+        crate::mutants::load_mutation_report_payloads(connection, &mutation_jobs).await?;
+
+    let project_observability =
+        database::queries::observability::get_project_observability(connection, project.id).await?;
+    let outcome_history =
+        database::queries::insights::list_signal_outcome_counts(connection, project.id).await?;
+
+    Ok(ProjectSweepData {
+        window_days,
+        recent_days,
+        window_start,
+        recent_start,
+        window_end,
+        current_checks,
+        jobs,
+        completed_runs,
+        successful_runs,
+        scanned_checks,
+        scannable_jobs,
+        log_chunks_by_job,
+        targets,
+        fuzz_jobs,
+        crash_artifacts,
+        fuzz_artifacts,
+        priority_config,
+        mutation_jobs,
+        mutation_payloads,
+        project_observability,
+        outcome_history,
+    })
+}
+
+fn build_project_inputs(
+    project: &database::queries::ci_projects::Project,
+    shared: &SharedSweepContext,
+    data: ProjectSweepData,
+    fleet: Option<&mut fleet::FleetQueue>,
+) -> SuggestionInputs {
+    let recent_jobs =
+        &data.jobs[..data.jobs.partition_point(|job| job.created_at >= data.recent_start)];
+    let recent = crate::performance::compute_project_performance(
+        project.clone(),
+        &[],
+        recent_jobs,
+        &[],
+        &[],
+        Vec::new(),
+        data.recent_start,
+        data.window_end,
+    );
+    let daily_durations = if data.window_start == data.recent_start {
+        recent
+            .check_duration_series
+            .iter()
+            .map(|series| (series.check_name.clone(), series.daily.clone()))
+            .collect()
+    } else {
+        crate::performance::compute_daily_check_durations(
+            &data.jobs,
+            data.window_start,
+            data.window_end,
+        )
+    };
+
+    if let Some(fleet) = fleet {
+        fleet.observe(project, &data.jobs, data.recent_start);
+    }
+
+    let mut cargo_scans = Vec::new();
+    let mut slow_steps = std::collections::BTreeMap::new();
+    let mut build_scans = Vec::new();
+    let mut timings = std::collections::BTreeMap::new();
+    for job in data.scannable_jobs {
+        let chunks = data.log_chunks_by_job.get(&job.job_id).map_or(&[][..], Vec::as_slice);
+        let scan = scan_cargo_log(chunks);
         if let Some((step, seconds)) = scan.slowest
-            && timings.get(name).is_none_or(|longest| seconds > *longest)
+            && timings.get(job.check_name.as_str()).is_none_or(|longest| seconds > *longest)
         {
-            timings.insert(name, seconds);
+            timings.insert(job.check_name.clone(), seconds);
             slow_steps.insert(
-                name.to_owned(),
+                job.check_name.clone(),
                 format!(
                     "Slowest sampled Cargo step was {} ({}) in run #{}.",
                     step,
@@ -2402,40 +2551,31 @@ async fn collect_project_inputs(
             );
         }
         build_scans.push(derivations::BuildScan {
-            check_name: name.to_owned(),
+            check_name: job.check_name.clone(),
             run_id: job.run_id,
-            started_at,
-            finished_at,
+            started_at: job.started_at,
+            finished_at: job.finished_at,
             log: scan.builds,
         });
         if !scan.restored.is_empty() {
             cargo_scans.push(CargoJobScan {
-                check_name: name.to_owned(),
+                check_name: job.check_name,
                 run_id: job.run_id,
                 commands: scan.restored,
             });
         }
     }
 
-    let targets =
-        database::queries::projects::list_targets_for_project(connection, project.id).await?;
     let targets_by_id: std::collections::BTreeMap<database::types::TargetId, String> =
-        targets.iter().map(|t| (t.id, t.name.clone().into_string())).collect();
-    let fuzz_jobs =
-        database::queries::fuzz::list_fuzz_jobs_for_project(connection, project.id).await?;
-    let crash_artifacts = database::queries::fuzz::list_unacknowledged_project_crash_artifacts(
-        connection, project.id,
-    )
-    .await?
-    .into_rows();
+        data.targets.iter().map(|t| (t.id, t.name.clone().into_string())).collect();
     let jobs_by_id: std::collections::BTreeMap<
         database::types::JobId,
         &database::queries::runs::JobRow,
-    > = fuzz_jobs.iter().map(|job| (job.id, job)).collect();
+    > = data.fuzz_jobs.iter().map(|job| (job.id, job)).collect();
 
     let mut crash_groups: std::collections::BTreeMap<String, FuzzCrashSignal> =
         std::collections::BTreeMap::new();
-    for artifact in &crash_artifacts {
+    for artifact in &data.crash_artifacts {
         let Some(job) = jobs_by_id.get(&artifact.job_id) else {
             continue;
         };
@@ -2465,15 +2605,16 @@ async fn collect_project_inputs(
     }
     let fuzz_crashes: Vec<FuzzCrashSignal> = crash_groups.into_values().collect();
 
-    let runs_by_target: Vec<_> = targets
+    let runs_by_target: Vec<_> = data
+        .targets
         .iter()
         .filter(|target| target.kind == database::types::JobKind::Fuzz)
-        .map(|target| (target, fuzzing::finished_runs(&fuzz_jobs, target)))
+        .map(|target| (target, fuzzing::finished_runs(&data.fuzz_jobs, target)))
         .filter(|(_, matching)| !matching.is_empty())
         .collect();
     let sampled: Vec<_> =
         runs_by_target.iter().flat_map(|(_, matching)| matching.iter().copied()).collect();
-    let results_by_job = fuzzing::load_results(connection, &sampled).await?;
+    let results_by_job = fuzzing::results_from_artifacts(&sampled, &data.fuzz_artifacts);
 
     let mut fuzz_targets = Vec::new();
     for (target, matching) in runs_by_target {
@@ -2515,30 +2656,15 @@ async fn collect_project_inputs(
         });
     }
 
-    let priority_config = database::queries::projects::get_by_id(connection, project.id)
-        .await?
-        .as_ref()
-        .map_or_default(crate::mutants::PriorityConfig::from_project_row);
-    let windowed_mutation_jobs = database::queries::runs::completed_mutation_jobs_in_window(
-        connection,
-        project.id,
-        window_start,
-        window_end,
-    )
-    .await?;
-    let mutation_jobs = if windowed_mutation_jobs.is_empty() {
-        database::queries::runs::latest_completed_mutation_jobs(connection, project.id)
-            .await?
-            .into_rows()
-    } else {
-        windowed_mutation_jobs
-    };
-    let aggregated_mutants =
-        crate::mutants::aggregate_mutation_jobs(connection, &mutation_jobs, &[]).await?;
+    let aggregated_mutants = crate::mutants::aggregate_mutation_jobs_from_payloads(
+        &data.mutation_jobs,
+        &data.mutation_payloads,
+        &[],
+    );
     let clustered_mutants = crate::mutants::cluster_survivors(
         &aggregated_mutants.missed_mutants,
         &std::collections::BTreeSet::new(),
-        &priority_config,
+        &data.priority_config,
     );
     let mutation_clusters: Vec<MutationClusterSignal> = clustered_mutants
         .actionable
@@ -2571,11 +2697,9 @@ async fn collect_project_inputs(
         })
         .collect();
 
-    let project_observability =
-        database::queries::observability::get_project_observability(connection, project.id).await?;
     let mut sentinel_findings = Vec::new();
     for finding in &shared.sentinel_findings {
-        if !finding_matches_project(finding, project, project_observability.as_ref()) {
+        if !finding_matches_project(finding, project, data.project_observability.as_ref()) {
             continue;
         }
         sentinel_findings.push(SentinelFindingSignal {
@@ -2590,37 +2714,34 @@ async fn collect_project_inputs(
         });
     }
 
-    let outcome_history =
-        database::queries::insights::list_signal_outcome_counts(connection, project.id).await?;
-
-    Ok(SuggestionInputs {
+    SuggestionInputs {
         project_slug: project.slug.as_str().to_owned(),
-        window_days,
-        recent_days,
-        window_end,
-        current_checks,
+        window_days: data.window_days,
+        recent_days: data.recent_days,
+        window_end: data.window_end,
+        current_checks: data.current_checks,
         daily_durations,
         slow_steps,
-        successful_runs,
-        scanned_checks,
+        successful_runs: data.successful_runs,
+        scanned_checks: data.scanned_checks,
         check_duration_series: recent.check_duration_series,
         flaky_checks: recent.flaky_checks,
         fuzz_crashes,
         fuzz_targets,
         mutation_clusters,
-        completed_runs,
+        completed_runs: data.completed_runs,
         build_scans,
         cargo_scans,
         sentinel_findings,
         trace_anomalies: Vec::new(),
-        outcome_history,
-    })
+        outcome_history: data.outcome_history,
+    }
 }
 
 async fn save_suggestions(
     connection: &mut database::WriteConnection<'_>,
     project_id: database::types::ProjectId,
-    suggestions: Vec<SuggestedInsight>,
+    suggestions: &[SuggestedInsight],
     summary: &mut SweepSummary,
 ) -> Result<(), database::Error> {
     let window_end = connection.now().get();
@@ -2648,14 +2769,14 @@ async fn save_suggestions(
         let new_insight = database::queries::insights::NewInsight {
             project_id,
             signal_kind: suggestion.signal_kind,
-            fingerprint: Some(suggestion.fingerprint),
-            target: suggestion.target,
-            title: suggestion.title,
-            summary: Some(suggestion.summary),
-            action: suggestion.action,
-            evidence: suggestion.evidence,
-            options: suggestion.options,
-            expected_impact: Some(suggestion.expected_impact),
+            fingerprint: Some(suggestion.fingerprint.clone()),
+            target: suggestion.target.clone(),
+            title: suggestion.title.clone(),
+            summary: Some(suggestion.summary.clone()),
+            action: suggestion.action.clone(),
+            evidence: suggestion.evidence.clone(),
+            options: suggestion.options.clone(),
+            expected_impact: Some(suggestion.expected_impact.clone()),
             confidence: suggestion.confidence,
             rank_score: suggestion.rank_score,
             baseline_value: suggestion.baseline_value,
@@ -2689,30 +2810,29 @@ fn recent_days(window_days: crate::insights::BaselineDays) -> crate::insights::B
         .unwrap_or_else(|_| unreachable!("a shorter window is still positive"))
 }
 
-async fn sweep_project_on_connection(
-    connection: &mut database::WriteConnection<'_>,
-    project: &database::queries::ci_projects::Project,
-    shared: &SharedSweepContext,
-    window_days: crate::insights::BaselineDays,
-    fleet: Option<&mut fleet::FleetQueue>,
-    summary: &mut SweepSummary,
-) -> Result<(), database::Error> {
-    let end = connection.now().get();
-    let recent = recent_days(window_days);
-    let inputs =
-        collect_project_inputs(connection, project, shared, window_days, recent, end, fleet)
-            .await?;
-    let findings = derivations::BuildFindings::of(&inputs);
-    let (suggestions, confirmed) = ranked_suggestions(&inputs, &findings);
-    save_suggestions(connection, project.id, suggestions, summary).await?;
-    let scope = database::queries::insights::RecheckScope::Project(project.id);
-    let judge = |card: &database::queries::insights::OpenSuggestion| {
-        recheck::judge_check(&inputs, &findings, &confirmed, card)
-    };
-    database::queries::insights::recheck_open_suggestions(connection, scope, &judge).await?;
-    database::queries::insights::recheck_filed_suggestions(connection, scope, &judge).await?;
-    summary.projects_scanned += 1;
-    Ok(())
+async fn persist_project_sweep(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    inputs: SuggestionInputs,
+    findings: derivations::BuildFindings,
+    suggestions: Vec<SuggestedInsight>,
+    confirmed: std::collections::BTreeSet<database::types::insights::InsightFingerprint>,
+) -> Result<SweepSummary, database::Error> {
+    let state = std::sync::Arc::new((inputs, findings, suggestions, confirmed));
+    pool.write(async move |connection| {
+        let (inputs, findings, suggestions, confirmed) = state.as_ref();
+        let mut summary = SweepSummary::default();
+        save_suggestions(connection, project_id, suggestions, &mut summary).await?;
+        let scope = database::queries::insights::RecheckScope::Project(project_id);
+        let judge = |card: &database::queries::insights::OpenSuggestion| {
+            recheck::judge_check(inputs, findings, confirmed, card)
+        };
+        database::queries::insights::recheck_open_suggestions(connection, scope, &judge).await?;
+        database::queries::insights::recheck_filed_suggestions(connection, scope, &judge).await?;
+        summary.projects_scanned = 1;
+        Ok(summary)
+    })
+    .await
 }
 
 pub async fn sweep_project_suggestions(
@@ -2720,60 +2840,109 @@ pub async fn sweep_project_suggestions(
     project_id: database::types::ProjectId,
     window_days: crate::insights::BaselineDays,
 ) -> Result<SweepProjectOutcome, database::Error> {
-    pool.write(async move |connection| {
+    let recent = recent_days(window_days);
+    let fetched = Box::pin(pool.read(async move |connection| {
         let Some(project) =
             database::queries::ci_projects::find_project_by_id(connection, project_id).await?
         else {
-            return Ok(SweepProjectOutcome::ProjectNotFound);
+            return Ok(None);
         };
         let shared = load_shared_sweep_context(connection).await?;
-        let mut summary = SweepSummary::default();
-        sweep_project_on_connection(connection, &project, &shared, window_days, None, &mut summary)
+        let end = connection.now().get();
+        let data = fetch_project_sweep_data(connection, &project, window_days, recent, end).await?;
+        Ok(Some((project, shared, data)))
+    }))
+    .await?;
+    let Some((project, shared, data)) = fetched else {
+        return Ok(SweepProjectOutcome::ProjectNotFound);
+    };
+    let inputs = build_project_inputs(&project, &shared, data, None);
+    let findings = derivations::BuildFindings::of(&inputs);
+    let (suggestions, confirmed) = ranked_suggestions(&inputs, &findings);
+    let summary =
+        Box::pin(persist_project_sweep(pool, project.id, inputs, findings, suggestions, confirmed))
             .await?;
-        Ok(SweepProjectOutcome::Swept(summary))
-    })
-    .await
+    Ok(SweepProjectOutcome::Swept(summary))
 }
 
 pub async fn sweep_all_projects(
     pool: &database::Pool,
     window_days: crate::insights::BaselineDays,
 ) -> Result<SweepSummary, database::Error> {
-    pool.write(async move |connection| {
+    let (enabled, shared) = Box::pin(pool.read(async move |connection| {
         let enabled = database::queries::ci_projects::list_insight_projects(connection).await?;
         let shared = load_shared_sweep_context(connection).await?;
-        let mut total = SweepSummary::default();
-        let mut fleet = fleet::FleetQueue::default();
-        for project in enabled {
-            sweep_project_on_connection(
-                connection,
-                &project,
-                &shared,
-                window_days,
-                Some(&mut fleet),
-                &mut total,
-            )
-            .await?;
-        }
-        let workers = database::queries::performance::list_online_capacity(connection).await?;
-        let cause = fleet.occupancy(connection).await?;
-        let recent = recent_days(window_days);
-        let end = connection.now().get();
-        let mut confirmed = std::collections::BTreeSet::new();
-        if let Some((owner, suggestion)) = fleet.suggestion(&workers, recent, end, &cause) {
-            confirmed.insert(suggestion.fingerprint.clone());
-            save_suggestions(connection, owner, vec![suggestion], &mut total).await?;
-        }
-        let runs = fleet.run_count();
-        let scope = database::queries::insights::RecheckScope::FleetQueue;
-        let judge = |card: &database::queries::insights::OpenSuggestion| {
-            recheck::judge_queue(runs, recent, &confirmed, card)
-        };
-        database::queries::insights::recheck_open_suggestions(connection, scope, &judge).await?;
-        database::queries::insights::recheck_filed_suggestions(connection, scope, &judge).await?;
-        Ok(total)
-    })
-    .await
+        Ok((enabled, shared))
+    }))
+    .await?;
+    let recent = recent_days(window_days);
+    let mut total = SweepSummary::default();
+    let mut fleet = fleet::FleetQueue::default();
+    for project in enabled {
+        let project = std::sync::Arc::new(project);
+        let read_project = std::sync::Arc::clone(&project);
+        let data = Box::pin(pool.read(async move |connection| {
+            let end = connection.now().get();
+            fetch_project_sweep_data(connection, &read_project, window_days, recent, end).await
+        }))
+        .await?;
+        let inputs = build_project_inputs(&project, &shared, data, Some(&mut fleet));
+        let findings = derivations::BuildFindings::of(&inputs);
+        let (suggestions, confirmed) = ranked_suggestions(&inputs, &findings);
+        let project_summary = Box::pin(persist_project_sweep(
+            pool,
+            project.id,
+            inputs,
+            findings,
+            suggestions,
+            confirmed,
+        ))
+        .await?;
+        total.merge(project_summary);
+    }
+    let fleet = std::sync::Arc::new(fleet);
+    let read_fleet = std::sync::Arc::clone(&fleet);
+    let (workers, cause, end) = pool
+        .read(async move |connection| {
+            let workers = database::queries::performance::list_online_capacity(connection).await?;
+            let cause = read_fleet.occupancy(connection).await?;
+            let end = connection.now().get();
+            Ok((workers, cause, end))
+        })
+        .await?;
+    let mut confirmed = std::collections::BTreeSet::new();
+    let fleet_suggestion = fleet.suggestion(&workers, recent, end, &cause);
+    if let Some((_, suggestion)) = &fleet_suggestion {
+        confirmed.insert(suggestion.fingerprint.clone());
+    }
+    let runs = fleet.run_count();
+    let fleet_write = std::sync::Arc::new((fleet_suggestion, confirmed));
+    let fleet_summary = pool
+        .write(async move |connection| {
+            let (fleet_suggestion, confirmed) = fleet_write.as_ref();
+            let mut summary = SweepSummary::default();
+            if let Some((owner, suggestion)) = fleet_suggestion {
+                save_suggestions(
+                    connection,
+                    *owner,
+                    std::slice::from_ref(suggestion),
+                    &mut summary,
+                )
+                .await?;
+            }
+            let scope = database::queries::insights::RecheckScope::FleetQueue;
+            let judge = |card: &database::queries::insights::OpenSuggestion| {
+                recheck::judge_queue(runs, recent, confirmed, card)
+            };
+            database::queries::insights::recheck_open_suggestions(connection, scope, &judge)
+                .await?;
+            database::queries::insights::recheck_filed_suggestions(connection, scope, &judge)
+                .await?;
+            Ok(summary)
+        })
+        .await?;
+    total.merge(fleet_summary);
+    Ok(total)
 }
 
 #[cfg(test)]

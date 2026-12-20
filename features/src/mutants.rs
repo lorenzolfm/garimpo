@@ -1116,11 +1116,57 @@ pub(crate) struct AggregatedMutationReports {
     pub(crate) latest_run_id: Option<database::types::RunId>,
 }
 
-pub(crate) async fn aggregate_mutation_jobs(
+fn select_candidate_job_ids(
+    by_target: &std::collections::BTreeMap<
+        MutationTargetKey,
+        Vec<&database::queries::runs::JobRow>,
+    >,
+) -> Vec<database::types::JobId> {
+    let mut ids = std::collections::BTreeSet::new();
+    for target_jobs in by_target.values() {
+        let Some(latest) = target_jobs.first() else {
+            continue;
+        };
+        if let Some(latest_shard) = job_shard(latest) {
+            let shard_count = latest_shard.count().get();
+            let mut seen_shards = std::collections::BTreeSet::new();
+            for job in target_jobs {
+                let Some(shard) = job_shard(job) else {
+                    continue;
+                };
+                if shard.count().get() != shard_count {
+                    continue;
+                }
+                if !seen_shards.insert(shard.index().get()) {
+                    continue;
+                }
+                if report_path(job).is_some() {
+                    ids.insert(job.id);
+                }
+            }
+        } else {
+            for job in target_jobs {
+                if job_shard(job).is_some() {
+                    continue;
+                }
+                if report_path(job).is_some() {
+                    ids.insert(job.id);
+                }
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+pub(crate) type MutationReportPayloads = std::collections::BTreeMap<
+    (database::types::JobId, database::types::ArtifactRelativePath),
+    Vec<u8>,
+>;
+
+pub(crate) async fn load_mutation_report_payloads(
     connection: &mut database::ReadConnection<'_>,
     jobs: &[database::queries::runs::JobRow],
-    required_target_ids: &[database::types::TargetId],
-) -> Result<AggregatedMutationReports, database::Error> {
+) -> Result<MutationReportPayloads, database::Error> {
     let mut by_target: std::collections::BTreeMap<
         MutationTargetKey,
         Vec<&database::queries::runs::JobRow>,
@@ -1128,6 +1174,38 @@ pub(crate) async fn aggregate_mutation_jobs(
     for job in jobs {
         by_target.entry(MutationTargetKey::from_job(job)).or_default().push(job);
     }
+    let candidate_ids = select_candidate_job_ids(&by_target);
+    if candidate_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let rows =
+        database::queries::runs::list_mutation_report_payloads(connection, &candidate_ids).await?;
+    let mut payloads = std::collections::BTreeMap::new();
+    for row in rows {
+        payloads.entry((row.job_id, row.relative_path)).or_insert(row.content);
+    }
+    Ok(payloads)
+}
+
+#[must_use]
+pub(crate) fn aggregate_mutation_jobs_from_payloads(
+    jobs: &[database::queries::runs::JobRow],
+    payloads: &MutationReportPayloads,
+    required_target_ids: &[database::types::TargetId],
+) -> AggregatedMutationReports {
+    let mut by_target: std::collections::BTreeMap<
+        MutationTargetKey,
+        Vec<&database::queries::runs::JobRow>,
+    > = std::collections::BTreeMap::new();
+    for job in jobs {
+        by_target.entry(MutationTargetKey::from_job(job)).or_default().push(job);
+    }
+
+    let parse_from_payloads = |job: &database::queries::runs::JobRow| {
+        let path = report_path(job)?;
+        let bytes = payloads.get(&(job.id, path))?;
+        parse_validated_report(job, bytes)
+    };
 
     let mut mutants_by_key: std::collections::BTreeMap<
         artifacts::mutants::MutantKey,
@@ -1159,7 +1237,7 @@ pub(crate) async fn aggregate_mutation_jobs(
                 if !seen_shards.insert(shard.index().get()) {
                     continue;
                 }
-                let Some(report) = load_report(connection, job).await? else {
+                let Some(report) = parse_from_payloads(job) else {
                     continue;
                 };
                 if report.baseline_failed {
@@ -1184,7 +1262,7 @@ pub(crate) async fn aggregate_mutation_jobs(
                 if job_shard(job).is_some() {
                     continue;
                 }
-                let Some(report) = load_report(connection, job).await? else {
+                let Some(report) = parse_from_payloads(job) else {
                     continue;
                 };
                 if report.baseline_failed {
@@ -1219,13 +1297,22 @@ pub(crate) async fn aggregate_mutation_jobs(
         mutants_by_key.into_values().collect();
     assert!(missed_mutants.len() <= artifacts::mutants::OUTCOMES_MAX);
 
-    Ok(AggregatedMutationReports {
+    AggregatedMutationReports {
         missed_mutants,
         total_mutants,
         evaluated_reports,
         complete_cycle,
         latest_run_id,
-    })
+    }
+}
+
+pub(crate) async fn aggregate_mutation_jobs(
+    connection: &mut database::ReadConnection<'_>,
+    jobs: &[database::queries::runs::JobRow],
+    required_target_ids: &[database::types::TargetId],
+) -> Result<AggregatedMutationReports, database::Error> {
+    let payloads = load_mutation_report_payloads(connection, jobs).await?;
+    Ok(aggregate_mutation_jobs_from_payloads(jobs, &payloads, required_target_ids))
 }
 
 #[must_use]

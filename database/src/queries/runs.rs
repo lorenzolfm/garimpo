@@ -13,11 +13,19 @@ pub const ARTIFACTS_PER_JOB_MAX: i64 = 64;
 pub const ARTIFACT_PAYLOAD_BYTES_MAX: usize = 16_777_216;
 pub const BATCH_TICK_LIMIT: u16 = 64;
 pub const RETENTION_BATCH_MAX: u16 = 500;
+pub const MUTATION_REPORT_JOBS_BATCH_MAX: u16 = JOBS_PER_RUN_MAX;
+const MUTATION_REPORT_CHUNK_JOBS: usize = 32;
+const MUTATION_REPORTS_PER_CHUNK_MAX: u16 = 2048;
 pub const STOPPED_MUTATION_FLUSH_GRACE: time::Duration = time::Duration::seconds(120);
 
 const _: () = assert!(ARTIFACTS_PER_JOB_MAX > 0);
 const _: () = assert!(ARTIFACT_PAYLOAD_BYTES_MAX > 0);
 const _: () = assert!(STOPPED_MUTATION_FLUSH_GRACE.whole_seconds() > 0);
+const _: () = assert!(MUTATION_REPORT_JOBS_BATCH_MAX > 0);
+const _: () = assert!(MUTATION_REPORT_CHUNK_JOBS > 0);
+const _: () = assert!(ARTIFACTS_PER_JOB_MAX == 64);
+const _: () = assert!(MUTATION_REPORT_CHUNK_JOBS * 64 <= 2048);
+const _: () = assert!(MUTATION_REPORTS_PER_CHUNK_MAX == 2048);
 
 const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -29,6 +37,8 @@ const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
 const ARTIFACTS_PER_QUERY_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(ARTIFACTS_PER_QUERY_MAX);
 const BATCH_TICK_LIMIT_NZ: std::num::NonZeroU16 = nonzero_u16(BATCH_TICK_LIMIT);
 const RETENTION_BATCH_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(RETENTION_BATCH_MAX);
+const MUTATION_REPORTS_PER_CHUNK_MAX_NZ: std::num::NonZeroU16 =
+    nonzero_u16(MUTATION_REPORTS_PER_CHUNK_MAX);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
@@ -1198,6 +1208,44 @@ pub async fn delete_artifacts_by_ids(
     )
     .execute_at_most(connection, ids.len())
     .await
+}
+
+#[derive(Debug, Clone, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_artifacts, check_for_backend(diesel::pg::Pg))]
+pub struct MutationReportPayloadRow {
+    pub job_id: crate::types::JobId,
+    pub relative_path: crate::types::ArtifactRelativePath,
+    #[diesel(select_expression = crate::schema::job_artifact_payloads::content)]
+    #[diesel(select_expression_type = crate::schema::job_artifact_payloads::content)]
+    pub content: Vec<u8>,
+}
+
+pub async fn list_mutation_report_payloads(
+    connection: &mut crate::ReadConnection<'_>,
+    job_ids: &[crate::types::JobId],
+) -> Result<Vec<MutationReportPayloadRow>, crate::Error> {
+    if job_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(job_ids.len() <= usize::from(MUTATION_REPORT_JOBS_BATCH_MAX));
+    let mut rows = Vec::new();
+    for chunk in job_ids.chunks(MUTATION_REPORT_CHUNK_JOBS) {
+        let mut batch: Vec<MutationReportPayloadRow> = crate::schema::job_artifacts::table
+            .inner_join(crate::schema::job_artifact_payloads::table)
+            .filter(crate::schema::job_artifacts::job_id.eq_any(chunk))
+            .filter(
+                crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::MutationReport),
+            )
+            .order((
+                crate::schema::job_artifacts::job_id.asc(),
+                crate::schema::job_artifacts::id.asc(),
+            ))
+            .select(MutationReportPayloadRow::as_select())
+            .load_up_to(connection, MUTATION_REPORTS_PER_CHUNK_MAX_NZ)
+            .await?;
+        rows.append(&mut batch);
+    }
+    Ok(rows)
 }
 
 pub async fn mutation_report_payload(
