@@ -5008,6 +5008,7 @@ fn transitive_dependents<'a>(
     dependents
 }
 
+#[cfg(feature = "testing")]
 pub async fn rerun_job(
     connection: &mut crate::WriteConnection<'_>,
     job_id: crate::types::JobId,
