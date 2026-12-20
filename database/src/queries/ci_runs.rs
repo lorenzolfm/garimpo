@@ -327,6 +327,7 @@ pub enum JobLifecycle {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
     Skipped {
+        reason: SkipReason,
         finished_at: time::OffsetDateTime,
     },
     Cancelled {
@@ -371,6 +372,26 @@ pub enum JobLifecycle {
         finished_at: time::OffsetDateTime,
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    Condition,
+    Paths,
+}
+
+impl SkipReason {
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Condition => "The step condition did not match.",
+            Self::Paths => "No changed file matches when.paths.",
+        }
+    }
+
+    pub(super) fn of(kind: crate::types::JobKind, spec_json: &serde_json::Value) -> Self {
+        if is_path_skip(kind, spec_json) { Self::Paths } else { Self::Condition }
+    }
 }
 
 impl JobLifecycle {
@@ -445,7 +466,7 @@ impl JobRecord {
     #[must_use]
     pub fn is_allowed_failure(&self) -> bool {
         self.lifecycle.state().is_step_failure()
-            && is_ci_toml_step(self.kind, &self.spec_json)
+            && is_ci_toml_step(self.kind, self.spec_json.as_value())
             && self.spec_json.as_value().get("allow_failure")
                 == Some(&serde_json::Value::Bool(true))
     }
@@ -727,7 +748,10 @@ impl JobRecord {
                     if leased_by.is_some() || summary_markdown.is_some() {
                         return Err(corrupt(format!("skipped job {} has worker output", *id)));
                     }
-                    JobLifecycle::Skipped { finished_at }
+                    JobLifecycle::Skipped {
+                        reason: SkipReason::of(kind, spec_json.as_value()),
+                        finished_at,
+                    }
                 } else {
                     JobLifecycle::Cancelled { leased_by, started_at, finished_at, summary_markdown }
                 }
@@ -867,6 +891,8 @@ enum VisitState {
 }
 
 const RESERVED_AGGREGATE_JOB_NAME: &str = "all";
+const SKIP_REASON_KEY: &str = "skip_reason";
+const SKIP_REASON_PATHS: &str = "paths";
 
 fn validate_dag(
     existing: &[(crate::types::JobName, crate::types::ci::JobDependencies)],
@@ -945,15 +971,15 @@ async fn notify_run_changed(
     crate::listen::notify(connection, crate::listen::Channel::Watch, &payload).await
 }
 
-async fn insert_queued_jobs(
+async fn insert_jobs(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
     specs: &[NewJobSpec],
 ) -> Result<Vec<JobRecord>, crate::Error> {
-    assert!(!specs.is_empty(), "insert_queued_jobs requires at least one job");
+    assert!(!specs.is_empty(), "insert_jobs requires at least one job");
     assert!(
         specs.len() <= usize::from(RUN_JOBS_MAX),
-        "insert_queued_jobs exceeded RUN_JOBS_MAX: {}",
+        "insert_jobs exceeded RUN_JOBS_MAX: {}",
         specs.len(),
     );
     let now = connection.now();
@@ -966,6 +992,11 @@ async fn insert_queued_jobs(
         .iter()
         .map(|job| {
             let job_public_id = crate::types::Uuidv7::new(now);
+            let (state, condition_skipped, finished_at) = if job.is_path_skip() {
+                (crate::types::JobState::Cancelled, Some(crate::types::Tautology), Some(now.get()))
+            } else {
+                (crate::types::JobState::Queued, None, None)
+            };
             (
                 crate::schema::jobs::public_id.eq(job_public_id),
                 crate::schema::jobs::run_id.eq(run_id),
@@ -976,7 +1007,8 @@ async fn insert_queued_jobs(
                 crate::schema::jobs::required_arch.eq(job.required_arch),
                 crate::schema::jobs::required_labels.eq(&job.required_labels),
                 crate::schema::jobs::spec_json.eq(&job.spec_json),
-                crate::schema::jobs::state.eq(crate::types::JobState::Queued),
+                crate::schema::jobs::state.eq(state),
+                crate::schema::jobs::condition_skipped.eq(condition_skipped),
                 crate::schema::jobs::attempt.eq(zero_attempt),
                 crate::schema::jobs::max_attempts.eq(job.max_attempts),
                 crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
@@ -989,7 +1021,7 @@ async fn insert_queued_jobs(
                 crate::schema::jobs::created_at.eq(now),
                 crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::finished_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::finished_at.eq(finished_at),
                 crate::schema::jobs::updated_at.eq(now),
             )
         })
@@ -1185,7 +1217,7 @@ async fn insert_run(
     {
         return Ok(CreateRunOutcome::InvalidTriggerRef);
     }
-    if !validate_dag(&[], &input.jobs) {
+    if input.jobs.iter().any(NewJobSpec::is_path_skip) || !validate_dag(&[], &input.jobs) {
         return Ok(CreateRunOutcome::InvalidDag);
     }
     let project_state: Option<ProjectRunEligibilityRow> = crate::schema::projects::table
@@ -1239,7 +1271,7 @@ async fn insert_run(
     let run = RunRecord::from_row(run_row)?;
     assert_eq!(run.project_id, input.project_id);
     assert_eq!(run.head_sha, input.head_sha);
-    let jobs = insert_queued_jobs(connection, run.id, &input.jobs).await?;
+    let jobs = insert_jobs(connection, run.id, &input.jobs).await?;
     notify_run_changed(connection, run.id).await?;
     Ok(CreateRunOutcome::Created(Box::new(RunWithJobs { run, jobs })))
 }
@@ -2679,7 +2711,7 @@ pub async fn report_eval_jobs(
     if !validate_dag(&existing_pairs, new_jobs) {
         return Ok(ReportEvalJobsOutcome::InvalidDag);
     }
-    let inserted = insert_queued_jobs(connection, eval_row.run_id, new_jobs).await?;
+    let inserted = insert_jobs(connection, eval_row.run_id, new_jobs).await?;
     let run = bump_run_version_locked(connection, &run_row).await?;
     Ok(ReportEvalJobsOutcome::Inserted { jobs: inserted, run: Box::new(run) })
 }
@@ -2748,9 +2780,15 @@ pub enum CompleteJobOutcome {
 const DEFAULT_INFRA_FAILURE_SUMMARY: &str =
     "Infrastructure failure: worker could not complete job.";
 
-fn is_ci_toml_step(kind: crate::types::JobKind, spec_json: &crate::types::ci::JobSpecJson) -> bool {
+fn is_ci_toml_step(kind: crate::types::JobKind, spec_json: &serde_json::Value) -> bool {
     kind == crate::types::JobKind::Step
-        && spec_json.as_value().get("ci_toml_step").and_then(serde_json::Value::as_str).is_some()
+        && spec_json.get("ci_toml_step").and_then(serde_json::Value::as_str).is_some()
+}
+
+fn is_path_skip(kind: crate::types::JobKind, spec_json: &serde_json::Value) -> bool {
+    is_ci_toml_step(kind, spec_json)
+        && spec_json.get(SKIP_REASON_KEY).and_then(serde_json::Value::as_str)
+            == Some(SKIP_REASON_PATHS)
 }
 
 fn says_whether_the_check_passed(state: crate::types::JobState) -> bool {
@@ -2855,7 +2893,7 @@ async fn try_requeue_job(
     assert_eq!(run_row.state, crate::types::RunState::Running);
     assert!(*job.attempt > 0);
     assert!(*job.attempt < job.max_attempts.get());
-    assert!(infrastructure || is_ci_toml_step(job.kind, &job.spec_json));
+    assert!(infrastructure || is_ci_toml_step(job.kind, job.spec_json.as_value()));
     assert_eq!(job.lifecycle.state(), crate::types::JobState::Queued);
     if let JobCompletion::Failed { summary_markdown, .. } = completion {
         let finished = FinishedAttempt {
@@ -3843,14 +3881,18 @@ impl<'a> RerunPlan<'a> {
 
     fn visit(&mut self, row: &'a JobRow) -> Result<DependencyDecision, crate::Error> {
         assert_eq!(row.run_id, self.locked.run.id);
-        let policy = if is_ci_toml_step(row.kind, &row.spec_json) {
+        let policy = if is_ci_toml_step(row.kind, row.spec_json.as_value()) {
             StepPolicy::parse(&row.spec_json).map_err(|error| {
                 crate::Error::Query(diesel::result::Error::DeserializationError(error.into()))
             })?
         } else {
             StepPolicy::default()
         };
-        let decision = policy.when.decide(&row.depends_on, &self.states);
+        let decision = if is_path_skip(row.kind, row.spec_json.as_value()) {
+            DependencyDecision::Skip
+        } else {
+            policy.when.decide(&row.depends_on, &self.states)
+        };
         let previous = self
             .states
             .insert(row.name.as_str(), policy.outcome(row.state, row.condition_skipped.is_some()));
@@ -4043,7 +4085,7 @@ pub async fn rerun_run(
             return Ok(RerunRunOutcome::RunActive);
         }
         let decision = plan.visit(row)?;
-        if mode == RerunRunMode::All
+        if (mode == RerunRunMode::All && !is_path_skip(row.kind, row.spec_json.as_value()))
             || decision == DependencyDecision::Wait
             || (row.state.ended_without_success() && decision == DependencyDecision::Run)
         {
@@ -4095,7 +4137,9 @@ pub async fn rerun_job(
     let Some(target) = locked.rows.iter().find(|row| row.id == job_id) else {
         return Ok(RerunJobOutcome::NotFound);
     };
-    if !target.state.ended_without_success() {
+    if !target.state.ended_without_success()
+        || is_path_skip(target.kind, target.spec_json.as_value())
+    {
         return Ok(RerunJobOutcome::NotRerunnable);
     }
     let Some(ordered) = ordered_jobs(&locked.rows) else {
@@ -4200,9 +4244,22 @@ impl TryFrom<crate::types::ci::JobSpecJson> for StepPolicy {
 }
 
 impl NewJobSpec {
+    fn is_path_skip(&self) -> bool {
+        is_path_skip(self.kind, self.spec_json.as_value())
+    }
+
     #[must_use]
     pub fn valid_step_policy(&self) -> bool {
         let spec = self.spec_json.as_value();
+        if spec.get(SKIP_REASON_KEY).is_some() {
+            return self.is_path_skip()
+                && self.depends_on.as_slice().is_empty()
+                && *spec
+                    == serde_json::json!({
+                        "ci_toml_step": self.name.as_str(),
+                        SKIP_REASON_KEY: SKIP_REASON_PATHS,
+                    });
+        }
         if spec.get("allow_failure").is_none() && spec.get("when_status").is_none() {
             return true;
         }
