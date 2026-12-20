@@ -348,9 +348,25 @@ pub async fn lease_job(
         .unwrap_or_else(|| unreachable!());
     let assignment = pool
         .write(async move |connection| {
-            let leased =
-                database::queries::ci_runs::lease_next_job(connection, worker_id, lease_ttl)
-                    .await?;
+            let (leased, replaced) = database::queries::ci_runs::lease_with_replacements(
+                connection, worker_id, lease_ttl,
+            )
+            .await?;
+            for step in replaced {
+                let reports: Vec<_> = std::iter::once(step.job_id)
+                    .chain(step.cascaded.iter().map(|job| job.job_id))
+                    .map(|id| (id, crate::github::CheckRunStage::Completed))
+                    .collect();
+                crate::github::enqueue_check_run_reports(connection, &reports).await?;
+                let stage = if step.run.lifecycle.is_terminal() {
+                    crate::notifications::enqueue_run_notifications(connection, step.run.id)
+                        .await?;
+                    crate::github::CheckRunStage::Completed
+                } else {
+                    crate::github::CheckRunStage::InProgress
+                };
+                crate::github::enqueue_run_check_run_report(connection, step.run.id, stage).await?;
+            }
             let outcome = match leased {
                 database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => {
                     let has_check_run = leased.run.github_check_run_id.is_some();

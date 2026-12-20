@@ -171,6 +171,7 @@ export function jobView(job: Job): JobView {
     maxAttempts: job.maxAttempts,
     workerId: job.workerId === undefined ? null : job.workerId.toString(),
     exitCode: job.exitCode ?? null,
+    replacedByRunId: job.replacedByRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
     leaseExpiresAt: iso(job.leaseExpiresAt),
     createdAt: iso(job.createdAt),

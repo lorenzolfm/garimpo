@@ -39,6 +39,7 @@ export type JobView = {
   workerId: string | null;
   exitCode: number | null;
   summary: string | null;
+  replacedByRunId?: string;
   leaseExpiresAt: string | null;
   createdAt: string | null;
   updatedAt: string | null;

@@ -89,6 +89,7 @@ fn sample_job(
         started_at: Some(ts(1_766_000_010)),
         finished_at: exit_code.map(|_| ts(1_766_000_090)),
         updated_at: Some(ts(1_766_000_090)),
+        replaced_by_run_id: None,
         public_id: Some("job_public_1".to_owned()),
     }
 }

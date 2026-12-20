@@ -1939,7 +1939,7 @@ pub(crate) async fn execute(
                                     .map(database::types::WorkerName::into_string),
                                 exit_code: item.job.exit_code,
                                 summary_markdown: skipped
-                                    .map(|reason| reason.describe().to_owned())
+                                    .map(database::queries::ci_runs::SkipReason::describe)
                                     .or_else(|| {
                                         item.job
                                             .summary_markdown

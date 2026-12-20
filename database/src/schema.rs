@@ -1240,6 +1240,7 @@ diesel::table! {
         first_log_seq -> Nullable<NonNegativeBigint>,
         condition_skipped -> Nullable<Tautology>,
         aged_lease_priority -> Nullable<RunPriority>,
+        replaced_by_run_id -> Nullable<Int8>,
     }
 }
 
@@ -1999,7 +2000,6 @@ diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_attempt_outcomes -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(job_test_reports -> jobs (job_id));
-diesel::joinable!(jobs -> runs (run_id));
 diesel::joinable!(jobs -> targets (target_id));
 diesel::joinable!(jobs -> workers (worker_id));
 diesel::joinable!(mcp_observability_actions -> admin_logs (admin_log_id));

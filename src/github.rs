@@ -1380,7 +1380,10 @@ async fn report_job_check_run_inner(
                 );
                 return Ok(());
             };
-            let (title, summary) = features::github::check_run_output_header(check_context);
+            let (title, summary) = features::github::check_run_output_header(
+                github.details_base_url().as_str(),
+                check_context,
+            );
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::InProgress { started_at: *started_at },
@@ -1413,7 +1416,10 @@ async fn report_job_check_run_inner(
             )
             .unwrap_or_else(|| unreachable!("terminal job lifecycle always has a conclusion"));
             let raw_state = RawCheckRunState::Completed { started_at, finished_at, conclusion };
-            let (title, summary) = features::github::check_run_output_header(check_context);
+            let (title, summary) = features::github::check_run_output_header(
+                github.details_base_url().as_str(),
+                check_context,
+            );
             let tail = log_tail.unwrap_or(database::queries::ci_runs::LogTail {
                 bytes: Vec::new(),
                 truncated: false,
@@ -1581,7 +1587,10 @@ async fn report_run_check_run_inner(
             if check_context.run.lifecycle != database::queries::ci_runs::RunLifecycle::Pending {
                 return Ok(());
             }
-            let (title, summary, _) = features::github::run_check_run_output(check_context);
+            let (title, summary, _) = features::github::run_check_run_output(
+                github.details_base_url().as_str(),
+                check_context,
+            );
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::Queued { created_at: check_context.run.created_at },
@@ -1630,7 +1639,10 @@ async fn report_run_check_run_inner(
                 );
                 return Ok(());
             };
-            let (title, summary, text) = features::github::run_check_run_output(check_context);
+            let (title, summary, text) = features::github::run_check_run_output(
+                github.details_base_url().as_str(),
+                check_context,
+            );
             let check_state =
                 check_run_state_for_mode(mode, RawCheckRunState::InProgress { started_at });
             assert_shadow_check_state(mode, &check_state);
@@ -1681,7 +1693,10 @@ async fn report_run_check_run_inner(
                 );
                 return Ok(());
             };
-            let (title, summary, text) = features::github::run_check_run_output(check_context);
+            let (title, summary, text) = features::github::run_check_run_output(
+                github.details_base_url().as_str(),
+                check_context,
+            );
             let check_state = check_run_state_for_mode(
                 mode,
                 RawCheckRunState::Completed { started_at, finished_at, conclusion },
