@@ -8,6 +8,7 @@ pub const DEFAULT_SAFE_PATH: &str = "/run/current-system/sw/bin:/usr/local/bin:/
 
 const MIN_DERIVED_PATTERN_LEN: usize = 6;
 const MIN_MULTILINE_LINE_LEN: usize = 4;
+const DFA_PATTERN_BYTES_MAX: usize = 64 * 1024;
 
 const _: () = assert!(CHECK_RUN_MAX_BYTES == 65_535);
 const _: () = assert!(MIN_DERIVED_PATTERN_LEN >= MIN_MULTILINE_LINE_LEN);
@@ -217,9 +218,15 @@ impl SecretMasker {
             )?;
         let pattern_list: Vec<Vec<u8>> = patterns.into_iter().collect();
         let prefix_filter = PrefixFilter::from_patterns(&pattern_list);
+        let pattern_bytes: usize = pattern_list.iter().map(Vec::len).sum();
+        let kind = if pattern_bytes <= DFA_PATTERN_BYTES_MAX {
+            aho_corasick::AhoCorasickKind::DFA
+        } else {
+            aho_corasick::AhoCorasickKind::ContiguousNFA
+        };
         let automaton = aho_corasick::AhoCorasickBuilder::new()
             .match_kind(aho_corasick::MatchKind::LeftmostLongest)
-            .kind(Some(aho_corasick::AhoCorasickKind::DFA))
+            .kind(Some(kind))
             .build(&pattern_list)
             .or_else(|_| {
                 aho_corasick::AhoCorasickBuilder::new()
@@ -288,6 +295,15 @@ fn collect_encoded_variants(value: &str, patterns: &mut std::collections::BTreeS
     patterns.insert(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes).into_bytes());
 }
 
+fn collect_xml_escaped(value: &str, patterns: &mut std::collections::BTreeSet<Vec<u8>>) {
+    let text = value.replace('&', "&amp;").replace('<', "&lt;");
+    let text_gt = text.replace('>', "&gt;");
+    let attribute = text_gt.replace('"', "&quot;");
+    let every = attribute.replace('\'', "&apos;");
+    let numeric = text_gt.replace('"', "&#34;").replace('\'', "&#39;");
+    patterns.extend([text, text_gt, attribute, every, numeric].map(String::into_bytes));
+}
+
 fn collect_secret_patterns(raw: &str, patterns: &mut std::collections::BTreeSet<Vec<u8>>) {
     if raw.is_empty() {
         return;
@@ -297,6 +313,7 @@ fn collect_secret_patterns(raw: &str, patterns: &mut std::collections::BTreeSet<
     let trimmed = raw.trim();
     if !trimmed.is_empty() {
         patterns.insert(trimmed.as_bytes().to_vec());
+        collect_xml_escaped(trimmed, patterns);
     }
 
     if raw.contains('\n') {
@@ -304,6 +321,7 @@ fn collect_secret_patterns(raw: &str, patterns: &mut std::collections::BTreeSet<
             let line = line.trim();
             if line.len() >= MIN_MULTILINE_LINE_LEN {
                 patterns.insert(line.as_bytes().to_vec());
+                collect_xml_escaped(line, patterns);
             }
         }
     }
@@ -1315,5 +1333,44 @@ mod tests {
         )
         .unwrap();
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn masks_xml_escaped_lines_of_a_multiline_secret() {
+        let secret = crate::secrets::SecretValue::new(
+            "{\n  \"id\": \"fake&<key>'01\",\n  \"token\": \"fake-token-02\"\n}",
+        );
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+        for escaped in [
+            r#""id": "fake&amp;&lt;key>'01","#,
+            r#""id": "fake&amp;&lt;key&gt;'01","#,
+            "&quot;id&quot;: &quot;fake&amp;&lt;key&gt;'01&quot;,",
+            "&quot;id&quot;: &quot;fake&amp;&lt;key&gt;&apos;01&quot;,",
+            "&#34;id&#34;: &#34;fake&amp;&lt;key&gt;&#39;01&#34;,",
+            "&quot;token&quot;: &quot;fake-token-02&quot;",
+        ] {
+            let report = format!("<failure>got {escaped} here</failure>");
+            assert_eq!(masker.mask_str(&report), "<failure>got [REDACTED] here</failure>");
+        }
+    }
+
+    #[test]
+    fn masks_the_largest_secret_in_bounded_memory() {
+        let mut value = String::new();
+        for index in 0_u32.. {
+            let line = format!("{index}: \"k<&>\" 'abcdefghijklmnopqrstuvwxyz'\n");
+            if value.len() + line.len() > 65_536 {
+                break;
+            }
+            value.push_str(&line);
+        }
+        let secret = crate::secrets::SecretValue::new(value);
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+        let crate::secrets::MaskerEngine::Active { automaton, .. } = &masker.engine else {
+            unreachable!("the secret is not empty");
+        };
+        assert!(automaton.memory_usage() < 64 * 1024 * 1024, "{}", automaton.memory_usage());
+        let log = format!("before {} after", secret.expose());
+        assert_eq!(masker.mask_str(&log), "before [REDACTED] after");
     }
 }

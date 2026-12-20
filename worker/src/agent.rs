@@ -320,6 +320,7 @@ pub struct Context {
     pub draining: std::sync::atomic::AtomicBool,
     pub active_jobs: std::sync::atomic::AtomicU32,
     pub slots: std::sync::Arc<crate::slots::SlotPool>,
+    pub local_work: crate::local_work::LocalWork,
 }
 
 impl Context {
@@ -756,7 +757,13 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) {
         let Some(mut permit) = context.slots.wait_for_lease_permit(&context.shutdown).await else {
             break;
         };
+        let turn = tokio::select! {
+            biased;
+            () = context.shutdown.cancelled() => break,
+            turn = context.local_work.share() => turn,
+        };
         if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
+            drop(turn);
             drop(permit);
             pause(&context, context.poll_every).await;
             continue;
@@ -773,15 +780,18 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) {
                     permit.into_ci();
                 }
                 context.active_jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                crate::job::run(&context, assignment).await;
+                crate::job::run(&context, assignment, turn).await;
+                context.local_work.reap_if_idle();
                 context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 drop(permit);
             },
             Ok(None) => {
+                drop(turn);
                 drop(permit);
                 pause(&context, context.poll_every).await;
             },
             Err(status) => {
+                drop(turn);
                 drop(permit);
                 tracing::warn!(slot, %status, "leasing a job failed; trying again");
                 pause(&context, RETRY_AFTER).await;
@@ -824,6 +834,7 @@ pub async fn serve_with_runtime(
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), Error> {
     assert!(!poll_every.is_zero(), "worker poll_every must be positive");
+    let local_work = crate::local_work::LocalWork::contain();
     let host = crate::HostInfo::detect().map_err(Error::Detect)?;
     let jobs_dir = prepare_state_dir(&options.state_dir)?;
     let nix = has_tool(&options.nix_binary, NIX_PROBE_FLAG, "nix", &jobs_dir).await
@@ -902,6 +913,7 @@ pub async fn serve_with_runtime(
         shutdown,
         active_jobs: std::sync::atomic::AtomicU32::new(0),
         slots: slots_pool,
+        local_work,
         options,
     });
     loop {

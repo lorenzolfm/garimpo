@@ -156,6 +156,16 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
         .await
         .unwrap();
 
+    control
+        .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
+            project_id: project.id,
+            name: "UNDECLARED_TOKEN".to_owned(),
+            branch_pattern: "refs/heads/main".to_owned(),
+            plaintext_value: b"must-stay-on-the-server".to_vec(),
+        })
+        .await
+        .unwrap();
+
     let Err(pr_secret_err) = control
         .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
             project_id: project.id,
@@ -208,14 +218,14 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             jobs: vec![crate::proto::NewJobInput {
                 name: "nix-eval".to_owned(),
                 kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
                 }),
                 depends_on: Vec::new(),
                 required_arch: Some(crate::proto::WorkerArchInput {
                     arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                 }),
                 required_labels: vec!["nix".to_owned()],
-                spec_json: "{}".to_owned(),
+                spec_json: r#"{"ci_toml_step":"nix-eval","secrets":["DEPLOY_TOKEN"]}"#.to_owned(),
                 max_attempts: Some(2),
             }],
         })
@@ -357,14 +367,14 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
             jobs: vec![crate::proto::NewJobInput {
                 name: "nix-eval".to_owned(),
                 kind: Some(crate::proto::JobKindInput {
-                    kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
                 }),
                 depends_on: Vec::new(),
                 required_arch: Some(crate::proto::WorkerArchInput {
                     arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
                 }),
                 required_labels: vec!["nix".to_owned()],
-                spec_json: "{}".to_owned(),
+                spec_json: r#"{"ci_toml_step":"nix-eval","secrets":["DEPLOY_TOKEN"]}"#.to_owned(),
                 max_attempts: Some(1),
             }],
         })
@@ -475,6 +485,41 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle_and_gate_pr_secr
     assert_eq!(suite.last.as_ref().unwrap().name, "lib other");
     assert_eq!(suite.last.as_ref().unwrap().alone_ms, None);
     assert_eq!(report.junit.unwrap().passed, 1);
+
+    control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                crate::proto::PushTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "d".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "lint".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: r#"{"ci_toml_step":"lint"}"#.to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap();
+    let lint_assignment = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    assert_eq!(lint_assignment.job.unwrap().name, "lint");
+    assert!(lint_assignment.secrets.is_empty(), "a step that lists no secrets gets none");
 
     control
         .revoke_worker(crate::proto::RevokeWorkerRequest { worker_id: worker.id })

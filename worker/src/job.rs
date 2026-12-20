@@ -2372,6 +2372,7 @@ async fn execute_batch(
     run: &crate::proto::Run,
     project: &crate::proto::Project,
     scratch: &std::path::Path,
+    turn: &mut crate::local_work::Turn,
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
@@ -2587,6 +2588,9 @@ async fn execute_batch(
             stopper.tighten_deadline(started + budget);
         }
     }
+    if matches!(batch.runner, crate::batch::BatchRunner::Kubernetes(_)) {
+        turn.leave();
+    }
     let report =
         batch.runner.execute_leased(&spec, &batch.data_dir, batch.schedule, logs, stopper).await;
     if let Some(staged_src) = staged_src_to_clean
@@ -2738,11 +2742,13 @@ struct RawStepJobSpec {
     ci_toml_step: Option<String>,
     #[serde(default)]
     command: Option<Vec<String>>,
+    #[serde(default)]
+    secrets: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StepJobTarget {
-    CiTomlStep(crate::config::StepName),
+    CiTomlStep { name: crate::config::StepName, secrets: Vec<crate::config::SecretName> },
     Command(Vec<String>),
     DefaultCommand,
 }
@@ -2755,6 +2761,9 @@ impl StepJobTarget {
             serde_json::from_str(spec_json)
                 .map_err(|error| format!("Invalid step spec_json: {error}."))?
         };
+        if raw.ci_toml_step.is_none() && !raw.secrets.is_empty() {
+            return Err("Step spec_json `secrets` needs `ci_toml_step`.".to_owned());
+        }
         match (raw.ci_toml_step, raw.command) {
             (Some(_), Some(_)) => {
                 Err("Step spec_json cannot specify both `ci_toml_step` and `command`.".to_owned())
@@ -2762,7 +2771,13 @@ impl StepJobTarget {
             (Some(step_name), None) => {
                 let parsed = crate::config::StepName::parse(&step_name)
                     .map_err(|error| format!("Invalid ci_toml_step in spec_json: {error}."))?;
-                Ok(Self::CiTomlStep(parsed))
+                let secrets = raw
+                    .secrets
+                    .iter()
+                    .map(|name| crate::config::SecretName::parse(name))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| format!("Invalid secrets in spec_json: {error}."))?;
+                Ok(Self::CiTomlStep { name: parsed, secrets })
             },
             (None, Some(argv)) => {
                 if argv.is_empty() || argv.len() > crate::options::COMMAND_ARGS_MAX {
@@ -3106,6 +3121,10 @@ fn plan_eval_jobs(
 
         if step.allow_failure {
             spec.insert("allow_failure".to_owned(), serde_json::Value::Bool(true));
+        }
+        if !step.secrets.is_empty() {
+            let names = step.secrets.iter().map(|name| name.as_str().into()).collect();
+            spec.insert("secrets".to_owned(), serde_json::Value::Array(names));
         }
         if step.when.status != crate::config::StepWhenStatus::OnSuccess {
             spec.insert(
@@ -4193,19 +4212,99 @@ async fn finish_step_artifacts(
     if step_succeeded { upload_ending } else { ending }
 }
 
+fn resolve_step_secrets(
+    step_name: &crate::config::StepName,
+    names: &[crate::config::SecretName],
+    run: &crate::proto::Run,
+    sent: &[crate::proto::ResolvedSecret],
+) -> Result<Vec<(crate::config::SecretName, crate::secrets::SecretValue)>, String> {
+    let trusted = run.pr_number.is_none()
+        && match run.trigger_event() {
+            crate::proto::RunTriggerEvent::Push
+            | crate::proto::RunTriggerEvent::Manual
+            | crate::proto::RunTriggerEvent::Schedule
+            | crate::proto::RunTriggerEvent::Idle => true,
+            crate::proto::RunTriggerEvent::PullRequest
+            | crate::proto::RunTriggerEvent::Unspecified => false,
+        };
+    names
+        .iter()
+        .map(|name| {
+            if !trusted {
+                return Err(format!(
+                    "Step `{step_name}` needs secret `{name}`, which a pull request run never gets."
+                ));
+            }
+            let Some(secret) = sent.iter().find(|secret| secret.name == name.as_str()) else {
+                return Err(format!(
+                    "Step `{step_name}` needs secret `{name}`, which the project does not have for \
+                     `{}`.",
+                    run.ref_name
+                ));
+            };
+            match std::str::from_utf8(&secret.value) {
+                Ok(value) if !value.contains('\0') => {
+                    Ok((name.clone(), crate::secrets::SecretValue::new(value)))
+                },
+                _ => Err(format!(
+                    "Step `{step_name}` needs secret `{name}`, whose value is not text that an \
+                     environment variable can hold."
+                )),
+            }
+        })
+        .collect()
+}
+
+async fn check_out_alone(
+    context: &crate::agent::Context,
+    run: &crate::proto::Run,
+    project: &crate::proto::Project,
+    base_sha: Option<&str>,
+    scratch: &std::path::Path,
+    source: &std::path::Path,
+    env: &[(String, String)],
+    turn: &mut crate::local_work::Turn,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+) -> Result<(), Ending> {
+    logs.system("a step with secrets runs alone; waiting for this worker's other jobs to end")
+        .await;
+    tokio::select! {
+        biased;
+        cause = stopper.wait_past_deadline() => {
+            return Err(stopped(cause, context.options.job_timeout));
+        },
+        alone = turn.go_alone() => alone.map_err(|error| {
+            infra_failed(format!("Could not keep the step's secrets from other jobs: {error}."))
+        })?,
+    }
+    stopper.extend_deadline(tokio::time::Instant::now() + context.options.job_timeout);
+    remove_scratch(scratch.to_path_buf()).await;
+    prepare_scratch(scratch)?;
+    let shared = run_checkout(context, run, project, base_sha, source, env, None);
+    let private = Checkout {
+        url: shared.mirror.dir.to_string_lossy().into_owned(),
+        mirror: MirrorCheckout { dir: scratch.join("mirror.git"), lock: std::sync::Arc::default() },
+        ..shared
+    };
+    check_out(&private, logs, stopper, context.options.job_timeout).await.map_or(Ok(()), Err)
+}
+
 async fn execute_step(
     context: &crate::agent::Context,
     runtime_env: &crate::secrets::WorkerRuntimeEnv,
-    lease_id: i64,
+    assignment: &crate::proto::LeasedJobAssignment,
     clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
     run: &crate::proto::Run,
     project: &crate::proto::Project,
     scratch: &std::path::Path,
+    turn: &mut crate::local_work::Turn,
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
     let mut stats = ExecutionStats::default();
+    let lease_id = assignment.lease_id;
     let target = match StepJobTarget::parse(&job.spec_json) {
         Ok(target) => target,
         Err(reason) => return (failed(None, reason), stats),
@@ -4219,6 +4318,24 @@ async fn execute_step(
             return (failed(None, format!("`{base}` is not a valid base commit SHA.")), stats);
         },
         None => None,
+    };
+    let secrets = match &target {
+        StepJobTarget::CiTomlStep { name, secrets } => {
+            match resolve_step_secrets(name, secrets, run, &assignment.secrets) {
+                Ok(resolved) => resolved,
+                Err(reason) => return (failed(None, reason), stats),
+            }
+        },
+        StepJobTarget::Command(_) | StepJobTarget::DefaultCommand => Vec::new(),
+    };
+    let cache_dir = if secrets.is_empty() {
+        context.options.state_dir.join(crate::agent::CACHE_DIR)
+    } else {
+        match crate::secrets::SecretMasker::from_secrets(secrets.iter().map(|(_, value)| value)) {
+            Ok(masker) => logs.mask_with(std::sync::Arc::new(masker)),
+            Err(error) => return (failed(None, format!("{error}.")), stats),
+        }
+        scratch.join("cache")
     };
     if let Err(ending) = prepare_scratch(scratch) {
         return (ending, stats);
@@ -4242,9 +4359,17 @@ async fn execute_step(
     if let Some(ending) = fetched {
         return (ending, stats);
     }
+    if !secrets.is_empty()
+        && let Err(ending) = check_out_alone(
+            context, run, project, base_sha, scratch, &source, &base_env, turn, logs, stopper,
+        )
+        .await
+    {
+        return (ending, stats);
+    }
 
     let flake = if run.root_flake_has_x86_64_linux_checks.is_some()
-        || matches!(target, StepJobTarget::CiTomlStep(_))
+        || matches!(target, StepJobTarget::CiTomlStep { .. })
     {
         FlakeObservation::Unknown
     } else {
@@ -4256,7 +4381,7 @@ async fn execute_step(
     };
     let (argv, step_env, command_label, effective_timeout, artifact_rules, junit_reports) =
         match target {
-            StepJobTarget::CiTomlStep(step_name) => {
+            StepJobTarget::CiTomlStep { name: step_name, secrets: planned_secrets } => {
                 let step_name = step_name.as_str();
                 let host_system = context.host.nix_system();
                 let config = match load_ci_config(&source, project, host_system) {
@@ -4306,13 +4431,13 @@ async fn execute_step(
                         stats,
                     );
                 }
-                if !step_cfg.secrets.is_empty() {
+                if step_cfg.secrets != planned_secrets {
                     return (
                         failed(
                             None,
                             format!(
-                                "Step `{step_name}` requests secrets, which garimpo-worker does \
-                                 not provide to steps."
+                                "Step `{step_name}` names other secrets in ci.toml than this run \
+                                 was planned with. Start a new run."
                             ),
                         ),
                         stats,
@@ -4339,6 +4464,7 @@ async fn execute_step(
 
                 let mut forwarded_env_keys: Vec<String> =
                     step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
+                forwarded_env_keys.extend(secrets.iter().map(|(name, _)| name.as_str().to_owned()));
                 if base_sha.is_some() {
                     forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
                 }
@@ -4352,20 +4478,22 @@ async fn execute_step(
                     &forwarded_env_keys,
                 );
                 let include_nix_vars = !is_container;
+                let step_secrets: Vec<_> =
+                    secrets.iter().map(|(name, value)| (name.clone(), value)).collect();
                 let mut scrubbed = crate::secrets::ScrubbedEnv::build(
                     &step_exec.runtime_env,
                     &scratch.join("home"),
                     &scratch.join("tmp"),
                     &step_cfg.env,
-                    &[],
+                    &step_secrets,
                     include_nix_vars,
                 );
                 if matches!(step_cfg.sandbox, crate::config::SandboxMode::ReadOnly) {
                     scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
                 }
                 if !is_container {
-                    let cache = context.options.state_dir.join(crate::agent::CACHE_DIR);
-                    scrubbed.set_worker_var("XDG_CACHE_HOME", cache.to_string_lossy().into_owned());
+                    scrubbed
+                        .set_worker_var("XDG_CACHE_HOME", cache_dir.to_string_lossy().into_owned());
                 }
                 if let Some(base) = base_sha {
                     scrubbed.set_worker_var(BASE_SHA_ENV_KEY, base.to_owned());
@@ -4445,7 +4573,7 @@ async fn execute_step(
         env: &step_env,
         stdout: crate::upload::Stream::Stdout,
         stderr: crate::upload::Stream::Stderr,
-        masker: &std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
+        masker: &logs.masker(),
     };
     let end = crate::process::run(&step, logs, stopper).await;
     let build_elapsed = started.elapsed();
@@ -4515,7 +4643,9 @@ async fn execute_step(
     ) {
         stats.flake = flake;
     }
-    stats.executed = Some(ExecutedCommand { argv, cwd: source, env: step_env });
+    let mut env = step_env;
+    env.retain(|(key, _)| !secrets.iter().any(|(name, _)| name.as_str() == key));
+    stats.executed = Some(ExecutedCommand { argv, cwd: source, env });
     (ending, stats)
 }
 
@@ -4565,7 +4695,13 @@ async fn upload_step_junit_reports(
     for warning in &collection.warnings {
         logs.system(&format!("junit: {warning}")).await;
     }
+    let masker = logs.masker();
     for file in &collection.files {
+        let bytes = masker.mask_bytes(&file.bytes);
+        if bytes.len() > artifacts::junit::JUNIT_XML_BYTES_MAX {
+            logs.system(&format!("junit: `{}` is too large once masked", file.relative_path)).await;
+            continue;
+        }
         let metadata_json = serde_json::json!({
             "source_path": file.relative_path,
         })
@@ -4577,13 +4713,13 @@ async fn upload_step_junit_reports(
                 kind: Some(crate::proto::artifact_kind_input::Kind::JunitReport(())),
             }),
             relative_path: format!("junit/attempt-{}/{}", job.attempt, file.relative_path),
-            size_bytes: u64::try_from(file.bytes.len()).unwrap_or(u64::MAX),
-            sha256: file.sha256.to_vec(),
+            size_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+            sha256: sha2::Sha256::digest(&bytes).to_vec(),
             metadata_json,
             has_payload: true,
         };
         if let Err(error) =
-            upload_job_artifact(&context.client, upload, Some(file.bytes.as_slice())).await
+            upload_job_artifact(&context.client, upload, Some(bytes.as_slice())).await
         {
             logs.system(&format!("junit: failed to upload `{}`: {error}", file.relative_path))
                 .await;
@@ -4761,6 +4897,7 @@ async fn execute(
     clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
     scratch: &std::path::Path,
+    turn: &mut crate::local_work::Turn,
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
@@ -4787,14 +4924,6 @@ async fn execute(
         run.head_sha
     ))
     .await;
-    if !assignment.secrets.is_empty() {
-        logs.system(&format!(
-            "{} project secrets were resolved for this job; garimpo-worker does not hand \
-             secrets to jobs",
-            assignment.secrets.len()
-        ))
-        .await;
-    }
     let mut runtime_env = context.runtime_env.clone();
     runtime_env.nix_config = substituter_config(assignment);
     match crate::proto::JobKind::try_from(job.kind) {
@@ -4831,12 +4960,13 @@ async fn execute(
             execute_step(
                 context,
                 &runtime_env,
-                assignment.lease_id,
+                assignment,
                 clone_token,
                 job,
                 run,
                 project,
                 scratch,
+                turn,
                 logs,
                 stopper,
             )
@@ -4851,6 +4981,7 @@ async fn execute(
                 run,
                 project,
                 scratch,
+                turn,
                 logs,
                 stopper,
             )
@@ -5203,6 +5334,11 @@ async fn observe_flake_checks(
                 () = context.shutdown.cancelled() => return None,
                 acquired = context.flake_probe_permits.acquire() => acquired.ok()?,
             };
+            let turn = tokio::select! {
+                biased;
+                () = context.shutdown.cancelled() => return None,
+                turn = context.local_work.share() => turn,
+            };
             let mirror = context.git_cache_dir.join(format!("{}.git", key.mirror_key.as_str()));
             let probe_home = scratch.join("flake-probe");
             if let Err(error) = tokio::fs::create_dir(&probe_home).await {
@@ -5229,6 +5365,7 @@ async fn observe_flake_checks(
                 &context.options.nix_binary,
             )
             .await;
+            drop(turn);
             drop(permit);
             guard.finish(observed);
             observed.map(crate::agent::FlakeProbeResult::value)
@@ -5283,6 +5420,40 @@ fn resolve_ending_for_shutdown(ending: Ending, shutdown_cancelled: bool) -> Endi
         ) => Ending::Abandon(crate::process::StopCause::Shutdown),
         other => other,
     }
+}
+
+fn mask_ending(ending: Ending, masker: &crate::secrets::SecretMasker) -> Ending {
+    if masker.is_empty() {
+        return ending;
+    }
+    let Ending::Complete(mut outcome) = ending else {
+        return ending;
+    };
+    let summary = match &mut outcome {
+        crate::proto::complete_job_request::Outcome::Succeeded(input) => {
+            &mut input.summary_markdown
+        },
+        crate::proto::complete_job_request::Outcome::Failed(input) => &mut input.summary_markdown,
+        crate::proto::complete_job_request::Outcome::Cancelled(input) => {
+            &mut input.summary_markdown
+        },
+        crate::proto::complete_job_request::Outcome::TimedOut(input) => &mut input.summary_markdown,
+        crate::proto::complete_job_request::Outcome::InfraFailed(input) => {
+            &mut input.summary_markdown
+        },
+        crate::proto::complete_job_request::Outcome::Crashed(input) => &mut input.summary_markdown,
+        crate::proto::complete_job_request::Outcome::Incomplete(input) => {
+            &mut input.summary_markdown
+        },
+    };
+    if let Some(text) = summary {
+        *text = crate::secrets::sanitize_check_run_summary(
+            text,
+            masker,
+            crate::secrets::CHECK_RUN_MAX_BYTES,
+        );
+    }
+    Ending::Complete(outcome)
 }
 
 async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i64) {
@@ -5384,6 +5555,7 @@ fn cache_push_target(assignment: crate::proto::LeasedJobAssignment) -> Option<St
 async fn run_with_backend<B: JobBackend>(
     context: &std::sync::Arc<crate::agent::Context>,
     mut assignment: crate::proto::LeasedJobAssignment,
+    mut turn: crate::local_work::Turn,
     backend: B,
 ) {
     let clone_token = assignment.clone_token.take().map(crate::secrets::SecretValue::new);
@@ -5417,9 +5589,21 @@ async fn run_with_backend<B: JobBackend>(
             tokio::time::Instant::now() + context.options.job_timeout,
             keeper,
         );
-        let (raw_ending, exec_stats) =
-            execute(context, &assignment, clone_token, &job, &scratch, &logs, &mut stopper).await;
-        let ending = resolve_ending_for_shutdown(raw_ending, context.shutdown.is_cancelled());
+        let (raw_ending, exec_stats) = execute(
+            context,
+            &assignment,
+            clone_token,
+            &job,
+            &scratch,
+            &mut turn,
+            &logs,
+            &mut stopper,
+        )
+        .await;
+        let ending = mask_ending(
+            resolve_ending_for_shutdown(raw_ending, context.shutdown.is_cancelled()),
+            &logs.masker(),
+        );
         let upstream_keys =
             crate::cache_push::UpstreamKeys::parse(&assignment.cache_upstream_public_keys);
         let cache_push_name = cache_push_target(assignment);
@@ -5471,6 +5655,14 @@ async fn run_with_backend<B: JobBackend>(
                 );
             }
         }
+        if turn.is_alone() {
+            if let Err(error) = turn.clear().await {
+                tracing::error!(%error, "a step with secrets left processes; stopping the worker");
+                context.shutdown.cancel();
+            }
+            remove_scratch(scratch.clone()).await;
+        }
+        drop(turn);
         drop(logs);
         let logs_wait = if ending == Ending::Abandon(crate::process::StopCause::Shutdown) {
             SHUTDOWN_LOGS_WAIT
@@ -5579,8 +5771,9 @@ async fn run_with_backend<B: JobBackend>(
 pub async fn run(
     context: &std::sync::Arc<crate::agent::Context>,
     assignment: crate::proto::LeasedJobAssignment,
+    turn: crate::local_work::Turn,
 ) {
-    run_with_backend(context, assignment, context.client.clone()).await;
+    run_with_backend(context, assignment, turn, context.client.clone()).await;
 }
 
 #[cfg(test)]
@@ -6741,6 +6934,7 @@ mod tests {
                 crate::agent::FLAKE_PROBE_CONCURRENCY_MAX,
             ),
             flake_probes: crate::agent::FlakeProbeTasks::default(),
+            local_work: crate::local_work::LocalWork::contain(),
             github_token: None,
             shutdown: tokio_util::sync::CancellationToken::new(),
             draining: std::sync::atomic::AtomicBool::new(false),
@@ -6802,6 +6996,7 @@ mod tests {
                 crate::agent::FLAKE_PROBE_CONCURRENCY_MAX,
             ),
             flake_probes: crate::agent::FlakeProbeTasks::default(),
+            local_work: crate::local_work::LocalWork::contain(),
             github_token: None,
             shutdown: tokio_util::sync::CancellationToken::new(),
             draining: std::sync::atomic::AtomicBool::new(false),
@@ -6998,6 +7193,279 @@ mod tests {
         }
     }
 
+    fn context_for_steps(
+        root: &std::path::Path,
+        ci_toml: &str,
+    ) -> (std::sync::Arc<crate::agent::Context>, String) {
+        let author = root.join("author");
+        let repos = root.join("repos");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(repos.join("lorenzolfm")).unwrap();
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(author.join("ci.toml"), ci_toml).unwrap();
+        git(&author, &["add", "ci.toml"]);
+        git(&author, &["commit", "--quiet", "-m", "steps"]);
+        let sha = git(&author, &["rev-parse", "HEAD"]);
+        let bare = repos.join("lorenzolfm/flake-demo.git");
+        git(
+            root,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+        );
+        let context = test_step_context(
+            &root.join("state"),
+            format!("file://{}", repos.display()),
+            vec!["true".to_owned()],
+            "nix".to_owned(),
+        );
+        (context, sha)
+    }
+
+    fn step_assignment(
+        job_id: i64,
+        sha: &str,
+        name: &str,
+        declared: &[&str],
+        sent: &[(&str, &str)],
+    ) -> crate::proto::LeasedJobAssignment {
+        let mut assignment = test_assignment(job_id, 1, 100 + job_id, sha, None);
+        let job = assignment.job.as_mut().unwrap();
+        name.clone_into(&mut job.name);
+        job.spec_json =
+            serde_json::json!({ "ci_toml_step": name, "secrets": declared }).to_string();
+        assignment.secrets = sent
+            .iter()
+            .map(|(name, value)| crate::proto::ResolvedSecret {
+                name: (*name).to_owned(),
+                value: value.as_bytes().to_vec(),
+            })
+            .collect();
+        assignment
+    }
+
+    async fn execute_assignment(
+        context: &crate::agent::Context,
+        assignment: &crate::proto::LeasedJobAssignment,
+    ) -> (crate::job::Ending, crate::job::ExecutionStats, String) {
+        let job = assignment.job.clone().unwrap();
+        let (logs, mut receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let scratch = context.jobs_dir.join(format!("step-{}", job.id));
+        let mut turn = context.local_work.share().await;
+        let (ending, stats) = crate::job::execute(
+            context,
+            assignment,
+            None,
+            &job,
+            &scratch,
+            &mut turn,
+            &logs,
+            &mut stopper,
+        )
+        .await;
+        let masked = crate::job::mask_ending(ending, &logs.masker());
+        drop(logs);
+        let mut log = Vec::new();
+        while let Some((_, bytes)) = receiver.recv().await {
+            log.extend_from_slice(&bytes);
+        }
+        (masked, stats, String::from_utf8(log).unwrap())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn gives_a_step_only_the_secrets_it_lists_and_masks_them() {
+        const DEPLOY: &str = "fake-deploy-credential-01";
+        const OTHER: &str = "fake-other-credential-02";
+        let root = std::env::temp_dir().join(format!("garimpo-secrets-{}", uuid::Uuid::new_v4()));
+        let (context, sha) = context_for_steps(
+            &root,
+            r#"
+[[steps]]
+name = "deploy"
+secrets = ["DEPLOY_TOKEN"]
+command = """
+[ "$DEPLOY_TOKEN" = "fake-deploy-""credential-01" ] && echo GOT_IT
+env | grep -c '^OTHER_TOKEN=' || echo NO_OTHER
+printf 'split fake-deploy-'; sleep 0.3; printf 'credential-01 end\\n'
+echo "::error file=ci.toml,line=1::leaked $DEPLOY_TOKEN"
+exit 3
+"""
+
+[[steps]]
+name = "lint"
+command = "env | grep -E '^(DEPLOY|OTHER)_TOKEN=' || echo NO_SECRETS"
+"#,
+        );
+        let sent = [("DEPLOY_TOKEN", DEPLOY), ("OTHER_TOKEN", OTHER)];
+
+        let deploy = step_assignment(1, &sha, "deploy", &["DEPLOY_TOKEN"], &sent);
+        let (ending, stats, log) = execute_assignment(&context, &deploy).await;
+        assert_eq!(summary(&ending).1, Some(3), "{log}");
+        assert!(log.contains("GOT_IT"), "{log}");
+        assert!(log.contains("NO_OTHER"), "{log}");
+        assert!(log.contains("split [REDACTED] end"), "{log}");
+        assert!(!log.contains(DEPLOY), "{log}");
+        let annotations = stats.summary_json.unwrap();
+        assert!(annotations.contains("leaked [REDACTED]"), "{annotations}");
+        assert!(!annotations.contains(DEPLOY), "{annotations}");
+        let env = stats.executed.unwrap().env;
+        assert!(env.iter().any(|(key, _)| key == "PATH"));
+        assert!(env.iter().all(|(key, value)| key != "DEPLOY_TOKEN" && !value.contains(DEPLOY)));
+
+        let lint = step_assignment(2, &sha, "lint", &[], &sent);
+        let (ending, _, log) = execute_assignment(&context, &lint).await;
+        assert_eq!(summary(&ending).0, "succeeded", "{log}");
+        assert!(log.contains("NO_SECRETS"), "{log}");
+
+        let missing = step_assignment(3, &sha, "deploy", &["DEPLOY_TOKEN"], &sent[1..]);
+        let (ending, stats, log) = execute_assignment(&context, &missing).await;
+        assert_eq!(
+            summary(&ending).2,
+            "Step `deploy` needs secret `DEPLOY_TOKEN`, which the project does not have for \
+             `refs/heads/main`."
+        );
+        assert!(stats.build_duration.is_none());
+        assert!(!log.contains("GOT_IT"), "{log}");
+
+        let unplanned = step_assignment(4, &sha, "deploy", &[], &sent);
+        let (ending, stats, _) = execute_assignment(&context, &unplanned).await;
+        assert!(summary(&ending).2.contains("names other secrets"));
+        assert!(stats.build_duration.is_none());
+
+        let mut pull_request = step_assignment(5, &sha, "deploy", &["DEPLOY_TOKEN"], &sent);
+        let run = pull_request.run.as_mut().unwrap();
+        run.trigger_event = i32::from(crate::proto::RunTriggerEvent::PullRequest);
+        let (ending, stats, _) = execute_assignment(&context, &pull_request).await;
+        assert!(summary(&ending).2.contains("which a pull request run never gets"));
+        assert!(stats.build_duration.is_none());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn masks_secrets_in_the_summary_of_every_outcome() {
+        let secret = crate::secrets::SecretValue::new("fake-summary-credential");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+        let text = format!("Could not upload artifact `out/{}`.", secret.expose());
+        for ending in [
+            crate::job::failed(Some(1), text.clone()),
+            crate::job::infra_failed(text.clone()),
+            crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
+                crate::proto::JobSucceededInput { summary_markdown: Some(text.clone()) },
+            )),
+        ] {
+            let sent = format!("{:?}", crate::job::mask_ending(ending, &masker));
+            assert!(sent.contains("out/[REDACTED]"), "{sent}");
+            assert!(!sent.contains(secret.expose()), "{sent}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_pull_request_step_never_runs_beside_a_step_with_secrets() {
+        async fn wait_for(path: std::path::PathBuf) {
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                while !path.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        fn is_running(pid_file: &std::path::Path) -> bool {
+            let pid = std::fs::read_to_string(pid_file).unwrap().trim().parse().unwrap();
+            let pid = rustix::process::Pid::from_raw(pid).unwrap();
+            rustix::process::test_kill_process(pid).is_ok()
+        }
+
+        let root = std::env::temp_dir().join(format!("garimpo-alone-{}", uuid::Uuid::new_v4()));
+        let dir = root.display();
+        let (context, sha) = context_for_steps(
+            &root,
+            &format!(
+                r#"
+[[steps]]
+name = "pull-request"
+command = ["bash", "-c", """
+set -m
+sleep 600 > /dev/null 2>&1 &
+echo $! > {dir}/pr-orphan
+touch {dir}/pr-started
+while [ ! -e {dir}/pr-release ]; do sleep 0.05; done
+touch {dir}/pr-ended
+"""]
+
+[[steps]]
+name = "deploy"
+secrets = ["DEPLOY_TOKEN"]
+command = ["bash", "-c", """
+touch {dir}/deploy-started
+[ -e {dir}/pr-ended ] || exit 4
+kill -0 $(cat {dir}/pr-orphan) 2> /dev/null && exit 5
+set -m
+sleep 600 > /dev/null 2>&1 &
+echo $! > {dir}/deploy-orphan
+"""]
+
+[[steps]]
+name = "late"
+command = "touch {dir}/late-started"
+"#
+            ),
+        );
+        let backend = MockJobBackend::default();
+        let start = |assignment: crate::proto::LeasedJobAssignment| {
+            let context = std::sync::Arc::clone(&context);
+            let backend = backend.clone();
+            tokio::spawn(async move {
+                let turn = context.local_work.share().await;
+                crate::job::run_with_backend(&context, assignment, turn, backend).await;
+            })
+        };
+
+        let mut pull_request = step_assignment(1, &sha, "pull-request", &[], &[]);
+        let run = pull_request.run.as_mut().unwrap();
+        run.trigger_event = i32::from(crate::proto::RunTriggerEvent::PullRequest);
+        let pull_request = start(pull_request);
+        wait_for(root.join("pr-started")).await;
+        assert!(is_running(&root.join("pr-orphan")));
+
+        let secret = [("DEPLOY_TOKEN", "fake-deploy-credential-01")];
+        let deploy = start(step_assignment(2, &sha, "deploy", &["DEPLOY_TOKEN"], &secret));
+        wait_for(context.jobs_dir.join("job-2-lease-1/src/ci.toml")).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let late = start(step_assignment(3, &sha, "late", &[], &[]));
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!root.join("deploy-started").exists());
+        assert!(!root.join("late-started").exists());
+
+        std::fs::write(root.join("pr-release"), "").unwrap();
+        for job in [pull_request, deploy, late] {
+            job.await.unwrap();
+        }
+        let completed = backend.completed_requests();
+        assert_eq!(completed.len(), 3);
+        for request in completed {
+            assert!(
+                matches!(
+                    request.outcome,
+                    Some(crate::proto::complete_job_request::Outcome::Succeeded(_))
+                ),
+                "{request:?}"
+            );
+        }
+        assert!(root.join("late-started").exists());
+        assert!(!is_running(&root.join("deploy-orphan")), "a step's process outlived its secrets");
+        assert!(!context.jobs_dir.join("job-2-lease-1").exists());
+        assert!(!context.shutdown.is_cancelled());
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     fn setup_flake_bare_repo(root: &std::path::Path) -> (String, String) {
         let author = root.join("author");
         let repos = root.join("repos");
@@ -7049,9 +7517,21 @@ mod tests {
         let backend = MockJobBackend::default();
 
         let job1 = test_assignment(10, 1, 100, &sha, None);
-        crate::job::run_with_backend(&context, job1, backend.clone()).await;
+        crate::job::run_with_backend(
+            &context,
+            job1,
+            context.local_work.share().await,
+            backend.clone(),
+        )
+        .await;
         let overlapping = test_assignment(12, 3, 102, &sha, None);
-        crate::job::run_with_backend(&context, overlapping, backend.clone()).await;
+        crate::job::run_with_backend(
+            &context,
+            overlapping,
+            context.local_work.share().await,
+            backend.clone(),
+        )
+        .await;
         let completed = backend.completed_requests();
         assert_eq!(completed.len(), 2);
         assert!(completed.iter().all(|request| {
@@ -7074,7 +7554,13 @@ mod tests {
         assert!(calls.trim().ends_with(&format!(".git?rev={sha}#.")));
 
         let job2 = test_assignment(11, 2, 101, &sha, None);
-        crate::job::run_with_backend(&context, job2, backend.clone()).await;
+        crate::job::run_with_backend(
+            &context,
+            job2,
+            context.local_work.share().await,
+            backend.clone(),
+        )
+        .await;
         context.flake_probes.drain().await;
 
         let completed_reqs = backend.completed_requests();
@@ -7118,7 +7604,13 @@ mod tests {
         let backend = MockJobBackend::default();
 
         let job = test_assignment(20, 1, 200, &sha, Some(true));
-        crate::job::run_with_backend(&context, job, backend.clone()).await;
+        crate::job::run_with_backend(
+            &context,
+            job,
+            context.local_work.share().await,
+            backend.clone(),
+        )
+        .await;
         context.flake_probes.drain().await;
 
         assert!(!calls_file.exists(), "known run flake checks must spawn zero nix processes");
@@ -7158,7 +7650,13 @@ mod tests {
         let backend = MockJobBackend::default();
 
         let job = test_assignment(30, 1, 300, &sha, None);
-        crate::job::run_with_backend(&context, job, backend.clone()).await;
+        crate::job::run_with_backend(
+            &context,
+            job,
+            context.local_work.share().await,
+            backend.clone(),
+        )
+        .await;
 
         let wait_started = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !started_marker.exists() {
@@ -7341,6 +7839,7 @@ mod tests {
             None,
             &job,
             &job_scratch,
+            &mut context.local_work.share().await,
             &logs,
             &mut stopper,
         )
@@ -7363,7 +7862,7 @@ mod tests {
         let secret_job = crate::proto::Job {
             id: 21,
             name: "wants-secret".to_owned(),
-            spec_json: r#"{"ci_toml_step":"wants-secret"}"#.to_owned(),
+            spec_json: r#"{"ci_toml_step":"wants-secret","secrets":["SUPER_SECRET"]}"#.to_owned(),
             ..job
         };
         let secret_assignment =
@@ -7381,6 +7880,7 @@ mod tests {
             None,
             &secret_job,
             &secret_scratch,
+            &mut context.local_work.share().await,
             &logs_s,
             &mut stopper_s,
         )
@@ -7389,7 +7889,11 @@ mod tests {
         while receiver_s.recv().await.is_some() {}
         let (kind, _, msg) = summary(&secret_ending);
         assert_eq!(kind, "failed");
-        assert!(msg.contains("requests secrets"), "{msg}");
+        assert_eq!(
+            msg,
+            "Step `wants-secret` needs secret `SUPER_SECRET`, which a pull request run never gets."
+        );
+        assert!(!secret_scratch.exists(), "the step fails before its checkout");
 
         std::fs::remove_dir_all(&scratch).unwrap();
     }
@@ -7468,6 +7972,7 @@ mod tests {
             "[[steps]]\n",
             "name = \"post-gate\"\n",
             "needs = [\"clippy\", \"lint\"]\n",
+            "secrets = [\"DEPLOY_TOKEN\", \"API_KEY\"]\n",
             "command = \"echo ok\"\n",
         ))
         .unwrap();
@@ -7494,6 +7999,10 @@ mod tests {
         let post_gate = planned.jobs.iter().find(|job| job.name == "post-gate").unwrap();
         assert_eq!(post_gate.depends_on, vec!["clippy".to_owned(), "lint".to_owned()]);
         assert_eq!(post_gate.max_attempts, Some(1));
+        assert_eq!(
+            post_gate.spec_json,
+            r#"{"ci_toml_step":"post-gate","secrets":["DEPLOY_TOKEN","API_KEY"]}"#
+        );
 
         let paths_cfg = crate::config::CiConfig::parse_toml(
             r#"
@@ -7760,6 +8269,7 @@ when.paths = ["docs/**"]
             None,
             &job,
             &job_scratch,
+            &mut context.local_work.share().await,
             &logs,
             &mut stopper,
         )
@@ -7804,6 +8314,13 @@ when.paths = ["docs/**"]
                 .is_err()
         );
         assert!(crate::job::StepJobTarget::parse(r#"{"ci_toml_step":""}"#).is_err());
+        assert!(
+            crate::job::StepJobTarget::parse(r#"{"ci_toml_step":"a","secrets":["K"]}"#).is_ok()
+        );
+        for undeliverable in [r#"{"command":["echo"],"secrets":["K"]}"#, r#"{"secrets":["K"]}"#] {
+            let error = crate::job::StepJobTarget::parse(undeliverable).unwrap_err();
+            assert!(error.contains("`secrets` needs `ci_toml_step`"), "{error}");
+        }
         assert!(crate::job::StepJobTarget::parse(r#"{"command":[]}"#).is_err());
         assert!(crate::job::StepJobTarget::parse(r#"{"command":["   "]}"#).is_err());
     }
@@ -8544,6 +9061,7 @@ command = \"true\"
             Some(crate::secrets::SecretValue::new(CLONE_TOKEN)),
             &job,
             &job_scratch,
+            &mut context.local_work.share().await,
             &logs,
             &mut stopper,
         )
@@ -9945,6 +10463,7 @@ command = "echo publish"
             None,
             &job,
             &job_scratch,
+            &mut context.local_work.share().await,
             &logs,
             &mut stopper,
         )
