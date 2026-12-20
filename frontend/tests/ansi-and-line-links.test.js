@@ -393,4 +393,40 @@ describe("JobLogViewer SSR rendering", () => {
     assert.match(body, /&lt;img src=x onerror=alert\(1\)/);
     assert.doesNotMatch(body, /<img src=x/);
   });
+
+  it("auto-expands collapsed groups containing selectedLines and escapes group titles", () => {
+    const text = [
+      "::group::Setup <script>alert(1)</script>",
+      "\x1b[32mrestored cache\x1b[0m",
+      "::endgroup::",
+      "::group::Collapsed sibling",
+      "hidden line",
+      "::endgroup::",
+    ].join("\n");
+    const log = {
+      segments: [{ stream: /** @type {const} */ ("stdout"), text: `${text}\n` }],
+      bytes: text.length + 1,
+    };
+    const { body } = render(jobLogViewer, {
+      props: {
+        runId: "42",
+        job: sampleJob,
+        log,
+        connection: "ended",
+        pinnedPage: null,
+        onPinnedPageChange: () => {},
+        selectedLines: { jobId: "101", startLine: 2, endLine: 2 },
+      },
+    });
+
+    assert.match(body, /Setup &lt;script>alert\(1\)&lt;\/script>/);
+    assert.doesNotMatch(body, /<script>alert\(1\)<\/script>/);
+    assert.match(body, /data-group-id="group-1"[^>]*aria-expanded="true"/);
+    assert.match(body, /href="#job-101-L2"/);
+    assert.match(body, /aria-current="location"/);
+    assert.match(body, /style="color:#4ade80"/);
+    assert.match(body, /restored cache/);
+    assert.match(body, /data-group-id="group-4"[^>]*aria-expanded="false"/);
+    assert.doesNotMatch(body, /hidden line/);
+  });
 });

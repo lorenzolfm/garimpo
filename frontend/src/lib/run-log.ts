@@ -15,6 +15,31 @@ export type LogLine = {
   readonly terminated: boolean;
   readonly isError: boolean;
 };
+export type LogGroupSyntax = "github" | "buildkite";
+export type LogGroupMarker =
+  | {
+      readonly kind: "start";
+      readonly syntax: LogGroupSyntax;
+      readonly title: string;
+      readonly defaultExpanded: boolean;
+    }
+  | {
+      readonly kind: "end";
+      readonly syntax: "github";
+    };
+export type LogGroup = Readonly<MutableLogGroup>;
+export type MutableLogGroup = {
+  readonly id: string;
+  readonly title: string;
+  readonly syntax: LogGroupSyntax;
+  readonly startLine: number;
+  endLine: number;
+  readonly defaultExpanded: boolean;
+  hasError: boolean;
+  lineCount: number;
+  closed: boolean;
+  readonly parentId: string | null;
+};
 export type StreamStyles = ReadonlyMap<LogStreamName, AnsiStyle>;
 export type LogLineFragment = { readonly jobId: string; readonly line: number };
 export type JobLog = { segments: LogSegment[]; bytes: number };
@@ -24,6 +49,10 @@ export const SEGMENT_TEXT_MAX = 16_384;
 
 const LINE_FRAGMENT_PATTERN = /^#?job-(.+)-L([1-9][0-9]*)$/;
 const TRAILING_CARRIAGE_RETURN_PATTERN = /\r((?:\x1b\[[0-9;:]*m)*)$/;
+const GITHUB_GROUP_START_PATTERN = /^::group::(.*)$/;
+const GITHUB_GROUP_END_PATTERN = /^::endgroup::\s*$/;
+const BUILDKITE_GROUP_START_PATTERN = /^(---|\+\+\+) (.+)$/;
+const UNIFIED_DIFF_HEADER_PATTERN = /^(?:a\/|b\/|\/dev\/null(?:\s|$))/;
 const ERROR_LINE_PATTERNS = [
   /(?:^|\s)error(?:\[[A-Za-z0-9_-]+\])?:/i,
   /\bFAILED\b/,
@@ -267,4 +296,121 @@ export function parseLineFragment(hash: string): LogLineFragment | null {
     return null;
   }
   return { jobId, line };
+}
+
+export function parseLogGroupMarker(stream: LogStreamName, text: string): LogGroupMarker | null {
+  if (stream === "system" || text.length === 0) {
+    return null;
+  }
+  const plain = stripAnsi(text);
+  if (plain.length === 0) {
+    return null;
+  }
+  const githubStart = GITHUB_GROUP_START_PATTERN.exec(plain);
+  if (githubStart !== null) {
+    const title = githubStart[1].trim();
+    if (title.length === 0) {
+      return null;
+    }
+    return { kind: "start", syntax: "github", title, defaultExpanded: false };
+  }
+  if (GITHUB_GROUP_END_PATTERN.test(plain)) {
+    return { kind: "end", syntax: "github" };
+  }
+  const buildkiteStart = BUILDKITE_GROUP_START_PATTERN.exec(plain);
+  if (buildkiteStart !== null) {
+    const rawTitle = buildkiteStart[2];
+    if (UNIFIED_DIFF_HEADER_PATTERN.test(rawTitle)) {
+      return null;
+    }
+    const title = rawTitle.trim();
+    if (title.length === 0) {
+      return null;
+    }
+    return {
+      kind: "start",
+      syntax: "buildkite",
+      title,
+      defaultExpanded: buildkiteStart[1] === "+++",
+    };
+  }
+  return null;
+}
+
+export const LOG_GROUP_DEPTH_MAX = 32;
+
+export type LogGroupStack = {
+  open: MutableLogGroup[];
+  overflow: number;
+};
+
+export function scanLogGroups(
+  lines: readonly LogLine[],
+  groups: Map<string, MutableLogGroup>,
+  stack: LogGroupStack,
+  ends: Set<number>,
+): void {
+  const { open } = stack;
+  for (const line of lines) {
+    const marker = parseLogGroupMarker(line.stream, line.text);
+    if (marker?.kind === "start" && marker.syntax === "buildkite") {
+      const previous = open.findIndex((group) => group.syntax === "buildkite");
+      if (previous !== -1) {
+        for (const group of open.splice(previous)) {
+          group.closed = true;
+        }
+        stack.overflow = 0;
+      }
+    }
+
+    if (marker?.kind === "end") {
+      const top = open.at(-1);
+      if (stack.overflow > 0) {
+        stack.overflow--;
+      } else if (top?.syntax === "github") {
+        for (const group of open) {
+          group.endLine = line.number;
+        }
+        top.closed = true;
+        open.pop();
+        ends.add(line.number);
+        continue;
+      }
+    }
+
+    for (const group of open) {
+      group.lineCount++;
+      group.endLine = line.number;
+      group.hasError ||= line.isError;
+    }
+    if (marker?.kind !== "start") {
+      continue;
+    }
+    if (open.length === LOG_GROUP_DEPTH_MAX) {
+      if (marker.syntax === "github") {
+        stack.overflow++;
+      }
+      continue;
+    }
+    const group: MutableLogGroup = {
+      id: `group-${line.number}`,
+      title: marker.title,
+      syntax: marker.syntax,
+      startLine: line.number,
+      endLine: line.number,
+      defaultExpanded: marker.defaultExpanded,
+      hasError: line.isError,
+      lineCount: 0,
+      closed: false,
+      parentId: open.at(-1)?.id ?? null,
+    };
+    groups.set(group.id, group);
+    open.push(group);
+  }
+}
+
+export function buildLogGroups(lines: readonly LogLine[]): LogGroup[] {
+  const groups = new Map<string, MutableLogGroup>();
+  scanLogGroups(lines, groups, { open: [], overflow: 0 }, new Set());
+  return [...groups.values()];
 }
