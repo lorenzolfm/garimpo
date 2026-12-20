@@ -3713,6 +3713,9 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
     let first_run_id = accepted_run_id(&first);
     let first_job_id = first["job_id"].as_i64().unwrap();
     assert_deduplicated(&push_commit(&harness, "main", head_sha).await, first_run_id);
+    let shared = assert_run_queued(&mut control, first_run_id).await;
+    assert_eq!(shared.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(shared.pr_sender_is_bot, None);
     wait_for_check_event(
         &harness.mock_state,
         "POST",

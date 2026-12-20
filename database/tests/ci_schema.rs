@@ -340,8 +340,26 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
-        "run sender type overwritten after assignment",
-        "UPDATE runs SET pr_sender_is_bot = FALSE",
+        "push run with a pull request sender type",
+        "INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+           version, created_at, updated_at, pr_sender_is_bot
+         )
+         SELECT uuidv7(), project_id, 'push', ref_name, repeat('b', 40), actor, state,
+           version, created_at, updated_at, FALSE
+         FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "pull request sender type overwritten after assignment",
+        "INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+           actor, state, version, created_at, updated_at, pr_sender_is_bot
+         )
+         SELECT uuidv7(), project_id, 'pull_request', 'refs/pull/1/head', repeat('b', 40),
+           head_sha, 1, actor, state, version, created_at, updated_at, FALSE
+         FROM runs;
+         UPDATE runs SET pr_sender_is_bot = TRUE WHERE trigger_event = 'pull_request'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (

@@ -197,11 +197,11 @@ If the only run was cancelled, the next eligible delivery starts a fresh run. La
 reuse that replacement even if you rerun the original. Manual and scheduled runs stay independent,
 as do runs requested directly through the API.
 
-When a worker is free, it takes eligible push jobs first (`high`), then pull request jobs
-started by people (`normal`), then those started by bots (`low`). The GitHub webhook's
-`sender.type` decides. A person (`User`) pushing to a bot's pull request gets normal priority.
+Workers take eligible CI jobs from gating projects before those from shadow projects.
+Within each group, pushes get high priority. For pull requests, GitHub's `sender.type`
+decides the priority. A person (`User`) gets normal priority even on a bot's pull request.
 A `Bot` or an unknown sender type gets low priority. The first delivery that creates a shared
-run sets its priority.
+run sets its priority. Later deliveries leave it unchanged.
 
 Within a priority, older jobs go first. After an hour in the queue, a job can move ahead of
 higher-priority work. Priority never interrupts a running job.

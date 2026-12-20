@@ -1,4 +1,8 @@
-ALTER TABLE runs ADD COLUMN pr_sender_is_bot BOOLEAN;
+ALTER TABLE runs
+  ADD COLUMN pr_sender_is_bot BOOLEAN,
+  ADD CONSTRAINT runs_pr_sender_only_on_pull_request CHECK (
+    pr_sender_is_bot IS NULL OR trigger_event = 'pull_request'
+  );
 
 CREATE FUNCTION classify_run_priority(
   event run_trigger_event, actor github_actor, pr_sender_is_bot BOOLEAN
