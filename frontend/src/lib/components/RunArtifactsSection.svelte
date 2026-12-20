@@ -1,49 +1,167 @@
 <script lang="ts">
-  import { SurfaceCard } from "$lib/components/ui";
+  import { tick } from "svelte";
+  import { Button, SurfaceCard } from "$lib/components/ui";
   import { formatBytes } from "$lib/fuzz";
-  import { groupStepArtifactsByJob, type StepArtifactView } from "$lib/runs";
+  import {
+    findArtifactGroupForJob,
+    formatArtifactDownloadAriaLabel,
+    shouldCollapseArtifactsByDefault,
+    stepArtifactGroupId,
+  } from "$lib/run-artifacts";
+  import { groupStepArtifactsByJob, type JobView, type StepArtifactView } from "$lib/runs";
 
   let {
     runId,
     artifacts,
+    jobs = [],
+    selectedJobId = null,
+    hasFailingJobs = false,
+    isLive = false,
+    onSelectJob,
   }: {
     runId: string;
     artifacts: readonly StepArtifactView[];
+    jobs?: readonly JobView[];
+    selectedJobId?: string | null;
+    hasFailingJobs?: boolean;
+    isLive?: boolean;
+    onSelectJob?: (job: JobView) => void;
   } = $props();
 
   const groups = $derived(groupStepArtifactsByJob(artifacts));
+  const jobsById = $derived(new Map(jobs.map((job) => [job.id, job])));
+  let userExpanded = $state<boolean | null>(null);
+  let lastRunId = $state<string | null>(null);
+
+  $effect(() => {
+    if (lastRunId !== null && lastRunId !== runId) {
+      userExpanded = null;
+    }
+    lastRunId = runId;
+  });
+
+  const isExpanded = $derived(
+    userExpanded ?? !shouldCollapseArtifactsByDefault(hasFailingJobs, groups.length),
+  );
+
+  function toggleExpanded() {
+    userExpanded = !isExpanded;
+  }
+
+  export async function revealJobGroup(jobId: string): Promise<boolean> {
+    const targetGroup = findArtifactGroupForJob(groups, jobId);
+    if (targetGroup === null) {
+      return false;
+    }
+    userExpanded = true;
+    await tick();
+    if (typeof document === "undefined") {
+      return true;
+    }
+    const prefersReduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const groupEl = document.getElementById(stepArtifactGroupId(targetGroup));
+    groupEl?.scrollIntoView({
+      behavior: prefersReduced ? "auto" : "smooth",
+      block: "start",
+    });
+    const focusTarget =
+      groupEl?.querySelector<HTMLElement>("[data-artifact-job-trigger]") ??
+      groupEl?.querySelector<HTMLElement>("h3");
+    focusTarget?.focus({ preventScroll: true });
+    return true;
+  }
 </script>
 
 {#if groups.length > 0}
   <section aria-labelledby="run-artifacts-heading">
     <SurfaceCard padding="none" class="overflow-hidden">
       <header
-        class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle
-               bg-surface-header/60 px-5 py-3"
+        class={[
+          "flex flex-wrap items-center justify-between gap-2 bg-surface-header/60 px-5 py-3",
+          isExpanded && "border-b border-border-subtle",
+        ]}
       >
-        <div class="flex items-center gap-2.5">
+        <div class="flex flex-wrap items-center gap-2.5">
           <h2
             id="run-artifacts-heading"
             class="font-mono text-xs font-semibold tracking-wide text-fg-primary uppercase"
           >
             Artifacts
           </h2>
-          <span class="font-mono text-xs text-fg-muted">
+          <span
+            class="rounded-sm border border-border-subtle bg-surface-elevated px-1.5 py-0.5
+                   font-mono text-xs text-fg-secondary"
+          >
             {`${artifacts.length} ${artifacts.length === 1 ? "file" : "files"}`}
           </span>
+          {#if isLive}
+            <span class="font-mono text-xs text-fg-muted">Updated live</span>
+          {/if}
         </div>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          aria-expanded={isExpanded}
+          aria-controls="run-artifacts-body"
+          onclick={toggleExpanded}
+          class="min-h-9 font-mono"
+        >
+          {isExpanded ? "Collapse" : "Expand"}
+        </Button>
       </header>
 
-      <div class="divide-y divide-border-subtle">
+      <div
+        id="run-artifacts-body"
+        hidden={!isExpanded}
+        class={[!isExpanded && "hidden", "max-h-80 divide-y divide-border-subtle overflow-y-auto"]}
+      >
         {#each groups as group (group.jobPublicId || group.jobName)}
           {@const countLabel =
             group.artifacts.length === 1 ? "1 artifact" : `${group.artifacts.length} artifacts`}
-          <div class="px-5 py-3.5">
+          {@const matchedJob = group.jobId !== null ? (jobsById.get(group.jobId) ?? null) : null}
+          {@const isSelected = group.jobId !== null && selectedJobId === group.jobId}
+          <div
+            id={stepArtifactGroupId(group)}
+            data-selected-group={isSelected ? "true" : undefined}
+            class={[
+              "scroll-mt-20 border-l-2 px-5 py-3.5 transition-colors",
+              isSelected ? "border-l-accent bg-surface-subtle/60" : "border-l-transparent",
+            ]}
+          >
             <div class="mb-2 flex items-center justify-between gap-2">
-              <h3 class="font-mono text-xs font-semibold text-fg-primary">
-                {group.jobName}
-              </h3>
-              <span class="font-mono text-xs text-fg-muted">
+              {#if matchedJob !== null && onSelectJob !== undefined}
+                <h3 class="min-w-0 flex-1 font-mono text-xs font-semibold text-fg-primary">
+                  <Button
+                    type="button"
+                    variant="plain"
+                    data-artifact-job-trigger
+                    aria-current={isSelected ? "true" : undefined}
+                    onclick={() => onSelectJob(matchedJob)}
+                    class="-ml-1.5 inline-flex min-h-9 max-w-full items-center gap-2 rounded-control
+                           px-1.5 text-left font-mono text-xs font-semibold text-fg-primary
+                           hover:bg-surface-elevated"
+                  >
+                    <span class="truncate">{group.jobName}</span>
+                    <span
+                      class={[
+                        "shrink-0 font-medium",
+                        isSelected ? "text-accent" : "text-fg-secondary",
+                      ]}
+                    >
+                      View job →
+                    </span>
+                  </Button>
+                </h3>
+              {:else}
+                <h3 tabindex="-1" class="font-mono text-xs font-semibold text-fg-primary">
+                  {group.jobName}
+                </h3>
+              {/if}
+              <span class="shrink-0 font-mono text-xs text-fg-muted">
                 {countLabel}
               </span>
             </div>
@@ -81,6 +199,10 @@
                     <a
                       href={`/runs/${runId}/artifacts/${artifact.publicId}/download`}
                       download
+                      aria-label={formatArtifactDownloadAriaLabel(
+                        artifact.displayPath,
+                        group.jobName,
+                      )}
                       class="inline-flex min-h-9 items-center rounded-control border
                              border-border-default bg-surface-elevated px-3 font-mono text-xs
                              font-medium text-fg-primary transition-colors

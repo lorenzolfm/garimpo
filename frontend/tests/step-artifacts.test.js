@@ -8,6 +8,8 @@ let vite;
 let render;
 /** @type {typeof import("../src/lib/runs")} */
 let runsLib;
+/** @type {typeof import("../src/lib/run-artifacts")} */
+let runArtifactsLib;
 /** @type {import("svelte").Component<any>} */
 let runArtifactsSection;
 /** @type {{ GET: (event: any) => Promise<Response> }} */
@@ -21,6 +23,9 @@ before(async () => {
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   runsLib = /** @type {typeof runsLib} */ (await vite.ssrLoadModule("/src/lib/runs.ts"));
+  runArtifactsLib = /** @type {typeof runArtifactsLib} */ (
+    await vite.ssrLoadModule("/src/lib/run-artifacts.ts")
+  );
   runArtifactsSection = (await vite.ssrLoadModule("/src/lib/components/RunArtifactsSection.svelte"))
     .default;
   downloadRoute = /** @type {typeof downloadRoute} */ (
@@ -150,6 +155,289 @@ describe("RunArtifactsSection component", () => {
       body.includes('href="/runs/42/artifacts/01950000-0000-7000-8000-000000000002/download"'),
       true,
     );
+    assert.match(body, /aria-label="Download dist\.tar\.zst from build"/);
+    assert.match(body, /aria-label="Download screenshots\/fail\.png from e2e"/);
+    assert.match(body, /aria-expanded="false"[^>]*aria-controls="run-artifacts-body"/);
+  });
+
+  it("expands single group without failures and renders interactive job buttons", () => {
+    const matchingJob = {
+      id: "10",
+      name: "test-unit",
+      kind: "step",
+      state: "succeeded",
+      attempt: 1,
+      maxAttempts: 3,
+      workerId: null,
+      exitCode: 0,
+      summary: null,
+      leaseExpiresAt: null,
+      createdAt: null,
+      updatedAt: null,
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+    };
+    const { body } = render(runArtifactsSection, {
+      props: {
+        runId: "42",
+        jobs: [matchingJob],
+        selectedJobId: "10",
+        hasFailingJobs: false,
+        isLive: true,
+        onSelectJob: () => {},
+        artifacts: [
+          {
+            publicId: "01950000-0000-7000-8000-000000000001",
+            jobId: "10",
+            jobPublicId: "01950000-0000-7000-8000-000000000010",
+            jobName: "test-unit",
+            attempt: 1,
+            displayPath: "target/coverage.xml",
+            artifactName: "coverage",
+            sizeBytes: 2048,
+            createdAt: "2026-12-18T12:00:00.000Z",
+          },
+        ],
+      },
+    });
+
+    assert.match(body, /aria-expanded="true"[^>]*aria-controls="run-artifacts-body"/);
+    assert.match(body, /Collapse/);
+    assert.match(body, /Updated live/);
+    assert.doesNotMatch(body, /id="run-artifacts-body"[^>]*hidden/);
+    assert.match(body, /id="artifact-group-10"/);
+    assert.match(body, /data-selected-group="true"/);
+    assert.match(body, /data-artifact-job-trigger/);
+    assert.match(body, /aria-current="true"/);
+    assert.match(body, /View job →/);
+    assert.match(body, /aria-label="Download target\/coverage\.xml from test-unit"/);
+  });
+
+  it("collapses by default when failing jobs exist even with a single artifact group", () => {
+    const { body } = render(runArtifactsSection, {
+      props: {
+        runId: "42",
+        hasFailingJobs: true,
+        artifacts: [
+          {
+            publicId: "01950000-0000-7000-8000-000000000001",
+            jobId: "10",
+            jobPublicId: "01950000-0000-7000-8000-000000000010",
+            jobName: "test-unit",
+            attempt: 1,
+            displayPath: "target/coverage.xml",
+            artifactName: null,
+            sizeBytes: 1024,
+            createdAt: "2026-12-18T12:00:00.000Z",
+          },
+        ],
+      },
+    });
+
+    assert.match(body, /aria-expanded="false"[^>]*aria-controls="run-artifacts-body"/);
+    assert.match(body, /Expand/);
+    assert.match(body, /id="run-artifacts-body"[^>]*hidden/);
+    assert.doesNotMatch(body, /data-artifact-job-trigger/);
+  });
+});
+
+describe("run-artifacts interaction and live refresh helpers", () => {
+  it("looks up artifact groups and counts artifacts by jobId", () => {
+    const artifacts = [
+      {
+        publicId: "01950000-0000-7000-8000-000000000001",
+        jobId: "10",
+        jobPublicId: "01950000-0000-7000-8000-000000000010",
+        jobName: "build",
+        attempt: 1,
+        displayPath: "dist/app.tar.gz",
+        artifactName: "dist",
+        sizeBytes: 2048,
+        createdAt: null,
+      },
+      {
+        publicId: "01950000-0000-7000-8000-000000000002",
+        jobId: "10",
+        jobPublicId: "01950000-0000-7000-8000-000000000010",
+        jobName: "build",
+        attempt: 1,
+        displayPath: "dist/sha256.txt",
+        artifactName: null,
+        sizeBytes: 128,
+        createdAt: null,
+      },
+      {
+        publicId: "01950000-0000-7000-8000-000000000003",
+        jobId: null,
+        jobPublicId: "01950000-0000-7000-8000-000000000099",
+        jobName: "orphaned job",
+        attempt: 1,
+        displayPath: "out.log",
+        artifactName: null,
+        sizeBytes: 64,
+        createdAt: null,
+      },
+    ];
+    const groups = runsLib.groupStepArtifactsByJob(artifacts);
+
+    assert.equal(runArtifactsLib.findArtifactGroupForJob(groups, "10")?.jobName, "build");
+    assert.equal(runArtifactsLib.findArtifactGroupForJob(groups, "99"), null);
+    assert.equal(runArtifactsLib.findArtifactGroupForJob(groups, null), null);
+    assert.equal(runArtifactsLib.findArtifactGroupForJob(groups, "   "), null);
+
+    assert.equal(runArtifactsLib.countStepArtifactsForJob(artifacts, "10"), 2);
+    assert.equal(runArtifactsLib.countStepArtifactsForJob(artifacts, "99"), 0);
+    assert.equal(runArtifactsLib.countStepArtifactsForJob(artifacts, null), 0);
+
+    assert.equal(runArtifactsLib.stepArtifactGroupId(groups[0]), "artifact-group-10");
+    assert.equal(
+      runArtifactsLib.stepArtifactGroupId(groups[1]),
+      "artifact-group-01950000-0000-7000-8000-000000000099",
+    );
+  });
+
+  it("computes default collapse state and formats accessible download labels", () => {
+    assert.equal(runArtifactsLib.shouldCollapseArtifactsByDefault(false, 0), false);
+    assert.equal(runArtifactsLib.shouldCollapseArtifactsByDefault(false, 1), false);
+    assert.equal(runArtifactsLib.shouldCollapseArtifactsByDefault(false, 2), true);
+    assert.equal(runArtifactsLib.shouldCollapseArtifactsByDefault(true, 1), true);
+
+    assert.equal(
+      runArtifactsLib.formatArtifactDownloadAriaLabel("target/coverage.xml", "test-unit"),
+      "Download target/coverage.xml from test-unit",
+    );
+    assert.throws(
+      () => runArtifactsLib.formatArtifactDownloadAriaLabel("   ", "test-unit"),
+      /displayPath must be non-empty/,
+    );
+    assert.throws(
+      () => runArtifactsLib.formatArtifactDownloadAriaLabel("target/coverage.xml", "   "),
+      /jobName must be non-empty/,
+    );
+  });
+
+  it("detects new terminal transitions for step jobs only and handles reruns and resets", () => {
+    for (const state of [
+      "succeeded",
+      "failed",
+      "cancelled",
+      "timed_out",
+      "worker_lost",
+      "crashed",
+      "incomplete",
+      "preempted",
+      "skipped",
+    ]) {
+      assert.equal(runArtifactsLib.isTerminalJobState(state), true, `${state} should be terminal`);
+    }
+    for (const state of ["unspecified", "queued", "leased", "running", "stopping"]) {
+      assert.equal(
+        runArtifactsLib.isTerminalJobState(state),
+        false,
+        `${state} should be non-terminal`,
+      );
+    }
+
+    const tracker = runArtifactsLib.createStepJobTerminalTracker([
+      { id: "1", kind: "step", state: "succeeded" },
+      { id: "2", kind: "step", state: "running" },
+      { id: "3", kind: "fuzz", state: "running" },
+    ]);
+
+    assert.deepEqual(
+      tracker.observe([
+        { id: "1", kind: "step", state: "succeeded" },
+        { id: "2", kind: "step", state: "running" },
+        { id: "3", kind: "fuzz", state: "succeeded" },
+      ]),
+      [],
+    );
+
+    assert.deepEqual(
+      tracker.observe([
+        { id: "1", kind: "step", state: "succeeded" },
+        { id: "2", kind: "step", state: "failed" },
+        { id: "3", kind: "fuzz", state: "succeeded" },
+      ]),
+      ["2"],
+    );
+
+    assert.deepEqual(
+      tracker.observe([
+        { id: "1", kind: "step", state: "succeeded" },
+        { id: "2", kind: "step", state: "failed" },
+      ]),
+      [],
+    );
+
+    assert.deepEqual(tracker.observe([{ id: "2", kind: "step", state: "running" }]), []);
+    assert.deepEqual(tracker.observe([{ id: "2", kind: "step", state: "succeeded" }]), ["2"]);
+
+    tracker.reset([{ id: "10", kind: "step", state: "failed" }]);
+    assert.deepEqual(tracker.observe([{ id: "10", kind: "step", state: "failed" }]), []);
+    assert.deepEqual(
+      tracker.observe([
+        { id: "10", kind: "step", state: "failed" },
+        { id: "11", kind: "step", state: "succeeded" },
+      ]),
+      ["11"],
+    );
+  });
+
+  it("throttles rapid triggers with a trailing edge and cancels pending refreshes cleanly", () => {
+    let clock = 1_000;
+    /** @type {Array<{ id: number; at: number; fn: () => void }>} */
+    let timers = [];
+    let nextTimerId = 1;
+    let calls = 0;
+
+    const throttle = runArtifactsLib.createTrailingThrottle(
+      () => {
+        calls += 1;
+      },
+      2_000,
+      {
+        now: () => clock,
+        setTimer: (fn, delayMs) => {
+          const handle = { id: nextTimerId++, at: clock + delayMs, fn };
+          timers.push(handle);
+          return handle;
+        },
+        clearTimer: (handle) => {
+          timers = timers.filter((item) => item.id !== handle.id);
+        },
+      },
+    );
+
+    throttle.trigger();
+    assert.equal(calls, 1);
+    assert.equal(timers.length, 0);
+
+    clock = 1_400;
+    throttle.trigger();
+    clock = 1_900;
+    throttle.trigger();
+    assert.equal(calls, 1);
+    assert.equal(timers.length, 1);
+    assert.equal(timers[0].at, 3_000);
+
+    clock = 3_000;
+    const due = timers.shift();
+    due?.fn();
+    assert.equal(calls, 2);
+    assert.equal(timers.length, 0);
+
+    clock = 3_500;
+    throttle.trigger();
+    assert.equal(timers.length, 1);
+    throttle.cancel();
+    assert.equal(timers.length, 0);
+    assert.equal(calls, 2);
+
+    clock = 6_000;
+    throttle.trigger();
+    assert.equal(calls, 3);
   });
 });
 

@@ -422,4 +422,77 @@ describe("run detail master-detail SSR layout", () => {
     assert.match(body, /aria-label="log of test-integration"/);
     assert.match(body, /Failed \(0\)/);
   });
+
+  it("collapses artifacts when failing jobs exist and shows selected job artifact badge", () => {
+    const jobs = [
+      makeJob({ id: "301", name: "build-linux", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "302", name: "test-unit", state: "failed", exitCode: 1 }),
+    ];
+    const stepArtifacts = [
+      {
+        publicId: "01950000-0000-7000-8000-000000000001",
+        jobId: "302",
+        jobPublicId: "01950000-0000-7000-8000-000000000302",
+        jobName: "test-unit",
+        attempt: 1,
+        displayPath: "target/coverage/lcov.info",
+        artifactName: "coverage-report",
+        sizeBytes: 4096,
+        createdAt: "2026-12-18T12:00:00.000Z",
+      },
+      {
+        publicId: "01950000-0000-7000-8000-000000000002",
+        jobId: "302",
+        jobPublicId: "01950000-0000-7000-8000-000000000302",
+        jobName: "test-unit",
+        attempt: 1,
+        displayPath: "target/test-results/junit.xml",
+        artifactName: null,
+        sizeBytes: 1024,
+        createdAt: "2026-12-18T12:00:01.000Z",
+      },
+    ];
+
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #240",
+          run: sampleRun,
+          jobs,
+          stepArtifacts,
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          mcpActions: [],
+          mutations: [],
+          fuzzSummaries: {},
+        },
+        form: null,
+      },
+    });
+
+    assert.match(body, /aria-expanded="false"[^>]*aria-controls="run-artifacts-body"/);
+    assert.match(body, /id="run-artifacts-body"[^>]*hidden/);
+    assert.match(body, /aria-label="Jump to 2 artifacts for test-unit"/);
+    assert.match(body, /2 artifacts ↑/);
+    assert.match(body, /aria-label="Download target\/coverage\/lcov\.info from test-unit"/);
+
+    const noArtifactJobRender = render(runDetailPage, {
+      props: {
+        data: {
+          initialJobId: "301",
+          pageTitle: "Run #240",
+          run: sampleRun,
+          jobs,
+          stepArtifacts,
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          mcpActions: [],
+          mutations: [],
+          fuzzSummaries: {},
+        },
+        form: null,
+      },
+    }).body;
+    assert.doesNotMatch(noArtifactJobRender, /aria-label="Jump to .* for build-linux"/);
+  });
 });
