@@ -28,6 +28,10 @@ const STYLE_PRIORITY: Record<AnnotationStyle, number> = {
   info: 3,
 };
 
+function layoutForStyle(style: AnnotationStyle): RunSummaryLayout {
+  return style === "error" || style === "warning" ? "banner" : "card";
+}
+
 export function formatContextTitle(context: string): string {
   const cleaned = context.trim();
   if (cleaned.length === 0 || cleaned === "step-summary") {
@@ -77,8 +81,6 @@ export function buildRunSummaryItems(
     }
     jobsWithAnnotations.add(annotation.jobId);
     const job = jobsById.get(annotation.jobId) ?? null;
-    const layout: RunSummaryLayout =
-      annotation.style === "error" || annotation.style === "warning" ? "banner" : "card";
     items.push({
       id: `annotation-${annotation.id}`,
       job,
@@ -88,7 +90,7 @@ export function buildRunSummaryItems(
       title: formatContextTitle(annotation.context),
       style: annotation.style,
       markdown: annotation.markdown,
-      layout,
+      layout: layoutForStyle(annotation.style),
     });
   }
 
@@ -109,7 +111,7 @@ export function buildRunSummaryItems(
       title: `${job.name} Summary`,
       style,
       markdown: job.summary!.trim(),
-      layout: style === "error" ? "banner" : "card",
+      layout: layoutForStyle(style),
     });
   }
 

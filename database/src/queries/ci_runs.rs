@@ -1498,7 +1498,10 @@ const WATCH_RUNS_BATCH_MAX: usize = 64;
     clippy::as_conversions,
     reason = "widening u16 bounds in const assert where From is not const"
 )]
-const _: () = assert!(WATCH_RUNS_BATCH_MAX * (RUN_JOBS_MAX as usize) <= (u16::MAX as usize));
+const _: () = {
+    assert!(WATCH_RUNS_BATCH_MAX * (RUN_JOBS_MAX as usize) <= (u16::MAX as usize));
+    assert!(WATCH_RUNS_BATCH_MAX * (RUN_ANNOTATIONS_PER_RUN_MAX as usize) <= (u16::MAX as usize));
+};
 
 pub async fn read_runs_for_watch(
     connection: &mut crate::ReadConnection<'_>,
@@ -5952,11 +5955,17 @@ async fn clear_job_annotations(
     connection: &mut crate::WriteConnection<'_>,
     jobs: &[crate::types::JobId],
 ) -> Result<(), crate::Error> {
+    assert_ne!(jobs.len(), 0, "clear_job_annotations requires at least one job");
+    assert!(jobs.len() <= usize::from(RUN_JOBS_MAX), "clear_job_annotations exceeded RUN_JOBS_MAX");
+    let max_deleted = jobs
+        .len()
+        .checked_mul(usize::from(RUN_ANNOTATIONS_PER_JOB_MAX))
+        .unwrap_or_else(|| unreachable!("RUN_JOBS_MAX * RUN_ANNOTATIONS_PER_JOB_MAX fits usize"));
     diesel::delete(
         crate::schema::run_annotations::table
             .filter(crate::schema::run_annotations::job_id.eq_any(jobs)),
     )
-    .execute_at_most(connection, jobs.len() * usize::from(RUN_ANNOTATIONS_PER_JOB_MAX))
+    .execute_at_most(connection, max_deleted)
     .await?;
     Ok(())
 }
@@ -5964,6 +5973,10 @@ async fn clear_job_annotations(
 const RUN_ANNOTATION_BYTES_MAX: usize = 2 * 1024 * 1024;
 pub const RUN_ANNOTATIONS_PER_JOB_MAX: u16 = 64;
 pub const RUN_ANNOTATIONS_PER_RUN_MAX: u16 = 512;
+
+const _: () = assert!(RUN_ANNOTATIONS_PER_JOB_MAX > 0);
+const _: () = assert!(RUN_ANNOTATIONS_PER_JOB_MAX <= RUN_ANNOTATIONS_PER_RUN_MAX);
+const _: () = assert!(RUN_ANNOTATION_BYTES_MAX >= crate::types::ANNOTATION_MARKDOWN_BYTES_MAX);
 
 #[derive(diesel::Queryable, diesel::Selectable)]
 #[diesel(table_name = crate::schema::run_annotations, check_for_backend(diesel::pg::Pg))]
@@ -6073,9 +6086,10 @@ pub async fn upsert_run_annotations(
         .select(crate::schema::jobs::id)
         .load_at_most_one(connection)
         .await?;
-    if active.is_none() {
+    let Some(active_job_id) = active else {
         return Ok(UpsertRunAnnotationsOutcome::StaleLease);
-    }
+    };
+    assert_eq!(active_job_id, job_id);
 
     if inputs.len() > usize::from(RUN_ANNOTATIONS_PER_JOB_MAX) {
         return Ok(UpsertRunAnnotationsOutcome::LimitExceeded);
@@ -6117,34 +6131,47 @@ pub async fn upsert_run_annotations(
         return Ok(UpsertRunAnnotationsOutcome::LimitExceeded);
     }
 
-    let mut stored = Vec::with_capacity(deduped.len());
-    for item in deduped.into_values() {
-        let row: RunAnnotationRow = diesel::insert_into(crate::schema::run_annotations::table)
-            .values((
+    let expected = u16::try_from(deduped.len())
+        .unwrap_or_else(|_| unreachable!("checked <= RUN_ANNOTATIONS_PER_JOB_MAX"));
+    let values: Vec<_> = deduped
+        .values()
+        .map(|item| {
+            (
                 crate::schema::run_annotations::job_id.eq(job_id),
                 crate::schema::run_annotations::context.eq(&item.context),
                 crate::schema::run_annotations::style.eq(item.style),
                 crate::schema::run_annotations::markdown.eq(&item.markdown),
                 crate::schema::run_annotations::created_at.eq(now),
                 crate::schema::run_annotations::updated_at.eq(now),
-            ))
-            .on_conflict((
-                crate::schema::run_annotations::job_id,
-                crate::schema::run_annotations::context,
-            ))
-            .do_update()
-            .set((
-                crate::schema::run_annotations::style.eq(item.style),
-                crate::schema::run_annotations::markdown.eq(&item.markdown),
-                crate::schema::run_annotations::updated_at.eq(now),
-            ))
-            .returning(RunAnnotationRow::as_select())
-            .get_one(connection)
-            .await?;
+            )
+        })
+        .collect();
+    let rows: Vec<RunAnnotationRow> = diesel::insert_into(crate::schema::run_annotations::table)
+        .values(&values)
+        .on_conflict((
+            crate::schema::run_annotations::job_id,
+            crate::schema::run_annotations::context,
+        ))
+        .do_update()
+        .set((
+            crate::schema::run_annotations::style
+                .eq(diesel::upsert::excluded(crate::schema::run_annotations::style)),
+            crate::schema::run_annotations::markdown
+                .eq(diesel::upsert::excluded(crate::schema::run_annotations::markdown)),
+            crate::schema::run_annotations::updated_at
+                .eq(diesel::upsert::excluded(crate::schema::run_annotations::updated_at)),
+        ))
+        .returning(RunAnnotationRow::as_select())
+        .get_exact(connection, expected)
+        .await?;
+    let mut stored = Vec::with_capacity(rows.len());
+    for row in rows {
         assert_eq!(row.job_id, job_id);
-        assert_eq!(row.context, item.context);
+        assert!(deduped.contains_key(&row.context));
         stored.push(row.into_record(run_row.id));
     }
-    bump_run_version_locked(connection, &run_row).await?;
+    assert_eq!(stored.len(), deduped.len());
+    let updated_run = bump_run_version_locked(connection, &run_row).await?;
+    assert_eq!(updated_run.id, run_row.id);
     Ok(UpsertRunAnnotationsOutcome::Stored(stored))
 }

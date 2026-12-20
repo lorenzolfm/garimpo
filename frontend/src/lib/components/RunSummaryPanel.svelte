@@ -69,7 +69,8 @@
 </script>
 
 {#snippet renderItemCard(item: RunSummaryItem)}
-  {@const isSelected = item.job !== null && item.job.id === selectedJobId}
+  {@const job = item.job}
+  {@const isSelected = job !== null && job.id === selectedJobId}
   <article
     class={`overflow-hidden rounded-md border transition-colors ${styleShellClasses(item.style)}`}
     data-annotation-style={item.style}
@@ -91,12 +92,12 @@
         <h3 class={`truncate text-xs font-semibold tracking-tight ${styleAccentText(item.style)}`}>
           {item.title}
         </h3>
-        {#if item.job !== null}
+        {#if job !== null}
           <Button
             type="button"
             variant="plain"
             size="sm"
-            onclick={() => onSelectJob(item.job!)}
+            onclick={() => onSelectJob(job)}
             aria-label={`Select job ${item.jobName}`}
             class={`max-w-44 truncate border px-1.5 py-0.5 font-mono text-[11px]
                     ${
@@ -117,12 +118,12 @@
           </span>
         {/if}
       </div>
-      {#if item.job !== null}
+      {#if job !== null}
         <Button
           type="button"
           variant="plain"
           size="sm"
-          onclick={() => onSelectJob(item.job!)}
+          onclick={() => onSelectJob(job)}
           aria-label={`Jump to job ${item.jobName}`}
           class="shrink-0 gap-1 px-2 py-1 font-mono text-[11px] font-medium text-fg-secondary
                  hover:bg-surface-elevated hover:text-fg-primary"

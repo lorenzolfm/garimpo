@@ -378,8 +378,11 @@ pub(crate) async fn execute_step_with_masker(
             .map_err(|error| StepError::Io(error.to_string()))?;
         let tmp_dir = crate::nix::TempDirGuard::create("garimpo-step-tmp")
             .map_err(|error| StepError::Io(error.to_string()))?;
-        let summary_workspace = crate::step_summary::StepSummaryWorkspace::prepare(tmp_dir.path())
+        let summary_dir = crate::nix::TempDirGuard::create("garimpo-step-summary")
             .map_err(|error| StepError::Io(error.to_string()))?;
+        let summary_workspace =
+            crate::step_summary::StepSummaryWorkspace::prepare(summary_dir.path())
+                .map_err(|error| StepError::Io(error.to_string()))?;
         let summary_mount = if is_container {
             Some(summary_workspace.container_mount_arg().map_err(StepError::InvalidWorkspacePath)?)
         } else {

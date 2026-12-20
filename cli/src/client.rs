@@ -108,5 +108,6 @@ pub async fn connect(
     Ok(crate::proto::control_service_client::ControlServiceClient::with_interceptor(
         channel,
         interceptor,
-    ))
+    )
+    .max_decoding_message_size(8 * 1024 * 1024))
 }

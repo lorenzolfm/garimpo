@@ -480,11 +480,18 @@ class RunBroker {
       if (this.closed || response.run === undefined) {
         return;
       }
-      const snapshot: RunSnapshot = {
-        run: runView(response.run),
-        jobs: runJobViews(response),
-        annotations: (response.annotations ?? []).map(runAnnotationView),
-      };
+      let snapshot: RunSnapshot;
+      try {
+        snapshot = {
+          run: runView(response.run),
+          jobs: runJobViews(response),
+          annotations: (response.annotations ?? []).map(runAnnotationView),
+        };
+      } catch (caught: unknown) {
+        this.broadcastProblem("Live run updates interrupted", caught);
+        this.disconnect();
+        return;
+      }
       this.latestSnapshot = snapshot;
       this.broadcast("run", snapshot);
       for (const job of response.jobs) {

@@ -10,6 +10,12 @@ let render;
 let markdownLib;
 /** @type {typeof import("../src/lib/run-summary")} */
 let runSummaryLib;
+/** @type {typeof import("../src/lib/server/ci")} */
+let ciServerLib;
+/** @type {typeof import("../src/lib/server/grpc")} */
+let grpcLib;
+/** @type {typeof import("../src/lib/proto/garimpo/v1/types")} */
+let protoTypes;
 /** @type {import("svelte").Component<any>} */
 let MarkdownSummary;
 /** @type {import("svelte").Component<any>} */
@@ -27,6 +33,13 @@ before(async () => {
   );
   runSummaryLib = /** @type {typeof runSummaryLib} */ (
     await vite.ssrLoadModule("/src/lib/run-summary.ts")
+  );
+  ciServerLib = /** @type {typeof ciServerLib} */ (
+    await vite.ssrLoadModule("/src/lib/server/ci.ts")
+  );
+  grpcLib = /** @type {typeof grpcLib} */ (await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
+  protoTypes = /** @type {typeof protoTypes} */ (
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts")
   );
   MarkdownSummary = (await vite.ssrLoadModule("/src/lib/components/MarkdownSummary.svelte"))
     .default;
@@ -240,5 +253,49 @@ describe("run summary rollup and panel", () => {
     assert.match(body, /Select job db:migrate-check/);
     assert.match(body, /Jump to job test:unit/);
     assert.match(body, /https:\/\/staging\.example\.com\//);
+  });
+
+  it("validates RunAnnotation gRPC boundary values strictly", () => {
+    const valid = {
+      id: 7n,
+      runId: 55n,
+      jobId: 101n,
+      context: "coverage",
+      style: protoTypes.AnnotationStyle.INFO,
+      markdown: "90% covered",
+    };
+    assert.equal(ciServerLib.runAnnotationView(valid).style, "info");
+    assert.equal(
+      ciServerLib.runAnnotationView({ ...valid, style: protoTypes.AnnotationStyle.ERROR }).style,
+      "error",
+    );
+    assert.throws(
+      () =>
+        ciServerLib.runAnnotationView({
+          ...valid,
+          style: protoTypes.AnnotationStyle.UNSPECIFIED,
+        }),
+      grpcLib.InvalidResponseError,
+    );
+    assert.throws(
+      () =>
+        ciServerLib.runAnnotationView({
+          ...valid,
+          style: /** @type {any} */ (99),
+        }),
+      grpcLib.InvalidResponseError,
+    );
+    assert.throws(
+      () => ciServerLib.runAnnotationView({ ...valid, id: 0n }),
+      grpcLib.InvalidResponseError,
+    );
+    assert.throws(
+      () => ciServerLib.runAnnotationView({ ...valid, context: "" }),
+      grpcLib.InvalidResponseError,
+    );
+    assert.throws(
+      () => ciServerLib.runAnnotationView({ ...valid, markdown: "" }),
+      grpcLib.InvalidResponseError,
+    );
   });
 });

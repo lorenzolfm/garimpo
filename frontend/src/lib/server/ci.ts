@@ -198,6 +198,8 @@ export function runJobViews(
 
 function annotationStyleName(style: AnnotationStyle): AnnotationStyleName {
   switch (style) {
+    case AnnotationStyle.INFO:
+      return "info";
     case AnnotationStyle.SUCCESS:
       return "success";
     case AnnotationStyle.WARNING:
@@ -205,11 +207,26 @@ function annotationStyleName(style: AnnotationStyle): AnnotationStyleName {
     case AnnotationStyle.ERROR:
       return "error";
     default:
-      return "info";
+      throw new InvalidResponseError(`Unknown AnnotationStyle: ${String(style)}`);
   }
 }
 
 export function runAnnotationView(annotation: RunAnnotation): RunAnnotationView {
+  if (annotation.id <= 0n) {
+    throw new InvalidResponseError(`RunAnnotation.id must be positive: ${annotation.id}`);
+  }
+  if (annotation.runId <= 0n) {
+    throw new InvalidResponseError(`RunAnnotation.run_id must be positive: ${annotation.runId}`);
+  }
+  if (annotation.jobId <= 0n) {
+    throw new InvalidResponseError(`RunAnnotation.job_id must be positive: ${annotation.jobId}`);
+  }
+  if (annotation.context.length === 0) {
+    throw new InvalidResponseError("RunAnnotation.context must be non-empty");
+  }
+  if (annotation.markdown.length === 0) {
+    throw new InvalidResponseError("RunAnnotation.markdown must be non-empty");
+  }
   return {
     id: annotation.id.toString(),
     runId: annotation.runId.toString(),

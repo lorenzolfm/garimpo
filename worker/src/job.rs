@@ -80,6 +80,12 @@ const _: () = assert!(report_backoff_total().as_secs() >= REPORT_WINDOW.as_secs(
 const _: () = assert!(COMPLETE_RPC_STEPS_MAX == REPORT_ATTEMPTS + 1);
 const _: () = assert!(!RENEW_EVERY_MAX.is_zero());
 const _: () = assert!(RUN_JOBS_MAX > 0);
+const _: () = assert!(
+    ANNOTATIONS_BATCH_BYTES_MAX
+        >= crate::step_summary::ANNOTATION_MAX_BYTES
+            + crate::step_summary::ANNOTATION_CONTEXT_MAX_LEN
+            + 64
+);
 const _: () = assert!(MIRROR_COMMIT_REFS_MAX > 0);
 const _: () = assert!(MIRROR_PRUNE_BATCH_MAX > 0);
 const _: () = assert!(MIRROR_REF_LIST_BYTES_MAX > 0);
@@ -4344,27 +4350,17 @@ async fn execute_step(
         },
         StepJobTarget::Command(_) | StepJobTarget::DefaultCommand => Vec::new(),
     };
+    if !masker.is_empty() {
+        logs.mask_with(std::sync::Arc::clone(masker));
+    }
     let cache_dir = if secrets.is_empty() {
         context.options.state_dir.join(crate::agent::CACHE_DIR)
     } else {
-        match crate::secrets::SecretMasker::from_secrets(secrets.iter().map(|(_, value)| value)) {
-            Ok(masker) => logs.mask_with(std::sync::Arc::new(masker)),
-            Err(error) => return (failed(None, format!("{error}.")), stats),
-        }
         scratch.join("cache")
     };
     if let Err(ending) = prepare_scratch(scratch) {
         return (ending, stats);
     }
-    let summary_workspace = match crate::step_summary::StepSummaryWorkspace::prepare(scratch) {
-        Ok(workspace) => workspace,
-        Err(error) => {
-            return (
-                infra_failed(format!("Could not prepare step summary directory: {error}.")),
-                stats,
-            );
-        },
-    };
 
     let base_env = job_env(runtime_env, &context.options.state_dir, scratch);
     let source = scratch.join("src");
@@ -4392,6 +4388,15 @@ async fn execute_step(
     {
         return (ending, stats);
     }
+    let summary_workspace = match crate::step_summary::StepSummaryWorkspace::prepare(scratch) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            return (
+                infra_failed(format!("Could not prepare step summary directory: {error}.")),
+                stats,
+            );
+        },
+    };
 
     let flake = if run.root_flake_has_x86_64_linux_checks.is_some()
         || matches!(target, StepJobTarget::CiTomlStep { .. })
@@ -4772,9 +4777,15 @@ async fn upload_step_annotations(
     annotations: &[crate::step_summary::CollectedAnnotation],
     logs: &crate::upload::Sender,
 ) {
+    assert_ne!(annotations.len(), 0);
+    assert!(annotations.len() <= crate::step_summary::ANNOTATION_FILES_MAX);
     let mut batch: Vec<crate::proto::RunAnnotationInput> = Vec::new();
     let mut batch_bytes = 0usize;
     for item in annotations {
+        assert_ne!(item.context, "");
+        assert!(item.context.len() <= crate::step_summary::ANNOTATION_CONTEXT_MAX_LEN);
+        assert_ne!(item.markdown, "");
+        assert!(item.markdown.len() <= crate::step_summary::ANNOTATION_MAX_BYTES);
         let item_bytes = item.context.len() + item.markdown.len() + 64;
         if !batch.is_empty() && batch_bytes.saturating_add(item_bytes) > ANNOTATIONS_BATCH_BYTES_MAX
         {
@@ -4800,6 +4811,8 @@ async fn send_annotations_batch(
     annotations: Vec<crate::proto::RunAnnotationInput>,
     logs: &crate::upload::Sender,
 ) {
+    assert_ne!(annotations.len(), 0);
+    assert!(annotations.len() <= crate::step_summary::ANNOTATION_FILES_MAX);
     let count = annotations.len();
     let request =
         crate::proto::UpsertRunAnnotationsRequest { job_id: job.id, lease_id, annotations };
@@ -4813,6 +4826,7 @@ fn apply_step_summary_to_ending(
     collected: &crate::step_summary::CollectedStepSummary,
     masker: &crate::secrets::SecretMasker,
 ) {
+    assert!(!collected.is_empty());
     let summary_slot = match ending {
         Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(input)) => {
             &mut input.summary_markdown
@@ -4840,7 +4854,9 @@ fn apply_step_summary_to_ending(
         &collected.annotations,
         masker,
     );
-    *summary_slot = Some(distilled);
+    if !distilled.is_empty() {
+        *summary_slot = Some(distilled);
+    }
 }
 
 fn build_job_secret_masker(
@@ -7743,6 +7759,38 @@ mod tests {
         assert!(assignment.cache_push_name.is_none());
         assert_eq!(assignment.cache_upstream_public_keys, Vec::<String>::new());
         assert_eq!(assignment.cache_machines, Vec::new());
+    }
+
+    #[tokio::test]
+    async fn a_step_with_secrets_keeps_its_summary_workspace_after_checkout_alone() {
+        let root =
+            std::env::temp_dir().join(format!("garimpo-secret-summary-{}", uuid::Uuid::new_v4()));
+        let ci_toml = r#"
+            [[steps]]
+            name = "deploy"
+            command = """
+printf '## Deploy\n\nToken: %s\n' "$TOKEN" >> "$GARIMPO_STEP_SUMMARY"
+printf 'Deployed with %s\n' "$TOKEN" > "$GARIMPO_ANNOTATIONS_DIR/success.deploy.md"
+"""
+            secrets = ["TOKEN"]
+        "#;
+        let (context, sha) = context_for_steps(&root, ci_toml);
+        let assignment =
+            step_assignment(1, &sha, "deploy", &["TOKEN"], &[("TOKEN", "top-secret-deploy-token")]);
+        let (ending, _, logs) = execute_assignment(&context, &assignment).await;
+        let crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
+            succeeded,
+        )) = ending
+        else {
+            panic!("expected step with secrets to succeed, got {ending:?}, logs:\n{logs}");
+        };
+        let summary = succeeded.summary_markdown.expect("distilled step summary");
+        assert!(summary.contains("## Deploy"), "{summary}");
+        assert!(summary.contains("#### [SUCCESS] `deploy`"), "{summary}");
+        assert!(summary.contains("[REDACTED]"), "{summary}");
+        assert!(!summary.contains("top-secret-deploy-token"), "{summary}");
+
+        drop(std::fs::remove_dir_all(&root));
     }
 
     async fn execute_assignment(

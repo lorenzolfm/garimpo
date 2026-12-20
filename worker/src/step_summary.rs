@@ -20,6 +20,9 @@ const TRUNCATION_NOTICE: &str = "\n\n... (truncated to fit size limit)";
 
 const _: () = assert!(STEP_SUMMARY_MAX_BYTES == 1_048_576);
 const _: () = assert!(ANNOTATION_MAX_BYTES == 1_048_576);
+const _: () = assert!(ANNOTATION_FILES_MAX <= DIRECTORY_ENTRIES_MAX);
+const _: () = assert!(STEP_SUMMARY_MAX_BYTES <= COLLECTED_BYTES_MAX);
+const _: () = assert!(ANNOTATION_MAX_BYTES <= COLLECTED_BYTES_MAX);
 const _: () = assert!(CHECK_RUN_SUMMARY_MAX_BYTES == 65_535);
 const _: () = assert!(TRUNCATION_NOTICE.len() < CHECK_RUN_SUMMARY_MAX_BYTES);
 
@@ -85,6 +88,7 @@ impl CollectedStepSummary {
 
     #[must_use]
     pub fn all_annotations_for_upload(&self) -> Vec<CollectedAnnotation> {
+        assert!(self.annotations.len() <= ANNOTATION_FILES_MAX);
         let mut out = self.annotations.clone();
         if let Some(summary) = &self.custom_summary
             && !out.iter().any(|item| item.context == STEP_SUMMARY_ANNOTATION_CONTEXT)
@@ -96,6 +100,7 @@ impl CollectedStepSummary {
                 markdown: summary.clone(),
             });
         }
+        assert!(out.len() <= ANNOTATION_FILES_MAX);
         out
     }
 }
@@ -225,12 +230,17 @@ fn collect_annotations_dir(
         if let Ok(name) = entry.file_name().to_str()
             && !matches!(name, "." | "..")
         {
+            if names.len() == DIRECTORY_ENTRIES_MAX {
+                return Vec::new();
+            }
             names.push(name.to_owned());
         }
     }
+    assert!(names.len() <= DIRECTORY_ENTRIES_MAX);
     names.sort();
     let limit = ANNOTATION_FILES_MAX - usize::from(summary.is_some());
     let mut collected_bytes = summary.map_or(0, str::len);
+    assert!(collected_bytes <= COLLECTED_BYTES_MAX);
     let mut by_context: std::collections::BTreeMap<String, CollectedAnnotation> =
         std::collections::BTreeMap::new();
     for file_name in names {
@@ -249,14 +259,29 @@ fn collect_annotations_dir(
         if previous.is_none() && by_context.len() == limit {
             continue;
         }
-        let next_bytes = collected_bytes - previous.map_or(0, |item| item.markdown.len())
-            + parsed.markdown.len();
+        let previous_bytes = previous.map_or(0, |item| item.markdown.len());
+        assert!(previous_bytes <= collected_bytes);
+        let next_bytes = collected_bytes - previous_bytes + parsed.markdown.len();
         if next_bytes <= COLLECTED_BYTES_MAX {
             collected_bytes = next_bytes;
             by_context.insert(parsed.context.clone(), parsed);
         }
     }
+    assert!(by_context.len() <= limit);
+    assert!(collected_bytes <= COLLECTED_BYTES_MAX);
     by_context.into_values().collect()
+}
+
+fn strip_ascii_extension<'a>(file_name: &'a str, extensions: &[&str]) -> &'a str {
+    let Some(ext) = std::path::Path::new(file_name).extension().and_then(std::ffi::OsStr::to_str)
+    else {
+        return file_name;
+    };
+    if extensions.iter().any(|candidate| ext.eq_ignore_ascii_case(candidate)) {
+        let stem_len = file_name.len() - ext.len() - 1;
+        return &file_name[..stem_len];
+    }
+    file_name
 }
 
 fn parse_annotation_file(
@@ -269,6 +294,9 @@ fn parse_annotation_file(
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
     {
+        if truncated {
+            return None;
+        }
         let raw_str = std::str::from_utf8(bytes).ok()?;
         let parsed: RawJsonAnnotation = serde_json::from_str(raw_str).ok()?;
         let style = match parsed.style.as_deref() {
@@ -278,18 +306,14 @@ fn parse_annotation_file(
         let raw_context = parsed
             .context
             .as_deref()
-            .unwrap_or_else(|| file_name.strip_suffix(".json").unwrap_or(file_name));
+            .unwrap_or_else(|| strip_ascii_extension(file_name, &["json"]));
         let context = sanitize_context(raw_context, masker)?;
         let markdown =
-            sanitize_markdown(parsed.markdown.as_bytes(), truncated, ANNOTATION_MAX_BYTES, masker)?;
+            sanitize_markdown(parsed.markdown.as_bytes(), false, ANNOTATION_MAX_BYTES, masker)?;
         return Some(CollectedAnnotation { context, style, markdown });
     }
 
-    let stem = file_name
-        .strip_suffix(".md")
-        .or_else(|| file_name.strip_suffix(".markdown"))
-        .or_else(|| file_name.strip_suffix(".txt"))
-        .unwrap_or(file_name);
+    let stem = strip_ascii_extension(file_name, &["md", "markdown", "txt"]);
     let (style, raw_context) = match stem.split_once('.') {
         Some((prefix, rest)) if !rest.is_empty() => match AnnotationStyle::parse(prefix) {
             Some(parsed_style) => (parsed_style, rest),
@@ -326,14 +350,17 @@ fn read_regular_file_bounded(
     if truncated {
         buffer.truncate(max_bytes);
     }
+    assert!(buffer.len() <= max_bytes);
     Some((buffer, truncated))
 }
 
 #[must_use]
 pub fn sanitize_context(raw: &str, masker: &crate::secrets::SecretMasker) -> Option<String> {
     let redacted = masker.mask_str(raw);
-    let mut out = String::with_capacity(redacted.len().min(ANNOTATION_CONTEXT_MAX_LEN));
-    for byte in redacted.bytes() {
+    let cleaned = crate::secrets::strip_ansi(&redacted);
+    let sanitized = masker.mask_str(&cleaned);
+    let mut out = String::with_capacity(sanitized.len().min(ANNOTATION_CONTEXT_MAX_LEN));
+    for byte in sanitized.bytes() {
         if out.len() >= ANNOTATION_CONTEXT_MAX_LEN {
             break;
         }
@@ -344,7 +371,15 @@ pub fn sanitize_context(raw: &str, masker: &crate::secrets::SecretMasker) -> Opt
         }
     }
     let trimmed = out.trim_matches('-').to_owned();
+    assert!(trimmed.len() <= ANNOTATION_CONTEXT_MAX_LEN);
     if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
+fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
+    match std::str::from_utf8(bytes) {
+        Err(error) if error.error_len().is_none() => &bytes[..error.valid_up_to()],
+        Ok(_) | Err(_) => bytes,
+    }
 }
 
 #[must_use]
@@ -354,12 +389,13 @@ pub fn sanitize_markdown(
     max_bytes: usize,
     masker: &crate::secrets::SecretMasker,
 ) -> Option<String> {
-    let lossy = String::from_utf8_lossy(bytes);
+    let lossy = String::from_utf8_lossy(trim_incomplete_utf8_tail(bytes));
     let no_nul = lossy.replace('\0', "");
-    let no_ansi = strip_ansi(&no_nul);
+    let masked_first = masker.mask_str(&no_nul);
+    let no_ansi = crate::secrets::strip_ansi(&masked_first);
     let redacted = if was_truncated {
         let safe = masker.new_stream().push(no_ansi.as_bytes());
-        String::from_utf8_lossy(&safe).into_owned()
+        String::from_utf8_lossy(trim_incomplete_utf8_tail(&safe)).into_owned()
     } else {
         masker.mask_str(&no_ansi)
     };
@@ -368,6 +404,7 @@ pub fn sanitize_markdown(
         return None;
     }
     let bounded = truncate_utf8_with_notice(trimmed, max_bytes, was_truncated);
+    assert!(bounded.len() <= max_bytes);
     if bounded.trim().is_empty() { None } else { Some(bounded) }
 }
 
@@ -396,7 +433,8 @@ pub fn distill_check_run_summary(
     }
     let combined = sections.join("\n\n");
     let no_nul = combined.replace('\0', "");
-    let no_ansi = strip_ansi(&no_nul);
+    let masked_first = masker.mask_str(&no_nul);
+    let no_ansi = crate::secrets::strip_ansi(&masked_first);
     let redacted = masker.mask_str(&no_ansi);
     let result = truncate_utf8_with_notice(redacted.trim(), CHECK_RUN_SUMMARY_MAX_BYTES, false);
     assert!(result.len() <= CHECK_RUN_SUMMARY_MAX_BYTES);
@@ -423,28 +461,7 @@ fn truncate_utf8_with_notice(text: &str, max_bytes: usize, force_notice: bool) -
         }
         out.truncate(fallback);
     }
-    out
-}
-
-fn strip_ansi(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == 0x1b && index + 1 < bytes.len() && bytes[index + 1] == b'[' {
-            index += 2;
-            while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
-                index += 1;
-            }
-            if index < bytes.len() {
-                index += 1;
-            }
-            continue;
-        }
-        let ch = input[index..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        index += ch.len_utf8();
-    }
+    assert!(out.len() <= max_bytes);
     out
 }
 
@@ -570,5 +587,57 @@ mod tests {
         assert!(distilled.len() <= super::CHECK_RUN_SUMMARY_MAX_BYTES);
         assert!(distilled.ends_with(super::TRUNCATION_NOTICE));
         assert!(distilled.starts_with("step passed"));
+    }
+
+    #[test]
+    fn strips_osc_sequences_handles_uppercase_extensions_and_rejects_oversized_json() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-step-summary-edge").unwrap();
+        let workspace = super::StepSummaryWorkspace::prepare(temp.path()).unwrap();
+        let dir = workspace.annotations_dir();
+
+        let secret = crate::secrets::SecretValue::new("secret-token-xyz");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+
+        std::fs::write(
+            dir.join("warning.Drift.MD"),
+            concat!(
+                "link \x1b]8;;https://evil.example\x07click\x1b]8;;\x07 ",
+                "secret-\x1b[31mtoken-xyz\x1b[0m",
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("Bench.JSON"), r#"{"style":"success","markdown":"ok"}"#).unwrap();
+
+        let oversized_json = format!(
+            r#"{{"context":"huge","style":"info","markdown":"short"}}{}"#,
+            " ".repeat(super::ANNOTATION_MAX_BYTES)
+        );
+        std::fs::write(dir.join("huge.json"), oversized_json).unwrap();
+
+        let collected = workspace.collect(&masker);
+        assert_eq!(collected.annotations.len(), 2);
+
+        let drift = collected.annotations.iter().find(|item| item.context == "Drift").unwrap();
+        assert_eq!(drift.style, super::AnnotationStyle::Warning);
+        assert!(!drift.markdown.contains('\x1b'));
+        assert!(!drift.markdown.contains("https://evil.example"));
+        assert!(!drift.markdown.contains("secret-token-xyz"));
+        assert!(drift.markdown.contains(crate::secrets::REDACTED));
+
+        let bench = collected.annotations.iter().find(|item| item.context == "Bench").unwrap();
+        assert_eq!(bench.style, super::AnnotationStyle::Success);
+        assert_eq!(bench.markdown, "ok");
+    }
+
+    #[test]
+    fn skips_annotations_dir_when_entry_limit_is_exceeded() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-step-summary-dir-cap").unwrap();
+        let workspace = super::StepSummaryWorkspace::prepare(temp.path()).unwrap();
+        let dir = workspace.annotations_dir();
+        for index in 0..=super::DIRECTORY_ENTRIES_MAX {
+            std::fs::write(dir.join(format!("item-{index:03}.md")), "note").unwrap();
+        }
+        let collected = workspace.collect(&crate::secrets::SecretMasker::empty());
+        assert_eq!(collected.annotations, Vec::new());
     }
 }
