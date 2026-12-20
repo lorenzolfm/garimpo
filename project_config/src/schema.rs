@@ -86,6 +86,8 @@ pub struct TriggerPolicy {
     pub(crate) on_tag: Option<bool>,
     pub(crate) branches: Vec<String>,
     pub(crate) tags: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) schedules: Vec<TriggerSchedule>,
 }
 
 impl TriggerPolicy {
@@ -112,6 +114,43 @@ impl TriggerPolicy {
     #[must_use]
     pub fn tags(&self) -> &[String] {
         &self.tags
+    }
+
+    #[must_use]
+    pub fn schedules(&self) -> &[TriggerSchedule] {
+        &self.schedules
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct TriggerSchedule {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) name: Option<String>,
+    pub(crate) cron: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) branch: Option<String>,
+    pub(crate) time_zone: String,
+}
+
+impl TriggerSchedule {
+    #[must_use]
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
+    #[must_use]
+    pub fn cron(&self) -> &str {
+        &self.cron
+    }
+
+    #[must_use]
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
+    #[must_use]
+    pub fn time_zone(&self) -> &str {
+        &self.time_zone
     }
 }
 
@@ -367,6 +406,20 @@ pub(crate) struct RawTriggerPolicy {
     pub(crate) branches: Vec<String>,
     #[serde(default)]
     pub(crate) tags: Vec<String>,
+    #[serde(default)]
+    pub(crate) schedules: Vec<RawTriggerSchedule>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawTriggerSchedule {
+    #[serde(default)]
+    pub(crate) name: Option<String>,
+    pub(crate) cron: String,
+    #[serde(default)]
+    pub(crate) branch: Option<String>,
+    #[serde(default = "default_schedule_time_zone")]
+    pub(crate) time_zone: String,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -433,4 +486,8 @@ const fn default_stop_on_crash() -> bool {
 
 const fn default_mutation_diff_timeout_seconds() -> u32 {
     crate::validate::MUTATION_DIFF_TIMEOUT_SECONDS_DEFAULT
+}
+
+fn default_schedule_time_zone() -> String {
+    crate::validate::TRIGGER_SCHEDULE_TIME_ZONE_DEFAULT.to_owned()
 }

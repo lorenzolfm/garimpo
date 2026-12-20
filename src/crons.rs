@@ -174,6 +174,34 @@ pub const PRUNE_WEBHOOK_PAYLOADS: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
+pub const CI_SCHEDULE_TICK: crate::cron::Cron = crate::cron::Cron::new(
+    "ci-schedule-tick",
+    std::time::Duration::from_mins(1),
+    std::time::Duration::from_secs(30),
+    database::Budget::of(1),
+    |context, _stop| {
+        Box::pin(async move {
+            let summary =
+                features::ci_schedules::tick_ci_schedules(&context.database.pool()).await?;
+            if summary.triggered > 0
+                || summary.skipped_disabled > 0
+                || summary.skipped_no_head_sha > 0
+                || summary.skipped_invalid > 0
+            {
+                tracing::info!(
+                    checked = summary.checked,
+                    triggered = summary.triggered,
+                    skipped_disabled = summary.skipped_disabled,
+                    skipped_no_head_sha = summary.skipped_no_head_sha,
+                    skipped_invalid = summary.skipped_invalid,
+                    "ticked declarative CI schedules"
+                );
+            }
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
 pub const ENQUEUE_ANALYSES: crate::cron::Cron = crate::cron::Cron::new(
     "enqueue-analyses",
     std::time::Duration::from_mins(5),
@@ -193,11 +221,12 @@ pub const ENQUEUE_ANALYSES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 8] {
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 9] {
     [
         enrolments,
         EXPIRE_CHALLENGES,
         BATCH_SCHEDULER_TICK,
+        CI_SCHEDULE_TICK,
         ARTIFACT_RETENTION,
         REFLECT_INSIGHTS,
         SENTINEL_SWEEP,

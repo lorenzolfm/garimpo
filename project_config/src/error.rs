@@ -62,6 +62,14 @@ pub enum ValidationError {
     InvalidTriggerTag { path: String, value: String },
     DuplicateTriggerTag { path: String, tag: String },
     TooManyTriggerTags { count: usize, max: usize },
+    TooManyTriggerSchedules { count: usize, max: usize },
+    InvalidTriggerScheduleName { path: String, value: String },
+    DuplicateTriggerScheduleName { path: String, name: String },
+    InvalidTriggerScheduleCron { path: String, value: String, reason: String },
+    TriggerScheduleIntervalTooShort { path: String, value: String, min_minutes: u8 },
+    InvalidTriggerScheduleBranch { path: String, value: String },
+    InvalidTriggerScheduleTimeZone { path: String, value: String },
+    DuplicateTriggerSchedule { path: String },
     NoTargets,
     TooManyTargets { count: usize, max: usize },
     DuplicateTargetName { path: String, name: String },
@@ -143,6 +151,44 @@ impl std::fmt::Display for ValidationError {
             Self::TooManyTriggerTags { count, max } => {
                 write!(formatter, "triggers.tags has {count} entries, exceeding maximum {max}")
             },
+            Self::TooManyTriggerSchedules { count, max } => {
+                write!(formatter, "triggers.schedules has {count} entries, exceeding maximum {max}")
+            },
+            Self::InvalidTriggerScheduleName { path, value } => write!(
+                formatter,
+                "{path} {:?} must be non-blank, free of control characters, and at most {} bytes",
+                preview_value(value),
+                crate::validate::TRIGGER_SCHEDULE_NAME_MAX_LEN,
+            ),
+            Self::DuplicateTriggerScheduleName { path, name } => {
+                write!(
+                    formatter,
+                    "{path} duplicates trigger schedule name {:?}",
+                    preview_value(name)
+                )
+            },
+            Self::InvalidTriggerScheduleCron { path, value, reason } => write!(
+                formatter,
+                "{path} {:?} is not a valid 5-field POSIX cron expression: {reason}",
+                preview_value(value),
+            ),
+            Self::TriggerScheduleIntervalTooShort { path, value, min_minutes } => write!(
+                formatter,
+                "{path} {:?} fires more frequently than the minimum {min_minutes}-minute interval",
+                preview_value(value),
+            ),
+            Self::InvalidTriggerScheduleBranch { path, value } => {
+                write!(formatter, "{path} {:?} must be a valid branch name", preview_value(value))
+            },
+            Self::InvalidTriggerScheduleTimeZone { path, value } => write!(
+                formatter,
+                "{path} {:?} must be a valid IANA time zone name",
+                preview_value(value),
+            ),
+            Self::DuplicateTriggerSchedule { path } => write!(
+                formatter,
+                "{path} duplicates an earlier schedule with the same cron, branch, and time_zone",
+            ),
             Self::NoTargets => formatter.write_str(
                 "config must declare at least one fuzz_targets or mutation_targets entry",
             ),

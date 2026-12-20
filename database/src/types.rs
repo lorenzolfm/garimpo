@@ -73,6 +73,7 @@ pub use self::ids::AdminUserId;
 pub use self::ids::AnalysisId;
 pub use self::ids::AnalystId;
 pub use self::ids::AnalystInsightId;
+pub use self::ids::CiScheduleId;
 pub use self::ids::DataSourceFeedId;
 pub use self::ids::DataSourceId;
 pub use self::ids::InsightId;
