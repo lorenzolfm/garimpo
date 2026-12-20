@@ -1,6 +1,13 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import { AlertBanner, CopyButton, DataTable, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    Button,
+    CopyButton,
+    DataTable,
+    StatusBadge,
+    SurfaceCard,
+  } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import { shortSha, stateTone } from "$lib/runs";
@@ -63,14 +70,9 @@
           {/if}
         </p>
       </div>
-      <a
-        href={`/projects/${slug}/fuzzing`}
-        class="inline-flex min-h-9 items-center rounded-control border border-accent/50
-               bg-accent/10 px-3.5 text-xs font-semibold text-accent transition-colors
-               hover:bg-accent/20"
-      >
+      <Button href={`/projects/${slug}/fuzzing`} variant="warning" size="sm" class="min-h-9">
         Open Fuzzing tab
-      </a>
+      </Button>
     </div>
   </SurfaceCard>
 

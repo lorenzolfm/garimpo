@@ -1136,9 +1136,15 @@ describe("project observability route and layout", () => {
       },
     });
 
-    assert.match(body, /href="\/runs\?project=garimpo"[^>]*>\s*Runs\s*<\/a>/);
-    assert.match(body, /href="\/schedule"[^>]*>\s*Schedule\s*<\/a>/);
-    assert.match(body, /href="\/insights\?project=garimpo"[^>]*>\s*Insights\s*<\/a>/);
+    assert.match(
+      body,
+      /href="\/runs\?project=garimpo"[^>]*>(?:<!--.*?-->|\s)*Runs(?:<!--.*?-->|\s)*<\/a>/,
+    );
+    assert.match(body, /href="\/schedule"[^>]*>(?:<!--.*?-->|\s)*Schedule(?:<!--.*?-->|\s)*<\/a>/);
+    assert.match(
+      body,
+      /href="\/insights\?project=garimpo"[^>]*>(?:<!--.*?-->|\s)*Insights(?:<!--.*?-->|\s)*<\/a>/,
+    );
     assert.match(body, /href="\/projects\/garimpo"[^>]*>\s*Overview\s*<\/a>/);
     assert.match(body, /href="\/projects\/garimpo\/fuzzing"[^>]*>[\s\S]*?Fuzzing/);
     assert.match(body, /href="\/projects\/garimpo\/mutants"[^>]*>\s*Mutants\s*<\/a>/);
