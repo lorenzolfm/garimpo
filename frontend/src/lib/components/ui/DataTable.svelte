@@ -3,11 +3,13 @@
   import SurfaceCard from "./SurfaceCard.svelte";
 
   export type DataTableAlign = "left" | "right";
+  export type DataTableVariant = "card" | "embedded";
 
   export interface DataTableColumn {
     label: string;
     align?: DataTableAlign;
     class?: string;
+    title?: string;
   }
 
   export type DataTableColumns = readonly [DataTableColumn, ...DataTableColumn[]];
@@ -25,6 +27,7 @@
     captionVisible?: boolean;
     columns: DataTableColumns;
     density?: DataTableDensity;
+    variant?: DataTableVariant;
     class?: string;
     header?: Snippet;
     children: Snippet;
@@ -37,6 +40,7 @@
     captionVisible = false,
     columns,
     density = "default",
+    variant = "card",
     class: className = "",
     header,
     children,
@@ -72,6 +76,13 @@
     return style;
   }
 
+  function resolveVariant(value: DataTableVariant): DataTableVariant {
+    if (value !== "card" && value !== "embedded") {
+      throw new Error(`Invariant violation: unknown DataTableVariant ${String(value)}`);
+    }
+    return value;
+  }
+
   function resolveAlignClass(align: DataTableAlign | undefined): string {
     const resolved = align ?? "left";
     const alignClass = alignClasses[resolved];
@@ -104,17 +115,16 @@
     }
   }
 
-  const style = $derived.by(() => {
+  const resolved = $derived.by(() => {
     validateTableProps(caption, columns);
-    return resolveDensityStyle(density);
+    return {
+      style: resolveDensityStyle(density),
+      variant: resolveVariant(variant),
+    };
   });
 </script>
 
-<SurfaceCard
-  as="div"
-  padding="none"
-  class={className ? `overflow-hidden ${className}` : "overflow-hidden"}
->
+{#snippet tableContent()}
   {#if header}
     {@render header()}
   {/if}
@@ -128,21 +138,36 @@
       >
         {caption}
       </caption>
-      <thead class={style.thead}>
+      <thead class={resolved.style.thead}>
         <tr>
           {#each columns as column}
             <th
               scope="col"
-              class={[style.headerCell, resolveAlignClass(column.align), column.class]}
+              title={column.title || undefined}
+              class={[resolved.style.headerCell, resolveAlignClass(column.align), column.class]}
             >
               {column.label}
             </th>
           {/each}
         </tr>
       </thead>
-      <tbody class={style.tbody}>
+      <tbody class={resolved.style.tbody}>
         {@render children()}
       </tbody>
     </table>
   </div>
-</SurfaceCard>
+{/snippet}
+
+{#if resolved.variant === "embedded"}
+  <div class={className ? `overflow-hidden ${className}` : "overflow-hidden"}>
+    {@render tableContent()}
+  </div>
+{:else}
+  <SurfaceCard
+    as="div"
+    padding="none"
+    class={className ? `overflow-hidden ${className}` : "overflow-hidden"}
+  >
+    {@render tableContent()}
+  </SurfaceCard>
+{/if}

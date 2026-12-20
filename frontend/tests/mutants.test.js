@@ -469,7 +469,9 @@ describe("MutationReport and project mutants page SSR", () => {
     assert.match(body, /if sig\.is_valid\(\)/);
     assert.match(body, /All priorities/);
     assert.match(body, /Configured priority/);
-    assert.match(body, /Newly missed only/);
+    assert.match(body, /role="group"[^>]*aria-labelledby="[^"]+-label"/);
+    assert.match(body, /Filter clusters by priority tier/);
+    assert.match(body, /<button[^>]*aria-pressed="false"[^>]*>[\s\S]*?Newly missed only/);
     assert.match(body, /Showing 2 of 2\s+clusters/);
 
     const detailsOpenCount = (body.match(/<details\b/g) ?? []).length;

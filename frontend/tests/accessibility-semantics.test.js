@@ -225,6 +225,50 @@ describe("DataTable semantics", () => {
         }).body,
       /column label must be non-empty/,
     );
+
+    assert.throws(
+      () =>
+        render(dataTable, {
+          props: {
+            caption: "Invalid Variant",
+            variant: "floating",
+            columns: [{ label: "Name" }],
+            children: emptyRows,
+          },
+        }).body,
+      /unknown DataTableVariant/,
+    );
+  });
+
+  it("supports embedded variant without SurfaceCard and column title tooltips", () => {
+    const rows = createRawSnippet(() => ({
+      render: () => "<tr><td>alpha</td><td class='text-right'>+0.5s</td></tr>",
+    }));
+    const { body } = render(dataTable, {
+      props: {
+        caption: "Slowest tests",
+        variant: "embedded",
+        density: "compact",
+        columns: [
+          { label: "Test" },
+          {
+            label: "Change from main median",
+            align: "right",
+            title: "Median of up to three earlier main runs",
+          },
+        ],
+        children: rows,
+      },
+    });
+
+    assert.doesNotMatch(body, /\bsurface-card\b/);
+    assert.match(body, /\boverflow-x-auto\b/);
+    assert.match(body, /<caption[^>]*>\s*Slowest tests\s*<\/caption>/);
+    assert.match(
+      body,
+      /<th[^>]*scope="col"[^>]*title="Median of up to three earlier main runs"[^>]*>/,
+    );
+    assert.match(body, /<tbody[^>]*class="[^"]*\bdivide-y\b[^"]*\bdivide-border-subtle\b[^"]*"/);
   });
 });
 
