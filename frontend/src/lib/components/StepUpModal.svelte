@@ -60,15 +60,11 @@
     confirmLabel: string;
     confirmTone?: "primary" | "danger";
     hasPasskeys?: boolean | null;
+    totpEnabled?: boolean;
     initialMethod?: StepUpMethod;
     onConfirm: (stepUp: StepUpPayload) => Promise<void>;
     onClose: () => void;
   }
-
-  const STEP_UP_OPTIONS: readonly SegmentedToggleOption<StepUpMethod>[] = [
-    { value: "passkey", label: "Passkey" },
-    { value: "password", label: "Password + 2FA" },
-  ];
 
   let {
     open,
@@ -77,7 +73,8 @@
     summaryItems = [],
     confirmLabel,
     confirmTone = "primary",
-    hasPasskeys = true,
+    hasPasskeys = false,
+    totpEnabled = false,
     initialMethod = "passkey",
     onConfirm,
     onClose,
@@ -91,10 +88,11 @@
   const secondFactorCodeId = `${uid}-2fa-code`;
   const stepUpGroupId = `${uid}-step-up-method`;
 
+  let mounted = $state(false);
   let webauthnSupported = $state(false);
   let method = $state<StepUpMethod>("password");
   let password = $state("");
-  let secondFactorKind = $state<"none" | "totp" | "recovery">("none");
+  let selectedSecondFactor = $state<"totp" | "recovery">("totp");
   let secondFactorCode = $state("");
   let submitting = $state(false);
   let errorMessage = $state<string | null>(null);
@@ -104,7 +102,30 @@
   let userSelectedMethod = false;
   let previouslyFocused: HTMLElement | null = null;
 
-  const canUsePasskey = $derived(webauthnSupported && hasPasskeys !== false);
+  const canUsePasskey = $derived(webauthnSupported && hasPasskeys === true);
+  const passwordLabel = $derived(totpEnabled ? "Password + 2FA" : "Password");
+  const secondFactorKind = $derived<"none" | "totp" | "recovery">(
+    totpEnabled ? selectedSecondFactor : "none",
+  );
+  const stepUpOptions = $derived<readonly SegmentedToggleOption<StepUpMethod>[]>([
+    { value: "passkey", label: "Passkey", disabled: !canUsePasskey },
+    { value: "password", label: passwordLabel },
+  ]);
+  const passkeyUnavailableNote = $derived.by((): string | null => {
+    if (canUsePasskey) {
+      return null;
+    }
+    if (mounted && !webauthnSupported) {
+      return `WebAuthn passkeys are not supported in this browser. Verify with ${passwordLabel}.`;
+    }
+    if (hasPasskeys === false) {
+      return `No passkeys registered. Add one under Passkeys or verify with ${passwordLabel}.`;
+    }
+    if (hasPasskeys === null) {
+      return `Passkey status unavailable. Verify with ${passwordLabel}.`;
+    }
+    return null;
+  });
 
   function clearSecrets() {
     password = "";
@@ -113,6 +134,7 @@
 
   onMount(() => {
     webauthnSupported = isWebAuthnSupported();
+    mounted = true;
     if (
       open &&
       !userSelectedMethod &&
@@ -127,12 +149,12 @@
   $effect(() => {
     if (open && !wasOpen) {
       clearSecrets();
-      secondFactorKind = "none";
+      selectedSecondFactor = "totp";
       errorMessage = null;
       requiredPermission = null;
       submitting = false;
       userSelectedMethod = false;
-      if (initialMethod === "passkey" && webauthnSupported && hasPasskeys === true) {
+      if (initialMethod === "passkey" && canUsePasskey) {
         method = "passkey";
       } else {
         method = "password";
@@ -146,7 +168,7 @@
       }
     } else if (!open && wasOpen) {
       clearSecrets();
-      secondFactorKind = "none";
+      selectedSecondFactor = "totp";
       errorMessage = null;
       requiredPermission = null;
       userSelectedMethod = false;
@@ -154,6 +176,8 @@
         previouslyFocused.focus();
       }
       previouslyFocused = null;
+    } else if (open && method === "passkey" && !canUsePasskey) {
+      method = "password";
     }
     wasOpen = open;
   });
@@ -189,9 +213,9 @@
     requiredPermission = null;
 
     if (method === "passkey" && !canUsePasskey) {
-      errorMessage = !webauthnSupported
-        ? "WebAuthn passkeys are not supported in this browser."
-        : "No passkeys are registered on your account. Verify with Password + 2FA instead.";
+      errorMessage =
+        passkeyUnavailableNote ??
+        `Passkey verification is unavailable. Verify with ${passwordLabel} instead.`;
       return;
     }
 
@@ -201,7 +225,10 @@
         return;
       }
       if (secondFactorKind !== "none" && !secondFactorCode.trim()) {
-        errorMessage = "Enter your second factor code, or select None.";
+        errorMessage =
+          secondFactorKind === "totp"
+            ? "Enter your 6-digit TOTP code to continue."
+            : "Enter a recovery code to continue.";
         return;
       }
     }
@@ -318,31 +345,25 @@
       {/if}
 
       <form class="mt-4 space-y-4" onsubmit={handleSubmit}>
-        <SegmentedToggle
-          id={stepUpGroupId}
-          label="Step-Up Verification"
-          options={STEP_UP_OPTIONS}
-          bind:value={method}
-          disabled={submitting}
-          tone="neutral"
-          onchange={handleMethodChange}
-        />
+        <div class="space-y-2">
+          <SegmentedToggle
+            id={stepUpGroupId}
+            label="Step-Up Verification"
+            options={stepUpOptions}
+            bind:value={method}
+            disabled={submitting}
+            tone="neutral"
+            onchange={handleMethodChange}
+          />
+          {#if passkeyUnavailableNote}
+            <p class="text-xs text-status-warning-text">{passkeyUnavailableNote}</p>
+          {/if}
+        </div>
 
         {#if method === "passkey"}
-          {#if canUsePasskey}
-            <p class="text-xs text-fg-secondary">
-              Your browser will prompt you to verify with a registered passkey or security key.
-            </p>
-          {:else if !webauthnSupported}
-            <p class="text-xs text-status-warning-text">
-              WebAuthn passkeys are not supported in this browser. Switch to Password + 2FA.
-            </p>
-          {:else}
-            <p class="text-xs text-status-warning-text">
-              No passkeys are registered on your account. Add one under Passkeys, or switch to
-              Password + 2FA.
-            </p>
-          {/if}
+          <p class="text-xs text-fg-secondary">
+            Your browser will prompt you to verify with a registered passkey or security key.
+          </p>
         {:else}
           <div class="space-y-3">
             <TextInput
@@ -355,34 +376,31 @@
               bind:value={password}
             />
 
-            <SelectInput
-              id={secondFactorKindId}
-              label="Second Factor (if enabled)"
-              disabled={submitting}
-              bind:value={secondFactorKind}
-              onchange={() => {
-                if (secondFactorKind === "none") {
+            {#if totpEnabled}
+              <SelectInput
+                id={secondFactorKindId}
+                label="Second Factor"
+                disabled={submitting}
+                bind:value={selectedSecondFactor}
+                onchange={() => {
                   secondFactorCode = "";
-                }
-              }}
-            >
-              <option value="none">None</option>
-              <option value="totp">TOTP code</option>
-              <option value="recovery">Recovery code</option>
-            </SelectInput>
+                }}
+              >
+                <option value="totp">TOTP code</option>
+                <option value="recovery">Recovery code</option>
+              </SelectInput>
 
-            {#if secondFactorKind !== "none"}
               <TextInput
                 id={secondFactorCodeId}
-                label={secondFactorKind === "totp" ? "6-Digit TOTP Code" : "Recovery Code"}
+                label={selectedSecondFactor === "totp" ? "6-Digit TOTP Code" : "Recovery Code"}
                 type="text"
                 mono
-                inputmode={secondFactorKind === "totp" ? "numeric" : "text"}
-                autocomplete={secondFactorKind === "totp" ? "one-time-code" : "off"}
+                inputmode={selectedSecondFactor === "totp" ? "numeric" : "text"}
+                autocomplete={selectedSecondFactor === "totp" ? "one-time-code" : "off"}
                 required
                 disabled={submitting}
                 bind:value={secondFactorCode}
-                placeholder={secondFactorKind === "totp" ? "123456" : "Enter recovery code"}
+                placeholder={selectedSecondFactor === "totp" ? "123456" : "Enter recovery code"}
               />
             {/if}
           </div>

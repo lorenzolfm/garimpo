@@ -1,4 +1,11 @@
-import { parseStepUpProof, readFormString, requireAuthenticatedSession } from "$lib/server/auth";
+import {
+  MUST_CHANGE_PASSWORD_MESSAGE,
+  listPasskeys,
+  parseStepUpProof,
+  readFormString,
+  requireAuthenticatedSession,
+} from "$lib/server/auth";
+import { describeGrpcError } from "$lib/server/grpc";
 import { fileIssue, getFilingStatus, sentinelProblem } from "$lib/server/sentinel";
 import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -8,17 +15,39 @@ function validFingerprint(value: string) {
   return value;
 }
 
+async function checkHasPasskeys(token: string): Promise<boolean | null> {
+  try {
+    const passkeys = await listPasskeys(token);
+    return passkeys.length > 0;
+  } catch (caught) {
+    const info = describeGrpcError(caught);
+    if (info.isUnauthenticated) {
+      redirect(303, "/login");
+    }
+    if (info.isPermissionDenied && info.rawMessage === MUST_CHANGE_PASSWORD_MESSAGE) {
+      redirect(303, "/admin/password");
+    }
+    return null;
+  }
+}
+
 export const load: PageServerLoad = async ({ params, url, locals, depends }) => {
-  requireAuthenticatedSession(locals);
+  const session = requireAuthenticatedSession(locals);
   const fingerprint = validFingerprint(params.fingerprint);
   depends("garimpo:sentinel-finding");
-  try {
-    const { finding, filing } = await getFilingStatus(fingerprint, url.searchParams.get("action"));
-    return { pageTitle: finding.title, finding, filing };
-  } catch (caught) {
-    const { status, message } = sentinelProblem(caught);
+  const [statusResult, hasPasskeys] = await Promise.all([
+    getFilingStatus(fingerprint, url.searchParams.get("action")).then(
+      (value) => ({ ok: true as const, value }),
+      (caught) => ({ ok: false as const, caught }),
+    ),
+    checkHasPasskeys(session.token),
+  ]);
+  if (!statusResult.ok) {
+    const { status, message } = sentinelProblem(statusResult.caught);
     error(status, message);
   }
+  const { finding, filing } = statusResult.value;
+  return { pageTitle: finding.title, finding, filing, hasPasskeys };
 };
 
 export const actions = {

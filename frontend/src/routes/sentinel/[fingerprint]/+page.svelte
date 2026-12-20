@@ -19,6 +19,7 @@
 
   let { data, form }: PageProps = $props();
   const finding = $derived(data.finding);
+  const totpEnabled = $derived(data.admin?.status === "authenticated" && data.admin.totpEnabled);
   const severityChip = $derived(severityBadge(finding.severity));
   const stateChip = $derived(stateBadge(finding.state));
   const pendingId = $derived(data.filing?.status === "enqueued" ? data.filing.id : null);
@@ -175,6 +176,8 @@
   ]}
   confirmLabel="File issue"
   confirmTone="primary"
+  hasPasskeys={data.hasPasskeys}
+  {totpEnabled}
   onConfirm={handleConfirmStepUp}
   onClose={() => {
     fileIssueOpen = false;

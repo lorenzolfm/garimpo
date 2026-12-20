@@ -72,11 +72,6 @@
     { value: "custom", label: "Custom", title: "Custom date" },
   ];
 
-  const STEP_UP_OPTIONS: readonly SegmentedToggleOption<StepUpMethod>[] = [
-    { value: "passkey", label: "Passkey" },
-    { value: "password", label: "Password + 2FA" },
-  ];
-
   const PRESET_MS: Record<Exclude<ExpiryPreset, "never" | "custom">, number> = {
     "24h": 24 * 60 * 60 * 1_000,
     "7d": 7 * 24 * 60 * 60 * 1_000,
@@ -90,17 +85,33 @@
   let expiryPreset = $state<ExpiryPreset>("7d");
   let customExpiryLocal = $state("");
   let preferredStepUp = $state<StepUpMethod>("password");
+  let mounted = $state(false);
   let webauthnSupported = $state(false);
   let nowTick = $state(Date.now());
   let pendingAction = $state<PendingAction | null>(null);
   let statusMessage = $state<string | null>(null);
 
+  const totpEnabled = $derived(data.admin?.status === "authenticated" && data.admin.totpEnabled);
+  const canUsePasskey = $derived(webauthnSupported && data.hasPasskeys === true);
+  const passwordStepUpLabel = $derived(totpEnabled ? "Password + 2FA" : "Password");
+  const stepUpOptions = $derived<readonly SegmentedToggleOption<StepUpMethod>[]>([
+    { value: "passkey", label: "Passkey", disabled: !canUsePasskey },
+    { value: "password", label: passwordStepUpLabel },
+  ]);
+
   $effect(() => {
     lookupInput = data.targetPublicId;
   });
 
+  $effect(() => {
+    if (!canUsePasskey && preferredStepUp === "passkey") {
+      preferredStepUp = "password";
+    }
+  });
+
   onMount(() => {
     webauthnSupported = isWebAuthnSupported();
+    mounted = true;
     if (webauthnSupported && data.hasPasskeys === true) {
       preferredStepUp = "passkey";
     }
@@ -597,15 +608,40 @@
           <SegmentedToggle
             id="grant-step-up"
             label="Step-Up Verification"
-            options={STEP_UP_OPTIONS}
+            options={stepUpOptions}
             bind:value={preferredStepUp}
             tone="neutral"
           />
+          {#if !canUsePasskey}
+            {#if mounted && !webauthnSupported}
+              <p class="text-xs text-status-warning-text">
+                WebAuthn passkeys are not supported in this browser. Verify with
+                {passwordStepUpLabel}.
+              </p>
+            {:else if data.hasPasskeys === false}
+              <p class="text-xs text-status-warning-text">
+                No passkeys registered. Add one under
+                <a
+                  href="/admin/passkeys"
+                  class="underline underline-offset-2 hover:text-fg-primary"
+                >
+                  Passkeys
+                </a>
+                or verify with {passwordStepUpLabel}.
+              </p>
+            {:else if data.hasPasskeys === null}
+              <p class="text-xs text-status-warning-text">
+                Passkey status unavailable. Verify with {passwordStepUpLabel}.
+              </p>
+            {/if}
+          {/if}
           <p class="text-xs text-fg-secondary">
             {#if preferredStepUp === "passkey"}
               Confirm with your registered security key or passkey.
+            {:else if totpEnabled}
+              Enter your current password and TOTP or recovery code.
             {:else}
-              Enter your current password and optional TOTP or recovery code.
+              Enter your current password to verify.
             {/if}
           </p>
         </div>
@@ -621,7 +657,9 @@
       >
         {preferredStepUp === "passkey"
           ? "Verify with Passkey & Grant"
-          : "Verify with Password + 2FA & Grant"}
+          : totpEnabled
+            ? "Verify with Password + 2FA & Grant"
+            : "Verify with Password & Grant"}
       </Button>
     </SurfaceCard>
   </div>
@@ -639,6 +677,7 @@
   confirmLabel={pendingAction?.kind === "revoke" ? "Revoke permission" : "Grant permission"}
   confirmTone={pendingAction?.kind === "revoke" ? "danger" : "primary"}
   hasPasskeys={data.hasPasskeys}
+  {totpEnabled}
   initialMethod={preferredStepUp}
   onConfirm={handleConfirmStepUp}
   onClose={() => {

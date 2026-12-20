@@ -28,6 +28,7 @@ let listed;
 const pageToken = "1700000000000000:1234567890abcdef";
 let moreFindings = false;
 let adminDown = false;
+let passkeyListMode = "empty";
 let verified = 0;
 let filed = 0;
 
@@ -88,7 +89,27 @@ before(async () => {
     WhoAmI: ({ metadata }) => {
       if (adminDown) throw Object.assign(new Error("down"), { code: status.UNAVAILABLE });
       assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
-      return { publicId: "admin" };
+      return { publicId: "admin", totpEnabled: true };
+    },
+    ListPasskeys: ({ metadata }) => {
+      assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
+      if (passkeyListMode === "error") {
+        throw Object.assign(new Error("passkey service unavailable"), {
+          code: status.UNAVAILABLE,
+        });
+      }
+      if (passkeyListMode === "present") {
+        return {
+          passkeys: [
+            {
+              name: "YubiKey",
+              credentialId: Uint8Array.of(1, 2, 3, 4),
+              addedAt: { seconds: 1_700_000_000n, nanos: 0 },
+            },
+          ],
+        };
+      }
+      return { passkeys: [] };
     },
     VerifyStepUp: ({ request, metadata }) => {
       verified++;
@@ -158,6 +179,7 @@ before(async () => {
 
 beforeEach(() => {
   moreFindings = adminDown = false;
+  passkeyListMode = "empty";
   verified = filed = 0;
   finding = {
     fingerprint,
@@ -389,6 +411,28 @@ describe("Sentinel inbox", () => {
       "/sentinel?state=held&severity=warning",
     );
     assert.equal(helpers.countCodePoints("🛠".repeat(3)), 3);
+  });
+
+  it("loads hasPasskeys in parallel with finding status on Sentinel detail", async () => {
+    const { load } = await vite.ssrLoadModule("/src/routes/sentinel/[fingerprint]/+page.server.ts");
+    const callLoad = () =>
+      load({
+        params: { fingerprint },
+        url: new URL(`https://garimpo.local${findingPath}`),
+        locals: {
+          session: { status: "authenticated", token, publicId: "admin", totpEnabled: true },
+        },
+        depends: () => {},
+      });
+
+    passkeyListMode = "empty";
+    assert.equal((await callLoad()).hasPasskeys, false);
+
+    passkeyListMode = "present";
+    assert.equal((await callLoad()).hasPasskeys, true);
+
+    passkeyListMode = "error";
+    assert.equal((await callLoad()).hasPasskeys, null);
   });
 
   it("shows the sweep tally, probe failures and individual plan actions", async () => {
