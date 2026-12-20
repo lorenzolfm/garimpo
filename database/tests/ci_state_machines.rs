@@ -3985,6 +3985,309 @@ async fn lease_next_job_orders_by_priority_then_age_and_promotes_after_one_hour(
     Ok(())
 }
 
+enum NixEvalWebhook {
+    Push {
+        branch: &'static str,
+        actor: &'static str,
+    },
+    PullRequest {
+        number: database::types::PositiveInteger,
+        sender_is_bot: bool,
+        actor: &'static str,
+    },
+}
+
+struct WorkerFillPlan {
+    active_slots: std::num::NonZeroUsize,
+    queued_builds: std::num::NonZeroUsize,
+}
+
+async fn create_nix_eval_run(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    webhook: NixEvalWebhook,
+    sha_seed: usize,
+) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
+    let (trigger, ref_name, actor) = match webhook {
+        NixEvalWebhook::Push { branch, actor } => {
+            assert_ne!(branch, "");
+            (push_trigger(), format!("refs/heads/{branch}"), actor)
+        },
+        NixEvalWebhook::PullRequest { number, sender_is_bot, actor } => (
+            database::queries::ci_runs::RunTrigger::PullRequest {
+                sender_is_bot: Some(sender_is_bot),
+                pr_number: number,
+                base_sha: database::types::Commit::try_from("a".repeat(40))?,
+            },
+            format!("refs/pull/{}/head", *number),
+            actor,
+        ),
+    };
+    assert!(trigger.event().is_github_webhook());
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id,
+        trigger,
+        ref_name: database::types::GitRefName::try_from(ref_name.as_str())?,
+        head_sha: database::types::Commit::try_from(format!("{sha_seed:040x}"))?,
+        actor: database::types::GithubActor::try_from(actor)?,
+        jobs: vec![job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?],
+    };
+    let created = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_webhook_run(connection, &run_input).await
+        })
+        .await?;
+    let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
+        return Err(format!("expected Created, got {created:?}").into());
+    };
+    assert_eq!(run.run.project_id, project_id);
+    assert_eq!(run.jobs.len(), 1);
+    assert_eq!(run.jobs[0].name.as_str(), "nix-eval");
+    assert_eq!(run.jobs[0].kind, database::types::JobKind::NixEval);
+    Ok(*run)
+}
+
+async fn report_eval_builds(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    eval: &database::queries::ci_runs::LeasedJob,
+    builds: &[database::queries::ci_runs::NewJobSpec],
+) -> Result<(), Box<dyn std::error::Error>> {
+    assert_eq!(eval.job.kind, database::types::JobKind::NixEval);
+    assert_ne!(builds, []);
+    assert!(builds.len() < usize::from(database::queries::ci_runs::RUN_JOBS_MAX));
+    let reported = pool
+        .write(async |connection| {
+            database::queries::ci_runs::report_eval_jobs(
+                connection,
+                worker_id,
+                eval.job.id,
+                eval.lease_id,
+                builds,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs, .. } = reported else {
+        return Err(format!("expected Inserted, got {reported:?}").into());
+    };
+    assert_eq!(jobs.len(), builds.len());
+    Ok(())
+}
+
+async fn assert_lease_stays_running(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    active: &database::queries::ci_runs::LeasedJob,
+    ttl: database::queries::ci_runs::LeaseTtl,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let renewed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker_id,
+                active.job.id,
+                active.lease_id,
+                ttl,
+                false,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::RenewLeaseOutcome::Renewed { job, .. } = renewed else {
+        return Err(format!("expected Renewed, got {renewed:?}").into());
+    };
+    assert_eq!(job.id, active.job.id);
+    assert_eq!(job.lifecycle.state(), database::types::JobState::Running);
+    Ok(())
+}
+
+async fn expand_run_and_fill_worker(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    run_id: database::types::RunId,
+    ttl: database::queries::ci_runs::LeaseTtl,
+    plan: WorkerFillPlan,
+) -> Result<Vec<Box<database::queries::ci_runs::LeasedJob>>, Box<dyn std::error::Error>> {
+    let active_slots = plan.active_slots.get();
+    let total_builds = active_slots
+        .checked_add(plan.queued_builds.get())
+        .ok_or("worker fill plan build count overflow")?;
+    assert!(total_builds < usize::from(database::queries::ci_runs::RUN_JOBS_MAX));
+    let eval = lease_and_start_job(pool, worker_id, ttl).await?;
+    assert_eq!(eval.job.run_id, run_id);
+    assert_eq!(eval.job.kind, database::types::JobKind::NixEval);
+    let builds: Vec<_> = (1..=total_builds)
+        .map(|index| {
+            job_spec(&format!("build-{index}"), database::types::JobKind::NixBuild, vec![], 1)
+        })
+        .collect::<Result<_, _>>()?;
+    report_eval_builds(pool, worker_id, &eval, &builds).await?;
+    succeed_leased_job(pool, worker_id, eval.job.id, eval.lease_id, ttl).await?;
+    let mut running = Vec::with_capacity(active_slots);
+    for _ in 0..active_slots {
+        let leased = lease_and_start_job(pool, worker_id, ttl).await?;
+        assert_eq!(leased.job.run_id, run_id);
+        assert_eq!(leased.job.kind, database::types::JobKind::NixBuild);
+        running.push(leased);
+    }
+    assert_eq!(running.len(), active_slots);
+    let full = pool
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker_id, ttl).await
+        })
+        .await?;
+    assert_eq!(full, database::queries::ci_runs::LeaseJobOutcome::AtCapacity);
+    Ok(running)
+}
+
+#[tokio::test]
+async fn push_nix_eval_overtakes_busy_human_pr_without_stopping_running_jobs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(10))?;
+    let pr = create_nix_eval_run(
+        pool,
+        project.id,
+        NixEvalWebhook::PullRequest {
+            number: database::types::PositiveInteger::try_from(484)?,
+            sender_is_bot: false,
+            actor: "lorenzolfm",
+        },
+        1,
+    )
+    .await?;
+    assert_eq!(pr.run.priority, database::types::ci::RunPriority::Normal);
+    let fill = WorkerFillPlan {
+        active_slots: std::num::NonZeroUsize::try_from(4)?,
+        queued_builds: std::num::NonZeroUsize::try_from(4)?,
+    };
+    let mut running = expand_run_and_fill_worker(pool, worker.id, pr.run.id, ttl, fill).await?;
+
+    setup.advance(std::time::Duration::from_secs(40));
+    let push = create_nix_eval_run(
+        pool,
+        project.id,
+        NixEvalWebhook::Push { branch: "main", actor: "lorenzolfm" },
+        2,
+    )
+    .await?;
+    assert_eq!(push.run.priority, database::types::ci::RunPriority::High);
+    assert_eq!(push.run.lifecycle.state(), database::types::RunState::Pending);
+    let still_full = pool
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, ttl).await
+        })
+        .await?;
+    assert_eq!(still_full, database::queries::ci_runs::LeaseJobOutcome::AtCapacity);
+
+    let finished = running.remove(0);
+    succeed_leased_job(pool, worker.id, finished.job.id, finished.lease_id, ttl).await?;
+    let next = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(next.job.run_id, push.run.id);
+    assert_eq!(next.job.name.as_str(), "nix-eval");
+    assert_eq!(next.job.kind, database::types::JobKind::NixEval);
+
+    assert_eq!(running.len(), 3);
+    for active in &running {
+        assert_lease_stays_running(pool, worker.id, active, ttl).await?;
+    }
+
+    let push_builds = vec![
+        job_spec("push-build-1", database::types::JobKind::NixBuild, vec![], 1)?,
+        job_spec("push-build-2", database::types::JobKind::NixBuild, vec![], 1)?,
+    ];
+    report_eval_builds(pool, worker.id, &next, &push_builds).await?;
+    succeed_leased_job(pool, worker.id, next.job.id, next.lease_id, ttl).await?;
+    let push_build = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(push_build.job.run_id, push.run.id);
+    assert_eq!(push_build.job.name.as_str(), "push-build-1");
+    assert_eq!(push_build.job.kind, database::types::JobKind::NixBuild);
+    Ok(())
+}
+
+#[tokio::test]
+async fn human_pr_nix_eval_overtakes_busy_bot_pr_and_aged_bot_job_still_promotes()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_hours(1))?;
+    let bot_pr = create_nix_eval_run(
+        pool,
+        project.id,
+        NixEvalWebhook::PullRequest {
+            number: database::types::PositiveInteger::try_from(10)?,
+            sender_is_bot: true,
+            actor: "google-labs-stitch[bot]",
+        },
+        10,
+    )
+    .await?;
+    assert_eq!(bot_pr.run.priority, database::types::ci::RunPriority::Low);
+    let fill = WorkerFillPlan {
+        active_slots: std::num::NonZeroUsize::try_from(4)?,
+        queued_builds: std::num::NonZeroUsize::try_from(4)?,
+    };
+    let mut running = expand_run_and_fill_worker(pool, worker.id, bot_pr.run.id, ttl, fill).await?;
+
+    setup.advance(std::time::Duration::from_secs(40));
+    let human_pr = create_nix_eval_run(
+        pool,
+        project.id,
+        NixEvalWebhook::PullRequest {
+            number: database::types::PositiveInteger::try_from(11)?,
+            sender_is_bot: false,
+            actor: "lorenzolfm",
+        },
+        11,
+    )
+    .await?;
+    assert_eq!(human_pr.run.priority, database::types::ci::RunPriority::Normal);
+
+    let first_done = running.remove(0);
+    succeed_leased_job(pool, worker.id, first_done.job.id, first_done.lease_id, ttl).await?;
+    let human_eval = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(human_eval.job.run_id, human_pr.run.id);
+    assert_eq!(human_eval.job.name.as_str(), "nix-eval");
+    assert_eq!(human_eval.job.kind, database::types::JobKind::NixEval);
+
+    setup.advance(std::time::Duration::from_mins(35));
+    for active in running.iter().chain(std::iter::once(&human_eval)) {
+        assert_lease_stays_running(pool, worker.id, active, ttl).await?;
+    }
+
+    setup.advance(std::time::Duration::from_mins(26));
+    let push = create_nix_eval_run(
+        pool,
+        project.id,
+        NixEvalWebhook::Push { branch: "main", actor: "lorenzolfm" },
+        12,
+    )
+    .await?;
+    assert_eq!(push.run.priority, database::types::ci::RunPriority::High);
+
+    let second_done = running.remove(0);
+    succeed_leased_job(pool, worker.id, second_done.job.id, second_done.lease_id, ttl).await?;
+    let promoted = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(promoted.job.run_id, bot_pr.run.id);
+    assert_eq!(promoted.run.priority, database::types::ci::RunPriority::Low);
+    assert_eq!(promoted.job.kind, database::types::JobKind::NixBuild);
+    assert_eq!(promoted.job.name.as_str(), "build-5");
+
+    let third_done = running.remove(0);
+    succeed_leased_job(pool, worker.id, third_done.job.id, third_done.lease_id, ttl).await?;
+    let next_push = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(next_push.job.run_id, push.run.id);
+    assert_eq!(next_push.job.name.as_str(), "nix-eval");
+    assert_eq!(next_push.job.kind, database::types::JobKind::NixEval);
+    Ok(())
+}
+
 async fn queue_job(
     pool: &database::Pool,
     project_id: database::types::ProjectId,
