@@ -1049,10 +1049,11 @@ pub fn run_check_run_output(
                 } => ("preempted", summary_markdown.as_ref().map_or("", |text| text.as_str())),
             };
             let kind_label = job.kind.as_str();
+            let attempt = attempt_label(job);
             let stripped = strip_ansi(job_summary).replace(['\r', '\n'], " ").replace('|', "\\|");
             let clean_cell = truncate_prefix_utf8(&stripped, AGGREGATE_CELL_SUMMARY_BYTES_MAX);
             let line = format!(
-                "| `{}` | `{kind_label}` | `{state_label}` | {clean_cell} |\n",
+                "| `{}` | `{kind_label}` | `{state_label}`{attempt} | {clean_cell} |\n",
                 job.name.as_str(),
             );
             if table.len().saturating_add(line.len()) > max_body {
@@ -1095,6 +1096,14 @@ fn format_terminal_summary(
             format!("Shadow run (not gating): {summary}")
         },
         (database::types::ProjectMode::Shadow, None) => shadow_fallback(),
+    }
+}
+
+fn attempt_label(job: &database::queries::ci_runs::JobRecord) -> String {
+    if *job.attempt > 0 && job.spec_json.as_value().get("retries").is_some() {
+        format!(" (attempt {}/{})", *job.attempt, job.max_attempts.get())
+    } else {
+        String::new()
     }
 }
 
@@ -1380,6 +1389,7 @@ pub fn check_run_output_header(
         },
     };
     let title = if context.job.is_allowed_failure() { format!("{title} (allowed)") } else { title };
+    let title = format!("{title}{}", attempt_label(&context.job));
     let bounded_summary = sanitize_check_run_summary(&fallback_summary);
     assert_ne!(title, "");
     assert_ne!(bounded_summary, "");
@@ -3797,6 +3807,25 @@ mod tests {
             assert!(summary.contains("only a worker with the `deploy` label runs it"), "{summary}");
         }
 
+        let mut retried = make_context(
+            database::types::ProjectMode::Gate,
+            database::queries::ci_runs::JobLifecycle::Succeeded {
+                worker_id,
+                lease_id,
+                started_at: now,
+                finished_at: now,
+                summary_markdown: None,
+            },
+        );
+        retried.job.spec_json = database::types::ci::JobSpecJson::parse_str(
+            r#"{"ci_toml_step":"flake-check","retries":2}"#,
+        )
+        .unwrap();
+        retried.job.attempt = database::types::NonNegativeSmallint::try_from(2).unwrap();
+        retried.job.max_attempts = database::types::ci::MaxAttempts::try_new(3).unwrap();
+        let (title, _) = crate::github::check_run_output_header("https://ci.example", &retried);
+        assert!(title.ends_with("(attempt 2/3)"));
+
         let ansi_only =
             database::types::SummaryMarkdown::try_from("\x1b[31m\x1b[0m".to_owned()).unwrap();
         let ansi_only_lifecycle = database::queries::ci_runs::JobLifecycle::Failed {
@@ -3990,6 +4019,12 @@ mod tests {
             started_at: now,
             finished_at: now,
         };
+        context.jobs[1].spec_json = database::types::ci::JobSpecJson::parse_str(
+            r#"{"ci_toml_step":"fast-step","retries":2}"#,
+        )
+        .unwrap();
+        context.jobs[1].attempt = database::types::NonNegativeSmallint::try_from(2).unwrap();
+        context.jobs[1].max_attempts = database::types::ci::MaxAttempts::try_new(3).unwrap();
         context.jobs[0].spec_json = database::types::ci::JobSpecJson::parse_str(
             r#"{"ci_toml_step":"slow-step","allow_failure":true}"#,
         )
@@ -4008,6 +4043,7 @@ mod tests {
         assert!(!summary.contains("all 1"));
         let table = text.unwrap();
         assert!(table.contains("timed_out (allowed)"));
+        assert!(table.contains("`succeeded` (attempt 2/3)"));
         assert!(table.contains("`skipped` | No changed file matches when.paths. |"), "{table}");
         for index in [0, 2] {
             assert_eq!(

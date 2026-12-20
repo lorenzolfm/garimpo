@@ -6872,6 +6872,169 @@ async fn finish_step(
     .await
 }
 
+fn failed_step() -> database::queries::ci_runs::JobCompletion {
+    database::queries::ci_runs::JobCompletion::Failed {
+        exit_code: std::num::NonZeroI32::new(1),
+        summary_markdown: None,
+    }
+}
+
+#[tokio::test]
+async fn delayed_retries_release_capacity_and_stop_on_success_or_exhaustion()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "retry", vec!["nix".to_owned()], 1).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let flaky = create_run_with_jobs(
+        pool,
+        project.id,
+        1,
+        vec![ci_step("flaky", vec![], 3, serde_json::json!({"retries":2}))?],
+    )
+    .await?;
+    let first = lease_and_start_job(pool, worker.id, ttl).await?;
+    let append = async |lease_id, line: &str| -> Result<(), Box<dyn std::error::Error>> {
+        let chunk = database::queries::ci_runs::LogChunkInput {
+            received_at: None,
+            stream: database::types::JobLogStream::Stdout,
+            data: database::types::ci::JobLogChunkData::try_new(line.as_bytes().to_vec())?,
+            position: Some(database::queries::ci_runs::LogPosition::try_new(0, 0).unwrap()),
+        };
+        let result = pool
+            .write(async |connection| {
+                database::queries::ci_runs::append_log_chunks(
+                    connection,
+                    worker.id,
+                    first.job.id,
+                    lease_id,
+                    std::slice::from_ref(&chunk),
+                )
+                .await
+            })
+            .await?;
+        assert!(matches!(result, database::queries::ci_runs::AppendLogChunksOutcome::Appended(_)));
+        Ok(())
+    };
+    append(first.lease_id, "failed").await?;
+    assert!(matches!(
+        finish_step(pool, worker.id, &first, failed_step()).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+    ));
+    setup.advance(std::time::Duration::from_secs(59));
+    assert!(next_lease(pool, worker.id).await?.is_none());
+    let broken = create_run_with_jobs(
+        pool,
+        project.id,
+        2,
+        vec![ci_step("broken", vec![], 3, serde_json::json!({"retries":2}))?],
+    )
+    .await?;
+    let other = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(other.run.id, broken.run.id);
+    assert!(matches!(
+        finish_step(pool, worker.id, &other, failed_step()).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+    ));
+    setup.advance(std::time::Duration::from_secs(1));
+    let second = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(second.job.id, first.job.id);
+    assert_eq!(*second.job.attempt, 2);
+    append(second.lease_id, "passed").await?;
+    let success = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    assert!(matches!(
+        finish_step(pool, worker.id, &second, success).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+    let passed = read_run(pool, flaky.run.id).await?;
+    assert_eq!(passed.run.lifecycle.state(), database::types::RunState::Succeeded);
+
+    let logs = pool
+        .read(async |connection| {
+            database::queries::ci_runs::read_log_chunks(
+                connection,
+                first.job.id,
+                None,
+                std::num::NonZeroU16::MAX,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(logs.len(), 2);
+    assert_eq!(logs[0].data.as_bytes(), b"failed");
+    assert_eq!(logs[1].data.as_bytes(), b"passed");
+
+    setup.advance(std::time::Duration::from_secs(59));
+    let retry = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(retry.job.id, other.job.id);
+    assert!(matches!(
+        finish_step(pool, worker.id, &retry, failed_step()).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+    ));
+    setup.advance(std::time::Duration::from_secs(299));
+    assert!(next_lease(pool, worker.id).await?.is_none());
+    setup.advance(std::time::Duration::from_secs(1));
+    let last = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(*last.job.attempt, 3);
+    assert!(matches!(
+        finish_step(pool, worker.id, &last, failed_step()).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+    let failed = read_run(pool, broken.run.id).await?;
+    assert_eq!(failed.run.lifecycle.state(), database::types::RunState::Failed);
+    assert!(next_lease(pool, worker.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_retries_respect_cancellation_and_newer_deploys()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    store_secret(pool, project.id, "TOKEN", "refs/heads/main").await?;
+    let (worker, _) =
+        pair_named_worker(pool, "deployer", vec!["nix".into(), "deploy".into()], 1).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let cancelled = deploy_push(pool, project.id, 1, false, true).await?;
+    let first = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert!(matches!(
+        finish_step(pool, worker.id, &first, failed_step()).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+    ));
+    let _ = pool
+        .write(async |connection| {
+            database::queries::ci_runs::cancel_run(
+                connection,
+                cancelled.run.id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await
+        })
+        .await?;
+    let old = deploy_push(pool, project.id, 2, false, true).await?;
+    let second = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert!(matches!(
+        finish_step(pool, worker.id, &second, failed_step()).await?,
+        database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+    ));
+    let new = deploy_push(pool, project.id, 3, false, true).await?;
+    setup.advance(std::time::Duration::from_secs(60));
+    let leased = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(leased.run.id, new.run.id);
+    let skipped = read_run(pool, old.run.id).await?;
+    assert!(matches!(skipped.jobs[0].lifecycle,
+        database::queries::ci_runs::JobLifecycle::Skipped {
+            reason: database::queries::ci_runs::SkipReason::Replaced(by), ..
+        } if by == new.run.id
+    ));
+    assert_eq!(*skipped.jobs[0].attempt, 1);
+    let stopped = read_run(pool, cancelled.run.id).await?;
+    assert_eq!(stopped.run.lifecycle.state(), database::types::RunState::Cancelled);
+    Ok(())
+}
+
 #[tokio::test]
 async fn step_retries_allow_failure_and_when_status_reconcile_correctly()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -7257,6 +7420,8 @@ fn only_ci_steps_can_set_valid_recovery_policies() -> Result<(), Box<dyn std::er
         serde_json::json!({"when_status": null}),
         serde_json::json!({"when_status": "on_failure"}),
         serde_json::json!({"allow_failure": "true"}),
+        serde_json::json!({"retries": 1}),
+        serde_json::json!({"retries": "2"}),
         serde_json::json!({"allow_failure": true, "command": ["echo"]}),
         serde_json::json!({"skip_reason": "other"}),
         serde_json::json!({"skip_if_newer_ready": true}),
@@ -7267,6 +7432,8 @@ fn only_ci_steps_can_set_valid_recovery_policies() -> Result<(), Box<dyn std::er
     ] {
         assert!(!ci_step("invalid", vec![], 1, invalid)?.valid_step_policy());
     }
+    assert!(ci_step("build", vec![], 4, serde_json::json!({"retries":3}))?.valid_step_policy());
+    assert!(!ci_step("build", vec![], 5, serde_json::json!({"retries":4}))?.valid_step_policy());
     let mut job = ci_step("build", vec![], 1, serde_json::json!({"allow_failure":true}))?;
     assert!(job.valid_step_policy());
     job.kind = database::types::JobKind::NixBuild;
@@ -8582,8 +8749,8 @@ async fn deploy_push(
     jobs.push(ci_step(
         "deploy",
         if check { vec!["build"] } else { vec![] },
-        1,
-        serde_json::json!({"secrets": ["TOKEN"], "skip_if_newer_ready": opt_in}),
+        3,
+        serde_json::json!({"secrets": ["TOKEN"], "skip_if_newer_ready": opt_in, "retries": 2}),
     )?);
     let base_sha = Some(database::types::Commit::try_from(format!("{:040x}", seed - 1))?);
     let trigger = database::queries::ci_runs::RunTrigger::Push { base_sha };

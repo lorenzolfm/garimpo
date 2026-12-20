@@ -93,6 +93,8 @@ pub enum ConfigError {
     InvalidWhenPath { step: String, value: String, reason: &'static str },
     InvalidArch(String),
     InvalidTimeout { step: String, secs: u32, max_secs: u32 },
+    InvalidRetries { step: String, retries: u32 },
+    ConflictingRetries { step: String },
     InvalidMaxAttempts { step: String, attempts: u32, max_attempts: u32 },
     InvalidAction { step: String, reason: &'static str },
     InvalidSandbox { step: String, reason: &'static str },
@@ -165,6 +167,12 @@ impl std::fmt::Display for ConfigError {
             Self::InvalidArch(value) => write!(f, "unsupported arch or system: {value:?}"),
             Self::InvalidTimeout { step, secs, max_secs } => {
                 write!(f, "step {step:?} timeout_secs={secs} must be within 1..={max_secs}")
+            },
+            Self::InvalidRetries { step, retries } => {
+                write!(f, "step {step:?} retries={retries} must be within 0..=3")
+            },
+            Self::ConflictingRetries { step } => {
+                write!(f, "step {step:?} cannot set both retries and max_attempts")
             },
             Self::InvalidMaxAttempts { step, attempts, max_attempts } => {
                 write!(f, "step {step:?} max_attempts={attempts} must be within 1..={max_attempts}")
@@ -742,7 +750,10 @@ impl Default for StepTimeout {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StepMaxAttempts(u32);
+pub struct StepMaxAttempts {
+    total: u32,
+    delayed: bool,
+}
 
 impl StepMaxAttempts {
     pub fn from_u32(step: &str, attempts: u32) -> Result<Self, ConfigError> {
@@ -753,18 +764,22 @@ impl StepMaxAttempts {
                 max_attempts: MAX_STEP_MAX_ATTEMPTS,
             });
         }
-        Ok(Self(attempts))
+        Ok(Self { total: attempts, delayed: false })
     }
 
     #[must_use]
     pub const fn get(self) -> u32 {
-        self.0
+        self.total
+    }
+
+    pub(crate) fn delayed_retries(self) -> Option<u32> {
+        self.delayed.then_some(self.total - 1)
     }
 }
 
 impl Default for StepMaxAttempts {
     fn default() -> Self {
-        Self(DEFAULT_STEP_MAX_ATTEMPTS)
+        Self { total: DEFAULT_STEP_MAX_ATTEMPTS, delayed: false }
     }
 }
 
@@ -1738,9 +1753,16 @@ fn parse_step_config(
         None => StepTimeout::default(),
     };
 
-    let max_attempts = match raw.max_attempts {
-        Some(attempts) => StepMaxAttempts::from_u32(name.as_str(), attempts)?,
-        None => StepMaxAttempts::default(),
+    let max_attempts = match (raw.max_attempts, raw.retries) {
+        (Some(_), Some(_)) => {
+            return Err(ConfigError::ConflictingRetries { step: name.as_str().to_owned() });
+        },
+        (Some(attempts), None) => StepMaxAttempts::from_u32(name.as_str(), attempts)?,
+        (None, Some(retries @ 1..=3)) => StepMaxAttempts { total: retries + 1, delayed: true },
+        (None, Some(retries @ 4..)) => {
+            return Err(ConfigError::InvalidRetries { step: name.as_str().to_owned(), retries });
+        },
+        (None, None | Some(0)) => StepMaxAttempts::default(),
     };
 
     let mut env = std::collections::BTreeMap::new();
@@ -2111,6 +2133,7 @@ struct RawStepConfig {
     labels: Vec<String>,
     timeout_secs: Option<u32>,
     max_attempts: Option<u32>,
+    retries: Option<u32>,
     #[serde(default)]
     allow_failure: bool,
     #[serde(default)]
@@ -2138,6 +2161,7 @@ impl RawStepConfig {
             labels,
             timeout_secs: _,
             max_attempts: _,
+            retries: _,
             allow_failure: _,
             env,
             secrets: _,
@@ -2720,6 +2744,24 @@ env = { GARIMPO_WORKER_TOKEN = "evil" }
         assert!(!crate::config::BranchPattern::parse("*").unwrap().matches(""));
         assert_eq!(crate::config::RunContext::push("").branch_name(), None);
         assert_eq!(crate::config::RunContext::push("refs/notes/commits").branch_name(), None);
+    }
+
+    #[test]
+    fn retries_count_extra_attempts_and_exclude_max_attempts() {
+        let parse = |settings: &str| {
+            crate::config::CiConfig::parse_toml(&format!(
+                "[[steps]]\nname = 'test'\ncommand = 'true'\n{settings}"
+            ))
+        };
+        for retries in 0..=3 {
+            let config = parse(&format!("retries = {retries}")).unwrap();
+            let attempts = config.steps[0].max_attempts;
+            assert_eq!(attempts.get(), retries + 1);
+            assert_eq!(attempts.delayed_retries(), (retries > 0).then_some(retries));
+        }
+        for invalid in ["retries = -1", "retries = 4", "retries = 0\nmax_attempts = 2"] {
+            assert!(parse(invalid).is_err());
+        }
     }
 
     #[test]
