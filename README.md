@@ -83,7 +83,7 @@ attempt limit and retries immediately.
 
 Only retry steps that are safe to run twice, even after a partial failure. Garimpo's deploy
 checks what homelab already pins before changing it. Upgrade every worker, including the MacBook,
-before using `retries` in another repository. Older workers reject unknown keys in `ci.toml`.
+before using `retries` in a repository. Older workers reject unknown keys in `ci.toml`.
 
 For immediate retries, `max_attempts` still accepts 1 to 100 including the first attempt.
 Choose either `retries` or `max_attempts`. With `allow_failure = true`, an exhausted failure or

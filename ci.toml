@@ -31,7 +31,6 @@ command = [
 
 [[steps]]
 name = "deploy"
-retries = 2
 env = { GARIMPO_SKIP_IF_NEWER_READY = "true" }
 when.event = ["push"]
 when.branch = ["main"]
