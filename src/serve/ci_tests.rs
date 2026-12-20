@@ -2538,7 +2538,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .unwrap();
     pg_client.execute("DELETE FROM outbox", &[]).await.unwrap();
     let rerun = control
-        .rerun_job(crate::proto::RerunJobRequest { job_id: eval_job.id })
+        .rerun_job(crate::proto::RerunJobRequest { job_id: eval_job.id, include_downstream: true })
         .await
         .unwrap()
         .into_inner();
