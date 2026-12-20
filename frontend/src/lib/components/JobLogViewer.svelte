@@ -4,6 +4,7 @@
   import { tick, untrack } from "svelte";
   import { ansiStyleClass, ansiStyleToCss, DEFAULT_ANSI_STYLE, type StyledRun } from "$lib/ansi";
   import { Button, TextInput } from "$lib/components/ui";
+  import { resolveHorizontalLogNav, resolveRovingNavKey } from "$lib/log-keyboard-nav";
   import { isLineSelected, selectJobLine, type JobLineSelection } from "$lib/log-line-links";
   import { LogPages, pageForLine } from "$lib/log-pages";
   import {
@@ -91,6 +92,8 @@
   let revealNonce = $state(0);
   let overrideJobId = $state<string | null>(null);
   let groupOverrides = $state<Partial<Record<string, boolean>>>({});
+  let focusedNavJobId = $state<string | null>(null);
+  let focusedNavKey = $state<string | null>(null);
 
   let showTimes = $state(false);
   const pages = $derived(new LogPages(log?.segments ?? []));
@@ -155,13 +158,27 @@
   const focusLineNumber = $derived(
     selectedLines !== null && selectedLines.jobId === job.id ? selectedLines.startLine : null,
   );
-  const tabLine = $derived(
-    focusLineNumber !== null &&
+  const visibleNavKeys = $derived.by(() => collectVisibleNavKeys(pageNodes));
+  const rovingKey = $derived.by(() => {
+    const preferredKeys: string[] = [];
+    if (
+      focusLineNumber !== null &&
       focusLineNumber <= summary.lineCount &&
       pageForLine(focusLineNumber) === pageIndex
-      ? focusLineNumber
-      : lines[0]?.number,
-  );
+    ) {
+      preferredKeys.push(`L-${focusLineNumber}`, `G-group-${focusLineNumber}-s`);
+      const enclosing = pages.enclosingGroupsForLine(focusLineNumber);
+      for (let i = enclosing.length - 1; i >= 0; i -= 1) {
+        const group = enclosing[i];
+        preferredKeys.push(`G-${group.id}-s`, `G-${group.id}-c`);
+      }
+    }
+    return resolveRovingNavKey({
+      visibleKeys: visibleNavKeys,
+      focusedKey: focusedNavJobId === job.id ? focusedNavKey : null,
+      preferredKeys,
+    });
+  });
   const firstErrorLine = $derived(summary.firstError);
   const search = $derived.by(() => {
     void summary;
@@ -183,6 +200,10 @@
     if (overrideJobId !== currentJobId) {
       overrideJobId = currentJobId;
       groupOverrides = {};
+    }
+    if (focusedNavJobId !== currentJobId) {
+      focusedNavJobId = currentJobId;
+      focusedNavKey = null;
     }
   });
 
@@ -253,6 +274,25 @@
       return override;
     }
     return group.defaultExpanded || group.hasError || groupContainsSelectedLine(group);
+  }
+
+  function setFocusedNavKey(key: string) {
+    focusedNavJobId = job.id;
+    focusedNavKey = key;
+  }
+
+  function collectVisibleNavKeys(nodes: readonly PageNode[], out: string[] = []): string[] {
+    for (const node of nodes) {
+      if (node.kind === "line") {
+        out.push(nodeKey(node));
+      } else if (node.kind === "group") {
+        out.push(nodeKey(node));
+        if (isGroupExpanded(node.group)) {
+          collectVisibleNavKeys(node.children, out);
+        }
+      }
+    }
+    return out;
   }
 
   function setGroupOverride(groupId: string, expanded: boolean) {
@@ -376,7 +416,12 @@
     if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
       return;
     }
-    if (pane === undefined || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) {
+    if (pane === undefined) {
+      return;
+    }
+    const isVertical = event.key === "ArrowUp" || event.key === "ArrowDown";
+    const isHorizontal = event.key === "ArrowRight" || event.key === "ArrowLeft";
+    if (!isVertical && !isHorizontal) {
       return;
     }
     const current = event.currentTarget as HTMLElement;
@@ -386,6 +431,44 @@
         : (current
             .closest<HTMLElement>("[data-line-number]")
             ?.querySelector<HTMLElement>('[data-log-nav="true"]') ?? current);
+    if (isHorizontal) {
+      const isGroupHeader = navTarget.dataset.groupHeader === "true";
+      const groupId = navTarget.dataset.groupId ?? null;
+      const expanded = isGroupHeader && navTarget.getAttribute("aria-expanded") === "true";
+      const content =
+        isGroupHeader && expanded && groupId !== null
+          ? pane.querySelector<HTMLElement>(`[data-group-content="${groupId}"]`)
+          : null;
+      const firstChild = content?.querySelector<HTMLElement>('[data-log-nav="true"]') ?? null;
+      const rawParentGroupId =
+        navTarget.closest<HTMLElement>("[data-group-content]")?.dataset.groupContent ?? null;
+      const parentHeader =
+        rawParentGroupId === null
+          ? null
+          : pane.querySelector<HTMLElement>(
+              `[data-group-header="true"][data-group-id="${rawParentGroupId}"]`,
+            );
+      const action = resolveHorizontalLogNav({
+        key: event.key,
+        isGroupHeader,
+        groupId,
+        expanded,
+        hasVisibleChild: firstChild !== null,
+        parentGroupId: parentHeader === null ? null : rawParentGroupId,
+      });
+      if (action.type === "none") {
+        return;
+      }
+      event.preventDefault();
+      if (action.type === "expand" || action.type === "collapse") {
+        setGroupOverride(action.groupId, action.type === "expand");
+      } else if (action.type === "focus-first-child") {
+        firstChild?.focus();
+      } else {
+        parentHeader?.focus();
+      }
+      return;
+    }
     const items = Array.from(pane.querySelectorAll<HTMLElement>('[data-log-nav="true"]'));
     const index = items.indexOf(navTarget);
     if (index === -1) {
@@ -720,14 +803,10 @@
         data-line-number={node.line.number}
         class="block h-0"
         aria-hidden="true"
-      ></span>{:else if node.kind === "line"}{@const line = node.line}{@const badge =
-        segmentStreamBadge(lines, node.index)}{@const isActive = isLineSelected(
-        selectedLines,
-        job.id,
-        line.number,
-      )}{@const runs = pageRuns[node.index]}{@const lineMatches = highlights?.matchesByLine.get(
-        node.index,
-      )}<span
+      ></span>{:else if node.kind === "line"}{@const line = node.line}{@const key =
+        nodeKey(node)}{@const badge = segmentStreamBadge(lines, node.index)}{@const isActive =
+        isLineSelected(selectedLines, job.id, line.number)}{@const runs =
+        pageRuns[node.index]}{@const lineMatches = highlights?.matchesByLine.get(node.index)}<span
         id={`job-${job.id}-L${line.number}`}
         data-line-number={line.number}
         data-error-line={line.isError ? "true" : undefined}
@@ -738,8 +817,9 @@
           onclick={(event) => onLineAnchorClick(event, line.number)}
           aria-label={lineLabel(line)}
           aria-current={isActive ? "location" : undefined}
-          tabindex={tabLine === line.number ? 0 : -1}
+          tabindex={rovingKey === key ? 0 : -1}
           data-log-nav="true"
+          onfocus={() => setFocusedNavKey(key)}
           onkeydown={onLineKeydown}
           class={gutterClass(isActive)}>{@render lineTime(line)}{line.number}</a
         ><span
@@ -753,7 +833,7 @@
               lineMatches,
             )}{/if}</span
         ></span
-      >{:else}{@const group = node.group}{@const expanded =
+      >{:else}{@const group = node.group}{@const key = nodeKey(node)}{@const expanded =
         isGroupExpanded(group)}{@const contentId = groupContentId(group)}{@const isActive =
         node.headerIndex !== null &&
         isLineSelected(selectedLines, job.id, group.startLine)}{@const titleMatches =
@@ -770,7 +850,8 @@
             onclick={(event) => onLineAnchorClick(event, group.startLine)}
             aria-label={lineLabel(lines[node.headerIndex])}
             aria-current={isActive ? "location" : undefined}
-            tabindex={tabLine === group.startLine ? 0 : -1}
+            tabindex={-1}
+            onfocus={() => setFocusedNavKey(key)}
             onkeydown={onLineKeydown}
             class={gutterClass(isActive)}
             >{@render lineTime(lines[node.headerIndex])}{group.startLine}</a
@@ -781,6 +862,7 @@
           variant="plain"
           type="button"
           style={groupDepthStyle(node.depth)}
+          tabindex={rovingKey === key ? 0 : -1}
           data-log-nav="true"
           data-group-header="true"
           data-group-id={group.id}
@@ -789,6 +871,7 @@
           aria-expanded={expanded}
           aria-controls={contentId}
           onclick={() => toggleGroup(group)}
+          onfocus={() => setFocusedNavKey(key)}
           onkeydown={onLineKeydown}
           class="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 rounded-xs
                  text-left select-none focus-visible:-outline-offset-2"
@@ -813,7 +896,8 @@
             >{formatGroupLineCount(group.lineCount)}</span
           ></Button
         ></span
-      >{#if expanded}<span id={contentId} class="block">{@render renderNodes(node.children)}</span
+      >{#if expanded}<span id={contentId} data-group-content={group.id} class="block"
+          >{@render renderNodes(node.children)}</span
         >{:else}<span id={contentId} hidden></span>{/if}{/if}{/each}{/snippet}
 
 {#if summary.lastPage > 0}
