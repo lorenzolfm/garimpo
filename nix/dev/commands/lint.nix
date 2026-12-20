@@ -1,4 +1,8 @@
-{ pkgs, ... }:
+{
+  pkgs,
+  frontendOnly ? false,
+  ...
+}:
 let
   comments = ../../../.config/ast-grep/comments;
   migrationsOnlyGrow = pkgs.lib.getExe (import ../../migrations-only-grow.nix { inherit pkgs; });
@@ -99,7 +103,7 @@ let
 in
 {
   name = "lint";
-  usage = "[--against <commit> | --without-base]";
+  usage = "[--against <commit> | --without-base | --compare-only <commit>]";
   help = "the rules clippy can't check; --against is the commit they compare with";
   tools = [
     pkgs.actionlint
@@ -115,6 +119,7 @@ in
     pkgs.statix
   ];
   text = ''
+    compare_only=false
     if [ "$#" -eq 1 ] && [ "$1" = --without-base ]; then
       against=""
     else
@@ -123,10 +128,13 @@ in
           echo "dev lint: HEAD has no merge base with origin/main: name one with --against" >&2
           exit 2
         fi
+      elif [ "$#" -eq 2 ] && [ "$1" = --compare-only ]; then
+        compare_only=true
+        against="$2"
       elif [ "$#" -eq 2 ] && [ "$1" = --against ]; then
         against="$2"
       else
-        echo "usage: dev lint [--against <commit> | --without-base]" >&2
+        echo "usage: dev lint [--against <commit> | --without-base | --compare-only <commit>]" >&2
         exit 2
       fi
       if ! commit="$(git rev-parse --verify --quiet "$against^{commit}")"; then
@@ -170,6 +178,9 @@ in
       local nix=()
       files nix '*.nix'
       if [ "''${#nix[@]}" -eq 0 ]; then
+        if ${pkgs.lib.boolToString frontendOnly}; then
+          return 0
+        fi
         echo "dev lint: no .nix files found" >&2
         return 1
       fi
@@ -365,7 +376,15 @@ in
     }
 
     ast_grep() {
-      ast-grep test --config sgconfig.yml
+      if ${pkgs.lib.boolToString frontendOnly}; then
+        local rust=()
+        files rust '*.rs'
+        if [ "''${#rust[@]}" -eq 0 ]; then
+          return 0
+        fi
+      else
+        ast-grep test --config sgconfig.yml
+      fi
       ast-grep scan --config sgconfig.yml
     }
 
@@ -379,7 +398,6 @@ in
           *) unread+=("$file") ;;
         esac
       done
-      ast-grep test --config ${commentsConfig} --custom-languages allow
       if [ "''${#scan[@]}" -ne 0 ]; then
         ast-grep scan --config ${commentsConfig} --custom-languages allow -- "''${scan[@]}" ||
           status=1
@@ -518,17 +536,22 @@ in
       return 1
     }
 
-    rule nix nix_files
-    rule shellcheck shellcheck_scripts
-    rule actionlint actionlint_workflows
-    rule proto proto
-    rule modules modules
-    rule layers layers
-    rule clippy-configs clippy_configs
-    rule ast-grep ast_grep
-    rule comments comments
-    rule doctests doctests
-    rule migrations migrations
+    if ! "$compare_only"; then
+      rule nix nix_files
+      rule modules modules
+      rule clippy-configs clippy_configs
+      rule ast-grep ast_grep
+      rule comments comments
+      rule doctests doctests
+      if ! ${pkgs.lib.boolToString frontendOnly}; then
+        rule shellcheck shellcheck_scripts
+        rule actionlint actionlint_workflows
+        rule proto proto
+        rule layers layers
+        rule comment-tests ast-grep test --config ${commentsConfig} --custom-languages allow
+        rule migrations migrations
+      fi
+    fi
     if [ -n "$against" ]; then
       rule breaking breaking
       rule one-migration one_migration

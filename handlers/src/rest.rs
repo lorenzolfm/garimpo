@@ -416,6 +416,7 @@ mod tests {
             database,
             cipher,
             indexes,
+            commit: features::admin_logs::RunningCommit::NONE,
             run_watch: features::watch::Hub::stopped(),
             job_logs_watch: features::watch::Hub::stopped(),
             clone_token_minter: None,

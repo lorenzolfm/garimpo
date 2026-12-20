@@ -345,6 +345,7 @@ impl SentinelHarness {
             database: public_db.pool(),
             cipher,
             indexes: std::sync::Arc::new(blind_index::testing::indexes()),
+            commit: features::admin_logs::RunningCommit::NONE,
             run_watch: features::watch::Hub::stopped(),
             job_logs_watch: features::watch::Hub::stopped(),
             test_timings: features::nextest::Reports::new(public_db.pool()),

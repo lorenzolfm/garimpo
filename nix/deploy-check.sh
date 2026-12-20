@@ -1,13 +1,20 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
-script="$1"
-image_deploy="$2"
+image_deploy="$1"
 work="$(mktemp --directory)"
 export FAKES="$work/fakes"
 export HOME="$work/home"
 export GIT_CONFIG_GLOBAL="$work/gitconfig"
-mkdir "$HOME"
+roots="$work/roots"
+mkdir "$HOME" "$roots"
+deployed=(garimpo garimpo-{analyst,web,worker})
+published=(garimpo-{fuzz,mutants})
+declare -A fake_secrets=(
+  [GHCR_USERNAME]=user-secret
+  [GHCR_TOKEN]=ghcr-secret
+  [HOMELAB_REPO_TOKEN]=homelab-secret
+)
 cat >"$GIT_CONFIG_GLOBAL" <<CONFIG
 [user]
   name = test
@@ -91,21 +98,36 @@ save() {
   before="$(git rev-parse HEAD)"
 }
 
-deploy() {
-  local name="$1"
-  shift
+run() {
+  local script="$1" images="$2" secrets="$3" name="$4" secret given=()
+  shift 4
+  for secret in $secrets; do
+    given+=("$secret=${fake_secrets[$secret]}")
+  done
   cd "$work/checkout"
   git checkout --quiet --detach "${commits[$name]}"
   touch "$FAKES/registry"
   status=0
-  setsid --wait env \
-    GHCR_USERNAME=user-secret GHCR_TOKEN=ghcr-secret HOMELAB_REPO_TOKEN=homelab-secret \
+  setsid --wait env "${given[@]}" IMAGES="$images" ROOTS="$roots" \
     REVISION="${commits[$name]}" "$@" \
     bash -o errexit -o nounset -o pipefail "$script" >"$FAKES/log" 2>&1 || status=$?
   if cat "$FAKES"/{log,arguments,environment} 2>/dev/null |
     grep --extended-regexp '(user|ghcr|homelab)-secret|dXNlci1zZWNyZXQ'; then
     fail "a secret is in the log, an argument or skopeo's environment"
   fi
+}
+
+deploy() {
+  run "$DEPLOY" "$DEPLOY_IMAGES" "$DEPLOY_SECRETS" "$@"
+}
+
+publish() {
+  run "$PUBLISH" "$PUBLISH_IMAGES" "$PUBLISH_SECRETS" "$@"
+}
+
+no_homelab() {
+  rm -rf -- "$FAKES" "$work/homelab" "$work/homelab.git"
+  mkdir "$FAKES"
 }
 
 fail() {
@@ -138,27 +160,51 @@ expect_merges() {
 }
 
 expect_tags() {
+  local -n images="$1"
   local found expected name tag
+  shift
   found="$(cut --delimiter=' ' --fields=1 "$FAKES/registry" | sort)"
   expected="$(
-    for name in garimpo garimpo-{web,worker,analyst,fuzz,mutants}; do
+    for name in "${images[@]}"; do
       for tag in "$@"; do
         echo "$name:$tag"
       done
     done | sort
   )"
-  if [ "$found" != "$expected" ]; then
-    fail "expected the tags $expected and found $found"
+  if [ "$status" -ne 0 ] || [ "$found" != "$expected" ]; then
+    fail "status $status, expected the tags $expected and found $found"
   fi
 }
 
-expect_stop() {
+expect_roots() {
+  local found expected name images
+  found="$(ls "$roots")"
+  expected="$(printf '%s\n' "$@" | sort)"
+  if [ "$found" != "$expected" ]; then
+    fail "expected the roots $expected and found $found"
+  fi
+  for name in "$@"; do
+    images="$DEPLOY_IMAGES"
+    if [ ! -e "$images/$name" ]; then
+      images="$PUBLISH_IMAGES"
+    fi
+    if [ "$(readlink "$roots/$name")" != "$(readlink "$images/$name")" ]; then
+      fail "the root of $name is not its image"
+    fi
+  done
+}
+
+expect_refusal() {
   if [ "$status" -eq 0 ]; then
     fail "it passed"
   fi
   if ! grep --quiet --fixed-strings -- "$1" "$FAKES/log"; then
     fail "its log doesn't say: $1"
   fi
+}
+
+expect_stop() {
+  expect_refusal "$1"
   expect_merges 0
 }
 
@@ -173,14 +219,65 @@ homelab old old old
 deploy server
 expect server old old
 expect_merges 1
-expect_tags "${commits[server]}" "sha-${commits[server]}"
+expect_tags deployed "${commits[server]}" "sha-${commits[server]}"
+expect_roots "${deployed[@]}"
 
 current="only the frontend changed, on the tip of main"
 homelab edited edited edited
 deploy tip
 expect tip edited edited
 expect_merges 1
-expect_tags "${commits[tip]}" "sha-${commits[tip]}" main
+expect_tags deployed "${commits[tip]}" "sha-${commits[tip]}" main
+
+current="the batch images of the tip of main"
+no_homelab
+publish tip
+expect_tags published "${commits[tip]}" "sha-${commits[tip]}" main
+expect_roots "${deployed[@]}" "${published[@]}"
+
+current="the batch images of an older commit of main"
+no_homelab
+publish server
+expect_tags published "${commits[server]}" "sha-${commits[server]}"
+
+current="a deploy after the batch images"
+homelab old old old
+deploy server
+expect server old old
+expect_roots "${deployed[@]}" "${published[@]}"
+
+current="the batch images with nowhere to keep them"
+no_homelab
+publish tip ROOTS="$work/missing"
+expect_tags published "${commits[tip]}" "sha-${commits[tip]}" main
+if ! grep --quiet --fixed-strings "can't write to $work/missing" "$FAKES/log"; then
+  fail "its log doesn't say that the build isn't kept"
+fi
+
+current="the batch images of a commit that is not on main"
+no_homelab
+publish unrelated
+expect_refusal 'it is not on main'
+expect_nothing_pushed
+
+current="the batch images are of another commit"
+no_homelab
+publish server REVISION="${commits[old]}"
+expect_refusal 'the images are of'
+expect_nothing_pushed
+
+for secret in $PUBLISH_SECRETS; do
+  current="the batch images without $secret"
+  no_homelab
+  publish server "$secret="
+  expect_refusal "$secret"
+  expect_nothing_pushed
+done
+
+current="an upload of a batch image fails"
+no_homelab
+publish server FAIL_PUSH="/garimpo-mutants:${commits[server]}$"
+expect_refusal refused
 
 current="a crate of the worker changed"
 homelab migration old old
@@ -320,7 +417,7 @@ current="the images are of another commit"
 homelab old old old
 refuse 'the images are of' REVISION="${commits[old]}"
 
-for secret in GHCR_USERNAME GHCR_TOKEN HOMELAB_REPO_TOKEN; do
+for secret in $DEPLOY_SECRETS; do
   current="$secret is missing"
   homelab old old old
   refuse "$secret" "$secret="

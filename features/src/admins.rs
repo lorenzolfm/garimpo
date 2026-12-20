@@ -4442,6 +4442,7 @@ mod lifecycle {
                         method: permission.rpc().method(),
                         body: b"",
                         trace_id: None,
+                        commit: crate::admin_logs::RunningCommit::NONE,
                     };
                     let opened = crate::admin_logs::open_permissioned(
                         &harness.database,

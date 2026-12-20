@@ -1,11 +1,45 @@
-pub const COMMIT: Option<database::queries::admin_logs::Commit> =
-    match option_env!("GARIMPO_COMMIT") {
-        None => None,
-        Some(text) => match database::queries::admin_logs::Commit::new(text) {
-            Ok(commit) => Some(commit),
-            Err(_) => panic!("GARIMPO_COMMIT is a commit's 40 lowercase hex digits"),
-        },
-    };
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunningCommit(Option<database::queries::admin_logs::Commit>);
+
+impl RunningCommit {
+    pub const NONE: Self = Self(None);
+    pub const NONE_TEXT: &str = "none";
+
+    #[must_use]
+    pub const fn commit(self) -> Option<database::queries::admin_logs::Commit> {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotARunningCommit;
+
+impl std::fmt::Display for NotARunningCommit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{}, or {} for a build of no commit",
+            database::queries::admin_logs::NotACommit,
+            RunningCommit::NONE_TEXT
+        )
+    }
+}
+
+impl std::error::Error for NotARunningCommit {}
+
+impl std::str::FromStr for RunningCommit {
+    type Err = NotARunningCommit;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        if text == Self::NONE_TEXT {
+            return Ok(Self::NONE);
+        }
+        match database::queries::admin_logs::Commit::new(text) {
+            Ok(commit) => Ok(Self(Some(commit))),
+            Err(database::queries::admin_logs::NotACommit) => Err(NotARunningCommit),
+        }
+    }
+}
 
 pub const BODY_BYTES_MAX: usize = 64 * 1024;
 
@@ -57,6 +91,7 @@ pub struct Call<'a> {
     pub method: database::queries::admin_logs::Method,
     pub body: &'a [u8],
     pub trace_id: Option<database::queries::admin_logs::TraceId>,
+    pub commit: RunningCommit,
 }
 
 async fn open_with<T, Gate>(
@@ -71,7 +106,7 @@ where
         Option<&database::queries::admin_sessions::TokenDigest>,
     ) -> Result<(Option<database::types::AdminSessionId>, T), database::Error>,
 {
-    let Call { token, method, body, trace_id } = call;
+    let Call { token, method, body, trace_id, commit } = call;
     assert!(body.len() <= BODY_BYTES_MAX, "{}: an admin's request is bounded", body.len());
     let digest = token.map(crate::admin_sessions::Token::digest);
     let body: Option<seal::Ciphertext<database::queries::admin_logs::BodyClass>> =
@@ -82,7 +117,7 @@ where
             admin_session_id,
             method,
             body: body.as_ref(),
-            commit: COMMIT,
+            commit: commit.commit(),
             trace_id,
         };
         let id = database::queries::admin_logs::create(connection, log).await?;
@@ -188,18 +223,30 @@ mod tests {
             .unwrap()
     }
 
-    async fn open(
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    async fn open_at(
         setup: &crate::admin_sessions::tests::Setup,
         token: Option<&crate::admin_sessions::Token>,
         body: &[u8],
+        commit: crate::admin_logs::RunningCommit,
     ) -> crate::admin_logs::Opened {
         let call = crate::admin_logs::Call {
             token,
             method: method("WhoAmI"),
             body,
             trace_id: database::queries::admin_logs::TraceId::new([7; 16]),
+            commit,
         };
         crate::admin_logs::open(&setup.database, &seal::testing::cipher(), call).await.unwrap()
+    }
+
+    async fn open(
+        setup: &crate::admin_sessions::tests::Setup,
+        token: Option<&crate::admin_sessions::Token>,
+        body: &[u8],
+    ) -> crate::admin_logs::Opened {
+        open_at(setup, token, body, COMMIT.parse().unwrap()).await
     }
 
     async fn logs(setup: &crate::admin_sessions::tests::Setup) -> Vec<String> {
@@ -220,26 +267,25 @@ mod tests {
             setup.client.query_one("SELECT id FROM admin_sessions", &[]).await.unwrap().get(0);
         let other = crate::admin_sessions::Token::from_text(&"A".repeat(43)).unwrap();
 
+        let no_commit = crate::admin_logs::RunningCommit::NONE;
         let opened = [
             open(&setup, Some(&signed_in.token), b"a body").await,
             open(&setup, Some(&other), b"").await,
-            open(&setup, None, b"").await,
+            open_at(&setup, None, b"", no_commit).await,
         ];
         for opened in opened {
             let code = database::queries::admin_logs::Code::Ok;
             crate::admin_logs::answer(&setup.database, opened, code).await.unwrap();
         }
 
-        let commit = crate::admin_logs::COMMIT
-            .map_or_else(|| "no-commit".to_owned(), |commit| commit.as_str().to_owned());
         let path = "/garimpo.admin.v1.AdminService/WhoAmI";
         let trace = "07".repeat(16);
         assert_eq!(
             logs(&setup).await,
             [
-                format!("{session} {path} {trace} {commit} 0"),
-                format!("none {path} {trace} {commit} 0"),
-                format!("none {path} {trace} {commit} 0"),
+                format!("{session} {path} {trace} {COMMIT} 0"),
+                format!("none {path} {trace} {COMMIT} 0"),
+                format!("none {path} {trace} no-commit 0"),
             ]
         );
         let rows = setup.client.query("SELECT body FROM admin_logs ORDER BY id", &[]).await;
@@ -345,6 +391,7 @@ mod tests {
                     method: method("WhoAmI"),
                     body: &body,
                     trace_id: None,
+                    commit: crate::admin_logs::RunningCommit::NONE,
                 };
                 let opened = crate::admin_logs::open(database, &cipher, call).await.unwrap();
                 let code = database::queries::admin_logs::Code::Ok;

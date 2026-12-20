@@ -170,6 +170,7 @@ async fn one_that_cant_take_the_migrations_lock_before_its_deadline_exits_1() {
         crate::BLIND_INDEX,
         crate::LOG,
         crate::VERSION,
+        crate::COMMIT,
         ("DRAIN_SECONDS", "0"),
         ("MIGRATE_WAIT_SECONDS", "1"),
     ];

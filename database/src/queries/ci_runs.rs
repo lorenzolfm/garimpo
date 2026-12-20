@@ -57,11 +57,23 @@ impl LeaseTtl {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunTrigger {
-    Push { base_sha: Option<crate::types::Commit> },
-    PullRequest { pr_number: crate::types::PositiveInteger, base_sha: crate::types::Commit },
-    Manual { base_sha: Option<crate::types::Commit> },
-    Schedule { base_sha: Option<crate::types::Commit> },
-    Idle { base_sha: Option<crate::types::Commit> },
+    Push {
+        base_sha: Option<crate::types::Commit>,
+    },
+    PullRequest {
+        sender_is_bot: Option<bool>,
+        pr_number: crate::types::PositiveInteger,
+        base_sha: crate::types::Commit,
+    },
+    Manual {
+        base_sha: Option<crate::types::Commit>,
+    },
+    Schedule {
+        base_sha: Option<crate::types::Commit>,
+    },
+    Idle {
+        base_sha: Option<crate::types::Commit>,
+    },
 }
 
 impl RunTrigger {
@@ -84,6 +96,14 @@ impl RunTrigger {
             | Self::Schedule { base_sha }
             | Self::Idle { base_sha } => base_sha.as_ref(),
             Self::PullRequest { base_sha, .. } => Some(base_sha),
+        }
+    }
+
+    #[must_use]
+    pub const fn pr_sender_is_bot(&self) -> Option<bool> {
+        match self {
+            Self::PullRequest { sender_is_bot, .. } => *sender_is_bot,
+            _ => None,
         }
     }
 
@@ -182,6 +202,7 @@ struct RunRow {
     head_sha: crate::types::Commit,
     base_sha: Option<crate::types::Commit>,
     pr_number: Option<crate::types::PositiveInteger>,
+    pr_sender_is_bot: Option<bool>,
     actor: crate::types::GithubActor,
     priority: crate::types::ci::RunPriority,
     state: crate::types::RunState,
@@ -207,6 +228,7 @@ impl RunRecord {
             head_sha,
             base_sha,
             pr_number,
+            pr_sender_is_bot,
             actor,
             priority,
             state,
@@ -228,7 +250,7 @@ impl RunRecord {
             (crate::types::RunTriggerEvent::PullRequest, Some(pr_number), Some(base_sha))
                 if ref_name.as_str().starts_with("refs/pull/") =>
             {
-                RunTrigger::PullRequest { pr_number, base_sha }
+                RunTrigger::PullRequest { pr_number, base_sha, sender_is_bot: pr_sender_is_bot }
             },
             (crate::types::RunTriggerEvent::Manual, None, base_sha) => {
                 RunTrigger::Manual { base_sha }
@@ -1291,6 +1313,7 @@ async fn insert_run(
             crate::schema::runs::head_sha.eq(&input.head_sha),
             crate::schema::runs::base_sha.eq(input.trigger.base_sha()),
             crate::schema::runs::pr_number.eq(input.trigger.pr_number()),
+            crate::schema::runs::pr_sender_is_bot.eq(input.trigger.pr_sender_is_bot()),
             crate::schema::runs::actor.eq(&input.actor),
             crate::schema::runs::state.eq(crate::types::RunState::Pending),
             crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),

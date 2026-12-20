@@ -151,6 +151,7 @@ async fn serve(
         fast_enrolments,
         drain_window,
         migrate_wait,
+        commit,
         telemetry,
         ca_cert_file,
     } = settings;
@@ -224,6 +225,7 @@ async fn serve(
         trusted_proxies: std::sync::Arc::new(trusted_proxies),
         relying_party: std::sync::Arc::new(relying_party),
         schedule: std::sync::Arc::clone(&schedule),
+        commit,
     };
     let clone_token_minter: Option<std::sync::Arc<dyn features::github::CloneTokenMinter>> =
         github_client.as_ref().map(|client| {
@@ -252,6 +254,7 @@ async fn serve(
                     trusted_senders: config.trusted_senders.clone(),
                 }
             }),
+            commit,
         })
         .with_signals(grafana_connector.clone());
     let cache_cipher = std::sync::Arc::clone(&cipher);
@@ -301,6 +304,7 @@ async fn serve(
         database: databases.public.pool(),
         cipher,
         indexes,
+        commit,
         run_watch,
         job_logs_watch,
         test_timings: features::nextest::Reports::new(databases.public.pool()),

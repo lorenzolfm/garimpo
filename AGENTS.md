@@ -83,8 +83,9 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
 - `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker and analyst deploy
   change detection and transitive crate coverage)
-- `deployScript` (x86_64 Linux): `nix build .#checks.<sys>.deployScript` (`nix/deploy.sh` against
-  a fake homelab, registry and `image_deploy.py`)
+- `deployScript` (x86_64 Linux): `nix build .#checks.<sys>.deployScript` (`nix/deploy.sh` and
+  `nix/publish-batch-images.sh` against a fake homelab, registry and `image_deploy.py`, each with
+  the secrets `ci.toml` gives it)
 - `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
   (forbids tuple `select_expression = (...)` in `.rs`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
@@ -111,12 +112,15 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
 - CI `dev npm-audit`: `dev npm-audit` (npm advisories for `frontend/package-lock.json`)
-- CI runs `dev lint` for `statix`, `deadnix`, `shellcheck`, `actionlint`, `buf`,
-  `ast-grep`, comments and layers. It runs
-  `dev lint --against "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"`. The base is a PR's target or
-  the previous tip on a push, and the merge base leaves out changes made only on a PR's target.
-  When no base exists, as on a first push, `dev lint --without-base` runs the rules that need
-  only the checkout.
+- CI `rust-builds-ignore-commit`: `nix build .#lib.rustBuildsIgnoreCommit.<sys>` (the Rust
+  derivations are the same in another commit that has no `frontend/`). It is a step and not a
+  flake check because it evaluates the flake from a second tree that it writes to the store, which
+  `nix flake check --no-build` can't do
+- `lint` and `lintFrontend` together run `dev lint --without-base`. Repository-wide rules
+  also check frontend files separately so web edits leave the Rust lint cached.
+- The `lint-base` step runs only the protocol and migration comparisons, with
+  `dev lint --compare-only "$(git merge-base HEAD "$GARIMPO_BASE_SHA")"`. The base is a PR's
+  target or the previous tip on a push. Without a base, the step exits successfully.
 - Scheduled `dev vulnix`: `dev vulnix` (runtime closure NVD vulnerability scan)
 - The weekly `properties` sweep uses 2048 base cases. To replay a failure in the dev shell,
   copy the logged `PROPTEST_RNG_SEED=… PROPTEST_CASES=… dev test --profile sweep` command.
@@ -124,7 +128,8 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   Some tests double the base count, so twice that count must fit in a `u32`.
 
 Garimpo checks pull requests. The required `garimpo / all` includes the flake checks,
-the default package, the five OCI image packages, and the deny, npm-audit, and lint steps.
+`deploy`, `serviceClosures`, `runnerEntrypoint`, and the deny, npm-audit, lint-base and
+rust-builds-ignore-commit steps.
 On `main`, garimpo's `deploy` step and GitHub Actions both publish and deploy the images, until
 the repository variable `DEPLOY_FROM_GITHUB` is `off`. A newer push replaces a queued workflow run
 and allows an active run to finish.
@@ -140,7 +145,7 @@ Additional `dev` commands (`dev help` lists all):
   clean `HEAD` to GHCR, tagged with the commit. `HEAD` must match `origin/main` unless you pass
   `--allow-unpushed`. It is an emergency fallback and creates no provenance attestations
 
-On `main`, once `nix` passes, GitHub Actions publishes those images and `garimpo-mutants` with
+On `main`, once `nix` passes, GitHub Actions publishes the four homelab images with
 `nix-ci-publish` from `prototypes/shared-ci`, tagged `<commit>` and `sha-<commit>`, plus `main`
 when the commit is still the branch tip. The `attest` job signs their provenance. The `deploy`
 job deploys `garimpo` and `garimpo-web` through an auto-merged homelab pull request, also
@@ -150,17 +155,28 @@ in homelab, it skips the analyst.
 
 ## Deploying from garimpo
 
-On a push to `main`, the `deploy` step of `ci.toml` (`nix/deploy.sh`) pushes the six images and
-moves homelab's pins in one pull request. [The runbook](docs/gitops-runbook.md#7-deploy-garimpo)
-says how it decides, what happens when garimpo restarts itself, and how to deploy when garimpo is
-broken.
+On a push to `main`, the `deploy` step of `ci.toml` (`nix/deploy.sh`) pushes the four images that
+homelab pins and moves the pins in one pull request. Once a day, and in a manual run of `main`, the
+`publish-batch-images` step (`nix/publish-batch-images.sh`) pushes `garimpo-fuzz` and
+`garimpo-mutants`. [The runbook](docs/gitops-runbook.md#7-deploy-garimpo) says how the deploy
+decides, what it builds, what happens when garimpo restarts itself, and how to deploy when garimpo
+is broken.
 
-- The step waits only for what its `needs` lists. Add each new flake check, package and step there,
-  and each package to `extra_outputs` too. The flake's checks and `.#deploy` fail to evaluate until
-  you do (`nix/deploy-gates.nix`).
-- No step can have `allow_failure`, and only the deploy can have `when`. garimpo counts an allowed
-  failure as passed, and skips the deploy when it skips a step that the deploy needs.
-- The step builds with `--cores 1`. With two, compiling the server ran out of memory under the
+- Add each new check, extra output and ordinary step to both `needs` lists. Add a package to
+  `extra_outputs` if no gate builds it or its runtime closure needs a separate cache upload.
+  `deploy` references all four service images, `serviceClosures` references the service binaries
+  and web app, and `formatter` references `dev`. The entrypoint check writes an empty file, so
+  `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks coverage by derivation path
+  and rejects duplicate jobs. Only `publishBatchImages` builds and tests the two batch images.
+- A Rust derivation must not change with the commit or with files outside its sources, or each
+  deploy compiles it again. The server reads its commit from `GARIMPO_COMMIT` when it starts. Add
+  each new Rust build to `rustBuilds` in `flake.nix`, so that the `rust-builds-ignore-commit` step
+  covers it.
+- No step can have `allow_failure`, and only these two steps can have `when`. garimpo counts an
+  allowed failure as passed, and skips a step when it skips one that the step needs.
+- `publish-batch-images` must never run on a push, and gets only the GHCR secrets. Both steps need
+  the one deploy worker, so on a push each deploy would wait for it.
+- Both steps build with `--cores 1`. With two, compiling the server ran out of memory under the
   deploy worker's 6 GiB limit.
 - `ci.yml` has its own copy of the worker's and the analyst's inputs. `workerDeploy` checks it.
   `nix/deploy.nix` derives them from the `Cargo.toml` files.

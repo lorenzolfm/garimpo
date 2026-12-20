@@ -116,6 +116,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
     pub relying_party: std::sync::Arc<webauthn::RelyingParty>,
     pub schedule: std::sync::Arc<S>,
+    pub commit: features::admin_logs::RunningCommit,
 }
 
 impl<S: features::cron::Schedule> Clone for AdminState<S> {
@@ -129,6 +130,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             trusted_proxies: std::sync::Arc::clone(&self.trusted_proxies),
             relying_party: std::sync::Arc::clone(&self.relying_party),
             schedule: std::sync::Arc::clone(&self.schedule),
+            commit: self.commit,
         }
     }
 }
@@ -482,8 +484,9 @@ impl<S: features::cron::Schedule> Admin<S> {
         let method = const { Q::RPC.method() };
         let body = request.get_ref().kept().encode_to_vec();
         let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
-        let AdminState { database, cipher, .. } = &self.0;
-        let call = features::admin_logs::Call { token, method, body: &body, trace_id };
+        let AdminState { database, cipher, commit, .. } = &self.0;
+        let call =
+            features::admin_logs::Call { token, method, body: &body, trace_id, commit: *commit };
         features::admin_logs::open(database, &**cipher, call).await.map_err(log_error)
     }
 
@@ -497,8 +500,9 @@ impl<S: features::cron::Schedule> Admin<S> {
         let method = const { Q::RPC.method() };
         let body = request.get_ref().kept().encode_to_vec();
         let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
-        let AdminState { database, cipher, .. } = &self.0;
-        let call = features::admin_logs::Call { token, method, body: &body, trace_id };
+        let AdminState { database, cipher, commit, .. } = &self.0;
+        let call =
+            features::admin_logs::Call { token, method, body: &body, trace_id, commit: *commit };
         features::admin_logs::open_permissioned(database, &**cipher, call, permission)
             .await
             .map_err(log_error)

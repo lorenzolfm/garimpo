@@ -11,7 +11,7 @@
     <SectionHeading title="Webhook Deliveries" />
     <p class="text-xs text-fg-secondary">
       Recent GitHub webhook deliveries routed to this project. Verified payloads are retained for 7
-      days for inspection and one-click replay.
+      days for inspection and replay.
     </p>
   </div>
 

@@ -27,8 +27,9 @@
     state.kind === "loading" ? "text-fg-secondary" : "text-fg-muted",
   );
   const linkClass =
-    "inline-flex items-center gap-1 rounded-control text-xs font-medium text-accent " +
-    "transition-colors hover:text-accent-hover";
+    "inline-flex min-h-9 shrink-0 items-center gap-1 rounded-control px-2 -mx-2 py-1.5 text-xs " +
+    "font-medium whitespace-nowrap text-accent transition-colors hover:bg-surface-subtle " +
+    "hover:text-accent-hover";
   const rowLinkClass =
     "group flex items-start justify-between gap-3 rounded-control border border-border-subtle " +
     "bg-surface-subtle px-3 py-2.5 transition-colors hover:border-border-strong " +

@@ -37,7 +37,8 @@
       label: "Webhooks",
       title: "Unmatched Webhooks",
       description:
-        "Inspect invalid-signature, malformed, and unregistered-repository webhook failures.",
+        "Inspect invalid-signature, malformed, and unregistered-repository webhook failures. " +
+        "Unverified request bodies are never persisted.",
     },
   ] as const;
 </script>

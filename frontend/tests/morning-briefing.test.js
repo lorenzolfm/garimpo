@@ -628,6 +628,16 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /Fuzz crash/);
     assert.match(body, /High disk usage/);
     assert.doesNotMatch(body, /role="status"/);
+
+    const targetSizePattern =
+      '<a[^>]*class="[^"]*\\bmin-h-9\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*"[^>]*>';
+    for (const label of ["Machines", "All runs", "Projects", "Insights", "Sentinel", "Schedule"]) {
+      assert.match(
+        body,
+        new RegExp(`${targetSizePattern}${label}</a>`),
+        `expected 36px target height classes on card link "${label}"`,
+      );
+    }
   });
 
   it("renders onboarding empty states, unknown severities safely, and isolated errors", () => {
@@ -642,9 +652,20 @@ describe("MorningBriefingCards SSR", () => {
       props: { state: { kind: "ready", briefing: data }, retrying: true, onRetry: () => {} },
     });
 
-    assert.match(body, /Pair a machine/);
-    assert.match(body, /Register a project/);
-    assert.match(body, /Book a window/);
+    const targetSizePattern =
+      '<a[^>]*class="[^"]*\\bmin-h-9\\b[^"]*\\bpx-2\\b[^"]*-mx-2[^"]*\\bpy-1\\.5\\b[^"]*"[^>]*>';
+    for (const label of [
+      "Pair a machine",
+      "Inspect recent runs",
+      "Register a project",
+      "Book a window",
+    ]) {
+      assert.match(
+        body,
+        new RegExp(`${targetSizePattern}${label}</a>`),
+        `expected 36px target height classes on empty-state link "${label}"`,
+      );
+    }
     assert.match(body, /No open Stitch-Loop insights/);
     assert.match(body, /Sentinel is temporarily unavailable\./);
     assert.match(body, /aria-label="Retry loading Sentinel findings"/);

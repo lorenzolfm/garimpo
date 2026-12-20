@@ -1,21 +1,9 @@
 [nix]
 systems = ["x86_64-linux"]
 extra_outputs = [
-  "packages.{system}.analystImage",
-  "packages.{system}.default",
   "packages.{system}.deploy",
-  "packages.{system}.dev",
-  "packages.{system}.fuzzImage",
-  "packages.{system}.garimpo",
-  "packages.{system}.garimpo-analyst",
-  "packages.{system}.garimpo-worker",
-  "packages.{system}.image",
-  "packages.{system}.mutantsImage",
   "packages.{system}.runnerEntrypoint",
   "packages.{system}.serviceClosures",
-  "packages.{system}.web",
-  "packages.{system}.webImage",
-  "packages.{system}.workerImage",
 ]
 
 [[steps]]
@@ -27,10 +15,18 @@ name = "npm-audit"
 command = ["nix", "run", "--no-update-lock-file", ".#dev", "--", "npm-audit"]
 
 [[steps]]
-name = "lint"
+name = "lint-base"
 command = [
   "nix", "develop", "--no-update-lock-file", ".", "--command",
   "bash", "scripts/ci-lint.sh",
+]
+
+[[steps]]
+name = "rust-builds-ignore-commit"
+arch = "x86_64-linux"
+command = [
+  "nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs",
+  ".#lib.rustBuildsIgnoreCommit.x86_64-linux",
 ]
 
 [[steps]]
@@ -42,7 +38,8 @@ timeout_secs = 5400
 needs = [
   "deny",
   "npm-audit",
-  "lint",
+  "lint-base",
+  "rust-builds-ignore-commit",
   "actionlint",
   "analystImage",
   "clippy",
@@ -53,11 +50,11 @@ needs = [
   "fmtProto",
   "fmtRust",
   "formatter",
-  "fuzzImage",
   "installGitHooks",
   "lineWidth",
+  "lint",
+  "lintFrontend",
   "migrations",
-  "mutantsImage",
   "nixosModule",
   "preCommitHook",
   "runnerEntrypoint",
@@ -76,21 +73,60 @@ needs = [
   "webCheck",
   "workerDeploy",
   "workerImage",
-  "packages.x86_64-linux.analystImage",
-  "packages.x86_64-linux.default",
   "packages.x86_64-linux.deploy",
-  "packages.x86_64-linux.dev",
-  "packages.x86_64-linux.fuzzImage",
-  "packages.x86_64-linux.garimpo",
-  "packages.x86_64-linux.garimpo-analyst",
-  "packages.x86_64-linux.garimpo-worker",
-  "packages.x86_64-linux.image",
-  "packages.x86_64-linux.mutantsImage",
   "packages.x86_64-linux.runnerEntrypoint",
   "packages.x86_64-linux.serviceClosures",
-  "packages.x86_64-linux.web",
-  "packages.x86_64-linux.webImage",
-  "packages.x86_64-linux.workerImage",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
 command = ["nix", "run", "--no-update-lock-file", "--cores", "1", ".#deploy"]
+
+[[steps]]
+name = "publish-batch-images"
+when.event = ["schedule", "workflow_dispatch"]
+when.branch = ["main"]
+arch = "x86_64-linux"
+timeout_secs = 3600
+needs = [
+  "deny",
+  "npm-audit",
+  "lint-base",
+  "rust-builds-ignore-commit",
+  "actionlint",
+  "analystImage",
+  "clippy",
+  "darwinModule",
+  "deployScript",
+  "devShell",
+  "fmtNix",
+  "fmtProto",
+  "fmtRust",
+  "formatter",
+  "installGitHooks",
+  "lineWidth",
+  "lint",
+  "lintFrontend",
+  "migrations",
+  "nixosModule",
+  "preCommitHook",
+  "runnerEntrypoint",
+  "selectExpressionsAreOneValue",
+  "shared-ci-actionlint",
+  "shared-ci-checked-image-valid",
+  "shared-ci-fmtNix",
+  "shared-ci-nix-ci-publish-cli",
+  "shared-ci-nix-ci-run-cli",
+  "shared-ci-vulnix-whitelist-valid",
+  "shellcheck",
+  "test",
+  "testOnlyQueries",
+  "testPostgres",
+  "vulnixWhitelist",
+  "webCheck",
+  "workerDeploy",
+  "workerImage",
+  "packages.x86_64-linux.deploy",
+  "packages.x86_64-linux.runnerEntrypoint",
+  "packages.x86_64-linux.serviceClosures",
+]
+secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]
+command = ["nix", "run", "--no-update-lock-file", "--cores", "1", ".#publishBatchImages"]

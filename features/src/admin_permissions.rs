@@ -1001,6 +1001,7 @@ pub(crate) mod tests {
             method: rpc(name).method(),
             body: b"",
             trace_id: None,
+            commit: crate::admin_logs::RunningCommit::NONE,
         };
         let cipher = seal::testing::cipher();
         let opened =

@@ -26,10 +26,6 @@ pkgs.runCommand "garimpo-ci-lint"
     git index-pack --stdin < ${objects} > /dev/null
     git checkout --quiet --detach "$head"
     export BUF_CACHE_DIR="$NIX_BUILD_TOP/buf"
-    if [ -n "$base" ]; then
-      dev lint --against "$base"
-    else
-      dev lint --without-base
-    fi
+    dev lint --compare-only "$base"
     touch "$out"
   ''

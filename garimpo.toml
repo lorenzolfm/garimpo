@@ -9,6 +9,11 @@ on_push = false
 on_pull_request = false
 branches = ["main"]
 
+[[triggers.schedules]]
+name = "batch-images"
+cron = "0 1 * * *"
+time_zone = "America/Sao_Paulo"
+
 [[fuzz_targets]]
 name = "assertion"
 image = "ghcr.io/lorenzolfm/garimpo-fuzz:main"

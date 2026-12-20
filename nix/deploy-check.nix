@@ -2,8 +2,14 @@
   pkgs,
   inputs,
   migrationsOnlyGrow,
+  scripts,
+  ci,
+  images,
+  batchImages,
 }:
 let
+  inherit (pkgs) lib;
+
   skopeo = pkgs.writeShellApplication {
     name = "skopeo";
     runtimeInputs = [
@@ -86,16 +92,16 @@ let
         os.killpg(0, signal.SIGKILL)
   '';
 
-  images = pkgs.linkFarm "fake-images" (
-    pkgs.lib.genAttrs [
-      "garimpo"
-      "garimpo-analyst"
-      "garimpo-fuzz"
-      "garimpo-mutants"
-      "garimpo-web"
-      "garimpo-worker"
-    ] (name: pkgs.writeText name name)
-  );
+  fakes = name: names: pkgs.linkFarm name (lib.genAttrs names (image: pkgs.writeText image image));
+
+  secretsOf =
+    name:
+    let
+      step = lib.findSingle (
+        step: step.name == name
+      ) (throw "ci.toml has no ${name} step") (throw "ci.toml has two ${name} steps") ci.steps;
+    in
+    lib.concatStringsSep " " step.secrets;
 in
 pkgs.runCommand "garimpo-deploy-check"
   (
@@ -108,10 +114,15 @@ pkgs.runCommand "garimpo-deploy-check"
         pkgs.util-linux
         skopeo
       ];
-      IMAGES = images;
+      DEPLOY = pkgs.writeText "deploy.sh" scripts.deploy;
+      DEPLOY_IMAGES = fakes "fake-images" images;
+      DEPLOY_SECRETS = secretsOf "deploy";
+      PUBLISH = pkgs.writeText "publish-batch-images.sh" scripts.publish-batch-images;
+      PUBLISH_IMAGES = fakes "fake-batch-images" batchImages;
+      PUBLISH_SECRETS = secretsOf "publish-batch-images";
     }
   )
   ''
-    bash ${./deploy-check.sh} ${./deploy.sh} ${imageDeploy}
+    bash ${./deploy-check.sh} ${imageDeploy}
     touch "$out"
   ''

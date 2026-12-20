@@ -26,6 +26,8 @@
       cargoToml = builtins.fromTOML (builtins.readFile ./Cargo.toml);
       inherit (cargoToml.package) version;
 
+      ci = builtins.fromTOML (builtins.readFile ./ci.toml);
+
       sharedCi = (import ./prototypes/shared-ci/flake.nix).outputs {
         inherit nixpkgs;
       };
@@ -292,7 +294,6 @@
                 platforms = systems;
               };
             }
-            // pkgs.lib.optionalAttrs (self ? rev) { GARIMPO_COMMIT = self.rev; }
           );
 
           ciWorker = craneLib.buildPackage (
@@ -438,6 +439,7 @@
               Entrypoint = [ binary ];
               Env = [
                 "SERVICE_VERSION=${revision}"
+                "GARIMPO_COMMIT=${self.rev or "none"}"
                 "RUST_LOG=info"
                 "DRAIN_SECONDS=4"
                 "MIGRATE_WAIT_SECONDS=60"
@@ -454,7 +456,33 @@
             };
           };
 
-          image = checkImage "garimpo-image.tar.gz" uncheckedImage [ binary ];
+          checkedImage = checkImage "garimpo-checked-image.tar.gz" uncheckedImage [ binary ];
+
+          image =
+            pkgs.runCommand "garimpo-image.tar.gz"
+              {
+                nativeBuildInputs = [
+                  pkgs.gnutar
+                  pkgs.gzip
+                  pkgs.jq
+                ];
+              }
+              ''
+                tar --extract --gzip --file ${checkedImage} manifest.json
+                config="$(jq --raw-output '.[0].Config' manifest.json)"
+                tar --extract --gzip --file ${checkedImage} "$config"
+                named='.config.Labels["org.opencontainers.image.revision"] as $revision'
+                named+=' | (if $revision == "dirty" then "none" else $revision end) as $commit'
+                named+=' | [.config.Env[] | select(startswith("GARIMPO_COMMIT="))]'
+                named+=' == ["GARIMPO_COMMIT=" + $commit]'
+                if ! jq --exit-status "$named" "$config" >/dev/null; then
+                  jq '.config | {Env, Labels}' "$config" >&2
+                  echo "the image's GARIMPO_COMMIT is not its revision, or none for a dirty tree:" \
+                    "the server would not start, or would log requests under another commit" >&2
+                  exit 1
+                fi
+                ln --symbolic ${checkedImage} "$out"
+              '';
 
           workerDeploy = import ./nix/worker-deploy-check.nix {
             inherit pkgs;
@@ -1382,16 +1410,17 @@
             [ "${webRuntime}/bin/node" ] ++ nodeLibraryPrograms
           );
 
+          services = [
+            ciServer
+            ciWorker
+            ciAnalyst
+            analystImageBundle.claude
+            web
+            webRuntime
+            pkgs.cacert
+          ];
           serviceClosures = pkgs.writeText "garimpo-service-closures" (
-            pkgs.lib.concatMapStrings (path: "${path}\n") [
-              ciServer
-              ciWorker
-              ciAnalyst
-              analystImageBundle.claude
-              web
-              webRuntime
-              pkgs.cacert
-            ]
+            pkgs.lib.concatMapStrings (path: "${path}\n") services
           );
 
           testPostgresCheck = import ./nix/test-postgres-check.nix {
@@ -1551,17 +1580,53 @@
             '';
           };
 
+          deployImages = {
+            garimpo = image;
+            garimpo-analyst = analystImageBundle.image;
+            garimpo-web = webImage;
+            garimpo-worker = workerImageBundle.image;
+          };
+          batchImages = {
+            garimpo-fuzz = fuzzImageBundle.image;
+            garimpo-mutants = mutantsImageBundle.image;
+          };
+
           deployBundle = import ./nix/deploy.nix {
-            inherit pkgs revision;
+            inherit
+              pkgs
+              revision
+              ci
+              batchImages
+              ;
             root = ./.;
-            images = {
-              garimpo = image;
-              garimpo-analyst = analystImageBundle.image;
-              garimpo-fuzz = fuzzImageBundle.image;
-              garimpo-mutants = mutantsImageBundle.image;
-              garimpo-web = webImage;
-              garimpo-worker = workerImageBundle.image;
-            };
+            images = deployImages;
+            batchChecks = [
+              fuzzImageBundle.check
+              mutantsImageBundle.check
+            ];
+          };
+          lintChecks = import ./nix/lint-checks.nix {
+            inherit pkgs;
+            root = ./.;
+          };
+
+          rustBuilds = {
+            inherit clippy;
+            inherit (lintChecks) lint;
+            garimpo = ciServer;
+            garimpo-analyst = ciAnalyst;
+            garimpo-worker = ciWorker;
+          }
+          // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+            garimpo-fuzz = fuzzImageBundle.fuzzBuilt;
+            garimpo-mutants-workspace = mutantsImageBundle.workspace;
+            garimpo-worker-static = workerImageBundle.staticWorker;
+          };
+
+          rustBuildsIgnoreCommit = import ./nix/rust-builds-ignore-commit.nix {
+            inherit pkgs system rustBuilds;
+            root = ./.;
+            inputs = { inherit nixpkgs rust-overlay crane; };
           };
 
           formatter = pkgs.writeShellApplication {
@@ -1618,9 +1683,7 @@
             mutantsImage = mutantsImageBundle.image;
           }
           // pkgs.lib.optionalAttrs deploys {
-            deploy =
-              assert deployWaitsForEveryGate;
-              deployBundle.deploy;
+            inherit (deployBundle) deploy publishBatchImages;
           };
 
           checks = {
@@ -1643,25 +1706,44 @@
             devShell = shell.inputDerivation;
             inherit formatter installGitHooks preCommitHook;
           }
+          // lintChecks
           // moduleChecks
           // sharedCiChecks
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             workerImage = workerImageBundle.check;
             analystImage = analystImageBundle.check;
-            fuzzImage = fuzzImageBundle.check;
-            mutantsImage = mutantsImageBundle.check;
           }
           // pkgs.lib.optionalAttrs deploys { deployScript = deployBundle.check; };
 
           deploys = system == "x86_64-linux";
           deployWaitsForEveryGate = import ./nix/deploy-gates.nix {
-            inherit system checks packages;
+            inherit
+              ci
+              system
+              checks
+              packages
+              services
+              deployImages
+              batchImages
+              dev
+              ;
             inherit (pkgs) lib;
-            ci = builtins.fromTOML (builtins.readFile ./ci.toml);
+            project = builtins.fromTOML (builtins.readFile ./garimpo.toml);
           };
         in
         {
-          inherit packages;
+          inherit rustBuilds;
+          packages =
+            packages
+            // pkgs.lib.optionalAttrs deploys {
+              deploy =
+                assert deployWaitsForEveryGate;
+                packages.deploy;
+              publishBatchImages =
+                assert deployWaitsForEveryGate;
+                packages.publishBatchImages;
+            };
+          rustCheck = rustBuildsIgnoreCommit;
 
           checks =
             assert mutantTimeoutOutlastsNextest;
@@ -1682,7 +1764,11 @@
     {
       devShells = nixpkgs.lib.mapAttrs (_: built: { default = built.shell; }) bySystem;
 
-      lib.eloMutantsImage = nixpkgs.lib.mapAttrs (_: built: built.eloMutantsImage) bySystem;
+      lib = {
+        eloMutantsImage = nixpkgs.lib.mapAttrs (_: built: built.eloMutantsImage) bySystem;
+        rustBuilds = nixpkgs.lib.mapAttrs (_: built: built.rustBuilds) bySystem;
+        rustBuildsIgnoreCommit = nixpkgs.lib.mapAttrs (_: built: built.rustCheck) bySystem;
+      };
 
       packages = nixpkgs.lib.mapAttrs (_: built: built.packages) bySystem;
 

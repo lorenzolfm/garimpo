@@ -313,6 +313,7 @@ impl Schedules {
             method: schedule_method(rpc_name),
             body: &body,
             trace_id,
+            commit: self.state.commit,
         };
         let (opened, auth) = features::admin_logs::open_authenticated(
             &self.state.database,

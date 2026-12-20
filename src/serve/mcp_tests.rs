@@ -1375,8 +1375,13 @@ async fn shared_hourly_budget_enforced_across_schedule_writes_and_recovers_after
     let (pool, closer, client) = pool_of(&test_database).await;
     let cipher = std::sync::Arc::new(seal::testing::cipher());
     let limit = std::num::NonZeroU16::new(3).unwrap();
-    let state = handlers::mcp::McpState::new(pool.clone(), cipher.clone())
-        .with_writes(features::mcp::WriteSettings { runs_per_hour: limit, trigger: None });
+    let state = handlers::mcp::McpState::new(pool.clone(), cipher.clone()).with_writes(
+        features::mcp::WriteSettings {
+            runs_per_hour: limit,
+            trigger: None,
+            commit: features::admin_logs::RunningCommit::NONE,
+        },
+    );
     let router = handlers::mcp::router(state);
 
     let project = upsert_test_project(&pool, "garimpo", 303, true).await;
@@ -1495,8 +1500,13 @@ async fn shared_hourly_budget_enforced_across_schedule_writes_and_recovers_after
     assert_eq!(invalid_logs, 1);
 
     let other_router = handlers::mcp::router(
-        handlers::mcp::McpState::new(pool.clone(), cipher.clone())
-            .with_writes(features::mcp::WriteSettings { runs_per_hour: limit, trigger: None }),
+        handlers::mcp::McpState::new(pool.clone(), cipher.clone()).with_writes(
+            features::mcp::WriteSettings {
+                runs_per_hour: limit,
+                trigger: None,
+                commit: features::admin_logs::RunningCommit::NONE,
+            },
+        ),
     );
     let independent = tool_json(
         &call_tool(
@@ -1588,10 +1598,14 @@ async fn shared_hourly_budget_enforced_across_schedule_writes_and_recovers_after
         std::sync::Arc::new(move || first + time::Duration::HOUR),
     )
     .unwrap();
-    let later_router = handlers::mcp::router(
-        handlers::mcp::McpState::new(later_pool, cipher)
-            .with_writes(features::mcp::WriteSettings { runs_per_hour: limit, trigger: None }),
-    );
+    let later_router =
+        handlers::mcp::router(handlers::mcp::McpState::new(later_pool, cipher).with_writes(
+            features::mcp::WriteSettings {
+                runs_per_hour: limit,
+                trigger: None,
+                commit: features::admin_logs::RunningCommit::NONE,
+            },
+        ));
     let recovered = tool_json(
         &call_tool(
             &later_router,
@@ -2073,6 +2087,7 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
             features::mcp::WriteSettings {
                 runs_per_hour: std::num::NonZeroU16::new(4).unwrap(),
                 trigger: None,
+                commit: crate::testing::COMMIT.parse().unwrap(),
             },
         ),
     );
@@ -2271,7 +2286,7 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
 
     let audit_rows = client
         .query(
-            "SELECT l.method, a.code FROM admin_logs l
+            "SELECT l.method, a.code, l.commit::text FROM admin_logs l
              JOIN admin_log_answers a ON a.admin_log_id = l.id
              WHERE l.method IN (
                '/garimpo.admin.v1.AdminService/McpSetProjectObservability',
@@ -2284,6 +2299,9 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
         .await
         .unwrap();
     assert_eq!(audit_rows.len(), 9);
+    for row in &audit_rows {
+        assert_eq!(row.get::<_, Option<&str>>(2), Some(crate::testing::COMMIT));
+    }
     let action_count: i64 = client
         .query_one("SELECT count(*) FROM mcp_observability_actions", &[])
         .await

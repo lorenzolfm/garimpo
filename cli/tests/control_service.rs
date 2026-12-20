@@ -54,6 +54,7 @@ fn sample_run(id: i64, state: garimpo_cli::proto::RunState) -> garimpo_cli::prot
         .then(|| ts(1_766_000_100)),
         updated_at: Some(ts(1_766_000_100)),
         root_flake_has_x86_64_linux_checks: Some(true),
+        pr_sender_is_bot: None,
         priority: i32::from(garimpo_cli::proto::RunPriority::Normal),
         superseded_by_run_id: None,
         public_id: None,

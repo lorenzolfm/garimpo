@@ -117,12 +117,72 @@ describe("responsive header layout", () => {
     const shown = badge[1].split(/\s+/).filter((name) => /(^|:)(hidden|inline-flex)$/.test(name));
     assert.deepEqual(shown, ["hidden", "sm:inline-flex", "lg:hidden"]);
 
-    // Desktop nav + quick-jump trigger + Sign out container is hidden below lg:
+    // Desktop nav + quick-jump trigger + Sign out container is hidden below lg and has min-w-0:
     assert.match(
       body,
-      /<div[^>]*class="[^"]*\bhidden\b[^"]*\blg:flex\b[^"]*"[^>]*>\s*<nav aria-label="Primary"/,
+      new RegExp(
+        '<div[^>]*class="[^"]*\\bhidden\\b[^"]*\\bmin-w-0\\b[^"]*\\blg:flex\\b[^"]*"[^>]*>' +
+          '\\s*<nav aria-label="Primary"',
+      ),
     );
     assert.match(body, /aria-label="Quick jump to section"/);
+
+    // Desktop primary nav renders six inline links plus the More menu button (closed in SSR)
+    const primaryNavMatch = body.match(/<nav aria-label="Primary"[^>]*>([\s\S]*?)<\/nav>/);
+    assert.ok(primaryNavMatch, "expected Primary nav landmark");
+    const primaryLinks = [...primaryNavMatch[1].matchAll(/<a\b[^>]*href="([^"]+)"/g)].map(
+      (m) => m[1],
+    );
+    assert.deepEqual(primaryLinks, [
+      "/",
+      "/projects",
+      "/machines",
+      "/runs",
+      "/schedule",
+      "/insights",
+    ]);
+    assert.match(
+      primaryNavMatch[1],
+      new RegExp(
+        [
+          '<button[^>]*id="desktop-more-menu-button"',
+          '[^>]*aria-haspopup="menu"',
+          '[^>]*aria-expanded="false"',
+        ].join(""),
+      ),
+    );
+    assert.doesNotMatch(body, /(?:id|aria-controls)="desktop-more-menu"/);
+
+    // Desktop utility cluster includes compact ? shortcut help trigger
+    assert.match(
+      body,
+      new RegExp(
+        [
+          '<button[^>]*aria-label="Keyboard shortcuts"',
+          '[^>]*aria-keyshortcuts="\\?"',
+          '[^>]*aria-haspopup="dialog"',
+          '[^>]*aria-expanded="false"',
+        ].join(""),
+      ),
+    );
+
+    // Mobile header renders a 44x44 Quick Jump button beside the mobile menu toggle
+    assert.match(
+      body,
+      new RegExp(
+        [
+          '<button[^>]*aria-label="Quick jump to section"',
+          '[^>]*aria-haspopup="dialog"',
+          '[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bmin-w-11\\b[^"]*"',
+        ].join(""),
+      ),
+    );
+
+    // Main content shares px-4 sm:px-6 lg:px-8 gutters with header
+    assert.match(
+      body,
+      /<main[^>]*id="main-content"[^>]*class="[^"]*\bpx-4\b[^"]*\bsm:px-6\b[^"]*\blg:px-8\b[^"]*"/,
+    );
 
     // Mobile toggle button renders with 44x44px size, ARIA attributes, and lg:hidden
     assert.match(
@@ -145,13 +205,14 @@ describe("responsive header layout", () => {
     assert.doesNotMatch(body, /Password change required/);
   });
 
-  it("marks the active admin section once for authenticated sessions", async () => {
+  it("marks the active admin section once and highlights More for secondary routes", async () => {
     const response = await fetchWithToken("/admin/password", AUTH_TOKEN);
     const body = await response.text();
     assert.equal(response.status, 200);
     assert.match(body, /<h1\b[^>]*>\s*Change Password\s*<\/h1>/);
     assert.equal(body.match(/aria-label="Admin sections"/g)?.length, 1);
     assert.match(body, /<a[^>]*href="\/admin\/password"[^>]*aria-current="page"/);
+    assert.match(body, /<button[^>]*id="desktop-more-menu-button"[^>]*data-active="true"/);
   });
 
   it("shows Password change required in mobile sub-bar with Sign out on top", async () => {

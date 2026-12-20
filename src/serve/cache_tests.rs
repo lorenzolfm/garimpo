@@ -452,12 +452,14 @@ impl CacheGrpcHarness {
             trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
+            commit: features::admin_logs::RunningCommit::NONE,
         };
         let state = handlers::state::AppState {
             test_timings: features::nextest::Reports::new(pool.clone()),
             database: pool,
             cipher,
             indexes,
+            commit: features::admin_logs::RunningCommit::NONE,
             run_watch,
             job_logs_watch,
             clone_token_minter: None,
