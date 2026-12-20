@@ -28,6 +28,7 @@ async fn run_mcp_cli(name: &str, database_url: &str, args: &[&str]) -> std::proc
             crate::BLIND_INDEX,
             crate::LOG,
             crate::VERSION,
+            crate::COMMIT,
             crate::DRAIN,
             crate::MIGRATE_WAIT,
         ],

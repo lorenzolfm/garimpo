@@ -55,6 +55,7 @@ pub(crate) struct Settings {
     pub(crate) fast_enrolments: bool,
     pub(crate) drain_window: crate::shutdown::DrainWindow,
     pub(crate) migrate_wait: crate::migrate::MigrateWait,
+    pub(crate) commit: features::admin_logs::RunningCommit,
     pub(crate) telemetry: telemetry::Settings,
     pub(crate) ca_cert_file: Option<std::path::PathBuf>,
 }
@@ -122,6 +123,7 @@ impl Settings {
             indexes: blind_index::Indexes::new(sources.key("BLIND_INDEX_KEY")?.expose()),
             drain_window: sources.parse("DRAIN_SECONDS")?,
             migrate_wait: sources.parse("MIGRATE_WAIT_SECONDS")?,
+            commit: sources.parse("GARIMPO_COMMIT")?,
             telemetry: telemetry::Settings {
                 service_name: env!("CARGO_PKG_NAME").to_owned(),
                 service_version: sources.take("SERVICE_VERSION")?.as_str().to_owned(),
@@ -361,6 +363,7 @@ impl Public for std::num::NonZeroU8 {}
 impl Public for std::num::NonZeroU64 {}
 impl Public for std::num::NonZeroU16 {}
 impl Public for features::forwarded::TrustedProxies {}
+impl Public for features::admin_logs::RunningCommit {}
 impl Public for telemetry::Filter {}
 impl Public for telemetry::LogFormat {}
 impl Public for telemetry::Protocol {}
@@ -402,6 +405,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
                 fast_enrolments: _,
             drain_window: _,
             migrate_wait: _,
+            commit: _,
             telemetry:
                 telemetry::Settings {
                     service_name: _,
@@ -983,8 +987,38 @@ mod tests {
         assert_eq!(settings.trusted_proxies, features::forwarded::TrustedProxies::none());
         assert_eq!(settings.relying_party.id(), "localhost");
         assert_eq!(settings.relying_party.origin(), "http://localhost");
+        assert_eq!(settings.commit, features::admin_logs::RunningCommit::NONE);
         #[cfg(feature = "testing")]
         assert!(!settings.fast_enrolments);
+    }
+
+    #[test]
+    fn a_build_names_its_commit_or_says_that_it_has_none() {
+        const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+        let tracked = include_str!("../.env");
+        let without = tracked.replace("GARIMPO_COMMIT=none\n", "");
+        assert_ne!(without, tracked);
+        let read = |commit: Option<&str>| {
+            let mut pairs = vec![("DATABASE_URL", "postgres://localhost/garimpo")];
+            pairs.extend(commit.map(|commit| ("GARIMPO_COMMIT", commit)));
+            let sources =
+                crate::environment::Sources { files: files(&without), process: process(&pairs) };
+            crate::environment::Settings::from_sources(sources)
+                .map(|settings| settings.commit.commit().map(|commit| commit.as_str().to_owned()))
+        };
+
+        assert_eq!(read(Some(COMMIT)), Ok(Some(COMMIT.to_owned())));
+        assert_eq!(read(Some("none")), Ok(None));
+        assert_eq!(read(None), Err("GARIMPO_COMMIT: not set".to_owned()));
+        assert_eq!(read(Some("")), Err("GARIMPO_COMMIT: empty".to_owned()));
+        let upper = COMMIT.to_uppercase();
+        for malformed in ["dirty", "None", &COMMIT[1..], &format!("{COMMIT}0"), &upper] {
+            let refused = format!(
+                "GARIMPO_COMMIT={malformed}: a commit is 40 lowercase hex digits, or none for a \
+                 build of no commit"
+            );
+            assert_eq!(read(Some(malformed)), Err(refused));
+        }
     }
 
     #[test]

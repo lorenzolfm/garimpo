@@ -38,6 +38,7 @@ async fn run_command(
             blind_index,
             crate::LOG,
             crate::VERSION,
+            crate::COMMIT,
             crate::DRAIN,
             crate::MIGRATE_WAIT,
         ],
@@ -99,6 +100,30 @@ fn shown<'text>(stdout: &'text str, label: &str) -> &'text str {
     let value = lines.next().unwrap_or_else(|| panic!("no {label} in {stdout:?}"));
     assert_eq!(lines.next(), None, "{label} twice in {stdout:?}");
     value
+}
+
+#[tokio::test]
+async fn a_request_is_logged_with_the_commit_that_the_server_was_started_with() {
+    for (name, given, logged) in [
+        ("logged_with_the_commit", crate::COMMIT.1, Some(crate::COMMIT.1)),
+        ("logged_with_no_commit", "none", None),
+    ] {
+        let test_database = database::testing::test_database().await;
+        let environment = [(crate::COMMIT.0, given)];
+        let booted = crate::booted::Booted::start(name, test_database.url(), &environment).await;
+        let address = format!("http://{}", booted.admin_address);
+        let mut admin = AdminClient::connect(address).await.unwrap();
+
+        let refused = admin.who_am_i(crate::admin_proto::WhoAmIRequest {}).await;
+        booted.terminate().await.well();
+
+        let refused = refused.map(|_| ()).unwrap_err();
+        assert_eq!(refused.code(), tonic::Code::Unauthenticated, "{name}");
+        let look = client(test_database.url()).await;
+        let rows = look.query("SELECT commit::text FROM admin_logs", &[]).await.unwrap();
+        let commits: Vec<Option<String>> = rows.iter().map(|row| row.get(0)).collect();
+        assert_eq!(commits, [logged.map(str::to_owned)], "{name}");
+    }
 }
 
 #[tokio::test]

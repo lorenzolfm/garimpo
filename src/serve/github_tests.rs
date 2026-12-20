@@ -608,6 +608,7 @@ impl WalkingHarness {
             database: public_db.pool(),
             cipher,
             indexes,
+            commit: features::admin_logs::RunningCommit::NONE,
             run_watch,
             job_logs_watch,
             clone_token_minter: Some(minter),
@@ -7313,6 +7314,7 @@ fn mcp_router_with_pool(harness: &WalkingHarness, pool: database::Pool) -> axum:
                 trusted_senders: features::github::TrustedSenders::default_owner(),
             }),
             runs_per_hour: features::mcp::RUNS_PER_HOUR_DEFAULT,
+            commit: features::admin_logs::RunningCommit::NONE,
         });
     handlers::mcp::router(state)
 }

@@ -10,6 +10,8 @@ pub(crate) const RELYING_PARTY_ID: &str = "example.com";
 
 pub(crate) const ORIGIN: &str = "https://admin.example.com";
 
+pub(crate) const COMMIT: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
 pub(crate) fn relying_party() -> webauthn::RelyingParty {
     webauthn::RelyingParty::new(RELYING_PARTY_ID, ORIGIN).unwrap()
 }
@@ -69,6 +71,7 @@ impl Served {
             trusted_proxies: std::sync::Arc::new(trusted_proxies),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
             schedule,
+            commit: COMMIT.parse()?,
         };
         let connector = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
             garimpo::github::client::SharedTls::default(),
@@ -77,6 +80,7 @@ impl Served {
             database: pool,
             cipher,
             indexes,
+            commit: COMMIT.parse()?,
             run_watch,
             job_logs_watch,
             clone_token_minter: None,

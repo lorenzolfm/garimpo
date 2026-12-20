@@ -47,7 +47,13 @@ where
     let body = serialize_body(audit_body);
     let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
     let rpc = format!("{}/{}", method.service(), method.name());
-    let call = features::admin_logs::Call { token: token.as_ref(), method, body: &body, trace_id };
+    let call = features::admin_logs::Call {
+        token: token.as_ref(),
+        method,
+        body: &body,
+        trace_id,
+        commit: state.commit,
+    };
     let (opened, auth) =
         features::admin_logs::open_authenticated(&state.database, &*state.cipher, call)
             .await

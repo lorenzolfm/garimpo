@@ -292,7 +292,6 @@
                 platforms = systems;
               };
             }
-            // pkgs.lib.optionalAttrs (self ? rev) { GARIMPO_COMMIT = self.rev; }
           );
 
           ciWorker = craneLib.buildPackage (
@@ -438,6 +437,7 @@
               Entrypoint = [ binary ];
               Env = [
                 "SERVICE_VERSION=${revision}"
+                "GARIMPO_COMMIT=${self.rev or "none"}"
                 "RUST_LOG=info"
                 "DRAIN_SECONDS=4"
                 "MIGRATE_WAIT_SECONDS=60"
@@ -454,7 +454,33 @@
             };
           };
 
-          image = checkImage "garimpo-image.tar.gz" uncheckedImage [ binary ];
+          checkedImage = checkImage "garimpo-checked-image.tar.gz" uncheckedImage [ binary ];
+
+          image =
+            pkgs.runCommand "garimpo-image.tar.gz"
+              {
+                nativeBuildInputs = [
+                  pkgs.gnutar
+                  pkgs.gzip
+                  pkgs.jq
+                ];
+              }
+              ''
+                tar --extract --gzip --file ${checkedImage} manifest.json
+                config="$(jq --raw-output '.[0].Config' manifest.json)"
+                tar --extract --gzip --file ${checkedImage} "$config"
+                named='.config.Labels["org.opencontainers.image.revision"] as $revision'
+                named+=' | (if $revision == "dirty" then "none" else $revision end) as $commit'
+                named+=' | [.config.Env[] | select(startswith("GARIMPO_COMMIT="))]'
+                named+=' == ["GARIMPO_COMMIT=" + $commit]'
+                if ! jq --exit-status "$named" "$config" >/dev/null; then
+                  jq '.config | {Env, Labels}' "$config" >&2
+                  echo "the image's GARIMPO_COMMIT is not its revision, or none for a dirty tree:" \
+                    "the server would not start, or would log requests under another commit" >&2
+                  exit 1
+                fi
+                ln --symbolic ${checkedImage} "$out"
+              '';
 
           workerDeploy = import ./nix/worker-deploy-check.nix {
             inherit pkgs;
