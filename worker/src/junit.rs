@@ -1,5 +1,3 @@
-use sha2::Digest as _;
-
 const WORKSPACE_WALK_DEPTH_MAX: usize = 16;
 const WORKSPACE_WALK_ENTRIES_MAX: usize = 100_000;
 
@@ -7,7 +5,6 @@ const WORKSPACE_WALK_ENTRIES_MAX: usize = 100_000;
 pub struct CollectedJunitFile {
     pub relative_path: String,
     pub bytes: Vec<u8>,
-    pub sha256: [u8; 32],
 }
 
 #[derive(Debug, Default)]
@@ -127,8 +124,7 @@ pub fn collect_junit_files(
                     continue;
                 }
                 total_bytes = total_bytes.saturating_add(bytes.len());
-                let sha256: [u8; 32] = sha2::Sha256::digest(&bytes).into();
-                result.files.push(CollectedJunitFile { relative_path: rel_path, bytes, sha256 });
+                result.files.push(CollectedJunitFile { relative_path: rel_path, bytes });
             },
             Ok(None) => {
                 result.warnings.push(format!(

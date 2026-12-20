@@ -288,6 +288,14 @@ fn collect_encoded_variants(value: &str, patterns: &mut std::collections::BTreeS
     patterns.insert(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes).into_bytes());
 }
 
+fn collect_xml_escaped(value: &str, patterns: &mut std::collections::BTreeSet<Vec<u8>>) {
+    let text = value.replace('&', "&amp;").replace('<', "&lt;");
+    let text_gt = text.replace('>', "&gt;");
+    let attribute = text_gt.replace('"', "&quot;");
+    let every = attribute.replace('\'', "&apos;");
+    patterns.extend([text, text_gt, attribute, every].map(String::into_bytes));
+}
+
 fn collect_secret_patterns(raw: &str, patterns: &mut std::collections::BTreeSet<Vec<u8>>) {
     if raw.is_empty() {
         return;
@@ -297,6 +305,7 @@ fn collect_secret_patterns(raw: &str, patterns: &mut std::collections::BTreeSet<
     let trimmed = raw.trim();
     if !trimmed.is_empty() {
         patterns.insert(trimmed.as_bytes().to_vec());
+        collect_xml_escaped(trimmed, patterns);
     }
 
     if raw.contains('\n') {

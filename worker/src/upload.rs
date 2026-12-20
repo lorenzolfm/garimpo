@@ -190,19 +190,35 @@ impl Pending {
 }
 
 #[derive(Clone)]
-pub struct Sender(tokio::sync::mpsc::Sender<(Stream, Vec<u8>)>);
+pub struct Sender {
+    queue: tokio::sync::mpsc::Sender<(Stream, Vec<u8>)>,
+    masker: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::secrets::SecretMasker>>>,
+}
 
 impl Sender {
+    pub fn mask_with(&self, masker: std::sync::Arc<crate::secrets::SecretMasker>) {
+        assert!(self.masker.set(masker).is_ok(), "a job's secrets are known once");
+    }
+
+    #[must_use]
+    pub fn masker(&self) -> std::sync::Arc<crate::secrets::SecretMasker> {
+        self.masker.get().map_or_else(
+            || std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
+            std::sync::Arc::clone,
+        )
+    }
+
     pub async fn send(&self, stream: Stream, bytes: Vec<u8>) {
         if bytes.is_empty() {
             return;
         }
-        if self.0.send((stream, bytes)).await.is_err() {
+        if self.queue.send((stream, bytes)).await.is_err() {
             tracing::warn!("the log upload ended before the job's output did");
         }
     }
 
     pub async fn system(&self, line: &str) {
+        let line = self.masker().mask_str(line);
         let mut bytes = format!("[garimpo-worker] {line}").into_bytes();
         bytes.push(b'\n');
         self.send(Stream::System, bytes).await;
@@ -232,7 +248,7 @@ pub type Answer = Result<crate::proto::StreamLogsResponse, tonic::Status>;
 #[must_use]
 pub fn channel() -> (Sender, Receiver) {
     let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE_PIECES);
-    (Sender(sender), receiver)
+    (Sender { queue: sender, masker: std::sync::Arc::default() }, receiver)
 }
 
 pub fn start(

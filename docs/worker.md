@@ -201,6 +201,39 @@ Each lease says whether the server stores chunks by offset. Against an older ser
 the worker sends no offsets and tries each upload once. An older worker sends no
 offsets, and garimpo appends its chunks as they arrive.
 
+## Steps with secrets
+
+The server sends a job only the secrets that its step lists in `ci.toml`, and none to a pull
+request run. The worker checks both again.
+
+Every step runs as the worker's user, so a step could read the environment of another one. The
+worker keeps them apart in time:
+
+- A step with secrets runs alone. Its job fetches the commit, then waits for the worker's other
+  jobs to end. The worker leases nothing new until that job is over. A batch job in a Kubernetes
+  pod doesn't count, because it runs outside the worker's container.
+- Before the step, the worker kills every process that earlier jobs left. This also ends the
+  `nix-store` sessions that hold temporary GC roots. If garbage collection then removes a
+  derivation, its build starts from the checkout instead.
+- The step gets a fresh checkout and its own cache directory, which no other job could write to.
+- After the step, the worker kills what it left and deletes its scratch directory, including
+  `HOME` and `TMPDIR`, before another job starts. If a process survives, the worker stops.
+- Other processes of the same user can't read the worker's memory or environment.
+
+A deploy can therefore wait as long as the longest job on the worker, and the worker does nothing
+else during the deploy. Finding leftover processes needs Linux. A macOS worker fails a step with
+secrets instead of running it.
+
+This doesn't protect files that steps share with the worker. A step from a pull request can still:
+
+- Read the worker's `credential` file and lease jobs, with their secrets, as that worker.
+- Change the Nix store if the daemon trusts the worker's user or builds without a sandbox.
+- Leave files in a shared `/tmp`.
+
+Run code from pull requests only if you trust its author. To remove that trust, run deploys on a
+second worker with its own user, state directory and Nix daemon. Labels alone don't reserve it,
+because a pull request can change the labels in its `ci.toml`.
+
 ## Garbage collection during CI
 
 Put `nix-store` on the worker's PATH alongside `nix` and `nix-eval-jobs`. The worker

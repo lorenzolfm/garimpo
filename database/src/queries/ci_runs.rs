@@ -472,6 +472,15 @@ impl JobRecord {
     }
 
     #[must_use]
+    pub fn declared_secrets(&self) -> Vec<&str> {
+        if !is_ci_toml_step(self.kind, self.spec_json.as_value()) {
+            return Vec::new();
+        }
+        let names = self.spec_json.as_value().get("secrets").and_then(serde_json::Value::as_array);
+        names.into_iter().flatten().filter_map(serde_json::Value::as_str).collect()
+    }
+
+    #[must_use]
     pub fn mutation_diff_spec(&self) -> Option<MutationDiffSpec> {
         if self.kind != crate::types::JobKind::Mutation {
             return None;

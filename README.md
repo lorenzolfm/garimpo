@@ -78,6 +78,24 @@ Each step gets one attempt by default. Set `max_attempts` from 1 to 100 to retry
 timeouts. The limit includes the first attempt. With `allow_failure = true`, an exhausted failure
 or timeout stays visible and counts as success for dependencies and the run.
 
+To give a step project secrets, add them on the project's Secrets tab and list their names:
+
+```toml
+[[steps]]
+name = "deploy"
+needs = ["test"]
+command = "./scripts/deploy.sh"
+secrets = ["DEPLOY_TOKEN"]
+when.event = ["push"]
+when.branch = ["main"]
+```
+
+The step gets them as environment variables, and no other step does. Garimpo replaces their values
+with `[REDACTED]` in the log, summary, annotations and JUnit reports. It doesn't change files in
+`artifacts`, so keep secrets out of them. The step fails before it starts if the project has no
+secret of that name for the branch or tag. Pull request runs never get secrets.
+[Steps with secrets](docs/worker.md#steps-with-secrets) explains how the worker isolates them.
+
 Set `junit_reports` on a step to show its test results on the run page and in the GitHub check, for
 example `junit_reports = ["target/nextest/default/junit.xml", "packages/**/junit.xml"]`. Paths are
 relative to the repository root. `*` matches within one path segment and `**` matches any number.
