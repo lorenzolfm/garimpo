@@ -34,6 +34,9 @@ let
     '') changed
   );
 in
+assert lib.assertMsg (
+  builtins.attrNames other.checks.${system} != [ ]
+) "Listing checks must work without frontend/. Keep derivation paths lazy during discovery.";
 assert lib.assertMsg (here != { }) "nix/rust-builds-ignore-commit.nix: no Rust build to compare";
 pkgs.runCommand "garimpo-rust-builds-ignore-commit"
   {

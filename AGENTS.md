@@ -167,7 +167,11 @@ is broken.
   `deploy` references all four service images, `serviceClosures` references the service binaries
   and web app, and `formatter` references `dev`. The entrypoint check writes an empty file, so
   `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks coverage by derivation path
-  and rejects duplicate jobs. Only `publishBatchImages` builds and tests the two batch images.
+  and rejects duplicate jobs when evaluating `deploy` or `publishBatchImages`. Keep `deploy` in
+  `extra_outputs` so every run checks coverage. Listing checks must only need names. Forcing all
+  derivation paths there makes each replacement evaluator repeat the work after hitting its memory
+  limit. The `rust-builds-ignore-commit` step tests discovery in a tree without `frontend/`.
+  Only `publishBatchImages` builds and tests the two batch images.
 - A Rust derivation must not change with the commit or with files outside its sources, or each
   deploy compiles it again. The server reads its commit from `GARIMPO_COMMIT` when it starts. Add
   each new Rust build to `rustBuilds` in `flake.nix`, so that the `rust-builds-ignore-commit` step
