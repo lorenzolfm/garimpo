@@ -81,8 +81,8 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 - `shared-ci-*`: `nix flake check` (all six `prototypes/shared-ci` flake checks)
 - `webCheck`: `npm --prefix frontend run check`, `npm --prefix frontend run format:check`,
   and `npm --prefix frontend test` (Svelte check, Prettier, and frontend tests)
-- `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker deploy change
-  detection and transitive crate coverage)
+- `workerDeploy`: `nix build .#checks.<sys>.workerDeploy` (CI worker and analyst deploy
+  change detection and transitive crate coverage)
 - `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
   (forbids tuple `select_expression = (...)` in `.rs`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
@@ -122,7 +122,7 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   Some tests double the base count, so twice that count must fit in a `u32`.
 
 Garimpo checks pull requests. The required `garimpo / all` includes the flake checks,
-the default package, the three OCI image packages, and the deny, npm-audit, and lint steps.
+the default package, the five OCI image packages, and the deny, npm-audit, and lint steps.
 On `main`, GitHub Actions publishes and deploys the images. A newer push replaces a
 queued workflow run and allows an active run to finish.
 
@@ -133,16 +133,17 @@ Additional `dev` commands (`dev help` lists all):
 - `dev migrate`: run pending migrations on local Postgres
 - `dev mutants`: run `cargo mutants` on nextest
 - `dev fuzz <target | all>`: run `libFuzzer` against `fuzz/corpus`
-- `dev publish`: push four images (`garimpo`, `-web`, `-worker`, `-fuzz`) of a clean `HEAD`
-  to GHCR, tagged with the commit. `HEAD` must match `origin/main` unless you pass
+- `dev publish`: push five images (`garimpo`, `-web`, `-worker`, `-analyst`, `-fuzz`) of a
+  clean `HEAD` to GHCR, tagged with the commit. `HEAD` must match `origin/main` unless you pass
   `--allow-unpushed`. It is an emergency fallback and creates no provenance attestations
 
 On `main`, once `nix` passes, CI publishes those images and `garimpo-mutants` with
 `nix-ci-publish` from `prototypes/shared-ci`, tagged `<commit>` and `sha-<commit>`, plus `main`
 when the commit is still the branch tip. The `attest` job signs their provenance. The `deploy`
 job deploys `garimpo` and `garimpo-web` through an auto-merged homelab pull request, also
-pinning `garimpo-worker` in the same pull request whenever the worker's build inputs changed
-since the commit in `apps/garimpo/worker.yaml`.
+pinning `garimpo-worker` and `garimpo-analyst` in the same pull request whenever their build inputs
+changed since the commit in `apps/garimpo/worker.yaml` or `analyst.yaml`. Without an `analyst.yaml`
+in homelab, it skips the analyst.
 
 ## Repository Guardrails
 

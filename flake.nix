@@ -36,6 +36,7 @@
           pkgs = import nixpkgs {
             inherit system;
             overlays = [ rust-overlay.overlays.default ];
+            config.allowUnfreePredicate = package: nixpkgs.lib.getName package == "claude-code";
           };
 
           toolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
@@ -471,6 +472,11 @@
               ;
             inherit (ciWorker.meta) homepage;
             inherit (ciWorker) meta;
+          };
+
+          analystImageBundle = import ./nix/analyst-image.nix {
+            inherit pkgs checkImage revision;
+            analyst = ciAnalyst;
           };
 
           clippyRun = "--all-targets --workspace";
@@ -1380,6 +1386,8 @@
             pkgs.lib.concatMapStrings (path: "${path}\n") [
               ciServer
               ciWorker
+              ciAnalyst
+              analystImageBundle.claude
               web
               webRuntime
               pkgs.cacert
@@ -1593,6 +1601,7 @@
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             inherit image webImage;
             workerImage = workerImageBundle.image;
+            analystImage = analystImageBundle.image;
             fuzzImage = fuzzImageBundle.image;
             mutantsImage = mutantsImageBundle.image;
           };
@@ -1625,6 +1634,7 @@
             // sharedCiChecks
             // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
               workerImage = workerImageBundle.check;
+              analystImage = analystImageBundle.check;
               fuzzImage = fuzzImageBundle.check;
               mutantsImage = mutantsImageBundle.check;
             };

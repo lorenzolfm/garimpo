@@ -4,6 +4,7 @@ extra_outputs = [
   "packages.{system}.default",
   "packages.{system}.image",
   "packages.{system}.workerImage",
+  "packages.{system}.analystImage",
   "packages.{system}.webImage",
   "packages.{system}.fuzzImage",
 ]

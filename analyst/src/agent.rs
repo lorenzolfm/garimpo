@@ -135,7 +135,7 @@ async fn attempt(
     ended
 }
 
-const fn may_succeed_later(code: tonic::Code) -> bool {
+pub(crate) const fn may_succeed_later(code: tonic::Code) -> bool {
     matches!(
         code,
         tonic::Code::Aborted

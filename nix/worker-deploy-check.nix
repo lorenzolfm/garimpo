@@ -43,13 +43,18 @@ let
         name: builtins.filter (dep: builtins.hasAttr dep packagesByName) packagesByName.${name}.deps
       ) visited
     );
-  workerPackages = builtins.foldl' step [ "garimpo-worker" ] memberDirs;
-  workerCrateDirs = lib.sort builtins.lessThan (
-    map (name: packagesByName.${name}.member) workerPackages
-  );
-  hasWorker = builtins.elem "worker" workerCrateDirs;
-  nonRootCrates = lib.all (dir: dir != "" && dir != ".") workerCrateDirs;
-  validWorkerCrates = hasWorker && nonRootCrates;
+  crateDirsOf =
+    dir: package:
+    let
+      packages = builtins.foldl' step [ package ] memberDirs;
+      crateDirs = lib.sort builtins.lessThan (map (name: packagesByName.${name}.member) packages);
+    in
+    assert lib.assertMsg (
+      builtins.elem dir crateDirs && lib.all (crate: crate != "" && crate != ".") crateDirs
+    ) "workerDeploy: invalid workspace crate directories for ${package}";
+    crateDirs;
+  workerCrateDirs = crateDirsOf "worker" "garimpo-worker";
+  analystCrateDirs = crateDirsOf "analyst" "garimpo-analyst";
   ghStub = pkgs.writeShellScript "gh" ''
     set -euo pipefail
     if [ "''${1:-}" != "api" ]; then
@@ -73,6 +78,7 @@ let
     done
     app_url="repos/lorenzolfm/garimpo/compare/$MOCK_APP_BASE...$GITHUB_SHA"
     worker_url="repos/lorenzolfm/garimpo/compare/$MOCK_WORKER_BASE...$GITHUB_SHA"
+    analyst_url="repos/lorenzolfm/garimpo/compare/''${MOCK_ANALYST_BASE:-none}...$GITHUB_SHA"
     if [ -n "$jq_filter" ] && [ "$url" = "$app_url" ]; then
       payload="$MOCK_APP_JSON"
     elif [ -z "$jq_filter" ] && [ "$url" = "$worker_url" ]; then
@@ -80,6 +86,8 @@ let
         exit 1
       fi
       payload="$MOCK_WORKER_JSON"
+    elif [ -z "$jq_filter" ] && [ "$url" = "$analyst_url" ]; then
+      payload="$MOCK_ANALYST_JSON"
     else
       echo "unexpected gh api url: $url (jq=$jq_filter)" >&2
       exit 1
@@ -91,7 +99,6 @@ let
     fi
   '';
 in
-assert lib.assertMsg validWorkerCrates "workerDeploy: invalid worker workspace crate directories";
 pkgs.runCommand "garimpo-worker-deploy-check"
   {
     nativeBuildInputs = [
@@ -119,10 +126,14 @@ pkgs.runCommand "garimpo-worker-deploy-check"
     workflow_path, out_path = sys.argv[1], sys.argv[2]
     lines = open(workflow_path, encoding="utf-8").read().splitlines()
 
-    if "garimpo-worker: ''${{ steps.publish.outputs.garimpo-worker }}" not in "\n".join(lines):
-        raise SystemExit("publish job does not output garimpo-worker")
-    if '--pin "apps/garimpo/worker.yaml=$GARIMPO_WORKER"' not in "\n".join(lines):
-        raise SystemExit("deploy job does not pin apps/garimpo/worker.yaml=$GARIMPO_WORKER")
+    workflow = "\n".join(lines)
+    for name in ["worker", "analyst"]:
+        output = "garimpo-%s: ''${{ steps.publish.outputs.garimpo-%s }}" % (name, name)
+        if output not in workflow:
+            raise SystemExit(f"publish job does not output garimpo-{name}")
+        pin = f"apps/garimpo/{name}.yaml=$GARIMPO_{name.upper()}"
+        if f'--pin "{pin}"' not in workflow:
+            raise SystemExit(f"deploy job does not pin {pin}")
 
     step_idx = None
     for i, line in enumerate(lines):
@@ -165,6 +176,7 @@ pkgs.runCommand "garimpo-worker-deploy-check"
     sha_a="1111111111111111111111111111111111111111"
     sha_b="2222222222222222222222222222222222222222"
     sha_c="3333333333333333333333333333333333333333"
+    sha_d="4444444444444444444444444444444444444444"
     digest_1="sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     digest_2="sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 
@@ -225,12 +237,17 @@ pkgs.runCommand "garimpo-worker-deploy-check"
           MOCK_WORKER_FAIL="$worker_fail" \
           bash "$work/compare.sh"
       )
-      local got_app got_worker
+      local got_app got_worker got_analyst
       got_app="$(sed -nE 's/^deploy_app=(.*)$/\1/p' "$out_file")"
       got_worker="$(sed -nE 's/^deploy_worker=(.*)$/\1/p' "$out_file")"
       if [ "$got_app" != "$expect_app" ] || [ "$got_worker" != "$expect_worker" ]; then
         echo "case $label failed: expected app=$expect_app worker=$expect_worker," \
           "got app=$got_app worker=$got_worker" >&2
+        exit 1
+      fi
+      got_analyst="$(sed -nE 's/^deploy_analyst=(.*)$/\1/p' "$out_file")"
+      if [ "$got_analyst" != false ]; then
+        echo "case $label failed: no analyst.yaml, but got analyst=$got_analyst" >&2
         exit 1
       fi
     }
@@ -360,6 +377,78 @@ pkgs.runCommand "garimpo-worker-deploy-check"
 
     assert_case_pins "drifted-worker-digests" "$sha_b" "$sha_b" "$digest_1" \
       "$sha_b" "$digest_2" "$app_ahead" '{}' false true true
+
+    run_analyst_case() {
+      local app_json="$1" analyst_json="$2"
+      : > "$work/analyst-output"
+      (
+        cd "$work"
+        PATH="$work/bin:$PATH" \
+          GITHUB_REPOSITORY="lorenzolfm/garimpo" \
+          GITHUB_SHA="$sha_c" \
+          GITHUB_OUTPUT="$work/analyst-output" \
+          MOCK_APP_BASE="$sha_b" \
+          MOCK_WORKER_BASE="$sha_a" \
+          MOCK_ANALYST_BASE="$sha_d" \
+          MOCK_APP_JSON="$app_json" \
+          MOCK_WORKER_JSON='{"status":"identical","total_commits":0,"files":[]}' \
+          MOCK_ANALYST_JSON="$analyst_json" \
+          bash "$work/compare.sh"
+      )
+    }
+
+    assert_analyst_case() {
+      local label="$1" app_json="$2" analyst_json="$3" expect="$4" got
+      run_analyst_case "$app_json" "$analyst_json"
+      got="$(sed -nE 's/^deploy_(worker|analyst)=(.*)$/\1=\2/p' "$work/analyst-output")"
+      if [ "$got" != "worker=false"$'\n'"analyst=$expect" ]; then
+        echo "case analyst-$label failed: expected only analyst=$expect, got: $got" >&2
+        exit 1
+      fi
+    }
+
+    write_manifests "$sha_b" "$sha_a" "$digest_1" "$sha_a" "$digest_1"
+    analyst_manifest="$work/apps/garimpo/analyst.yaml"
+    printf '      image: ghcr.io/lorenzolfm/garimpo-analyst:%s@%s\n' "$sha_d" "$digest_1" \
+      > "$analyst_manifest"
+
+    for crate_dir in ${lib.escapeShellArgs analystCrateDirs}; do
+      assert_analyst_case "crate-$crate_dir" "$app_ahead" \
+        "$(ahead_json "$crate_dir/src/lib.rs")" true
+    done
+
+    for build_input in \
+      proto/garimpo/v1/analyses.proto \
+      Cargo.toml \
+      Cargo.lock \
+      rust-toolchain.toml \
+      flake.nix \
+      flake.lock \
+      nix/analyst-image.nix \
+      .cargo/config.toml; do
+      assert_analyst_case "input-$build_input" "$app_ahead" "$(ahead_json "$build_input")" true
+    done
+
+    for non_analyst in \
+      worker/src/agent.rs \
+      nix/worker-image.nix \
+      features/src/analyses.rs \
+      docs/analyst.md \
+      prototypes/shared-ci/flake.nix \
+      worker/Cargo.toml; do
+      assert_analyst_case "non-analyst-$non_analyst" "$app_ahead" \
+        "$(ahead_json "$non_analyst")" false
+    done
+
+    assert_analyst_case "app-behind" "$app_behind" "$(ahead_json analyst/src/lib.rs)" false
+    assert_analyst_case "invalid-compare-json" "$app_ahead" not-json true
+
+    echo 'kind: Deployment' > "$analyst_manifest"
+    if run_analyst_case "$app_ahead" '{}' 2> "$work/no-pin"; then
+      echo "case analyst-no-pin passed without a pin in analyst.yaml" >&2
+      exit 1
+    fi
+    grep --quiet 'analyst.yaml does not pin garimpo-analyst' "$work/no-pin"
 
     touch "$out"
   ''
