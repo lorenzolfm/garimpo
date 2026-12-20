@@ -2362,6 +2362,7 @@ async fn record_lease_promotion(
     Ok(())
 }
 
+#[cfg(feature = "testing")]
 pub async fn lease_next_job(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
