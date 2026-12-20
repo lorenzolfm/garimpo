@@ -89,6 +89,7 @@ pub struct StepOutcome {
     pub log_summary: crate::logs::LogSummary,
     pub summary_markdown: String,
     pub annotations: Vec<crate::annotations::DiagnosticAnnotation>,
+    pub step_annotations: Vec<crate::step_summary::CollectedAnnotation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +138,17 @@ pub fn build_step_invocation(
     repo_dir: &std::path::Path,
     config: &StepExecutorConfig,
     forwarded_env_keys: &[String],
+) -> CommandInvocation {
+    build_step_invocation_with_summary(step, repo_dir, config, forwarded_env_keys, None)
+}
+
+#[must_use]
+pub fn build_step_invocation_with_summary(
+    step: &crate::config::StepConfig,
+    repo_dir: &std::path::Path,
+    config: &StepExecutorConfig,
+    forwarded_env_keys: &[String],
+    summary_mount: Option<&str>,
 ) -> CommandInvocation {
     let offline = matches!(step.sandbox, crate::config::SandboxMode::NetworkNone);
     let (inner_program, inner_args, include_nix_vars) = match &step.action {
@@ -214,6 +226,10 @@ pub fn build_step_invocation(
                 "--volume".to_owned(),
                 format!("{}:/workspace:{mount_mode}", repo_dir.display()),
             ];
+            if let Some(mount) = summary_mount {
+                args.push("--volume".to_owned());
+                args.push(mount.to_owned());
+            }
             if container.network == crate::config::ContainerNetwork::None {
                 args.push("--network=none".to_owned());
             }
@@ -331,21 +347,22 @@ pub(crate) async fn execute_step_with_masker(
         }
     }
 
+    let is_container = matches!(step.sandbox, crate::config::SandboxMode::Container(_));
     let forwarded_env_keys: Vec<String> = step
         .env
         .keys()
         .map(|k| k.as_str().to_owned())
         .chain(resolved_secrets.iter().map(|(name, _)| name.as_str().to_owned()))
+        .chain(crate::step_summary::StepSummaryWorkspace::forwarded_env_keys().map(str::to_owned))
         .collect();
 
-    let invocation = build_step_invocation(step, repo_dir, config, &forwarded_env_keys);
     let recorder = crate::logs::BoundedLogRecorder::new(log_sink, config.log_budget);
     let max_attempts = step.max_attempts.get();
     assert!(max_attempts >= 1, "StepMaxAttempts must be at least 1");
 
     let started = std::time::Instant::now();
     let mut attempt = 0;
-    let status = loop {
+    let (status, collected_summary) = loop {
         assert!(attempt < max_attempts);
         attempt += 1;
         if attempt == 1 {
@@ -361,6 +378,20 @@ pub(crate) async fn execute_step_with_masker(
             .map_err(|error| StepError::Io(error.to_string()))?;
         let tmp_dir = crate::nix::TempDirGuard::create("garimpo-step-tmp")
             .map_err(|error| StepError::Io(error.to_string()))?;
+        let summary_workspace = crate::step_summary::StepSummaryWorkspace::prepare(tmp_dir.path())
+            .map_err(|error| StepError::Io(error.to_string()))?;
+        let summary_mount = if is_container {
+            Some(summary_workspace.container_mount_arg().map_err(StepError::InvalidWorkspacePath)?)
+        } else {
+            None
+        };
+        let invocation = build_step_invocation_with_summary(
+            step,
+            repo_dir,
+            config,
+            &forwarded_env_keys,
+            summary_mount.as_deref(),
+        );
 
         let mut scrubbed = crate::secrets::ScrubbedEnv::build(
             &config.runtime_env,
@@ -372,6 +403,9 @@ pub(crate) async fn execute_step_with_masker(
         );
         if matches!(step.sandbox, crate::config::SandboxMode::ReadOnly) {
             scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
+        }
+        for (key, value) in summary_workspace.env_vars(is_container) {
+            scrubbed.set_worker_var(key, value);
         }
 
         let crate::process::PipedChild { mut child, stdout, stderr } =
@@ -413,7 +447,8 @@ pub(crate) async fn execute_step_with_masker(
             },
         };
         if status.is_success() || attempt == max_attempts {
-            break status;
+            let collected = summary_workspace.collect(masker);
+            break (status, collected);
         }
     };
     assert!((1..=max_attempts).contains(&attempt));
@@ -421,7 +456,7 @@ pub(crate) async fn execute_step_with_masker(
     let duration = started.elapsed();
     let log_summary = recorder.finish();
     let annotations = crate::annotations::extract_annotations(&log_summary.tail_text, masker);
-    let summary_markdown = format_step_check_run_summary(
+    let base_summary_markdown = format_step_check_run_summary(
         step.name.as_str(),
         &status,
         attempt,
@@ -429,6 +464,13 @@ pub(crate) async fn execute_step_with_masker(
         &log_summary,
         masker,
     );
+    let summary_markdown = crate::step_summary::distill_check_run_summary(
+        &base_summary_markdown,
+        collected_summary.custom_summary.as_deref(),
+        &collected_summary.annotations,
+        masker,
+    );
+    let step_annotations = collected_summary.all_annotations_for_upload();
 
     Ok(StepOutcome {
         name: step.name.as_str().to_owned(),
@@ -439,6 +481,7 @@ pub(crate) async fn execute_step_with_masker(
         log_summary,
         summary_markdown,
         annotations,
+        step_annotations,
     })
 }
 
@@ -476,6 +519,7 @@ pub fn skipped_outcome(step_name: &str, reason: StepSkipReason) -> StepOutcome {
         log_summary: empty_logs,
         summary_markdown,
         annotations: Vec::new(),
+        step_annotations: Vec::new(),
     }
 }
 
@@ -976,5 +1020,77 @@ fi
         assert_eq!(timed_out.attempts, 2);
         assert!(temp.path().join("started").exists());
         assert!(!temp.path().join("leaked").exists());
+    }
+
+    #[tokio::test]
+    async fn injects_step_summary_and_annotations_dir_with_secret_masking_and_container_mount() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-step-summary-test").unwrap();
+        let toml = r#"
+[[steps]]
+name = "report"
+secrets = ["API_KEY"]
+command = """
+test "$GARIMPO_STEP_SUMMARY" = "$GITHUB_STEP_SUMMARY"
+printf '## Coverage\n\n| Crate | Pct |\n| --- | ---: |\n' >> "$GITHUB_STEP_SUMMARY"
+printf '| worker | 88.4%% |\nsecret=%s\n' "$API_KEY" >> "$GITHUB_STEP_SUMMARY"
+printf 'Detected drift for %s\n' "$API_KEY" > "$GARIMPO_ANNOTATIONS_DIR/warning.migration-drift.md"
+"""
+
+[[steps]]
+name = "container-step"
+command = ["true"]
+[steps.sandbox]
+mode = "container"
+image = "alpine:3.21"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let exec_cfg =
+            crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env);
+        let ctx = crate::config::RunContext::push("refs/heads/main");
+        let mut secrets = crate::secrets::SecretStore::new();
+        secrets.insert(
+            crate::config::SecretName::parse("API_KEY").unwrap(),
+            crate::secrets::SecretValue::new("super-secret-value-12345"),
+        );
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::step::execute_step(
+            temp.path(),
+            &config.steps[0],
+            &ctx,
+            &exec_cfg,
+            &secrets,
+            &sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, crate::step::StepStatus::Succeeded);
+        assert!(outcome.summary_markdown.len() <= crate::secrets::CHECK_RUN_MAX_BYTES);
+        assert!(outcome.summary_markdown.contains("## Coverage"));
+        assert!(!outcome.summary_markdown.contains("super-secret-value-12345"));
+        assert!(outcome.summary_markdown.contains("[REDACTED]"));
+        assert_eq!(outcome.step_annotations.len(), 2);
+        let drift =
+            outcome.step_annotations.iter().find(|item| item.context == "migration-drift").unwrap();
+        assert_eq!(drift.style, crate::step_summary::AnnotationStyle::Warning);
+        assert!(!drift.markdown.contains("super-secret-value-12345"));
+        assert!(drift.markdown.contains("[REDACTED]"));
+
+        let forwarded: Vec<String> =
+            crate::step_summary::StepSummaryWorkspace::forwarded_env_keys()
+                .map(str::to_owned)
+                .to_vec();
+        let container_inv = crate::step::build_step_invocation_with_summary(
+            &config.steps[1],
+            temp.path(),
+            &exec_cfg,
+            &forwarded,
+            Some("/tmp/s:/run/garimpo-summary:rw"),
+        );
+        assert!(container_inv.args.contains(&"/tmp/s:/run/garimpo-summary:rw".to_owned()));
+        assert!(container_inv.args.contains(&"GARIMPO_STEP_SUMMARY".to_owned()));
+        assert!(container_inv.args.contains(&"GITHUB_STEP_SUMMARY".to_owned()));
+        assert!(container_inv.args.contains(&"GARIMPO_ANNOTATIONS_DIR".to_owned()));
     }
 }

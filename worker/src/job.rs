@@ -7,6 +7,8 @@ const DEPLOY_NIX_CONFIG: &str = "substituters = https://cache.nixos.org/";
 const ARTIFACT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const STEP_ARTIFACTS_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
 const JUNIT_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+const ANNOTATIONS_UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const ANNOTATIONS_BATCH_BYTES_MAX: usize = 2 * 1024 * 1024;
 const FUZZ_SUMMARY_JSON_BYTES_MAX: usize = 65_536;
 const CRASH_METADATA_JSON_BYTES_MAX: usize = 32_768;
 const DEFAULT_BATCH_CPU_MILLICORES: u32 = 1_000;
@@ -4308,6 +4310,7 @@ async fn execute_step(
     runtime_env: &crate::secrets::WorkerRuntimeEnv,
     assignment: &crate::proto::LeasedJobAssignment,
     clone_token: Option<crate::secrets::SecretValue>,
+    masker: &std::sync::Arc<crate::secrets::SecretMasker>,
     job: &crate::proto::Job,
     run: &crate::proto::Run,
     project: &crate::proto::Project,
@@ -4353,6 +4356,15 @@ async fn execute_step(
     if let Err(ending) = prepare_scratch(scratch) {
         return (ending, stats);
     }
+    let summary_workspace = match crate::step_summary::StepSummaryWorkspace::prepare(scratch) {
+        Ok(workspace) => workspace,
+        Err(error) => {
+            return (
+                infra_failed(format!("Could not prepare step summary directory: {error}.")),
+                stats,
+            );
+        },
+    };
 
     let base_env = job_env(runtime_env, &context.options.state_dir, scratch);
     let source = scratch.join("src");
@@ -4481,14 +4493,38 @@ async fn execute_step(
                 if base_sha.is_some() {
                     forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
                 }
+                forwarded_env_keys.extend(
+                    crate::step_summary::StepSummaryWorkspace::forwarded_env_keys()
+                        .map(str::to_owned),
+                );
+                let summary_mount = if is_container {
+                    match summary_workspace.container_mount_arg() {
+                        Ok(mount) => Some(mount),
+                        Err(path) => {
+                            return (
+                                failed(
+                                    None,
+                                    format!(
+                                        "Step summary path `{path}` cannot be mounted into \
+                                         container."
+                                    ),
+                                ),
+                                stats,
+                            );
+                        },
+                    }
+                } else {
+                    None
+                };
                 let mut step_exec =
                     crate::step::StepExecutorConfig::new(host_system, runtime_env.clone());
                 step_exec.nix_binary.clone_from(&context.options.nix_binary);
-                let invocation = crate::step::build_step_invocation(
+                let invocation = crate::step::build_step_invocation_with_summary(
                     step_cfg,
                     &source,
                     &step_exec,
                     &forwarded_env_keys,
+                    summary_mount.as_deref(),
                 );
                 let include_nix_vars = !is_container;
                 let step_secrets: Vec<_> =
@@ -4510,6 +4546,9 @@ async fn execute_step(
                 }
                 if let Some(base) = base_sha {
                     scrubbed.set_worker_var(BASE_SHA_ENV_KEY, base.to_owned());
+                }
+                for (key, value) in summary_workspace.env_vars(is_container) {
+                    scrubbed.set_worker_var(key, value);
                 }
                 let env: Vec<(String, String)> = scrubbed
                     .vars()
@@ -4543,6 +4582,12 @@ async fn execute_step(
                 if let Some(base) = base_sha {
                     env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
                 }
+                env.extend(
+                    summary_workspace
+                        .env_vars(false)
+                        .into_iter()
+                        .map(|(key, value)| (key.to_owned(), value)),
+                );
                 let label = argv.join(" ");
                 (argv, env, label, context.options.job_timeout, None, Vec::new())
             },
@@ -4552,6 +4597,12 @@ async fn execute_step(
                 if let Some(base) = base_sha {
                     env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
                 }
+                env.extend(
+                    summary_workspace
+                        .env_vars(false)
+                        .into_iter()
+                        .map(|(key, value)| (key.to_owned(), value)),
+                );
                 let label = argv.join(" ");
                 (argv, env, label, context.options.job_timeout, None, Vec::new())
             },
@@ -4586,12 +4637,35 @@ async fn execute_step(
         env: &step_env,
         stdout: crate::upload::Stream::Stdout,
         stderr: crate::upload::Stream::Stderr,
-        masker: &logs.masker(),
+        masker,
     };
     let end = crate::process::run(&step, logs, stopper).await;
     let build_elapsed = started.elapsed();
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
+    }
+    let collected_summary = if matches!(end, crate::process::StepEnd::Exited { .. }) {
+        let workspace = summary_workspace.clone();
+        let masker_clone = std::sync::Arc::clone(masker);
+        match tokio::task::spawn_blocking(move || workspace.collect(&masker_clone)).await {
+            Ok(collected) => Some(collected),
+            Err(error) => {
+                logs.system(&format!("annotations: collection failed: {error}")).await;
+                None
+            },
+        }
+    } else {
+        None
+    };
+    if let Some(collected) = &collected_summary {
+        let annotations = collected.all_annotations_for_upload();
+        if !annotations.is_empty() {
+            let upload = upload_step_annotations(context, job, lease_id, &annotations, logs);
+            if tokio::time::timeout(ANNOTATIONS_UPLOAD_TIMEOUT, upload).await.is_err() {
+                let seconds = ANNOTATIONS_UPLOAD_TIMEOUT.as_secs();
+                logs.system(&format!("annotations: stopped uploading after {seconds}s")).await;
+            }
+        }
     }
     if !junit_reports.is_empty() && matches!(end, crate::process::StepEnd::Exited { .. }) {
         let upload =
@@ -4632,6 +4706,11 @@ async fn execute_step(
         },
         crate::process::StepEnd::Stopped(cause) => stopped(cause, effective_timeout),
     };
+    if let Some(collected) = &collected_summary
+        && !collected.is_empty()
+    {
+        apply_step_summary_to_ending(&mut ending, collected, masker);
+    }
     if let Some(rules) = &artifact_rules {
         let uploads = step_artifact_rules_for(&ending, &rules.uploads);
         if !uploads.is_empty() {
@@ -4684,6 +4763,104 @@ fn annotations_summary_json_from_tails(
     combined.push_str(&String::from_utf8_lossy(stderr_lines));
     let annotations = crate::annotations::extract_annotations(&combined, masker);
     crate::annotations::build_annotations_summary_json(&annotations)
+}
+
+async fn upload_step_annotations(
+    context: &crate::agent::Context,
+    job: &crate::proto::Job,
+    lease_id: i64,
+    annotations: &[crate::step_summary::CollectedAnnotation],
+    logs: &crate::upload::Sender,
+) {
+    let mut batch: Vec<crate::proto::RunAnnotationInput> = Vec::new();
+    let mut batch_bytes = 0usize;
+    for item in annotations {
+        let item_bytes = item.context.len() + item.markdown.len() + 64;
+        if !batch.is_empty() && batch_bytes.saturating_add(item_bytes) > ANNOTATIONS_BATCH_BYTES_MAX
+        {
+            send_annotations_batch(context, job, lease_id, std::mem::take(&mut batch), logs).await;
+            batch_bytes = 0;
+        }
+        batch.push(crate::proto::RunAnnotationInput {
+            context: item.context.clone(),
+            style: item.style.to_proto(),
+            markdown: item.markdown.clone(),
+        });
+        batch_bytes = batch_bytes.saturating_add(item_bytes);
+    }
+    if !batch.is_empty() {
+        send_annotations_batch(context, job, lease_id, batch, logs).await;
+    }
+}
+
+async fn send_annotations_batch(
+    context: &crate::agent::Context,
+    job: &crate::proto::Job,
+    lease_id: i64,
+    annotations: Vec<crate::proto::RunAnnotationInput>,
+    logs: &crate::upload::Sender,
+) {
+    let count = annotations.len();
+    let request =
+        crate::proto::UpsertRunAnnotationsRequest { job_id: job.id, lease_id, annotations };
+    if let Err(error) = context.client.clone().upsert_run_annotations(request).await {
+        logs.system(&format!("annotations: failed to upload {count} annotation(s): {error}")).await;
+    }
+}
+
+fn apply_step_summary_to_ending(
+    ending: &mut Ending,
+    collected: &crate::step_summary::CollectedStepSummary,
+    masker: &crate::secrets::SecretMasker,
+) {
+    let summary_slot = match ending {
+        Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(input)) => {
+            &mut input.summary_markdown
+        },
+        Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(input)) => {
+            &mut input.summary_markdown
+        },
+        Ending::Complete(crate::proto::complete_job_request::Outcome::InfraFailed(input)) => {
+            &mut input.summary_markdown
+        },
+        Ending::Complete(crate::proto::complete_job_request::Outcome::TimedOut(input)) => {
+            &mut input.summary_markdown
+        },
+        Ending::Complete(
+            crate::proto::complete_job_request::Outcome::Cancelled(_)
+            | crate::proto::complete_job_request::Outcome::Crashed(_)
+            | crate::proto::complete_job_request::Outcome::Incomplete(_),
+        )
+        | Ending::Abandon(_) => return,
+    };
+    let base = summary_slot.as_deref().unwrap_or("");
+    let distilled = crate::step_summary::distill_check_run_summary(
+        base,
+        collected.custom_summary.as_deref(),
+        &collected.annotations,
+        masker,
+    );
+    *summary_slot = Some(distilled);
+}
+
+fn build_job_secret_masker(
+    assignment: &crate::proto::LeasedJobAssignment,
+    clone_token: Option<&crate::secrets::SecretValue>,
+) -> std::sync::Arc<crate::secrets::SecretMasker> {
+    let mut values: Vec<crate::secrets::SecretValue> = Vec::new();
+    if let Some(token) = clone_token {
+        values.push(token.clone());
+    }
+    for secret in &assignment.secrets {
+        if let Ok(text) = std::str::from_utf8(&secret.value)
+            && !text.is_empty()
+        {
+            values.push(crate::secrets::SecretValue::new(text.to_owned()));
+        }
+    }
+    let masker = crate::secrets::SecretMasker::from_secrets(values.iter())
+        .unwrap_or_else(|_| crate::secrets::SecretMasker::empty());
+    std::sync::Arc::new(masker)
 }
 
 async fn upload_step_junit_reports(
@@ -5001,11 +5178,13 @@ async fn execute(
             .await
         },
         Ok(crate::proto::JobKind::Step) => {
+            let masker = build_job_secret_masker(assignment, clone_token.as_ref());
             execute_step(
                 context,
                 &runtime_env,
                 assignment,
                 clone_token,
+                &masker,
                 job,
                 run,
                 project,

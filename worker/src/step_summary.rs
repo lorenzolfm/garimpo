@@ -1,0 +1,507 @@
+use std::io::Read as _;
+
+pub const GARIMPO_STEP_SUMMARY_ENV: &str = "GARIMPO_STEP_SUMMARY";
+pub const GITHUB_STEP_SUMMARY_ENV: &str = "GITHUB_STEP_SUMMARY";
+pub const GARIMPO_ANNOTATIONS_DIR_ENV: &str = "GARIMPO_ANNOTATIONS_DIR";
+pub const CONTAINER_SUMMARY_MOUNT_DIR: &str = "/run/garimpo-summary";
+pub const STEP_SUMMARY_FILE_NAME: &str = "step-summary.md";
+pub const ANNOTATIONS_SUBDIR_NAME: &str = "annotations";
+pub const STEP_SUMMARY_ANNOTATION_CONTEXT: &str = "step-summary";
+
+pub const STEP_SUMMARY_MAX_BYTES: usize = 1_048_576;
+pub const ANNOTATION_MAX_BYTES: usize = 1_048_576;
+pub const ANNOTATION_FILES_MAX: usize = 64;
+pub const ANNOTATION_CONTEXT_MAX_LEN: usize = 128;
+pub const CHECK_RUN_SUMMARY_MAX_BYTES: usize = crate::secrets::CHECK_RUN_MAX_BYTES;
+
+const TRUNCATION_NOTICE: &str = "\n\n... (truncated to fit size limit)";
+
+const _: () = assert!(STEP_SUMMARY_MAX_BYTES == 1_048_576);
+const _: () = assert!(ANNOTATION_MAX_BYTES == 1_048_576);
+const _: () = assert!(CHECK_RUN_SUMMARY_MAX_BYTES == 65_535);
+const _: () = assert!(TRUNCATION_NOTICE.len() < CHECK_RUN_SUMMARY_MAX_BYTES);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum AnnotationStyle {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl AnnotationStyle {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "info" => Some(Self::Info),
+            "success" => Some(Self::Success),
+            "warning" | "warn" => Some(Self::Warning),
+            "error" | "err" => Some(Self::Error),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn to_proto(self) -> i32 {
+        match self {
+            Self::Info => crate::proto::AnnotationStyle::Info.into(),
+            Self::Success => crate::proto::AnnotationStyle::Success.into(),
+            Self::Warning => crate::proto::AnnotationStyle::Warning.into(),
+            Self::Error => crate::proto::AnnotationStyle::Error.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectedAnnotation {
+    pub context: String,
+    pub style: AnnotationStyle,
+    pub markdown: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectedStepSummary {
+    pub custom_summary: Option<String>,
+    pub annotations: Vec<CollectedAnnotation>,
+}
+
+impl CollectedStepSummary {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.custom_summary.is_none() && self.annotations.is_empty()
+    }
+
+    #[must_use]
+    pub fn all_annotations_for_upload(&self) -> Vec<CollectedAnnotation> {
+        let mut out = self.annotations.clone();
+        if let Some(summary) = &self.custom_summary
+            && !out.iter().any(|item| item.context == STEP_SUMMARY_ANNOTATION_CONTEXT)
+            && out.len() < ANNOTATION_FILES_MAX
+        {
+            out.push(CollectedAnnotation {
+                context: STEP_SUMMARY_ANNOTATION_CONTEXT.to_owned(),
+                style: AnnotationStyle::Info,
+                markdown: summary.clone(),
+            });
+        }
+        out
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StepSummaryWorkspace {
+    root_dir: std::path::PathBuf,
+    summary_file: std::path::PathBuf,
+    annotations_dir: std::path::PathBuf,
+}
+
+impl StepSummaryWorkspace {
+    pub fn prepare(base_dir: &std::path::Path) -> std::io::Result<Self> {
+        let root_dir = base_dir.join("summary");
+        let annotations_dir = root_dir.join(ANNOTATIONS_SUBDIR_NAME);
+        let summary_file = root_dir.join(STEP_SUMMARY_FILE_NAME);
+        if root_dir.exists() {
+            std::fs::remove_dir_all(&root_dir)?;
+        }
+        std::fs::create_dir_all(&annotations_dir)?;
+        std::fs::OpenOptions::new().create(true).truncate(true).write(true).open(&summary_file)?;
+        Ok(Self { root_dir, summary_file, annotations_dir })
+    }
+
+    #[must_use]
+    pub fn root_dir(&self) -> &std::path::Path {
+        &self.root_dir
+    }
+
+    #[must_use]
+    pub fn summary_file(&self) -> &std::path::Path {
+        &self.summary_file
+    }
+
+    #[must_use]
+    pub fn annotations_dir(&self) -> &std::path::Path {
+        &self.annotations_dir
+    }
+
+    #[must_use]
+    pub fn env_vars(&self, is_container: bool) -> [(&'static str, String); 3] {
+        let (summary_path, annotations_path) = if is_container {
+            (
+                format!("{CONTAINER_SUMMARY_MOUNT_DIR}/{STEP_SUMMARY_FILE_NAME}"),
+                format!("{CONTAINER_SUMMARY_MOUNT_DIR}/{ANNOTATIONS_SUBDIR_NAME}"),
+            )
+        } else {
+            (
+                self.summary_file.to_string_lossy().into_owned(),
+                self.annotations_dir.to_string_lossy().into_owned(),
+            )
+        };
+        [
+            (GARIMPO_STEP_SUMMARY_ENV, summary_path.clone()),
+            (GITHUB_STEP_SUMMARY_ENV, summary_path),
+            (GARIMPO_ANNOTATIONS_DIR_ENV, annotations_path),
+        ]
+    }
+
+    #[must_use]
+    pub const fn forwarded_env_keys() -> [&'static str; 3] {
+        [GARIMPO_STEP_SUMMARY_ENV, GITHUB_STEP_SUMMARY_ENV, GARIMPO_ANNOTATIONS_DIR_ENV]
+    }
+
+    pub fn container_mount_arg(&self) -> Result<String, String> {
+        let rendered = self.root_dir.display().to_string();
+        if rendered.contains(':') || rendered.contains('\0') {
+            return Err(rendered);
+        }
+        Ok(format!("{rendered}:{CONTAINER_SUMMARY_MOUNT_DIR}:rw"))
+    }
+
+    #[must_use]
+    pub fn collect(&self, masker: &crate::secrets::SecretMasker) -> CollectedStepSummary {
+        let custom_summary = read_regular_file_bounded(&self.summary_file, STEP_SUMMARY_MAX_BYTES)
+            .and_then(|(bytes, truncated)| {
+                sanitize_markdown(&bytes, truncated, STEP_SUMMARY_MAX_BYTES, masker)
+            });
+        let annotations = collect_annotations_dir(&self.annotations_dir, masker);
+        CollectedStepSummary { custom_summary, annotations }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct RawJsonAnnotation {
+    context: Option<String>,
+    style: Option<String>,
+    markdown: String,
+}
+
+fn collect_annotations_dir(
+    dir: &std::path::Path,
+    masker: &crate::secrets::SecretMasker,
+) -> Vec<CollectedAnnotation> {
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return Vec::new();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        paths.push((name.to_owned(), entry.path()));
+    }
+    paths.sort_by(|left, right| left.0.cmp(&right.0));
+
+    let mut by_context: std::collections::BTreeMap<String, CollectedAnnotation> =
+        std::collections::BTreeMap::new();
+    for (file_name, path) in paths {
+        if by_context.len() >= ANNOTATION_FILES_MAX {
+            break;
+        }
+        let Some((bytes, truncated)) = read_regular_file_bounded(&path, ANNOTATION_MAX_BYTES)
+        else {
+            continue;
+        };
+        let Some(parsed) = parse_annotation_file(&file_name, &bytes, truncated, masker) else {
+            continue;
+        };
+        by_context.insert(parsed.context.clone(), parsed);
+    }
+    by_context.into_values().collect()
+}
+
+fn parse_annotation_file(
+    file_name: &str,
+    bytes: &[u8],
+    truncated: bool,
+    masker: &crate::secrets::SecretMasker,
+) -> Option<CollectedAnnotation> {
+    if std::path::Path::new(file_name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        let raw_str = std::str::from_utf8(bytes).ok()?;
+        let parsed: RawJsonAnnotation = serde_json::from_str(raw_str).ok()?;
+        let style = match parsed.style.as_deref() {
+            Some(raw) => AnnotationStyle::parse(raw)?,
+            None => AnnotationStyle::Info,
+        };
+        let raw_context = parsed
+            .context
+            .as_deref()
+            .unwrap_or_else(|| file_name.strip_suffix(".json").unwrap_or(file_name));
+        let context = sanitize_context(raw_context, masker)?;
+        let markdown =
+            sanitize_markdown(parsed.markdown.as_bytes(), truncated, ANNOTATION_MAX_BYTES, masker)?;
+        return Some(CollectedAnnotation { context, style, markdown });
+    }
+
+    let stem = file_name
+        .strip_suffix(".md")
+        .or_else(|| file_name.strip_suffix(".markdown"))
+        .or_else(|| file_name.strip_suffix(".txt"))
+        .unwrap_or(file_name);
+    let (style, raw_context) = match stem.split_once('.') {
+        Some((prefix, rest)) if !rest.is_empty() => match AnnotationStyle::parse(prefix) {
+            Some(parsed_style) => (parsed_style, rest),
+            None => (AnnotationStyle::Info, stem),
+        },
+        _ => (AnnotationStyle::Info, stem),
+    };
+    let context = sanitize_context(raw_context, masker)?;
+    let markdown = sanitize_markdown(bytes, truncated, ANNOTATION_MAX_BYTES, masker)?;
+    Some(CollectedAnnotation { context, style, markdown })
+}
+
+fn read_regular_file_bounded(path: &std::path::Path, max_bytes: usize) -> Option<(Vec<u8>, bool)> {
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let open_meta = file.metadata().ok()?;
+    if !open_meta.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if link_meta.dev() != open_meta.dev() || link_meta.ino() != open_meta.ino() {
+            return None;
+        }
+    }
+    let read_limit = u64::try_from(max_bytes.saturating_add(1)).unwrap_or(u64::MAX);
+    let mut buffer = Vec::new();
+    file.take(read_limit).read_to_end(&mut buffer).ok()?;
+    let truncated = buffer.len() > max_bytes;
+    if truncated {
+        buffer.truncate(max_bytes);
+    }
+    Some((buffer, truncated))
+}
+
+#[must_use]
+pub fn sanitize_context(raw: &str, masker: &crate::secrets::SecretMasker) -> Option<String> {
+    let redacted = masker.mask_str(raw);
+    let mut out = String::with_capacity(redacted.len().min(ANNOTATION_CONTEXT_MAX_LEN));
+    for byte in redacted.bytes() {
+        if out.len() >= ANNOTATION_CONTEXT_MAX_LEN {
+            break;
+        }
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'/' | b'-') {
+            out.push(char::from(byte));
+        } else if byte.is_ascii_whitespace() {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches('-').to_owned();
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
+#[must_use]
+pub fn sanitize_markdown(
+    bytes: &[u8],
+    was_truncated: bool,
+    max_bytes: usize,
+    masker: &crate::secrets::SecretMasker,
+) -> Option<String> {
+    let lossy = String::from_utf8_lossy(bytes);
+    let no_nul = lossy.replace('\0', "");
+    let no_ansi = strip_ansi(&no_nul);
+    let redacted = masker.mask_str(&no_ansi);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bounded = truncate_utf8_with_notice(trimmed, max_bytes, was_truncated);
+    if bounded.trim().is_empty() { None } else { Some(bounded) }
+}
+
+#[must_use]
+pub fn distill_check_run_summary(
+    base_summary: &str,
+    custom_summary: Option<&str>,
+    annotations: &[CollectedAnnotation],
+    masker: &crate::secrets::SecretMasker,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let trimmed_base = base_summary.trim();
+    if !trimmed_base.is_empty() {
+        sections.push(trimmed_base.to_owned());
+    }
+    if let Some(custom) = custom_summary.map(str::trim).filter(|text| !text.is_empty()) {
+        sections.push(custom.to_owned());
+    }
+    for annotation in annotations {
+        let label = annotation.style.as_str().to_ascii_uppercase();
+        sections.push(format!(
+            "#### [{label}] `{}`\n\n{}",
+            annotation.context,
+            annotation.markdown.trim()
+        ));
+    }
+    let combined = sections.join("\n\n");
+    let no_nul = combined.replace('\0', "");
+    let no_ansi = strip_ansi(&no_nul);
+    let redacted = masker.mask_str(&no_ansi);
+    let result = truncate_utf8_with_notice(redacted.trim(), CHECK_RUN_SUMMARY_MAX_BYTES, false);
+    assert!(result.len() <= CHECK_RUN_SUMMARY_MAX_BYTES);
+    result
+}
+
+fn truncate_utf8_with_notice(text: &str, max_bytes: usize, force_notice: bool) -> String {
+    if text.len() <= max_bytes && !force_notice {
+        return text.to_owned();
+    }
+    let notice_len = TRUNCATION_NOTICE.len();
+    let budget = max_bytes.saturating_sub(notice_len);
+    let mut end = text.len().min(budget);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end.saturating_add(notice_len));
+    out.push_str(&text[..end]);
+    out.push_str(TRUNCATION_NOTICE);
+    if out.len() > max_bytes {
+        let mut fallback = max_bytes;
+        while fallback > 0 && !out.is_char_boundary(fallback) {
+            fallback -= 1;
+        }
+        out.truncate(fallback);
+    }
+    out
+}
+
+fn strip_ansi(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == 0x1b && index + 1 < bytes.len() && bytes[index + 1] == b'[' {
+            index += 2;
+            while index < bytes.len() && !(0x40..=0x7e).contains(&bytes[index]) {
+                index += 1;
+            }
+            if index < bytes.len() {
+                index += 1;
+            }
+            continue;
+        }
+        let ch = input[index..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        index += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collects_summary_and_annotations_with_masking_and_deterministic_dedupe() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-step-summary-test").unwrap();
+        let workspace = StepSummaryWorkspace::prepare(temp.path()).unwrap();
+
+        let secret = crate::secrets::SecretValue::new("super-secret-token-999");
+        let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
+
+        std::fs::write(
+            workspace.summary_file(),
+            concat!(
+                "| Package | Coverage |\n",
+                "|---|---|\n",
+                "| worker | 94.2% |\n",
+                "Token: super-secret-token-999\n",
+            ),
+        )
+        .unwrap();
+
+        std::fs::write(
+            workspace.annotations_dir().join("01-bench.json"),
+            r#"{"context":"bench","style":"info","markdown":"initial"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.annotations_dir().join("02-bench.json"),
+            concat!(
+                r#"{"context":"bench","style":"warning","#,
+                r#""markdown":"regressed +4.2% super-secret-token-999"}"#,
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            workspace.annotations_dir().join("success.deploy.md"),
+            "Preview ready: [open](https://pr-418.preview.garimpo.dev)\n",
+        )
+        .unwrap();
+
+        let collected = workspace.collect(&masker);
+        let summary = collected.custom_summary.as_deref().unwrap();
+        assert!(summary.contains("| worker | 94.2% |"));
+        assert!(!summary.contains("super-secret-token-999"));
+        assert!(summary.contains(crate::secrets::REDACTED));
+
+        assert_eq!(collected.annotations.len(), 2);
+        let bench = collected.annotations.iter().find(|item| item.context == "bench").unwrap();
+        assert_eq!(bench.style, AnnotationStyle::Warning);
+        assert!(bench.markdown.contains("regressed +4.2%"));
+        assert!(!bench.markdown.contains("super-secret-token-999"));
+        assert!(bench.markdown.contains(crate::secrets::REDACTED));
+
+        let deploy = collected.annotations.iter().find(|item| item.context == "deploy").unwrap();
+        assert_eq!(deploy.style, AnnotationStyle::Success);
+        assert!(deploy.markdown.contains("https://pr-418.preview.garimpo.dev"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_for_summary_and_annotations() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-step-summary-symlink").unwrap();
+        let workspace = StepSummaryWorkspace::prepare(temp.path()).unwrap();
+        let outside = temp.path().join("outside-secret.txt");
+        std::fs::write(&outside, "leaked-content").unwrap();
+
+        std::fs::remove_file(workspace.summary_file()).unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.summary_file()).unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.annotations_dir().join("leak.md")).unwrap();
+
+        let collected = workspace.collect(&crate::secrets::SecretMasker::empty());
+        assert!(collected.custom_summary.is_none());
+        assert_eq!(collected.annotations, Vec::new());
+    }
+
+    #[test]
+    fn distills_large_summary_and_annotations_within_check_run_limit() {
+        let huge = "x".repeat(200_000);
+        let annotations = vec![CollectedAnnotation {
+            context: "bench".to_owned(),
+            style: AnnotationStyle::Warning,
+            markdown: huge.clone(),
+        }];
+        let distilled = distill_check_run_summary(
+            "step passed",
+            Some(&huge),
+            &annotations,
+            &crate::secrets::SecretMasker::empty(),
+        );
+        assert!(distilled.len() <= CHECK_RUN_SUMMARY_MAX_BYTES);
+        assert!(distilled.ends_with(TRUNCATION_NOTICE));
+        assert!(distilled.starts_with("step passed"));
+    }
+}

@@ -1,20 +1,131 @@
 export type MarkdownStrongChild = { type: "text"; text: string } | { type: "code"; text: string };
 
 export type MarkdownInline =
-  MarkdownStrongChild | { type: "strong"; children: MarkdownStrongChild[] };
+  | MarkdownStrongChild
+  | { type: "strong"; children: MarkdownStrongChild[] }
+  | { type: "link"; href: string; children: MarkdownStrongChild[] };
 
 export type HeadingLevel = 1 | 2 | 3 | 4 | 5 | 6;
+
+export type TableAlignment = "left" | "center" | "right" | null;
 
 export type MarkdownBlock =
   | { type: "heading"; level: HeadingLevel; children: MarkdownInline[] }
   | { type: "paragraph"; children: MarkdownInline[] }
   | { type: "list"; items: MarkdownInline[][] }
-  | { type: "code_block"; language: string; code: string };
+  | { type: "code_block"; language: string; code: string }
+  | {
+      type: "table";
+      headers: MarkdownInline[][];
+      alignments: TableAlignment[];
+      rows: MarkdownInline[][][];
+    };
 
 const HEADING_PATTERN = /^(#{1,6})\s+(.*)$/;
 const LIST_ITEM_PATTERN = /^[-*]\s+(.*)$/;
 const BACKTICK_FENCE_OPEN_PATTERN = /^(`{3,})([^`\n]*)$/;
 const TILDE_FENCE_OPEN_PATTERN = /^(~{3,})([^\n]*)$/;
+const TABLE_DELIMITER_CELL_PATTERN = /^(:?)-{3,}(:?)$/;
+
+export function parseSafeHref(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return null;
+    }
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return null;
+  }
+  return parsed.href;
+}
+
+function splitTableCells(line: string): string[] | null {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) {
+    return null;
+  }
+  let start = 0;
+  let end = trimmed.length;
+  if (trimmed.startsWith("|")) {
+    start += 1;
+  }
+  if (end > start && trimmed.endsWith("|") && !trimmed.endsWith("\\|")) {
+    end -= 1;
+  }
+  const cells: string[] = [];
+  let current = "";
+  let inCode = false;
+  for (let i = start; i < end; i += 1) {
+    const ch = trimmed[i];
+    if (ch === "\\" && i + 1 < end && trimmed[i + 1] === "|") {
+      current += "|";
+      i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      inCode = !inCode;
+      current += ch;
+      continue;
+    }
+    if (ch === "|" && !inCode) {
+      cells.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  cells.push(current.trim());
+  return cells.length > 0 ? cells : null;
+}
+
+function parseTableAlignments(line: string): TableAlignment[] | null {
+  const cells = splitTableCells(line);
+  if (cells === null || cells.length === 0) {
+    return null;
+  }
+  const alignments: TableAlignment[] = [];
+  for (const cell of cells) {
+    const match = TABLE_DELIMITER_CELL_PATTERN.exec(cell);
+    if (match === null) {
+      return null;
+    }
+    const left = match[1] === ":";
+    const right = match[2] === ":";
+    if (left && right) {
+      alignments.push("center");
+    } else if (right) {
+      alignments.push("right");
+    } else if (left) {
+      alignments.push("left");
+    } else {
+      alignments.push(null);
+    }
+  }
+  return alignments;
+}
+
+function isTableStart(lines: string[], index: number): boolean {
+  if (index + 1 >= lines.length) {
+    return false;
+  }
+  const headerCells = splitTableCells(lines[index]);
+  if (headerCells === null) {
+    return false;
+  }
+  const alignments = parseTableAlignments(lines[index + 1]);
+  return alignments !== null && alignments.length === headerCells.length;
+}
 
 function assertInvariant(condition: boolean, message: string): void {
   if (!condition) {
@@ -150,6 +261,30 @@ export function parseInline(text: string): MarkdownInline[] {
         buffer += span.literal;
       }
       i = span.nextIndex;
+    } else if (text[i] === "[") {
+      const closeBracket = text.indexOf("]", i + 1);
+      if (closeBracket !== -1 && text[closeBracket + 1] === "(") {
+        const closeParen = text.indexOf(")", closeBracket + 2);
+        if (closeParen !== -1) {
+          const label = text.slice(i + 1, closeBracket);
+          const rawHref = text.slice(closeBracket + 2, closeParen);
+          const safeHref = parseSafeHref(rawHref);
+          if (safeHref !== null && label.length > 0) {
+            flushText();
+            nodes.push({ type: "link", href: safeHref, children: parseCodeAndText(label) });
+            i = closeParen + 1;
+          } else {
+            buffer += text[i];
+            i += 1;
+          }
+        } else {
+          buffer += text[i];
+          i += 1;
+        }
+      } else {
+        buffer += text[i];
+        i += 1;
+      }
     } else if (text[i] === "*" && text[i + 1] === "*") {
       const closeIndex = text.indexOf("**", i + 2);
       if (closeIndex !== -1 && closeIndex > i + 2) {
@@ -226,6 +361,43 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
       continue;
     }
 
+    if (isTableStart(lines, i)) {
+      const headerCells = splitTableCells(lines[i]);
+      const alignments = parseTableAlignments(lines[i + 1]);
+      assertInvariant(
+        headerCells !== null && alignments !== null && headerCells.length === alignments.length,
+        "parseMarkdown table invariant violated",
+      );
+      const headers = headerCells!.map((cell) => parseInline(cell));
+      const colCount = headers.length;
+      i += 2;
+      const rows: MarkdownInline[][][] = [];
+      while (i < lines.length) {
+        const candidate = lines[i];
+        if (
+          candidate.trim() === "" ||
+          matchFenceOpen(candidate) !== null ||
+          HEADING_PATTERN.test(candidate) ||
+          LIST_ITEM_PATTERN.test(candidate)
+        ) {
+          break;
+        }
+        const cells = splitTableCells(candidate);
+        if (cells === null) {
+          break;
+        }
+        const normalized: MarkdownInline[][] = [];
+        for (let col = 0; col < colCount; col += 1) {
+          normalized.push(parseInline(cells[col] ?? ""));
+        }
+        rows.push(normalized);
+        i += 1;
+      }
+      assertInvariant(i > start, "parseMarkdown table loop failed to advance");
+      blocks.push({ type: "table", headers, alignments: alignments!, rows });
+      continue;
+    }
+
     const paragraphLines: string[] = [];
     while (i < lines.length) {
       const candidate = lines[i];
@@ -233,7 +405,8 @@ export function parseMarkdown(source: string): MarkdownBlock[] {
         candidate.trim() === "" ||
         matchFenceOpen(candidate) !== null ||
         HEADING_PATTERN.test(candidate) ||
-        LIST_ITEM_PATTERN.test(candidate)
+        LIST_ITEM_PATTERN.test(candidate) ||
+        isTableStart(lines, i)
       ) {
         break;
       }

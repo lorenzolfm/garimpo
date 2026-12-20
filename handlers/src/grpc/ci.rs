@@ -1268,6 +1268,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const UPLOAD_JOB_ARTIFACT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const LIST_UPSTREAM_ARTIFACTS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const GET_UPSTREAM_ARTIFACT_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const UPSERT_RUN_ANNOTATIONS_TRANSACTIONS: database::Budget = database::Budget::of(2);
 
     type GetUpstreamArtifactStream = UpstreamArtifactPayloadStream;
 
@@ -2633,6 +2634,117 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             },
         }
     }
+
+    async fn upsert_run_annotations(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::UpsertRunAnnotationsRequest>,
+    ) -> Result<tonic::Response<crate::proto::UpsertRunAnnotationsResponse>, tonic::Status> {
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let lease_id = database::types::LeaseId::try_from(request.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+        if request.annotations.len()
+            > usize::from(database::queries::ci_runs::RUN_ANNOTATIONS_PER_JOB_MAX)
+        {
+            return Err(tonic::Status::invalid_argument(format!(
+                "annotations exceeds maximum of {} per request",
+                database::queries::ci_runs::RUN_ANNOTATIONS_PER_JOB_MAX,
+            )));
+        }
+        let mut inputs = Vec::with_capacity(request.annotations.len());
+        for (index, item) in request.annotations.into_iter().enumerate() {
+            let context =
+                database::types::AnnotationContext::try_from(item.context).map_err(|error| {
+                    tonic::Status::invalid_argument(format!(
+                        "annotations[{index}].context: {error}"
+                    ))
+                })?;
+            let style = parse_annotation_style(item.style).ok_or_else(|| {
+                tonic::Status::invalid_argument(format!(
+                    "annotations[{index}].style: must be info, success, warning, or error"
+                ))
+            })?;
+            let markdown =
+                database::types::AnnotationMarkdown::try_from(item.markdown).map_err(|error| {
+                    tonic::Status::invalid_argument(format!(
+                        "annotations[{index}].markdown: {error}"
+                    ))
+                })?;
+            inputs.push(database::queries::ci_runs::UpsertRunAnnotationInput {
+                context,
+                style,
+                markdown,
+            });
+        }
+        match features::ci_runs::upsert_run_annotations(
+            &self.state.database,
+            worker.id,
+            job_id,
+            lease_id,
+            inputs,
+        )
+        .await
+        .map_err(|error| crate::grpc::retried_database_status(&error))?
+        {
+            database::queries::ci_runs::UpsertRunAnnotationsOutcome::Stored(stored) => {
+                Ok(tonic::Response::new(crate::proto::UpsertRunAnnotationsResponse {
+                    annotations: stored.iter().map(proto_run_annotation).collect(),
+                }))
+            },
+            database::queries::ci_runs::UpsertRunAnnotationsOutcome::StaleLease => {
+                Err(tonic::Status::failed_precondition("stale or inactive job lease"))
+            },
+            database::queries::ci_runs::UpsertRunAnnotationsOutcome::LimitExceeded => {
+                Err(tonic::Status::resource_exhausted(format!(
+                    "job annotation limit of {} exceeded",
+                    database::queries::ci_runs::RUN_ANNOTATIONS_PER_JOB_MAX,
+                )))
+            },
+        }
+    }
+}
+
+fn parse_annotation_style(
+    raw: crate::proto::AnnotationStyle,
+) -> Option<database::types::AnnotationStyle> {
+    match raw {
+        crate::proto::AnnotationStyle::Info => Some(database::types::AnnotationStyle::Info),
+        crate::proto::AnnotationStyle::Success => Some(database::types::AnnotationStyle::Success),
+        crate::proto::AnnotationStyle::Warning => Some(database::types::AnnotationStyle::Warning),
+        crate::proto::AnnotationStyle::Error => Some(database::types::AnnotationStyle::Error),
+        crate::proto::AnnotationStyle::Unspecified => None,
+    }
+}
+
+fn proto_annotation_style(style: database::types::AnnotationStyle) -> i32 {
+    match style {
+        database::types::AnnotationStyle::Info => crate::proto::AnnotationStyle::Info.into(),
+        database::types::AnnotationStyle::Success => crate::proto::AnnotationStyle::Success.into(),
+        database::types::AnnotationStyle::Warning => crate::proto::AnnotationStyle::Warning.into(),
+        database::types::AnnotationStyle::Error => crate::proto::AnnotationStyle::Error.into(),
+    }
+}
+
+fn proto_run_annotation(
+    annotation: &database::queries::ci_runs::RunAnnotationRecord,
+) -> crate::proto::RunAnnotation {
+    crate::proto::RunAnnotation {
+        id: *annotation.id,
+        run_id: *annotation.run_id,
+        job_id: *annotation.job_id,
+        context: annotation.context.as_str().to_owned(),
+        style: proto_annotation_style(annotation.style),
+        markdown: annotation.markdown.as_str().to_owned(),
+        created_at: Some(crate::grpc::timestamp(annotation.created_at)),
+        updated_at: Some(crate::grpc::timestamp(annotation.updated_at)),
+    }
 }
 
 fn proto_upstream_artifact(
@@ -3454,6 +3566,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                 at: Some(crate::grpc::timestamp(action.at)),
                             })
                             .collect(),
+                        annotations: found.annotations.iter().map(proto_run_annotation).collect(),
                     }))
                 },
                 features::ci_runs::GetRunOutcome::NotFound => {
@@ -3745,6 +3858,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 run: Some(proto_run(&first.run)),
                 jobs: first.jobs.iter().map(proto_job).collect(),
                 job_ids_waiting_for_deploy_worker: proto_deploy_waits(&first.deploy_waits),
+                annotations: first.annotations.iter().map(proto_run_annotation).collect(),
             };
             let watcher = watcher.into_active();
             if sender.send(Ok(first_response)).await.is_ok()
@@ -3767,6 +3881,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                         job_ids_waiting_for_deploy_worker: proto_deploy_waits(
                                             &next.deploy_waits,
                                         ),
+                                        annotations: next
+                                            .annotations
+                                            .iter()
+                                            .map(proto_run_annotation)
+                                            .collect(),
                                     };
                                     if sender.send(Ok(response)).await.is_err() {
                                         break;

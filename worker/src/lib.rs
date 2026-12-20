@@ -14,6 +14,7 @@ pub mod pipeline;
 pub mod secrets;
 pub mod step;
 pub mod step_artifacts;
+pub mod step_summary;
 
 #[expect(
     clippy::pedantic,

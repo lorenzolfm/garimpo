@@ -28,9 +28,11 @@ import type {
 import {
   RUNS_SHOW_MAX,
   parseStepArtifactPath,
+  type AnnotationStyle as AnnotationStyleName,
   type JobView,
   type LogChunkView,
   type LogStreamName,
+  type RunAnnotationView,
   type RunView,
   type StepArtifactView,
 } from "$lib/runs";
@@ -62,10 +64,12 @@ import type {
   ProjectNotificationChannelMeta,
   ProjectSecretMeta,
   Run,
+  RunAnnotation,
   WebhookDelivery,
   Worker,
 } from "$lib/proto/garimpo/v1/types";
 import {
+  AnnotationStyle,
   InsightMetric,
   InsightOptionEffort,
   InsightSignalKind,
@@ -190,6 +194,32 @@ export function runJobViews(
     ...jobView(job),
     waitsForDeployWorker: waiting.has(job.id),
   }));
+}
+
+function annotationStyleName(style: AnnotationStyle): AnnotationStyleName {
+  switch (style) {
+    case AnnotationStyle.SUCCESS:
+      return "success";
+    case AnnotationStyle.WARNING:
+      return "warning";
+    case AnnotationStyle.ERROR:
+      return "error";
+    default:
+      return "info";
+  }
+}
+
+export function runAnnotationView(annotation: RunAnnotation): RunAnnotationView {
+  return {
+    id: annotation.id.toString(),
+    runId: annotation.runId.toString(),
+    jobId: annotation.jobId.toString(),
+    context: annotation.context,
+    style: annotationStyleName(annotation.style),
+    markdown: annotation.markdown,
+    createdAt: iso(annotation.createdAt),
+    updatedAt: iso(annotation.updatedAt),
+  };
 }
 
 function streamName(stream: JobLogStream): LogStreamName {
