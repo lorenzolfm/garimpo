@@ -692,6 +692,20 @@ impl<P: Process> Sources<P> {
         let max_age = time::Duration::days(i64::from(days));
         let retention = garimpo::cache::retention::Policy::new(max_age, max_bytes, target_bytes)
             .ok_or("CACHE_TARGET_BYTES: must be below CACHE_MAX_BYTES")?;
+        let machine_age = self
+            .maybe_parse::<std::num::NonZeroU16>("CACHE_MACHINE_MAX_AGE_DAYS")?
+            .map_or(retention.machines().max_age(), |days| {
+                time::Duration::days(i64::from(days.get()))
+            });
+        let machine_bytes = self
+            .maybe_parse::<std::num::NonZeroU64>("CACHE_MACHINE_MAX_BYTES")?
+            .map_or(Ok(retention.machines().max_bytes()), |bytes| i64::try_from(bytes.get()))
+            .map_err(|_| "CACHE_MACHINE_MAX_BYTES: exceeds signed 64-bit range")?;
+        let machines = garimpo::cache::retention::MachinePolicy::new(machine_age, machine_bytes)
+            .ok_or("CACHE_MACHINE_MAX_BYTES: must be positive")?;
+        let retention = retention
+            .with_machines(machines)
+            .ok_or("CACHE_MACHINE_MAX_AGE_DAYS: must not be above CACHE_MAX_AGE_DAYS")?;
         let dir = match self.maybe_take("CACHE_DIR")? {
             Some(raw) => {
                 if raw.contains('\0') {
@@ -1718,6 +1732,9 @@ D=postgres://host/db?options=-c%20x=y
             garimpo::cache::retention::Policy::new(time::Duration::days(14), 100 * gib, 80 * gib)
                 .unwrap()
         );
+        let machines =
+            garimpo::cache::retention::MachinePolicy::new(time::Duration::days(3), 10 * gib);
+        assert_eq!(Some(cache.retention.machines()), machines);
         assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
 
         let both = crate::environment::Settings::from_sources(crate::environment::Sources {
@@ -1730,6 +1747,8 @@ D=postgres://host/db?options=-c%20x=y
                 ("CACHE_MAX_BYTES", "1234"),
                 ("CACHE_TARGET_BYTES", "900"),
                 ("CACHE_MAX_AGE_DAYS", "7"),
+                ("CACHE_MACHINE_MAX_AGE_DAYS", "2"),
+                ("CACHE_MACHINE_MAX_BYTES", "500"),
             ]),
         })
         .unwrap();
@@ -1737,7 +1756,13 @@ D=postgres://host/db?options=-c%20x=y
         assert_eq!(cache.url.as_deref(), Some("https://cache.example"));
         assert_eq!(
             cache.retention,
-            garimpo::cache::retention::Policy::new(time::Duration::days(7), 1234, 900).unwrap()
+            garimpo::cache::retention::Policy::new(time::Duration::days(7), 1234, 900)
+                .unwrap()
+                .with_machines(
+                    garimpo::cache::retention::MachinePolicy::new(time::Duration::days(2), 500)
+                        .unwrap()
+                )
+                .unwrap()
         );
         assert_eq!(cache.socket, Some("127.0.0.1:8082".parse().unwrap()));
         assert_eq!(cache.dir, std::path::PathBuf::from("/var/lib/garimpo/cache"));
@@ -1758,6 +1783,11 @@ D=postgres://host/db?options=-c%20x=y
             ("CACHE_TARGET_BYTES", "107374182400"),
             ("CACHE_MAX_BYTES", "9223372036854775808"),
             ("CACHE_MAX_AGE_DAYS", "0"),
+            ("CACHE_MACHINE_MAX_AGE_DAYS", "0"),
+            ("CACHE_MACHINE_MAX_AGE_DAYS", "15"),
+            ("CACHE_MACHINE_MAX_BYTES", "0"),
+            ("CACHE_MACHINE_MAX_BYTES", "-1"),
+            ("CACHE_MACHINE_MAX_BYTES", "9223372036854775808"),
         ] {
             let result = crate::environment::Settings::from_sources(crate::environment::Sources {
                 files: files(include_str!("../.env")),

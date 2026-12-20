@@ -1110,17 +1110,8 @@ async fn worker_leaves_signed_paths_upstream_and_a_second_store_reads_both_cache
     let mut server = PushServer::start("cache_upstream").await;
     let upstream_key = server.work.path().join("upstream-key");
     let forged_key = server.work.path().join("forged-key");
-    for file in [&upstream_key, &forged_key] {
-        let args = ["key", "generate-secret", "--key-name", "upstream-1"];
-        std::fs::write(file, nix_ok(&server.env, &args).await).unwrap();
-    }
-    let mut to_public = tokio::process::Command::new("nix");
-    server.env.apply(&mut to_public);
-    to_public
-        .args(["--extra-experimental-features", "nix-command", "key", "convert-secret-to-public"])
-        .stdin(std::fs::File::open(&upstream_key).unwrap());
-    let upstream_public = String::from_utf8(to_public.output().await.unwrap().stdout).unwrap();
-    let upstream_public = upstream_public.trim();
+    let upstream_public = generate_key(&server.env, &upstream_key, "upstream-1").await;
+    generate_key(&server.env, &forged_key, "upstream-1").await;
     for (key, path) in [(&upstream_key, LEAF_PATH), (&forged_key, DEDUP_PATH)] {
         let key = key.to_str().unwrap();
         let store = &server.src_store_uri;
@@ -1134,7 +1125,7 @@ async fn worker_leaves_signed_paths_upstream_and_a_second_store_reads_both_cache
         server.admin_cache(&["upstream", "main"]).await,
         "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY="
     );
-    assert_eq!(server.admin_cache(&["upstream", "main", upstream_public]).await, upstream_public);
+    assert_eq!(server.admin_cache(&["upstream", "main", &upstream_public]).await, upstream_public);
 
     let job_id = server.push(3).await;
     let stored: Vec<String> = server
@@ -1186,5 +1177,151 @@ async fn worker_leaves_signed_paths_upstream_and_a_second_store_reads_both_cache
         std::fs::read_to_string(second.join(&ROOT_PATH[1..]).join("ref.txt")).unwrap(),
         format!("refs {LEAF_PATH}\n")
     );
+    server.booted.terminate().await.well();
+}
+
+async fn generate_key(env: &NixEnv, file: &std::path::Path, name: &str) -> String {
+    std::fs::write(file, nix_ok(env, &["key", "generate-secret", "--key-name", name]).await)
+        .unwrap();
+    let mut to_public = tokio::process::Command::new("nix");
+    env.apply(&mut to_public);
+    to_public
+        .args(["--extra-experimental-features", "nix-command", "key", "convert-secret-to-public"])
+        .stdin(std::fs::File::open(file).unwrap());
+    let public = String::from_utf8(to_public.output().await.unwrap().stdout).unwrap();
+    public.trim().to_owned()
+}
+
+impl PushServer {
+    async fn publish(&self, installables: &[&str]) -> (Result<(), String>, String) {
+        let mut words = vec!["--server".to_owned(), format!("http://{}", self.booted.grpc_address)];
+        words.extend(installables.iter().map(|&path| path.to_owned()));
+        let args = garimpo_worker::publish::PublishArgs::parse(&words).unwrap();
+        let env = [
+            ("PATH", &self.env.path_env),
+            ("HOME", &self.env.home),
+            ("NIX_CONF_DIR", &self.env.conf_dir),
+            ("NIX_STATE_DIR", &self.env.state_dir),
+            ("XDG_CACHE_HOME", &self.env.xdg_cache),
+            ("NIX_REMOTE", &self.src_store_uri),
+        ];
+        let host = garimpo_worker::publish::Host {
+            machine: "desktop".to_owned(),
+            cwd: self.work.path().to_path_buf(),
+            state: self.work.path().to_path_buf(),
+            env: env.map(|(key, value)| (key.to_owned(), value.clone())).to_vec(),
+        };
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let mut out = Vec::new();
+        let published = garimpo_worker::publish::publish(&args, &host, &shutdown, &mut out).await;
+        (published.map_err(|error| error.to_string()), String::from_utf8(out).unwrap())
+    }
+
+    async fn fetch(&mut self, worker: &str, branch: &str, store: &str) -> (String, String) {
+        let state_dir = self.work.path().join(worker);
+        let token_file = self.pair(&state_dir).await;
+        let mut request = self.request.clone();
+        request.ref_name = format!("refs/heads/{branch}");
+        let job = self.control.trigger_run(request).await.unwrap().into_inner().jobs[0].id;
+        let store = self.work.path().join(store);
+        std::fs::create_dir_all(&store).unwrap();
+        let command = [
+            "nix",
+            "--extra-experimental-features",
+            "nix-command",
+            "build",
+            "--no-link",
+            "--max-jobs",
+            "0",
+            "--option",
+            "substitute",
+            "true",
+            "--store",
+            &format!("local?root={}", store.display()),
+            ROOT_PATH,
+        ];
+        let (shutdown, handle) = crate::worker::spawn_named_worker(
+            worker,
+            &format!("http://{}", self.booted.grpc_address),
+            &state_dir,
+            Some(token_file),
+            &self.git_root,
+            command.map(str::to_owned).to_vec(),
+        );
+        let ended = async {
+            loop {
+                let query = "SELECT state::text FROM jobs WHERE id = $1";
+                let state: String = self.client.query_one(query, &[&job]).await.unwrap().get(0);
+                if !matches!(state.as_str(), "queued" | "leased" | "running") {
+                    return state;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        let state = tokio::time::timeout(crate::WAIT_MAX, ended).await.unwrap();
+        shutdown.cancel();
+        tokio::time::timeout(crate::WAIT_MAX, handle).await.unwrap().unwrap().unwrap();
+        (state, job_log(&self.client, job).await)
+    }
+}
+
+#[tokio::test]
+async fn ci_downloads_what_a_machine_built_and_says_so_until_the_machine_is_revoked() {
+    let mut server = PushServer::start("cache_machine").await;
+    let secret = server.work.path().join("desktop-key");
+    let public = generate_key(&server.env, &secret, "desktop-1").await;
+    for path in [LEAF_PATH, ROOT_PATH] {
+        let key = secret.to_str().unwrap();
+        let store = &server.src_store_uri;
+        nix_ok(&server.env, &["store", "sign", "--store", store, "--key-file", key, path]).await;
+    }
+    let (refused, _) = server.publish(&[ROOT_PATH]).await;
+    assert!(refused.unwrap_err().contains("not registered"));
+
+    let added = server.admin_cache(&["machine", "add", "desktop", &public]).await;
+    assert_eq!(added, format!("desktop may publish builds signed by {public}"));
+    let listed = server.admin_cache(&["machine", "list"]).await;
+    assert_eq!(listed, format!("desktop state=active key={public}"));
+    let (published, out) = server.publish(&[ROOT_PATH, DEDUP_PATH]).await;
+    published.unwrap();
+    assert!(out.contains("left out 1 store paths that `desktop-1` did not sign"), "{out}");
+    assert!(out.contains(DEDUP_PATH), "{out}");
+    assert!(out.contains("published 2 new store paths"), "{out}");
+    let (published, out) = server.publish(&[ROOT_PATH]).await;
+    published.unwrap();
+    assert!(out.contains("published 0 new store paths"), "{out}");
+    assert!(out.contains("garimpo already had 2"), "{out}");
+
+    let (state, log) = server.fetch("reviewer", "review", "ci-store").await;
+    assert_eq!(state, "succeeded", "{log}");
+    assert!(log.contains("may download Nix builds that these machines made"), "{log}");
+    let origin = format!(
+        "machine `desktop` built 2 of this job's Nix store paths, not CI:\n  {LEAF_PATH}\n  \
+         {ROOT_PATH}\n"
+    );
+    assert!(log.contains(&origin), "{log}");
+    assert_eq!(
+        std::fs::read_to_string(
+            server.work.path().join("ci-store").join(&ROOT_PATH[1..]).join("ref.txt")
+        )
+        .unwrap(),
+        format!("refs {LEAF_PATH}\n")
+    );
+    let (state, log) = server.fetch("main-runner", "main", "ci-store").await;
+    assert_eq!(state, "succeeded", "{log}");
+    assert!(log.contains("kept 2 of 2 closure paths out of cache `main`"), "{log}");
+    let narinfos = "SELECT count(*) FROM nix_cache_narinfos";
+    let stored: i64 = server.client.query_one(narinfos, &[]).await.unwrap().get(0);
+    assert_eq!(stored, 0);
+
+    assert_eq!(server.admin_cache(&["machine", "revoke", "desktop"]).await, "revoked desktop");
+    let (refused, _) = server.publish(&[ROOT_PATH]).await;
+    assert!(refused.unwrap_err().contains("revoked"));
+    let (state, log) = server.fetch("stale", "review", "ci-store").await;
+    assert_eq!(state, "failed", "{log}");
+    assert!(log.contains("contain Nix builds of a machine that was revoked (`desktop`)"), "{log}");
+    let (state, log) = server.fetch("fresh", "review", "empty-store").await;
+    assert_eq!(state, "failed", "{log}");
+    assert!(!log.contains("desktop"), "{log}");
     server.booted.terminate().await.well();
 }

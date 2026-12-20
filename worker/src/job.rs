@@ -2911,7 +2911,7 @@ fn validate_planned_job_name(name: &str, kind: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn is_valid_server_name(text: &str, bytes_max: usize) -> bool {
+pub(crate) fn is_valid_server_name(text: &str, bytes_max: usize) -> bool {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes.len() > bytes_max {
         return false;
@@ -4889,10 +4889,18 @@ fn substituter_config(assignment: &crate::proto::LeasedJobAssignment) -> Option<
     {
         return None;
     }
+    let machines = crate::machines::served(&assignment.cache_machines, cache);
+    let mut urls = vec![cache.url.as_str()];
+    let mut keys = vec![cache.public_key.as_str()];
+    for machine in &machines {
+        urls.push(machine.url);
+        keys.push(machine.public_key);
+    }
     Some(format!(
         "extra-substituters = {}\nextra-trusted-public-keys = {}\nrequire-sigs = true\n\
          narinfo-cache-negative-ttl = 0\nnarinfo-cache-positive-ttl = 0",
-        cache.url, cache.public_key
+        urls.join(" "),
+        keys.join(" ")
     ))
 }
 
@@ -4935,6 +4943,23 @@ async fn execute(
     } else {
         substituter_config(assignment)
     };
+    if runtime_env.nix_config.is_some()
+        && !context.options.is_deploy_worker()
+        && let Some(cache) = &assignment.cache_substituter
+    {
+        let machines: Vec<String> = crate::machines::served(&assignment.cache_machines, cache)
+            .into_iter()
+            .map(|machine| format!("`{}`", machine.name))
+            .collect();
+        if !machines.is_empty() {
+            logs.system(&format!(
+                "this job may download Nix builds that these machines made, instead of building \
+                 them: {}",
+                machines.join(", ")
+            ))
+            .await;
+        }
+    }
     match crate::proto::JobKind::try_from(job.kind) {
         Ok(crate::proto::JobKind::NixEval) => {
             execute_nix_eval(
@@ -5489,6 +5514,7 @@ pub fn forget_caches(assignment: &mut crate::proto::LeasedJobAssignment) {
     assignment.cache_substituter = None;
     assignment.cache_push_name = None;
     assignment.cache_upstream_public_keys.clear();
+    assignment.cache_machines.clear();
 }
 
 pub async fn refuse(
@@ -5596,6 +5622,66 @@ fn cache_push_target(assignment: crate::proto::LeasedJobAssignment) -> Option<St
     .then_some(cache)
 }
 
+async fn find_built(
+    context: &crate::agent::Context,
+    executed: &ExecutedCommand,
+    shutdown: &tokio_util::sync::CancellationToken,
+) -> Result<crate::cache_push::Built, String> {
+    crate::cache_push::find_built(
+        &executed.cwd,
+        &executed.argv,
+        &executed.env,
+        context.host.nix_system(),
+        crate::cache_push::Limits::JOB,
+        shutdown,
+    )
+    .await
+}
+
+async fn check_origins(
+    context: &crate::agent::Context,
+    machines: &crate::machines::Machines,
+    cache_url: Option<&str>,
+    executed: &ExecutedCommand,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+) -> (Option<String>, Option<crate::cache_push::Built>) {
+    let shutdown = context.shutdown.child_token();
+    let check = async {
+        let built = find_built(context, executed, &shutdown).await?;
+        let origins = crate::machines::find_origins(
+            machines,
+            cache_url,
+            &built,
+            &executed.cwd,
+            &executed.env,
+            &shutdown,
+        )
+        .await?;
+        Ok::<_, String>((origins, built))
+    };
+    let checked = tokio::select! {
+        checked = check => checked,
+        cause = stopper.wait() => Err(format!("the job was stopped: {cause:?}")),
+    };
+    match checked {
+        Ok((origins, built)) => {
+            for line in origins.lines() {
+                logs.system(&line).await;
+            }
+            (origins.refusal(), Some(built))
+        },
+        Err(error) => {
+            tracing::warn!(%error, "could not check which machine built the job's outputs");
+            logs.system(&format!(
+                "could not check whether a machine built this job's outputs: {error}"
+            ))
+            .await;
+            (None, None)
+        },
+    }
+}
+
 async fn run_with_backend<B: JobBackend>(
     context: &std::sync::Arc<crate::agent::Context>,
     mut assignment: crate::proto::LeasedJobAssignment,
@@ -5644,13 +5730,33 @@ async fn run_with_backend<B: JobBackend>(
             &mut stopper,
         )
         .await;
+        let upstream_keys =
+            crate::cache_push::UpstreamKeys::parse(&assignment.cache_upstream_public_keys);
+        let machines = crate::machines::Machines::parse(&assignment.cache_machines);
+        let cache_url = assignment.cache_substituter.as_ref().map(|cache| cache.url.clone());
+        let cache_push_name = cache_push_target(assignment);
+        let (raw_ending, built) = match (&raw_ending, &exec_stats.executed) {
+            (
+                Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(_)),
+                Some(executed),
+            ) if !machines.is_empty() => {
+                let (refusal, built) = Box::pin(check_origins(
+                    context,
+                    &machines,
+                    cache_url.as_deref(),
+                    executed,
+                    &logs,
+                    &mut stopper,
+                ))
+                .await;
+                (refusal.map_or(raw_ending, |reason| failed(None, reason)), built)
+            },
+            _ => (raw_ending, None),
+        };
         let ending = mask_ending(
             resolve_ending_for_shutdown(raw_ending, context.shutdown.is_cancelled()),
             &logs.masker(),
         );
-        let upstream_keys =
-            crate::cache_push::UpstreamKeys::parse(&assignment.cache_upstream_public_keys);
-        let cache_push_name = cache_push_target(assignment);
         let line = ending_line(&ending);
         tracing::info!(ending = line, "the job ended");
         logs.system(&line).await;
@@ -5665,21 +5771,28 @@ async fn run_with_backend<B: JobBackend>(
         {
             let tmp_dir = scratch.join("tmp");
             let shutdown = context.shutdown.child_token();
-            let push = crate::cache_push::push_job_outputs(
-                &context.client,
-                &cache_name,
-                job.id,
-                lease_id,
-                &executed.cwd,
-                &tmp_dir,
-                &executed.argv,
-                &executed.env,
-                context.host.nix_system(),
-                upstream_keys,
-                &logs,
-                &shutdown,
-            );
-            tokio::pin!(push);
+            let mut push = Box::pin(async {
+                let built = match built {
+                    Some(built) => built,
+                    None => find_built(context, &executed, &shutdown).await?,
+                };
+                crate::cache_push::push_job_outputs(
+                    crate::cache_push::Target::Job {
+                        client: &context.client,
+                        cache: &cache_name,
+                        job_id: job.id,
+                        lease_id,
+                    },
+                    &tmp_dir,
+                    &executed.env,
+                    built,
+                    upstream_keys,
+                    machines,
+                    &logs,
+                    &shutdown,
+                )
+                .await
+            });
             let result = tokio::select! {
                 result = &mut push => result,
                 cause = stopper.wait() => {
@@ -7130,6 +7243,7 @@ mod tests {
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_machines: Vec::new(),
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -7172,6 +7286,62 @@ mod tests {
         assert_eq!(config(url, &format!("other:{encoded}")), None);
         assert_eq!(config(url, "main:AAAA"), None);
         assert_eq!(config(url, &format!("{key}\nrequire-sigs = false")), None);
+    }
+
+    #[test]
+    fn only_active_machines_of_the_leased_cache_become_substituters() {
+        use base64::Engine as _;
+        let mut lease = test_assignment(1, 2, 3, &"a".repeat(40), None);
+        lease.project.as_mut().unwrap().cache_name = Some("main".to_owned());
+        let key = |name: &str, seed: u8| {
+            let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]).verifying_key();
+            format!("{name}:{}", base64::engine::general_purpose::STANDARD.encode(key.to_bytes()))
+        };
+        let url = "https://nix.example/cache/main";
+        lease.cache_substituter = Some(crate::proto::CacheSubstituter {
+            url: url.to_owned(),
+            public_key: key("main", 1),
+        });
+        let plain = crate::job::substituter_config(&lease).unwrap();
+        let served =
+            |url: &str| Some(crate::proto::cache_machine::Access::ServedUrl(url.to_owned()));
+        let machine = crate::proto::CacheMachine {
+            name: "desktop".to_owned(),
+            public_key: key("desktop-1", 2),
+            access: served(&format!("{url}/machines/desktop")),
+        };
+        lease.cache_machines = vec![machine.clone()];
+        let config = crate::job::substituter_config(&lease).unwrap();
+        let substituters = format!("extra-substituters = {url} {url}/machines/desktop\n");
+        let keys = format!(
+            "extra-trusted-public-keys = {} {}\nrequire-sigs = true\n",
+            key("main", 1),
+            key("desktop-1", 2)
+        );
+        assert!(config.starts_with(&format!("{substituters}{keys}")), "{config}");
+
+        for access in [
+            None,
+            Some(crate::proto::cache_machine::Access::Unserved(())),
+            Some(crate::proto::cache_machine::Access::Revoked(())),
+            served(url),
+            served("https://evil.example/machines/desktop"),
+            served(&format!("{url}/machines/desktop https://evil.example")),
+        ] {
+            lease.cache_machines = vec![crate::proto::CacheMachine { access, ..machine.clone() }];
+            assert_eq!(crate::job::substituter_config(&lease).as_ref(), Some(&plain));
+        }
+        let refused: [fn(&mut crate::proto::CacheMachine); 3] = [
+            |machine| machine.name.push_str("\nrequire-sigs = false"),
+            |machine| machine.public_key = machine.public_key.replace("desktop-1:", "main:"),
+            |machine| machine.public_key = machine.public_key.replace("desktop-1:", "a b:"),
+        ];
+        for change in refused {
+            let mut changed = machine.clone();
+            change(&mut changed);
+            lease.cache_machines = vec![changed];
+            assert_eq!(crate::job::substituter_config(&lease).as_ref(), Some(&plain));
+        }
     }
 
     #[test]
@@ -7353,6 +7523,13 @@ mod tests {
         });
         assignment.cache_push_name = Some("main".to_owned());
         assignment.cache_upstream_public_keys = vec!["key".to_owned()];
+        assignment.cache_machines = vec![crate::proto::CacheMachine {
+            name: "desktop".to_owned(),
+            public_key: format!("desktop-1:{}=", "A".repeat(43)),
+            access: Some(crate::proto::cache_machine::Access::ServedUrl(
+                "http://cache.test/cache/main/machines/desktop".to_owned(),
+            )),
+        }];
         let (ending, _, logs) = execute_assignment(&context, &assignment).await;
         assert!(
             matches!(
@@ -7371,6 +7548,7 @@ mod tests {
         assert!(assignment.cache_substituter.is_none());
         assert!(assignment.cache_push_name.is_none());
         assert_eq!(assignment.cache_upstream_public_keys, Vec::<String>::new());
+        assert_eq!(assignment.cache_machines, Vec::new());
     }
 
     async fn execute_assignment(
@@ -7952,6 +8130,7 @@ command = "touch {dir}/late-started"
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_machines: Vec::new(),
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -8383,6 +8562,7 @@ when.paths = ["docs/**"]
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_machines: Vec::new(),
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -9167,6 +9347,7 @@ command = \"true\"
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_machines: Vec::new(),
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -10576,6 +10757,7 @@ command = "echo publish"
             clone_token: None,
             cache_push_name: None,
             cache_substituter: None,
+            cache_machines: Vec::new(),
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,

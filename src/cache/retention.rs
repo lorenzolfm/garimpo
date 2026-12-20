@@ -1,6 +1,7 @@
 const PRUNE_BATCHES_MAX: usize = 64;
 const UPSTREAM_PAGES_MAX: usize = 4096;
 const RECONCILE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(30);
+const MACHINE_MAX_AGE_DEFAULT: time::Duration = time::Duration::days(3);
 const INTERVAL: std::time::Duration = std::time::Duration::from_hours(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -8,6 +9,34 @@ pub struct Policy {
     max_age: time::Duration,
     max_bytes: i64,
     target_bytes: i64,
+    machines: MachinePolicy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MachinePolicy {
+    max_age: time::Duration,
+    max_bytes: i64,
+}
+
+impl MachinePolicy {
+    #[must_use]
+    pub fn new(max_age: time::Duration, max_bytes: i64) -> Option<Self> {
+        (max_age.is_positive() && max_bytes > 0).then_some(Self { max_age, max_bytes })
+    }
+
+    #[must_use]
+    pub const fn max_age(self) -> time::Duration {
+        self.max_age
+    }
+
+    #[must_use]
+    pub const fn max_bytes(self) -> i64 {
+        self.max_bytes
+    }
+
+    const fn target_bytes(self) -> i64 {
+        self.max_bytes - self.max_bytes / 5
+    }
 }
 
 impl Policy {
@@ -16,7 +45,21 @@ impl Policy {
         if !max_age.is_positive() || !(0..max_bytes).contains(&target_bytes) {
             return None;
         }
-        Some(Self { max_age, max_bytes, target_bytes })
+        let machines = MachinePolicy {
+            max_age: max_age.min(MACHINE_MAX_AGE_DEFAULT),
+            max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
+        };
+        Some(Self { max_age, max_bytes, target_bytes, machines })
+    }
+
+    #[must_use]
+    pub fn with_machines(self, machines: MachinePolicy) -> Option<Self> {
+        (machines.max_age <= self.max_age).then_some(Self { machines, ..self })
+    }
+
+    #[must_use]
+    pub const fn machines(self) -> MachinePolicy {
+        self.machines
     }
 }
 
@@ -146,13 +189,32 @@ async fn mark_upstream(pool: &database::Pool) -> Result<usize, stop::Error> {
     Ok(marked)
 }
 
+async fn prune_machine_paths(
+    pool: &database::Pool,
+    policy: MachinePolicy,
+) -> Result<i64, database::Error> {
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            database::queries::nix_cache::prune_machine_paths(
+                connection,
+                policy.max_age,
+                policy.target_bytes(),
+            )
+            .await
+        }),
+    )
+    .await
+}
+
 pub async fn collect(
     pool: &database::Pool,
     store: &crate::cache::store::LocalNarStore,
     policy: Policy,
 ) -> Result<usize, stop::Error> {
-    let Policy { max_age, max_bytes, target_bytes } = policy;
+    let Policy { max_age, max_bytes, target_bytes, machines } = policy;
     let upstream = mark_upstream(pool).await?;
+    let machine_paths = prune_machine_paths(pool, machines).await?;
     let mut budget = None;
     let mut removed = 0_usize;
     for _ in 0..PRUNE_BATCHES_MAX {
@@ -195,7 +257,15 @@ pub async fn collect(
     if bytes > max_bytes {
         tracing::warn!(bytes, max_bytes, "Nix cache still above high watermark after cleanup");
     }
-    tracing::info!(removed, upstream, bytes, max_bytes, target_bytes, "collected Nix cache");
+    tracing::info!(
+        removed,
+        upstream,
+        machine_paths,
+        bytes,
+        max_bytes,
+        target_bytes,
+        "collected Nix cache"
+    );
     Ok(removed)
 }
 

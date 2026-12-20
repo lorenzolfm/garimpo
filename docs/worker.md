@@ -25,6 +25,8 @@ CACHE_URL=http://garimpo.default.svc.cluster.local:8083
 CACHE_MAX_BYTES=107374182400
 CACHE_TARGET_BYTES=85899345920
 CACHE_MAX_AGE_DAYS=14
+CACHE_MACHINE_MAX_AGE_DAYS=3
+CACHE_MACHINE_MAX_BYTES=10737418240
 ```
 
 Mount a persistent volume at `CACHE_DIR`. The server uses hard links and file locks
@@ -164,6 +166,131 @@ also checks the disk for files left by interrupted transfers or failed commits.
 The cleanup log reports indexed compressed bytes after each pass and warns when
 they still exceed the high watermark. Check volume usage separately for temporary
 files and downloads awaiting cleanup.
+
+### Builds from a registered machine
+
+A machine that you trust, such as your desktop, can publish what its own Nix daemon built.
+CI then downloads those paths instead of building them again. This is off until you register
+a machine. Read the [trust it needs](security-policy.md#builds-from-registered-machines)
+first: a check can then pass, on `main` too, without running on a CI worker.
+
+Only Nix builds are shared. Steps in `ci.toml` still run. If a source file changes, the
+affected checks get other store paths, and CI builds them.
+
+#### Register a machine
+
+1. On the machine, as root, make a key and have the daemon sign with it. Give each machine
+   its own key name, not the name of a cache:
+
+   ```sh
+   install -m 600 /dev/null /etc/nix/desktop-1.secret
+   nix key generate-secret --key-name desktop-1 > /etc/nix/desktop-1.secret
+   nix key convert-secret-to-public < /etc/nix/desktop-1.secret
+   ```
+
+   ```ini
+   secret-key-files = /etc/nix/desktop-1.secret
+   trusted-users = root
+   sandbox = true
+   ```
+
+   Restart the daemon. It signs what it builds from then on, not what it built before or
+   downloaded. Keep your own user out of `trusted-users`, since a trusted user can make the
+   daemon sign a result that it didn't build.
+2. On the server, register the public key:
+
+   ```sh
+   garimpo admin cache machine add desktop "desktop-1:<base64 public key>"
+   garimpo admin cache machine list
+   ```
+
+There is no upload token. The server accepts a path only with a valid signature by the
+machine's key over its store path, NAR hash, NAR size and references, and only if the
+uploaded bytes have that hash.
+
+#### Publish
+
+Run this as any user, in a checkout whose checks are built:
+
+```sh
+nix flake check
+garimpo-worker publish --server http://garimpo:50051
+```
+
+Without arguments it publishes the checks of the flake in the current directory that are
+already built, with their closures. It evaluates the flake and never builds a check. It also
+takes store paths, `./result` links and installables, such as `.#app`, and
+`--flake-checks <ref>` for another flake. `--machine` defaults to the host name and
+`--cache` to `main`.
+
+It leaves out what an [upstream cache](#upstream-caches) signs, what the server already has
+and what the machine's key didn't sign. Sources copied to the store are never signed. CI
+makes those itself when it evaluates the flake.
+
+`--detach` returns at once with status 0 and uploads in the background, at low priority and
+one upload at a time. A failure goes to `~/.local/state/garimpo/publish.log` only, so a
+`pre-push` hook can't fail or wait:
+
+```sh
+#!/bin/sh
+garimpo-worker publish --server http://garimpo:50051 --detach || true
+```
+
+If CI starts before the upload ends, it builds what it can't download yet.
+
+#### What clients see
+
+Each machine has its own substituter, `<CACHE_URL>/cache/<name>/machines/<machine>`. Its
+narinfos carry only that machine's signature, never the cache's, and the paths don't appear
+under `/cache/<name>`. A client therefore uses a machine's builds only if it trusts that
+machine's key. Nix prefers the cache over its machines.
+
+Workers get the URL and key of each active machine in the job lease and pass them to Nix in
+the job's `NIX_CONFIG`. As for the cache itself, the daemon accepts them only from a worker
+that is in its `trusted-users`. Otherwise, add both to the daemon's own settings. Deploy
+workers get none of this. Other clients, such as the CI that publishes images, don't use a
+machine's builds unless you add its key there.
+
+The job log names the machines that a job may download from, and afterwards lists the paths in
+the closure of its outputs that a machine built. This also covers paths that an earlier job
+left in the worker's store. Nix can accept a check that is in a cache without downloading it;
+the log names the machine then too. Build-time dependencies that aren't in that closure only
+show up in Nix's own `copying path … from …` lines.
+
+Workers don't upload a machine's paths to the cache, and the server refuses them there. What
+CI builds itself with such a path as an input is a CI build, and is uploaded as one.
+
+#### Retention
+
+Machine uploads expire `CACHE_MACHINE_MAX_AGE_DAYS` after the upload, even if CI uses them.
+The default is 3 days, or `CACHE_MAX_AGE_DAYS` if that is less, and it can't be more. They have
+their own limit, `CACHE_MACHINE_MAX_BYTES` (10 GiB by default), on top of `CACHE_MAX_BYTES`, so
+they never push out uploads from `main`. Size the volume for both. The server refuses uploads
+above the limit, and the hourly cleanup removes the oldest until 80% of it is in use.
+
+#### Revoke a machine
+
+```sh
+garimpo admin cache machine revoke desktop
+```
+
+The server then refuses the machine's uploads and stops serving its earlier ones at once. The
+next cleanup deletes them. A revoked key can't be registered again: make a new one, under a new
+key name.
+
+Nix keeps what it already downloaded. A job whose outputs contain a path of a revoked machine
+fails, with a command that deletes it, or the first 20 if there are more. If the worker can't
+read the outputs' signatures, the job log says so and the job keeps its result. To remove everything the machine built, and what was
+built with it, run this on each worker's host, as root:
+
+```sh
+nix path-info --all --json | jq -r 'to_entries[]
+  | select(any(.value.signatures[]?; startswith("desktop-1:"))) | .key' |
+  xargs -r nix-store --query --referrers-closure | sort -u | xargs -r nix-store --delete
+```
+
+This finds runtime references only. If the machine may have been compromised, also delete what
+CI built with its paths as build inputs, in the workers' stores and in the cache.
 
 ## Server restarts
 
