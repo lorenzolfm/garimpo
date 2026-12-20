@@ -247,7 +247,7 @@ pub(super) fn judge(
         ),
     };
     Some(if holds_evidence {
-        database::queries::insights::RecheckVerdict::Expire(reason)
+        database::queries::insights::RecheckVerdict::Expire(reason.into())
     } else {
         database::queries::insights::RecheckVerdict::Unverified(
             "Too few finished fuzz runs to check this card against.".to_owned(),

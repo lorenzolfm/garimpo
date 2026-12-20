@@ -39,7 +39,7 @@ fn unless_too_few(
              to check this card."
         ));
     }
-    database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED)
+    database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED.into())
 }
 
 pub(super) fn judge_check(
@@ -58,17 +58,17 @@ pub(super) fn judge_check(
         return database::queries::insights::RecheckVerdict::Confirmed;
     }
     let Some(check) = card.scope_value.as_deref() else {
-        return database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED);
+        return database::queries::insights::RecheckVerdict::Expire(UNCONFIRMED.into());
     };
     if inputs.is_removed(check) {
-        return database::queries::insights::RecheckVerdict::Expire(REMOVED);
+        return database::queries::insights::RecheckVerdict::Expire(REMOVED.into());
     }
     if kind == crate::insights::suggest::CheckCard::SlowestCheck
         && let Some((name, _)) = findings.shared_by(check)
         && confirmed
             .contains(&crate::insights::suggest::CheckCard::SharedDerivation.fingerprint(name))
     {
-        return database::queries::insights::RecheckVerdict::Expire(SHARED_REPLACED);
+        return database::queries::insights::RecheckVerdict::Expire(SHARED_REPLACED.into());
     }
     let (samples, noun, from_logs) = match kind {
         crate::insights::suggest::CheckCard::SlowestCheck
@@ -86,6 +86,19 @@ pub(super) fn judge_check(
             (inputs.successful_runs.get(check).copied(), "uncached successful runs", true)
         },
     };
+    let settled =
+        inputs.flaky_checks.iter().find(|flaky| flaky.check_name == check && flaky.has_settled());
+    if kind == crate::insights::suggest::CheckCard::FlakyCheck
+        && let Some(flaky) = settled
+    {
+        return database::queries::insights::RecheckVerdict::Expire(
+            format!(
+                "The check passed on {} commits since it last flaked, too many for luck.",
+                flaky.passes_since_flake
+            )
+            .into(),
+        );
+    }
     let verdict = unless_too_few(samples.unwrap_or(0), noun, inputs.recent_days);
     let expires = matches!(verdict, database::queries::insights::RecheckVerdict::Expire(_));
     if from_logs && expires && !inputs.scanned_checks.contains(check) {
@@ -100,7 +113,7 @@ pub(super) fn judge_check(
         && crate::insights::suggest::shifts::Shift::of_check(inputs, check)
             .is_some_and(|shift| shift.is_faster())
     {
-        return database::queries::insights::RecheckVerdict::Expire(FASTER);
+        return database::queries::insights::RecheckVerdict::Expire(FASTER.into());
     }
     verdict
 }
@@ -115,7 +128,7 @@ pub(super) fn judge_queue(
         return database::queries::insights::RecheckVerdict::Confirmed;
     }
     if !confirmed.is_empty() {
-        return database::queries::insights::RecheckVerdict::Expire(FLEET_REPLACED);
+        return database::queries::insights::RecheckVerdict::Expire(FLEET_REPLACED.into());
     }
     unless_too_few(runs, "runs", days)
 }
