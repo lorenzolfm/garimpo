@@ -1,4 +1,5 @@
-import { buildBadgeMarkdown, buildBadgePath } from "$lib/badges";
+import * as env from "$app/env/private";
+import { projectBadge } from "$lib/badges";
 import { grpcProblem, parseId, runView } from "$lib/server/ci";
 import { control, unary } from "$lib/server/grpc";
 import type { RunView } from "$lib/runs";
@@ -26,18 +27,10 @@ export const load: PageServerLoad = async ({ parent, url }) => {
     }
   }
 
-  const badgeOptions = {
-    branch: project.defaultBranch,
-    token: project.visibility === "private" ? project.badgeToken : null,
-  };
-  const badgePath = buildBadgePath(project.slug, badgeOptions);
-  const badgeMarkdown = buildBadgeMarkdown(url.origin, project.slug, badgeOptions);
-
   return {
     pageTitle: project.slug,
     recentRuns,
     runsProblem,
-    badgePath,
-    badgeMarkdown,
+    badge: projectBadge(project, url.origin, env.GARIMPO_PUBLIC_BADGE_URL, env.GARIMPO_REST_URL),
   };
 };

@@ -1,5 +1,6 @@
 use axum::response::IntoResponse as _;
 
+pub(super) const ROUTE: &str = "/badges/{slug}";
 const SVG_CONTENT_TYPE: &str = "image/svg+xml; charset=utf-8";
 const CACHE_CONTROL_NO_CACHE: &str = "no-cache";
 const NOSNIFF: &str = "nosniff";
@@ -21,6 +22,7 @@ struct BadgeQuery {
     token: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 enum BadgeLookup {
     NotFound,
     Status(Option<database::types::RunState>),
@@ -29,7 +31,7 @@ enum BadgeLookup {
 pub(super) fn routes() -> crate::rest::budgeted::BudgetedRouter<crate::state::AppState> {
     crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(1),
-        axum::Router::new().route("/badges/{slug}", axum::routing::get(handle_badge)),
+        axum::Router::new().route(ROUTE, axum::routing::get(handle_badge)),
     )
 }
 
@@ -163,8 +165,58 @@ fn render_svg(label: &str, status: &str, status_color: &str) -> String {
     )
 }
 
-fn not_found() -> crate::rest::Refusal {
-    crate::rest::Refusal::new(axum::http::StatusCode::NOT_FOUND, "badge not found")
+fn badge_slug(raw: &str) -> Result<database::types::ProjectSlug, crate::rest::Refusal> {
+    raw.strip_suffix(".svg").and_then(|slug| slug.parse().ok()).ok_or_else(crate::rest::no_route)
+}
+
+#[derive(Clone)]
+struct PublicBadges {
+    database: database::Pool,
+    slots: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+pub(super) fn public_routes(
+    database: database::Pool,
+) -> crate::rest::budgeted::BudgetedRouter<crate::rest::webhook::WebhookState> {
+    const IN_FLIGHT_MAX: usize = 4;
+    crate::rest::budgeted::BudgetedRouter::new(
+        database::Budget::of(1),
+        axum::Router::new()
+            .route(
+                ROUTE,
+                axum::routing::get(public_badge).head(|| async { crate::rest::no_method() }),
+            )
+            .with_state(PublicBadges {
+                database,
+                slots: std::sync::Arc::new(tokio::sync::Semaphore::new(IN_FLIGHT_MAX)),
+            }),
+    )
+}
+
+async fn public_badge(
+    axum::extract::State(state): axum::extract::State<PublicBadges>,
+    path: Result<axum::extract::Path<String>, axum::extract::rejection::PathRejection>,
+) -> Result<axum::response::Response, crate::rest::Refusal> {
+    let slug = badge_slug(&path.map_err(|_| crate::rest::no_route())?.0)?;
+    let permit = state.slots.try_acquire().map_err(|_| {
+        crate::rest::Refusal::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, "badge service busy")
+    })?;
+    let outcome = state
+        .database
+        .read(async move |connection| {
+            let Some(project) = database::queries::projects::get_by_slug(connection, &slug).await?
+            else {
+                return Ok(BadgeLookup::NotFound);
+            };
+            if project.visibility != database::types::ProjectVisibility::Public {
+                return Ok(BadgeLookup::NotFound);
+            }
+            branch_status(connection, project.id, &project.default_branch).await
+        })
+        .await
+        .map_err(|error| crate::rest::database_refusal(&error))?;
+    drop(permit);
+    badge_response(outcome)
 }
 
 async fn handle_badge(
@@ -172,12 +224,7 @@ async fn handle_badge(
     axum::extract::Path(raw_slug): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<BadgeQuery>,
 ) -> Result<axum::response::Response, crate::rest::Refusal> {
-    let Some(stem) = raw_slug.strip_suffix(".svg") else {
-        return Err(not_found());
-    };
-    let Ok(slug) = stem.parse::<database::types::ProjectSlug>() else {
-        return Err(not_found());
-    };
+    let slug = badge_slug(&raw_slug)?;
     let indexes = std::sync::Arc::clone(&state.indexes);
     let query_branch = query.branch;
     let query_token = query.token;
@@ -206,29 +253,41 @@ async fn handle_badge(
                 .map(str::trim)
                 .filter(|branch| !branch.is_empty())
                 .unwrap_or(&project.default_branch);
-            let normalized = normalize_branch_ref(target_branch);
-            let Ok(ref_name) = database::types::GitRefName::try_from(normalized) else {
-                return Ok(BadgeLookup::Status(None));
-            };
-            let filters = database::queries::ci_runs::RunListFilters {
-                project_id: Some(project.id),
-                ref_name: Some(ref_name),
-                ..database::queries::ci_runs::RunListFilters::default()
-            };
-            let page = database::queries::ci_runs::list_runs(
-                connection,
-                &filters,
-                None,
-                std::num::NonZeroU16::MIN,
-            )
-            .await?;
-            Ok(BadgeLookup::Status(page.rows().first().map(|run| run.lifecycle.state())))
+            branch_status(connection, project.id, target_branch).await
         })
         .await
         .map_err(|error| crate::rest::database_refusal(&error))?;
 
+    badge_response(outcome)
+}
+
+async fn branch_status(
+    connection: &mut database::ReadConnection<'_>,
+    project_id: database::types::ProjectId,
+    target_branch: &str,
+) -> Result<BadgeLookup, database::Error> {
+    let normalized = normalize_branch_ref(target_branch);
+    let Ok(ref_name) = database::types::GitRefName::try_from(normalized) else {
+        return Ok(BadgeLookup::Status(None));
+    };
+    let filters = database::queries::ci_runs::RunListFilters {
+        project_id: Some(project_id),
+        ref_name: Some(ref_name),
+        ..database::queries::ci_runs::RunListFilters::default()
+    };
+    let page = database::queries::ci_runs::list_runs(
+        connection,
+        &filters,
+        None,
+        std::num::NonZeroU16::MIN,
+    )
+    .await?;
+    Ok(BadgeLookup::Status(page.rows().first().map(|run| run.lifecycle.state())))
+}
+
+fn badge_response(outcome: BadgeLookup) -> Result<axum::response::Response, crate::rest::Refusal> {
     let status = match outcome {
-        BadgeLookup::NotFound => return Err(not_found()),
+        BadgeLookup::NotFound => return Err(crate::rest::no_route()),
         BadgeLookup::Status(status) => status,
     };
     let (status_label, status_color) = status_presentation(status);

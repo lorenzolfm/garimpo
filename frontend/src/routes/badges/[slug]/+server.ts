@@ -1,6 +1,6 @@
 import { isValidProjectSlug } from "$lib/fuzz";
-import { EndpointConfigError } from "$lib/server/grpc";
-import { restBaseUrl } from "$lib/server/rest";
+import * as env from "$app/env/private";
+import { badgeOrigin } from "$lib/badges";
 import type { RequestHandler } from "./$types";
 
 const BADGE_FETCH_TIMEOUT_MS = 5_000;
@@ -21,19 +21,9 @@ export const GET: RequestHandler = async ({ params, url, fetch }) => {
     });
   }
 
-  let baseUrl: string;
-  try {
-    baseUrl = restBaseUrl();
-  } catch (caught) {
-    if (caught instanceof EndpointConfigError) {
-      console.error("Badge proxy configuration error:", caught);
-    } else {
-      console.error("Unexpected badge proxy configuration error:", caught);
-    }
-    return new Response("Service unavailable", {
-      status: 503,
-      headers: { "content-type": "text/plain; charset=utf-8" },
-    });
+  const baseUrl = badgeOrigin(env.GARIMPO_REST_URL);
+  if (!baseUrl) {
+    return new Response("Not found", { status: 404 });
   }
 
   const upstreamUrl = new URL(`/badges/${encodeURIComponent(slug)}.svg`, `${baseUrl}/`);

@@ -53,6 +53,7 @@ before(async () => {
   assert.ok(restAddress !== null && typeof restAddress === "object");
 
   process.env.GARIMPO_REST_URL = `http://127.0.0.1:${restAddress.port}`;
+  process.env.GARIMPO_PUBLIC_BADGE_URL = "https://garimpo-hooks.lorenzo.sh";
   process.env.GARIMPO_GRPC_URL = "127.0.0.1:1";
   process.env.GARIMPO_ADMIN_GRPC_URL = "127.0.0.1:1";
 
@@ -79,37 +80,72 @@ after(async () => {
   await new Promise((resolve) => (mockRest ? mockRest.close(resolve) : resolve(undefined)));
 });
 
-describe("badge URL and Markdown helpers", () => {
-  it("builds public badge path and Markdown snippet with branch", () => {
-    assert.equal(badges.buildBadgePath("garimpo"), "/badges/garimpo.svg");
-    assert.equal(
-      badges.buildBadgePath("garimpo", { branch: "main" }),
-      "/badges/garimpo.svg?branch=main",
-    );
-    assert.equal(
-      badges.buildBadgeMarkdown("https://ci.example.com/", "garimpo", { branch: "main" }),
-      "[![Build status](https://ci.example.com/badges/garimpo.svg?branch=main)]" +
-        "(https://ci.example.com/projects/garimpo)",
-    );
+describe("project status badge", () => {
+  const project = {
+    slug: "demo",
+    repository: "owner/repo",
+    defaultBranch: "release/v1",
+    visibility: /** @type {const} */ ("public"),
+    badgeToken: null,
+  };
+  const page = "https://internal.example";
+  const hooks = "https://garimpo-hooks.lorenzo.sh";
+  const rest = "http://localhost:8080";
+
+  it("uses the public listener and GitHub commits without REST or a query", () => {
+    const src = hooks + "/badges/demo.svg";
+    assert.deepEqual(badges.projectBadge(project, page, hooks + "/", undefined), {
+      src,
+      markdown: `[![Build status](${src})](https://github.com/owner/repo/commits/release/v1)`,
+    });
   });
 
-  it("includes scoped token for private projects", () => {
-    assert.equal(
-      badges.buildBadgePath("secret-app", {
-        branch: "release/v1",
-        token: "0123456789abcdef0123456789abcdef",
-      }),
-      "/badges/secret-app.svg?branch=release%2Fv1&token=0123456789abcdef0123456789abcdef",
+  it("renders the project card only when the loader supplies a badge", async () => {
+    assert.ok(vite);
+    const { render } = await vite.ssrLoadModule("svelte/server");
+    const { load } = await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.server.ts");
+    const { default: component } = await vite.ssrLoadModule(
+      "/src/routes/projects/[slug]/+page.svelte",
     );
-    assert.equal(
-      badges.buildBadgeMarkdown("https://ci.example.com", "secret-app", {
-        branch: "main",
-        token: "0123456789abcdef0123456789abcdef",
-      }),
-      "[![Build status](https://ci.example.com/badges/secret-app.svg" +
-        "?branch=main&token=0123456789abcdef0123456789abcdef)]" +
-        "(https://ci.example.com/projects/secret-app)",
-    );
+    const parent = {
+      project: { ...project, id: "" },
+      fuzzing: { unacknowledgedCrashes: [], targets: [] },
+    };
+    const data = { ...parent, ...(await load({ parent: async () => parent, url: new URL(page) })) };
+    const { body } = render(component, { props: { data } });
+    assert.ok(body.includes(`src="${hooks}/badges/demo.svg"`));
+    const target = "https://github.com/owner/repo/commits/release/v1";
+    assert.ok(body.includes(`[![Build status](${hooks}/badges/demo.svg)](${target})`));
+    const hidden = render(component, { props: { data: { ...data, badge: null } } });
+    assert.ok(hidden.body.includes("Recent runs"));
+    assert.doesNotMatch(hidden.body, /status-badge-heading|<img|Copy Markdown/);
+  });
+
+  it("hides public badges without a valid public origin even when REST is configured", () => {
+    for (const value of [
+      undefined,
+      "",
+      "ftp://host",
+      "https://user@host",
+      "https://a/b",
+      "https://a?token=x",
+      "https://a#link",
+      "https://a b",
+      "http://host:invalid",
+    ]) {
+      assert.equal(badges.projectBadge(project, page, value, rest), null);
+    }
+  });
+
+  it("requires both REST and a token for the private proxy", () => {
+    const secret = { ...project, visibility: /** @type {const} */ ("private"), badgeToken: "abc" };
+    assert.equal(badges.projectBadge(secret, page, hooks, undefined), null);
+    assert.equal(badges.projectBadge({ ...secret, badgeToken: null }, page, hooks, rest), null);
+    const src = "/badges/demo.svg?token=abc";
+    assert.deepEqual(badges.projectBadge(secret, page, hooks, rest), {
+      src,
+      markdown: `[![Build status](${page}${src})](${page}/projects/demo)`,
+    });
   });
 });
 

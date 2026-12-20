@@ -73,41 +73,46 @@
     </div>
   </SurfaceCard>
 
-  <SurfaceCard as="section" ariaLabelledby="status-badge-heading" class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 id="status-badge-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
-          Status badge
-        </h2>
-        <p class="mt-1 text-sm text-fg-secondary">
-          Live build status for <span class="font-mono">{data.project.defaultBranch}</span
-          >.{#if data.project.visibility === "private"}
-            Includes a scoped token for this private project.
-          {/if}
-        </p>
-      </div>
-      <img
-        src={data.badgePath}
-        alt={`Build status badge for ${slug}`}
-        class="h-5 w-auto rounded-xs"
-      />
-    </div>
-
-    <div class="space-y-2">
-      <div class="flex items-center justify-between gap-2">
-        <span class="font-mono text-xs text-fg-secondary">Markdown snippet</span>
-        <CopyButton
-          value={data.badgeMarkdown}
-          label="Copy Markdown"
-          statusMessage="Copied badge Markdown snippet"
-          class={copyButtonClass}
+  {#if data.badge}
+    <SurfaceCard as="section" ariaLabelledby="status-badge-heading" class="space-y-4">
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2
+            id="status-badge-heading"
+            class="text-lg font-semibold tracking-tight text-fg-primary"
+          >
+            Status badge
+          </h2>
+          <p class="mt-1 text-sm text-fg-secondary">
+            Live build status for <span class="font-mono">{data.project.defaultBranch}</span
+            >.{#if data.project.visibility === "private"}
+              Includes a scoped token for this private project.
+            {/if}
+          </p>
+        </div>
+        <img
+          src={data.badge.src}
+          alt={`Build status badge for ${slug}`}
+          class="h-5 w-auto rounded-xs"
         />
       </div>
-      <pre
-        class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
-               font-mono text-xs text-fg-primary"><code>{data.badgeMarkdown}</code></pre>
-    </div>
-  </SurfaceCard>
+
+      <div class="space-y-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-mono text-xs text-fg-secondary">Markdown snippet</span>
+          <CopyButton
+            value={data.badge.markdown}
+            label="Copy Markdown"
+            statusMessage="Copied badge Markdown snippet"
+            class={copyButtonClass}
+          />
+        </div>
+        <pre
+          class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3.5 py-3
+               font-mono text-xs text-fg-primary"><code>{data.badge.markdown}</code></pre>
+      </div>
+    </SurfaceCard>
+  {/if}
 
   <section aria-labelledby="recent-runs-heading" class="space-y-3">
     <h2 id="recent-runs-heading" class="text-lg font-semibold tracking-tight text-fg-primary">

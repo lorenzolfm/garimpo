@@ -100,11 +100,12 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
     assert_eq!(String::from_utf8_lossy(&response), "");
 }
 
-async fn upsert_badge_project(
+pub(super) async fn upsert_badge_project(
     grpc_url: &str,
     slug: &str,
     repo_id: i64,
     private: bool,
+    default_branch: &str,
 ) -> crate::proto::DomainProject {
     let mut projects =
         crate::proto::projects_service_client::ProjectsServiceClient::connect(grpc_url.to_owned())
@@ -122,7 +123,7 @@ async fn upsert_badge_project(
             github_repo: slug.to_owned(),
             github_repo_id: repo_id,
             installation_id: 42,
-            default_branch: "main".to_owned(),
+            default_branch: default_branch.to_owned(),
             visibility: Some(crate::proto::ProjectVisibilityChoice {
                 visibility: Some(visibility),
             }),
@@ -140,7 +141,7 @@ async fn upsert_badge_project(
         .unwrap()
 }
 
-async fn insert_run(
+pub(super) async fn insert_run(
     client: &tokio_postgres::Client,
     project_id: i64,
     public_id: &str,
@@ -178,7 +179,8 @@ async fn insert_run(
 #[tokio::test]
 async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = upsert_badge_project(&served.grpc_url, "public-demo", 91_001, false).await;
+    let project =
+        upsert_badge_project(&served.grpc_url, "public-demo", 91_001, false, "main").await;
     assert_eq!(project.badge_token, None);
 
     let missing_suffix =
@@ -265,7 +267,8 @@ async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs(
 #[tokio::test]
 async fn private_badge_requires_valid_scoped_token_and_hides_unauthorized_projects() {
     let served = crate::testing::Served::start().await.unwrap();
-    let project = upsert_badge_project(&served.grpc_url, "private-demo", 91_002, true).await;
+    let project =
+        upsert_badge_project(&served.grpc_url, "private-demo", 91_002, true, "main").await;
     let token = project.badge_token.expect("private project exposes scoped badge token");
     let db = served.look().await.unwrap();
     insert_run(
