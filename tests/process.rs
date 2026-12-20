@@ -52,6 +52,7 @@ const BYTES_MAX: usize = 65535;
 
 const LOG: (&str, &str) = ("RUST_LOG", "info");
 const VERSION: (&str, &str) = ("SERVICE_VERSION", "test");
+const COMMIT: (&str, &str) = ("GARIMPO_COMMIT", "fedcba9876543210fedcba9876543210fedcba98");
 const SENSITIVE: (&str, &str) =
     ("CIPHER_KEY_SENSITIVE", "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
 const REGULAR: (&str, &str) =
@@ -109,6 +110,7 @@ async fn serves_on_each_socket_until_sigterm() {
             BLIND_INDEX,
             LOG,
             VERSION,
+            COMMIT,
             DRAIN,
             MIGRATE_WAIT,
         ],
@@ -215,7 +217,7 @@ const DATABASE: &[(&str, &str)] = &[("DATABASE_URL", NO_DATABASE)];
 
 #[tokio::test]
 async fn a_wrong_setting_stops_the_boot_and_is_named() {
-    let refusals: [Refused; 27] = [
+    let refusals: [Refused; 29] = [
         Refused {
             name: "missing",
             base: Some(settings()),
@@ -353,6 +355,21 @@ async fn a_wrong_setting_stops_the_boot_and_is_named() {
             error: "MIGRATE_WAIT_SECONDS=0: at least 1, so that the lock can be waited for",
         },
         Refused {
+            name: "commit_missing",
+            base: Some(settings().replace(&format!("{}={}\n", COMMIT.0, COMMIT.1), "")),
+            over: None,
+            environment: DATABASE,
+            error: "GARIMPO_COMMIT: not set",
+        },
+        Refused {
+            name: "commit_malformed",
+            base: Some(settings().replace(COMMIT.1, "dirty")),
+            over: None,
+            environment: DATABASE,
+            error: "GARIMPO_COMMIT=dirty: a commit is 40 lowercase hex digits, or none for a \
+                    build of no commit",
+        },
+        Refused {
             name: "trusted_proxies_host_bits",
             base: Some(settings().replace("TRUSTED_PROXIES=none", "TRUSTED_PROXIES=10.0.0.1/8")),
             over: None,
@@ -453,7 +470,7 @@ fn sockets() -> String {
 }
 
 fn others() -> String {
-    [SENSITIVE, REGULAR, TOTP, ADMIN_LOG, BLIND_INDEX, LOG, VERSION, DRAIN, MIGRATE_WAIT]
+    [SENSITIVE, REGULAR, TOTP, ADMIN_LOG, BLIND_INDEX, LOG, VERSION, COMMIT, DRAIN, MIGRATE_WAIT]
         .map(|(key, value)| format!("{key}={value}\n"))
         .concat()
 }
@@ -593,6 +610,7 @@ async fn a_socket_that_cant_be_bound_stops_the_boot_and_is_logged() {
             BLIND_INDEX,
             LOG,
             VERSION,
+            COMMIT,
             DRAIN,
             MIGRATE_WAIT,
             ("OTEL_EXPORTER_OTLP_ENDPOINT", endpoint.as_str()),

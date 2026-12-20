@@ -6,6 +6,7 @@ pub const RUNS_PER_HOUR_DEFAULT: std::num::NonZeroU16 = std::num::NonZeroU16::ne
 pub struct WriteSettings {
     pub runs_per_hour: std::num::NonZeroU16,
     pub trigger: Option<TriggerSettings>,
+    pub commit: crate::admin_logs::RunningCommit,
 }
 
 #[derive(Clone)]
@@ -741,6 +742,7 @@ pub async fn execute_write(
     };
 
     let limit = settings.runs_per_hour;
+    let commit = settings.commit.commit();
     let token_id = token.id;
     let conflict_unit = prepared.as_ref().ok().and_then(Prepared::conflict_capacity_unit);
     let write_body = std::sync::Arc::clone(&body);
@@ -752,7 +754,7 @@ pub async fn execute_write(
                     admin_session_id: None,
                     method: tool.method(),
                     body: Some(&write_body),
-                    commit: crate::admin_logs::COMMIT,
+                    commit,
                     trace_id: None,
                 },
             )
@@ -841,7 +843,7 @@ pub async fn execute_write(
                         admin_session_id: None,
                         method: tool.method(),
                         body: Some(&body),
-                        commit: crate::admin_logs::COMMIT,
+                        commit,
                         trace_id: None,
                     },
                 )

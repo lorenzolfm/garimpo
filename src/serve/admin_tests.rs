@@ -986,6 +986,23 @@ async fn a_log_holds_the_trace_id_of_its_request() {
 }
 
 #[tokio::test]
+async fn a_log_names_the_commit_that_the_server_runs() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut client = client(&served.admin_url).await;
+
+    let request = tonic::Request::new(crate::proto::admin::WhoAmIRequest {});
+    let Err(refused) = client.who_am_i(request).await else {
+        panic!("answered with no token");
+    };
+
+    assert_eq!(refused.code(), tonic::Code::Unauthenticated);
+    let look = served.look().await.unwrap();
+    let rows = look.query("SELECT commit::text FROM admin_logs", &[]).await;
+    let commits: Vec<Option<String>> = rows.unwrap().iter().map(|row| row.get(0)).collect();
+    assert_eq!(commits, [Some(crate::testing::COMMIT.to_owned())]);
+}
+
+#[tokio::test]
 async fn a_request_whose_client_gives_up_is_still_answered_in_its_log() {
     let served = crate::testing::Served::start().await.unwrap();
     let mut client = client(&served.admin_url).await;

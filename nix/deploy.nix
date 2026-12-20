@@ -3,6 +3,8 @@
   root,
   revision,
   images,
+  batchImages,
+  ci,
 }:
 let
   inherit (pkgs) lib;
@@ -27,6 +29,16 @@ let
     ANALYST_INPUTS = inputsOf "analyst" "nix/analyst-image.nix";
   };
   migrationsOnlyGrow = import ./migrations-only-grow.nix { inherit pkgs; };
+
+  scripts = lib.mapAttrs (_: script: builtins.readFile ./push-images.sh + script) {
+    deploy = builtins.readFile ./deploy.sh;
+    publish-batch-images = builtins.readFile ./publish-batch-images.sh;
+  };
+  pushes = name: images: {
+    REVISION = revision;
+    IMAGES = pkgs.linkFarm name images;
+    ROOTS = "/nix/var/nix/gcroots/deploy";
+  };
 in
 {
   deploy = pkgs.writeShellApplication {
@@ -40,14 +52,30 @@ in
       pkgs.skopeo
       migrationsOnlyGrow
     ];
-    runtimeEnv = inputs // {
-      REVISION = revision;
-      IMAGES = pkgs.linkFarm "garimpo-images" images;
-    };
-    text = builtins.readFile ./deploy.sh;
+    runtimeEnv = inputs // pushes "garimpo-images" images;
+    text = scripts.deploy;
+  };
+
+  publishBatchImages = pkgs.writeShellApplication {
+    name = "publish-batch-images";
+    runtimeInputs = [
+      pkgs.coreutils
+      pkgs.git
+      pkgs.skopeo
+    ];
+    runtimeEnv = pushes "garimpo-batch-images" batchImages;
+    text = scripts.publish-batch-images;
   };
 
   check = import ./deploy-check.nix {
-    inherit pkgs inputs migrationsOnlyGrow;
+    inherit
+      pkgs
+      inputs
+      migrationsOnlyGrow
+      scripts
+      ci
+      ;
+    images = lib.attrNames images;
+    batchImages = lib.attrNames batchImages;
   };
 }

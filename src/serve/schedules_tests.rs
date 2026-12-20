@@ -319,7 +319,7 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
     let look = served.look().await.unwrap();
     let audit_rows = look
         .query(
-            "SELECT l.method::text, l.admin_session_id IS NOT NULL, a.code, l.body
+            "SELECT l.method::text, l.admin_session_id IS NOT NULL, a.code, l.body, l.commit::text
              FROM admin_logs l
              JOIN admin_log_answers a ON a.admin_log_id = l.id
              WHERE l.method::text LIKE '/garimpo.v1.SchedulesService/%'
@@ -329,6 +329,9 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
         .await
         .unwrap();
     assert_eq!(audit_rows.len(), 6);
+    for row in &audit_rows {
+        assert_eq!(row.get::<_, Option<&str>>(4), Some(crate::testing::COMMIT));
+    }
     assert_eq!(audit_rows[0].get::<_, String>(0), "/garimpo.v1.SchedulesService/CreateSchedule");
     assert!(!audit_rows[0].get::<_, bool>(1));
     assert_eq!(audit_rows[0].get::<_, i16>(2), 16);

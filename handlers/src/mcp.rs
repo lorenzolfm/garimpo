@@ -68,6 +68,7 @@ impl McpState {
             writes: features::mcp::WriteSettings {
                 runs_per_hour: features::mcp::RUNS_PER_HOUR_DEFAULT,
                 trigger: None,
+                commit: features::admin_logs::RunningCommit::NONE,
             },
             signals: None,
             rate_limiter: std::sync::Arc::new(crate::mcp::rate_limit::RateLimiter::new(

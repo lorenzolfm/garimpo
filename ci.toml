@@ -11,6 +11,7 @@ extra_outputs = [
   "packages.{system}.garimpo-worker",
   "packages.{system}.image",
   "packages.{system}.mutantsImage",
+  "packages.{system}.publishBatchImages",
   "packages.{system}.runnerEntrypoint",
   "packages.{system}.serviceClosures",
   "packages.{system}.web",
@@ -34,6 +35,14 @@ command = [
 ]
 
 [[steps]]
+name = "rust-builds-ignore-commit"
+arch = "x86_64-linux"
+command = [
+  "nix", "build", "--no-update-lock-file", "--no-link", "--print-build-logs",
+  ".#lib.rustBuildsIgnoreCommit.x86_64-linux",
+]
+
+[[steps]]
 name = "deploy"
 when.event = ["push"]
 when.branch = ["main"]
@@ -43,6 +52,7 @@ needs = [
   "deny",
   "npm-audit",
   "lint",
+  "rust-builds-ignore-commit",
   "actionlint",
   "analystImage",
   "clippy",
@@ -86,6 +96,7 @@ needs = [
   "packages.x86_64-linux.garimpo-worker",
   "packages.x86_64-linux.image",
   "packages.x86_64-linux.mutantsImage",
+  "packages.x86_64-linux.publishBatchImages",
   "packages.x86_64-linux.runnerEntrypoint",
   "packages.x86_64-linux.serviceClosures",
   "packages.x86_64-linux.web",
@@ -94,3 +105,67 @@ needs = [
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
 command = ["nix", "run", "--no-update-lock-file", "--cores", "1", ".#deploy"]
+
+[[steps]]
+name = "publish-batch-images"
+when.event = ["schedule", "workflow_dispatch"]
+when.branch = ["main"]
+arch = "x86_64-linux"
+timeout_secs = 3600
+needs = [
+  "deny",
+  "npm-audit",
+  "lint",
+  "rust-builds-ignore-commit",
+  "actionlint",
+  "analystImage",
+  "clippy",
+  "darwinModule",
+  "deployScript",
+  "devShell",
+  "fmtNix",
+  "fmtProto",
+  "fmtRust",
+  "formatter",
+  "fuzzImage",
+  "installGitHooks",
+  "lineWidth",
+  "migrations",
+  "mutantsImage",
+  "nixosModule",
+  "preCommitHook",
+  "runnerEntrypoint",
+  "selectExpressionsAreOneValue",
+  "shared-ci-actionlint",
+  "shared-ci-checked-image-valid",
+  "shared-ci-fmtNix",
+  "shared-ci-nix-ci-publish-cli",
+  "shared-ci-nix-ci-run-cli",
+  "shared-ci-vulnix-whitelist-valid",
+  "shellcheck",
+  "test",
+  "testOnlyQueries",
+  "testPostgres",
+  "vulnixWhitelist",
+  "webCheck",
+  "workerDeploy",
+  "workerImage",
+  "packages.x86_64-linux.analystImage",
+  "packages.x86_64-linux.default",
+  "packages.x86_64-linux.deploy",
+  "packages.x86_64-linux.dev",
+  "packages.x86_64-linux.fuzzImage",
+  "packages.x86_64-linux.garimpo",
+  "packages.x86_64-linux.garimpo-analyst",
+  "packages.x86_64-linux.garimpo-worker",
+  "packages.x86_64-linux.image",
+  "packages.x86_64-linux.mutantsImage",
+  "packages.x86_64-linux.publishBatchImages",
+  "packages.x86_64-linux.runnerEntrypoint",
+  "packages.x86_64-linux.serviceClosures",
+  "packages.x86_64-linux.web",
+  "packages.x86_64-linux.webImage",
+  "packages.x86_64-linux.workerImage",
+]
+secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]
+command = ["nix", "run", "--no-update-lock-file", "--cores", "1", ".#publishBatchImages"]

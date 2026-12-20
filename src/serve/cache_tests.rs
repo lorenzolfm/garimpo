@@ -444,6 +444,7 @@ impl CacheGrpcHarness {
             database: pool,
             cipher,
             indexes,
+            commit: features::admin_logs::RunningCommit::NONE,
             run_watch,
             job_logs_watch,
             clone_token_minter: None,
