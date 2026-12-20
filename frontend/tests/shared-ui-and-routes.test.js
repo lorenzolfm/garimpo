@@ -45,11 +45,17 @@ after(async () => {
 });
 
 describe("runs formatting", () => {
-  it("formats timestamps deterministically in UTC matching formatTimestamp", () => {
-    const iso = "2026-12-13T18:40:00.000Z";
-    assert.equal(runs.formatTime(iso), "2026-12-13 18:40:00 UTC");
-    assert.equal(runs.formatTime(iso), format.formatTimestamp(iso));
-    assert.equal(runs.formatTime(null), "—");
+  it("shows the offset in effect at each instant, including across midnight and DST", () => {
+    const iso = "2026-12-20T22:05:15Z";
+    assert.equal(format.formatTimestamp(iso, "America/Sao_Paulo"), "2026-12-20 19:05:15 GMT-3");
+    assert.equal(format.formatTimestamp(iso, "Asia/Tokyo"), "2026-12-21 07:05:15 GMT+9");
+    const ny = "America/New_York";
+    assert.equal(format.formatTimestamp("2026-03-08T05:00:00Z", ny), "2026-03-08 00:00:00 GMT-5");
+    assert.equal(format.formatTimestamp("2026-03-08T06:59:59Z", ny), "2026-03-08 01:59:59 GMT-5");
+    assert.equal(format.formatTimestamp("2026-03-08T07:00:00Z", ny), "2026-03-08 03:00:00 GMT-4");
+    assert.equal(format.formatTimestamp("2026-11-01T05:30:00Z", ny), "2026-11-01 01:30:00 GMT-4");
+    assert.equal(format.formatTimestamp("2026-11-01T06:30:00Z", ny), "2026-11-01 01:30:00 GMT-5");
+    assert.equal(format.utcTitle("2026-03-08T07:00:00.123Z"), "2026-03-08 07:00:00.123 UTC");
   });
 
   it("formats durations using the shared unpadded formatDuration helper", () => {
@@ -98,6 +104,9 @@ describe("accessible table headers and UTC timestamps", () => {
     }
   }
 
+  const utc = "2026-12-13 18:40:00 UTC";
+  const time = `<time datetime="2026-12-13T18:40:00.000Z" title="${utc}">${utc}</time>`;
+
   it("renders scope='col' headers and UTC timestamps on /runs", () => {
     const { body } = render(runsPage, {
       props: {
@@ -128,7 +137,7 @@ describe("accessible table headers and UTC timestamps", () => {
       },
     });
     assertAllThHaveScopeCol(body);
-    assert.match(body, /2026-12-13 18:40:00 UTC/);
+    assert.ok(body.includes(time));
     assert.match(body, /1m 5s/);
   });
 
@@ -206,7 +215,7 @@ describe("accessible table headers and UTC timestamps", () => {
     });
     assertAllThHaveScopeCol(body);
     assert.doesNotMatch(body, /aria-label="Admin sections"/);
-    assert.match(body, /2026-12-13 18:40:00 UTC/);
+    assert.ok(body.includes(time));
     assert.match(body, /2026-12-01 14:22:10 UTC/);
   });
 

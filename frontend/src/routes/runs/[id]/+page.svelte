@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
@@ -38,7 +39,6 @@
   import {
     buildRunsUrl,
     formatDuration,
-    formatTime,
     formatWorkerLabel,
     isRerunnableJob,
     isTerminalRun,
@@ -858,7 +858,7 @@
         · {runPriorityLabel(run)}{/if}
     </span>
     <span class="mt-1 block font-mono text-xs text-fg-muted">
-      created {formatTime(run.createdAt)} · wait {formatDuration(
+      created <Timestamp iso={run.createdAt} /> · wait {formatDuration(
         run.createdAt,
         run.startedAt ?? run.finishedAt,
         now,
@@ -900,7 +900,7 @@
           acknowledge_crash: "crash acknowledged",
         }[action.tool] ?? action.tool}
       <span class="mt-1 block font-mono text-xs text-fg-muted">
-        {label} by mcp:{action.name} · {formatTime(action.at)}
+        {label} by mcp:{action.name} · <Timestamp iso={action.at} />
       </span>
     {/each}
     {#if data.project?.mode === "shadow"}

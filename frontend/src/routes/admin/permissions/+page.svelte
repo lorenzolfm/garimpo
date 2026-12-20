@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { invalidateAll } from "$app/navigation";
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
   import StepUpModal, {
@@ -18,7 +19,7 @@
     type DataTableColumns,
     type SegmentedToggleOption,
   } from "$lib/components/ui";
-  import { formatTimestamp, shortId } from "$lib/format";
+  import { shortId } from "$lib/format";
   import { permissionLabel } from "$lib/labels";
   import {
     LIST_PERMISSIONS_METHOD,
@@ -46,7 +47,7 @@
 
   type PendingGrantExpiry =
     | { kind: "never" }
-    | { kind: "preset"; preset: RelativeExpiryPreset }
+    | { kind: "preset"; preset: RelativeExpiryPreset; expiresAtIso: string }
     | { kind: "custom"; expiresAtIso: string };
 
   type PendingAction =
@@ -55,7 +56,6 @@
         publicId: string;
         method: PermissionedAdminMethod;
         expiry: PendingGrantExpiry;
-        expiryLabel: string;
       }
     | {
         kind: "revoke";
@@ -79,7 +79,7 @@
     { value: "custom", label: "Custom", title: "Custom date" },
   ];
 
-  const PRESET_MS: Record<Exclude<ExpiryPreset, "never" | "custom">, number> = {
+  const PRESET_MS: Record<RelativeExpiryPreset, number> = {
     "24h": 24 * 60 * 60 * 1_000,
     "7d": 7 * 24 * 60 * 60 * 1_000,
     "30d": 30 * 24 * 60 * 60 * 1_000,
@@ -127,56 +127,35 @@
     return parsed.toISOString();
   }
 
-  const expiryPreview = $derived.by(() => {
-    if (expiryPreset === "never") {
-      return {
-        valid: true as const,
-        helper: "No automatic expiration (manual revoke required)",
-        summary: "Never (no expiry)",
-        iso: null as string | null,
-      };
-    }
+  const expiryPreview = $derived.by((): PendingGrantExpiry | { kind: "invalid"; error: string } => {
+    if (expiryPreset === "never") return { kind: "never" };
     if (expiryPreset === "custom") {
       const iso = computeCustomIso(customExpiryLocal);
       if (!iso) {
         return {
-          valid: false as const,
-          helper: "Select a custom date and time (max 365 days ahead).",
-          summary: "",
-          iso: null as string | null,
+          kind: "invalid",
+          error: "Select a custom date and time (max 365 days ahead).",
         };
       }
       const checked = validatePermissionExpiry({ kind: "expires_at", expiresAt: iso }, nowTick);
-      if (!checked.ok) {
-        return {
-          valid: false as const,
-          helper: checked.error,
-          summary: "",
-          iso: null as string | null,
-        };
-      }
-      const formatted = formatTimestamp(iso);
-      return {
-        valid: true as const,
-        helper: `Expires ${formatted} (max 365 days)`,
-        summary: formatted,
-        iso,
-      };
+      return checked.ok
+        ? { kind: "custom", expiresAtIso: iso }
+        : { kind: "invalid", error: checked.error };
     }
-    const iso = new Date(nowTick + PRESET_MS[expiryPreset]).toISOString();
-    const formatted = formatTimestamp(iso);
     return {
-      valid: true as const,
-      helper: `Expires ${formatted} (max 365 days)`,
-      summary: `${expiryPreset} (${formatted})`,
-      iso,
+      kind: "preset",
+      preset: expiryPreset,
+      expiresAtIso: new Date(nowTick + PRESET_MS[expiryPreset]).toISOString(),
     };
   });
 
   const targetValid = $derived(data.targetValid ?? isValidAdminPublicId(data.targetPublicId));
   const targetNotFound = $derived(data.permissions.status === "not_found");
   const canOpenGrantModal = $derived(
-    targetValid && !targetNotFound && expiryPreview.valid && stepUpResolution.kind === "ready",
+    targetValid &&
+      !targetNotFound &&
+      expiryPreview.kind !== "invalid" &&
+      stepUpResolution.kind === "ready",
   );
 
   const modalSummary = $derived.by((): StepUpSummaryItem[] => {
@@ -187,7 +166,14 @@
       return [
         { label: "Target Admin", value: pendingAction.publicId, mono: true },
         { label: "Permission", value: permissionLabel(pendingAction.method) },
-        { label: "Expiry", value: pendingAction.expiryLabel },
+        pendingAction.expiry.kind === "never"
+          ? { label: "Expiry", value: "Never (no expiry)" }
+          : {
+              label: "Expiry",
+              timestamp: pendingAction.expiry.expiresAtIso,
+              value:
+                pendingAction.expiry.kind === "preset" ? pendingAction.expiry.preset : undefined,
+            },
       ];
     }
     return [
@@ -196,47 +182,18 @@
     ];
   });
 
-  function resolvePendingGrantExpiry(
-    nowMs: number,
-  ): { expiry: PendingGrantExpiry; label: string } | null {
-    if (expiryPreset === "never") {
-      return { expiry: { kind: "never" }, label: "Never (no expiry)" };
-    }
-    if (expiryPreset === "custom") {
-      const iso = computeCustomIso(customExpiryLocal);
-      if (!iso) {
-        return null;
-      }
-      const checked = validatePermissionExpiry({ kind: "expires_at", expiresAt: iso }, nowMs);
-      if (!checked.ok) {
-        return null;
-      }
-      return { expiry: { kind: "custom", expiresAtIso: iso }, label: formatTimestamp(iso) };
-    }
-    const iso = new Date(nowMs + PRESET_MS[expiryPreset]).toISOString();
-    return {
-      expiry: { kind: "preset", preset: expiryPreset },
-      label: `${expiryPreset} (${formatTimestamp(iso)})`,
-    };
-  }
-
   function openGrantModal() {
     if (!targetValid || targetNotFound || stepUpResolution.kind !== "ready") {
       return;
     }
-    const now = Date.now();
-    nowTick = now;
-    const resolved = resolvePendingGrantExpiry(now);
-    if (!resolved) {
-      return;
-    }
+    nowTick = Date.now();
+    if (expiryPreview.kind === "invalid") return;
     statusMessage = null;
     pendingAction = {
       kind: "grant",
       publicId: data.targetPublicId,
       method: selectedMethod,
-      expiry: resolved.expiry,
-      expiryLabel: resolved.label,
+      expiry: expiryPreview,
     };
   }
 
@@ -256,11 +213,7 @@
     if (expiry.kind === "never") {
       return { kind: "never" };
     }
-    if (expiry.kind === "custom") {
-      return { kind: "expires_at", expiresAt: expiry.expiresAtIso };
-    }
-    const expiresAt = new Date(Date.now() + PRESET_MS[expiry.preset]).toISOString();
-    return { kind: "expires_at", expiresAt };
+    return { kind: "expires_at", expiresAt: expiry.expiresAtIso };
   }
 
   async function postPermissionAction(url: string, payload: Record<string, unknown>) {
@@ -425,13 +378,6 @@
         class="lg:col-span-8"
       >
         {#each data.permissions.items as perm, idx (`${idx}:${perm.method}`)}
-          {@const grantedFormatted = formatTimestamp(perm.grantedAt)}
-          {@const [grantedDate, grantedTime] = grantedFormatted.includes(" ")
-            ? [
-                grantedFormatted.slice(0, grantedFormatted.indexOf(" ")),
-                grantedFormatted.slice(grantedFormatted.indexOf(" ") + 1),
-              ]
-            : [grantedFormatted, ""]}
           <tr class="transition-colors hover:bg-surface-subtle">
             <td class="px-4 py-3">
               <div
@@ -455,11 +401,8 @@
               {/if}
             </td>
             <td class="whitespace-nowrap px-4 py-3 font-mono text-xs text-fg-secondary">
-              <div>{grantedDate}</div>
-              {#if grantedTime}
-                <div class="text-[11px] text-fg-muted">{grantedTime}</div>
-              {/if}
-            </td>
+              <Timestamp iso={perm.grantedAt} /></td
+            >
             <td class="px-4 py-3 text-xs text-fg-secondary">
               {#if perm.status.kind === "revoked"}
                 <div title={perm.status.by}>
@@ -468,7 +411,7 @@
                 </div>
                 {#if perm.status.at}
                   <div class="font-mono text-[11px] text-fg-muted">
-                    {formatTimestamp(perm.status.at)}
+                    <Timestamp iso={perm.status.at} />
                   </div>
                 {/if}
               {:else if perm.granter.kind === "at_creation"}
@@ -481,7 +424,7 @@
                 <div class="font-mono text-[11px] text-fg-muted">
                   {#if perm.granter.expiresAt}
                     {perm.status.kind === "expired" ? "expired" : "expires"}
-                    {formatTimestamp(perm.granter.expiresAt)}
+                    <Timestamp iso={perm.granter.expiresAt} />
                   {:else}
                     no expiry
                   {/if}
@@ -595,11 +538,17 @@
         {/if}
 
         <p
-          class={expiryPreview.valid
+          class={expiryPreview.kind !== "invalid"
             ? "font-mono text-[11px] text-fg-muted"
             : "text-xs text-status-error-text"}
         >
-          {expiryPreview.helper}
+          {#if expiryPreview.kind === "never"}
+            No automatic expiration (manual revoke required)
+          {:else if expiryPreview.kind === "invalid"}
+            {expiryPreview.error}
+          {:else}
+            Expires <Timestamp iso={expiryPreview.expiresAtIso} /> (max 365 days)
+          {/if}
         </p>
       </div>
 

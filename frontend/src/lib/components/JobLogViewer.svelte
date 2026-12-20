@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { viewerZone } from "$lib/viewer-zone";
+  import { utcTitle } from "$lib/format";
   import { tick, untrack } from "svelte";
   import { ansiStyleClass, ansiStyleToCss, DEFAULT_ANSI_STYLE, type StyledRun } from "$lib/ansi";
   import { Button, TextInput } from "$lib/components/ui";
@@ -516,7 +518,7 @@
   function lineLabel(line: LogLine): string {
     const label = `Line ${line.number} of ${job.name}`;
     return showTimes && line.receivedAt
-      ? `${label}, ${logTimeLabel(line.receivedAt, job.startedAt)}`
+      ? `${label}, ${logTimeLabel(line.receivedAt, job.startedAt, $viewerZone)}`
       : label;
   }
 
@@ -681,9 +683,9 @@
   {#if showTimes && line.receivedAt}
     <time
       datetime={line.receivedAt}
-      title={line.receivedAt}
-      class="mr-3 inline-block min-w-[25ch] text-left text-fg-muted whitespace-nowrap"
-      >{logTimeLabel(line.receivedAt, job.startedAt)}</time
+      title={utcTitle(line.receivedAt)}
+      class="mr-3 inline-block min-w-[32ch] text-left text-fg-muted whitespace-nowrap"
+      >{logTimeLabel(line.receivedAt, job.startedAt, $viewerZone)}</time
     >
   {/if}
 {/snippet}

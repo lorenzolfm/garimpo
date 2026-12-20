@@ -1,8 +1,9 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { AlertBanner, CopyButton, DataTable, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
-  import { formatTime, shortSha, stateTone } from "$lib/runs";
+  import { shortSha, stateTone } from "$lib/runs";
   import type { PageData } from "./$types";
 
   let { data }: { data: PageData } = $props();
@@ -152,7 +153,7 @@
               {runTriggerLabel(run.trigger)} · {run.actor}
             </td>
             <td class="px-4 py-2.5 text-right font-mono text-xs text-fg-muted">
-              {formatTime(run.createdAt)}
+              <Timestamp iso={run.createdAt} />
             </td>
           </tr>
         {/each}

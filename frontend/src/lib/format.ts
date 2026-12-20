@@ -22,18 +22,43 @@ export function formatDuration(seconds: number | null): string {
   return parts.join(" ");
 }
 
-export function formatTimestamp(iso: string | null): string {
-  if (!iso) {
-    return "—";
-  }
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+export function formatTimestamp(iso: string, zone: string, style: "full" | "log" = "full"): string {
   const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) {
-    return iso;
+  if (!Number.isFinite(date.getTime())) return "—";
+
+  let formatter = formatters.get(zone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone: zone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+      timeZoneName: "shortOffset",
+    });
+    formatters.set(zone, formatter);
   }
-  return date
+  const { year, month, day, hour, minute, second, timeZoneName } = Object.fromEntries(
+    formatter.formatToParts(date).map(({ type, value }) => [type, value]),
+  );
+  const suffix = zone === "UTC" ? "UTC" : timeZoneName;
+  const clock = `${hour}:${minute}:${second}`;
+  if (style === "log") {
+    return `${clock}.${date.getMilliseconds().toString().padStart(3, "0")} ${suffix}`;
+  }
+  return `${year}-${month}-${day} ${clock} ${suffix}`;
+}
+
+export function utcTitle(iso: string): string {
+  return new Date(iso)
     .toISOString()
     .replace("T", " ")
-    .replace(/\.\d+Z$/, " UTC");
+    .replace(/(?:\.000)?Z$/, " UTC");
 }
 
 export function shortId(id: string): string {

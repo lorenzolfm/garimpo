@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
   import {
@@ -12,7 +13,6 @@
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
-  import { formatTimestamp } from "$lib/format";
   import {
     MUTE_REASON_MAX_LENGTH,
     SENTINEL_SEVERITIES,
@@ -233,7 +233,7 @@
                 </p>
               {/if}
             </td>
-            <td class="px-4 py-3 text-fg-secondary">{formatTimestamp(finding.lastSeen)}</td>
+            <td class="px-4 py-3 text-fg-secondary"><Timestamp iso={finding.lastSeen} /></td>
             <td class="px-4 py-3">
               {#if finding.issue}
                 <a class={link} href={finding.issue.href}>{finding.issue.label}</a>
