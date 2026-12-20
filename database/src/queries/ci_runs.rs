@@ -1679,6 +1679,7 @@ async fn apply_cancellation(
     )
     .set((
         crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+        crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::finished_at.eq(Some(now.get())),
         summary.map(|summary| crate::schema::jobs::summary_markdown.eq(Some(summary))),
@@ -2021,7 +2022,10 @@ type JobQueuedAt = crate::queries::sql_functions::job_queued_at<
     crate::schema::jobs::attempt,
     crate::schema::jobs::github_check_run_id,
     crate::schema::jobs::created_at,
-    crate::schema::jobs::updated_at,
+    crate::queries::sql_functions::greatest_with_optional_timestamp<
+        crate::schema::jobs::updated_at,
+        crate::schema::jobs::retry_at,
+    >,
 >;
 
 fn job_queued_at() -> JobQueuedAt {
@@ -2032,7 +2036,10 @@ fn job_queued_at() -> JobQueuedAt {
         crate::schema::jobs::attempt,
         crate::schema::jobs::github_check_run_id,
         crate::schema::jobs::created_at,
-        crate::schema::jobs::updated_at,
+        crate::queries::sql_functions::greatest_with_optional_timestamp(
+            crate::schema::jobs::updated_at,
+            crate::schema::jobs::retry_at,
+        ),
     )
 }
 
@@ -2435,6 +2442,7 @@ async fn skip_replaced_step(
     )
     .set((
         crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+        crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::condition_skipped.eq(Some(crate::types::Tautology)),
         crate::schema::jobs::replaced_by_run_id.eq(Some(replacement)),
         crate::schema::jobs::finished_at.eq(Some(now.get())),
@@ -4113,6 +4121,7 @@ pub async fn refuse_steps_without_secrets(
             )
             .set((
                 crate::schema::jobs::state.eq(crate::types::JobState::Failed),
+                crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::summary_markdown.eq(Some(&summary)),
                 crate::schema::jobs::finished_at.eq(Some(now.get())),
                 crate::schema::jobs::updated_at.eq(now),
@@ -4958,6 +4967,7 @@ async fn reconcile_run_state_locked(
         )
         .set((
             crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+            crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
             crate::schema::jobs::condition_skipped.eq(skipped),
             crate::schema::jobs::finished_at.eq(Some(now.get())),
             crate::schema::jobs::updated_at.eq(now),

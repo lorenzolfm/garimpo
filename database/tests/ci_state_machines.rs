@@ -6940,6 +6940,7 @@ async fn delayed_retries_release_capacity_and_stop_on_success_or_exhaustion()
     setup.advance(std::time::Duration::from_secs(1));
     let second = lease_and_start_job(pool, worker.id, ttl).await?;
     assert_eq!(second.job.id, first.job.id);
+    assert_eq!(second.queued_at, *setup.clock.lock().unwrap());
     assert_eq!(*second.job.attempt, 2);
     append(second.lease_id, "passed").await?;
     let success = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
@@ -6976,6 +6977,7 @@ async fn delayed_retries_release_capacity_and_stop_on_success_or_exhaustion()
     assert!(next_lease(pool, worker.id).await?.is_none());
     setup.advance(std::time::Duration::from_secs(1));
     let last = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(last.queued_at, *setup.clock.lock().unwrap());
     assert_eq!(*last.job.attempt, 3);
     assert!(matches!(
         finish_step(pool, worker.id, &last, failed_step()).await?,
@@ -6984,6 +6986,43 @@ async fn delayed_retries_release_capacity_and_stop_on_success_or_exhaustion()
     let failed = read_run(pool, broken.run.id).await?;
     assert_eq!(failed.run.lifecycle.state(), database::types::RunState::Failed);
     assert!(next_lease(pool, worker.id).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn delayed_retries_wait_after_timeouts_but_not_infrastructure_failures()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "retry", vec!["nix".to_owned()], 1).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let run = create_run_with_jobs(
+        pool,
+        project.id,
+        1,
+        vec![ci_step("slow", vec![], 4, serde_json::json!({"retries":3}))?],
+    )
+    .await?;
+    let timeout = database::queries::ci_runs::JobCompletion::TimedOut { summary_markdown: None };
+    let infrastructure =
+        database::queries::ci_runs::JobCompletion::InfraFailed { summary_markdown: None };
+    for (outcome, wait_seconds) in [(timeout.clone(), 60), (infrastructure, 0), (timeout, 300)] {
+        let lease = lease_and_start_job(pool, worker.id, ttl).await?;
+        assert_eq!(lease.run.id, run.run.id);
+        assert!(matches!(
+            finish_step(pool, worker.id, &lease, outcome).await?,
+            database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }
+        ));
+        if wait_seconds > 0 {
+            setup.advance(std::time::Duration::from_secs(wait_seconds - 1));
+            assert!(next_lease(pool, worker.id).await?.is_none());
+            setup.advance(std::time::Duration::from_secs(1));
+        }
+    }
+    let last = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(*last.job.attempt, 4);
+    assert_eq!(last.queued_at, *setup.clock.lock().unwrap());
     Ok(())
 }
 
