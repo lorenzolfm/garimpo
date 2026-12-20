@@ -5,6 +5,10 @@
   system,
   checks,
   packages,
+  services,
+  deployImages,
+  batchImages,
+  dev,
 }:
 let
   stepNamed =
@@ -16,9 +20,33 @@ let
   publish = stepNamed "publish-batch-images";
   otherSteps = lib.filter (step: step.name != deploy.name && step.name != publish.name) ci.steps;
 
-  packageOutputs = map (name: "packages.${system}.${name}") (lib.attrNames packages);
+  outputs = lib.mapAttrs' (name: lib.nameValuePair "packages.${system}.${name}") packages;
   built = map (lib.replaceStrings [ "{system}" ] [ system ]) ci.nix.extra_outputs;
-  gates = lib.attrNames checks ++ packageOutputs ++ map (step: step.name) otherSteps;
+  gates = lib.attrNames checks ++ built ++ map (step: step.name) otherSteps;
+  paths = map (drv: drv.drvPath);
+  jobs = paths (lib.attrValues checks ++ map (name: outputs.${name}) built);
+  unknown = lib.subtractLists (lib.attrNames outputs) built;
+  batch = paths (
+    [ packages.publishBatchImages ]
+    ++ packages.publishBatchImages.batchChecks
+    ++ lib.attrValues batchImages
+  );
+  covered = paths (services ++ lib.attrValues deployImages ++ [ dev ]) ++ batch;
+  missing = lib.filterAttrs (_: drv: !(lib.elem drv.drvPath (covered ++ jobs))) packages;
+  required = paths [
+    packages.deploy
+    packages.serviceClosures
+    packages.runnerEntrypoint
+  ];
+
+  distinct = lib.assertMsg (lib.allUnique jobs) "ci.toml: two jobs build the same derivation";
+  noRedundant = lib.assertMsg (
+    lib.intersectLists covered jobs == [ ]
+  ) "ci.toml: a job builds a package covered by another gate or reserved for batch publication";
+  complete = lib.assertMsg (missing == { } && lib.subtractLists jobs required == [ ]) (
+    "ci.toml: missing deploy, serviceClosures, runnerEntrypoint or package builds: "
+    + lib.concatStringsSep ", " (lib.attrNames missing)
+  );
 
   same =
     list: listed: expected:
@@ -88,6 +116,9 @@ noneMayFail
 && neverOnAPush
 && registryOnly
 && scheduled
-&& same "nix.extra_outputs" built packageOutputs
+&& lib.assertMsg (unknown == [ ]) "ci.toml: unknown outputs: ${lib.concatStringsSep ", " unknown}"
+&& distinct
+&& noRedundant
+&& complete
 && same "the deploy step's needs" deploy.needs gates
 && same "the publish-batch-images step's needs" publish.needs gates
