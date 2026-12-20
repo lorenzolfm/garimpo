@@ -8,6 +8,8 @@ let vite;
 let render;
 /** @type {typeof import("../src/lib/mutants")} */
 let mutantsLib;
+/** @type {typeof import("../src/lib/proto/garimpo/v1/runs")} */
+let runsProto;
 /** @type {typeof import("../src/lib/server/insights")} */
 let insightsServer;
 /** @type {import("svelte").Component<any>} */
@@ -25,6 +27,9 @@ before(async () => {
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   mutantsLib = /** @type {typeof mutantsLib} */ (await vite.ssrLoadModule("/src/lib/mutants.ts"));
+  runsProto = /** @type {typeof runsProto} */ (
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts")
+  );
   insightsServer = /** @type {typeof insightsServer} */ (
     await vite.ssrLoadModule("/src/lib/server/insights.ts")
   );
@@ -197,6 +202,44 @@ function sampleReportView() {
     },
   };
 }
+
+describe("priorityTierName", () => {
+  it("maps every MutationPriorityTier member, undefined, and unknown values", () => {
+    const { MutationPriorityTier } = runsProto;
+    /**
+     * @type {ReadonlyArray<[
+     *   import("../src/lib/proto/garimpo/v1/runs").MutationPriorityTier,
+     *   import("../src/lib/mutants").PriorityTierName,
+     * ]>}
+     */
+    const cases = [
+      [MutationPriorityTier.UNSPECIFIED, "standard"],
+      [MutationPriorityTier.STANDARD, "standard"],
+      [MutationPriorityTier.CORE, "core"],
+      [MutationPriorityTier.SECURITY, "security"],
+      [MutationPriorityTier.CONFIGURED, "configured"],
+    ];
+
+    const numericValues = Object.values(MutationPriorityTier).filter(
+      (value) => typeof value === "number",
+    );
+    assert.deepEqual(
+      cases.map(([tier]) => tier).sort((a, b) => a - b),
+      numericValues.sort((a, b) => a - b),
+    );
+
+    for (const [tier, expected] of cases) {
+      assert.equal(mutantsLib.priorityTierName(tier), expected);
+    }
+    assert.equal(mutantsLib.priorityTierName(undefined), "standard");
+    assert.equal(
+      mutantsLib.priorityTierName(
+        /** @type {import("../src/lib/proto/garimpo/v1/runs").MutationPriorityTier} */ (99),
+      ),
+      "standard",
+    );
+  });
+});
 
 describe("mutant cluster filter helpers", () => {
   it("filters clusters by priority tier and newly-missed toggle", () => {

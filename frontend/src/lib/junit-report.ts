@@ -1,7 +1,7 @@
-import {
+import type {
   JunitFailureKind,
-  type JunitTestFailure,
-  type JunitTestReport,
+  JunitTestFailure,
+  JunitTestReport,
 } from "$lib/proto/garimpo/v1/control";
 
 export function formatTestDuration(ms: number | undefined): string | null {
@@ -31,8 +31,14 @@ export function formatFailureDisplayName(failure: JunitTestFailure): string {
   return `${classname}::${name}`;
 }
 
+const FAILURE_KIND_LABELS: Record<JunitFailureKind, "Error" | "Failure"> = {
+  0: "Failure",
+  1: "Failure",
+  2: "Error",
+};
+
 export function failureKindLabel(kind: JunitFailureKind): "Error" | "Failure" {
-  return kind === JunitFailureKind.ERROR ? "Error" : "Failure";
+  return Object.hasOwn(FAILURE_KIND_LABELS, kind) ? FAILURE_KIND_LABELS[kind] : "Failure";
 }
 
 export function totalTestCount(report: JunitTestReport): number {
