@@ -10,6 +10,7 @@ pub const WEBHOOK_PAYLOAD_RETENTION_DAYS: i64 = 7;
 pub const WEBHOOK_PAYLOAD_CAP_PER_SCOPE: i64 = 500;
 pub const UNVERIFIED_DELIVERY_RETENTION_DAYS: i64 = 7;
 pub const UNVERIFIED_PRUNE_BATCH_MAX: u16 = 5_000;
+pub const RECORDED_LOOKUP_MAX: u16 = 1_000;
 pub const DELIVERY_LIST_LIMIT_DEFAULT: u32 = 50;
 pub const DELIVERY_LIST_LIMIT_MAX: u32 = 200;
 
@@ -71,7 +72,7 @@ impl SyntheticDeliveryKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct WebhookDeliveryId(crate::types::NonEmptyText);
 
 impl WebhookDeliveryId {
@@ -215,6 +216,12 @@ pub struct PrunePayloadsSummary {
     pub reclaimed_bytes: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestHead {
+    pub head_sha: String,
+    pub received_at: time::OffsetDateTime,
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::github_webhook_deliveries,
@@ -317,6 +324,7 @@ struct PayloadBytesRow {
 )]
 struct DeliveryHeadRow {
     head_sha: Option<String>,
+    received_at: time::OffsetDateTime,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -350,13 +358,32 @@ pub async fn record_delivery(
     delivery_id: &WebhookDeliveryId,
     event_name: &WebhookEventName,
 ) -> Result<RecordDeliveryOutcome, crate::Error> {
-    let now = connection.now();
+    let now = connection.now().get();
+    record_delivery_received_at(connection, delivery_id, event_name, now).await
+}
+
+pub async fn record_missed_delivery(
+    connection: &mut crate::WriteConnection<'_>,
+    delivery_id: &WebhookDeliveryId,
+    event_name: &WebhookEventName,
+    delivered_at: time::OffsetDateTime,
+) -> Result<RecordDeliveryOutcome, crate::Error> {
+    let received_at = delivered_at.min(connection.now().get());
+    record_delivery_received_at(connection, delivery_id, event_name, received_at).await
+}
+
+async fn record_delivery_received_at(
+    connection: &mut crate::WriteConnection<'_>,
+    delivery_id: &WebhookDeliveryId,
+    event_name: &WebhookEventName,
+    received_at: time::OffsetDateTime,
+) -> Result<RecordDeliveryOutcome, crate::Error> {
     let inserted: Option<DeliveryIdRow> =
         diesel::insert_into(crate::schema::github_webhook_deliveries::table)
             .values((
                 crate::schema::github_webhook_deliveries::delivery_id.eq(&delivery_id.0),
                 crate::schema::github_webhook_deliveries::event_name.eq(&event_name.0),
-                crate::schema::github_webhook_deliveries::received_at.eq(now),
+                crate::schema::github_webhook_deliveries::received_at.eq(received_at),
             ))
             .on_conflict(crate::schema::github_webhook_deliveries::delivery_id)
             .do_nothing()
@@ -500,12 +527,26 @@ pub async fn get_delivery_summary(
     Ok(row.map(WebhookDeliverySummary::from))
 }
 
+pub async fn recorded_among(
+    connection: &mut crate::ReadConnection<'_>,
+    delivery_ids: &[WebhookDeliveryId],
+) -> Result<std::collections::BTreeSet<WebhookDeliveryId>, crate::Error> {
+    assert!(delivery_ids.len() <= usize::from(RECORDED_LOOKUP_MAX));
+    let keys: Vec<_> = delivery_ids.iter().map(|id| &id.0).collect();
+    let recorded: Vec<DeliveryIdRow> = crate::schema::github_webhook_deliveries::table
+        .select(DeliveryIdRow::as_select())
+        .filter(crate::schema::github_webhook_deliveries::delivery_id.eq_any(keys))
+        .load_at_most(connection, RECORDED_LOOKUP_MAX)
+        .await?;
+    Ok(recorded.into_iter().map(|row| WebhookDeliveryId(row.delivery_id)).collect())
+}
+
 pub async fn latest_head_after(
     connection: &mut crate::ReadConnection<'_>,
     github_repo_id: crate::types::PositiveBigint,
     ref_name: &str,
     after: time::OffsetDateTime,
-) -> Result<Option<String>, crate::Error> {
+) -> Result<Option<LatestHead>, crate::Error> {
     let latest: Vec<DeliveryHeadRow> = crate::schema::github_webhook_deliveries::table
         .select(DeliveryHeadRow::as_select())
         .filter(crate::schema::github_webhook_deliveries::received_at.gt(after))
@@ -523,7 +564,9 @@ pub async fn latest_head_after(
         ))
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;
-    Ok(latest.into_iter().next().and_then(|row| row.head_sha))
+    Ok(latest.into_iter().next().and_then(|row| {
+        row.head_sha.map(|head_sha| LatestHead { head_sha, received_at: row.received_at })
+    }))
 }
 
 pub async fn list_deliveries(

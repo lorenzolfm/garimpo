@@ -290,6 +290,12 @@ async fn serve(
             settings.trusted_senders.clone()
         }),
     );
+    let webhook_recovery = github_client.clone().zip(webhook.as_ref()).map(|(github, _)| {
+        garimpo::webhook_recovery::Source {
+            github,
+            trusted_senders: std::sync::Arc::clone(&webhook_trusted_senders),
+        }
+    });
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -552,6 +558,7 @@ async fn serve(
             leader::lead(
                 leader_outbox,
                 leader_reaper,
+                webhook_recovery,
                 leader_sessions,
                 outbox_addresses,
                 leader_draining,

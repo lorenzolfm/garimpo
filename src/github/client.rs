@@ -35,12 +35,16 @@ const CA_BUNDLE_CANDIDATES: &[&str] = &[
     "/etc/ssl/cert.pem",
 ];
 const USER_AGENT: &str = "garimpo";
+const HOOK_DELIVERY_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
+const HOOK_CURSOR_MAX_LEN: usize = 512;
 
 const _: () = assert!(OPERATION_TIMEOUT.as_millis() >= REQUEST_TIMEOUT.as_millis() * 3);
 const _: () =
     assert!(OPERATION_TIMEOUT.as_millis() < database::queries::outbox::HANDLING_MAX.as_millis());
 const _: () = assert!(RESPONSE_BODY_MAX_BYTES > 0);
 const _: () = assert!(RESPONSE_FRAMES_MAX > 0);
+const _: () = assert!(HOOK_DELIVERY_BODY_MAX_BYTES > features::github::WEBHOOK_PAYLOAD_BYTES_MAX);
+const _: () = assert!(HOOK_CURSOR_MAX_LEN > 0 && HOOK_CURSOR_MAX_LEN < URL_MAX_LEN);
 const _: () = assert!(TOKEN_CACHE_TTL.as_secs() > 0);
 const _: () = assert!(TOKEN_CACHE_ENTRIES_MAX > 0);
 const _: () = assert!(INSTALLATION_CACHE_ENTRIES_MAX > 0);
@@ -367,6 +371,17 @@ const fn is_private(address: std::net::IpAddr) -> bool {
     }
 }
 
+const fn frames_max(response_body_max_bytes: usize) -> usize {
+    let frames = response_body_max_bytes.div_ceil(256);
+    if frames > RESPONSE_FRAMES_MAX { frames } else { RESPONSE_FRAMES_MAX }
+}
+
+pub struct TransportResponse {
+    pub status: http::StatusCode,
+    pub headers: http::HeaderMap,
+    pub body: bytes::Bytes,
+}
+
 impl HttpTransport {
     pub fn new(
         base_url: ApiBaseUrl,
@@ -388,7 +403,7 @@ impl HttpTransport {
         assert!(response_body_max_bytes > 0);
         let tls_config = tls.for_url(&base_url)?;
         assert_eq!(base_url.is_https(), tls_config.is_some());
-        let response_frames_max = response_body_max_bytes.div_ceil(256).max(RESPONSE_FRAMES_MAX);
+        let response_frames_max = frames_max(response_body_max_bytes);
         Ok(Self {
             base_url,
             tls: tls_config,
@@ -414,6 +429,14 @@ impl HttpTransport {
     }
 
     #[must_use]
+    const fn with_response_body_max(mut self, bytes_max: usize) -> Self {
+        assert!(bytes_max > 0);
+        self.response_body_max_bytes = bytes_max;
+        self.response_frames_max = frames_max(bytes_max);
+        self
+    }
+
+    #[must_use]
     pub const fn private_hosts_only(mut self) -> Self {
         self.private_hosts_only = true;
         self
@@ -428,6 +451,14 @@ impl HttpTransport {
         &self,
         request: TransportRequest<'_>,
     ) -> Result<(http::StatusCode, bytes::Bytes), TransportError> {
+        let response = self.send_for_response(request).await?;
+        Ok((response.status, response.body))
+    }
+
+    pub async fn send_for_response(
+        &self,
+        request: TransportRequest<'_>,
+    ) -> Result<TransportResponse, TransportError> {
         assert!(request.path_and_query.starts_with('/'));
         let uri_path = self.base_url.full_path(request.path_and_query);
         tokio::time::timeout(self.request_timeout, self.execute(&uri_path, &request))
@@ -546,7 +577,7 @@ impl HttpTransport {
         &self,
         uri_path: &str,
         request: &TransportRequest<'_>,
-    ) -> Result<(http::StatusCode, bytes::Bytes), TransportError> {
+    ) -> Result<TransportResponse, TransportError> {
         let (mut conn, reused) = self.acquire_connection().await?;
         let http_request = self.build_http_request(uri_path, request)?;
         let response = match conn.sender.send_request(http_request).await {
@@ -566,8 +597,8 @@ impl HttpTransport {
 
         let close_after = response_closes_connection(&response);
         let status = response.status();
+        let (parts, mut incoming) = response.into_parts();
         let mut body = Vec::new();
-        let mut incoming = response.into_body();
         let mut frames: usize = 0;
         while let Some(frame) = incoming
             .frame()
@@ -596,7 +627,7 @@ impl HttpTransport {
         } else {
             self.return_pooled(conn);
         }
-        Ok((status, bytes::Bytes::from(body)))
+        Ok(TransportResponse { status, headers: parts.headers, body: bytes::Bytes::from(body) })
     }
 }
 
@@ -788,6 +819,27 @@ struct IssueStatusResponse {
 struct CreatedIssueResponse {
     number: i64,
     html_url: String,
+}
+
+#[derive(serde::Deserialize)]
+struct HookDeliveryResponse {
+    id: u64,
+    guid: String,
+    delivered_at: String,
+    status_code: Option<i64>,
+    event: String,
+    action: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct HookDeliveryRequest {
+    payload: Option<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(serde::Deserialize)]
+struct HookDeliveryDetailResponse {
+    id: u64,
+    request: HookDeliveryRequest,
 }
 
 #[derive(serde::Deserialize)]
@@ -2180,6 +2232,22 @@ impl Client {
     where
         Resp: serde::de::DeserializeOwned,
     {
+        let (_, decoded) =
+            self.send_request_over(&self.transport, method, path, bearer, json_body).await?;
+        Ok(decoded)
+    }
+
+    async fn send_request_over<Resp>(
+        &self,
+        transport: &HttpTransport,
+        method: http::Method,
+        path: &str,
+        bearer: &str,
+        json_body: Option<bytes::Bytes>,
+    ) -> Result<(http::HeaderMap, Resp), GithubError>
+    where
+        Resp: serde::de::DeserializeOwned,
+    {
         let auth_header = zeroize::Zeroizing::new(format!("Bearer {bearer}"));
         let mut authorization = http::HeaderValue::from_str(auth_header.as_str())
             .map_err(|error| GithubError::Transport(format!("invalid bearer token: {error}")))?;
@@ -2190,9 +2258,8 @@ impl Client {
             http::HeaderValue::from_static(GITHUB_API_VERSION),
         )];
 
-        let (status, body) = self
-            .transport
-            .send(TransportRequest {
+        let TransportResponse { status, headers, body } = transport
+            .send_for_response(TransportRequest {
                 method,
                 path_and_query: path,
                 auth_header: Some((http::header::AUTHORIZATION, authorization)),
@@ -2208,9 +2275,119 @@ impl Client {
             return Err(GithubError::HttpStatus { status: status.as_u16(), body: snippet });
         }
 
-        serde_json::from_slice(&body)
-            .map_err(|error| GithubError::InvalidResponse(format!("JSON decode failed: {error}")))
+        let decoded = serde_json::from_slice(&body).map_err(|error| {
+            GithubError::InvalidResponse(format!("JSON decode failed: {error}"))
+        })?;
+        Ok((headers, decoded))
     }
+
+    pub async fn list_hook_deliveries(
+        &self,
+        cursor: Option<&str>,
+    ) -> Result<features::webhook_recovery::HookDeliveryPage, GithubError> {
+        let per_page = features::webhook_recovery::DELIVERIES_PER_PAGE;
+        let mut path = format!("/app/hook/deliveries?per_page={per_page}");
+        if let Some(cursor) = cursor {
+            path.push_str("&cursor=");
+            path.push_str(cursor);
+        }
+        let jwt = self.get_or_sign_jwt().await?;
+        let (headers, found): (_, Vec<HookDeliveryResponse>) = self
+            .send_request_over(&self.transport, http::Method::GET, &path, jwt.as_str(), None)
+            .await?;
+        if found.len() > usize::from(per_page) {
+            return Err(GithubError::InvalidResponse(format!(
+                "{} deliveries in a page of {per_page}",
+                found.len()
+            )));
+        }
+        let deliveries =
+            found.into_iter().map(parse_hook_delivery).collect::<Result<Vec<_>, _>>()?;
+        Ok(features::webhook_recovery::HookDeliveryPage {
+            deliveries,
+            next_cursor: next_cursor(&headers)?,
+        })
+    }
+
+    pub async fn fetch_hook_payload(&self, id: u64) -> Result<Vec<u8>, GithubError> {
+        let jwt = self.get_or_sign_jwt().await?;
+        let transport = self.transport.clone().with_response_body_max(HOOK_DELIVERY_BODY_MAX_BYTES);
+        let path = format!("/app/hook/deliveries/{id}");
+        let (_, detail): (_, HookDeliveryDetailResponse) = self
+            .send_request_over(&transport, http::Method::GET, &path, jwt.as_str(), None)
+            .await?;
+        if detail.id != id {
+            return Err(GithubError::InvalidResponse(format!(
+                "asked for delivery {id} and got {}",
+                detail.id
+            )));
+        }
+        let payload = detail
+            .request
+            .payload
+            .ok_or_else(|| GithubError::InvalidResponse(format!("delivery {id} has no payload")))?;
+        serde_json::to_vec(&payload)
+            .map_err(|error| GithubError::InvalidResponse(format!("delivery {id}: {error}")))
+    }
+}
+
+fn parse_hook_delivery(
+    raw: HookDeliveryResponse,
+) -> Result<features::webhook_recovery::HookDelivery, GithubError> {
+    let invalid = |field: &str, error: &dyn std::fmt::Display| {
+        GithubError::InvalidResponse(format!("delivery {} {field}: {error}", raw.id))
+    };
+    let guid = database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(raw.guid)
+        .map_err(|error| invalid("guid", &error))?;
+    let event = database::queries::github_webhook_deliveries::WebhookEventName::parse(raw.event)
+        .map_err(|error| invalid("event", &error))?;
+    let delivered_at = time::OffsetDateTime::parse(
+        &raw.delivered_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|error| invalid("delivered_at", &error))?;
+    Ok(features::webhook_recovery::HookDelivery {
+        id: raw.id,
+        guid,
+        event,
+        action: raw.action,
+        delivered_at,
+        status_code: raw.status_code.filter(|code| *code != 0),
+    })
+}
+
+fn next_cursor(headers: &http::HeaderMap) -> Result<Option<String>, GithubError> {
+    for value in headers.get_all(http::header::LINK) {
+        let text = value.to_str().map_err(|error| {
+            GithubError::InvalidResponse(format!("Link header is not ASCII: {error}"))
+        })?;
+        let Some((target, _)) = text
+            .split(',')
+            .filter_map(|link| link.split_once(';'))
+            .find(|(_, parameters)| parameters.split(';').any(|one| one.trim() == "rel=\"next\""))
+        else {
+            continue;
+        };
+        let cursor = target
+            .trim()
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .split_once('?')
+            .and_then(|(_, query)| query.split('&').find_map(|pair| pair.strip_prefix("cursor=")))
+            .filter(|cursor| is_url_safe_cursor(cursor))
+            .ok_or_else(|| {
+                GithubError::InvalidResponse("next page Link has no usable cursor".to_owned())
+            })?;
+        return Ok(Some(cursor.to_owned()));
+    }
+    Ok(None)
+}
+
+fn is_url_safe_cursor(cursor: &str) -> bool {
+    let safe = |byte: u8| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'%' | b'=')
+    };
+    !cursor.is_empty() && cursor.len() <= HOOK_CURSOR_MAX_LEN && cursor.bytes().all(safe)
 }
 
 fn encode_uri_component(raw: &str) -> String {
@@ -2412,6 +2589,41 @@ impl features::insights::IssueOpener for Client {
             self.open_issue(owner, repo, installation_id, title, body, labels)
                 .await
                 .map_err(|error| features::insights::IssueOpenError::new(error.operator_summary()))
+        })
+    }
+}
+
+fn hook_delivery_error(error: &GithubError) -> features::webhook_recovery::HookDeliveryError {
+    let message = error.to_string();
+    match error {
+        GithubError::InvalidResponse(_) | GithubError::HttpStatus { status: 404 | 410, .. } => {
+            features::webhook_recovery::HookDeliveryError::Unusable(message)
+        },
+        GithubError::Jwt(_)
+        | GithubError::TlsConfig(_)
+        | GithubError::Transport(_)
+        | GithubError::Timeout
+        | GithubError::HttpStatus { .. }
+        | GithubError::AppNotInstalled { .. } => {
+            features::webhook_recovery::HookDeliveryError::Unavailable(message)
+        },
+    }
+}
+
+impl features::webhook_recovery::HookDeliveries for Client {
+    fn list_hook_deliveries<'a>(
+        &'a self,
+        cursor: Option<&'a str>,
+    ) -> features::webhook_recovery::HookAnswer<'a, features::webhook_recovery::HookDeliveryPage>
+    {
+        Box::pin(async move {
+            self.list_hook_deliveries(cursor).await.map_err(|error| hook_delivery_error(&error))
+        })
+    }
+
+    fn fetch_hook_payload(&self, id: u64) -> features::webhook_recovery::HookAnswer<'_, Vec<u8>> {
+        Box::pin(async move {
+            self.fetch_hook_payload(id).await.map_err(|error| hook_delivery_error(&error))
         })
     }
 }
@@ -2639,6 +2851,28 @@ mod tests {
                 .is_err()
         );
         assert!("https://bad..host".parse::<crate::github::client::ApiBaseUrl>().is_err());
+    }
+
+    #[test]
+    fn the_next_page_cursor_comes_from_the_link_header_alone() {
+        let cursor = |link: &str| {
+            let mut headers = http::HeaderMap::new();
+            headers.insert(http::header::LINK, link.parse().unwrap());
+            crate::github::client::next_cursor(&headers)
+        };
+        assert_eq!(crate::github::client::next_cursor(&http::HeaderMap::new()).unwrap(), None);
+        let page = "https://api.github.com/app/hook/deliveries";
+        let both = format!(
+            "<{page}?per_page=100&cursor=v1_9>; rel=\"prev\", \
+             <{page}?per_page=100&cursor=v1_12077215967>; rel=\"next\""
+        );
+        assert_eq!(cursor(&both).unwrap().as_deref(), Some("v1_12077215967"));
+        assert_eq!(cursor(&format!("<{page}?cursor=v1_9>; rel=\"prev\"")).unwrap(), None);
+        let long = "a".repeat(crate::github::client::HOOK_CURSOR_MAX_LEN + 1);
+        for unusable in ["", "cursor=", "cursor=a/b", "page=2", &format!("cursor={long}")] {
+            let link = format!("<{page}?{unusable}>; rel=\"next\"");
+            assert!(cursor(&link).is_err(), "{unusable}");
+        }
     }
 
     #[test]
