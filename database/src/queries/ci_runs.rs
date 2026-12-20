@@ -6082,7 +6082,7 @@ pub async fn upsert_run_annotations(
     }
     if !run_row.state.is_terminal() {
         let next_version = next_run_version(run_row.version)?;
-        let _updated: RunRow = diesel::update(
+        let updated: RunRow = diesel::update(
             crate::schema::runs::table
                 .filter(crate::schema::runs::id.eq(run_row.id))
                 .filter(crate::schema::runs::version.eq(run_row.version)),
@@ -6094,7 +6094,9 @@ pub async fn upsert_run_annotations(
         .returning(RunRow::as_select())
         .get_one(connection)
         .await?;
-        notify_run_changed(connection, run_row.id).await?;
+        assert_eq!(updated.id, run_row.id);
+        assert_eq!(updated.version, next_version);
+        notify_run_changed(connection, updated.id).await?;
     }
     Ok(UpsertRunAnnotationsOutcome::Stored(stored))
 }

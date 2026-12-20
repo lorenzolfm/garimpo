@@ -411,12 +411,10 @@ fn strip_ansi(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn collects_summary_and_annotations_with_masking_and_deterministic_dedupe() {
         let temp = crate::nix::TempDirGuard::create("garimpo-step-summary-test").unwrap();
-        let workspace = StepSummaryWorkspace::prepare(temp.path()).unwrap();
+        let workspace = super::StepSummaryWorkspace::prepare(temp.path()).unwrap();
 
         let secret = crate::secrets::SecretValue::new("super-secret-token-999");
         let masker = crate::secrets::SecretMasker::from_secrets([&secret]).unwrap();
@@ -459,13 +457,13 @@ mod tests {
 
         assert_eq!(collected.annotations.len(), 2);
         let bench = collected.annotations.iter().find(|item| item.context == "bench").unwrap();
-        assert_eq!(bench.style, AnnotationStyle::Warning);
+        assert_eq!(bench.style, super::AnnotationStyle::Warning);
         assert!(bench.markdown.contains("regressed +4.2%"));
         assert!(!bench.markdown.contains("super-secret-token-999"));
         assert!(bench.markdown.contains(crate::secrets::REDACTED));
 
         let deploy = collected.annotations.iter().find(|item| item.context == "deploy").unwrap();
-        assert_eq!(deploy.style, AnnotationStyle::Success);
+        assert_eq!(deploy.style, super::AnnotationStyle::Success);
         assert!(deploy.markdown.contains("https://pr-418.preview.garimpo.dev"));
     }
 
@@ -473,7 +471,7 @@ mod tests {
     #[test]
     fn rejects_symlinks_for_summary_and_annotations() {
         let temp = crate::nix::TempDirGuard::create("garimpo-step-summary-symlink").unwrap();
-        let workspace = StepSummaryWorkspace::prepare(temp.path()).unwrap();
+        let workspace = super::StepSummaryWorkspace::prepare(temp.path()).unwrap();
         let outside = temp.path().join("outside-secret.txt");
         std::fs::write(&outside, "leaked-content").unwrap();
 
@@ -489,19 +487,19 @@ mod tests {
     #[test]
     fn distills_large_summary_and_annotations_within_check_run_limit() {
         let huge = "x".repeat(200_000);
-        let annotations = vec![CollectedAnnotation {
+        let annotations = vec![super::CollectedAnnotation {
             context: "bench".to_owned(),
-            style: AnnotationStyle::Warning,
+            style: super::AnnotationStyle::Warning,
             markdown: huge.clone(),
         }];
-        let distilled = distill_check_run_summary(
+        let distilled = super::distill_check_run_summary(
             "step passed",
             Some(&huge),
             &annotations,
             &crate::secrets::SecretMasker::empty(),
         );
-        assert!(distilled.len() <= CHECK_RUN_SUMMARY_MAX_BYTES);
-        assert!(distilled.ends_with(TRUNCATION_NOTICE));
+        assert!(distilled.len() <= super::CHECK_RUN_SUMMARY_MAX_BYTES);
+        assert!(distilled.ends_with(super::TRUNCATION_NOTICE));
         assert!(distilled.starts_with("step passed"));
     }
 }
