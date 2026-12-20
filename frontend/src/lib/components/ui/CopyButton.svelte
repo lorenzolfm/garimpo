@@ -17,6 +17,11 @@
     class?: string;
   }
 
+  const DEFAULT_BUTTON_CLASS =
+    "inline-flex min-h-7 items-center justify-center rounded-control border " +
+    "border-border-default bg-surface-subtle px-2.5 py-1 font-sans text-xs font-medium " +
+    "text-fg-primary transition-colors hover:border-border-strong hover:bg-surface-elevated";
+
   let {
     value,
     label,
@@ -24,7 +29,7 @@
     failedLabel = "Copy failed",
     statusMessage = "Copied to clipboard",
     errorMessage = "Could not copy to clipboard",
-    class: className = "",
+    class: className = DEFAULT_BUTTON_CLASS,
   }: Props = $props();
 
   let copyState = $state<CopyButtonState>("idle");

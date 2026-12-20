@@ -262,6 +262,22 @@ describe("CopyButton", () => {
       },
     });
     assertCopyButtonMarkup(body, "Copy secret");
+    assert.match(body, /<button type="button" class="text-xs text-amber-400">/);
+    assert.doesNotMatch(body, /bg-surface-subtle/);
+  });
+
+  it("applies compact secondary default button styles when class is omitted", () => {
+    const { body } = render(CopyButton, {
+      props: {
+        value: "del_123",
+        label: "Copy ID",
+      },
+    });
+    assertCopyButtonMarkup(body, "Copy ID");
+    assert.match(body, /border-border-default/);
+    assert.match(body, /bg-surface-subtle/);
+    assert.match(body, /hover:bg-surface-elevated/);
+    assert.match(body, /rounded-control/);
   });
 
   it("rejects blank accessible labels and live-region messages", () => {
